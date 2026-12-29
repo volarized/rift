@@ -47,8 +47,8 @@ pub use document::{
 pub use ecmascript::{
     CheckedInlineTypeImport, CheckedKeyofBound, CheckedPropertySelector, EcmaScriptDirective,
     EcmaScriptDocTag, EcmaScriptExtension, EcmaScriptKeyword, EcmaScriptModuleOption,
-    EcmaScriptNodeKind, EcmaScriptPackageCondition, EcmaScriptSymbolKind, EcmaScriptSyntheticKind,
-    EcmaScriptToken, EcmaScriptWellKnownName, syntax_cache_path_mode,
+    EcmaScriptNodeKind, EcmaScriptPackageCondition, EcmaScriptPredefinedType, EcmaScriptSymbolKind,
+    EcmaScriptSyntheticKind, EcmaScriptToken, EcmaScriptWellKnownName, syntax_cache_path_mode,
 };
 pub use held_tree::HeldTree;
 pub use html::HtmlSyntaxProvider;
@@ -88,6 +88,7 @@ pub use static_analysis::{
     StaticPythonInitializerField, StaticReexport, StaticReference, StaticReturn,
     StaticRustFieldSite, StaticRustGenericReference, StaticRustMacroBarrier, StaticRustMacroCall,
     StaticRustMacroDefinition, StaticRustUse, StaticRustValueRead, StaticTypeUnionBranch,
+    StaticValue, StaticValueKind,
 };
 pub use toml::TomlSyntaxProvider;
 pub use typescript::{TypeScriptDialect, TypeScriptSyntaxProvider};

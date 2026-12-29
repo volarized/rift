@@ -17,6 +17,7 @@ mod javascript_parameters;
 mod javascript_reexports;
 mod javascript_scopes;
 mod javascript_stages;
+mod javascript_values;
 mod javascript_workspaces;
 mod kept_target;
 mod manifest_files;
@@ -1271,6 +1272,7 @@ struct FileTables<'source> {
     type_signatures: BTreeSet<(ByteRange, bool)>,
     callbacks: javascript_callbacks::Callbacks<'source>,
     members: BTreeMap<ByteRange, Option<&'source rift_syntax::StaticMember>>,
+    values: OnceLock<BTreeMap<ByteRange, &'source rift_syntax::StaticValue>>,
     export_writes: BTreeMap<javascript_exports::ExportSlot<'source>, Option<u64>>,
     commonjs_class_initializations:
         BTreeMap<&'source str, &'source rift_syntax::SyntaxExportBinding>,
@@ -1453,6 +1455,7 @@ impl<'source> FileTables<'source> {
             type_signatures: BTreeSet::new(),
             callbacks: javascript_callbacks::Callbacks::default(),
             members: BTreeMap::new(),
+            values: OnceLock::new(),
             export_writes: BTreeMap::new(),
             commonjs_class_initializations: BTreeMap::new(),
             module_value: javascript_exports::ModuleValues::default(),
@@ -1468,6 +1471,17 @@ impl<'source> FileTables<'source> {
 }
 
 impl<'source> File<'source> {
+    /// Index value ranges only when a lookup reads this file's values.
+    fn javascript_values(&self) -> &BTreeMap<ByteRange, &'source rift_syntax::StaticValue> {
+        self.values.get_or_init(|| {
+            self.facts
+                .values()
+                .iter()
+                .map(|row| (row.range, row))
+                .collect()
+        })
+    }
+
     fn new(
         document: &'source StaticSource<'source>,
         facts: &'source StaticFacts,

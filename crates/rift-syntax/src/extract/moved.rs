@@ -152,6 +152,7 @@ unmoved!(
     rift_core::ProjectPath,
     rift_core::ReferenceRole,
     RustPreludeMacros,
+    crate::StaticValueKind,
     crate::PythonPosition,
     crate::PythonResult,
     crate::SyntaxExportKind,
@@ -223,6 +224,7 @@ moved_rows! {
     StaticDeclaredReturn { owner, function, member, annotation }
     StaticInherentImpl { range, type_path }
     StaticMember { range, receiver, member }
+    StaticValue { range, value, alternative, kind }
     StaticMemberAlias { name, target }
     StaticMemberCallback { parameter, property, callback, asserted, intersection }
     StaticMemberCopy { assignment, target, value }

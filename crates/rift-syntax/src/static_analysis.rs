@@ -201,6 +201,58 @@ pub struct StaticMember {
     pub member: Option<ByteRange>,
 }
 
+/// A value expression whose class follows another written range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StaticValue {
+    /// Complete expression.
+    pub range: ByteRange,
+    /// Value inside the expression.
+    pub value: ByteRange,
+    /// Other branch of a value selection.
+    pub alternative: Option<ByteRange>,
+    /// Syntactic form of the expression.
+    pub kind: StaticValueKind,
+}
+
+/// Forms that preserve or select a value's class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum StaticValueKind {
+    /// Parentheses preserve the inner value.
+    Parenthesized,
+    /// A non-null assertion preserves the inner value.
+    NonNull,
+    /// Awaiting selects the fulfilled value.
+    Await,
+    /// A written Promise type argument.
+    Promise,
+    /// An async function's declaration name.
+    Async,
+    /// A written type assertion selects the stated type.
+    Assertion,
+    /// A satisfies expression preserves its value.
+    Satisfies,
+    /// A conditional requires equal branch classes.
+    Conditional,
+    /// Nullish coalescing requires equal non-null classes.
+    Coalesce,
+    /// Logical or requires equal non-null classes.
+    Or,
+    /// A property selected from an initializer.
+    DestructuredValue,
+    /// A property selected from a named parameter type.
+    DestructuredType,
+    /// A property type written in an inline parameter type.
+    DestructuredInline,
+    /// A loop binding takes an iterable's element.
+    ForOf,
+    /// A numeric subscript takes an array element.
+    Index,
+    /// A written array type and its element.
+    ArrayElement,
+    /// A written Map type's value argument.
+    MapValue,
+}
+
 /// Authored names of two callable members assigned the same function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticMemberAlias {
@@ -921,6 +973,8 @@ pub struct StaticFactsParts {
     pub javascript_documented_types: Vec<ByteRange>,
     /// Receiver and property spans for member expressions.
     pub members: Vec<StaticMember>,
+    /// Value expressions collected during the syntax walk.
+    pub values: Vec<StaticValue>,
     /// Callable member aliases established from assignment chains.
     pub member_aliases: Vec<StaticMemberAlias>,
     /// Declaration names and their explicit named type annotations.
@@ -1097,6 +1151,7 @@ crate::extract::row_lists! {
         references,
         javascript_documented_types,
         members,
+        values,
         member_aliases,
         declared_types,
         type_signatures,
@@ -1468,6 +1523,12 @@ impl StaticFacts {
 
     pub(crate) fn add_rust_local_references(&mut self, references: Vec<StaticReference>) {
         self.0.references.extend(references);
+    }
+
+    /// Value expressions with their original inner ranges.
+    #[must_use]
+    pub fn values(&self) -> &[StaticValue] {
+        &self.0.values
     }
 
     /// Captured member expressions with their original receiver and property spans.
@@ -2188,6 +2249,7 @@ impl StaticFacts {
             vector_capacity(&self.0.type_imports),
             self.retained_reference_bytes(),
             vector_capacity(&self.0.members),
+            vector_capacity(&self.0.values),
             vector_capacity(&self.0.member_aliases),
             vector_capacity(&self.0.declared_types),
             vector_capacity(&self.0.type_signatures),
@@ -2278,6 +2340,7 @@ impl StaticFacts {
             self.references().len(),
             self.0.javascript_documented_types.len(),
             self.members().len(),
+            self.values().len(),
             self.member_aliases().len(),
             self.declared_types().len(),
             self.type_signatures().len(),
@@ -2519,6 +2582,13 @@ impl StaticFacts {
             })
     }
 
+    /// Whether the value expressions hold source ranges.
+    fn value_rows_valid(&self, valid: impl Fn(ByteRange) -> bool + Copy) -> bool {
+        self.values()
+            .iter()
+            .all(|row| valid(row.range) && valid(row.value) && row.alternative.is_none_or(valid))
+    }
+
     /// Whether assignment targets, array element types and object literal members hold
     /// source ranges.
     fn written_values_valid(&self, valid: impl Fn(ByteRange) -> bool + Copy) -> bool {
@@ -2678,14 +2748,17 @@ impl StaticFacts {
             && self.type_signatures().iter().all(|(name, _)| valid(*name))
             && self.typed_values_valid(valid);
         let assignments = self.written_values_valid(valid);
-        let members = self.members().iter().all(|member| {
-            valid(member.range)
-                && valid(member.receiver)
-                && member.range.encloses(member.receiver)
-                && member.member.is_none_or(|name| {
-                    valid(name) && member.range.encloses(name) && member.receiver.end <= name.start
-                })
-        });
+        let members = self.value_rows_valid(valid)
+            && self.members().iter().all(|member| {
+                valid(member.range)
+                    && valid(member.receiver)
+                    && member.range.encloses(member.receiver)
+                    && member.member.is_none_or(|name| {
+                        valid(name)
+                            && member.range.encloses(name)
+                            && member.receiver.end <= name.start
+                    })
+            });
         let unsupported = self.unsupported_bindings().iter().copied().all(valid);
         let implementations = self.inherent_impls().iter().all(|row| {
             valid(row.range) && valid(row.type_path) && contains(row.range, row.type_path)

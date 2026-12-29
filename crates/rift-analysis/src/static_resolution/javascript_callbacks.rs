@@ -40,13 +40,13 @@ pub(super) struct Callbacks<'source> {
     return_types: BTreeMap<ByteRange, ByteRange>,
     /// Declaration name to its written function type; absent when it writes several.
     function_types: BTreeMap<ByteRange, Option<ByteRange>>,
-    calls: BTreeMap<ByteRange, &'source StaticCall>,
+    pub(super) calls: BTreeMap<ByteRange, &'source StaticCall>,
     /// Name bound from a call to its key and the call; no key when the name takes the
     /// whole result.
     destructured: BTreeMap<ByteRange, (Option<ByteRange>, ByteRange)>,
     /// Owning declaration name to its declared return entries; absent when two functions
     /// share the owner, as overloads do.
-    returns: BTreeMap<ByteRange, Option<Vec<DeclaredReturn>>>,
+    pub(super) returns: BTreeMap<ByteRange, Option<Vec<DeclaredReturn>>>,
     /// Owning declaration name to the element type of the array its function returns;
     /// absent when two functions share the owner.
     element_returns: BTreeMap<ByteRange, Option<ByteRange>>,
@@ -328,7 +328,7 @@ impl<'source> Index<'source> {
             let callee = self.javascript_call(file, call, work)?;
             let declared = self.files.of(callee)?;
             let Some(entries) = declared.callbacks.returns.get(&callee.symbol.name_range?) else {
-                let owner = self.javascript_constructed_result(callee, work)?;
+                let owner = self.javascript_call_result(file, call.range, work)?;
                 return match key {
                     Some(key) => self.javascript_member_type(owner, key, work),
                     None => Some(owner),
@@ -361,6 +361,17 @@ impl<'source> Index<'source> {
         key: &str,
         work: &mut Work,
     ) -> Option<Target<'source>> {
+        let (holder, written) = self.javascript_member_written_type(owner, key, work)?;
+        self.javascript_declared_type(holder, written, work)
+    }
+
+    /// The type written for the member `key` of `owner`, with the file that writes it.
+    pub(super) fn javascript_member_written_type(
+        &self,
+        owner: Target<'source>,
+        key: &str,
+        work: &mut Work,
+    ) -> Option<(&File<'source>, ByteRange)> {
         let member = self.javascript_class_member(
             owner,
             key,
@@ -374,13 +385,13 @@ impl<'source> Index<'source> {
             .get(&member.symbol.name_range?)
             .copied()
             .flatten()?;
-        self.javascript_declared_type(holder, written, work)
+        Some((holder, written))
     }
 
     /// The class that a call of `callee` gives an instance of, when the function states no
     /// result type: every one of its `return`s that gives a value constructs that class. A
     /// function declared several times, as with overloads, gives none.
-    fn javascript_constructed_result(
+    pub(super) fn javascript_constructed_result(
         &self,
         callee: Target<'source>,
         work: &mut Work,
@@ -546,6 +557,31 @@ impl<'source> Index<'source> {
     /// with an array type, a field declared with one, or a call whose callee declares an
     /// array return type.
     pub(super) fn javascript_element_type<'index>(
+        &'index self,
+        file: &'index File<'source>,
+        receiver: ByteRange,
+        work: &mut Work,
+    ) -> Option<(&'index File<'source>, ByteRange)> {
+        let (owner, element) = self.javascript_written_element_type(file, receiver, work)?;
+        if let Some(value) = owner.javascript_values().get(&element)
+            && value.kind == rift_syntax::StaticValueKind::ArrayElement
+            && let Some(container) = value.alternative
+            && super::javascript::js_binding(
+                owner,
+                &self.javascript,
+                owner.text(container)?,
+                container.start,
+                ReferenceRole::Type,
+                work,
+            )
+            .is_some()
+        {
+            return None;
+        }
+        Some((owner, element))
+    }
+
+    fn javascript_written_element_type<'index>(
         &'index self,
         file: &'index File<'source>,
         receiver: ByteRange,
@@ -740,6 +776,10 @@ impl<'source> Index<'source> {
         {
             return None;
         }
+        // A call of an async function gives a promise, which has no member of the literal.
+        if declared.javascript_gives_promise(callee)? {
+            return None;
+        }
         let values = declared.callbacks.returned_values.get(&owner)?;
         Some((callee, declared, values))
     }
@@ -824,6 +864,9 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         let call = file.callbacks.calls.get(&range).copied()?;
+        if let Some(value) = self.javascript_map_value(file, call, work) {
+            return Some(value);
+        }
         work.javascript_lookup(|work| {
             let callee = self.javascript_call(file, call, work)?;
             if call.callee == rift_syntax::StaticCallee::Constructor {
@@ -833,6 +876,9 @@ impl<'source> Index<'source> {
             }
             let declared = self.files.of(callee)?;
             let Some(entries) = declared.callbacks.returns.get(&callee.symbol.name_range?) else {
+                if declared.javascript_gives_promise(callee)? {
+                    return None;
+                }
                 return self.javascript_constructed_result(callee, work);
             };
             let [(None, annotation)] = entries.as_ref()?.as_slice() else {

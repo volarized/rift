@@ -1,11 +1,13 @@
 //! Resolves explicit ECMAScript receivers and statically named base members.
 
 use rift_syntax::EcmaScriptKeyword;
+use rift_syntax::EcmaScriptPredefinedType;
 use rift_syntax::EcmaScriptToken;
 use rift_syntax::EcmaScriptWellKnownName;
 use rift_syntax::{ByteRange, StaticCallee, StaticReturn};
 use rift_syntax::{EcmaScriptNodeKind, EcmaScriptSymbolKind};
 use std::collections::BTreeSet;
+use std::ops::Range;
 
 use rift_core::ReferenceRole;
 use rift_protocol::read::{EdgeKind, SymbolKind};
@@ -43,15 +45,15 @@ impl<'source> Index<'source> {
                 )?;
                 continue;
             }
-            // A member without a written type, written once with `new`, holds an instance of
-            // the class it constructs.
+            // A member written once with `new` holds an instance of the class it constructs,
+            // unless a written type gives it other members.
             if role == ReferenceRole::Call
                 && let Some(value) = owner
                     .symbol
                     .name_range
                     .and_then(|name| source.facts.constructed_member(name))
             {
-                let class = self.javascript_call_result(source, value, work)?;
+                let class = self.javascript_constructed_class(source, owner, value, work)?;
                 owner =
                     self.javascript_class_member(class, member, MemberMode::Instance, role, work)?;
                 continue;
@@ -83,6 +85,24 @@ impl<'source> Index<'source> {
             }
             let namespace = javascript_is_namespace(owner.symbol);
             let object_value = file.javascript_holds_object(owner.symbol);
+            let written = declared.or_else(|| {
+                object_value
+                    .then(|| file.javascript_repeated_member(owner.symbol, member, work))
+                    .flatten()
+            });
+            // What is written for the variable itself, a member assigned to it or one of its
+            // literal, comes before the class of its value.
+            if role != ReferenceRole::Type
+                && !namespace
+                && (!object_value || written.is_none())
+                && EcmaScriptSymbolKind::Variable.matches(owner.symbol.kind)
+                && let Some(name) = owner.symbol.name_range
+                && let Some(class) = self.javascript_value_class(source, name, Some(member), work)
+            {
+                owner =
+                    self.javascript_class_member(class, member, MemberMode::Instance, role, work)?;
+                continue;
+            }
             if !namespace && !object_value {
                 if role == ReferenceRole::Type || !self.javascript_stable_class_value(owner) {
                     return None;
@@ -91,11 +111,7 @@ impl<'source> Index<'source> {
                     self.javascript_class_member(owner, member, MemberMode::Static, role, work)?;
                 continue;
             }
-            let target = declared.or_else(|| {
-                object_value
-                    .then(|| file.javascript_repeated_member(owner.symbol, member, work))
-                    .flatten()
-            })?;
+            let target = written?;
             if object_value
                 && (is_local_name(target.symbol)
                     || !owner.symbol.body_range?.encloses(target.symbol.item_range)
@@ -420,6 +436,52 @@ impl<'source> Index<'source> {
             .map_or((member.trim(), None), |(head, tail)| {
                 (head.trim(), Some(tail.trim()))
             });
+        let Some(tail) = tail else {
+            let found = self.javascript_found_member(class, member, false, mode, role, work)?;
+            return Some(found.0);
+        };
+        let holder = self.javascript_value_holder(class, member, mode, role, work)?;
+        self.javascript_object_member(holder, tail, role, work)
+    }
+
+    /// The member `member` of `class` that a chain reads on, as `bus` in `this.bus.go()`.
+    fn javascript_value_holder(
+        &self,
+        class: Target<'source>,
+        member: &str,
+        mode: MemberMode,
+        role: ReferenceRole,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let (found, is_replaced) =
+            self.javascript_found_member(class, member, true, mode, role, work)?;
+        // A member written with a type holds a value of that type whatever writes it, so
+        // a call through it keeps the members of that type. A written member without a
+        // type gives the call no target.
+        if is_replaced
+            && !found.symbol.name_range.is_some_and(|name| {
+                self.files
+                    .of(found)
+                    .and_then(|file| file.declared_types.get(&name).copied().flatten())
+                    .is_some()
+            })
+        {
+            return None;
+        }
+        Some(found)
+    }
+
+    /// The member `member` of `class` or of what it extends, and whether a write gives it
+    /// another value. `is_read_on` says that a chain reads a member of the value.
+    fn javascript_found_member(
+        &self,
+        class: Target<'source>,
+        member: &str,
+        is_read_on: bool,
+        mode: MemberMode,
+        role: ReferenceRole,
+        work: &mut Work,
+    ) -> Option<(Target<'source>, bool)> {
         let mut pending = vec![class];
         let mut visited = BTreeSet::new();
         let mut found: Option<Target<'source>> = None;
@@ -440,24 +502,28 @@ impl<'source> Index<'source> {
                     work,
                 )
                 .map(|target| {
-                    tail.and_then(|_| file.javascript_constructing_write(target, class))
+                    is_read_on
+                        .then(|| file.javascript_constructing_write(target, class))
+                        .flatten()
                         .unwrap_or(target)
                 });
             if role == ReferenceRole::Call
                 && class.symbol.kind != EcmaScriptSymbolKind::Interface.as_str()
             {
                 let field = target.filter(|target| {
-                    tail.is_none()
+                    !is_read_on
                         && target.symbol.syntax_element_kind
                             == Some(EcmaScriptNodeKind::PublicFieldDefinition.as_str())
                 });
                 // The write of a member constructed through `this` is its own declaration.
                 let constructed = target
-                    .filter(|_| tail.is_some())
+                    .filter(|_| is_read_on)
                     .and_then(|target| target.symbol.name_range)
                     .filter(|&name| file.facts.constructed_member(name).is_some());
                 if self.javascript_member_replaced(file, class, member, field, constructed, work) {
-                    tail?;
+                    if !is_read_on {
+                        return None;
+                    }
                     replaced = true;
                 }
             }
@@ -485,24 +551,146 @@ impl<'source> Index<'source> {
                 None => pending.extend(self.javascript_bases(class, work)?),
             }
         }
-        let found = found.or(assigned)?;
-        let Some(tail) = tail else {
-            return Some(found);
-        };
-        // A member written with a type holds a value of that type whatever writes it, so
-        // a call through it keeps the members of that type. A written member without a
-        // type gives the call no target.
-        if replaced
-            && !found.symbol.name_range.is_some_and(|name| {
-                self.files
-                    .of(found)
-                    .and_then(|file| file.declared_types.get(&name).copied().flatten())
-                    .is_some()
-            })
-        {
-            return None;
+        Some((found.or(assigned)?, replaced))
+    }
+
+    /// The class of the value that the member at `range` holds. A type written for the
+    /// member decides it. Without one it is the class that the only write of the member
+    /// constructs, and `const bus = this.bus; bus.go()` has the rules of `this.bus.go()`.
+    pub(super) fn javascript_held_class(
+        &self,
+        file: &File<'source>,
+        range: ByteRange,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let member = (*file.members.get(&range)?)?;
+        let target = self.javascript_target(file, range, ReferenceRole::Read, work)?;
+        let is_this = EcmaScriptKeyword::This.matches(file.text(member.receiver)?.trim());
+        let this = is_this
+            .then(|| self.javascript_class_receiver(file, range.start, work))
+            .flatten();
+        let holder = self.files.of(target)?;
+        let written = holder.declared_types.get(&target.symbol.name_range?);
+        if let Some(&Some(written)) = written {
+            // Behind another value, that value decides a type parameter of its class. The
+            // constraint is the type only for `this` in the class that declares both.
+            let is_own = this.is_some_and(|(class, _)| {
+                class.file.path == target.file.path
+                    && class.symbol.range.encloses(target.symbol.range)
+            });
+            if !is_own && self.javascript_type_parameter(holder, written, work) {
+                return None;
+            }
+            return self.javascript_declared_type(holder, written, work);
         }
-        self.javascript_object_member(found, tail, role, work)
+        let name = file.text(member.member?)?;
+        let owner = this.or_else(|| {
+            let class = self.javascript_value_class(file, member.receiver, Some(name), work)?;
+            Some((class, MemberMode::Instance))
+        });
+        let target = match owner {
+            Some((class, mode)) => {
+                self.javascript_value_holder(class, name, mode, ReferenceRole::Call, work)?
+            }
+            None => self.javascript_target(file, range, ReferenceRole::Call, work)?,
+        };
+        let holder = self.files.of(target)?;
+        let value = holder.facts.constructed_member(target.symbol.name_range?)?;
+        self.javascript_constructed_class(holder, target, value, work)
+    }
+
+    /// The class whose members the field or `this` member `owner` has when the `new`
+    /// expression `value` constructs what it holds. A type written for the field that names
+    /// no single declaration comes before the constructed class.
+    fn javascript_constructed_class(
+        &self,
+        file: &File<'source>,
+        owner: Target<'source>,
+        value: ByteRange,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let class = self.javascript_call_result(file, value, work)?;
+        let Some(written) = file.javascript_field_type(owner.symbol, value) else {
+            return Some(class);
+        };
+        match self.javascript_written_class(file, written, class, work) {
+            WrittenClass::Named(named) => Some(named),
+            // A type that is not understood does not show that the class is wrong.
+            WrittenClass::Unclear => Some(class),
+            WrittenClass::Absent => None,
+        }
+    }
+
+    /// Which class the written type at `written` names for an instance of `class`: the class
+    /// itself or the nearest one it extends. `bus: Bus | Other` has the members of `Bus`.
+    fn javascript_written_class(
+        &self,
+        file: &File<'source>,
+        written: ByteRange,
+        class: Target<'source>,
+        work: &mut Work,
+    ) -> WrittenClass<'source> {
+        let Some(text) = file.text(written) else {
+            return WrittenClass::Unclear;
+        };
+        let names = match type_operands(text) {
+            TypeOperands::Open => return WrittenClass::Absent,
+            TypeOperands::Unclear => return WrittenClass::Unclear,
+            TypeOperands::Names(names) => names,
+        };
+        let (line, _) = self.javascript_class_line(class, work);
+        let mut nearest = line.len();
+        for name in names {
+            work.charge();
+            let operand = range_in(written, &name)
+                .and_then(|name| self.javascript_declared_type(file, name, work))
+                .filter(|operand| !EcmaScriptSymbolKind::TypeAlias.matches(operand.symbol.kind));
+            let Some(operand) = operand else {
+                return WrittenClass::Unclear;
+            };
+            let (bases, is_open) = self.javascript_class_line(operand, work);
+            // A base that is not understood can be the class. The class itself stays named.
+            if is_open && !line.iter().any(|&class| is_same_type(class, operand)) {
+                return WrittenClass::Unclear;
+            }
+            // `interface Near extends Bus` has the members of `Bus`.
+            let place = line
+                .iter()
+                .position(|&class| bases.iter().any(|&base| is_same_type(class, base)));
+            nearest = nearest.min(place.unwrap_or(nearest));
+        }
+        line.get(nearest)
+            .copied()
+            .map_or(WrittenClass::Absent, WrittenClass::Named)
+    }
+
+    /// `class` and every class or interface it extends, each before those it extends, and
+    /// whether one of them extends something that is not understood, as `Omit<Bus, 'size'>`.
+    fn javascript_class_line(
+        &self,
+        class: Target<'source>,
+        work: &mut Work,
+    ) -> (Vec<Target<'source>>, bool) {
+        let mut line = vec![class];
+        let mut is_open = false;
+        let mut next = 0;
+        while let Some(&class) = line.get(next) {
+            work.charge();
+            let bases = self.javascript_written_bases(class, work);
+            is_open |= bases.is_none();
+            for base in bases.unwrap_or_default() {
+                match base {
+                    Some(base) if names_members(base) => {
+                        if !line.iter().any(|&known| is_same_type(known, base)) {
+                            line.push(base);
+                        }
+                    }
+                    _ => is_open = true,
+                }
+            }
+            next += 1;
+        }
+        (line, is_open)
     }
 
     /// Whether a write in the class's file gives `member` of `class` another value.
@@ -781,19 +969,197 @@ impl<'source> Index<'source> {
         class: Target<'source>,
         work: &mut Work,
     ) -> Option<Vec<Target<'source>>> {
+        let bases = self.javascript_written_bases(class, work)?;
+        Some(bases.into_iter().flatten().collect())
+    }
+
+    /// One entry for each `extends` of `class`, without a target where it names none.
+    fn javascript_written_bases(
+        &self,
+        class: Target<'source>,
+        work: &mut Work,
+    ) -> Option<Vec<Option<Target<'source>>>> {
         let file = self.files.of(class)?;
         let mut bases = Vec::new();
         for edge in file.facts.heritage_edges() {
             work.charge();
-            if edge.kind == EdgeKind::Extends
-                && Some(edge.from) == class.symbol.name_range
-                && let Some(base) = self.javascript_heritage_target(file, edge, work)
-            {
-                bases.push(base);
+            if edge.kind == EdgeKind::Extends && Some(edge.from) == class.symbol.name_range {
+                bases.push(self.javascript_heritage_target(file, edge, work));
             }
         }
         Some(bases)
     }
+}
+
+/// What a written type says of the class whose instance the field holds.
+enum WrittenClass<'source> {
+    /// It names the class, or this one that the class extends.
+    Named(Target<'source>),
+    /// It has a part that the lookup does not understand.
+    Unclear,
+    /// It is understood and names neither the class nor one it extends.
+    Absent,
+}
+
+/// Whether a declaration states its members itself, as an alias does not.
+fn names_members(base: Target<'_>) -> bool {
+    [EcmaScriptSymbolKind::Class, EcmaScriptSymbolKind::Interface]
+        .iter()
+        .any(|kind| kind.matches(base.symbol.kind))
+}
+
+/// Whether both are one type: a class and an interface with its name are merged.
+fn is_same_type(left: Target<'_>, right: Target<'_>) -> bool {
+    left.file.path == right.file.path && left.symbol.qualified_name == right.symbol.qualified_name
+}
+
+/// The place of `part` of the text at `whole` in the file.
+fn range_in(whole: ByteRange, part: &Range<usize>) -> Option<ByteRange> {
+    Some(ByteRange {
+        start: whole.start.checked_add(u64::try_from(part.start).ok()?)?,
+        end: whole.start.checked_add(u64::try_from(part.end).ok()?)?,
+    })
+}
+
+/// The parts of a union or an intersection.
+enum TypeOperands {
+    /// `any` or `unknown`: the value has no members.
+    Open,
+    /// A part is written in a form that is not read, such as `Holder['bus']`.
+    Unclear,
+    /// Where the names of declarations stand. Primitive, function and object types are read
+    /// and name none.
+    Names(Vec<Range<usize>>),
+}
+
+/// Reads the union or intersection `text`: `Bus` and `Other` in
+/// `Bus | (Other<T> & { size: number }) | null`.
+fn type_operands(text: &str) -> TypeOperands {
+    // A comment can stand anywhere in a type.
+    if ["/*", "//"].iter().any(|comment| text.contains(comment)) {
+        return TypeOperands::Unclear;
+    }
+    let text = text.trim_end();
+    let text = text.strip_suffix(['=', ';']).unwrap_or(text);
+    let mut names = Vec::new();
+    let mut is_clear = true;
+    let mut pending = vec![(0, text, false)];
+    while let Some((start, text, is_joined)) = pending.pop() {
+        let parts = match type_parts(text) {
+            TypeParts::Function => continue,
+            TypeParts::Conditional => {
+                is_clear = false;
+                continue;
+            }
+            TypeParts::Operands(parts) => parts,
+        };
+        for (at, operand, is_intersected) in parts {
+            let start = start + at;
+            // `Bus & unknown` is `Bus`, and `Bus | unknown` is `unknown`.
+            let is_joined = is_joined || is_intersected;
+            let inner = operand.strip_prefix('(');
+            if let Some(inner) = inner.and_then(|inner| inner.strip_suffix(')')) {
+                pending.push((start + 1, inner, is_joined));
+                continue;
+            }
+            match EcmaScriptPredefinedType::parse(operand) {
+                Some(EcmaScriptPredefinedType::Any) => return TypeOperands::Open,
+                Some(EcmaScriptPredefinedType::Unknown) if !is_joined => {
+                    return TypeOperands::Open;
+                }
+                Some(_) => continue,
+                None => {}
+            }
+            if operand.is_empty() || is_string_literal(operand) || is_object_type(operand) {
+                continue;
+            }
+            match type_name(operand) {
+                Some(name) => names.push(start..start + name.len()),
+                None => is_clear = false,
+            }
+        }
+    }
+    if is_clear {
+        TypeOperands::Names(names)
+    } else {
+        TypeOperands::Unclear
+    }
+}
+
+/// How a written type is put together.
+enum TypeParts<'text> {
+    Function,
+    Conditional,
+    /// The parts between `|` and `&`, each with its start and whether an `&` stands beside it.
+    Operands(Vec<(usize, &'text str, bool)>),
+}
+
+/// Splits the written type `text` at the signs outside brackets.
+fn type_parts(text: &str) -> TypeParts<'_> {
+    let mut parts = Vec::new();
+    let mut depth = 0_usize;
+    let mut start = 0;
+    let mut previous = ' ';
+    let mut is_function = false;
+    let mut is_intersected = false;
+    for (at, character) in text.char_indices() {
+        match character {
+            '>' if previous == '=' => is_function |= depth == 0,
+            '(' | '[' | '{' | '<' => depth += 1,
+            ')' | ']' | '}' | '>' => depth = depth.saturating_sub(1),
+            '?' | ':' if depth == 0 => return TypeParts::Conditional,
+            '|' | '&' if depth == 0 => {
+                parts.push((start, &text[start..at], is_intersected || character == '&'));
+                is_intersected = character == '&';
+                start = at + 1;
+            }
+            _ => {}
+        }
+        previous = character;
+    }
+    if is_function {
+        return TypeParts::Function;
+    }
+    parts.push((start, &text[start..], is_intersected));
+    for (start, part, _) in &mut parts {
+        let trimmed = part.trim_start();
+        *start += part.len() - trimmed.len();
+        *part = trimmed.trim_end();
+    }
+    TypeParts::Operands(parts)
+}
+
+/// Whether `operand` is one string, as in `'none' | Bus`.
+fn is_string_literal(operand: &str) -> bool {
+    ['\'', '"'].iter().any(|&quote| {
+        operand
+            .strip_prefix(quote)
+            .and_then(|rest| rest.strip_suffix(quote))
+            .is_some_and(|text| !text.contains(quote))
+    })
+}
+
+/// Whether `operand` states its members itself. `{ [K in keyof Bus]: Bus[K] }` takes them from
+/// another type.
+fn is_object_type(operand: &str) -> bool {
+    let is_mapped = operand.split_once('[').is_some_and(|(_, key)| {
+        key.split_whitespace()
+            .nth(1)
+            .is_some_and(|word| EcmaScriptKeyword::In.matches(word))
+    });
+    operand.starts_with('{') && operand.ends_with('}') && !is_mapped
+}
+
+/// The name of a declaration that `operand` consists of, without its type arguments.
+fn type_name(operand: &str) -> Option<&str> {
+    let is_name = |letter: char| letter.is_alphanumeric() || "_$.".contains(letter);
+    let length = operand
+        .find(|letter: char| !is_name(letter))
+        .unwrap_or(operand.len());
+    let (name, arguments) = operand.split_at(length);
+    let is_whole =
+        arguments.is_empty() || arguments.trim_start().starts_with('<') && arguments.ends_with('>');
+    (!name.is_empty() && is_whole).then_some(name)
 }
 
 /// Whether `symbol` is a variable or function that code declares. It has the qualified name
@@ -1026,6 +1392,40 @@ impl<'source> File<'source> {
             })
     }
 
+    /// The type written for the field that `owner` declares or that it writes through `this`,
+    /// up to the value or the end of the field: `Bus | Other = ` in
+    /// `bus?: Bus | Other = new Bus()`. `value` is the value of `owner`.
+    fn javascript_field_type(
+        &self,
+        owner: &rift_syntax::SyntaxSymbol,
+        value: ByteRange,
+    ) -> Option<ByteRange> {
+        let is_write =
+            owner.syntax_element_kind == Some(EcmaScriptNodeKind::AssignmentExpression.as_str());
+        let (name, end) = if is_write {
+            // The declaration of the field stands apart from the write that gives its value.
+            let is_static = owner.kinds.contains(&SymbolKind::Static);
+            let field = self.named(&owner.qualified_name).find(|field| {
+                field.kinds.contains(&SymbolKind::Static) == is_static
+                    && field
+                        .name_range
+                        .is_some_and(|name| self.facts.valueless_field(name))
+            })?;
+            (field.name_range?, field.item_range.end)
+        } else {
+            (owner.name_range?, value.start)
+        };
+        let behind = self.text(ByteRange {
+            start: name.end,
+            end,
+        })?;
+        let behind = behind.trim_start();
+        let behind = behind.strip_prefix(['?', '!']).unwrap_or(behind);
+        let written = behind.trim_start().strip_prefix(':')?;
+        let start = end.checked_sub(u64::try_from(written.len()).ok()?)?;
+        Some(ByteRange { start, end })
+    }
+
     /// Whether the variable `name` has the type of its value: no type is written for it, not
     /// even one that names no declaration, as in `const next: any = first`.
     pub(super) fn takes_type_of(&self, name: ByteRange, value: ByteRange) -> bool {
@@ -1050,6 +1450,23 @@ impl<'source> File<'source> {
             .body_range
             .and_then(|range| self.text(range))
             .is_some_and(|value| value.starts_with('{'))
+    }
+
+    /// Repeated members of an asserted literal are resolved in the literal itself.
+    pub(super) fn asserted_literal_member(
+        &self,
+        name: ByteRange,
+        member: &str,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let owner = self.target_at(name)?;
+        let value = Index::javascript_alias_initializer(owner)?;
+        if self.javascript_values().get(&value)?.kind != rift_syntax::StaticValueKind::Assertion
+            || !self.takes_type_of(name, value)
+        {
+            return None;
+        }
+        self.javascript_repeated_member(owner.symbol, member, work)
     }
 
     /// The member `member` of the object literal that `owner` holds, when several declarations

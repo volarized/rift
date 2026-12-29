@@ -103,6 +103,7 @@ text_enum! {
         Namespace => "namespace",
         Never => "never",
         In => "in",
+        Of => "of",
         Out => "out",
         Extends => "extends",
         Import => "import",
@@ -120,6 +121,26 @@ text_enum! {
         Private => "private",
         Protected => "protected",
         As => "as",
+    }
+}
+
+text_enum! {
+    /// TypeScript types that stand for themselves and name no declaration.
+    EcmaScriptPredefinedType, ecmascript_predefined_types_round_trip {
+        Any => "any",
+        Unknown => "unknown",
+        Never => "never",
+        Object => "object",
+        String => "string",
+        Number => "number",
+        Bigint => "bigint",
+        Boolean => "boolean",
+        Symbol => "symbol",
+        Void => "void",
+        Undefined => "undefined",
+        Null => "null",
+        True => "true",
+        False => "false",
     }
 }
 
@@ -155,6 +176,8 @@ text_enum! {
         FunctionType => "Function",
         ArrayType => "Array",
         Promise => "Promise",
+        Then => "then",
+        MapType => "Map",
         Error => "Error",
         ReadonlyArray => "ReadonlyArray",
         Partial => "Partial",
@@ -393,6 +416,7 @@ text_enum! {
         VoidZero => "void 0",
         Zero => "0",
         Star => "*",
+        Dot => ".",
         Spread => "...",
         Arrow => "=>",
         ArraySuffix => "[]",
@@ -400,5 +424,7 @@ text_enum! {
         BlockCommentClose => "*/",
         Equals => "=",
         QuestionMark => "?",
+        Coalesce => "??",
+        Or => "||",
     }
 }

@@ -442,35 +442,135 @@ fn an_edited_return_runs_only_the_readers_of_its_result_again() {
     const MADE: &str = "export class One { go() {} }\nexport class Two { go() {} }\n\
         export function make() { return new One(); }\n\
         export function other() { return new One(); }\n";
-    let before = parse_sources(&[
-        ("made.ts", MADE),
+    for asynchronous in [false, true] {
+        let made = if asynchronous {
+            MADE.replace("function make", "async function make")
+        } else {
+            MADE.to_owned()
+        };
+        let reader = if asynchronous {
+            "import { make } from './made'; export async function reads() { (await make()).go(); }"
+        } else {
+            "import { make } from './made'; export function reads() { make().go(); }"
+        };
+        let before = parse_sources(&[
+            ("made.ts", made.as_str()),
+            ("reads.ts", reader),
+            (
+                "calls.ts",
+                "import { make } from './made';\nexport function calls() { make(); }\n",
+            ),
+            (
+                "beside.ts",
+                "import { other } from './made';\n\
+                 export function beside() { other().go(); }\n",
+            ),
+        ]);
+        let edited = made.replacen("new One()", "new Two()", 1);
+        let mut after = before.clone();
+        after[0] = parse_sources(&[("made.ts", edited.as_str())]).remove(0);
+        let (graph, first) = publish("typescript", &before, None);
+        let held = first.replay.as_deref().expect("a retained replay");
+        let (_, mut next) = publish("typescript", &after, Some((&graph, held)));
+        let replay = next.replay.take().expect("a retained replay");
+        let kept = ["reads.ts", "calls.ts", "beside.ts"].map(|path| {
+            assert!(held.holds_primary(path), "{path}");
+            replay.holds_same_primary(held, path)
+        });
+        assert_eq!(kept, [false, true, true]);
+        let apart = resolve_apart("typescript", &after);
+        assert_eq!(format!("{next:?}"), format!("{apart:?}"));
+    }
+}
+
+#[test]
+fn a_promise_beside_an_async_function_runs_the_readers_of_its_result_again() {
+    const OWNER: &str = "export class K { go() {} }
+        export async function make() { return new K(); }
+        export function apart() {}
+";
+    let gives_member = |result: &StaticResolution| {
+        let mut rows = result.occurrences.iter();
+        rows.any(|row| row.role == ReferenceRole::Call && names(row, "owner.ts", "go"))
+    };
+    for declared in [
+        "interface Promise<T> {}
+",
+        "import { Promise } from './own';
+",
+    ] {
+        let with = format!("{OWNER}{declared}");
+        for (old, new) in [(OWNER, with.as_str()), (with.as_str(), OWNER)] {
+            let before = parse_sources(&[
+                ("owner.ts", old),
+                (
+                    "own.ts",
+                    "export class Promise<T> {}
+",
+                ),
+                (
+                    "awaits.ts",
+                    "import { make } from './owner';
+                    export async function awaits() { (await make()).go(); }
+",
+                ),
+                (
+                    "calls.ts",
+                    "import { apart } from './owner';
+                    export function calls() { apart(); }
+",
+                ),
+            ]);
+            let mut after = before.clone();
+            after[0] = parse_sources(&[("owner.ts", new)]).remove(0);
+            let (graph, first) = publish("typescript", &before, None);
+            assert_eq!(gives_member(&first), old == OWNER, "{old}");
+            let held = first.replay.as_deref().expect("a retained replay");
+            let (_, mut next) = publish("typescript", &after, Some((&graph, held)));
+            let replay = next.replay.take().expect("a retained replay");
+            assert_eq!(gives_member(&next), new == OWNER, "{old} to {new}");
+            let kept = ["awaits.ts", "calls.ts"].map(|path| replay.holds_same_primary(held, path));
+            assert_eq!(kept, [false, true], "{old} to {new}");
+            let cold = resolve_apart("typescript", &after);
+            assert_eq!(format!("{next:?}"), format!("{cold:?}"));
+        }
+    }
+}
+
+#[test]
+fn a_changed_shared_constant_runs_only_its_importers_again() {
+    const OWNER: &str = "export class One { go() {} } export class Two { go() {} }
+        export const shared = new One();";
+    let mut sources = vec![
+        ("owner.ts".to_owned(), OWNER.to_owned()),
         (
-            "reads.ts",
-            "import { make } from './made';\n\
-             export function reads() { make().go(); }\n",
+            "apart.ts".to_owned(),
+            "export function apart() {}".to_owned(),
         ),
-        (
-            "calls.ts",
-            "import { make } from './made';\nexport function calls() { make(); }\n",
-        ),
-        (
-            "beside.ts",
-            "import { other } from './made';\n\
-             export function beside() { other().go(); }\n",
-        ),
-    ]);
-    let edited = MADE.replacen("new One()", "new Two()", 1);
+    ];
+    for index in 0..8 {
+        sources.push((
+            format!("reader{index}.ts"),
+            "import { shared } from './owner'; export function run() { shared.go(); }".to_owned(),
+        ));
+    }
+    let borrowed: Vec<_> = sources
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let before = parse_sources(&borrowed);
+    let edited = OWNER.replace("new One()", "new Two()");
     let mut after = before.clone();
-    after[0] = parse_sources(&[("made.ts", edited.as_str())]).remove(0);
+    after[0] = parse_sources(&[("owner.ts", edited.as_str())]).remove(0);
     let (graph, first) = publish("typescript", &before, None);
     let held = first.replay.as_deref().expect("a retained replay");
     let (_, mut next) = publish("typescript", &after, Some((&graph, held)));
     let replay = next.replay.take().expect("a retained replay");
-    let kept = ["reads.ts", "calls.ts", "beside.ts"].map(|path| {
-        assert!(held.holds_primary(path), "{path}");
-        replay.holds_same_primary(held, path)
-    });
-    assert_eq!(kept, [false, true, true]);
-    let apart = resolve_apart("typescript", &after);
-    assert_eq!(format!("{next:?}"), format!("{apart:?}"));
+    let readers = (0..8)
+        .filter(|index| !replay.holds_same_primary(held, &format!("reader{index}.ts")))
+        .count();
+    assert_eq!(readers, 8);
+    assert!(replay.holds_same_primary(held, "apart.ts"));
+    let cold = resolve_apart("typescript", &after);
+    assert_eq!(format!("{next:?}"), format!("{cold:?}"));
 }

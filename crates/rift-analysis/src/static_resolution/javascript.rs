@@ -767,9 +767,11 @@ impl<'source> Index<'source> {
         if let Some(member) = file.members.get(&range) {
             let member = (*member)?;
             let name = file.text(member.member?)?;
-            if role != rift_core::ReferenceRole::Type && file.callbacks.is_call(member.receiver) {
-                let owner = self.javascript_call_result(file, member.receiver, work)?;
-                return self.javascript_class_member(owner, name, MemberMode::Instance, role, work);
+            if role != ReferenceRole::Type {
+                let chain = file.javascript_member_chain(range, work)?;
+                if !chain.plain || file.javascript_holds_value(chain.root) {
+                    return self.javascript_chained_member(file, &chain, role, work);
+                }
             }
             if !file.members.contains_key(&member.receiver) {
                 return self.javascript_named_member(
@@ -795,6 +797,44 @@ impl<'source> Index<'source> {
         }
         let binding = js_binding(file, &self.javascript, name, range.start, role, work)?;
         self.javascript_binding_target(file, binding, role, work)
+    }
+
+    /// The member at the end of a chain that starts with a value, or that is not written as
+    /// names with dots between them. The names behind a class are looked up together, so a
+    /// field on the way keeps the rules for its writes.
+    fn javascript_chained_member(
+        &self,
+        file: &File<'source>,
+        chain: &MemberChain<'source>,
+        role: ReferenceRole,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        // A quoted key with a dot is one member, which a joined name cannot state.
+        if chain.names.len() > 1 && chain.names.iter().any(|name| name.contains('.')) {
+            return None;
+        }
+        let names = chain.names.join(".");
+        let member = chain.names.first().copied();
+        if file.javascript_holds_value(chain.root) {
+            let owner = self.javascript_value_class(file, chain.root, member, work)?;
+            return self.javascript_class_member(owner, &names, MemberMode::Instance, role, work);
+        }
+        let root = file.text(chain.root)?.trim();
+        let position = chain.root.start;
+        if EcmaScriptKeyword::This.matches(root) || EcmaScriptKeyword::Super.matches(root) {
+            return self.javascript_receiver_member(file, position, root, &names, role, work);
+        }
+        let (&first, rest) = chain.names.split_first()?;
+        if !rest.is_empty()
+            && let Some(owner) = self.javascript_value_class(file, chain.root, member, work)
+        {
+            return self.javascript_class_member(owner, &names, MemberMode::Instance, role, work);
+        }
+        let owner = self.javascript_named_member(file, root, first, position, role, work)?;
+        if rest.is_empty() {
+            return Some(owner);
+        }
+        self.javascript_object_member(owner, &rest.join("."), role, work)
     }
 
     fn javascript_named_member(
@@ -879,34 +919,12 @@ impl<'source> Index<'source> {
         {
             return self.javascript_super_constructor(file, call.range.start, work);
         }
-        let target = match call.callee {
-            StaticCallee::Member { receiver, member } if file.callbacks.is_call(receiver) => {
-                let owner = self.javascript_call_result(file, receiver, work)?;
-                self.javascript_class_member(
-                    owner,
-                    file.text(member)?,
-                    MemberMode::Instance,
-                    rift_core::ReferenceRole::Call,
-                    work,
-                )?
-            }
-            StaticCallee::Member { receiver, member } if !file.text(receiver)?.contains('.') => {
-                self.javascript_named_member(
-                    file,
-                    file.text(receiver)?,
-                    file.text(member)?,
-                    call.range.start,
-                    rift_core::ReferenceRole::Call,
-                    work,
-                )?
-            }
-            _ => self.javascript_target(
-                file,
-                call.callee_range,
-                rift_core::ReferenceRole::Call,
-                work,
-            )?,
-        };
+        let target = self.javascript_target(
+            file,
+            call.callee_range,
+            rift_core::ReferenceRole::Call,
+            work,
+        )?;
         if call.callee == StaticCallee::Constructor {
             return (EcmaScriptSymbolKind::Class.matches(target.symbol.kind)
                 || target
@@ -1017,13 +1035,24 @@ impl<'source> Index<'source> {
             ReferenceRole::Call,
             work,
         )?;
-        if binding.kind != StaticBindingKind::Local || file.javascript_binding_reassigned(binding) {
+        if file.javascript_binding_reassigned(binding) {
             return None;
         }
-        file.target_at(binding.name)
+        match binding.kind {
+            StaticBindingKind::Local => file.target_at(binding.name),
+            StaticBindingKind::JavaScriptImport { .. } => {
+                let target =
+                    self.javascript_binding_target(file, binding, ReferenceRole::Call, work)?;
+                (target.symbol.syntax_element_kind
+                    == Some(EcmaScriptNodeKind::FunctionDeclaration.as_str())
+                    && target.symbol.body_range.is_some())
+                .then_some(target)
+            }
+            _ => None,
+        }
     }
 
-    fn javascript_alias_initializer(target: Target<'source>) -> Option<ByteRange> {
+    pub(super) fn javascript_alias_initializer(target: Target<'source>) -> Option<ByteRange> {
         (EcmaScriptSymbolKind::Variable.matches(target.symbol.kind)
             && target.symbol.syntax_element_kind
                 == Some(EcmaScriptNodeKind::VariableDeclarator.as_str()))
@@ -1482,6 +1511,11 @@ impl<'source> Index<'source> {
         role: rift_core::ReferenceRole,
         work: &mut Work,
     ) -> Option<Target<'source>> {
+        if role != ReferenceRole::Type
+            && let Some(written) = file.asserted_literal_member(binding.name, member, work)
+        {
+            return Some(written);
+        }
         if role != rift_core::ReferenceRole::Type
             && let Some(&Some(annotation)) = file.declared_types.get(&binding.name)
         {
@@ -1514,7 +1548,7 @@ impl<'source> Index<'source> {
         {
             return Some(target);
         }
-        match binding.kind {
+        let written = match binding.kind {
             StaticBindingKind::JavaScriptEdgeNamespace { module } => self.javascript_export(
                 file,
                 file.text(module)?,
@@ -1577,7 +1611,29 @@ impl<'source> Index<'source> {
                     })
             }
             _ => None,
+        };
+        // The class of the value answers where nothing written for the variable does.
+        written.or_else(|| self.javascript_value_member(file, binding, member, role, work))
+    }
+
+    /// The member of the class of the value that `binding` holds.
+    fn javascript_value_member(
+        &self,
+        file: &File<'source>,
+        binding: &StaticBinding,
+        member: &str,
+        role: ReferenceRole,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let holds_value = matches!(
+            binding.kind,
+            StaticBindingKind::Local | StaticBindingKind::Shadow
+        );
+        if role == ReferenceRole::Type || !holds_value {
+            return None;
         }
+        let owner = self.javascript_value_class(file, binding.name, Some(member), work)?;
+        self.javascript_class_member(owner, member, MemberMode::Instance, role, work)
     }
 
     /// The member of the value that the variable `binding` takes from another name, as in
@@ -2097,7 +2153,7 @@ impl File<'_> {
 impl File<'_> {
     /// Whether an assignment gives the member `member` of the object `binding` holds another
     /// value. A write through another variable of the same name counts too.
-    fn javascript_member_written(&self, binding: &StaticBinding, member: &str) -> bool {
+    pub(super) fn javascript_member_written(&self, binding: &StaticBinding, member: &str) -> bool {
         self.text(binding.name)
             .is_none_or(|name| self.assignments.members.contains(&(name, member)))
     }
@@ -2108,6 +2164,66 @@ impl File<'_> {
         self.text(binding.name)
             .and_then(|name| self.assignments.name_writes.get(name))
             .is_some_and(|writes| writes.iter().any(|&start| binding.scope.contains(start)))
+    }
+}
+
+/// The members read one after the other from one start, as in `start.first?.second`.
+struct MemberChain<'source> {
+    root: ByteRange,
+    names: Vec<&'source str>,
+    /// Whether the chain is written as names with dots between them and nothing else.
+    plain: bool,
+}
+
+impl<'source> File<'source> {
+    /// Whether the expression at `range` gives a value of its own: a call, or a form that
+    /// selects a value.
+    fn javascript_holds_value(&self, range: ByteRange) -> bool {
+        self.callbacks.is_call(range) || self.javascript_values().contains_key(&range)
+    }
+
+    /// The chain of the member expression at `range`; `None` when a key is computed.
+    /// Parentheses and non-null assertions on the way keep the value they hold.
+    fn javascript_member_chain(
+        &self,
+        range: ByteRange,
+        work: &mut Work,
+    ) -> Option<MemberChain<'source>> {
+        use rift_syntax::{EcmaScriptToken, StaticValueKind};
+        let mut names = Vec::new();
+        let mut plain = true;
+        let mut root = range;
+        // Each step descends within the admitted syntax depth.
+        loop {
+            work.charge();
+            if let Some(value) = self.javascript_values().get(&root) {
+                if !matches!(
+                    value.kind,
+                    StaticValueKind::Parenthesized | StaticValueKind::NonNull
+                ) {
+                    break;
+                }
+                plain = false;
+                root = value.value;
+                continue;
+            }
+            let Some(member) = self.members.get(&root) else {
+                break;
+            };
+            let member = (*member)?;
+            let name = member.member?;
+            let between = ByteRange {
+                start: member.receiver.end,
+                end: name.start,
+            };
+            plain &= self
+                .text(between)
+                .is_some_and(|text| EcmaScriptToken::Dot.matches(text.trim()));
+            names.push(self.text(name)?);
+            root = member.receiver;
+        }
+        names.reverse();
+        Some(MemberChain { root, names, plain })
     }
 }
 

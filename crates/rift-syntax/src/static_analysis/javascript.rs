@@ -517,6 +517,10 @@ impl Kinds {
         self.record_skippable(visited, facts)?;
         self.record_reference(visited, source, facts)?;
         self.record_member(syntax_element, source, facts)?;
+        self.record_value(syntax_element, source, facts)?;
+        self.record_promise(syntax_element, source, facts)?;
+        self.record_pattern_values(syntax_element, source, facts)?;
+        self.record_element_value(syntax_element, source, facts)?;
         self.record_declared_type(syntax_element, source, facts)?;
         self.record_member_type_shape(syntax_element, source, facts)?;
         self.record_type_signature(syntax_element, facts)?;
@@ -789,7 +793,7 @@ impl Kinds {
     }
 
     /// Whether something else than its `return` values decides what a call of the function
-    /// gives: a written result type, `async`, a generator, or an accessor, whose value is
+    /// gives: a written result type, a generator, or an accessor, whose value is
     /// read and not called.
     fn states_its_result(&self, function: Node<'_>) -> bool {
         let is_annotated = self
@@ -800,7 +804,6 @@ impl Kinds {
         is_annotated
             || function.children(&mut cursor).any(|child| {
                 [
-                    EcmaScriptKeyword::Async.as_str(),
                     EcmaScriptKeyword::Get.as_str(),
                     EcmaScriptToken::Star.as_str(),
                 ]
@@ -1249,6 +1252,278 @@ impl Kinds {
                     | EcmaScriptWellKnownName::Filename
             )
         )
+    }
+
+    fn record_element_value(
+        &self,
+        element: Node<'_>,
+        source: &str,
+        facts: &mut StaticFactsParts,
+    ) -> Result<(), RiftError> {
+        use super::{StaticValue, StaticValueKind as Form};
+        let mut selected = None;
+        if element.kind_id() == self.for_in {
+            let mut cursor = element.walk();
+            if element
+                .children(&mut cursor)
+                .any(|child| EcmaScriptKeyword::Of.matches(child.kind()))
+            {
+                selected = element
+                    .child_by_field_id(self.left)
+                    .filter(|left| left.kind_id() == self.identifier)
+                    .zip(element.child_by_field_id(self.right))
+                    .map(|(name, value)| (name, value, Form::ForOf));
+            }
+        } else if element.kind_id() == self.subscript {
+            let numeric = element
+                .child_by_field_id(self.index)
+                .and_then(|index| text(index, source))
+                .is_some_and(|text| {
+                    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+                });
+            if numeric {
+                selected = element
+                    .child_by_field_id(self.object)
+                    .map(|value| (element, value, Form::Index));
+            }
+        } else if self.generic == Some(element.kind_id()) {
+            let name = element.child_by_field_id(self.name);
+            if name.and_then(|name| text(name, source))
+                == Some(EcmaScriptWellKnownName::MapType.as_str())
+                && let Some(shapes) = &self.type_shapes
+            {
+                let mut cursor = element.walk();
+                let args = element
+                    .named_children(&mut cursor)
+                    .find(|child| child.kind_id() == shapes.array[2]);
+                if let Some(args) = args.filter(|args| args.named_child_count() == 2) {
+                    selected = name
+                        .zip(args.named_child(1))
+                        .map(|(name, value)| (name, value, Form::MapValue));
+                }
+            }
+        }
+        if let Some((name, value, kind)) = selected {
+            facts.values.push(StaticValue {
+                range: byte_range(name)?,
+                value: byte_range(value)?,
+                alternative: None,
+                kind,
+            });
+        }
+        if self.generic == Some(element.kind_id())
+            && let Some(name) = element.child_by_field_id(self.name)
+            && matches!(
+                text(name, source).and_then(EcmaScriptWellKnownName::parse),
+                Some(EcmaScriptWellKnownName::ArrayType | EcmaScriptWellKnownName::ReadonlyArray)
+            )
+            && let Some(value) = self.element_type(element, source)
+        {
+            facts.values.push(StaticValue {
+                range: byte_range(value)?,
+                value: byte_range(value)?,
+                alternative: Some(byte_range(name)?),
+                kind: Form::ArrayElement,
+            });
+        }
+        Ok(())
+    }
+
+    fn record_pattern_values(
+        &self,
+        element: Node<'_>,
+        source: &str,
+        facts: &mut StaticFactsParts,
+    ) -> Result<(), RiftError> {
+        use super::{StaticValue, StaticValueKind as Form};
+        if element.kind_id() != self.variable
+            && !self.parameter_wrappers.contains(&element.kind_id())
+        {
+            return Ok(());
+        }
+        let pattern = element.child_by_field_id(self.name).or_else(|| {
+            self.pattern
+                .and_then(|field| element.child_by_field_id(field))
+        });
+        let Some(pattern) = pattern.filter(|pattern| pattern.kind_id() == self.patterns[0]) else {
+            return Ok(());
+        };
+        let annotation = self
+            .type_field
+            .and_then(|field| element.child_by_field_id(field))
+            .and_then(|annotation| annotation.named_child(0));
+        let value = annotation.or_else(|| element.child_by_field_id(self.value));
+        let Some(value) = value.filter(|value| !value.has_error() && value.kind_id() != self.call)
+        else {
+            return Ok(());
+        };
+        let inline = self
+            .type_shapes
+            .as_ref()
+            .is_some_and(|shapes| value.kind_id() == shapes.signature_holders[1]);
+        let mut types = BTreeMap::new();
+        if inline {
+            let mut cursor = value.walk();
+            for member in value.named_children(&mut cursor) {
+                let written = self
+                    .type_field
+                    .and_then(|field| member.child_by_field_id(field))
+                    .and_then(|annotation| annotation.named_child(0));
+                if let Some((key, written)) = member.child_by_field_id(self.name).zip(written) {
+                    types.insert(text(key, source), written);
+                }
+            }
+        }
+        let mut cursor = pattern.walk();
+        for entry in pattern.named_children(&mut cursor) {
+            let (name, key) = if entry.kind_id() == self.shorthand_pattern {
+                (Some(entry), Some(entry))
+            } else if entry.kind_id() == self.pair_pattern {
+                (
+                    entry.child_by_field_id(self.value),
+                    entry.child_by_field_name("key"),
+                )
+            } else {
+                (None, None)
+            };
+            let Some((name, key)) = name
+                .filter(|name| [self.identifier, self.shorthand_pattern].contains(&name.kind_id()))
+                .zip(key.filter(|key| {
+                    [self.property_identifier, self.shorthand_pattern].contains(&key.kind_id())
+                }))
+            else {
+                continue;
+            };
+            let (value, kind) = if inline {
+                let Some(written) = types.get(&text(key, source)) else {
+                    continue;
+                };
+                (*written, Form::DestructuredInline)
+            } else if annotation.is_some() {
+                (value, Form::DestructuredType)
+            } else {
+                (value, Form::DestructuredValue)
+            };
+            facts.values.push(StaticValue {
+                range: byte_range(name)?,
+                value: byte_range(value)?,
+                alternative: Some(byte_range(key)?),
+                kind,
+            });
+        }
+        Ok(())
+    }
+
+    fn record_promise(
+        &self,
+        element: Node<'_>,
+        source: &str,
+        facts: &mut StaticFactsParts,
+    ) -> Result<(), RiftError> {
+        use super::{StaticValue, StaticValueKind};
+        if self.generic == Some(element.kind_id()) {
+            let name = element.child_by_field_id(self.name);
+            if name.and_then(|name| text(name, source))
+                == Some(EcmaScriptWellKnownName::Promise.as_str())
+                && let Some(shapes) = &self.type_shapes
+            {
+                let mut cursor = element.walk();
+                let arguments = element
+                    .named_children(&mut cursor)
+                    .find(|child| child.kind_id() == shapes.array[2]);
+                if let Some(arguments) = arguments.filter(|args| args.named_child_count() == 1)
+                    && let Some(value) = arguments.named_child(0)
+                    && let Some(name) = name
+                {
+                    facts.values.push(StaticValue {
+                        range: byte_range(name)?,
+                        value: byte_range(value)?,
+                        alternative: None,
+                        kind: StaticValueKind::Promise,
+                    });
+                }
+            }
+        }
+        if self.function_scopes.contains(&element.kind_id()) {
+            let mut cursor = element.walk();
+            if element
+                .children(&mut cursor)
+                .any(|child| EcmaScriptKeyword::Async.matches(child.kind()))
+                && let Some(owner) = self.function_owner(element)?
+            {
+                facts.values.push(StaticValue {
+                    range: owner,
+                    value: owner,
+                    alternative: None,
+                    kind: StaticValueKind::Async,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn record_value(
+        &self,
+        element: Node<'_>,
+        source: &str,
+        facts: &mut StaticFactsParts,
+    ) -> Result<(), RiftError> {
+        use super::{StaticValue, StaticValueKind as Form};
+        if element.has_error() {
+            return Ok(());
+        }
+        let kind = match EcmaScriptNodeKind::parse(element.kind()) {
+            Some(EcmaScriptNodeKind::ParenthesizedExpression) => Form::Parenthesized,
+            Some(EcmaScriptNodeKind::NonNullExpression) => Form::NonNull,
+            Some(EcmaScriptNodeKind::AwaitExpression) => Form::Await,
+            Some(EcmaScriptNodeKind::AsExpression | EcmaScriptNodeKind::TypeAssertion) => {
+                Form::Assertion
+            }
+            Some(EcmaScriptNodeKind::SatisfiesExpression) => Form::Satisfies,
+            Some(EcmaScriptNodeKind::TernaryExpression) => Form::Conditional,
+            Some(EcmaScriptNodeKind::BinaryExpression) => {
+                match element
+                    .child_by_field_name("operator")
+                    .and_then(|operator| text(operator, source))
+                    .and_then(EcmaScriptToken::parse)
+                {
+                    Some(EcmaScriptToken::Coalesce) => Form::Coalesce,
+                    Some(EcmaScriptToken::Or) => Form::Or,
+                    _ => return Ok(()),
+                }
+            }
+            _ => return Ok(()),
+        };
+        let (value, alternative) = match kind {
+            Form::Assertion => {
+                let written = if EcmaScriptNodeKind::TypeAssertion.matches(element.kind()) {
+                    element
+                        .named_child(0)
+                        .and_then(|arguments| arguments.named_child(0))
+                } else {
+                    element.named_child(1)
+                };
+                (written, None)
+            }
+            Form::Conditional => (
+                element.child_by_field_name("consequence"),
+                element.child_by_field_name("alternative"),
+            ),
+            Form::Coalesce | Form::Or => (
+                element.child_by_field_id(self.left),
+                element.child_by_field_id(self.right),
+            ),
+            _ => (element.named_child(0), None),
+        };
+        if let Some(value) = value {
+            facts.values.push(StaticValue {
+                range: byte_range(element)?,
+                value: byte_range(value)?,
+                alternative: alternative.map(byte_range).transpose()?,
+                kind,
+            });
+        }
+        Ok(())
     }
 
     fn record_member(
@@ -1990,9 +2265,7 @@ impl Kinds {
         // or the constructed class names their members.
         let receiver = syntax_element
             .child_by_field_id(self.object)
-            .filter(|receiver| {
-                self.receiver(*receiver) || [self.call, self.new].contains(&receiver.kind_id())
-            });
+            .filter(|receiver| !receiver.is_missing());
         let member = syntax_element
             .child_by_field_id(self.property)
             .filter(|member| {

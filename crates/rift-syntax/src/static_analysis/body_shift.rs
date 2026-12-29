@@ -386,16 +386,27 @@ impl StaticFacts {
     /// instances of other classes, or a value where there was none.
     pub(crate) fn changed_results(&self, new: &Self, edit: BodyShift<'_>) -> Vec<ByteRange> {
         let (before, now) = (self.returns_by_function(), new.returns_by_function());
+        let (async_before, async_now) = (self.async_functions(), new.async_functions());
         let changed = before.iter().filter(|(function, values)| {
             let place = edit.place(**function);
             let Some((place, now)) = place.and_then(|place| Some((place, now.get(&place)?))) else {
                 return false;
             };
             edit.can_rebind(values)
+                || async_before.contains(*function) != async_now.contains(&place)
                 || self.given_result(**function, values, edit.old)
                     != new.given_result(place, now, edit.new)
         });
         changed.map(|(function, _)| *function).collect()
+    }
+
+    /// The names of the async functions, whose results are read through an await expression.
+    fn async_functions(&self) -> BTreeSet<ByteRange> {
+        let values = self.values().iter();
+        values
+            .filter(|value| value.kind == super::StaticValueKind::Async)
+            .map(|value| value.range)
+            .collect()
     }
 
     fn returns_by_function(&self) -> BTreeMap<ByteRange, Vec<StaticReturn>> {
@@ -457,6 +468,7 @@ impl StaticFacts {
             references,
             javascript_documented_types,
             members: _,
+            values: _,
             member_aliases,
             declared_types,
             type_signatures,

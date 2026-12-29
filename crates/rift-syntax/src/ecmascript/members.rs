@@ -146,7 +146,12 @@ impl<'source> Bindings<'source> {
             }
             if let Some(binding) = self.scopes.get(&(extract::byte_range(scope).ok()?, name)) {
                 let binding = (*binding)?;
-                if binding.kind != StaticBindingKind::Local {
+                if !matches!(
+                    binding.kind,
+                    StaticBindingKind::Local
+                        | StaticBindingKind::JavaScriptInstance { .. }
+                        | StaticBindingKind::JavaScriptConstInstance { .. }
+                ) {
                     return None;
                 }
                 let owner = self.symbols.get(&binding.name).copied().flatten()?;

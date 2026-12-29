@@ -108,7 +108,7 @@ pub(crate) use property_selectors::{check as checked_property_selectors, closed_
 pub use text::{
     EcmaScriptDirective, EcmaScriptDocTag, EcmaScriptExtension, EcmaScriptKeyword,
     EcmaScriptModuleOption, EcmaScriptNodeKind, EcmaScriptPackageCondition,
-    EcmaScriptSyntheticKind, EcmaScriptToken, EcmaScriptWellKnownName,
+    EcmaScriptPredefinedType, EcmaScriptSyntheticKind, EcmaScriptToken, EcmaScriptWellKnownName,
 };
 pub(crate) use wrapped_parameters::arrow_body_with_wrapped_parameters;
 

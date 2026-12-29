@@ -633,7 +633,10 @@ impl<'source> Exports<'_, 'source> {
             return self.required_member(file, binding, member, work);
         }
         match binding.kind {
-            StaticBindingKind::Local | StaticBindingKind::JavaScriptClassValue { .. } => {
+            StaticBindingKind::Local
+            | StaticBindingKind::JavaScriptClassValue { .. }
+            | StaticBindingKind::JavaScriptInstance { .. }
+            | StaticBindingKind::JavaScriptConstInstance { .. } => {
                 Some(Export::Declaration(binding.name))
             }
             StaticBindingKind::JavaScriptImport { module, export } => Some(Export::Reexport {
@@ -2129,6 +2132,26 @@ impl<'source> File<'source> {
             let Some(member) = self.members.get(&range).copied().flatten() else {
                 continue;
             };
+            let mut member = *member;
+            while let Some(value) = self
+                .javascript_values()
+                .get(&member.receiver)
+                .filter(|value| {
+                    matches!(
+                        value.kind,
+                        rift_syntax::StaticValueKind::Parenthesized
+                            | rift_syntax::StaticValueKind::NonNull
+                    )
+                })
+            {
+                work.charge();
+                member.receiver = value.value;
+            }
+            if let Some(key) = member.member.and_then(|key| self.text(key)) {
+                let receiver = self.text(member.receiver)?;
+                self.assignments.members.insert((receiver, key));
+            }
+            let member = &member;
             self.index_javascript_object_write(member, work);
             self.index_exported_object_write(member, &mut declared, work);
             let Some((receiver, slot)) = self.javascript_export_slot(member) else {
