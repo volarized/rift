@@ -471,9 +471,9 @@ pub enum RustModulePath {
     Absent,
     /// An accepted literal path and its exact unescaped source content.
     Literal {
-        /// Validated path below the source root.
-        #[serde(with = "crate::codec::project_path")]
-        path: rift_core::ProjectPath,
+        /// The path as written, relative to the folder the compiler reads it from: see
+        /// [`Self::is_source_path`].
+        path: String,
         /// Original literal content, before the module item.
         range: ByteRange,
     },
@@ -484,6 +484,40 @@ pub enum RustModulePath {
     },
     /// Unsupported or conflicting attributes prevent an established module path.
     Unknown,
+}
+
+impl RustModulePath {
+    /// Whether a `#[path]` attribute can name a source file by `written`: a relative path
+    /// of slash-separated segments, `.` and `..` among them.
+    #[must_use]
+    pub fn is_source_path(written: &str) -> bool {
+        let named = written
+            .split('/')
+            .filter(|segment| !matches!(*segment, "." | ".."))
+            .collect::<Vec<_>>();
+        written.len() <= rift_core::constants::PROJECT_PATH_BYTES_MAX
+            && !named.is_empty()
+            && !named.contains(&"")
+            && rift_core::ProjectPath::new(named.join("/")).is_ok()
+    }
+
+    /// The project file `written` names from `folder`, with each `.` and `..` applied.
+    /// `None` for a path that leaves the project.
+    #[must_use]
+    pub fn source_file(folder: &str, written: &str) -> Option<rift_core::ProjectPath> {
+        let folder = folder.split('/').filter(|segment| !segment.is_empty());
+        let mut segments = folder.collect::<Vec<_>>();
+        for segment in written.split('/') {
+            match segment {
+                "." => {}
+                ".." => {
+                    segments.pop()?;
+                }
+                segment => segments.push(segment),
+            }
+        }
+        rift_core::ProjectPath::new(segments.join("/")).ok()
+    }
 }
 
 /// Origin of syntax facts before or after framework context applies.

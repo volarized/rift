@@ -1,18 +1,15 @@
 //! Multiple logical module owners backed by the same authored Rust source file.
 
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::identity::SymbolAddress;
-use rift_syntax::{ByteRange, RustModulePath};
 
 use super::file_rows::FileRows;
-use super::{ChildModulePath, crate_prelude, macros, module_identity, source_is_valid};
+use super::{crate_prelude, macros, module_identity};
 use crate::ModulePlacementInput;
 use crate::analyzer::module::SelectedFile;
 
 type RouteKey = (String, Vec<String>);
-type Route = (String, ByteRange, macros::Scope);
 type Inventory<'a> = BTreeMap<&'a str, &'a SelectedFile<'a>>;
 
 /// One logical module projection of a single checked physical source.
@@ -264,17 +261,10 @@ enum RouteAdded {
     Spent(usize),
     Reached(RouteKey),
     Projecting(RouteKey),
-    /// The first literal route of a module path.
-    Literal(RouteKey),
-    /// One more literal route of a module path, with what the path held before.
-    Repeated(RouteKey, Option<Route>),
-    Alternative(String, Vec<String>),
 }
 
-/// Direct literal declarations are the only supported authority for projecting a unit twice.
+/// The module paths the walks reach each file at.
 pub(super) struct Routes {
-    literals: BTreeMap<RouteKey, Option<Route>>,
-    alternatives: BTreeMap<String, BTreeSet<Vec<String>>>,
     /// Files with the module paths a walk projects them at beside their assigned one.
     projecting: BTreeSet<RouteKey>,
     /// Every module path each file is reached at by any walk.
@@ -288,8 +278,6 @@ impl Routes {
     /// Routes of walks that hold nothing.
     pub(super) fn new() -> Self {
         Self {
-            literals: BTreeMap::new(),
-            alternatives: BTreeMap::new(),
             projecting: BTreeSet::new(),
             reached: BTreeSet::new(),
             walks: BTreeMap::new(),
@@ -332,20 +320,6 @@ impl Routes {
                 RouteAdded::Projecting(key) => {
                     self.projecting.remove(&key);
                 }
-                RouteAdded::Literal(key) => {
-                    self.literals.remove(&key);
-                }
-                RouteAdded::Repeated(key, previous) => {
-                    self.literals.insert(key, previous);
-                }
-                RouteAdded::Alternative(path, namespace) => {
-                    if let Some(alternatives) = self.alternatives.get_mut(&path) {
-                        alternatives.remove(&namespace);
-                        if alternatives.is_empty() {
-                            self.alternatives.remove(&path);
-                        }
-                    }
-                }
             }
         }
         taken
@@ -355,11 +329,7 @@ impl Routes {
     #[cfg(test)]
     pub(super) fn entries(&self) -> usize {
         let held = |reach: &Reach| 1 + reach.held.values().map(BTreeSet::len).sum::<usize>();
-        self.literals.len()
-            + self.alternatives.values().map(BTreeSet::len).sum::<usize>()
-            + self.projecting.len()
-            + self.reached.len()
-            + self.walks.values().map(held).sum::<usize>()
+        self.projecting.len() + self.reached.len() + self.walks.values().map(held).sum::<usize>()
     }
 
     /// What `walk` holds.
@@ -443,155 +413,6 @@ impl Routes {
         self.projecting
             .contains(&(path.to_owned(), namespace.to_vec()))
     }
-
-    pub(super) fn record(
-        &mut self,
-        file: &SelectedFile<'_>,
-        module: &[String],
-        ordinary: &[ChildModulePath],
-        children: &[(String, Vec<String>, macros::Scope)],
-    ) {
-        if ordinary.is_empty() {
-            return;
-        }
-        let literal_items = file
-            .syntax
-            .symbols()
-            .iter()
-            .filter(|symbol| matches!(symbol.module_path, Some(RustModulePath::Literal { .. })))
-            .map(|symbol| symbol.item_range)
-            .collect::<BTreeSet<_>>();
-        for (path, name, item) in ordinary {
-            if name.len() != 1 || !literal_items.contains(item) {
-                continue;
-            }
-            let Some((_, _, scope)) = children
-                .iter()
-                .find(|(child, local, _)| child == path && local == name)
-            else {
-                continue;
-            };
-            let logical = module.iter().chain(name).cloned().collect::<Vec<_>>();
-            match self.literals.entry((path.clone(), logical)) {
-                Entry::Occupied(mut literal) => {
-                    let previous = literal.get_mut().take();
-                    self.journal
-                        .add(|| RouteAdded::Repeated(literal.key().clone(), previous));
-                }
-                Entry::Vacant(literal) => {
-                    self.journal
-                        .add(|| RouteAdded::Literal(literal.key().clone()));
-                    literal.insert(Some((file.path.as_str().to_owned(), *item, scope.clone())));
-                }
-            }
-        }
-    }
-
-    pub(super) fn record_shared(
-        &mut self,
-        path: &str,
-        previous: &[String],
-        next: &[String],
-    ) -> bool {
-        let former = (path.to_owned(), previous.to_vec());
-        let latter = (path.to_owned(), next.to_vec());
-        if self
-            .literals
-            .get(&former)
-            .and_then(Option::as_ref)
-            .is_none()
-            || self
-                .literals
-                .get(&latter)
-                .and_then(Option::as_ref)
-                .is_none()
-        {
-            return false;
-        }
-        let alternatives = self.alternatives.entry(path.to_owned()).or_default();
-        for (_, namespace) in [former, latter] {
-            if !alternatives.contains(&namespace) {
-                self.journal
-                    .add(|| RouteAdded::Alternative(path.to_owned(), namespace.clone()));
-                alternatives.insert(namespace);
-            }
-        }
-        true
-    }
-
-    #[rift_tracing::timed("analysis.rust_prepare_projections", component = "analysis")]
-    pub(super) fn projections(
-        self,
-        input: &ModulePlacementInput<'_>,
-        context: (
-            &Inventory<'_>,
-            &super::Originals<'_>,
-            &BTreeMap<String, Vec<String>>,
-        ),
-        (configurations, crate_preludes): (
-            &super::configuration::Configurations<'_>,
-            &BTreeMap<String, rift_syntax::RustPreludeMacros>,
-        ),
-        admitted: &BTreeMap<String, Option<bool>>,
-        (files, rows): (&mut super::FileProducts, &mut FileRows<'_>),
-    ) -> Option<BTreeMap<String, Vec<SharedRustModule>>> {
-        if self.alternatives.is_empty() {
-            return Some(BTreeMap::new());
-        }
-        let (inventory, originals, assigned) = context;
-        let mut scopes = BTreeMap::new();
-        for (path, scope) in assigned {
-            scopes
-                .entry(scope.clone())
-                .and_modify(|previous| *previous = None)
-                .or_insert_with(|| Some(path.clone()));
-        }
-        let mut projections = BTreeMap::new();
-        for (path, alternatives) in self.alternatives {
-            let file = inventory.get(path.as_str())?;
-            if !originals
-                .get(path.as_str())
-                .is_some_and(|original| original.holds(file))
-                || !complete(file)
-            {
-                return None;
-            }
-            let mut placed = Vec::new();
-            for scope in alternatives {
-                let (parent, item, textual) = self
-                    .literals
-                    .get(&(path.clone(), scope.clone()))?
-                    .as_ref()?;
-                if scopes
-                    .entry(scope.clone())
-                    .or_insert_with(|| Some(path.clone()))
-                    .as_deref()
-                    != Some(path.as_str())
-                {
-                    return None;
-                }
-                let parent_file = inventory.get(parent.as_str())?;
-                if admitted.get(parent).copied().unwrap_or(Some(true)) != Some(true)
-                    || configurations.file(parent).admitted(
-                        parent_file.syntax,
-                        parent_file.source,
-                        *item,
-                    ) != Some(true)
-                {
-                    return None;
-                }
-                placed.push(project(
-                    input,
-                    (file, &path, &scope, textual.clone(), false),
-                    (inventory, originals),
-                    (configurations, crate_preludes),
-                    (&mut *files, &mut *rows),
-                )?);
-            }
-            projections.insert(path, placed);
-        }
-        Some(projections)
-    }
 }
 
 /// The projection of `file` at module `scope` of one of its crates, with the textual macro
@@ -600,11 +421,11 @@ impl Routes {
 /// verified `macro_rules!` invocations generate, which join `files`.
 pub(super) fn project(
     input: &ModulePlacementInput<'_>,
-    (file, path, scope, textual, library): (
+    (file, path, scope, (directory, textual), library): (
         &SelectedFile<'_>,
         &str,
         &[String],
-        macros::Scope,
+        (&str, macros::Scope),
         bool,
     ),
     (inventory, originals): (&Inventory<'_>, &super::Originals<'_>),
@@ -618,7 +439,7 @@ pub(super) fn project(
     // the file's own definitions.
     let read = rows.module(
         (file, scope),
-        (macros::child_directory(path), &textual, library, false),
+        (directory, &textual, library, false),
         (inventory, originals, configurations),
         input.syntax(),
     );
@@ -630,14 +451,4 @@ pub(super) fn project(
         provider_suffix: scope.join("::"),
         anchors: declarations.declared.as_ref().clone(),
     })
-}
-
-/// Whether `file` parses whole, so each placement holds every declaration it writes.
-/// Child modules take their own placements through the walk below the second route, and
-/// generated module items join each placement through the module walk's collection.
-fn complete(file: &SelectedFile<'_>) -> bool {
-    source_is_valid(file)
-        && !file.syntax.has_errors()
-        && file.syntax.left_out_declaration_count() == 0
-        && file.syntax.static_facts().is_some()
 }

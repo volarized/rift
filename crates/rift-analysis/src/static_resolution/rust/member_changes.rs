@@ -142,10 +142,7 @@ impl<'rows> FieldRow<'rows> {
         let Some(types) = rows.types.rows(by.path.as_str()) else {
             return Self::Unknown;
         };
-        types
-            .own
-            .field(by.ordinal())
-            .map_or(Self::Missing, Self::Type)
+        types.stated_field(by).map_or(Self::Missing, Self::Type)
     }
 
     const fn is_there(self) -> bool {
@@ -250,7 +247,8 @@ impl<'rows> Update<'rows, '_> {
         }
     }
 
-    /// Lists the types of the fields the reached files declare, read in their own crates.
+    /// Lists the types of the fields the reached files declare, read in their own crates
+    /// and at their other placements.
     fn list_fields(&self, changed: &mut ChangedRows) {
         let earlier = self.earlier.rows;
         let present = self.namespaces.member_rows();

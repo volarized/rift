@@ -164,7 +164,12 @@ impl NamedFile {
         let folders = module_folders(file, &inline)?;
         match &symbol.module_path {
             Some(RustModulePath::Literal { path, .. }) => {
-                let [first, second] = folders.map(|folder| format!("{folder}{}", path.as_str()));
+                let file = |folder: &str| {
+                    let file = RustModulePath::source_file(folder, path)?;
+                    Some(file.as_str().to_owned())
+                };
+                let [first, second] = &folders;
+                let (first, second) = (file(first)?, file(second)?);
                 Some(if inline.is_empty() {
                     Self::Written(first)
                 } else {

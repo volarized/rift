@@ -568,7 +568,7 @@ fn rust_module_path_facts_restore_exact_source_and_keep_old_facts_unknown() {
             panic!("literal module path");
         };
         match mutation {
-            0 => *path = ProjectPath::new("other.rs").expect("different path"),
+            0 => "other.rs".clone_into(path),
             1 => range.end += 1,
             2 => *range = symbol.item_range,
             _ => symbol.kind = "function",

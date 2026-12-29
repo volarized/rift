@@ -18,13 +18,13 @@ use super::{
     is_type_binding, is_value_binding, path_segments, record_declaration, replaced_item_use,
     same_declaration, structural_owner,
 };
-use crate::ModulePlacementInput;
 use crate::analyzer::module::RustConfigurations;
 use crate::static_resolution::replay::SharedUses;
 use crate::static_resolution::{
     Binding, File, Index, StaticOccurrence, StaticResolution, StaticSource, Target, Work,
     admitted_facts, each_site,
 };
+use crate::{EnclosingDefinitions, ModulePlacementInput};
 
 /// Whether no local binding can be proved to hold the value read at `read`: it lies in
 /// an inactive or unsupported region, or in a scope where a replaced prelude attribute
@@ -148,26 +148,9 @@ impl<'source> Index<'source> {
                 return;
             };
             file.rust_crate_context = Some(context);
-            for call in file.facts.calls() {
-                work.charge();
-                if !matches!(
-                    call.callee,
-                    StaticCallee::Direct | StaticCallee::Qualified | StaticCallee::Member { .. }
-                ) {
-                    continue;
-                }
-                let Some(occurrence) = self.call_occurrence(&file, call, work) else {
-                    continue;
-                };
-                if self
-                    .call_occurrence(primary, call, work)
-                    .is_some_and(|own| {
-                        own.target == occurrence.target
-                            && own.target_binding == occurrence.target_binding
-                    })
-                {
-                    continue;
-                }
+            let mut rows = Vec::new();
+            self.rust_shared_references(&file, work, &mut rows);
+            for occurrence in rows {
                 resolution.record(Some(occurrence));
             }
         }
@@ -179,55 +162,84 @@ impl<'source> Index<'source> {
         work: &mut Work,
         rows: &mut Vec<StaticOccurrence>,
     ) {
+        let symbols = file.document.facts.symbols().iter();
+        let declared = symbols.filter(|symbol| {
+            !(symbol.is_rust_local_binding()
+                || symbol.is_rust_module_source()
+                || symbol.is_rust_library_root())
+        });
+        let declarations = EnclosingDefinitions::new(declared.map(|symbol| {
+            let range = symbol.item_range;
+            (range.start, range.end, symbol)
+        }));
         for call in file.facts.calls() {
             work.charge();
             if matches!(
                 call.callee,
                 StaticCallee::Direct | StaticCallee::Qualified | StaticCallee::Member { .. }
             ) && let Some(mut occurrence) = self.call_occurrence(file, call, work)
-                && self.rust_shared_owner(file, call.range, &mut occurrence)
+                && self.rust_shared_owner(file, &declarations, call.range, &mut occurrence)
             {
                 rows.push(occurrence);
             }
         }
-        for reference in file.facts.references() {
-            work.charge();
-            let range = reference.target;
-            if reference.role == ReferenceRole::Type
-                && let Some(target) = self.rust().edge_type_target(file, range, work)
-                && let Some(mut occurrence) =
-                    self.occurrence(file, range, range, ReferenceRole::Type, target)
-                && self.rust_shared_owner(file, range, &mut occurrence)
+        let mut references = StaticResolution::default();
+        self.rust_references(file, work, &mut references);
+        self.rust_value_reads(file, work, &mut references);
+        self.rust_field_sites(file, work, &mut references);
+        self.rust_call_qualifiers(file, work, &mut references);
+        self.rust_generic_uses(file, work, &mut references);
+        self.rust_local_bindings(file, false, work, &mut references);
+        self.rust_local_bindings(file, true, work, &mut references);
+        self.rust_receivers(file, work, &mut references);
+        for mut occurrence in references.occurrences.into_unsealed() {
+            let range = occurrence.callee_range;
+            if matches!(
+                occurrence.edge_kind,
+                Some(EdgeKind::Contains | EdgeKind::Overrides)
+            ) || self.rust_shared_owner(file, &declarations, range, &mut occurrence)
             {
                 rows.push(occurrence);
             }
         }
     }
 
+    /// Names the innermost declaration around `range` with an address at the placement of
+    /// `file` as the source of `occurrence`; `false` where there is none. The header of an
+    /// implementation has none: it belongs to the type it is written for.
     fn rust_shared_owner(
         &self,
         file: &File<'source>,
+        declarations: &EnclosingDefinitions<&'source SyntaxSymbol>,
         range: ByteRange,
         occurrence: &mut StaticOccurrence,
     ) -> bool {
-        let Some(owner) = file
-            .enclosing_callable(range)
-            .filter(|owner| RustSymbolKind::Function.matches(owner.symbol.kind))
-        else {
-            return false;
-        };
-        let Some(source) = self.occurrence(file, range, range, occurrence.role, owner) else {
-            return false;
-        };
-        let rift_provider::NormalizedTarget::Symbol(owner) = source.target else {
-            return false;
-        };
         if !matches!(
             occurrence.target,
             rift_provider::NormalizedTarget::Symbol(_)
         ) {
             return false;
         }
+        let around = declarations.containing(range.start, range.end);
+        let around = around.into_iter().flatten().copied();
+        let callable = file.enclosing_callable(range).map(|owner| owner.symbol);
+        let owner = around
+            .chain(callable)
+            .take_while(|symbol| !RustSymbolKind::Impl.matches(symbol.kind))
+            .find_map(|symbol| {
+                let owner = Target {
+                    file: file.document,
+                    symbol,
+                };
+                let source = self.occurrence(file, range, range, occurrence.role, owner)?;
+                match source.target {
+                    rift_provider::NormalizedTarget::Symbol(owner) => Some(owner),
+                    rift_provider::NormalizedTarget::Contribution(_) => None,
+                }
+            });
+        let Some(owner) = owner else {
+            return false;
+        };
         occurrence.edge_from = Some(owner);
         true
     }
@@ -915,8 +927,10 @@ impl<'source> Index<'source> {
         from: Target<'source>,
         to: Target<'source>,
     ) -> Option<StaticOccurrence> {
-        let mut occurrence = self.occurrence(file, range, range, ReferenceRole::Read, to)?;
-        let source = self.occurrence(file, range, range, ReferenceRole::Read, from)?;
+        // These are declaration edges with their own kind. The declaration
+        // token is not a value read, even when a glob imports the same name.
+        let mut occurrence = self.occurrence(file, range, range, ReferenceRole::Unknown, to)?;
+        let source = self.occurrence(file, range, range, ReferenceRole::Unknown, from)?;
         let rift_provider::NormalizedTarget::Symbol(from) = source.target else {
             return None;
         };
@@ -977,17 +991,18 @@ impl<'source> Namespaces<'source> {
                 .start
                 .checked_add(u64::try_from(receiver.len()).ok()?)?,
         };
-        self.receiver_target(file, receiver, work)
-            .and_then(|owner| {
-                let mut path = self.key_path(self.field_owner(owner))?;
-                path.push(member.trim().to_owned());
-                self.stated(TableName::Fields, &path)
-                    .target()
-                    .filter(|target| {
-                        RustSymbolKind::Field.matches(target.symbol.kind)
-                            && self.available(*target)
-                            && self.declaration_visible(file, range.start, *target, work)
-                    })
+        let ReceiverOwner::Target(owner, declared) = self.receiver_owner(file, receiver, work)?
+        else {
+            return None;
+        };
+        let mut path = self.key_path(self.field_owner(owner))?;
+        path.push(member.trim().to_owned());
+        self.stated(TableName::Fields, &path)
+            .target()
+            .filter(|target| {
+                RustSymbolKind::Field.matches(target.symbol.kind)
+                    && self.available(*target)
+                    && self.declaration_visible_in_crate(file, range.start, *target, declared, work)
             })
     }
 
@@ -1070,18 +1085,6 @@ impl<'source> Namespaces<'source> {
         selected
     }
 
-    pub(super) fn receiver_target(
-        &self,
-        file: &File<'source>,
-        range: ByteRange,
-        work: &mut Work,
-    ) -> Option<Target<'source>> {
-        match self.receiver_owner(file, range, work)? {
-            ReceiverOwner::Target(owner, _) => Some(owner),
-            ReceiverOwner::TypePath(_) => None,
-        }
-    }
-
     /// Reads the owner of the value at `range`. Each owner it follows from is asked for with
     /// [`Self::receiver_owner`], which ends this read when it has to wait for one.
     pub(super) fn read_receiver_owner(
@@ -1125,7 +1128,13 @@ impl<'source> Namespaces<'source> {
                 .target()
                 .filter(|target| {
                     self.available(*target)
-                        && self.declaration_visible(file, range.start, *target, work)
+                        && self.declaration_visible_in_crate(
+                            file,
+                            range.start,
+                            *target,
+                            declared,
+                            work,
+                        )
                 })?;
             // The field's type is read in the crate that declares the field for the
             // value; its members belong to the crate that type resolves in.

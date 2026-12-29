@@ -1644,8 +1644,30 @@ fn test_rust_reached_files_with_unestablished_records_keep_identity_coverage_inc
 }
 
 #[test]
-fn test_rust_parent_path_modules_keep_identity_coverage_incomplete() {
-    assert_hidden_library_file_keeps_coverage_incomplete("#[path = \"../x.rs\"] mod x;", "x.rs");
+fn test_rust_parent_path_modules_have_complete_identity_coverage() {
+    let (_directory, index) = fixture_index(
+        PLAIN_MANIFEST,
+        &[
+            ("src/lib.rs", "#[path = \"../x.rs\"] mod x;"),
+            ("x.rs", "pub struct Hidden;"),
+        ],
+    );
+    let view = index.symbol_view().expect("symbols");
+    let reached = view
+        .files()
+        .find(|file| file.path().as_str() == "x.rs")
+        .expect("module file");
+    assert_eq!(
+        view.symbol_fqdn_at(reached.path(), 0)
+            .expect("declaration")
+            .as_str(),
+        "rift://symbol/rust/fixture/x#Hidden"
+    );
+    assert!(
+        index
+            .identity_coverage_complete(reached.syntax().language())
+            .expect("coverage")
+    );
 }
 
 #[test]

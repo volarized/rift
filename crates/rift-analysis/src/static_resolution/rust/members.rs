@@ -22,7 +22,7 @@ use super::edited_bodies::EditedBodies;
 use super::file_steps::FileSteps;
 use super::returns::{Opening, PlacedMethod, PlacedTypes, ReadRows, context_rows};
 use super::sorted_map::SortedMap;
-use super::stated_rows::{PathKey, Sources, always_listed};
+use super::stated_rows::{Contributor, PathKey, Sources, always_listed};
 use super::{
     FieldType, File, NamedType, Namespaces, PriorTables, ReadCrate, TableName, Target, Work,
     inherent_member,
@@ -309,6 +309,15 @@ impl Named {
 }
 
 impl TypeRows {
+    /// The type of the field `by` states, read at the placement that states it.
+    pub(super) fn stated_field(&self, by: &Contributor) -> Option<&TypeOwner> {
+        let read = match by.field_placement() {
+            Some(other) => self.placed.get(other)?,
+            None => &self.own,
+        };
+        read.field(by.ordinal())
+    }
+
     /// Every type with the place of the declaration that names it, list after list.
     #[cfg(test)]
     pub(super) fn lists(&self) -> impl Iterator<Item = &(usize, TypeOwner)> {

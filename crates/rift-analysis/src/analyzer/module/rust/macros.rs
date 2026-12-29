@@ -12,6 +12,8 @@ use rift_syntax::{
 };
 
 use super::super::SelectedFile;
+use super::ModuleFile;
+use super::configuration::{module_attribute, split};
 use super::file_rows::Reads;
 
 /// Whether a macro only passes its items through, with the file that defines it. A name
@@ -184,7 +186,7 @@ impl Scope {
 }
 
 type Inventory<'a> = BTreeMap<&'a str, &'a SelectedFile<'a>>;
-pub(super) type Child = (String, Vec<String>, Scope);
+pub(super) type Child = (ModuleFile, Vec<String>, Scope);
 /// A module file a conditional item chain declares, with the condition of its branch.
 pub(super) type Conditioned<'a> = (String, Vec<&'a str>);
 
@@ -609,6 +611,26 @@ fn writes_macro_use(tokens: &scope::Tokens<'_>, symbol: &SyntaxSymbol) -> bool {
         .is_some_and(|prefix| prefix.contains(&RustAttribute::MACRO_USE))
 }
 
+/// Whether an attribute of a module item, neither a `cfg` nor a `macro_use`, leaves the file
+/// of the module and its macros alone: a lint, documentation or deprecation attribute, or
+/// a `cfg_attr` that adds only such ones, through further `cfg_attr` too.
+fn is_inert_attribute(attribute: &[&str]) -> bool {
+    // Each step takes one attribute written inside the one before it.
+    let mut pending = vec![attribute];
+    while let Some(attribute) = pending.pop() {
+        if let [RustAttribute::CFG_ATTR, "(", contents @ .., ")"] = attribute {
+            let parts = split(contents);
+            let Some((_, added)) = parts.as_deref().and_then(<[_]>::split_first) else {
+                return false;
+            };
+            pending.extend_from_slice(added);
+        } else if attribute.first() == Some(&RustAttribute::CFG) || !module_attribute(attribute) {
+            return false;
+        }
+    }
+    true
+}
+
 fn macro_use(
     tokens: &scope::Tokens<'_>,
     symbol: &SyntaxSymbol,
@@ -638,9 +660,7 @@ fn macro_use(
                 (Condition::Known(true), Condition::Known(true)) => Condition::Known(true),
                 _ => Condition::Unknown,
             };
-        } else if !cfg_attribute(value)
-            && (!value.starts_with(&[RustAttribute::DOC, "("]) || value.last() != Some(&")"))
-        {
+        } else if !is_inert_attribute(value) {
             return None;
         }
     }
@@ -886,6 +906,7 @@ fn child_path(name: &str, directory: &str, contains: impl Fn(&str) -> bool) -> O
     admitted.next().is_none().then_some(path)
 }
 
+/// The folder named after the module file at `path`, or the one a `mod.rs` lies in.
 pub(super) fn child_directory(path: &str) -> &str {
     path.strip_suffix("/mod.rs")
         .or_else(|| path.strip_suffix(".rs"))
@@ -1073,7 +1094,7 @@ impl Context<'_, '_> {
         &self,
         file: &SelectedFile<'_>,
         symbol: &SyntaxSymbol,
-        child: Option<&str>,
+        child: Option<&ModuleFile>,
         tokens: Option<&scope::Tokens<'_>>,
         scope: &mut Scope,
     ) {
@@ -1084,10 +1105,10 @@ impl Context<'_, '_> {
                 && tokens.is_some_and(|tokens| writes_macro_use(tokens, symbol)));
         let exports = possible
             .then(|| {
-                child.and_then(|path| {
+                child.and_then(|child| {
                     self.exports(
-                        path,
-                        child_directory(path),
+                        &child.path,
+                        child.directory(),
                         scope.clone(),
                         &mut BTreeSet::new(),
                     )
@@ -1172,7 +1193,7 @@ impl Context<'_, '_> {
                 }
                 let mut candidates = Vec::new();
                 if default_path && let Some(path) = self.child_path(name, directory) {
-                    candidates.push(path);
+                    candidates.push(ModuleFile::named(path));
                 }
                 let parent = file
                     .path
@@ -1188,13 +1209,16 @@ impl Context<'_, '_> {
                     if rift_core::ProjectPath::new(candidate.as_str()).is_ok()
                         && self.contains(candidate.as_str())
                     {
-                        candidates.push(candidate);
+                        candidates.push(ModuleFile {
+                            path: candidate,
+                            written: true,
+                        });
                     }
                 }
                 candidates.sort();
-                candidates.dedup();
-                if let [path] = candidates.as_slice() {
-                    children.push((path.clone(), vec![name.to_owned()], incomplete.clone()));
+                candidates.dedup_by(|next, before| next.path == before.path);
+                if let [child] = candidates.as_slice() {
+                    children.push((child.clone(), vec![name.to_owned()], incomplete.clone()));
                 }
                 Some(())
             },
@@ -1373,8 +1397,8 @@ pub(super) fn children<'a>(
                     children.push((path.clone(), local.clone(), scope.clone()));
                 }
                 nested_children(file, symbol, &scope, &mut nested, &mut children);
-                let path = child.map(|(path, _)| path.as_str());
-                context.import_module(file, symbol, path, tokens.as_ref(), &mut scope);
+                let child = child.map(|(child, _)| child);
+                context.import_module(file, symbol, child, tokens.as_ref(), &mut scope);
             }
             Event::Invocation(invocation) => context.invocation_children(
                 (file, directory, &configuration),
@@ -1416,7 +1440,7 @@ pub(super) fn children<'a>(
     (children, scope.prelude)
 }
 
-type Nested<'a> = Option<(ByteRange, &'a String, &'a Vec<String>)>;
+type Nested<'a> = Option<(ByteRange, &'a ModuleFile, &'a Vec<String>)>;
 
 /// The files declared inside inline modules, keyed by their declaring item.
 fn nested_paths(ordinary: &[super::ChildModulePath]) -> Vec<Nested<'_>> {
@@ -1670,7 +1694,8 @@ impl Context<'_, '_> {
                     if let Some(name) = name
                         && let Some(path) = self.child_path(name, directory)
                     {
-                        children.push((path, vec![name.to_owned()], scope.clone()));
+                        let child = ModuleFile::named(path);
+                        children.push((child, vec![name.to_owned()], scope.clone()));
                     }
                     Some(())
                 })
@@ -1721,7 +1746,8 @@ impl Context<'_, '_> {
         }
         for (module, condition) in modules {
             if let Some(path) = self.child_path(module, directory) {
-                children.push((path.clone(), vec![module.to_owned()], inherited.clone()));
+                let child = ModuleFile::named(path.clone());
+                children.push((child, vec![module.to_owned()], inherited.clone()));
                 conditioned.push((path, condition));
             }
         }
@@ -1885,11 +1911,11 @@ impl Context<'_, '_> {
         let mut targets = ordinary
             .iter()
             .filter(|(_, local, item)| *item == symbol.item_range && local.as_slice() == [name]);
-        let (path, _, _) = targets.next()?;
+        let (target, _, _) = targets.next()?;
         if targets.next().is_some() {
             return None;
         }
-        let child = self.read(path.as_str())?;
+        let child = self.read(target.path.as_str())?;
         self.outline_keeps_macro_scope(child).then_some(child)
     }
 

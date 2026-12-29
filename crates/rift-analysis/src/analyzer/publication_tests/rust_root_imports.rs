@@ -728,7 +728,7 @@ fn library_root_requires_a_checked_source_even_when_edges_are_available() {
     let local = "pub mod sibling;\nuse crate::sibling::Local;\npub fn run() {}";
     let unresolved = "use untracked::Thing;\npub fn run() {}";
     for (path, source, manifest, anchored) in [
-        ("src/lib.rs", cycle, MANIFEST, false),
+        ("src/lib.rs", cycle, MANIFEST, true),
         ("src/lib.rs", malformed, MANIFEST, false),
         ("src/lib.rs", SOURCE, missing.as_str(), false),
         ("src/main.rs", SOURCE, binary.as_str(), false),

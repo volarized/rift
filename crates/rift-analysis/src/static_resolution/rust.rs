@@ -64,7 +64,9 @@ pub(super) use members::FileTypes;
 pub(super) use module_selection::ModuleSelection;
 use module_selection::Reselected;
 use returns::Opening;
-use stated_rows::{FileModulePaths, PathKey, Placed, Restated, STATED, Sources, Stated};
+use stated_rows::{
+    FileModulePaths, InlineModule, PathKey, Placed, Restated, STATED, Sources, Stated,
+};
 pub(super) use stated_rows::{StatedRows, always_listed};
 
 /// Whether an item that a replaced prelude attribute adds to a block can take the path
@@ -308,6 +310,9 @@ enum Namespace {
     Value,
     ConstantOrStatic,
 }
+
+/// The most bindings one path is followed through.
+const MODULE_BINDINGS_MAX: usize = 32;
 
 #[derive(Clone, Copy)]
 enum GlobTarget<'source> {
@@ -776,7 +781,7 @@ impl<'source> Namespaces<'source> {
         let prepared = rift_tracing::traced!(
             component = "analysis",
             operation = "analysis.static_rust_imports",
-            { Imports::prepare(self, tables, steps, work) }
+            { Imports::prepare(self, tables, (opening, steps), work) }
         )?;
         self.item_stage = Stage::FINISHED;
         self.imports = prepared.imports;
@@ -1372,9 +1377,17 @@ impl<'source> Namespaces<'source> {
             };
             self.placed.entry(path).or_default().push(document);
             if let Some(module) = document.placement.module() {
+                let symbols = document.facts.symbols().iter();
+                let modules = symbols.filter(|symbol| RustSymbolKind::Module.matches(symbol.kind));
+                let inline = modules.filter_map(|symbol| {
+                    let body = symbol.body_range?;
+                    let file = document;
+                    let path = Target { file, symbol }.admitted_path()?;
+                    Some(InlineModule { path, body })
+                });
                 let paths = FileModulePaths {
                     base: document.placement.module_path().to_vec(),
-                    inline: Vec::new(),
+                    inline: inline.collect(),
                 };
                 self.shared_files.insert((path, module), paths);
             }
@@ -1661,7 +1674,37 @@ impl<'source> Namespaces<'source> {
                 Some(binding)
             }
             Binding::Found(_) | Binding::Missing => None,
-            Binding::Blocked => return None,
+            Binding::Blocked => {
+                // A type and a value can be imported under the same module name.
+                // A local binding still blocks the module lookup.
+                let scope = inline_scope
+                    .or_else(|| crate::analyzer::module::rust_file_scope(file.document.source))?;
+                let mut path = module.to_vec();
+                path.push(name.to_owned());
+                if self.imports.at(&path)?.as_slice().len() < 2
+                    || !matches!(
+                        file.binding_where(
+                            name,
+                            position,
+                            |binding| {
+                                is_value_binding(binding.kind)
+                                    && !(binding.scope == scope
+                                        && matches!(
+                                            binding.kind,
+                                            StaticBindingKind::RustUse { .. }
+                                        ))
+                            },
+                            work
+                        ),
+                        Binding::Missing
+                    )
+                {
+                    return None;
+                }
+                return self
+                    .lookup_in_crate(file, position, &path, Namespace::Value, work)
+                    .filter(|(target, _)| callable_value(target));
+            }
         };
         if let Some(binding) = binding {
             if let Some(imported) = self.glob_target(
@@ -2021,6 +2064,91 @@ impl<'source> Namespaces<'source> {
         namespace_visible(source, declared, target.symbol.visibility.as_deref())
     }
 
+    /// The one export whose target occupies the requested namespace.
+    fn export_in_namespace_path<'row>(
+        &self,
+        exports: &'row imports::Exports,
+        namespace: Namespace,
+    ) -> Option<&'row imports::Export> {
+        if let Some(export) = exports.one() {
+            return Some(export);
+        }
+        let mut selected = None;
+        for export in exports.as_slice() {
+            if self.claimed(namespace, &export.target) {
+                if selected.is_some() {
+                    return None;
+                }
+                selected = Some(export.as_ref());
+            }
+        }
+        selected
+    }
+
+    fn export_in_namespace<'row>(
+        &self,
+        file: &File<'source>,
+        exports: &'row imports::Exports,
+        namespace: Namespace,
+        work: &mut Work,
+    ) -> Option<&'row imports::Export> {
+        if let Some(export) = self.export_in_namespace_path(exports, namespace) {
+            return Some(export);
+        }
+        let mut selected = None;
+        for export in exports.as_slice() {
+            let mut path = export.target.as_slice();
+            let mut seen = BTreeSet::new();
+            for _ in 0..MODULE_BINDINGS_MAX {
+                work.charge();
+                if self.claimed(namespace, path) {
+                    if selected.is_some() {
+                        return None;
+                    }
+                    selected = Some(export.as_ref());
+                    break;
+                }
+                if !seen.insert(path.to_vec()) {
+                    break;
+                }
+                let Some(next) = self.imports.at(path).and_then(|exports| exports.one()) else {
+                    break;
+                };
+                path = &next.target;
+            }
+            if seen.len() >= MODULE_BINDINGS_MAX {
+                work.rust_owners.end_walk(file, "exports");
+                return None;
+            }
+        }
+        selected
+    }
+
+    /// Field privacy in the crate that declares the receiver's type.
+    fn declaration_visible_in_crate(
+        &self,
+        file: &File<'source>,
+        position: u64,
+        target: Target<'source>,
+        declared: ReadCrate<'source>,
+        work: &mut Work,
+    ) -> bool {
+        let Some(source) = self.module(file, position, work) else {
+            return false;
+        };
+        let namespace = match self.callable_context(declared, target) {
+            Some(context) => self
+                .context_modules(target.file.path.as_str())
+                .get(context)
+                .and_then(|scope| self.module_in(scope, target.symbol.item_range.start, work))
+                .map(|(path, _)| path),
+            None => self.module_of(target, work),
+        };
+        namespace.is_some_and(|namespace| {
+            namespace_visible(source, namespace, target.symbol.visibility.as_deref())
+        })
+    }
+
     fn lookup(
         &self,
         file: &File<'source>,
@@ -2034,13 +2162,11 @@ impl<'source> Namespaces<'source> {
     }
 
     /// The one declaration a namespace has at `path`.
-    fn declared(&self, namespace: Namespace, path: &[String]) -> Option<Target<'source>> {
+    fn declared(&self, namespace: Namespace, path: &[String]) -> Stated<'source> {
         match namespace {
-            Namespace::Type => self.item(TableName::Types, path).target(),
-            Namespace::Value => self.item(TableName::Values, path).target(),
-            Namespace::ConstantOrStatic => {
-                self.stated(TableName::ConstantsAndStatics, path).target()
-            }
+            Namespace::Type => self.item(TableName::Types, path),
+            Namespace::Value => self.item(TableName::Values, path),
+            Namespace::ConstantOrStatic => self.stated(TableName::ConstantsAndStatics, path),
         }
     }
 
@@ -2070,8 +2196,33 @@ impl<'source> Namespaces<'source> {
         let mut path = std::borrow::Cow::Borrowed(path);
         let mut followed = BTreeSet::new();
         let mut binding_module = None;
-        while let Some(exports) = self.imports.at(path.as_ref()) {
-            let export = exports.one()?;
+        // How many names of the path a binding of a module above the item gives.
+        let mut given = None;
+        let target = loop {
+            let Some(exports) = self.imports.at(path.as_ref()) else {
+                match self.declared(namespace, &path) {
+                    Stated::Declared(target) => break target,
+                    Stated::Ambiguous => return None,
+                    Stated::Missing => {}
+                }
+                let source = match binding_module {
+                    Some(module) => module,
+                    None => self.module(file, position, work)?,
+                };
+                let (target, names) = self.through_module_binding(source, &path, work)?;
+                // Bindings that name each other can lengthen the path without end.
+                if followed.len() >= MODULE_BINDINGS_MAX {
+                    work.rust_owners.end_walk(file, "exported modules");
+                    return None;
+                }
+                if !followed.insert(path.to_vec()) {
+                    return None;
+                }
+                given = Some(names);
+                path = std::borrow::Cow::Owned(target);
+                continue;
+            };
+            let export = self.export_in_namespace(file, exports, namespace, work)?;
             if !namespace_visible(
                 self.module(file, position, work)?,
                 &export.module,
@@ -2079,36 +2230,90 @@ impl<'source> Namespaces<'source> {
             ) {
                 return None;
             }
-            if self.claimed(namespace, path.as_ref()) {
-                break;
+            // Placed aliases point at the final declaration. Only a declaration
+            // written here can end the walk before all exports have been checked.
+            let table = match namespace {
+                Namespace::Type => TableName::Types,
+                Namespace::Value => TableName::Values,
+                Namespace::ConstantOrStatic => TableName::ConstantsAndStatics,
+            };
+            if self.states(table, &path) {
+                break self.declared(namespace, &path).target()?;
+            }
+            if followed.len() >= MODULE_BINDINGS_MAX {
+                work.rust_owners.end_walk(file, "exports");
+                return None;
             }
             if !followed.insert(path.to_vec()) {
                 return None;
             }
-            binding_module = Some(&export.module);
+            binding_module = Some(export.module.as_slice());
+            given = None;
             path = std::borrow::Cow::Owned(export.target.clone());
+        };
+        if !self.available(target) {
+            return None;
         }
-        let target = self
-            .declared(namespace, path.as_ref())
-            .filter(|target| self.available(*target))?;
         // Through a binding, the item needs to be visible where the last binding names it;
         // the modules on its own path need not be visible from the source, but each must be
         // admitted.
-        match binding_module {
-            Some(module) => {
-                let declared = declaration_namespace(&path, target)?;
-                let ended = match path.first() {
-                    Some(key) if written.first() != Some(key) => self.keyed_crate(target, key),
-                    _ => ReadCrate::reader(file),
-                };
-                ((1..=declared.len()).all(|length| !self.module_unavailable(&declared[..length]))
-                    && namespace_visible(module, declared, target.symbol.visibility.as_deref()))
-                .then_some((target, ended))
-            }
-            None => self
+        if binding_module.is_none() && given.is_none() {
+            return self
                 .accessible(file, position, &path, target, work)
-                .then_some((target, ReadCrate::reader(file))),
+                .then_some((target, ReadCrate::reader(file)));
         }
+        let module = match binding_module {
+            Some(module) => module,
+            None => self.module(file, position, work)?,
+        };
+        let declared = declaration_namespace(&path, target)?;
+        let ended = match path.first() {
+            Some(key) if written.first() != Some(key) => self.keyed_crate(target, key),
+            _ => ReadCrate::reader(file),
+        };
+        // The modules a path names below a bound module need to be visible as well.
+        let named = given.unwrap_or(declared.len());
+        ((1..=declared.len()).all(|length| !self.module_unavailable(&declared[..length]))
+            && self.modules_visible(module, declared, named)
+            && namespace_visible(module, declared, target.symbol.visibility.as_deref()))
+        .then_some((target, ended))
+    }
+
+    /// `path` with the binding of its outermost bound module followed, read from the module
+    /// `source`, and how many names of the answer that binding gives. The modules around
+    /// `source` are declared, so none of them is a binding.
+    fn through_module_binding(
+        &self,
+        source: &[String],
+        path: &[String],
+        work: &mut Work,
+    ) -> Option<(Vec<String>, usize)> {
+        let around = source
+            .iter()
+            .zip(path)
+            .take_while(|(module, name)| module == name)
+            .count();
+        for length in around.max(1).saturating_add(1)..path.len() {
+            work.charge();
+            let (module, below) = path.split_at(length);
+            let Some(exports) = self.imports.at(module) else {
+                continue;
+            };
+            if self.states(TableName::Types, module) {
+                continue;
+            }
+            let export = self.export_in_namespace_path(exports, Namespace::Type)?;
+            if !self.module_path_visible(source, &export.module)
+                || !namespace_visible(source, &export.module, export.visibility.as_deref())
+            {
+                return None;
+            }
+            let mut target = export.target.clone();
+            let given = target.len();
+            target.extend_from_slice(below);
+            return Some((target, given));
+        }
+        None
     }
 
     /// The traits written on the header of the implementation `method` belongs to; none for
@@ -2176,11 +2381,20 @@ impl<'source> Namespaces<'source> {
     }
 
     fn module_path_visible(&self, source: &[String], target_namespace: &[String]) -> bool {
-        for length in 1..=target_namespace.len() {
+        (1..=target_namespace.len())
+            .all(|length| !self.module_unavailable(&target_namespace[..length]))
+            && self.modules_visible(source, target_namespace, 0)
+    }
+
+    /// Whether `source` sees each module on `target_namespace` past its first `given` names.
+    fn modules_visible(
+        &self,
+        source: &[String],
+        target_namespace: &[String],
+        given: usize,
+    ) -> bool {
+        for length in given.saturating_add(1)..=target_namespace.len() {
             let module = &target_namespace[..length];
-            if self.module_unavailable(module) {
-                return false;
-            }
             let visible = match self.stated(TableName::Modules, module) {
                 Stated::Missing => true,
                 Stated::Ambiguous => false,
@@ -2379,28 +2593,60 @@ impl<'source> Namespaces<'source> {
             }
             let parts = file.use_parts(imported.range, work)?;
             let parts = parts.iter().map(String::as_str).collect::<Vec<_>>();
-            let Some(mut path) = self.absolute_path(file, imported.range.start, &parts, work)
-            else {
+            let Some(path) = self.absolute_path(file, imported.range.start, &parts, work) else {
                 continue;
             };
-            path.push(name.to_owned());
-            let Some((target, ended)) =
-                self.lookup_in_crate(file, position, &path, namespace, work)
-            else {
-                continue;
-            };
-            let target = match selected {
-                Some((previous, selected))
-                    if previous == scope
-                        && selected
-                            .target()
-                            .is_none_or(|previous| !same_declaration(previous, target)) =>
+            // A child importing its parent also sees the parent's module-level
+            // globs. A declaration there shadows them. Only walk up the chain
+            // of ancestors, never sideways into a sibling's private imports.
+            let mut open = vec![path];
+            let mut visited = BTreeSet::new();
+            while let Some(mut path) = open.pop() {
+                work.charge();
+                path.push(name.to_owned());
+                if let Some((target, ended)) =
+                    self.lookup_in_crate(file, position, &path, namespace, work)
                 {
-                    GlobTarget::Ambiguous
+                    let target = match selected {
+                        Some((previous, selected))
+                            if previous == scope
+                                && selected
+                                    .target()
+                                    .is_none_or(|previous| !same_declaration(previous, target)) =>
+                        {
+                            GlobTarget::Ambiguous
+                        }
+                        _ => GlobTarget::Resolved(target, ended),
+                    };
+                    selected = Some((scope, target));
+                    continue;
                 }
-                _ => GlobTarget::Resolved(target, ended),
-            };
-            selected = Some((scope, target));
+                let parent = &path[..path.len() - 1];
+                if parent.len() >= module.len()
+                    || !module.starts_with(parent)
+                    || self.claimed(namespace, &path)
+                    || self.imports.at(&path).is_some()
+                    || !visited.insert(parent.len())
+                {
+                    continue;
+                }
+                if visited.len() > MODULE_BINDINGS_MAX {
+                    work.rust_owners.end_walk(file, "glob imports");
+                    return None;
+                }
+                for &at in imports {
+                    work.charge();
+                    let glob = &file.facts.rust_uses()[at];
+                    let start = glob.range.start;
+                    if self.module(file, start, work) == Some(parent)
+                        && glob.scope.resolve(file.document.source)
+                            == self.module_scope(file, start, work)
+                        && let Some(imported) = self.import_path(file, glob.range, work)
+                    {
+                        open.push(imported);
+                    }
+                }
+            }
         }
         selected.map(|(_, target)| target)
     }
@@ -2430,10 +2676,14 @@ impl<'source> Namespaces<'source> {
         self.module_in(scope, position, work).map(|(path, _)| path)
     }
 
-    /// The module that declares `target`, in the own crate of its file.
+    /// The module that declares `target`, at the other placement of its file it is declared
+    /// at or in the own crate of the file.
     fn module_of(&self, target: Target<'source>, work: &mut Work) -> Option<&[String]> {
         record_declaration(target);
-        let scope = self.own_modules(target.file.path.as_str())?;
+        let path = target.file.path.as_str();
+        let shared = self.shared_module(target);
+        let scope = shared.and_then(|module| self.shared_files.get(&(path, module)));
+        let scope = scope.or_else(|| self.own_modules(path))?;
         let position = target.symbol.item_range.start;
         self.module_in(scope, position, work).map(|(path, _)| path)
     }

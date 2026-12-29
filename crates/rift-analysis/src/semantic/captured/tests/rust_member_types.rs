@@ -2,9 +2,10 @@
 //! held by file from one publication to the next. Every step of these tests equals a build
 //! from nothing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use rift_core::ProjectPath;
+use rift_core::{ProjectPath, ReferenceRole};
+use rift_provider::NormalizedTarget;
 
 use super::{
     Followed, assert_a_chain_over_a_base_equals_cold_builds, assert_same_uses, local_file,
@@ -762,8 +763,7 @@ fn a_body_edit_in_a_module_that_goes_takes_its_types_away() {
 }
 
 /// A file two crates compile implements a type of its own. One crate stops compiling it.
-/// The field of a value is followed only while one crate compiles the file, a returned type
-/// in both.
+/// The field of a value and a returned type are followed in both.
 #[test]
 fn an_implementation_in_a_file_of_two_crates_stays_when_one_leaves() {
     let case = Case {
@@ -810,6 +810,118 @@ fn an_implementation_in_a_file_of_two_crates_stays_when_one_leaves() {
         ],
     };
     case.check("a file of two crates");
+}
+
+/// Two test crates compile a module and read a field of a type there, a private one within
+/// the module as well. Each crate reaches the field and the method of its own copy.
+#[test]
+fn a_field_in_a_file_of_two_crates_has_an_edge_from_each() {
+    const COMMON: &str = "pub struct Held { pub size: Part, own: Part }\npub struct Part;\n\
+        impl Part { pub fn travel(&self) {} }\n\
+        impl Held { pub fn run(&self) { self.own.travel(); } }\n";
+    const ONE: &str = "mod common;\nfn one(held: common::Held) { held.size.travel(); }\n";
+    const TWO: &str = "mod common;\nfn two(held: common::Held) { held.size.travel(); }\n";
+    let lib = source_file("src/lib.rs", "pub fn alone() {}\n");
+    let common = source_file("tests/common/mod.rs", COMMON);
+    let [one, two] =
+        [("tests/one.rs", ONE), ("tests/two.rs", TWO)].map(|(path, text)| source_file(path, text));
+    let view = build(&[&lib, &common, &one, &two], false, 1, (None, None));
+    let targets = |path: &str, role: ReferenceRole, name: &str| {
+        let rows = view
+            .static_occurrences()
+            .filter(|row| row.role == role && row.binding.unit().key().as_str() == path);
+        let targets = rows.map(|row| format!("{:?}", row.target));
+        targets
+            .filter(|target| target.contains(name))
+            .collect::<BTreeSet<_>>()
+    };
+    for (role, name) in [
+        (ReferenceRole::Read, "size"),
+        (ReferenceRole::Call, "travel"),
+    ] {
+        let reached = ["tests/one.rs", "tests/two.rs"].map(|path| targets(path, role, name));
+        assert_eq!(reached.each_ref().map(BTreeSet::len), [1, 1], "{name}");
+        assert_ne!(reached[0], reached[1], "each crate has a copy of {name}");
+    }
+    for (role, name) in [
+        (ReferenceRole::Call, "travel"),
+        (ReferenceRole::Read, "own"),
+    ] {
+        let within = targets("tests/common/mod.rs", role, name);
+        assert_eq!(within.len(), 2, "{name}: {within:?}");
+    }
+}
+
+/// The library and the binary of a package compile one module. The binary reaches what the
+/// module declares, in an inline module and through a `use` item too, whether or not the
+/// two crates share a name. Under another name its copy has the same edges inside.
+#[test]
+fn a_module_of_a_library_and_a_binary_has_the_same_edges_in_both() {
+    const MAIN: &str = "const LIMIT: u8 = 2; mod shared;\nfn main() {\n    shared::inner::step();\n    \
+        shared::again();\n    shared::Kind::Small(1);\n}\nfn read(held: shared::Held) { held.kind.travel(); }\n";
+    const SHARED: &str = "pub enum Kind { Small(u8) }\nimpl Kind { pub fn travel(&self) {} }\npub struct Held { pub(crate) kind: Kind }\n\
+        pub use inner::step as again;\npub fn go() { let run = || inner::step(); run(); }\n\
+        pub mod inner { pub fn step() { super::go(); } }\n\
+        pub fn value() -> u8 { super::LIMIT }\n\
+        pub struct Counter; impl core::ops::Add for Counter { type Output = Self; fn add(self, _: Self) -> Self { self } }\n\
+        pub fn combine(left: Counter, right: Counter) { left + right; }\n";
+    let files = [
+        source_file("src/lib.rs", "pub mod shared; pub const LIMIT: u8 = 1;\n"),
+        source_file("src/main.rs", MAIN),
+        source_file("src/shared.rs", SHARED),
+    ];
+    let files = files.iter().collect::<Vec<_>>();
+    let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let other_name = format!("{PLAIN}[lib]\nname = 'engine'\n");
+    for manifest_text in [PLAIN, other_name.as_str()] {
+        let metadata = [PackageSource::new(&manifest, manifest_text)];
+        let followed = Followed {
+            previous: None,
+            prepared: None,
+            overlaid: None,
+            room: None,
+        };
+        let view = project_following(&files, &metadata, 1, followed);
+        // Each use as the written name, the declaration around it and the one it reaches.
+        let uses = |path: &str, text: &str, from: &str| {
+            let rows = view.static_occurrences();
+            let rows = rows.filter(|row| row.binding.unit().key().as_str() == path);
+            let rows = rows.filter_map(|row| {
+                let owner = row.edge_from.as_ref().map_or("", |owner| owner.as_str());
+                let NormalizedTarget::Symbol(target) = &row.target else {
+                    return None;
+                };
+                let start = usize::try_from(row.callee_range.start).ok()?;
+                let end = usize::try_from(row.callee_range.end).ok()?;
+                let written = text.get(start..end)?.to_owned();
+                let target = target.as_str().strip_prefix("rift://symbol/rust/")?;
+                owner.contains(from).then(|| (written, target.to_owned()))
+            });
+            rows.collect::<BTreeSet<_>>()
+        };
+        let main = uses("src/main.rs", MAIN, "");
+        for (written, target) in [
+            ("shared::inner::step", "app/shared/inner#step"),
+            ("shared::again", "app/shared/inner#step"),
+            ("shared::Kind::Small", "app/shared#Kind/Small"),
+            ("held.kind", "app/shared#Held/kind"),
+            ("held.kind.travel", "app/shared#Kind/travel"),
+        ] {
+            let expected = (written.to_owned(), target.to_owned());
+            assert!(main.contains(&expected), "{expected:?} in {main:?}");
+        }
+        let within = uses("src/shared.rs", SHARED, "/app/shared");
+        for (written, target) in [
+            ("inner::step", "app/shared/inner#step"),
+            ("super::go", "app/shared#go"),
+            ("Kind", "app/shared#Kind"),
+            ("super::LIMIT", "app#LIMIT"),
+            ("+", "app/shared#Counter/add"),
+        ] {
+            let expected = (written.to_owned(), target.to_owned());
+            assert!(within.contains(&expected), "{expected:?} in {within:?}");
+        }
+    }
 }
 
 /// The type a function returns is missing, appears, and then is another one behind the same

@@ -60,6 +60,24 @@ impl<'a, 'source> Opening<'a, 'source> {
         Some(file)
     }
 
+    /// `file` as each other crate and at each other placement that compiles it.
+    pub(super) fn others(
+        &self,
+        namespaces: &Namespaces<'source>,
+        file: &File<'source>,
+        work: &mut Work,
+    ) -> Vec<File<'source>> {
+        let path = file.document.path.as_str();
+        let mut others = Vec::new();
+        for context in 0..namespaces.crate_contexts_of(path) {
+            others.extend(self.context(file, context, work));
+        }
+        for &document in namespaces.placed.get(path).into_iter().flatten() {
+            others.extend(self.placed(document, work));
+        }
+        others
+    }
+
     /// The file `document` at the placement it states.
     fn placed(
         &self,
@@ -199,7 +217,6 @@ impl PlacedMethod {
 #[derive(Default)]
 pub(super) struct PlacedTypes {
     pub(super) methods: Box<[PlacedMethod]>,
-    /// The fields are left out: no lookup asks for their types at another placement.
     pub(super) read: ReadRows,
 }
 
@@ -237,13 +254,11 @@ impl PlacedTypes {
                 implemented: namespaces.implemented_type(&file, &written[place], work),
             });
         }
-        let mut read = ReadRows::default();
-        if document.placement.module().is_some() {
-            read.returns = namespaces.return_owners_of(&file, work);
-        }
+        let is_module = document.placement.module().is_some();
+        let read = is_module.then(|| ReadRows::of(namespaces, &file, work));
         Self {
             methods: methods.into(),
-            read,
+            read: read.unwrap_or_default(),
         }
     }
 }
@@ -467,13 +482,18 @@ impl<'source> Namespaces<'source> {
         declared
     }
 
-    /// The type of the field at `path`, read in the own crate of the file that declares it.
+    /// The type of the field at `path`, read in the own crate of the file that declares it,
+    /// or at the other placement that states the field.
     pub(super) fn own_field(&self, path: &[String]) -> Option<FieldType<'source>> {
         let row = self.stated.row(TableName::Fields, path);
         let declared = row.and_then(|(_, by)| {
             let by = by.named()?;
-            let owner = self.types.rows(by.path.as_str())?.own.field(by.ordinal())?;
+            let types = self.types.rows(by.path.as_str())?;
+            let owner = types.stated_field(by)?;
             self.bind_owner(owner).unwrap_or_else(|_| {
+                if by.field_placement().is_some() {
+                    return None;
+                }
                 let field = self.bind(TableName::Fields, by)?;
                 let file = self.source_files.0.get(by.path.as_str())?;
                 self.declared_field_type(file, field, &mut Work::new())

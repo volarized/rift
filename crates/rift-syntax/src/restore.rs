@@ -562,7 +562,7 @@ fn validate_module_path(
             .map_err(|_| errors::syntax::facts_range_invalid().error())?;
         let end = usize::try_from(literal.end)
             .map_err(|_| errors::syntax::facts_range_invalid().error())?;
-        if path.as_str().is_empty()
+        if !crate::RustModulePath::is_source_path(path)
             || literal.start == literal.end
             || literal.end > symbol.item_range.start
             || source.get(start..end) != Some(path.as_str())

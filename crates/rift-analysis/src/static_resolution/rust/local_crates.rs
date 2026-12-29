@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ProjectPath;
-use rift_syntax::{RustAttribute, StaticCall};
+use rift_syntax::{RustAttribute, StaticBindingKind, StaticCall};
 
 use super::super::replay::changed_rows::ChangedRows;
 use super::super::replay::lookups::{Asked, Cell, Key, Row, Table, TableName, written_out};
@@ -16,8 +16,25 @@ pub(super) struct LocalCrates {
     /// The crates that link a local crate. A pass asks this first, so a crate without one
     /// asks for no name.
     pub(super) linking: Table<String, ()>,
-    /// The local crate a crate links under a name; a repeated name has no unique target.
-    pub(super) dependencies: Table<(String, String), Option<String>>,
+    /// The local crate a crate links under a name.
+    pub(super) dependencies: Table<(String, String), LinkedCrate>,
+}
+
+/// A local crate that another one links.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LinkedCrate {
+    /// Its lookup name; a repeated name has no unique target.
+    target: Option<String>,
+    /// Whether the crate root declares the name with `extern crate`, which makes it an item
+    /// of that root too.
+    item: bool,
+}
+
+impl Row for LinkedCrate {
+    fn cells(&self, cells: &mut Vec<Cell>) {
+        self.target.cells(cells);
+        cells.push(Cell::Count(usize::from(self.item)));
+    }
 }
 
 impl Default for LocalCrates {
@@ -205,7 +222,7 @@ impl LocalCrates {
         files: &BTreeMap<&str, File<'_>>,
         work: &mut Work,
     ) -> Option<Self> {
-        let mut links = BTreeMap::<String, BTreeMap<String, Option<String>>>::new();
+        let mut links = BTreeMap::<String, BTreeMap<String, LinkedCrate>>::new();
         if !input.namespace().is_local() || roots.len() < 2 && targets.is_empty() {
             return Some(Self::default());
         }
@@ -255,20 +272,20 @@ impl LocalCrates {
                         local_dependency(name, dependency, directory, workspace, &libraries, work)
                     })
                     .filter(|(_, target)| *target != owner);
+                let mut names = BTreeMap::new();
                 for (alias, target) in linked.into_iter().chain(declared) {
-                    if !prelude && !file.is_some_and(|file| declares_extern_crate(file, &alias)) {
-                        continue;
-                    }
-                    links
-                        .entry(owner.to_owned())
-                        .or_default()
+                    names
                         .entry(alias)
-                        .and_modify(|previous| {
+                        .and_modify(|previous: &mut Option<String>| {
                             if previous.as_ref() != Some(target) {
                                 *previous = None;
                             }
                         })
-                        .or_insert(Some(target.clone()));
+                        .or_insert_with(|| Some(target.clone()));
+                }
+                let names = linked_names(&names, file, prelude, work);
+                if !names.is_empty() {
+                    links.entry(owner.to_owned()).or_default().extend(names);
                 }
             }
         }
@@ -304,16 +321,28 @@ impl<'source> Namespaces<'source> {
         let site = parts.as_deref().map_or(ArgumentSite::Unknown, |parts| {
             super::owner_site(file, call.callee_range, parts)
         });
-        let mut path = self.spelled_parts(file, position, parts.as_deref()?, true, work)?;
+        let parts = parts.as_deref()?;
+        let spelled = self.spelled_parts(file, position, parts, true, work);
+        let of_root = spelled.is_none();
+        let mut path = match spelled {
+            Some(path) => path,
+            None => self
+                .resolved_path(file, position, parts, work)?
+                .get(1..)?
+                .to_vec(),
+        };
         let (head, tail) = path.split_first_mut()?;
         if tail.is_empty() {
             return None;
         }
-        let target = self
+        let linked = self
             .local_crates
             .dependencies
-            .get(&(owner.clone(), head.clone()))?
-            .as_ref()?;
+            .get(&(owner.clone(), head.clone()))?;
+        if of_root && !(linked.item && self.names_no_module(owner, head)) {
+            return None;
+        }
+        let target = linked.target.as_ref()?;
         if file
             .document
             .source
@@ -323,6 +352,12 @@ impl<'source> Namespaces<'source> {
         }
         head.clone_from(target);
         self.extern_local_callee(file, call, &path, site, work)
+    }
+
+    /// Whether no module and no type of the root of the crate `owner` has the name `item`.
+    fn names_no_module(&self, owner: &str, item: &str) -> bool {
+        let path = [owner.to_owned(), item.to_owned()];
+        !self.states(TableName::Modules, &path) && !self.has_item(TableName::Types, &path)
     }
 }
 
@@ -334,12 +369,60 @@ type Libraries<'a> = BTreeMap<&'a str, (String, String, String)>;
 /// whether it is an example, a test or a benchmark.
 type PackageCrate<'a> = (&'a str, &'a str, Option<&'a String>, bool);
 
+/// The local crates among `names` a crate with the root `file` links, by the name its paths
+/// give each one. An `extern crate` item of the root adds the name it declares, and hides
+/// another crate linked under it.
+fn linked_names(
+    names: &BTreeMap<String, Option<String>>,
+    file: Option<&File<'_>>,
+    prelude: bool,
+    work: &mut Work,
+) -> BTreeMap<String, LinkedCrate> {
+    let mut linked = names
+        .iter()
+        .filter(|(name, _)| prelude || file.is_some_and(|file| declares_extern_crate(file, name)))
+        .map(|(name, target)| {
+            let target = target.clone();
+            (
+                name.clone(),
+                LinkedCrate {
+                    target,
+                    item: false,
+                },
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let Some(file) = file else {
+        return linked;
+    };
+    let root = crate::analyzer::module::rust_file_scope(file.document.source);
+    for binding in &file.rust_extern_aliases {
+        work.charge();
+        let StaticBindingKind::RustExternCrate { crate_name } = binding.kind else {
+            continue;
+        };
+        if root != Some(binding.scope) || file.conditional(crate_name) {
+            continue;
+        }
+        let (Some(declared), Some(name)) = (file.text(crate_name), file.text(binding.name)) else {
+            continue;
+        };
+        if let Some(target) = names.get(declared) {
+            let target = target.clone();
+            linked.insert(name.to_owned(), LinkedCrate { target, item: true });
+        } else {
+            linked.remove(name);
+        }
+    }
+    linked
+}
+
 /// Whether the crate root `file` declares `extern crate name;` under the crate's own name.
 fn declares_extern_crate(file: &File<'_>, name: &str) -> bool {
     file.facts.bindings().iter().any(|binding| {
         matches!(
             binding.kind,
-            rift_syntax::StaticBindingKind::RustExternCrate { crate_name }
+            StaticBindingKind::RustExternCrate { crate_name }
                 if file.text(crate_name) == Some(name) && file.text(binding.name) == Some(name)
         )
     })

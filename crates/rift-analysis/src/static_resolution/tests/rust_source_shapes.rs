@@ -1079,6 +1079,77 @@ fn rust_local_path_dependencies_name_the_dependency_crate_from_edition_2018() {
 }
 
 #[test]
+fn a_call_reaches_a_workspace_member_through_the_name_extern_crate_gives_it() {
+    const ALIASED: &str = "use renamed::alloc::Allocator;\n\
+        pub fn aliased() { Allocator::get(); renamed::assist(); }\n\
+        pub fn of_root() { crate::renamed::assist(); crate::helper::assist(); }\n\
+        pub fn direct() { helper::assist(); }\n\
+        mod below { pub fn hidden() { crate::uses::renamed::assist(); } }\n";
+    let manifests = |edition: &str| {
+        format!(
+            "[package]\nname = \"user\"\nversion = \"0.1.0\"\nedition = \"{edition}\"\n\n\
+             [dependencies]\nhelper = {{ path = \"../helper\" }}\n"
+        )
+    };
+    let called = |edition: &str, root: &str| {
+        let files = [
+            ("helper/src/lib.rs", "pub mod alloc; pub fn assist() {}"),
+            (
+                "helper/src/alloc.rs",
+                "pub struct Allocator; impl Allocator { pub fn get() {} }",
+            ),
+            ("user/src/lib.rs", root),
+            ("user/src/uses.rs", ALIASED),
+        ];
+        let manifests = [
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"helper\", \"user\"]\n",
+            ),
+            (
+                "helper/Cargo.toml",
+                "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("user/Cargo.toml", &manifests(edition)),
+        ];
+        resolution("rust", &files, &manifests)
+            .occurrences
+            .iter()
+            .filter(|occurrence| {
+                occurrence.role == ReferenceRole::Call
+                    && occurrence.binding.unit().to_string().ends_with("uses.rs")
+            })
+            .map(|occurrence| source_of(occurrence, ALIASED).to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    let renamed = "extern crate helper as renamed; mod uses;";
+    assert_eq!(
+        called("2021", renamed),
+        [
+            "Allocator::get()",
+            "crate::renamed::assist()",
+            "helper::assist()",
+            "renamed::assist()",
+        ]
+    );
+    assert_eq!(
+        called("2015", renamed),
+        [
+            "Allocator::get()",
+            "crate::renamed::assist()",
+            "renamed::assist()",
+        ]
+    );
+    assert_eq!(called("2021", "mod uses;"), ["helper::assist()"]);
+    assert_eq!(
+        called("2021", "extern crate elsewhere as helper; mod uses;"),
+        [""; 0]
+    );
+}
+
+#[test]
 fn rust_trait_path_calls_skip_implementations_without_a_receiver() {
     let source = "pub trait Build { fn build() -> u8; fn size(&self) -> u8; }\n\
                   pub struct Page;\n\
