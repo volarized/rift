@@ -3153,6 +3153,231 @@ fn occurrence_records_bind_file_modules_and_release_targets() -> TestResult {
     Ok(())
 }
 
+/// The service over `files`, built while each of `closed`, files among them or folders, has
+/// `mode`.
+#[cfg(unix)]
+fn built_beside_closed(
+    files: &[(&str, &str)],
+    closed: &[&str],
+    mode: u32,
+) -> TestResult<(tempfile::TempDir, ReadService)> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    for (path, text) in files {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().ok_or("a folder")?)?;
+        std::fs::write(path, text)?;
+    }
+    let mut open = Vec::new();
+    for closed in closed {
+        let closed = root.join(closed);
+        open.push((closed.clone(), std::fs::metadata(&closed)?.permissions()));
+        std::fs::set_permissions(closed, std::fs::Permissions::from_mode(mode))?;
+    }
+    let service = build(root);
+    for (closed, permissions) in open {
+        std::fs::set_permissions(closed, permissions)?;
+    }
+    Ok((directory, service?))
+}
+
+/// What `symbols` names as unreadable for `address`. `edges` and `flows` say the same, and none
+/// of the three names a closest symbol beside it.
+#[cfg(unix)]
+fn unreadable(service: &ReadService, address: &str) -> TestResult<Option<String>> {
+    use rift_protocol::mcp_edges::EdgesInclude;
+    use rift_protocol::read::TraversalDirection::In;
+
+    let request: SymbolCandidatesParams =
+        serde_json::from_value(serde_json::json!({ "fqdn": address }))?;
+    let context = service.local_context()?;
+    let read = service.symbol_candidates(&request, &context)?;
+    assert!(read.is_valid_for_request(&request), "{read:?}");
+    let place = read.unreadable.as_ref().map(ToString::to_string);
+    assert!(place.is_none() || read.closest.is_empty(), "{read:?}");
+
+    let claims = rift_index::ProviderClaims::default();
+    let held = service.edge_publication(&request, &[In], &context, &claims, &|| false)?;
+    let include = EdgesInclude::default();
+    let edges = service.every_published_edge(&held, &request, &[In], include, &context)?;
+    assert_eq!(edges.unreadable, read.unreadable);
+    assert_eq!(edges.closest, read.closest);
+
+    let params = serde_json::from_value(serde_json::json!({"from": address, "to": address}))?;
+    let flows = service.flows_in_context(&params, &context, &claims, |record| record, None);
+    if let Some(place) = &place {
+        let error = flows.err().ok_or("a refusal")?;
+        assert_eq!(error.slug(), errors::server::read_permission_denied::SLUG);
+        assert_eq!(error.message(), place);
+    } else if let Err(error) = flows {
+        assert_ne!(error.slug(), errors::server::read_permission_denied::SLUG);
+    }
+    Ok(place)
+}
+
+/// Whether a symbol exists is not known in a file or folder that this process may not open, so
+/// the answer names that one, also below a project's `src`.
+#[cfg(unix)]
+#[test]
+fn an_address_in_a_closed_file_or_folder_names_it() -> TestResult {
+    let own = ("app.py", "def inner_pkg(): pass\n");
+    let project = ("pyproject.toml", "[project]\nname = 'demo'\n");
+    let packed = ("src/pkg/inner.py", "def inner_pkg(): pass\n");
+    let inner = ("pkg/inner.py", "def inner_pkg(): pass\n");
+    let package = ("pkg/__init__.py", "def inner_pkg(): pass\n");
+    let script = ("lib/a.ts", "export function inner() {}\n");
+    let beside = ("lib.ts", "export function other() {}\n");
+    let other = ("src/pkg/other.py", "def other(): pass\n");
+    let python = "rift://symbol/python/pkg/inner#inner_pkg";
+    let whole = "rift://symbol/python/pkg#inner_pkg";
+    let typescript = "rift://symbol/typescript/lib/a#inner";
+    for (files, closed, mode, address, named) in [
+        (
+            vec![own, inner],
+            "pkg/inner.py",
+            0o000,
+            python,
+            "file pkg/inner.py",
+        ),
+        (vec![own, inner], "pkg", 0o000, python, "folder pkg"),
+        (vec![own, inner], "pkg", 0o444, python, "file pkg/inner.py"),
+        (
+            vec![own, package],
+            "pkg/__init__.py",
+            0o000,
+            whole,
+            "file pkg/__init__.py",
+        ),
+        (
+            vec![own, project, packed],
+            "src/pkg",
+            0o000,
+            python,
+            "folder src/pkg",
+        ),
+        (
+            vec![own, script],
+            "lib/a.ts",
+            0o000,
+            typescript,
+            "file lib/a.ts",
+        ),
+        (vec![own, script], "lib", 0o000, typescript, "folder lib"),
+        // An open file beside the folder, or in one of the same package, does not hold the module.
+        (vec![beside, script], "lib", 0o000, typescript, "folder lib"),
+        (
+            vec![own, project, inner, other],
+            "pkg",
+            0o000,
+            python,
+            "folder pkg",
+        ),
+    ] {
+        let (_directory, service) = built_beside_closed(&files, &[closed], mode)?;
+        let expected = format!("{named} cannot be opened: permission denied");
+        assert_eq!(unreadable(&service, address)?, Some(expected), "{mode:o}");
+    }
+    Ok(())
+}
+
+/// A closed folder holds the modules below its path. The module at that path is one of a file
+/// beside the folder, which is named when it is closed too.
+#[cfg(unix)]
+#[test]
+fn a_closed_folder_does_not_hold_the_module_beside_it() -> TestResult {
+    let address = "rift://symbol/typescript/lib#other";
+    let script = ("lib/a.ts", "export function inner() {}\n");
+    let beside = ("lib.ts", "export function other() {}\n");
+    let open = ("app.ts", "export function other() {}\n");
+
+    let files = [open, script, beside];
+    let (_directory, service) = built_beside_closed(&files, &["lib", "lib.ts"], 0o000)?;
+    let named = unreadable(&service, address)?;
+    let expected = "file lib.ts cannot be opened: permission denied";
+    assert_eq!(named.as_deref(), Some(expected));
+
+    let (_directory, service) = built_beside_closed(&[open, script], &["lib"], 0o000)?;
+    assert_eq!(unreadable(&service, address)?, None);
+    let request = serde_json::from_value(serde_json::json!({ "fqdn": address }))?;
+    let read = service.symbol_candidates(&request, &service.local_context()?)?;
+    assert!(!read.closest.is_empty(), "{read:?}");
+    Ok(())
+}
+
+/// An address that need not be in the closed place gets the answer it gets without one.
+#[cfg(unix)]
+#[test]
+fn an_address_that_a_closed_place_may_not_hold_does_not_exist() -> TestResult {
+    const LISTED: &str = "[build-system]\nrequires = ['setuptools==80.9.0']\n\
+         build-backend = 'setuptools.build_meta'\n[tool.setuptools]\npackages = ['pkg']\n";
+    let own = ("app.py", "def other(): pass\n");
+    let inner = ("pkg/inner.py", "def inner_pkg(): pass\n");
+    let stub = ("pkg/inner.pyi", "def other() -> None: ...\n");
+    let packed = ("src/pkg/other.py", "def other(): pass\n");
+    let project = ("pyproject.toml", "[project]\nname = 'demo'\n");
+    let listed = ("pyproject.toml", LISTED);
+    let ignored = (".gitignore", "pkg/\n");
+    let library = ("json/inner.py", "def inner(): pass\n");
+    let script = ("lib/a.ts", "export function inner() {}\n");
+    let beside = ("lib.ts", "export function other() {}\n");
+    let manifest = (
+        "Cargo.toml",
+        "[package]\nname = 'demo'\nversion = '1.0.0'\n",
+    );
+    let root = ("src/lib.rs", "pub mod inner;\npub fn other() {}\n");
+    let module = ("src/inner.rs", "pub fn inner() {}\n");
+    let python = "rift://symbol/python/pkg/inner#inner_pkg";
+    for (files, closed, address) in [
+        // Another module, another language, and a name that only begins like the folder.
+        (
+            vec![own, inner],
+            "pkg/inner.py",
+            "rift://symbol/python/pkg/innr#inner_pkg",
+        ),
+        (
+            vec![own, inner],
+            "pkg/inner.py",
+            "rift://symbol/typescript/pkg/inner#inner_pkg",
+        ),
+        (
+            vec![own, inner],
+            "pkg",
+            "rift://symbol/python/pkg_two/inner#inner_pkg",
+        ),
+        // An open file is a part of the same module.
+        (vec![own, inner, stub], "pkg/inner.py", python),
+        (
+            vec![script, beside],
+            "lib",
+            "rift://symbol/typescript/lib#missing",
+        ),
+        // The folder adds nothing to the names of the modules in it.
+        (vec![own, project, packed], "src", python),
+        // The manifest selects the modules.
+        (vec![own, listed, inner], "pkg/inner.py", python),
+        // The rules hide the folder.
+        (vec![own, ignored, inner], "pkg", python),
+        // The address belongs to the standard library.
+        (
+            vec![own, library],
+            "json",
+            "rift://symbol/python/json/inner#inner",
+        ),
+        // The path of a Rust file does not tell its module.
+        (
+            vec![manifest, root, module],
+            "src/inner.rs",
+            "rift://symbol/rust/demo/inner#inner",
+        ),
+    ] {
+        let (_directory, service) = built_beside_closed(&files, &[closed], 0o000)?;
+        assert_eq!(unreadable(&service, address)?, None, "{closed}: {address}");
+    }
+    Ok(())
+}
+
 // One question can name many addresses the project does not hold. Their closest symbols come
 // from one pass over the project and are those each address gets alone.
 #[test]

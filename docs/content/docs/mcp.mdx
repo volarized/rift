@@ -347,7 +347,10 @@ one address, such as the `cfg(unix)` and `cfg(windows)` sources of `data_dir`:
 
 An address that does not exist returns an empty `sources` list and the closest served symbol
 addresses. If Rift does not read the standard library that owns the address, the answer names
-that library and its version so the agent can select a package context.
+that library and its version so the agent can select a package context. If the address points
+into a file or folder that Rift has no permission to open, `unreadable` names it. Rift can tell
+this for JavaScript and TypeScript, except the files that the root `package.json` names as
+entries, and for Python where `pyproject.toml` lists no modules.
 
 A `source` that disagrees with the symbol fails with `invalid_request` naming both. One failed
 address fails the whole request.
@@ -390,7 +393,8 @@ applies to every address: a source with fewer pages gives its page count without
 
 In a list, an address Rift cannot read keeps its place and gives the reason, and the other
 addresses are still answered. When the addresses belong to several projects, each source names
-its own context.
+its own context. For a file that Rift has no permission to open, the reason names the file or the
+closed folder it is in. Give Rift permission and send the same request again.
 
 To read a package or library source larger than 1 MiB, add a byte range to its address.
 
@@ -423,7 +427,7 @@ that found each edge.
 
 For a symbol of a library, `in` lists the uses in your project that Rift's own analysis finds,
 and `out` stays empty. A standard library symbol that the project doesn't use names its library,
-as in `symbols`.
+and a symbol in a file or folder that Rift cannot open names that, as in `symbols`.
 
 When a [language engine](/docs/developer/configuration#languages-and-lsp), such as
 rust-analyzer, is configured for the language, `edges` waits for it and adds the edges it finds.
@@ -533,17 +537,32 @@ With several checkouts, a side that reads live files, staged files or `HEAD` nam
 without `worktree` it is refused, and the refusal lists the worktrees. Files that the checkout's
 ignore rules name are not compared with its live files, also when Git tracks them.
 
-A Git submodule has one entry, when its commit differs between the two states: the entry names its
-folder and both commits. The symbols inside it are not listed. To compare those, start `rift mcp`
-in the submodule's folder.
+A Git submodule has one entry when its commit differs between the two states, or when its live
+files are edited: the entry names its folder and both commits, and marks edited files. A new file
+counts there once Rift has indexed it, also before `git add`. The symbols inside a submodule are
+not listed. To compare those, start `rift mcp` in the submodule's folder. The `:change` service
+of `search` lists no submodules.
+
+A submodule is listed only if the ignore rules and `[source]` patterns show one of its files.
+Where it is not checked out, Rift asks them about a file directly in its folder: an `include` for
+a deeper folder only, or one with a set of characters such as `[ch]`, then does not list it.
+
+A live file that Rift cannot open, for example because of its permissions, has one entry with its
+path, unless its size, modification time, inode and owner show that it is unchanged. Its symbols
+are not listed. A folder that Rift cannot open has one entry with its path, if the other state or
+Git's index names a file in it or a submodule there. The files and submodules there have none. The
+`:change` service lists none of these entries. `rift server logs` names each such file, and each
+such folder with a compared file.
 
 This request compares the `baseline` branch with `HEAD`, where the documentation of
 `load_config` changed:
 
 <ReadExample name="change" />
 
-Each entry names its `kind`, `modified`, `added`, or `removed`, with the `before` and `after`
-sources that exist. `page` and `max_results` select a page of entries. Use the
+Each entry names its `kind`, `modified`, `added`, `removed`, or `unreadable`, with the `before`
+and `after` sources that exist. The entry of a file or folder that Rift cannot open, such as
+every `unreadable` one, has neither: it names the file in `unreadable_file` or the folder in
+`unreadable_folder`. `page` and `max_results` select a page of entries. Use the
 [`:change` service](#search-change) to filter or join the comparison in SPARQL.
 
 An edit to a manifest such as `pyproject.toml` can give symbols in unedited files a new address.

@@ -1864,6 +1864,8 @@ fn change_record(
     };
     ContributionChange {
         submodule: None,
+        unreadable_file: None,
+        unreadable_folder: None,
         kind,
         before: before.map(identity),
         after: after.map(identity),
@@ -2682,6 +2684,7 @@ fn source_symbols(fixture: &SyntaxFixture) -> rift_protocol::mcp_symbol::Symbols
             }],
             pagination: fixture.pagination.clone(),
             library: None,
+            unreadable: None,
             closest: Vec::new(),
         }],
         warnings: fixture.warnings.clone(),
@@ -3504,6 +3507,7 @@ fn a_missing_symbol_names_the_closest_symbols_in_text() {
             candidates: Vec::new(),
             pagination: Pagination::new(1, 10, 0),
             library: None,
+            unreadable: None,
             closest: vec![
                 address("rift://symbol/rust/docs_example#beacon"),
                 address("rift://symbol/rust/docs_example#data_dir"),
@@ -3549,6 +3553,38 @@ fn a_missing_symbol_in_edges_names_the_closest_symbols_in_text() {
             "rift://symbol/rust/docs_example#data_dir",
         ],
     );
+}
+
+/// `symbols` and `edges` name the closed file or folder in place of the closest symbols.
+#[test]
+fn a_symbol_in_a_closed_place_names_it_in_text() {
+    let symbol = "rift://symbol/python/pkg/inner#inner_pkg";
+    let context =
+        json!({"value": "worktree=.", "worktree": "/work/example-project", "branch": "main"});
+    for (kind, path) in [("file", "pkg/inner.py"), ("folder", "pkg")] {
+        let place = json!({"kind": kind, "path": path});
+        let symbols: rift_protocol::mcp_symbol::SymbolsResult = serde_json::from_value(json!({
+            "context": context,
+            "symbols": [{"symbol": symbol, "sources": [], "unreadable": place}],
+        }))
+        .expect("a symbols answer");
+        let edges: rift_protocol::mcp_edges::EdgesToolResult = serde_json::from_value(json!({
+            "context": context,
+            "symbols": [{
+                "symbol": symbol,
+                "edges": {"in": {"total": 0, "items": []}},
+                "unreadable": place,
+                "page": 1,
+                "pages": 1,
+            }],
+        }))
+        .expect("an edges answer");
+        let sentence =
+            format!("{symbol} cannot be read: {kind} {path} cannot be opened: permission denied.");
+        let expected = [sentence.as_str(), "context: worktree=. (main worktree)"];
+        golden(&symbols, &expected);
+        golden(&edges, &expected);
+    }
 }
 
 /// A library symbol without a use names its library, and one with uses lists them and says
@@ -3627,6 +3663,7 @@ fn a_standard_library_symbol_names_its_library_in_text() {
                 name: "rust".to_owned(),
                 version: Some("1.98.0".to_owned()),
             }),
+            unreadable: None,
             closest: Vec::new(),
         }],
         warnings: Vec::new(),
@@ -4255,6 +4292,8 @@ fn a_change_answer_lists_modified_added_and_removed_in_aligned_columns() {
         vec![
             ContributionChange {
                 submodule: None,
+                unreadable_file: None,
+                unreadable_folder: None,
                 kind: ChangeKind::Modified,
                 before: Some(change_side(
                     &format!("{config}#load_config"),
@@ -4273,6 +4312,8 @@ fn a_change_answer_lists_modified_added_and_removed_in_aligned_columns() {
             },
             ContributionChange {
                 submodule: None,
+                unreadable_file: None,
+                unreadable_folder: None,
                 kind: ChangeKind::Added,
                 before: None,
                 after: Some(change_side(
@@ -4285,6 +4326,8 @@ fn a_change_answer_lists_modified_added_and_removed_in_aligned_columns() {
             },
             ContributionChange {
                 submodule: None,
+                unreadable_file: None,
+                unreadable_folder: None,
                 kind: ChangeKind::Removed,
                 before: Some(change_side(
                     &format!("{config}#old"),
@@ -4334,7 +4377,10 @@ fn a_changed_submodule_is_named_by_its_folder_and_both_commits() {
                 path: "vendored/lib".to_owned(),
                 before: Some("1111111111111111111111111111111111111111".to_owned()),
                 after: Some("2222222222222222222222222222222222222222".to_owned()),
+                edited_files: true,
             }),
+            unreadable_file: None,
+            unreadable_folder: None,
             kind: ChangeKind::Modified,
             before: None,
             after: None,
@@ -4351,9 +4397,43 @@ fn a_changed_submodule_is_named_by_its_folder_and_both_commits() {
         .expect("change text");
 
     let rows = concat!(
-        "modified | submodule vendored/lib\n",
+        "modified | submodule vendored/lib | edited files\n",
         "  before vendored/lib | commit 1111111111111111111111111111111111111111\n",
         "  after  vendored/lib | commit 2222222222222222222222222222222222222222\n",
+    );
+    assert!(text.ends_with(rows), "{text}");
+}
+
+#[test]
+fn a_file_or_folder_that_cannot_be_read_is_named_by_its_path() {
+    use rift_protocol::change::{ChangeKind, ContributionChange};
+    let unreadable = |file: Option<&str>, folder: Option<&str>| ContributionChange {
+        submodule: None,
+        unreadable_file: file.map(str::to_owned),
+        unreadable_folder: folder.map(str::to_owned),
+        kind: ChangeKind::Unreadable,
+        before: None,
+        after: None,
+    };
+    let answer = change_answer(
+        vec![
+            unreadable(None, Some("src/closed")),
+            unreadable(Some("src/other.py"), None),
+        ],
+        rift_protocol::read::Pagination {
+            page: 1,
+            pages: 1,
+            max_results: 10,
+            total: 2,
+        },
+    );
+
+    let text = super::text_of(&rift_protocol::change::ChangeToolResult::from(answer))
+        .expect("change text");
+
+    let rows = concat!(
+        "unreadable | folder src/closed | cannot be read\n",
+        "unreadable | file src/other.py | cannot be read\n",
     );
     assert!(text.ends_with(rows), "{text}");
 }

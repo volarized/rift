@@ -430,10 +430,11 @@ impl WorkspaceIndex {
             edges: None,
             reads,
         };
-        // A directory, a view or a documentation layer built before this index had this
-        // base answers for no path of it.
+        // A directory, a view, a documentation layer or the modules of the closed places, built
+        // before this index had this base, answer for no path of it.
         self.symbol_declarations = OnceLock::new();
         self.symbol_view = OnceLock::new();
+        self.left_out_reads.denied_places = OnceLock::new();
         self.documentation_layer = OnceLock::new();
         self
     }
@@ -2091,26 +2092,35 @@ impl SymbolDeclarations {
     pub(super) fn held_objects<'held>(
         &'held self,
     ) -> Box<dyn Iterator<Item = HeldObject<'held>> + 'held> {
+        self.held_objects_from(Bound::Unbounded)
+    }
+
+    /// [`Self::held_objects`] from the address `first` on, without passing those before it.
+    pub(super) fn held_objects_from<'held>(
+        &'held self,
+        first: Bound<&SymbolAddress>,
+    ) -> Box<dyn Iterator<Item = HeldObject<'held>> + 'held> {
+        let range = (first, Bound::Unbounded);
         let own = move |(identity, position): (&'held SymbolAddress, &'held Option<usize>)| {
             Some((identity, self.record((*position)?)?))
         };
         let Some(under) = &self.under else {
-            return Box::new(self.objects.iter().filter_map(own));
+            return Box::new(
+                self.objects
+                    .range::<SymbolAddress, _>(range)
+                    .filter_map(own),
+            );
         };
-        let decided =
-            under
-                .selected
-                .iter()
-                .filter_map(move |(identity, selected)| match selected {
-                    Selected::Own => own(self.objects.get_key_value(identity)?),
-                    Selected::Recovered(object) => {
-                        Some((identity, Object::Recovered(object.as_ref())))
-                    }
-                    Selected::Hidden | Selected::Ambiguous | Selected::Base => None,
-                });
+        let decided = under.selected.range::<SymbolAddress, _>(range).filter_map(
+            move |(identity, selected)| match selected {
+                Selected::Own => own(self.objects.get_key_value(identity)?),
+                Selected::Recovered(object) => Some((identity, Object::Recovered(object.as_ref()))),
+                Selected::Hidden | Selected::Ambiguous | Selected::Base => None,
+            },
+        );
         Box::new(Ascending::new(
             decided,
-            under.base.held_objects().filter(|(identity, _)| {
+            under.base.held_objects_from(first).filter(|(identity, _)| {
                 under
                     .selected
                     .get(*identity)
@@ -2586,6 +2596,27 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(view.objects_complete(), whole_view.objects_complete());
+    }
+
+    /// From any address on, both layers give the objects that they give from the first one.
+    #[test]
+    fn the_objects_from_an_address_on_are_the_last_of_all() {
+        let (index, _whole, _roots) = symbol_layers();
+        let declarations = index.declarations().expect("declarations");
+        let from = |first: Bound<&SymbolAddress>| {
+            let objects = declarations.held_objects_from(first);
+            objects
+                .map(|(identity, _)| identity.clone())
+                .collect::<Vec<_>>()
+        };
+        let all = from(Bound::Unbounded);
+        for (file, name) in [("changed", "added"), ("kept", "shared")] {
+            let held = symbol_of(&index, &format!("alpha/src/{file}.rs"), name);
+            assert!(all.contains(&held.expect("a symbol of each layer")));
+        }
+        for (position, first) in all.iter().enumerate() {
+            assert_eq!(from(Bound::Included(first)), all[position..]);
+        }
     }
 
     #[test]

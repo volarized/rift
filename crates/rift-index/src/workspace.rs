@@ -1,5 +1,6 @@
 use rift_core::FileState;
 mod committed;
+mod denied_place;
 mod ignore_rules;
 mod layers;
 mod names;
@@ -616,6 +617,8 @@ impl std::error::Error for ReadableSymbolMissing {}
 #[derive(Debug)]
 pub struct WorkspaceSourcePolicy {
     selected_source: Option<PathBuf>,
+    /// The first folder on the way to the selected source that this process may not look into.
+    pub(crate) closed_folder: Option<crate::source_bytes::ClosedFolder>,
     /// Keeps the accepted directory identity alive while its path policy is used.
     source_root_identity: RootIdentity,
     root: PathBuf,
@@ -717,13 +720,15 @@ impl WorkspaceSourcePolicy {
     }
 
     /// Makes `path` the one visible path of a policy that [`Self::for_sources`] compiled. Of the
-    /// ignore files of its ancestors, those no earlier path needed are read. After an error no
-    /// path is visible.
+    /// ignore files of its ancestors, those no earlier path needed are read, up to the first
+    /// folder this process may not look into: [`Self::check_folders`] refuses that one. After an
+    /// error no path is visible.
     ///
     /// # Errors
     /// Refuses an invalid path, depth overflow and unreadable ignore files.
     pub fn select_source(&mut self, path: &str) -> Result<(), RiftError> {
         self.selected_source = Some(self.root.clone());
+        self.closed_folder = None;
         let selected = self.root.join(path);
         if !rift_protocol::identity::source_unit_path_is_valid(path)
             || path.matches('/').count() > self.limits.directory_depth_max()
@@ -731,9 +736,14 @@ impl WorkspaceSourcePolicy {
         {
             return errors::server::read_source_unavailable().path(path).fail();
         }
+        // Looked for before its ignore file, so that a folder opened meanwhile is not read without.
+        let closed = crate::source_bytes::closed_folder(&self.root, path);
         if let Some(gitignore) = &mut self.gitignore {
             gitignore.read_ancestors(&selected, self.limits)?;
         }
+        // The rules for files, asked of the source, do not tell whether a folder is shown.
+        self.closed_folder =
+            closed.filter(|folder| folder.path != path || self.may_include_descendant(&selected));
         self.selected_source = Some(selected);
         Ok(())
     }
@@ -793,6 +803,7 @@ impl WorkspaceSourcePolicy {
             .transpose()?;
         Ok(Self {
             selected_source: None,
+            closed_folder: None,
             source_root_identity,
             root,
             watched_root,
@@ -860,7 +871,27 @@ impl WorkspaceSourcePolicy {
         &self,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Vec<ProjectPath>, RiftError> {
+        let (paths, _) = self.walk_visible(cancelled)?;
+        Ok(paths)
+    }
+
+    /// The paths of [`Self::visible_paths`], and the folders that this process has no permission
+    /// to list and that can hold a visible file.
+    ///
+    /// # Errors
+    /// Returns discovery or configured-bound refusals.
+    pub fn visible_paths_and_closed_folders(
+        &self,
+    ) -> Result<(Vec<ProjectPath>, Vec<ProjectPath>), RiftError> {
+        self.walk_visible(&|| false)
+    }
+
+    fn walk_visible(
+        &self,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(Vec<ProjectPath>, Vec<ProjectPath>), RiftError> {
         check_cancelled(cancelled)?;
+        let mut denied = BTreeSet::new();
         let builder = source_walk_builder(
             &self.root,
             self.limits.directory_depth_max,
@@ -871,8 +902,8 @@ impl WorkspaceSourcePolicy {
         let selected = projected_walk(
             &self.root,
             builder,
-            self.limits.files_max,
-            0,
+            (self.limits.files_max, 0),
+            &mut denied,
             cancelled,
             |entry| {
                 let depth_max = self.limits.directory_depth_max;
@@ -886,7 +917,13 @@ impl WorkspaceSourcePolicy {
         )?;
         let mut paths: Vec<_> = selected.into_iter().map(|(_, path)| path).collect();
         paths.sort();
-        Ok(paths)
+        let closed = denied
+            .iter()
+            .map(|folder| served_path(&self.root, folder))
+            .filter(|folder| self.may_include_descendant(folder) && is_served(&self.root, folder))
+            .map(|folder| project_path_below(&self.root, &folder))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((paths, closed))
     }
 
     /// One visible path's identity key within the configured file bound: its stat key,
@@ -3534,9 +3571,7 @@ pub struct WorkspaceIndex {
     documentation_layer: OnceLock<Result<Arc<DocumentationLayer<'static>>, RiftError>>,
     symbol_declarations: OnceLock<Result<Arc<SymbolDeclarations>, RiftError>>,
     symbol_view: OnceLock<Result<Arc<WorkspaceSymbolView>, RiftError>>,
-    /// Whether a left-out file leaves the inventory short, found by the first read that
-    /// asks; the next publication is a new index and finds its own.
-    inventory_partial: OnceLock<bool>,
+    left_out_reads: LeftOutReads,
     candidate_reads: Arc<symbol_view::CandidateReads>,
     canonical_examples: Vec<SymbolAddress>,
     /// The held text files holding a line longer than `[search.text] max_chunk`, found by
@@ -3552,6 +3587,16 @@ pub struct WorkspaceIndex {
 }
 
 pub(crate) const CANONICAL_EXAMPLES_MAX: usize = 2;
+
+/// What the first reads that ask find out about the files an index leaves out; the next
+/// publication is a new index and finds its own.
+#[derive(Clone, Debug, Default)]
+struct LeftOutReads {
+    /// Whether one of them leaves the inventory short.
+    inventory_partial: OnceLock<bool>,
+    /// The files and folders left out for want of permission, with their modules.
+    denied_places: OnceLock<Vec<denied_place::DeniedPlace>>,
+}
 
 #[derive(Debug, Default)]
 struct SymbolDeclarations {
@@ -4103,7 +4148,7 @@ impl WorkspaceIndex {
             documentation_layer: OnceLock::new(),
             symbol_declarations: OnceLock::new(),
             symbol_view: OnceLock::new(),
-            inventory_partial: OnceLock::new(),
+            left_out_reads: LeftOutReads::default(),
             candidate_reads: Arc::default(),
             canonical_examples,
             split_line_files: OnceLock::new(),
@@ -4393,7 +4438,7 @@ impl WorkspaceIndex {
             documentation_layer: OnceLock::new(),
             symbol_declarations: OnceLock::new(),
             symbol_view: OnceLock::new(),
-            inventory_partial: OnceLock::new(),
+            left_out_reads: LeftOutReads::default(),
             candidate_reads,
             canonical_examples,
             split_line_files: OnceLock::new(),
@@ -5018,7 +5063,7 @@ impl WorkspaceIndex {
             documentation_layer: OnceLock::new(),
             symbol_declarations: OnceLock::new(),
             symbol_view: OnceLock::new(),
-            inventory_partial: OnceLock::new(),
+            left_out_reads: LeftOutReads::default(),
             candidate_reads: Arc::default(),
             canonical_examples,
             split_line_files: OnceLock::new(),
@@ -7149,7 +7194,7 @@ impl WorkspaceIndex {
     /// Every candidate read asks, and a query over all symbols makes one per symbol, so
     /// the left-out files are matched against the language patterns once per index.
     fn inventory_partial(&self) -> bool {
-        *self.inventory_partial.get_or_init(|| {
+        *self.left_out_reads.inventory_partial.get_or_init(|| {
             #[cfg(test)]
             symbol_view::candidates::COVERAGE_READS.with(|reads| reads.set(reads.get() + 1));
             self.warnings.iter().any(|warning| {
@@ -8594,7 +8639,8 @@ impl GitignoreChain {
         Ok(chain)
     }
 
-    /// Reads the ignore files between the root and `path` that this chain does not hold yet.
+    /// Reads the ignore files between the root and `path` that this chain does not hold yet. None
+    /// is found below a folder that this process may not look into.
     fn read_ancestors(
         &mut self,
         path: &Path,
@@ -8611,7 +8657,14 @@ impl GitignoreChain {
                     self.source_layers(&directory, limits)?;
                 }
                 Ok(_) => break,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    break;
+                }
                 Err(error) => return Err(capture_io_error(&directory, error)),
             }
         }
@@ -8692,8 +8745,8 @@ impl GitignoreChain {
         let folders = projected_walk(
             root,
             builder,
-            limits.files_max,
-            inputs.len(),
+            (limits.files_max, inputs.len()),
+            &mut BTreeSet::new(),
             cancelled,
             |entry| {
                 if !entry.file_type().is_some_and(|kind| kind.is_dir()) {
@@ -15252,6 +15305,42 @@ mod tests {
             assert!(!index.denied_at_or_below(&project("lock")), "{mode:o}");
             assert!(!index.denied_at_or_below(&project("src")), "{mode:o}");
         }
+    }
+
+    /// Beside the visible paths, a walk names a closed folder that can hold one, and no folder
+    /// that the rules hide.
+    #[cfg(unix)]
+    #[test]
+    fn test_visible_paths_come_with_the_closed_folders_the_rules_show() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        for folder in ["shown", "ignored", "excluded"] {
+            fs::create_dir(root.join(folder)).expect("fixture folder");
+            fs::write(root.join(folder).join("held.rs"), "pub fn held() {}\n").expect("source");
+        }
+        fs::write(root.join("lib.rs"), "pub fn kept() {}\n").expect("source");
+        fs::write(root.join(".gitignore"), "ignored/\n").expect("ignore file");
+        let policy = WorkspaceSourcePolicy::build(
+            root,
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::new(Vec::new(), vec!["excluded/**".to_owned()], true),
+            &TextFileInclusion::default(),
+        )
+        .expect("source policy");
+        let set_mode = |mode| {
+            for folder in ["shown", "ignored", "excluded"] {
+                fs::set_permissions(root.join(folder), fs::Permissions::from_mode(mode))
+                    .expect("folder permissions");
+            }
+        };
+        set_mode(0o000);
+        let walked = policy.visible_paths_and_closed_folders();
+        set_mode(0o755);
+        let (paths, closed) = walked.expect("a closed folder does not stop the walk");
+        assert!(paths.contains(&project("lib.rs")), "{paths:?}");
+        assert_eq!(closed, [project("shown")]);
     }
 
     #[test]

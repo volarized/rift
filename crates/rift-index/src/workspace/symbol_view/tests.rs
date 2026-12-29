@@ -1,5 +1,7 @@
 use std::{collections::BTreeMap, fs};
 
+use rift_protocol::identity::SymbolAddress;
+
 use super::super::overlay::objects_assembled;
 use super::super::{SourceVisibility, TextFileInclusion, WorkspaceIndex, WorkspaceIndexLimits};
 
@@ -659,4 +661,33 @@ fn a_binary_file_of_no_declaration_language_keeps_the_inventory_complete() {
     let partial = build();
     assert!(!partial.symbol_view().expect("view").objects_complete());
     assert!(!partial.identity_coverage_complete(&rust).expect("coverage"));
+}
+
+/// A module counts as declared for the names in it alone, not for a folder or a file whose name
+/// only begins the same way.
+#[test]
+fn a_module_is_declared_by_its_own_names_alone() {
+    let root = tempfile::tempdir().expect("workspace");
+    fs::create_dir(root.path().join("lib")).expect("fixture folder");
+    for path in ["lib.ts", "lib-two.ts", "lib/a.ts", "more.ts"] {
+        fs::write(root.path().join(path), "export function held() {}\n").expect("fixture file");
+    }
+    let index = build_with(root.path(), WorkspaceIndexLimits::default());
+    let view = index.symbol_view().expect("view");
+    for (module, declared) in [
+        ("lib", true),
+        ("lib-two", true),
+        ("lib/a", true),
+        ("more", true),
+        ("li", false),
+        ("lib-tw", false),
+        ("lib/a/b", false),
+        ("lib/b", false),
+        ("none", false),
+    ] {
+        let address = format!("rift://symbol/typescript/{module}#missing");
+        let address = SymbolAddress::parse(&address).expect("fixture address");
+        let answer = view.declares_module(&address).expect("module address");
+        assert_eq!(answer, declared, "{module}");
+    }
 }

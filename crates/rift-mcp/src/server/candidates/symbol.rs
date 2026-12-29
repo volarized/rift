@@ -1529,9 +1529,15 @@ mod tests {
             std::fs::write(directory.path().join("package.json"), manifest.to_string())?;
         }
         std::fs::write(directory.path().join(file), body)?;
+        let server = settled_server(directory.path()).await?;
+        Ok((directory, server))
+    }
+
+    /// The server over the files at `root`, once it has read them.
+    async fn settled_server(root: &std::path::Path) -> TestResult<RiftMcp> {
         // Replayed setup events must not rebuild a preparation installed by the fixture.
         let server = Box::pin(RiftMcp::assemble_settled(
-            crate::server::absolute_root(directory.path())?,
+            crate::server::absolute_root(root)?,
             WorkspaceIndexLimits::default(),
             None,
             crate::identity::BuildCheckout::Unversioned,
@@ -1539,12 +1545,12 @@ mod tests {
             crate::validation::LexicalLane::spawn,
             None,
         ))
-        .await?
-        .supervised()
-        .await
-        .with_settled_dependency_context()
-        .await;
-        Ok((directory, server))
+        .await?;
+        Ok(server
+            .supervised()
+            .await
+            .with_settled_dependency_context()
+            .await)
     }
 
     async fn read_edges_of(server: &RiftMcp, name: &str) -> TestResult<EdgesResult> {
@@ -2012,6 +2018,46 @@ mod tests {
             .ok_or_else(|| format!("the use of the library: {outgoing:#?}"))?;
         assert!(library.path.is_none(), "{library:#?}");
         assert_eq!(closest.load(std::sync::atomic::Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    /// A list keeps its other symbols beside one whose file cannot be opened, and `symbols` and
+    /// `edges` name that file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symbol_in_a_closed_file_names_the_file_among_others() -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        crate::server::hermetic_workspace(root, "")?;
+        std::fs::write(root.join("index.ts"), "export function known() {}\n")?;
+        std::fs::write(root.join("closed.ts"), "export function inner() {}\n")?;
+        let mode = std::fs::Permissions::from_mode;
+        std::fs::set_permissions(root.join("closed.ts"), mode(0o000))?;
+        let server = settled_server(root).await?;
+        let addresses = [
+            "rift://symbol/typescript/index#known",
+            "rift://symbol/typescript/closed#inner",
+            "rift://symbol/typescript/index#knwn",
+        ];
+        let symbols = symbols_in(&server, json!({"symbol": addresses}), None).await?;
+        let edges = serde_json::from_value(json!({"symbol": addresses}))?;
+        let Json(edges) = Box::pin(server.edges(crate::parameters::Parameters(edges))).await?;
+        let place = json!({"kind": "file", "path": "closed.ts"});
+        let symbols = serde_json::to_value(symbols)?;
+        let edges = serde_json::to_value(edges)?;
+        for answer in [&symbols, &edges] {
+            let entries = answer["symbols"].as_array().ok_or("a list of symbols")?;
+            let [known, closed, missing] = entries.as_slice() else {
+                return Err(format!("three entries: {answer}").into());
+            };
+            assert!(known["unreadable"].is_null(), "{known}");
+            assert_eq!(closed["unreadable"], place, "{closed}");
+            assert!(closed["closest"].is_null(), "{closed}");
+            assert!(missing["unreadable"].is_null(), "{missing}");
+            assert_eq!(missing["closest"][0], addresses[0], "{missing}");
+        }
         Ok(())
     }
 

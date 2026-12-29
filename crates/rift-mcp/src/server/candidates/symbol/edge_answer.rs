@@ -123,6 +123,8 @@ struct Groups {
     closest: Option<Vec<SymbolAddress>>,
     /// The standard library of the address, when Rift does not read it and finds no use.
     library: Option<rift_protocol::symbol_read::SymbolLibrary>,
+    /// The file or folder of the address, when Rift cannot open it.
+    unreadable: Option<rift_protocol::symbol_read::UnreadablePlace>,
     /// Whether the project uses the address without a declaration of it.
     undeclared: bool,
 }
@@ -132,7 +134,9 @@ impl Groups {
     fn note(&mut self, read: &SymbolEdgesResult) {
         if read.pagination.total == 0 {
             self.library.clone_from(&read.library);
-            self.closest = read.library.is_none().then(|| read.closest.clone());
+            self.unreadable.clone_from(&read.unreadable);
+            let is_missing = read.library.is_none() && read.unreadable.is_none();
+            self.closest = is_missing.then(|| read.closest.clone());
         }
         let mut candidates = read.candidates.iter();
         self.undeclared |= candidates.any(|candidate| candidate.sources.is_empty());
@@ -283,6 +287,7 @@ impl RiftMcp {
                 edges: EdgeDirections { incoming, outgoing },
                 closest,
                 library: group.library,
+                unreadable: group.unreadable,
                 undeclared: group.undeclared,
                 page: params.page,
                 pages: pages_in.max(pages_out),

@@ -16,7 +16,7 @@ Join context keys with `&`: `worktree=agent-a&revision=HEAD~1` reads a commit, `
 
 ## change
 
-Lists the symbols that differ between two states of the repository.
+Lists the symbols and the Git submodules that differ between two states of the repository.
 
 `from` and `to` are contexts, written as in the other tools. Each names its worktree as in the other tools; with one checkout, each defaults to its live files.
 

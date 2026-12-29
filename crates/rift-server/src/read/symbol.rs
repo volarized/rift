@@ -4,7 +4,9 @@ use rift_error::RiftError;
 use rift_protocol::identity::SymbolAddress;
 use rift_protocol::language::ShippedLanguage;
 use rift_protocol::revision::Revision;
-use rift_protocol::symbol_read::{SYMBOL_CLOSEST_MAX, SymbolUnavailableReason};
+use rift_protocol::symbol_read::{
+    SYMBOL_CLOSEST_MAX, SymbolUnavailableReason, UnreadablePlace, UnreadablePlaceKind,
+};
 
 use rift_index::{PublicationEnd, WorkspaceSymbolView};
 
@@ -130,6 +132,7 @@ impl ReadService {
         let missing = missing.map(|answer| Unexplained {
             fqdn: &answer.fqdn,
             library: &mut answer.library,
+            unreadable: &mut answer.unreadable,
             closest: &mut answer.closest,
         });
         self.explain(missing, &|| false)
@@ -151,6 +154,7 @@ impl ReadService {
         let missing = missing.map(|answer| Unexplained {
             fqdn: &answer.fqdn,
             library: &mut answer.library,
+            unreadable: &mut answer.unreadable,
             closest: &mut answer.closest,
         });
         self.explain(missing, cancelled)
@@ -166,13 +170,17 @@ impl ReadService {
             *answer.library = self.unread_library(answer.fqdn)?;
             // An address the served tree holds was left out by the source or the binding of
             // the request, so it is no misspelling.
-            if answer.library.is_none()
-                && self
+            if answer.library.is_some()
+                || self
                     .index
                     .symbol_view()?
                     .established_identity(answer.fqdn)
-                    .is_none()
+                    .is_some()
             {
+                continue;
+            }
+            *answer.unreadable = self.unreadable_place(answer.fqdn)?;
+            if answer.unreadable.is_none() {
                 unknown.push(answer);
             }
         }
@@ -283,6 +291,34 @@ impl ReadService {
         }
     }
 
+    /// [`Self::unreadable_place`] of a symbol that the served tree does not hold and that can
+    /// belong to a standard library, which then names it.
+    ///
+    /// # Errors
+    /// Returns the index read failure.
+    pub(super) fn unreadable_symbol(
+        &self,
+        id: &SymbolAddress,
+    ) -> Result<Option<UnreadablePlace>, RiftError> {
+        match self.unread_library(id)? {
+            Some(_) => Ok(None),
+            None => self.unreadable_place(id),
+        }
+    }
+
+    /// The file or folder `id` points into when this process may not open it and the served
+    /// tree holds nothing there.
+    ///
+    /// # Errors
+    /// Returns the index read failure.
+    pub(super) fn unreadable_place(
+        &self,
+        id: &SymbolAddress,
+    ) -> Result<Option<UnreadablePlace>, RiftError> {
+        let denied = self.index.denied_place_of(id)?;
+        Ok(denied.and_then(unreadable_entry))
+    }
+
     /// The standard library `id` belongs to when the served tree declares nothing in the
     /// first module of `id`, with the version the dependency context names.
     ///
@@ -377,6 +413,19 @@ impl ReadService {
             SymbolPresence::Unavailable(SymbolUnavailableReason::NoResultsFound)
         })
     }
+}
+
+/// The place that `warning` names, if permission is what it lacks.
+pub(super) fn unreadable_entry(
+    warning: &rift_index::WorkspaceIndexWarning,
+) -> Option<UnreadablePlace> {
+    let kind = match warning {
+        rift_index::WorkspaceIndexWarning::UnreadableSource(_) => UnreadablePlaceKind::File,
+        rift_index::WorkspaceIndexWarning::UnreadableFolder(_) => UnreadablePlaceKind::Folder,
+        _ => return None,
+    };
+    let path = warning.path().as_str().to_owned();
+    Some(UnreadablePlace { kind, path })
 }
 
 fn covers_exact_identity(index: &WorkspaceSymbolView, identity: &SymbolAddress) -> bool {
@@ -567,6 +616,7 @@ impl ReadService {
 struct Unexplained<'answer> {
     fqdn: &'answer SymbolAddress,
     library: &'answer mut Option<rift_protocol::symbol_read::SymbolLibrary>,
+    unreadable: &'answer mut Option<UnreadablePlace>,
     closest: &'answer mut Vec<SymbolAddress>,
 }
 

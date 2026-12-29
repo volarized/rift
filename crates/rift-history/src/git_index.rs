@@ -119,6 +119,50 @@ impl StatComparison {
                 .is_racy(index.timestamp(), self.options_for(metadata))
     }
 
+    /// As [`Self::proves`], for a file closed to this process. Closing a file moves its change
+    /// time, so that time is not compared. Its size and modification time alone prove nothing,
+    /// so nothing is proven where Git's `checkStat` asks for no more.
+    fn proves_closed(
+        self,
+        index: &gix::index::State,
+        entry: &gix::index::Entry,
+        metadata: &gix::index::fs::Metadata,
+    ) -> bool {
+        let options = gix::index::entry::stat::Options {
+            trust_ctime: false,
+            ..self.options_for(metadata)
+        };
+        options.check_stat
+            && gix::index::entry::Stat::from_fs(metadata)
+                .is_ok_and(|stat| entry.stat.matches(&stat, options))
+            && !entry.stat.is_racy(index.timestamp(), options)
+    }
+
+    /// Whether the file `entry` of `index` names below `worktree_root` may hold another blob: it
+    /// is gone, is no regular file any more, or its stat record does not prove it unchanged. An
+    /// entry that is no regular file, or whose file Git does not look at, leaves nothing open.
+    pub(crate) fn leaves_open(
+        self,
+        index: &gix::index::State,
+        entry: &gix::index::Entry,
+        worktree_root: &Path,
+    ) -> bool {
+        use gix::index::entry::{Flags, Mode};
+
+        if !matches!(entry.mode, Mode::FILE | Mode::FILE_EXECUTABLE)
+            || entry
+                .flags
+                .intersects(Flags::ASSUME_VALID | Flags::SKIP_WORKTREE)
+        {
+            return false;
+        }
+        let Ok(relative) = gix::path::from_bstr(entry.path(index)) else {
+            return false;
+        };
+        let metadata = gix::index::fs::Metadata::from_path_no_follow(&worktree_root.join(relative));
+        !metadata.is_ok_and(|metadata| metadata.is_file() && self.proves(index, entry, &metadata))
+    }
+
     /// The repository's options, with nanoseconds for a file on the index file's device: the
     /// two share a clock, so the racy test need not stop at the second. Git's `checkStat`
     /// and `trustctime` settings still govern the match.
@@ -169,6 +213,42 @@ impl GitIndexSnapshot {
             return None;
         }
         blob_identity(entry, metadata.len())
+    }
+
+    /// As [`Self::blob`], for the workspace file at `path` that this process cannot open, found
+    /// at `file`. Its size, modification time, inode and owner are compared; its permissions and
+    /// its change time are not, since closing the file moved them.
+    #[must_use]
+    pub fn closed_blob(&self, path: &str, file: &Path) -> Option<FileIdentity> {
+        let (entry, _) = self.checked_entry(path)?;
+        let metadata = gix::index::fs::Metadata::from_path_no_follow(file).ok()?;
+        if !metadata.is_file() || !self.comparison.proves_closed(&self.index, entry, &metadata) {
+            return None;
+        }
+        blob_identity(entry, metadata.len())
+    }
+
+    /// The files that the index names below the workspace folder `folder`, also one with a
+    /// conflict or only intended to add, as Git spells them. One that Git does not check out is
+    /// left out.
+    pub fn files_below(&self, folder: &str) -> impl Iterator<Item = &str> {
+        use gix::index::entry::{Flags, Mode};
+
+        let (inside, prefix) = if self.prefix.is_empty() {
+            (0, format!("{folder}/"))
+        } else {
+            let below = format!("{}/{folder}/", self.prefix);
+            (self.prefix.len() + 1, below)
+        };
+        let entries = self.index.prefixed_entries(prefix.as_bytes().as_bstr());
+        let files = entries.unwrap_or_default().iter().filter(|entry| {
+            matches!(entry.mode, Mode::FILE | Mode::FILE_EXECUTABLE)
+                && !entry.flags.contains(Flags::SKIP_WORKTREE)
+        });
+        files.filter_map(move |entry| {
+            let path = std::str::from_utf8(entry.path(&self.index)).ok()?;
+            path.get(inside..)
+        })
     }
 
     /// The unconflicted entry Git checks at the workspace path `path`, and whether its
@@ -276,6 +356,46 @@ mod tests {
         }
     }
 
+    /// Closing a file moves its change time and nothing else that is compared.
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_file_names_its_blob_by_what_closing_leaves() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        fixture::init(root);
+        for path in ["kept.rs", "edited.rs", "young.rs"] {
+            write_settled(root, path, b"pub fn beacon() {}\n");
+        }
+        fs::File::options()
+            .write(true)
+            .open(root.join("young.rs"))
+            .expect("fixture handle")
+            .set_modified(SystemTime::now() + Duration::from_secs(60))
+            .expect("a modification time after the index file's");
+        fixture::commit_all(root, "initial");
+        let blob = fixture::hash_object(root, "kept.rs");
+        fs::write(root.join("edited.rs"), b"pub fn BEACON() {}\n").expect("edit");
+        for path in ["kept.rs", "edited.rs", "young.rs"] {
+            let closed = fs::Permissions::from_mode(0o000);
+            fs::set_permissions(root.join(path), closed).expect("close file");
+        }
+        let named = |path: &str| {
+            let source = GitIndexSource::open(root).expect("a versioned workspace");
+            let snapshot = source.snapshot().expect("index snapshot");
+            match snapshot.closed_blob(path, &root.join(path)) {
+                Some(FileIdentity::Blob { id, .. }) => Some(id.to_string()),
+                _ => None,
+            }
+        };
+        assert_eq!(named("kept.rs"), Some(blob));
+        assert_eq!(named("edited.rs"), None);
+        assert_eq!(named("young.rs"), None, "as young as the index");
+        fixture::git(root, &["config", "core.checkStat", "minimal"]);
+        assert_eq!(named("kept.rs"), None, "size and time alone");
+    }
+
     #[test]
     fn a_workspace_below_the_repository_root_names_blobs_under_its_prefix() {
         let directory = tempfile::tempdir().expect("repository");
@@ -293,6 +413,35 @@ mod tests {
             snapshot.blob("lib.rs", &file),
             Some(FileIdentity::Blob { .. })
         ));
+    }
+
+    #[test]
+    fn the_files_below_a_folder_are_those_of_that_folder_in_the_workspace() {
+        let directory = tempfile::tempdir().expect("repository");
+        let repository = directory.path();
+        fixture::init(repository);
+        for path in [
+            "pkg/outside.rs",
+            "crate/pkg/lib.rs",
+            "crate/pkg/deep/more.rs",
+            "crate/pkg.rs",
+            "crate/pkgs/other.rs",
+        ] {
+            let absolute = repository.join(path);
+            fs::create_dir_all(absolute.parent().expect("a folder")).expect("fixture folder");
+            fs::write(absolute, b"pub fn beacon() {}\n").expect("fixture file");
+        }
+        fixture::git(repository, &["add", "--all"]);
+        let below = |root: &std::path::Path, folder: &str| {
+            let source = GitIndexSource::open(root).expect("a versioned workspace");
+            let snapshot = source.snapshot().expect("index snapshot");
+            let files = snapshot.files_below(folder).map(str::to_owned);
+            files.collect::<Vec<_>>()
+        };
+        let workspace = repository.join("crate");
+        assert_eq!(below(&workspace, "pkg"), ["pkg/deep/more.rs", "pkg/lib.rs"]);
+        assert_eq!(below(repository, "pkg"), ["pkg/outside.rs"]);
+        assert!(below(&workspace, "absent").is_empty());
     }
 
     #[test]

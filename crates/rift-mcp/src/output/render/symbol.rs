@@ -26,6 +26,7 @@ pub(super) fn canonical(
         symbol,
         sources,
         library,
+        unreadable,
         closest,
         page,
         pages,
@@ -33,6 +34,9 @@ pub(super) fn canonical(
     } = entry;
     if let Some(library) = library {
         return unread_library(out, symbol, library, context);
+    }
+    if let Some(place) = unreadable {
+        return unreadable_place(out, symbol, place, context);
     }
     let (Some(page), Some(pages)) = (page, pages) else {
         return missing(out, symbol, closest.as_deref().unwrap_or_default(), context);
@@ -172,6 +176,20 @@ fn unread_library(
     out.raw_line(0, UNREAD_LIBRARY)
 }
 
+/// Writes the answer for an address in a file or folder that Rift cannot open.
+fn unreadable_place(
+    out: &mut crate::output::text::TextWriter,
+    symbol: &rift_protocol::identity::SymbolAddress,
+    place: &rift_protocol::symbol_read::UnreadablePlace,
+    context: Option<&rift_protocol::context::AnswerContext>,
+) -> Result<(), TextError> {
+    out.raw_line(0, &visible(&format!("{symbol} cannot be read: {place}.")))?;
+    for (label, context) in super::layout::context_label(context) {
+        out.raw_line(0, &format!("{label}: {context}"))?;
+    }
+    Ok(())
+}
+
 /// Writes the answer for an address that does not exist: the sentence and context line, then
 /// the closest addresses.
 fn missing(
@@ -203,6 +221,9 @@ pub(super) fn edges(
 ) -> Result<(), TextError> {
     if let Some(library) = &entry.library {
         return unread_library(out, &entry.symbol, library, context);
+    }
+    if let Some(place) = &entry.unreadable {
+        return unreadable_place(out, &entry.symbol, place, context);
     }
     if let Some(closest) = &entry.closest {
         return missing(out, &entry.symbol, closest, context);

@@ -10,7 +10,7 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-use gix::bstr::{BStr, BString};
+use gix::bstr::{BStr, BString, ByteSlice as _};
 use gix::status::index_worktree;
 use gix::status::plumbing::index_as_worktree::traits::{CompareBlobs, ReadData, SubmoduleStatus};
 use gix::status::plumbing::index_as_worktree::{Change, EntryStatus};
@@ -20,8 +20,17 @@ use rift_core::FileStat;
 use rift_core::constants::RIFT_STATE_DIRECTORY;
 use rift_error::{RiftError, errors};
 
-use crate::Repository;
 use crate::git_index::StatComparison;
+use crate::spelling::{FolderNames, served_form};
+use crate::{Repository, ResolvedRevision, WorkingForm, WorkingForms};
+
+const STATUS_OPERATION: &str = "index.status";
+
+/// Most checkouts with files that are not compared one process writes to its log.
+const UNDECIDED_LOGGED_MAX: usize = 256;
+
+static UNDECIDED: rift_tracing::Mentions =
+    rift_tracing::Mentions::new(STATUS_OPERATION, UNDECIDED_LOGGED_MAX);
 
 /// What a status does with a racy file: one whose stat record equals its index entry, but
 /// that was written no earlier than the index file, so a later write could have left the
@@ -40,31 +49,14 @@ impl Repository {
     /// untracked files that are not ignored, whatever `status.showUntrackedFiles` says.
     /// Rift's own state folder is left out. Reads and hashes no file.
     pub(crate) fn changed_paths(&self, racy: RacyFiles) -> Result<BTreeSet<BString>, RiftError> {
-        let unreadable = |error: gix::Error| {
-            errors::history::storage()
-                .operation("read working tree status")
-                .detail(&error)
-                .error()
-        };
+        let unreadable = |error: gix::Error| unreadable_status(&error);
         let index = self.inner.index_or_empty().map_err(unreadable)?;
         let options = self.inner.stat_options().map_err(unreadable)?;
         let comparison = std::fs::metadata(self.inner.index_path())
             .ok()
             .map(|metadata| StatComparison::new(options, &FileStat::of(&metadata)));
         let head = self.inner.head_tree_id_or_empty().map_err(unreadable)?;
-        let mut paths = BTreeSet::new();
-        self.inner
-            .tree_index_status(
-                &head,
-                &index,
-                None,
-                TrackRenames::Disabled,
-                |change, _, _| {
-                    paths.insert(change.location().to_owned());
-                    Ok(ControlFlow::Continue(()))
-                },
-            )
-            .map_err(unreadable)?;
+        let mut paths = self.staged_paths(&head, &index)?;
         let walk = self
             .inner
             .dirwalk_options()
@@ -97,6 +89,180 @@ impl Repository {
                 .any(|component| component.eq_ignore_ascii_case(RIFT_STATE_DIRECTORY.as_bytes()))
         });
         Ok(paths)
+    }
+
+    /// The paths where `index` differs from `tree`.
+    fn staged_paths(
+        &self,
+        tree: &gix::oid,
+        index: &gix::index::State,
+    ) -> Result<BTreeSet<BString>, RiftError> {
+        let mut paths = BTreeSet::new();
+        self.inner
+            .tree_index_status(tree, index, None, TrackRenames::Disabled, |change, _, _| {
+                paths.insert(change.location().to_owned());
+                Ok(ControlFlow::Continue(()))
+            })
+            .map_err(|error| unreadable_status(&error))?;
+        Ok(paths)
+    }
+
+    /// Whether the working tree holds another content than `head`, its `HEAD` commit, in a file
+    /// whose path `is_visible` accepts: one edited, added or deleted since, staged or not. The
+    /// workspace is the whole working tree. No folder is listed: of the files that Git does not
+    /// track, those at the paths `known` count.
+    ///
+    /// The bytes of a file are compared where its stat record does not prove it unchanged, up
+    /// to the first file that differs. Links and submodules are passed over. So is a file whose
+    /// bytes cannot be compared: one larger than `bytes_max`, one that Git converts with a
+    /// program of its own, or one that this process cannot open. The log says once for a checkout
+    /// how many. Once `cancelled` answers true, no more files are looked at.
+    ///
+    /// # Errors
+    /// Returns [`RiftError`] for an unreadable index, commit or attribute file.
+    pub fn holds_edits(
+        &self,
+        head: &ResolvedRevision,
+        known: &[&str],
+        is_visible: &dyn Fn(&str) -> bool,
+        bytes_max: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<bool, RiftError> {
+        let unreadable = |error: gix::Error| unreadable_status(&error);
+        let index = self.inner.index_or_empty().map_err(unreadable)?;
+        let options = self.inner.stat_options().map_err(unreadable)?;
+        let comparison = std::fs::metadata(self.inner.index_path())
+            .ok()
+            .map(|metadata| StatComparison::new(options, &FileStat::of(&metadata)));
+        let mut files = SavedFiles {
+            repository: self,
+            tree: self.commit_tree(head)?,
+            names: FolderNames::default(),
+            bytes_max,
+            forms: None,
+            undecided: 0,
+        };
+        let staged = self.staged_paths(&files.tree.id, &index)?;
+        let is_open = |entry: &gix::index::Entry| {
+            comparison.is_some_and(|comparison| {
+                comparison.leaves_open(&index, entry, self.worktree_root())
+            })
+        };
+        // A question that nobody waits for ends at the next entry.
+        let open = index
+            .entries()
+            .iter()
+            .filter(|entry| cancelled() || is_open(entry))
+            .map(|entry| entry.path(&index));
+        let untracked = known
+            .iter()
+            .filter(|path| cancelled() || !is_tracked(&index, path))
+            .map(|path| path.as_bytes().as_bstr());
+        for path in staged
+            .iter()
+            .map(|path| path.as_bstr())
+            .chain(open)
+            .chain(untracked)
+        {
+            if cancelled() {
+                return Ok(false);
+            }
+            let Ok(path) = std::str::from_utf8(path) else {
+                continue;
+            };
+            if is_visible(path) && files.differs(path)? {
+                return Ok(true);
+            }
+        }
+        let root = self.worktree_root().display();
+        if files.undecided > 0 && UNDECIDED.first(&root.to_string()) {
+            rift_tracing::warn!(
+                component = "index",
+                operation = STATUS_OPERATION,
+                root = %root,
+                files = files.undecided,
+                "files that may be edited are not compared with their commit"
+            );
+        }
+        Ok(false)
+    }
+}
+
+fn unreadable_status(error: &gix::Error) -> RiftError {
+    errors::history::storage()
+        .operation("read working tree status")
+        .detail(error)
+        .error()
+}
+
+/// Whether `index` names the file at `path`, or a submodule that the file is inside.
+fn is_tracked(index: &gix::index::State, path: &str) -> bool {
+    path.match_indices('/')
+        .map(|(end, _)| &path[..end])
+        .chain([path])
+        .any(|path| index.entry_by_path(path.as_bytes().as_bstr()).is_some())
+}
+
+/// The files of a working tree, compared one by one with those of a commit.
+struct SavedFiles<'a> {
+    repository: &'a Repository,
+    tree: gix::Tree<'a>,
+    names: FolderNames,
+    bytes_max: usize,
+    /// The conversions of Git, built for the first file whose bytes differ.
+    forms: Option<WorkingForms<'a>>,
+    /// The files that cannot be compared.
+    undecided: usize,
+}
+
+impl SavedFiles<'_> {
+    /// Whether the file saved at `path`, as Git spells it, is another one than the commit holds.
+    fn differs(&mut self, path: &str) -> Result<bool, RiftError> {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+
+        let served = served_form(path);
+        let committed = self
+            .repository
+            .served_file((&self.tree, &self.names), served.as_deref().unwrap_or(path))?;
+        let file = self.repository.worktree_root().join(path);
+        let saved = match std::fs::symlink_metadata(&file) {
+            Ok(metadata) => Some(metadata).filter(std::fs::Metadata::is_file),
+            Err(error) if matches!(error.kind(), NotFound | NotADirectory) => None,
+            // In a folder that cannot be opened, whether the file is there is not known.
+            Err(_) => {
+                self.undecided += 1;
+                return Ok(false);
+            }
+        };
+        let (committed, saved) = match (committed, saved) {
+            (None, None) => return Ok(false),
+            (Some(committed), Some(saved)) => (committed, saved),
+            _ => return Ok(true),
+        };
+        let maximum = self.bytes_max as u64;
+        if saved.len() > maximum || self.repository.blob_length(&committed)? > maximum {
+            self.undecided += 1;
+            return Ok(false);
+        }
+        let Ok(saved) = std::fs::read(&file) else {
+            self.undecided += 1;
+            return Ok(false);
+        };
+        let committed = self.repository.blob_bytes(&committed, self.bytes_max)?;
+        if saved == committed {
+            return Ok(false);
+        }
+        let forms = match &mut self.forms {
+            Some(forms) => forms,
+            unbuilt => unbuilt.insert(self.repository.working_forms()?),
+        };
+        match forms.repository_form(path, &saved)? {
+            WorkingForm::Converted(bytes) => Ok(bytes != committed),
+            WorkingForm::Filtered { .. } | WorkingForm::Encoded { .. } => {
+                self.undecided += 1;
+                Ok(false)
+            }
+        }
     }
 }
 
@@ -254,6 +420,151 @@ mod tests {
         assert!(repository.working_tree_matches(&rows).expect("status"));
         write_at(root, "racy.rs", "pub fn RACY() {}\n", 90);
         assert!(!repository.working_tree_matches(&rows).expect("status"));
+    }
+
+    /// Whether `root` holds edits, asked with the untracked file `added.rs`.
+    fn holds_edits(root: &Path, is_visible: &dyn Fn(&str) -> bool) -> bool {
+        let repository = Repository::open(root).expect("open");
+        let head = repository.resolve("HEAD").expect("a commit");
+        repository
+            .holds_edits(&head, &["added.rs"], is_visible, 64, &|| false)
+            .expect("status")
+    }
+
+    #[test]
+    fn an_edit_is_told_by_the_bytes_of_a_visible_file() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        init(root);
+        write_at(root, "lib.rs", "pub fn beacon() {}\n", -120);
+        write_at(root, ".gitattributes", "*.txt text eol=lf\n", -120);
+        write_at(root, "notes.txt", "one\ntwo\n", -120);
+        commit_all(root, "initial");
+        write_at(root, "lib.rs", "pub fn beacon() {}\n", -60);
+        write_at(root, "notes.txt", "one\r\ntwo\r\n", -60);
+        assert_eq!(changes(root), ["lib.rs", "notes.txt"]);
+        assert!(!holds_edits(root, &|_| true), "the same content");
+        write_at(root, "lib.rs", "pub fn beacon() -> u8 { 1 }\n", -30);
+        assert!(holds_edits(root, &|_| true));
+        assert!(!holds_edits(root, &|path| path != "lib.rs"));
+        write_at(root, "lib.rs", "pub fn beacon() {}\n", -20);
+        write_at(root, "added.rs", "pub fn added() {}\n", -20);
+        assert!(holds_edits(root, &|_| true), "a new file");
+        fs::remove_file(root.join("added.rs")).expect("remove the new file");
+        assert!(!holds_edits(root, &|_| true));
+        fs::remove_file(root.join("lib.rs")).expect("remove the committed file");
+        assert!(holds_edits(root, &|_| true), "a deleted file");
+    }
+
+    /// A repository inside, whose files its own status tells, and a file past the bound.
+    #[test]
+    fn a_file_that_is_not_compared_is_no_edit() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        init(root);
+        write_at(root, "long.txt", &"a".repeat(100), -120);
+        commit_all(root, "initial");
+        write_at(root, "long.txt", &"b".repeat(100), -60);
+        let inner = root.join("inner");
+        fs::create_dir(&inner).expect("inner folder");
+        init(&inner);
+        write_at(&inner, "own.rs", "pub fn own() {}\n", -60);
+        commit_all(&inner, "inner");
+        git(root, &["add", "inner"]);
+        write_at(&inner, "own.rs", "pub fn edited() {}\n", -30);
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+            .capture("warn")
+            .install()
+            .expect("capture records");
+        let repository = Repository::open(root).expect("open");
+        let head = repository.resolve("HEAD").expect("a commit");
+        for _ in 0..2 {
+            let edited = repository.holds_edits(&head, &["inner/own.rs"], &|_| true, 64, &|| false);
+            assert!(!edited.expect("status"));
+        }
+        let records = drain.queued_records();
+        assert_eq!(records.len(), 1, "the long file is named once: {records:?}");
+    }
+
+    /// A file is deleted where nothing is found, and not where its folder cannot be opened.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_in_a_closed_folder_is_no_deleted_one() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        init(root);
+        let folder = root.join("src");
+        fs::create_dir(&folder).expect("fixture folder");
+        write_at(root, "src/lib.rs", "pub fn beacon() {}\n", -120);
+        commit_all(root, "initial");
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+            .capture("warn")
+            .install()
+            .expect("capture records");
+        for mode in [0o000, 0o444] {
+            fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).expect("close folder");
+            let edited = holds_edits(root, &|_| true);
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).expect("open folder");
+            assert!(!edited, "{mode:o}");
+        }
+        let records = drain.queued_records();
+        assert_eq!(records.len(), 1, "{records:?}");
+        fs::remove_dir_all(&folder).expect("remove folder");
+        assert!(holds_edits(root, &|_| true), "a deleted folder");
+    }
+
+    /// No entry after the end is looked at, so the edit of the last one is not found.
+    #[test]
+    fn a_comparison_nobody_waits_for_ends_among_the_files() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        init(root);
+        for number in 0..10 {
+            write_at(
+                root,
+                &format!("file{number}.rs"),
+                "pub fn beacon() {}\n",
+                -120,
+            );
+        }
+        commit_all(root, "initial");
+        write_at(root, "file9.rs", "pub fn edited() {}\n", -60);
+        assert!(holds_edits(root, &|_| true));
+        let asked = std::cell::Cell::new(0);
+        let cancelled = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 3
+        };
+        let repository = Repository::open(root).expect("open");
+        let head = repository.resolve("HEAD").expect("a commit");
+        let edited = repository.holds_edits(&head, &[], &|_| true, 64, &cancelled);
+        assert!(!edited.expect("status"));
+        assert!(asked.get() < 10, "{} questions", asked.get());
+    }
+
+    /// The tracked files among the known ones are passed over one by one.
+    #[test]
+    fn a_comparison_nobody_waits_for_ends_among_the_known_files() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        init(root);
+        write_at(root, "lib.rs", "pub fn beacon() {}\n", -120);
+        commit_all(root, "initial");
+        write_at(root, "added.rs", "pub fn added() {}\n", -60);
+        let mut known = vec!["lib.rs"; 10];
+        known.push("added.rs");
+        let asked = std::cell::Cell::new(0);
+        let cancelled = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 3
+        };
+        let repository = Repository::open(root).expect("open");
+        let head = repository.resolve("HEAD").expect("a commit");
+        let edited = repository.holds_edits(&head, &known, &|_| true, 64, &cancelled);
+        assert!(!edited.expect("status"));
+        assert!(asked.get() < 10, "{} questions", asked.get());
     }
 
     #[test]

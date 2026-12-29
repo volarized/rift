@@ -93,7 +93,7 @@ impl SourceFiles {
     /// # Errors
     /// Refuses what [`ReadService::read_source`](crate::ReadService::read_source) refuses,
     /// without its bound on the bytes of one read. A file that does not exist is
-    /// `read_not_found`.
+    /// `read_not_found`, and one that this process may not open is `read_permission_denied`.
     pub fn read(
         &mut self,
         address: &SourceAddress,
@@ -209,9 +209,12 @@ fn selected_file(
     let selected_root = root.to_str().ok_or_else(|| unavailable(address))?;
     let submodule = address.selector("submodule");
     let relative = relative_path(address, path);
-    if !policy.visible(&root.join(&relative)) {
+    let absolute = root.join(&relative);
+    if !policy.visible(&absolute) {
         return Err(unavailable(address));
     }
+    // The rules for files show a folder that those for folders hide: it answers as a missing one.
+    let hides_folder = !policy.may_include_descendant(&absolute);
     let git = |file: &rift_history::GitSourceFile| -> Result<_, RiftError> {
         let bytes = cache.git_source_bytes(file, policy.source_limits())?;
         let identity = FileIdentity::Blob {
@@ -220,31 +223,44 @@ fn selected_file(
         };
         Ok((bytes, identity))
     };
+    let stored = |selection: rift_history::GitSourceSelection| match selection.file(path) {
+        Ok(Some(file)) => git(&file),
+        Ok(None) => Err(not_found(address)),
+        Err(error)
+            if hides_folder && error.slug() == errors::server::read_source_unavailable::SLUG =>
+        {
+            Err(not_found(address))
+        }
+        Err(error) => Err(error),
+    };
     let ((bytes, identity), revision) = match address.selector("revision") {
         Some(revision) => {
             let repository = Repository::open(root)?;
             let revision = repository.resolve(revision)?;
             let id = revision.commit_id();
-            let file = repository
-                .select_source(GitSourceState::Commit(revision), submodule)?
-                .file(path)?
-                .ok_or_else(|| not_found(address))?;
-            (git(&file)?, Some(id))
+            let selection =
+                repository.select_source(GitSourceState::Commit(revision), submodule)?;
+            (stored(selection)?, Some(id))
         }
         None if address.selector("cached").is_some() => {
-            let file = Repository::open(root)?
-                .select_source(GitSourceState::Index, submodule)?
-                .file(path)?
-                .ok_or_else(|| not_found(address))?;
-            (git(&file)?, None)
+            let repository = Repository::open(root)?;
+            let selection = repository.select_source(GitSourceState::Index, submodule)?;
+            (stored(selection)?, None)
         }
         None => {
+            policy.check_folders().map_err(|error| {
+                if error.slug() == errors::server::read_not_found::SLUG {
+                    not_found(address)
+                } else {
+                    error
+                }
+            })?;
             if let Some(submodule) = submodule {
                 rift_history::validate_saved_submodule(root, submodule)?;
             }
             let read = policy.settled_source_bytes(&relative, pauses);
             let (bytes, stat) = read.map_err(|error| {
-                if absent(&root.join(&relative)) {
+                if absent(&absolute) || hides_folder && !absolute.is_file() {
                     not_found(address)
                 } else {
                     error

@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-use rift_error::RiftError;
+use rift_error::{RiftError, errors};
 use rift_index::{OccurrenceFlowEvidence, ProviderClaims};
 use rift_protocol::{
     context::LocalContext,
@@ -15,6 +15,7 @@ use rift_protocol::{
     read::ReadWarning,
     symbol_read::{
         SymbolBinding, SymbolCandidatesParams, SymbolReadErrorContext, SymbolUnavailableReason,
+        UnreadablePlace,
     },
 };
 use rift_provider::traversal::{self, FlowEnd, FlowWalk, FlowWalkLimits, WalkStep};
@@ -383,6 +384,30 @@ fn unwalked(
     })
 }
 
+/// The refusal of `endpoint` when it points into a file or folder that this process may not
+/// open: whether it exists is then not known.
+fn unreadable_endpoint(
+    reads: &ReadService,
+    endpoint: &FlowEndpoint,
+) -> Result<Option<RiftError>, RiftError> {
+    let place = match endpoint {
+        FlowEndpoint::Symbol(symbol) => reads.unreadable_symbol(symbol)?,
+        FlowEndpoint::Selection(selected) => reads.unreadable_symbol(&selected.fqdn)?,
+        FlowEndpoint::Source(source) => {
+            let path = super::source_bytes::publication_path(source).ok();
+            path.and_then(|path| reads.workspace_index().denied_place_at(&path))
+                .and_then(super::symbol::unreadable_entry)
+        }
+    };
+    Ok(place.map(|place| {
+        errors::server::read_permission_denied()
+            .entry(place.kind.as_str())
+            .path(place.path)
+            .reason(UnreadablePlace::REASON)
+            .error()
+    }))
+}
+
 fn endpoint_error(
     reads: &ReadService,
     endpoint: &FlowEndpoint,
@@ -401,6 +426,10 @@ fn endpoint_error(
             context.detail
         );
         return reason.read_error("flows", &SymbolReadErrorContext::new(&detail));
+    }
+    match unreadable_endpoint(reads, endpoint) {
+        Ok(None) => {}
+        Ok(Some(error)) | Err(error) => return error,
     }
     let mut detail = format!("{} does not exist", context.detail);
     let symbol = match endpoint {

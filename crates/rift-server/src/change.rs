@@ -29,8 +29,10 @@ use std::{
 mod reexports;
 mod stored_forms;
 mod submodules;
+mod unreadable;
 
 use reexports::{NameAddresses, NameChange};
+use unreadable::Unreadable;
 
 /// The state one checkout published, and the configuration it was captured under.
 #[derive(Clone, Debug)]
@@ -144,9 +146,14 @@ struct SelectedSide {
     languages: LanguageFileSelections,
     repository: PathBuf,
     identities: BTreeMap<String, Stamp>,
+    /// The folders of the saved files that this process cannot read: none of the files there is
+    /// among `identities`.
+    closed: std::collections::BTreeSet<String>,
     /// The submodules the selected Git state records, or Git's index beside the saved files
     /// where their folders are there. None of the files inside is one of this side.
     submodules: rift_history::RecordedSubmodules,
+    /// The saved files inside those submodules that the checkout knows.
+    inside: BTreeMap<String, Stamp>,
     /// Git's index beside the saved files; none for a commit or the staged files.
     snapshot: Option<rift_history::GitIndexSnapshot>,
     files: std::rc::Rc<BTreeMap<String, rift_history::TreeFile>>,
@@ -190,20 +197,7 @@ impl SelectedSide {
                     .to_owned(),
             );
         }
-        let selected = match selector.revision.as_deref() {
-            Some(revision) => {
-                let revision = repository.resolve(revision)?;
-                selector.revision = Some(revision.commit_id());
-                Some(repository.select_source(
-                    GitSourceState::Commit(revision),
-                    selector.submodule.as_deref(),
-                )?)
-            }
-            None if selector.cached => Some(
-                repository.select_source(GitSourceState::Index, selector.submodule.as_deref())?,
-            ),
-            None => None,
-        };
+        let selected = selected_state(repository, &mut selector)?;
         // A commit is the same in every checkout, so its addresses name the main one no more
         // than they do where that checkout answers.
         if selector.revision.is_some() && in_main_checkout {
@@ -221,9 +215,11 @@ impl SelectedSide {
         let repository_id = repository.common_directory().to_path_buf();
         let visible = rift_index::RevisionPaths::build(&root, &visibility)?;
         let mut identities = BTreeMap::new();
+        let mut closed = std::collections::BTreeSet::new();
         let mut files = BTreeMap::new();
         let mut snapshot = None;
         let mut submodules;
+        let mut inside = BTreeMap::new();
         let policy = if let Some(selected) = &selected {
             let (listed, recorded) = selected.inventory(&|path| visible.includes(path))?;
             submodules = recorded;
@@ -237,25 +233,16 @@ impl SelectedSide {
             None
         } else {
             let published = reads.of(&root);
-            let policy = if let Some(published) = published {
-                published
-                    .source_policy_handle()
-                    .ok_or_else(|| unavailable("saved source policy"))?
-            } else {
-                std::sync::Arc::new(rift_index::WorkspaceSourcePolicy::build_with_languages(
-                    &root,
-                    limits,
-                    &visibility,
-                    &inclusion,
-                    &languages,
-                )?)
-            };
+            let rules = (&visibility, &inclusion, &languages);
+            let policy = saved_policy(&root, published, limits, rules)?;
             snapshot =
                 rift_history::GitIndexSource::open(&root).and_then(|source| source.snapshot());
             submodules = repository.live_submodules(snapshot.as_ref());
-            identities = saved_identities(&root, published, &policy, snapshot.as_ref())?;
+            (identities, closed) = saved_identities(&root, published, &policy, snapshot.as_ref())?;
             if !submodules.is_empty() {
-                identities.retain(|path, _| !submodules::is_below(path, &submodules));
+                (inside, identities) = identities
+                    .into_iter()
+                    .partition(|(path, _)| submodules::is_below(path, &submodules));
                 submodules.retain(|path, _| rift_history::is_saved_folder(&root, path));
             }
             Some(policy)
@@ -270,7 +257,9 @@ impl SelectedSide {
             languages,
             repository: repository_id,
             identities,
+            closed,
             submodules,
+            inside,
             snapshot,
             files: std::rc::Rc::new(files),
             held: None,
@@ -296,6 +285,11 @@ impl SelectedSide {
                         .map(|m| m.file_type())
                 },
             )
+    }
+
+    /// Whether this side and `other` are the same live files.
+    fn is_same_live(&self, other: &Self) -> bool {
+        self.selected.is_none() && other.selected.is_none() && self.root == other.root
     }
 
     /// The name this side stores the file at `path` under.
@@ -593,16 +587,64 @@ fn templates_by_component<'index>(
     templates
 }
 
+/// The commit or the staged files that `selector` names, and none for saved files. A revision
+/// becomes the id of its commit.
+fn selected_state(
+    repository: Repository,
+    selector: &mut LocalState,
+) -> Result<Option<GitSourceSelection>, RiftError> {
+    let state = if let Some(revision) = selector.revision.as_deref() {
+        let revision = repository.resolve(revision)?;
+        selector.revision = Some(revision.commit_id());
+        GitSourceState::Commit(revision)
+    } else if selector.cached {
+        GitSourceState::Index
+    } else {
+        return Ok(None);
+    };
+    let selected = repository.select_source(state, selector.submodule.as_deref())?;
+    Ok(Some(selected))
+}
+
+/// The rules that show the saved files below `root`: those that `published` was built with, if
+/// this checkout is served.
+fn saved_policy(
+    root: &Path,
+    published: Option<&ReadService>,
+    limits: WorkspaceIndexLimits,
+    (visibility, inclusion, languages): (
+        &SourceVisibility,
+        &TextFileInclusion,
+        &LanguageFileSelections,
+    ),
+) -> Result<std::sync::Arc<rift_index::WorkspaceSourcePolicy>, RiftError> {
+    if let Some(published) = published {
+        return published
+            .source_policy_handle()
+            .ok_or_else(|| unavailable("saved source policy"));
+    }
+    let policy = rift_index::WorkspaceSourcePolicy::build_with_languages(
+        root, limits, visibility, inclusion, languages,
+    )?;
+    Ok(std::sync::Arc::new(policy))
+}
+
+/// The stamp of each saved file below `root` that `policy` shows, and the folders there that this
+/// process cannot read.
 fn saved_identities(
     root: &Path,
     published: Option<&ReadService>,
     policy: &rift_index::WorkspaceSourcePolicy,
     snapshot: Option<&rift_history::GitIndexSnapshot>,
-) -> Result<BTreeMap<String, Stamp>, RiftError> {
+) -> Result<(BTreeMap<String, Stamp>, std::collections::BTreeSet<String>), RiftError> {
     let mut identities = BTreeMap::new();
     let index = published.map(ReadService::index);
-    let paths = if let Some(index) = index {
-        index
+    let (paths, folders) = if let Some(index) = index {
+        let folders = index.warnings().iter().filter_map(|warning| match warning {
+            rift_index::WorkspaceIndexWarning::UnreadableFolder(folder) => Some(folder.clone()),
+            _ => None,
+        });
+        let paths = index
             .text_files()
             .map(|file| file.path().clone())
             .chain(
@@ -614,10 +656,16 @@ fn saved_identities(
             .chain(index.excluded_lockfiles().cloned())
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        (paths, folders.collect())
     } else {
-        policy.visible_paths()?
+        policy.visible_paths_and_closed_folders()?
     };
+    let mut closed = folders
+        .iter()
+        .map(ProjectPath::as_str)
+        .map(|folder| closed_folder_of(root, folder).unwrap_or_else(|| folder.to_owned()))
+        .collect::<std::collections::BTreeSet<_>>();
     for project_path in paths {
         let path = project_path.as_str().to_owned();
         let held = index.and_then(|index| index.captured_file_identity(&project_path));
@@ -629,9 +677,31 @@ fn saved_identities(
             Some(identity) => Some(Stamp::from(identity)),
             None => saved_stamp(root, &path, snapshot),
         };
-        identities.extend(stamp.map(|stamp| (path, stamp)));
+        match stamp {
+            Some(stamp) => {
+                identities.insert(path, stamp);
+            }
+            None => closed.extend(closed_folder_of(root, &path)),
+        }
     }
-    Ok(identities)
+    Ok((identities, closed))
+}
+
+/// The outermost folder above the saved `path` that lets this process look at nothing in it, also
+/// where that folder still names its files.
+fn closed_folder_of(root: &Path, path: &str) -> Option<String> {
+    let is_denied = |path: &str| {
+        std::fs::symlink_metadata(root.join(path))
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+    };
+    let (mut entry, mut closed) = (path, None);
+    while is_denied(entry)
+        && let Some((folder, _)) = entry.rsplit_once('/')
+    {
+        closed = Some(folder);
+        entry = folder;
+    }
+    closed.map(str::to_owned)
 }
 
 /// The stamp of the saved file at `path`, and none when no file is found there. Nothing is
@@ -643,7 +713,7 @@ fn saved_stamp(
 ) -> Option<Stamp> {
     let absolute = root.join(path);
     let Ok(file) = std::fs::File::open(&absolute) else {
-        // A folder closed to this process is named by the index itself.
+        // Nothing is found in a folder closed to this process, which is named itself.
         let metadata = std::fs::symlink_metadata(&absolute).ok()?;
         return metadata.is_file().then_some(Stamp::Unknown);
     };
@@ -753,20 +823,24 @@ impl Side<'_> {
             )
     }
 
+    /// Whether the rules of this side leave the file at `path` out.
+    fn leaves_out(&self, path: &ProjectPath) -> bool {
+        !self.visible.includes(path.as_str())
+            || self.policy.as_ref().is_some_and(|policy| {
+                let file = self.index.index().root().join(path.as_str());
+                !policy.visible(&file)
+            })
+    }
+
     /// Whether this side knows all that the file at `path` declares.
     fn covers(&self, path: &ProjectPath, coverage: &Coverage) -> bool {
-        let index = self.index.index();
         !coverage.unknown
-            && self.visible.includes(path.as_str())
+            && !self.leaves_out(path)
             && self
                 .selected
                 .as_ref()
                 .is_none_or(|selected| selected.covers(path.as_str()))
             && !coverage.paths.contains(path)
-            && self
-                .policy
-                .as_ref()
-                .is_none_or(|policy| policy.visible(&index.root().join(path.as_str())))
     }
 
     /// The compared files that this side holds with a known language.
@@ -1343,6 +1417,7 @@ struct Comparison<'a> {
     after: Side<'a>,
     /// The two states the sides were read from.
     states: [SelectedSide; 2],
+    unreadable: Unreadable,
 }
 impl<'a> Comparison<'a> {
     fn open(
@@ -1409,6 +1484,7 @@ impl<'a> Comparison<'a> {
                 // A compared file can bring in an ignored one that depends on it.
                 leave_out_ignored(&mut left.paths, (&before, &after), &mut edited);
                 right.paths.clone_from(&left.paths);
+                let unreadable = Unreadable::of(&left.paths, [&before, &after], [&left, &right]);
                 // A folder of files can have become a submodule, or the other way round.
                 let is_left_out = |path: &str, state: &SelectedSide| {
                     submodules::is_below(path, &state.submodules)
@@ -1426,6 +1502,7 @@ impl<'a> Comparison<'a> {
                     before: left,
                     after: right,
                     states: [before, after],
+                    unreadable,
                 });
             }
             if !is_left_settled {
@@ -1481,6 +1558,8 @@ impl Compared {
     fn wire(&self, before: &[Row<'_>], after: &[Row<'_>]) -> Option<ContributionChange> {
         Some(ContributionChange {
             submodule: None,
+            unreadable_file: None,
+            unreadable_folder: None,
             kind: self.kind?,
             before: self
                 .before
@@ -1538,7 +1617,9 @@ pub(crate) fn committed_changes(
             inclusion: inclusion.clone(),
             languages: languages.clone(),
             identities: BTreeMap::new(),
+            closed: std::collections::BTreeSet::new(),
             submodules: BTreeMap::new(),
+            inside: BTreeMap::new(),
             snapshot: None,
             files: std::rc::Rc::new(files),
             held: None,
@@ -1643,8 +1724,10 @@ pub fn local_change(
         .iter()
         .filter_map(|change| Some((change.place()?, change.wire()?)));
     let mut changes = in_file_order(declarations.chain(names).collect());
+    changes.extend(compared.unreadable.changes(&compared, &rows)?);
     changes.extend(submodules::compare(
         &compared.states,
+        &compared.unreadable,
         reads,
         limits,
         cancelled,
@@ -1716,13 +1799,15 @@ pub fn search_change(
                 .is_none_or(|matcher| matcher.includes(&root.join(&path.0)))
         })
     });
-    let mut warnings = Vec::new();
+    let folders = compared.unreadable.folder_warnings()?;
+    let mut warnings = crate::read::selected_source_warnings(folders.iter());
     for side in [&compared.before, &compared.after] {
         warnings.extend(crate::read::selected_source_warnings(
             side.index
                 .index()
                 .warnings()
                 .iter()
+                .filter(|warning| !compared.unreadable.names(warning.path().as_str()))
                 .filter(|warning| side.warns_of_compared(warning)),
         ));
     }

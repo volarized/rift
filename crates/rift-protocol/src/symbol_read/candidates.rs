@@ -361,6 +361,53 @@ impl std::fmt::Display for SymbolLibrary {
     }
 }
 
+/// The file or folder a symbol address points into, when Rift has no permission to open it.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnreadablePlace {
+    /// Whether a file or a whole folder cannot be opened.
+    pub kind: UnreadablePlaceKind,
+    /// Its path in the project.
+    pub path: String,
+}
+
+/// What an [`UnreadablePlace`] is.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnreadablePlaceKind {
+    /// One file.
+    File,
+    /// A folder with all that it holds.
+    Folder,
+}
+
+impl UnreadablePlaceKind {
+    /// The word for it in a sentence.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Folder => "folder",
+        }
+    }
+}
+
+impl UnreadablePlace {
+    /// Why the place cannot be opened.
+    pub const REASON: &'static str = "permission denied";
+}
+
+impl std::fmt::Display for UnreadablePlace {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (kind, path) = (self.kind.as_str(), &self.path);
+        write!(
+            formatter,
+            "{kind} {path} cannot be opened: {}",
+            Self::REASON
+        )
+    }
+}
+
 /// Candidates of one requested symbol address.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -376,9 +423,13 @@ pub struct SymbolCandidatesResult {
     /// Rift does not read that library, so it cannot check whether the symbol exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library: Option<SymbolLibrary>,
+    /// The file or folder the address points into when Rift cannot open it, so it cannot check
+    /// whether the symbol exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreadable: Option<UnreadablePlace>,
     /// The served symbols whose addresses come closest to a requested address that does not
-    /// exist, nearest first. Empty when the address has a candidate or names a library Rift
-    /// does not read.
+    /// exist, nearest first. Empty when the address has a candidate, names a library Rift
+    /// does not read, or points into a file or folder Rift cannot open.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = SYMBOL_CLOSEST_MAX))]
     pub closest: Vec<SymbolAddress>,
@@ -396,11 +447,14 @@ impl SymbolCandidatesResult {
             candidates,
             pagination,
             library,
+            unreadable,
             closest,
         } = self;
         fqdn == &request.fqdn
             && (library.is_none() || candidates.is_empty())
-            && (closest.is_empty() || (candidates.is_empty() && library.is_none()))
+            && (unreadable.is_none() || (candidates.is_empty() && library.is_none()))
+            && (closest.is_empty()
+                || (candidates.is_empty() && library.is_none() && unreadable.is_none()))
             && closest.len() <= SYMBOL_CLOSEST_MAX
             && request.accepts_page(
                 pagination,
@@ -469,6 +523,7 @@ impl SymbolCandidatesResult {
             candidates: page,
             pagination,
             library: None,
+            unreadable: None,
             closest: Vec::new(),
         }
     }
