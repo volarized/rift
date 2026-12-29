@@ -23,18 +23,14 @@ env:
   # instrumentation's own maps.
   CARGO_PROFILE_TEST_DEBUG: "false"
 
-# The job budget: GitHub's Free plan runs 20 jobs at once, 5 of them on macOS.
-# A run asks for at most 21 places: 19 of its 21 test jobs, `lint`, and `generate`, so
-# one job waits. Two macOS test jobs start when another one ends.
-# A push to `main` also starts the `deps` workflow: three jobs, one of them on macOS.
-# They come on top, 24 jobs for the 20 places, so up to four jobs wait.
+# The job budget: GitHub's Free plan runs 20 jobs at once.
+# A run asks for at most 16 places: its 14 test jobs, `lint`, and `generate`.
+# A push to `main` also starts the `deps` workflow: two jobs. They come on top,
+# 18 jobs for the 20 places.
 jobs:
   # Whether the Rust jobs run. A pull request that changes only files under
   # `docs/` and Markdown files at the repository root runs `generate`, `docs`,
   # and `gate`; any other change, and every push to `main`, runs the Rust jobs.
-  # Dependabot pull requests run macOS only with the `ci-macos` label. The label
-  # is read when the run starts: add it, then close and reopen the pull request
-  # (or comment `@dependabot rebase`) to start a run that includes macOS.
   # `rift-dev changes` reads the change with renames split into deletion and
   # addition, and a change it cannot read runs every job.
   changes:
@@ -42,11 +38,12 @@ jobs:
     timeout-minutes: 3
     outputs:
       rust: ${{ steps.paths.outputs.rust }}
-      # Dependabot leaves macOS capacity for other runs unless explicitly requested.
-      macos: >-
-        ${{ steps.paths.outputs.rust == 'true' &&
-        (github.event_name != 'pull_request' || github.event.pull_request.user.login != 'dependabot[bot]' ||
-        contains(github.event.pull_request.labels.*.name, 'ci-macos')) }}
+      # Off with `test-macos` below.
+      # # Dependabot leaves macOS capacity for other runs unless explicitly requested.
+      # macos: >-
+      #   ${{ steps.paths.outputs.rust == 'true' &&
+      #   (github.event_name != 'pull_request' || github.event.pull_request.user.login != 'dependabot[bot]' ||
+      #   contains(github.event.pull_request.labels.*.name, 'ci-macos')) }}
       bun_dependencies: ${{ steps.paths.outputs.bun_dependencies }}
     steps:
       - uses: actions/checkout@v7.0.1
@@ -503,99 +500,100 @@ jobs:
   # The same jobs on Apple Silicon macOS, without coverage. As on Linux, the
   # live suites run last, after the build cache stops, and the job saves neither
   # a Cargo registry nor a uv cache.
-  test-macos:
-    name: test (macos, ${{ matrix.job }})
-    needs: changes
-    if: ${{ needs.changes.outputs.macos == 'true' }}
-    strategy:
-      fail-fast: false
-      # The plan's five macOS runners. GitHub cancels a job no runner took within 15
-      # minutes, so the other jobs are started when one ends.
-      max-parallel: 5
-      matrix:
-        job: [mcp, analysis, cli, server, overlay-rust-angular, overlay-python-typescript, overlay-manifests]
-    runs-on: macos-15
-    timeout-minutes: 40
-    env:
-      JOB: ${{ matrix.job }}
-      # A panic prints its backtrace; `RUST_LIB_BACKTRACE` keeps error values
-      # from capturing one.
-      RUST_BACKTRACE: 1
-      RUST_LIB_BACKTRACE: 0
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      # The downloads the `deps` workflow saved on `main`; a miss downloads them.
-      - uses: actions/cache/restore@v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: deps-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: deps-${{ runner.os }}-
-      - uses: astral-sh/setup-uv@v10.4.0
-        with:
-          enable-cache: true
-          save-cache: false
-          cache-dependency-glob: dev/uv.lock
-      - uses: taiki-e/install-action@v2.90.6
-        with:
-          tool: cargo-nextest@0.9.145,sccache@0.18.0
-      - run: >-
-          rustup toolchain install 1.98 --profile minimal
-          --component rust-src,rust-analyzer
-      - name: Install Rust sources for MCP tests
-        run: rustup toolchain install 1.98.1 --profile minimal --component rust-src
-      # See `lint` for the secrets this step alone receives.
-      - name: Start the build cache
-        env:
-          R2_BUILD_CACHE_ENDPOINT: ${{ secrets.R2_BUILD_CACHE_ENDPOINT }}
-          R2_BUILD_CACHE_READ_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_READ_ACCESS_KEY_ID }}
-          R2_BUILD_CACHE_READ_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_READ_SECRET_ACCESS_KEY }}
-          R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID }}
-          R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY }}
-        run: uv run --locked --project dev rift-dev build-cache
-      # Downloads and unpacks every dependency, so the build step's time is the build's.
-      - name: Fetch dependencies
-        run: cargo fetch --locked
-      - name: Build and run the job's unit tests
-        id: unit
-        timeout-minutes: 30
-        run: uv run --locked --project dev rift-dev test job "$JOB"
-      - name: Stop the build cache
-        if: ${{ !cancelled() && env.RUSTC_WRAPPER == 'sccache' }}
-        run: sccache --stop-server
-      - uses: oven-sh/setup-bun@v2.2.0
-        with:
-          bun-version: 1.4.5
-      - uses: actions/cache@v6.1.0
-        with:
-          path: ~/.bun/install/cache
-          key: live-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: live-${{ runner.os }}-
-      - name: Run the job's live suites
-        id: live
-        if: ${{ matrix.job != 'analysis' && !startsWith(matrix.job, 'overlay-') }}
-        timeout-minutes: 15
-        env:
-          RUSTC_WRAPPER: ""
-        run: uv run --locked --project dev rift-dev test group-live "$JOB"
-      - uses: actions/upload-artifact@v7.0.2
-        if: ${{ !cancelled() && steps.unit.outcome != 'skipped' }}
-        with:
-          name: test-macos-${{ matrix.job }}
-          path: |
-            target/nextest/ci/*.junit.xml
-            target/nextest/ci/failure-windows/
-            target/nextest/live/junit.xml
-            target/nextest/live/failure-windows/
-            target/integration/nextest/
-            !target/integration/nextest/**/archive/**
-            target/cargo-timings/
-          if-no-files-found: error
-          retention-days: 7
+  # Off: GitHub rarely has a free macOS computer; the Linux jobs run the same tests.
+  # test-macos:
+  #   name: test (macos, ${{ matrix.job }})
+  #   needs: changes
+  #   if: ${{ needs.changes.outputs.macos == 'true' }}
+  #   strategy:
+  #     fail-fast: false
+  #     # The plan's five macOS runners. GitHub cancels a job no runner took within 15
+  #     # minutes, so the other jobs are started when one ends.
+  #     max-parallel: 5
+  #     matrix:
+  #       job: [mcp, analysis, cli, server, overlay-rust-angular, overlay-python-typescript, overlay-manifests]
+  #   runs-on: macos-15
+  #   timeout-minutes: 40
+  #   env:
+  #     JOB: ${{ matrix.job }}
+  #     # A panic prints its backtrace; `RUST_LIB_BACKTRACE` keeps error values
+  #     # from capturing one.
+  #     RUST_BACKTRACE: 1
+  #     RUST_LIB_BACKTRACE: 0
+  #   steps:
+  #     - uses: actions/checkout@v7.0.1
+  #       with:
+  #         persist-credentials: false
+  #     # The downloads the `deps` workflow saved on `main`; a miss downloads them.
+  #     - uses: actions/cache/restore@v6.1.0
+  #       with:
+  #         path: |
+  #           ~/.cargo/registry/index
+  #           ~/.cargo/registry/cache
+  #           ~/.cargo/git/db
+  #         key: deps-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+  #         restore-keys: deps-${{ runner.os }}-
+  #     - uses: astral-sh/setup-uv@v10.4.0
+  #       with:
+  #         enable-cache: true
+  #         save-cache: false
+  #         cache-dependency-glob: dev/uv.lock
+  #     - uses: taiki-e/install-action@v2.90.6
+  #       with:
+  #         tool: cargo-nextest@0.9.145,sccache@0.18.0
+  #     - run: >-
+  #         rustup toolchain install 1.98 --profile minimal
+  #         --component rust-src,rust-analyzer
+  #     - name: Install Rust sources for MCP tests
+  #       run: rustup toolchain install 1.98.1 --profile minimal --component rust-src
+  #     # See `lint` for the secrets this step alone receives.
+  #     - name: Start the build cache
+  #       env:
+  #         R2_BUILD_CACHE_ENDPOINT: ${{ secrets.R2_BUILD_CACHE_ENDPOINT }}
+  #         R2_BUILD_CACHE_READ_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_READ_ACCESS_KEY_ID }}
+  #         R2_BUILD_CACHE_READ_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_READ_SECRET_ACCESS_KEY }}
+  #         R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID }}
+  #         R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY }}
+  #       run: uv run --locked --project dev rift-dev build-cache
+  #     # Downloads and unpacks every dependency, so the build step's time is the build's.
+  #     - name: Fetch dependencies
+  #       run: cargo fetch --locked
+  #     - name: Build and run the job's unit tests
+  #       id: unit
+  #       timeout-minutes: 30
+  #       run: uv run --locked --project dev rift-dev test job "$JOB"
+  #     - name: Stop the build cache
+  #       if: ${{ !cancelled() && env.RUSTC_WRAPPER == 'sccache' }}
+  #       run: sccache --stop-server
+  #     - uses: oven-sh/setup-bun@v2.2.0
+  #       with:
+  #         bun-version: 1.4.5
+  #     - uses: actions/cache@v6.1.0
+  #       with:
+  #         path: ~/.bun/install/cache
+  #         key: live-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+  #         restore-keys: live-${{ runner.os }}-
+  #     - name: Run the job's live suites
+  #       id: live
+  #       if: ${{ matrix.job != 'analysis' && !startsWith(matrix.job, 'overlay-') }}
+  #       timeout-minutes: 15
+  #       env:
+  #         RUSTC_WRAPPER: ""
+  #       run: uv run --locked --project dev rift-dev test group-live "$JOB"
+  #     - uses: actions/upload-artifact@v7.0.2
+  #       if: ${{ !cancelled() && steps.unit.outcome != 'skipped' }}
+  #       with:
+  #         name: test-macos-${{ matrix.job }}
+  #         path: |
+  #           target/nextest/ci/*.junit.xml
+  #           target/nextest/ci/failure-windows/
+  #           target/nextest/live/junit.xml
+  #           target/nextest/live/failure-windows/
+  #           target/integration/nextest/
+  #           !target/integration/nextest/**/archive/**
+  #           target/cargo-timings/
+  #         if-no-files-found: error
+  #         retention-days: 7
 
   # The same jobs on x86-64 Windows, without coverage and without live suites:
   # a detached server there inherits the starting process's output pipes (issue
@@ -854,8 +852,7 @@ jobs:
   # dependency failed is skipped, and a skipped job reports success to a required
   # check, so this job runs under `always()` and refuses any result other than
   # `success`. A job `changes` turned off for a
-  # documentation-only pull request may be skipped, as may macOS on Dependabot
-  # pull requests without the `ci-macos` label.
+  # documentation-only pull request may be skipped.
   gate:
     permissions:
       actions: read
@@ -866,7 +863,7 @@ jobs:
       - lint
       - trivy
       - test-linux
-      - test-macos
+      # - test-macos
       - test-windows
       - coverage
       - artifact
@@ -878,7 +875,8 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           RUST: ${{ needs.changes.outputs.rust }}
-          MACOS: ${{ needs.changes.outputs.macos }}
+          # `test-macos` is off; with it, this is `needs.changes.outputs.macos`.
+          MACOS: "false"
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           RUN: ${{ github.run_id }}

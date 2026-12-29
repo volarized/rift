@@ -2,9 +2,9 @@ name: ci-rerun
 
 # GitHub cancels a job that no hosted runner took within 15 minutes. The job has
 # no runner name and no step, and its annotation reads "The job was not acquired
-# by Runner of type hosted even after multiple attempts". It happens to the
-# macOS groups when several runs wait for the plan's five macOS runners, and no
-# setting of `ci` makes such a job wait longer.
+# by Runner of type hosted even after multiple attempts". It happens when a job
+# waits too long for a free runner, and no setting of `ci` makes such a job wait
+# longer.
 #
 # This workflow runs the cancelled jobs of that attempt again, and `gate` with
 # them. It does so only when every job of the attempt that did not succeed is

@@ -279,8 +279,8 @@ class TestGroupTests(unittest.TestCase):
                         self.assertEqual(held[group], set().union(*held.values()))
 
     def test_the_workflows_run_every_job_on_every_platform(self) -> None:
-        # `ci` holds a matrix per platform, `load-test` one for its three platforms.
-        for path, count in ((WORKFLOW, 3), (LOAD_WORKFLOW, 1)):
+        # `ci` holds a matrix per platform, `load-test` one for its two platforms.
+        for path, count in ((WORKFLOW, 2), (LOAD_WORKFLOW, 1)):
             workflow = path.read_text(encoding="utf-8")
             matrices = re.findall(r"^ +job: \[(.*)\]$", workflow, re.MULTILINE)
             with self.subTest(workflow=path.name):

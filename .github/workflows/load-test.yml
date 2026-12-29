@@ -2,7 +2,7 @@ name: load-test
 
 # The corpus suites serve pinned Bun, Next.js, and FastAPI trees from an
 # optimized build and run for minutes each, and `native-extra` runs the unit
-# suite on the three release targets `ci` leaves out. Both run only when someone
+# suite on two release targets `ci` leaves out. Both run only when someone
 # dispatches this workflow for a branch: `just load-test-ci`. No push, pull
 # request, tag, or schedule starts it.
 on:
@@ -204,29 +204,30 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-  # The unit suite on the three release targets `ci` leaves out: aarch64
-  # Linux, x86-64 macOS, and aarch64 Windows, each on its own host and split in
-  # the same jobs as `ci`'s test jobs, which run the suite on x86-64 Linux, Apple
-  # Silicon macOS, and x86-64 Windows. A job builds only its own packages' test
-  # targets. `rift-dev test job` defines the jobs.
+  # The unit suite on two release targets `ci` leaves out: aarch64 Linux and
+  # aarch64 Windows, each on its own host and split in the same jobs as `ci`'s
+  # test jobs, which run the suite on x86-64 Linux and x86-64 Windows. A job
+  # builds only its own packages' test targets. `rift-dev test job` defines the
+  # jobs. The x86-64 macOS entry below is off: GitHub rarely has a free macOS
+  # computer.
   native-extra:
     name: native-extra (${{ matrix.platform.target }}, ${{ matrix.job }})
     strategy:
       fail-fast: false
-      # At most six jobs at a time, in the matrix's order. All twenty-one at once
-      # would take every macOS runner and most of the plan's twenty jobs from the
-      # `ci` runs of pull requests; `ci.yml` notes the plan's budget.
+      # At most six jobs at a time, in the matrix's order. All fourteen at once
+      # would take most of the plan's twenty jobs from the `ci` runs of pull
+      # requests; `ci.yml` notes the plan's budget.
       max-parallel: 6
       matrix:
         job: [mcp, analysis, cli, server, overlay-rust-angular, overlay-python-typescript, overlay-manifests]
         platform:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          # The slowest platform runs under a global timeout of its own; the
-          # profile's comment in `.config/nextest.toml` derives it.
-          - os: macos-15-intel
-            profile: ci-macos-intel
-            target: x86_64-apple-darwin
+          # # The slowest platform runs under a global timeout of its own; the
+          # # profile's comment in `.config/nextest.toml` derives it.
+          # - os: macos-15-intel
+          #   profile: ci-macos-intel
+          #   target: x86_64-apple-darwin
           # `cryptography`, which the MCP client needs, publishes no Windows
           # ARM wheel, so `rift-dev` runs on x64 Python under the runner's
           # x64 emulation; what it starts, sccache, is the native binary.

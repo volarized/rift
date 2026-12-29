@@ -5,8 +5,8 @@ title: Testing
 <VersionBadge version="v0.0.45" />
 
 Unit tests, live language-engine suites, and the artifact, agent, and
-cold-start checks all run on every pull request and push to `main`, on x86-64 Linux, Apple Silicon
-macOS, and x86-64 Windows. Each environment runs seven test jobs, `mcp`, `analysis`, `cli`, `server`,
+cold-start checks all run on every pull request and push to `main`, on x86-64 Linux and x86-64
+Windows. Each environment runs seven test jobs, `mcp`, `analysis`, `cli`, `server`,
 `overlay-rust-angular`, `overlay-python-typescript`, and `overlay-manifests`: each job builds only its
 own packages' test targets, runs their unit tests, and then their live suites from the same build.
 `cli` holds `rift` and `rift-index`, and `server` holds every package no other job names.
@@ -48,10 +48,8 @@ runs the server and proxy regressions under the same `ci` profile, and no live s
 under coverage; the `coverage` job merges the Linux jobs' reports per line and holds the merged
 report to the line coverage floor.
 
-A run starts at most five macOS test jobs at once, and the others when one of them ends. GitHub
-cancels a job its hosted runners did not take within 15 minutes, which happens to the macOS jobs when
-several runs wait for the five macOS runners. The `ci-rerun` workflow runs that
-attempt's cancelled jobs again, up to three more attempts, when every job that did not succeed is
+GitHub cancels a job its hosted runners did not take within 15 minutes. The `ci-rerun` workflow runs
+that attempt's cancelled jobs again, up to three more attempts, when every job that did not succeed is
 one no runner took.
 
 A pull request that changes only files under `docs/` and Markdown files at the repository root
@@ -64,8 +62,8 @@ push to `main` cancels none, so every commit on `main` keeps its coverage report
 
 The corpus checks run against pinned Next.js, Bun, and FastAPI repositories in the `load-test`
 workflow, which runs only when someone dispatches it for a branch. Its `native-extra` job runs the
-unit suite natively, in the same seven test jobs, on the other three release targets: aarch64
-Linux, x86-64 macOS, and aarch64 Windows, whose `cli` job runs the running-binary update
+unit suite natively, in the same seven test jobs, on two more release targets: aarch64 Linux
+and aarch64 Windows, whose `cli` job runs the running-binary update
 regression as well.
 
 ```sh
@@ -245,8 +243,8 @@ uv run --locked --project dev rift-dev test job mcp --lcov target/mcp.lcov
 uv run --locked --project dev rift-dev test group-live mcp --coverage
 ```
 
-Without `--lcov` and `--coverage`, the job builds and runs without coverage, as on macOS and
-Windows. `test group` runs one test group alone:
+Without `--lcov` and `--coverage`, the job builds and runs without coverage, as on Windows.
+`test group` runs one test group alone:
 
 ```sh
 uv run --locked --project dev rift-dev test group analysis-edits
@@ -268,7 +266,7 @@ just integration-test
 unit suites do, so each CI test job runs its own live suites from the build its unit tests used:
 what they exercise is the engine integration, which any change can break.
 
-CI runs them on Linux and macOS. Windows runs none of them, for the reason
+CI runs them on Linux. Windows runs none of them, for the reason
 [issue #388](https://github.com/volarized/rift/issues/388) records. They install and run
 third-party packages, so in CI they run after the build cache server, which holds the cache's
 write credentials, has stopped.
