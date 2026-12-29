@@ -5103,8 +5103,20 @@ mod tests {
         let answer = changes_between(&server, (&linked, &main)).await?;
         drop(turn);
         assert_eq!(answer.is_error, Some(true));
-        let text = format!("{answer:?}");
-        assert!(text.contains("is still being opened after"), "{text}");
+        let text = &answer
+            .content
+            .first()
+            .and_then(|block| block.as_text())
+            .ok_or("the refusal names the worktree")?
+            .text;
+        assert!(
+            text.contains(&format!(
+                "the worktree {} is still being opened after 2000ms",
+                linked.display()
+            )),
+            "{text}"
+        );
+        assert!(text.contains("server.timeouts.index"), "{text}");
         server.stop.cancel();
         let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
         stopped?;

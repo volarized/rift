@@ -1629,6 +1629,8 @@ impl ToolTime {
 /// all retries, list entries and graph searches.
 struct RequestTime {
     index: RequestDeadline,
+    /// The worktree a comparison is opening when the index timer fires.
+    opening: std::cell::Cell<Option<PathBuf>>,
     tool: ToolTime,
     ready: tokio::sync::watch::Sender<Option<RequestDeadline>>,
     unfinished: std::cell::Cell<Option<String>>,
@@ -1681,6 +1683,7 @@ impl RiftMcp {
         let limit = ToolTime::new(tool, Duration::from_millis(time.milliseconds()));
         let time = RequestTime {
             index,
+            opening: std::cell::Cell::new(None),
             tool: limit,
             ready,
             unfinished: std::cell::Cell::new(None),
@@ -1717,7 +1720,10 @@ impl RiftMcp {
                 {
                     return Ok(result);
                 } else {
-                    let progress = self.readiness_stall(index.budget, None).await;
+                    let progress = match REQUEST_TIME.with(|time| time.opening.take()) {
+                        Some(root) => index.worktree_opening(&root),
+                        None => self.readiness_stall(index.budget, None).await,
+                    };
                     errors::server::read_unavailable()
                         .operation(tool)
                         .detail(format!("{progress} (`server.timeouts.index`)"))
@@ -1773,6 +1779,14 @@ impl RequestDeadline {
 
     fn waited(self) -> Duration {
         self.budget().saturating_sub(self.remaining())
+    }
+
+    fn worktree_opening(self, root: &Path) -> String {
+        format!(
+            "the worktree {} is still being opened after {}ms; resend the request once it is",
+            root.display(),
+            self.waited().as_millis()
+        )
     }
 
     /// The time of day the request entered at.
@@ -3160,20 +3174,18 @@ impl RiftMcp {
             .map_err(failed)?;
         let mut others = OtherCheckouts::default();
         for root in roots {
+            // The request and the open share a deadline. Either timer can fire first.
+            let _ = REQUEST_TIME.try_with(|time| time.opening.set(Some(root.clone())));
             let opened = tokio::time::timeout_at(deadline.at(), peers.opened(root.clone()))
                 .await
                 .unwrap_or_else(|_elapsed| {
                     errors::server::read_unavailable()
                         .operation("worktree opening")
-                        .detail(format!(
-                            "the worktree {} is still being opened after {}ms; resend the request \
-                             once it is",
-                            root.display(),
-                            deadline.waited().as_millis()
-                        ))
+                        .detail(deadline.worktree_opening(&root))
                         .fail()
                 })
                 .map_err(failed)?;
+            let _ = REQUEST_TIME.try_with(|time| time.opening.take());
             let Some((server, activity)) = opened else {
                 continue;
             };
