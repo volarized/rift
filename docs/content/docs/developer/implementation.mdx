@@ -1048,6 +1048,18 @@ The shared comparison times state selection (`change.select`), selected-source r
 (`change.read`), selected-source analysis (`change.index`), contribution extraction
 (`change.rows`), and contribution pairing (`change.compare`).
 
+A comparison of saved files with stored ones converts the saved bytes as `git add` does. The entries
+come from the Git index the comparison read once. The attribute files are read from the disk, so
+those above a converted file are checked by their stat records after the last conversion:
+
+- One that the publication holds has to be the published file.
+- Any other has to stay the same during the conversions. If it was written since the question was
+  asked, the converted files have to be the published ones.
+
+A file whose conversion depended on its index entry has to be the published one too. When a file
+moved, the comparison runs again over the next publication, at most three times within the time of
+the request.
+
 ## Server logs
 
 The server records diagnostics in the metrics database at `.rift/metrics`. `rift server logs`

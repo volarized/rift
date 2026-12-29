@@ -1616,7 +1616,7 @@ pub(crate) fn build_symbol_hit(
     let (symbol, _disagreement) = wire_symbol(index, matched)?;
     Ok(assembled_symbol_hit(
         symbol,
-        matched,
+        (matched.file, matched.symbol.range),
         project_path(matched.file.path()),
         score,
         matched_by,
@@ -1624,12 +1624,12 @@ pub(crate) fn build_symbol_hit(
     ))
 }
 
-/// One symbol hit over `matched`'s declaration bytes: `symbol` already assembled, addressed
+/// One symbol hit over the bytes at `range` of `file`: `symbol` already assembled, addressed
 /// by `path`. The excerpt behind `source` is sliced only when `payloads` asked for it, so a
 /// request that omits `include` never pays that lookup.
 fn assembled_symbol_hit(
     symbol: Symbol,
-    matched: SymbolMatch<'_>,
+    (file, range): (&IndexedFile, ByteRange),
     path: WireProjectPath,
     score: Option<f64>,
     matched_by: Vec<MatchedField>,
@@ -1641,10 +1641,8 @@ fn assembled_symbol_hit(
         },
         score,
         matched_by,
-        source: payloads
-            .source
-            .then(|| excerpt(matched.file, matched.symbol.range)),
-        range: Some(text_range(matched.symbol.range)),
+        source: payloads.source.then(|| excerpt(file, range)),
+        range: Some(text_range(range)),
         line: None,
         path: Some(path),
         unit: None,
@@ -1653,6 +1651,28 @@ fn assembled_symbol_hit(
         change: None,
         last_revision: None,
     }
+}
+
+/// One hit for a name that a statement of `file` offers without declaring it: `facts` tell
+/// what it is, and `address` where the graph holds it.
+pub(crate) fn build_name_hit(
+    facts: &rift_core::PortableSymbolFacts,
+    address: Option<SymbolAddress>,
+    (file, range): (&IndexedFile, ByteRange),
+    matched_by: Vec<MatchedField>,
+    payloads: HitPayloads,
+) -> Result<SearchHit, RiftError> {
+    let placement = rift_syntax::DocumentPlacement::project_path(file.path())?;
+    let mut symbol = rift_provider::AssembledSymbol::wire_facts(facts, placement.origin());
+    symbol.fqdn = address;
+    Ok(assembled_symbol_hit(
+        symbol,
+        (file, range),
+        project_path(file.path()),
+        None,
+        matched_by,
+        payloads,
+    ))
 }
 
 /// Resolves project symbol lines only for the returned page. Line numbers never take part

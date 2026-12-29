@@ -3,8 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::WorkingForm;
-use crate::Repository;
 use crate::fixture::{commit_all, git, init};
+use crate::{GitIndexSource, Repository};
 
 /// git-lfs 3.8.0's pointers for `binary payload of unedited\n` (27 bytes)
 /// and `binary payload of edited\n` (25 bytes).
@@ -29,7 +29,10 @@ fn marking_driver(root: &Path) -> (PathBuf, String) {
 /// escape character, so a Windows path spells each separator `/`, the form Git for
 /// Windows' shell reads as the same path.
 fn shell_path(path: &Path) -> String {
-    path.display().to_string().replace('\\', "/")
+    rift_core::without_verbatim_prefix(path)
+        .display()
+        .to_string()
+        .replace('\\', "/")
 }
 
 /// Every path below `directory`, relative to it; empty when `directory` does not exist.
@@ -313,6 +316,90 @@ fn a_workspace_below_the_repository_root_reads_its_own_paths() {
             "core.autocrlf={autocrlf}"
         );
     }
+}
+
+/// The entries of a captured index decide a conversion, also after Git wrote another index.
+#[test]
+fn a_captured_index_decides_the_repository_form() {
+    const CRLF: &str = "first\r\nsecond\r\n";
+    const LF: &str = "first\nsecond\n";
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path();
+    init(root);
+    write(root, &[("lib.rs", CRLF)]);
+    commit_all(root, "line endings");
+    git(root, &["config", "core.autocrlf", "true"]);
+    let snapshot = GitIndexSource::open(root)
+        .and_then(|source| source.snapshot())
+        .expect("index snapshot");
+    git(root, &["config", "core.autocrlf", "false"]);
+    write(root, &[("lib.rs", LF)]);
+    git(root, &["add", "lib.rs"]);
+    git(root, &["config", "core.autocrlf", "true"]);
+
+    let repository = Repository::open(root).expect("repository");
+    let mut captured = repository.working_forms_at(&snapshot).expect("converter");
+    let mut latest = repository.working_forms().expect("converter");
+    for (forms, expected) in [(&mut captured, CRLF), (&mut latest, LF)] {
+        assert!(!forms.has_read_index());
+        let form = forms.repository_form("lib.rs", CRLF.as_bytes());
+        let expected = WorkingForm::Converted(expected.as_bytes().to_vec());
+        assert_eq!(form.expect("repository form"), expected);
+        assert!(forms.has_read_index());
+        let form = forms.repository_form("lib.rs", LF.as_bytes());
+        let expected = WorkingForm::Converted(LF.as_bytes().to_vec());
+        assert_eq!(form.expect("repository form"), expected);
+        assert!(!forms.has_read_index(), "text without CRLF needs no entry");
+    }
+}
+
+#[test]
+fn the_shell_reads_a_canonical_drive_path() {
+    assert_eq!(
+        shell_path(Path::new(r"\\?\C:\work\example-project\own-attributes")),
+        "C:/work/example-project/own-attributes"
+    );
+}
+
+#[test]
+fn attribute_files_are_those_above_a_path_and_those_of_the_user() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = fs::canonicalize(directory.path()).expect("canonical root");
+    init(&root);
+    fs::create_dir_all(root.join("sub/deep")).expect("folders");
+    let own = root.join("own-attributes");
+    fs::write(&own, "*.rs text\n").expect("user attributes");
+    git(&root, &["config", "core.attributesFile", &shell_path(&own)]);
+    let repository = Repository::open(&root.join("sub")).expect("repository");
+
+    let files = repository
+        .attribute_files(["deep/one.rs", "deep/two.rs", "lib.rs"].into_iter())
+        .expect("attribute files");
+
+    // Git uses a drive path, while canonical paths on Windows have a verbatim prefix.
+    let below = files
+        .iter()
+        .map(|file| rift_core::without_verbatim_prefix(file))
+        .filter_map(|file| {
+            file.strip_prefix(rift_core::without_verbatim_prefix(&root))
+                .ok()
+        })
+        .collect::<BTreeSet<_>>();
+    let expected = [
+        ".git/info/attributes",
+        ".gitattributes",
+        "own-attributes",
+        "sub/.gitattributes",
+        "sub/deep/.gitattributes",
+    ];
+    assert_eq!(below, BTreeSet::from(expected.map(Path::new)));
+    let mut forms = repository.working_forms().expect("converter");
+    assert_eq!(
+        forms
+            .repository_form("deep/one.rs", b"one\r\n")
+            .expect("user text rule"),
+        WorkingForm::Converted(b"one\n".to_vec())
+    );
 }
 
 #[test]

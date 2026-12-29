@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::overlay_fixture::{Edit, LinkedWorktree, TREES};
-use rift_protocol::read::{ReadWarning, ResultOrder, SourceAddress};
+use rift_protocol::read::{ReadWarning, ResultOrder, SearchHit, SourceAddress};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -602,6 +602,216 @@ fn change_compares_captured_source_bytes_under_git_attributes() -> TestResult {
         matches!(answer.warnings.as_slice(), [ReadWarning::SourceUnavailable { unit:Some(unit), .. }] if unit.as_str() == "rift://source?namespace=local&path=docs/notes.md"),
         "{answer:?}"
     );
+    Ok(())
+}
+
+/// Commits `source` as the root of a package and answers the folder of its repository.
+fn committed(source: &str) -> TestResult<(tempfile::TempDir, PathBuf)> {
+    const MANIFEST: &str = "[package]\nname = 'beacon'\nversion = '1.0.0'\n";
+    let directory = tempfile::tempdir()?;
+    let root = fs::canonicalize(directory.path())?;
+    write_all(&root, &[("Cargo.toml", MANIFEST), ("src/lib.rs", source)])?;
+    init(&root);
+    commit_all(&root, "baseline");
+    Ok((directory, root))
+}
+
+/// The names of what the saved files of `current` change against `HEAD`, for a question that was
+/// `asked` at this time.
+fn changed_when_asked(
+    asked: SystemTime,
+    root: &Path,
+    current: &ReadService,
+) -> Result<Vec<String>, RiftError> {
+    let head = LocalState {
+        revision: Some("HEAD".into()),
+        ..LocalState::default()
+    };
+    let selection = ChangeSelection {
+        from: head,
+        ..ChangeSelection::default()
+    };
+    let reads = ComparedReads {
+        asked,
+        ..current.into()
+    };
+    let limits = current.workspace_limits();
+    let answer = super::local_change(root, &selection, reads, limits, &|| false)?;
+    let names = answer.changes.iter().filter_map(|change| {
+        let side = change.after.as_ref().or(change.before.as_ref())?;
+        Some(side.fqdn.as_ref()?.as_str().rsplit('#').next()?.to_owned())
+    });
+    Ok(names.collect())
+}
+
+/// As [`changed_when_asked`], for a question asked long after every file was written.
+fn changed_since_head(root: &Path, current: &ReadService) -> Result<Vec<String>, RiftError> {
+    let asked = SystemTime::now() + std::time::Duration::from_secs(3600);
+    changed_when_asked(asked, root, current)
+}
+
+fn assert_names_beacon(names: &[String]) {
+    assert!(names.iter().any(|name| name == "beacon"), "{names:?}");
+    assert!(names.iter().all(|name| name != "lantern"), "{names:?}");
+}
+
+fn assert_files_moved(compared: &Result<Vec<String>, RiftError>) {
+    let slug = errors::index::workspace_changed_during_capture::SLUG;
+    assert!(
+        compared.as_ref().is_err_and(|error| error.slug() == slug),
+        "{compared:?}"
+    );
+}
+
+/// The rules that convert the compared files are those of the published state. Attributes that
+/// were saved, edited or removed after it end the comparison, until the next publication.
+#[test]
+fn attributes_saved_after_the_published_state_end_a_comparison() -> TestResult {
+    let (_directory, root) = committed("pub fn beacon() {}\n")?;
+    fs::write(root.join("src/lib.rs"), "pub fn beacon(lit: bool) {}\n")?;
+    let attributes = root.join("src/.gitattributes");
+    for text in [Some("*.rs ident\n"), Some("*.rs text\n"), None] {
+        let current = published(&root)?;
+        assert_names_beacon(&changed_since_head(&root, &current)?);
+        match text {
+            Some(text) => fs::write(&attributes, text)?,
+            None => fs::remove_file(&attributes)?,
+        }
+        assert_files_moved(&changed_since_head(&root, &current));
+    }
+    assert_names_beacon(&changed_since_head(&root, &published(&root)?)?);
+    Ok(())
+}
+
+/// Neither a later save nor `git add` moves the state a comparison reads.
+#[test]
+fn a_later_save_ends_no_comparison_of_the_published_state() -> TestResult {
+    let (_directory, root) = committed("pub fn beacon() {}\n")?;
+    fs::write(root.join("src/lib.rs"), "pub fn beacon(lit: bool) {}\n")?;
+    let current = published(&root)?;
+    fs::write(root.join("src/lib.rs"), "pub fn lantern() {}\n")?;
+    git(&root, &["add", "src/lib.rs"]);
+    assert_names_beacon(&changed_since_head(&root, &current)?);
+    Ok(())
+}
+
+/// What Git's index stores decides how a file with CRLF is converted, so it has to be the file
+/// that the published state holds.
+#[test]
+fn a_file_converted_by_its_index_entry_is_the_published_one() -> TestResult {
+    let (_directory, root) = committed("pub fn beacon() {}\r\n")?;
+    git(&root, &["config", "core.autocrlf", "true"]);
+    fs::write(root.join("src/lib.rs"), "pub fn beacon(lit: bool) {}\r\n")?;
+    let current = published(&root)?;
+    assert_names_beacon(&changed_since_head(&root, &current)?);
+    fs::write(root.join("src/lib.rs"), "pub fn lantern() {}\r\n")?;
+    assert_files_moved(&changed_since_head(&root, &current));
+    Ok(())
+}
+
+/// A file whose conversion asked no index entry can be saved beside one whose did.
+#[test]
+fn a_later_save_beside_a_file_converted_by_its_index_entry_ends_nothing() -> TestResult {
+    let (_directory, root) = committed("pub fn beacon() {}\n")?;
+    git(&root, &["config", "core.autocrlf", "true"]);
+    fs::write(root.join("src/before.rs"), "pub fn earlier() {}\r\n")?;
+    fs::write(root.join("src/lib.rs"), "pub fn beacon(lit: bool) {}\n")?;
+    let current = published(&root)?;
+    fs::write(root.join("src/lib.rs"), "pub fn lantern() {}\n")?;
+    assert_names_beacon(&changed_since_head(&root, &current)?);
+    Ok(())
+}
+
+/// The attribute file above a path that `HEAD` alone holds decides nothing about a saved file,
+/// though the disk has one there under another spelling where case does not count.
+#[test]
+fn attributes_of_a_folder_that_changed_its_spelling_end_no_comparison() -> TestResult {
+    let (_directory, root) = committed("pub fn beacon() {}\n")?;
+    fs::rename(root.join("src"), root.join("Src"))?;
+    fs::write(root.join("Src/lib.rs"), "pub fn beacon(lit: bool) {}\n")?;
+    fs::write(root.join("Src/.gitattributes"), "*.rs text\n")?;
+    let current = published(&root)?;
+    assert_names_beacon(&changed_since_head(&root, &current)?);
+    Ok(())
+}
+
+/// Where case does not count, Git also reads an attribute file with another spelling. The
+/// published state holds it under that one, and nothing moved.
+#[test]
+fn attributes_with_another_spelling_end_no_comparison() -> TestResult {
+    let (_directory, root) = committed("pub fn beacon() {}\n")?;
+    fs::write(root.join("src/lib.rs"), "pub fn beacon(lit: bool) {}\n")?;
+    fs::write(root.join("src/.GitAttributes"), "*.rs text\n")?;
+    let current = published(&root)?;
+    assert_names_beacon(&changed_since_head(&root, &current)?);
+    Ok(())
+}
+
+/// The attributes below a link that took the place of a folder of `HEAD` decide nothing: Git and
+/// the index read no file there.
+#[cfg(unix)]
+#[test]
+fn attributes_below_a_link_end_no_comparison() -> TestResult {
+    let (_directory, root) = committed("pub fn beacon() {}\n")?;
+    fs::rename(root.join("src"), root.join("other"))?;
+    fs::write(root.join("other/lib.rs"), "pub fn beacon(lit: bool) {}\n")?;
+    fs::write(root.join("other/.gitattributes"), "*.rs text\n")?;
+    std::os::unix::fs::symlink("other", root.join("src"))?;
+    let current = published(&root)?;
+    assert_names_beacon(&changed_since_head(&root, &current)?);
+    Ok(())
+}
+
+/// A folder with the name of an attribute file is none, for Git as for a comparison.
+#[test]
+fn a_folder_named_as_an_attribute_file_ends_no_comparison() -> TestResult {
+    let (_directory, root) = committed("pub fn beacon() {}\n")?;
+    fs::write(root.join("src/lib.rs"), "pub fn beacon(lit: bool) {}\n")?;
+    fs::create_dir(root.join("src/.gitattributes"))?;
+    let current = published(&root)?;
+    assert_names_beacon(&changed_since_head(&root, &current)?);
+    Ok(())
+}
+
+/// No published state tells when the rules outside the project moved. Rules written since the
+/// question was asked end the comparison only when a converted file moved too.
+#[test]
+fn rules_outside_the_project_that_moved_with_a_file_end_a_comparison() -> TestResult {
+    let (_directory, root) = committed("pub fn beacon() {}\n")?;
+    fs::write(root.join("src/lib.rs"), "pub fn beacon(lit: bool) {}\n")?;
+    let asked = SystemTime::now();
+    let current = published(&root)?;
+    fs::create_dir_all(root.join(".git/info"))?;
+    fs::write(root.join(".git/info/attributes"), "*.rs text\n")?;
+    assert_names_beacon(&changed_when_asked(asked, &root, &current)?);
+
+    fs::write(root.join("src/lib.rs"), "pub fn lantern() {}\n")?;
+    assert_files_moved(&changed_when_asked(asked, &root, &current));
+    assert_names_beacon(&changed_since_head(&root, &current)?);
+    Ok(())
+}
+
+/// Rules that no published state holds stay the same ones from the first conversion to the last.
+#[test]
+fn rules_that_move_during_the_conversions_end_a_comparison() -> TestResult {
+    let (_directory, root) = committed("pub fn beacon() {}\n")?;
+    let current = published(&root)?;
+    let policy = current.source_policy_handle().ok_or("the source policy")?;
+    let paths = std::collections::BTreeSet::from(["src/lib.rs".to_owned()]);
+    let forms = stored_forms::StoredForms::of((&root, SystemTime::now()), &paths)?;
+    let read = || -> Result<Vec<String>, RiftError> {
+        let saved = stored_forms::SavedFiles {
+            index: current.index(),
+            policy: &policy,
+            is_published: true,
+        };
+        let forms = forms.read(saved, &paths, None)?;
+        Ok(forms.into_keys().collect())
+    };
+    assert_eq!(read()?, Vec::<String>::new());
+    fs::create_dir_all(root.join(".git/info"))?;
+    fs::write(root.join(".git/info/attributes"), "*.rs text\n")?;
+    assert_files_moved(&read());
     Ok(())
 }
 
@@ -2458,6 +2668,310 @@ fn source_patterns_name_workspace_paths_inside_a_selected_submodule() -> TestRes
     Ok(())
 }
 
+/// A name that a module re-exports is a change of that module, although it declares nothing
+/// there. A re-export of every name of a module names none, so the log tells of it once, and
+/// the declarations beside the re-exports are listed.
+#[test]
+fn a_re_exported_name_is_a_change_of_the_module_that_offers_it() -> TestResult {
+    const BEFORE: &str = "export { kept } from './kept';
+export { gone } from './parts';
+export { moved } from './parts';
+import { passed } from './parts';
+export { passed };
+export * from './kept';
+";
+    const AFTER: &str = "export { kept } from './kept';
+export { moved } from './kept';
+export { fresh as renamed } from './parts';
+import { passed } from './kept';
+export { passed };
+export * as parts from './parts';
+export * from './parts';
+export function own() {}
+";
+    let functions = |names: &[&str]| -> String {
+        let written = names
+            .iter()
+            .map(|name| format!("export function {name}() {{}}\n"));
+        written.collect()
+    };
+    let kept = functions(&["kept", "moved", "passed"]);
+    let parts = functions(&["gone", "moved", "passed", "fresh"]);
+    let base = [
+        (
+            "package.json",
+            "{\"name\": \"beacon\", \"version\": \"1.0.0\"}\n",
+        ),
+        ("src/kept.ts", kept.as_str()),
+        ("src/parts.ts", parts.as_str()),
+        ("src/index.ts", BEFORE),
+    ];
+    let fixture = Fixture::revisions(&base, &[("src/index.ts", AFTER)], &[])?;
+    let index = Some("src/index.ts");
+
+    for to in [json!({"revision": "HEAD"}), json!({})] {
+        let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+            .capture("rift_server=warn")
+            .install()?;
+        let answer = fixture.search(&json!({
+            "change": {"from": {"revision": "baseline"}, "to": to}
+        }))?;
+        drop(recorder);
+
+        assert_eq!(
+            sorted_changes(&answer),
+            [
+                row("gone", "removed", index, None),
+                row("moved", "modified", index, index),
+                row("own", "added", None, index),
+                row("parts", "added", None, index),
+                row("passed", "modified", index, index),
+                row("renamed", "added", None, index),
+            ],
+            "{to}"
+        );
+        let wire = serde_json::to_value(&answer)?;
+        let hits = wire["results"].as_array().ok_or("hits")?;
+        let moved = hits
+            .iter()
+            .find(|hit| hit["hit"]["symbol"]["name"] == "moved")
+            .ok_or("the name that moved")?;
+        assert_eq!(moved["line"], 2, "{to}: {moved}");
+        assert_eq!(moved["change"]["before"]["line"], 3, "{to}: {moved}");
+        let records = drain.queued_records();
+        let told = |operation: &str| {
+            let records = records.iter();
+            records
+                .filter(|record| record.operation() == operation)
+                .count()
+        };
+        assert_eq!(told("change.reexports"), 1, "{to}");
+        assert_eq!(
+            told("change.compare"),
+            0,
+            "{to}: every declaration is known"
+        );
+    }
+    Ok(())
+}
+
+/// The default export of an imported name is a re-export. Whether an import, an export or one
+/// name in the braces takes a type alone is part of what is written.
+#[test]
+fn a_re_export_changes_with_its_default_name_and_its_type() -> TestResult {
+    const CASES: [(&str, &str, &str, Option<&str>); 9] = [
+        (
+            "src/default.ts",
+            "import { one } from './a';\nexport default one;\n",
+            "import { two } from './b';\nexport default two;\n",
+            Some("default"),
+        ),
+        (
+            "src/default_of_default.ts",
+            "import thing from './a';\nexport default thing;\n",
+            "import thing from './b';\nexport default thing;\n",
+            Some("default"),
+        ),
+        (
+            "src/import_statement.ts",
+            "import type { Thing } from './a';\nexport { Thing };\n",
+            "import { Thing } from './a';\nexport { Thing };\n",
+            Some("Thing"),
+        ),
+        (
+            "src/import_name.ts",
+            "import { type Thing } from './a';\nexport { Thing };\n",
+            "import { Thing } from './a';\nexport { Thing };\n",
+            Some("Thing"),
+        ),
+        (
+            "src/import_namespace.ts",
+            "import type * as things from './a';\nexport { things };\n",
+            "import * as things from './a';\nexport { things };\n",
+            Some("things"),
+        ),
+        (
+            "src/export_statement.ts",
+            "export type { Thing } from './a';\n",
+            "export { Thing } from './a';\n",
+            Some("Thing"),
+        ),
+        (
+            "src/export_name.ts",
+            "export { type Thing } from './a';\n",
+            "export { Thing } from './a';\n",
+            Some("Thing"),
+        ),
+        (
+            "src/same.ts",
+            "import type { Thing } from './a';\nexport { Thing };\n",
+            "import { type Thing } from './a';\nexport { Thing };\n",
+            None,
+        ),
+        (
+            "src/everything.ts",
+            "export * from './a';\n",
+            "export type * from './a';\n",
+            None,
+        ),
+    ];
+    let mut base = vec![
+        (
+            "package.json",
+            "{\"name\": \"beacon\", \"version\": \"1.0.0\"}\n",
+        ),
+        (
+            "src/a.ts",
+            "export class Thing {}\nexport function one() {}\nexport default function first() {}\n",
+        ),
+        (
+            "src/b.ts",
+            "export function two() {}\nexport default function second() {}\n",
+        ),
+    ];
+    base.extend(CASES.map(|(file, before, ..)| (file, before)));
+    let head = CASES.map(|(file, _, after, _)| (file, after));
+    let fixture = Fixture::revisions(&base, &head, &[])?;
+    let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+        .capture("rift_server=warn")
+        .install()?;
+    let answer = fixture.search(&json!({
+        "change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}
+    }))?;
+    drop(recorder);
+
+    let mut expected = CASES
+        .iter()
+        .filter_map(|&(file, .., name)| Some(row(name?, "modified", Some(file), Some(file))))
+        .collect::<Vec<_>>();
+    expected.sort();
+    assert_eq!(sorted_changes(&answer), expected);
+    let records = drain.queued_records();
+    let told = records
+        .iter()
+        .filter(|record| record.operation() == "change.reexports")
+        .collect::<Vec<_>>();
+    assert_eq!(told.len(), 1, "{records:?}");
+    let fields: serde_json::Value = serde_json::from_str(told[0].fields())?;
+    assert_eq!(fields["example"], "src/everything.ts");
+    Ok(())
+}
+
+/// A `pub use` offers names as an export statement does: each name of a group is one, a
+/// restricted visibility is part of what is written, and a private `use` offers none.
+#[test]
+fn a_name_that_a_rust_pub_use_offers_is_a_change() -> TestResult {
+    const MODULES: &str = "mod shapes;
+pub mod prelude {
+    pub use crate::shapes::one;
+    pub use crate::shapes::four;
+}
+";
+    let before = format!("{MODULES}pub use shapes::{{one, three}};\nuse shapes::five;\n");
+    let after = format!(
+        "{}pub use shapes::{{one, two as second}};
+pub(crate) use shapes::three;
+use shapes::six;
+pub use shapes::*;
+pub fn own() {{}}
+",
+        MODULES.replace("    pub use crate::shapes::one;\n", "")
+    );
+    let shapes = ["one", "two", "three", "four", "five", "six"]
+        .map(|name| format!("pub fn {name}() {{}}\n"))
+        .concat();
+    let base = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\n",
+        ),
+        ("src/shapes.rs", shapes.as_str()),
+        ("src/lib.rs", before.as_str()),
+    ];
+    let fixture = Fixture::revisions(&base, &[("src/lib.rs", &after)], &[])?;
+    let library = Some("src/lib.rs");
+
+    for to in [json!({"revision": "HEAD"}), json!({})] {
+        let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+            .capture("rift_server=warn")
+            .install()?;
+        let answer = fixture.search(&json!({
+            "change": {"from": {"revision": "baseline"}, "to": to}
+        }))?;
+        drop(recorder);
+
+        assert_eq!(
+            sorted_changes(&answer),
+            [
+                row("one", "removed", library, None),
+                row("own", "added", None, library),
+                row("prelude", "modified", library, library),
+                row("second", "added", None, library),
+                row("three", "modified", library, library),
+            ],
+            "{to}: the name leaves the inline module alone"
+        );
+        let records = drain.queued_records();
+        let told = |operation: &str| {
+            let records = records.iter();
+            records
+                .filter(|record| record.operation() == operation)
+                .count()
+        };
+        assert_eq!(told("change.reexports"), 1, "{to}");
+        assert_eq!(
+            told("change.compare"),
+            0,
+            "{to}: every declaration is known"
+        );
+    }
+    Ok(())
+}
+
+/// Rust offers one name twice, a type of one module and a function of another. Each is compared
+/// with the one that is written alike, whatever their order is.
+#[test]
+fn a_name_of_two_modules_is_paired_by_what_is_written() -> TestResult {
+    const MODULES: &str = "mod others;\nmod types;\nmod values;\n";
+    let library = Some("src/lib.rs");
+    let before = format!("{MODULES}pub use types::Thing;\npub use values::Thing;\n");
+    let base = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\n",
+        ),
+        ("src/others.rs", "pub struct Thing {}\n"),
+        ("src/types.rs", "pub struct Thing {}\n"),
+        ("src/values.rs", "pub fn Thing() {}\n"),
+        ("src/lib.rs", before.as_str()),
+    ];
+    for (uses, kind) in [
+        ("pub use values::Thing;\npub use types::Thing;\n", None),
+        ("pub use values::Thing;\n", Some(("removed", None))),
+        (
+            "pub use values::Thing;\npub use others::Thing;\n",
+            Some(("modified", library)),
+        ),
+    ] {
+        let after = format!("{MODULES}{uses}");
+        let fixture = Fixture::revisions(&base, &[("src/lib.rs", &after)], &[])?;
+        let answer = fixture.search(&json!({
+            "change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}
+        }))?;
+        let expected = kind.map(|(kind, head)| row("Thing", kind, library, head));
+        assert_eq!(
+            sorted_changes(&answer),
+            expected.into_iter().collect::<Vec<_>>(),
+            "{uses}"
+        );
+        let wire = serde_json::to_value(&answer)?;
+        for hit in wire["results"].as_array().ok_or("hits")? {
+            assert_eq!(hit["change"]["before"]["line"], 4, "the type: {hit}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn each_worktree_profile_keeps_a_reusable_source_selection() -> TestResult {
     let root = contribution_fixture()?;
@@ -3669,7 +4183,7 @@ fn captured_files_are_compared_under_their_own_configuration() -> TestResult {
     let selection = serde_json::from_value(json!({"to": {"worktree": worktree}}))?;
     let limits = main.reads.workspace_limits();
     let compare = || {
-        let reads = ComparedReads::beside(&main, &others);
+        let reads = ComparedReads::beside(&main, &others, SystemTime::now());
         super::local_change(root, &selection, reads, limits, &|| false)
     };
     let expected = placed_changes(&compare()?)?;
@@ -3705,7 +4219,7 @@ fn another_worktree_answers_from_its_published_state() -> TestResult {
         let answer = super::local_change(
             main.reads.index().root(),
             &selection,
-            ComparedReads::beside(&main, &others),
+            ComparedReads::beside(&main, &others, SystemTime::now()),
             limits,
             &|| false,
         )?;
@@ -4105,7 +4619,7 @@ fn a_comparison_ends_while_it_compares_declarations() -> TestResult {
         let cancelled = || looks.replace(looks.get() + 1) >= looks_max;
         compared
             .changes(&cancelled)
-            .map(|(_, _, changes, _)| changes.len())
+            .map(|(rows, _)| rows.changes.len())
     };
     assert_eq!(answer(usize::MAX)?, DECLARATIONS);
     let looks_all = looks.get();
@@ -4116,6 +4630,64 @@ fn a_comparison_ends_while_it_compares_declarations() -> TestResult {
         assert_eq!(refused, errors::server::read_cancelled::SLUG);
         assert_eq!(looks.get(), looks_max + 1, "it ends at that look");
     }
+    Ok(())
+}
+
+/// Re-exports end a comparison too: at each name of a side, at each one compared, and at each
+/// one a search answers.
+#[test]
+fn a_comparison_ends_while_it_compares_re_exports() -> TestResult {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const NAMES: usize = 40;
+    let text = |module: &str| {
+        let one = |name| format!("export {{ beacon{name} }} from './{module}';\n");
+        (0..NAMES).map(one).collect::<String>()
+    };
+    let (before, after) = (text("one"), text("two"));
+    let fixture = Fixture::revisions(
+        &[("src/index.ts", &before)],
+        &[("src/index.ts", &after)],
+        &[],
+    )?;
+    let root = fixture.directory.path();
+    let current = published(root)?;
+    let limits = current.workspace_limits();
+    let change = json!({"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}});
+    let params: SearchParams = serde_json::from_value(json!({"change": change}))?;
+    let selection = params.change.clone().ok_or("a comparison")?;
+    let compared = Comparison::open(root, &selection, (&current).into(), limits, &|| false)?;
+    let looks = AtomicUsize::new(0);
+    let answer = |looks_max: usize| {
+        looks.store(0, Ordering::SeqCst);
+        let cancelled = || looks.fetch_add(1, Ordering::SeqCst) >= looks_max;
+        compared.changes(&cancelled).map(|(_, names)| names.len())
+    };
+    assert_eq!(answer(usize::MAX)?, NAMES);
+    let looks_all = looks.load(Ordering::SeqCst);
+    assert!(looks_all >= 3 * NAMES, "{looks_all}");
+    for looks_max in 0..looks_all {
+        let refused = answer(looks_max).expect_err("nobody waits").slug();
+        assert_eq!(refused, errors::server::read_cancelled::SLUG);
+        let looks = looks.load(Ordering::SeqCst);
+        assert_eq!(looks, looks_max + 1, "it ends at that look");
+    }
+
+    let count = || {
+        looks.fetch_add(1, Ordering::SeqCst);
+        false
+    };
+    let reads = ComparedReads::from(&current);
+    let mut counted = Vec::new();
+    // The first answer reads what the later ones hold.
+    for _answer in 0..2 {
+        looks.store(0, Ordering::SeqCst);
+        super::local_change(root, &selection, reads, limits, &count)?;
+        counted.push(looks.swap(0, Ordering::SeqCst));
+    }
+    let rows = (&params, SearchRows::Page);
+    super::search_change(root, rows, &selection, reads, limits, &count)?;
+    let (searched, listed) = (looks.load(Ordering::SeqCst), counted[1]);
+    assert!(searched >= listed + NAMES, "{searched} {listed}");
     Ok(())
 }
 
@@ -4130,10 +4702,12 @@ fn compared_files(service: &ReadService, limits: WorkspaceIndexLimits) -> TestRe
         limits,
         &|| false,
     )?;
-    let (before, after, _, _) = compared.changes(&|| false)?;
-    let mut files = before
+    let (rows, _) = compared.changes(&|| false)?;
+    let mut files = rows
+        .before
+        .rows
         .iter()
-        .chain(&after)
+        .chain(&rows.after.rows)
         .map(|row| row.matched.file.path().as_str().to_owned())
         .collect::<Vec<_>>();
     files.sort();

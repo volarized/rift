@@ -135,7 +135,7 @@ impl StatComparison {
 /// entry names.
 #[derive(Clone)]
 pub struct GitIndexSnapshot {
-    index: Arc<gix::index::File>,
+    pub(crate) index: Arc<gix::index::File>,
     comparison: StatComparison,
     prefix: String,
 }

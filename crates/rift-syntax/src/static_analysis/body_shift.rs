@@ -381,6 +381,7 @@ impl StaticFacts {
             javascript_module_statement,
             typescript_module_imports,
             javascript_dynamic_imports,
+            type_imports,
             commonjs_export,
             commonjs_expression_export,
             references,
@@ -477,6 +478,7 @@ impl StaticFacts {
                 && edit.all_placed(skippable, &now.skippable)
                 && edit.all_kept(typescript_module_imports, &now.typescript_module_imports)
                 && edit.all_kept(javascript_dynamic_imports, &now.javascript_dynamic_imports)
+                && edit.all_kept(type_imports, &now.type_imports)
                 && match (commonjs_export, &now.commonjs_export) {
                     (Some(old), Some(new)) => {
                         // The file scans its own reads for the name of such an export.

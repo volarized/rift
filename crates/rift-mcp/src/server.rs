@@ -1523,6 +1523,12 @@ impl RequestDeadline {
         self.budget.saturating_sub(self.remaining())
     }
 
+    /// The time of day the request entered at.
+    fn asked(self) -> std::time::SystemTime {
+        let now = std::time::SystemTime::now();
+        now.checked_sub(self.waited()).unwrap_or(now)
+    }
+
     /// The instant a read that began waiting for a pending rebuild at `wait_started` stops
     /// waiting and answers from the complete publication its last capture found behind the
     /// tree, marked stale.
@@ -2528,58 +2534,11 @@ impl RiftMcp {
             })
             .await
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
-        let deadline = self.request_deadline().await;
-        let awaited = self.await_compared_commit(&params).await;
-        let others = self.compared_checkouts(&params, deadline).await?;
-        let resolved = self
-            .published_for_revisions(wire::ErrorPhase::Read, deadline, StoreRead::Unread)
-            .await?;
-        let configuration = resolved
-            .published
-            .configuration
-            .accepted_for_tool(wire::ErrorPhase::Read)?;
-        let saved = [&params.from, &params.to]
-            .iter()
-            .any(|side| side.revision.is_none() && !side.cached);
-        if saved && let Some(refusal) = &resolved.current_tree_refusal {
-            return refusal
-                .as_ref()
-                .mcp()
-                .tool_failure(wire::ErrorPhase::Read)
-                .fail();
-        }
-        let RevisionRead { root, .. } = self.revision_read(&resolved.published)?;
-        let current = rift_server::ComparedCheckout {
-            reads: Arc::clone(&resolved.published.reads),
-            configuration,
-        };
-        let limits = current.reads.workspace_limits();
-        let comparing = match &awaited {
-            Some(_) => {
-                let comparing = current.reads.comparing();
-                tokio::time::timeout_at(deadline.at(), comparing).await.ok()
-            }
-            None => None,
-        };
-        let OtherCheckouts {
-            checkouts,
-            activities,
-        } = others;
-        self.lanes
-            .read
-            .run_until(deadline.at(), "contribution comparison", move |awaited| {
-                let _held = (comparing, activities);
-                let ended = || awaited.is_cancelled();
-                let reads = rift_server::ComparedReads::beside(&current, &checkouts);
-                rift_server::local_change(&root, &params, reads, limits, &ended)
-            })
-            .await
-            .map(|mut answer| {
-                answer.from = Some(from);
-                answer.to = Some(to);
-                Json(answer.into())
-            })
-            .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))
+        let compare = || Box::pin(self.compared_states(params.clone()));
+        let mut answer = self.over_resting_files(compare).await?;
+        answer.from = Some(from);
+        answer.to = Some(to);
+        Ok(Json(answer.into()))
     }
 
     #[doc = "Rift will fetch a symbol (or list of symbols) from the index at a given context (with one checkout, the default is its live files)."]
@@ -3002,6 +2961,105 @@ impl RiftMcp {
         self.compared_checkouts(change, deadline).await
     }
 
+    /// Compares the two states `params` selects, over one publication.
+    async fn compared_states(
+        &self,
+        params: rift_protocol::change::ChangeSelection,
+    ) -> Result<rift_protocol::change::ChangeResult, ToolFailure> {
+        let deadline = self.request_deadline().await;
+        let awaited = self.await_compared_commit(&params).await;
+        let others = self.compared_checkouts(&params, deadline).await?;
+        let resolved = self
+            .published_for_revisions(wire::ErrorPhase::Read, deadline, StoreRead::Unread)
+            .await?;
+        let configuration = resolved
+            .published
+            .configuration
+            .accepted_for_tool(wire::ErrorPhase::Read)?;
+        let saved = [&params.from, &params.to]
+            .iter()
+            .any(|side| side.revision.is_none() && !side.cached);
+        if saved && let Some(refusal) = &resolved.current_tree_refusal {
+            return refusal
+                .as_ref()
+                .mcp()
+                .tool_failure(wire::ErrorPhase::Read)
+                .fail();
+        }
+        let RevisionRead { root, .. } = self.revision_read(&resolved.published)?;
+        let current = rift_server::ComparedCheckout {
+            reads: Arc::clone(&resolved.published.reads),
+            configuration,
+        };
+        let limits = current.reads.workspace_limits();
+        let comparing = match &awaited {
+            Some(_) => {
+                let comparing = current.reads.comparing();
+                tokio::time::timeout_at(deadline.at(), comparing).await.ok()
+            }
+            None => None,
+        };
+        let OtherCheckouts {
+            checkouts,
+            activities,
+        } = others;
+        self.lanes
+            .read
+            .run_until(deadline.at(), "contribution comparison", move |awaited| {
+                let _held = (comparing, activities);
+                let ended = || awaited.is_cancelled();
+                let reads =
+                    rift_server::ComparedReads::beside(&current, &checkouts, deadline.asked());
+                rift_server::local_change(&root, &params, reads, limits, &ended)
+            })
+            .await
+            .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))
+    }
+
+    /// Runs `compare`, and again over the next publication when a file it reads moved after its
+    /// publication was taken: at most [`INDEX_CAPTURE_ATTEMPTS_MAX`] times in all, within the one
+    /// deadline of the request.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failure of the comparison, and a refusal when files moved under each of them.
+    async fn over_resting_files<T, Answer>(
+        &self,
+        compare: impl Fn() -> Answer,
+    ) -> Result<T, ToolFailure>
+    where
+        Answer: std::future::Future<Output = Result<T, ToolFailure>>,
+    {
+        let deadline = self.request_deadline().await;
+        for attempt in 1..=INDEX_CAPTURE_ATTEMPTS_MAX {
+            let answer = LIST_DEADLINE.scope(deadline, compare()).await;
+            let has_moved = matches!(
+                &answer,
+                Err(ToolFailure::Registered(failure, _)) if files_moved(failure.registered())
+            );
+            if !has_moved {
+                return answer;
+            }
+            rift_tracing::debug!(
+                component = "change",
+                operation = "change.compare",
+                attempt,
+                "files moved under a comparison"
+            );
+            if attempt == INDEX_CAPTURE_ATTEMPTS_MAX || deadline.is_spent() {
+                break;
+            }
+            tokio::time::sleep(INDEX_DEBOUNCE).await;
+        }
+        errors::server::read_unavailable()
+            .operation("comparison")
+            .detail("files it reads moved each time it ran; resend the request once they rest")
+            .error()
+            .mcp()
+            .tool_failure(wire::ErrorPhase::Read)
+            .fail()
+    }
+
     /// Compares the committed revision `change` names against another revision or the
     /// working tree, and answers the declarations the two sides hold differently.
     ///
@@ -3012,6 +3070,16 @@ impl RiftMcp {
     /// recorded rebuild failure refuses it, as it refuses any current-tree read. The search
     /// index never takes part.
     async fn change_search(
+        &self,
+        (params, rows): (SearchParams, SearchRows),
+        change: rift_protocol::change::ChangeSelection,
+    ) -> Result<Json<SearchResult>, ToolFailure> {
+        let compare = || Box::pin(self.compared_search((params.clone(), rows), change.clone()));
+        self.over_resting_files(compare).await
+    }
+
+    /// One attempt of [`Self::change_search`], over one publication.
+    async fn compared_search(
         &self,
         (params, rows): (SearchParams, SearchRows),
         change: rift_protocol::change::ChangeSelection,
@@ -3068,7 +3136,8 @@ impl RiftMcp {
             .run_until(deadline.at(), "revision comparison read", move |awaited| {
                 let _held = (comparing, activities);
                 let (params, ended) = ((&params, rows), || awaited.is_cancelled());
-                let reads = rift_server::ComparedReads::beside(&current, &checkouts);
+                let reads =
+                    rift_server::ComparedReads::beside(&current, &checkouts, deadline.asked());
                 rift_server::search_change(&root, params, &change, reads, limits, &ended)
             })
             .await
@@ -11912,6 +11981,54 @@ done
         assert!(!answer.await??.results.is_empty());
         assert!(captures.load(Ordering::SeqCst) > MOVING_CAPTURES);
         assert_eq!(server.validation.observed_epoch(), observed);
+        Ok(())
+    }
+
+    /// A file that moves after the publication a comparison reads costs another comparison, not
+    /// the answer.
+    #[tokio::test]
+    async fn a_comparison_is_repeated_while_its_files_move() -> TestResult {
+        const MOVING_COMPARISONS: usize = super::INDEX_CAPTURE_ATTEMPTS_MAX - 1;
+        let (_directory, server) = fixture().await?;
+        let comparisons = std::sync::atomic::AtomicUsize::new(0);
+        let compare = || async {
+            if comparisons.fetch_add(1, Ordering::SeqCst) < MOVING_COMPARISONS {
+                return moving_files().map_err(|error| {
+                    error
+                        .mcp()
+                        .tool_failure(rift_protocol::error::ErrorPhase::Read)
+                });
+            }
+            Ok("compared")
+        };
+        let answer = server.over_resting_files(compare).await;
+        assert_eq!(
+            answer.map_err(|failure| format!("{failure:?}"))?,
+            "compared"
+        );
+        assert_eq!(comparisons.load(Ordering::SeqCst), MOVING_COMPARISONS + 1);
+        Ok(())
+    }
+
+    /// Files that never rest end a comparison after its last attempt, with the reason.
+    #[tokio::test]
+    async fn a_comparison_of_files_that_never_rest_is_refused() -> TestResult {
+        let (_directory, server) = fixture().await?;
+        let comparisons = std::sync::atomic::AtomicUsize::new(0);
+        let compare = || async {
+            comparisons.fetch_add(1, Ordering::SeqCst);
+            moving_files::<()>().map_err(|error| {
+                error
+                    .mcp()
+                    .tool_failure(rift_protocol::error::ErrorPhase::Read)
+            })
+        };
+        let refused = server.over_resting_files(compare).await;
+        let refusal = refused.expect_err("the files never rest");
+        let attempts = comparisons.load(Ordering::SeqCst);
+        assert_eq!(attempts, super::INDEX_CAPTURE_ATTEMPTS_MAX);
+        let refusal = format!("{refusal:?}");
+        assert!(refusal.contains("moved each time it ran"), "{refusal}");
         Ok(())
     }
 

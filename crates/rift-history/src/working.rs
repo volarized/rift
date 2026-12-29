@@ -1,10 +1,17 @@
 //! Git file conversions using built-in filters alone.
 
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use gix::worktree::stack::state::attributes::Source;
 use gix::{bstr::ByteSlice as _, filter::plumbing::pipeline::convert::ToGitOutcome};
 use rift_error::{RiftError, errors};
 
+use crate::GitIndexSnapshot;
 use crate::repository::{Repository, TreeFile};
 
+const ATTRIBUTES_FILE: &str = ".gitattributes";
 const FILTER_ATTRIBUTE: &str = "filter";
 const WORKING_TREE_ENCODING_ATTRIBUTE: &str = "working-tree-encoding";
 const UTF16_ENCODING_PREFIX: &str = "UTF-16";
@@ -38,24 +45,69 @@ impl Repository {
     /// Returns [`RiftError`] for an unreadable index or attribute file.
     pub fn working_forms(&self) -> Result<WorkingForms<'_>, RiftError> {
         let repository = self.driver_free()?;
-        let (pipeline, index) = repository.filter_pipeline(None).map_err(|error| {
+        let (pipeline, index) = repository
+            .filter_pipeline(None)
+            .map_err(|error| unbuilt_pipeline(&error))?;
+        let parts = pipeline.into_parts();
+        Ok(WorkingForms::new(
+            self,
+            repository,
+            parts,
+            FormsIndex::Loaded(Box::new(index)),
+        ))
+    }
+
+    /// As [`Self::working_forms`], with the entries `snapshot` holds, whatever Git wrote into
+    /// its index since.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] for an unreadable attribute file.
+    pub fn working_forms_at(
+        &self,
+        snapshot: &GitIndexSnapshot,
+    ) -> Result<WorkingForms<'_>, RiftError> {
+        let repository = self.driver_free()?;
+        let attributes = repository
+            .attributes_only(&snapshot.index, Source::WorktreeThenIdMapping)
+            .map_err(|error| unbuilt_pipeline(&error))?
+            .detach();
+        let parts = gix::filter::Pipeline::new(&repository, attributes)
+            .map_err(|error| unbuilt_pipeline(&error))?
+            .into_parts();
+        let index = FormsIndex::Captured(Arc::clone(&snapshot.index));
+        Ok(WorkingForms::new(self, repository, parts, index))
+    }
+
+    /// The attribute files Git reads for the workspace files at `paths`, whether or not a file is
+    /// there: those of the folders above them, up to the top of the working tree, the one of the
+    /// repository, and those of the system and the user.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] for a configured location that names no path.
+    pub fn attribute_files<'path>(
+        &self,
+        paths: impl Iterator<Item = &'path str>,
+    ) -> Result<BTreeSet<PathBuf>, RiftError> {
+        let outside = self.inner.attribute_global_paths().map_err(|error| {
             errors::history::storage()
-                .operation("build filter pipeline")
+                .operation("locate attribute files")
                 .detail(&error)
                 .error()
         })?;
-        let (mut pipeline, attributes) = pipeline.into_parts();
-        pipeline.options_mut().drivers.clear();
-        let selected = attributes
-            .selected_attribute_matches([FILTER_ATTRIBUTE, WORKING_TREE_ENCODING_ATTRIBUTE]);
-        Ok(WorkingForms {
-            source: self,
-            repository,
-            pipeline,
-            attributes,
-            selected,
-            index,
-        })
+        let mut files = outside.into_iter().collect::<BTreeSet<_>>();
+        files.insert(self.common_directory.join("info/attributes"));
+        for path in paths {
+            let path = repository_path(&self.prefix, path);
+            for folder in Path::new(&path).ancestors().skip(1) {
+                // The folders above one seen before were seen with it.
+                if !files.insert(self.worktree_root().join(folder).join(ATTRIBUTES_FILE)) {
+                    break;
+                }
+            }
+        }
+        Ok(files)
     }
 
     /// A copy of this repository whose configuration holds no `filter`
@@ -87,6 +139,32 @@ impl Repository {
     }
 }
 
+fn unbuilt_pipeline(error: &gix::Error) -> RiftError {
+    errors::history::storage()
+        .operation("build filter pipeline")
+        .detail(error)
+        .error()
+}
+
+/// The Git index whose entries a conversion looks up.
+enum FormsIndex {
+    /// The one that was read for the conversions.
+    Loaded(Box<gix::worktree::IndexPersistedOrInMemory>),
+    /// The one the caller took its other answers from.
+    Captured(Arc<gix::index::File>),
+}
+
+impl FormsIndex {
+    /// The blob that is stored for the file at `path`.
+    fn blob(&self, path: &str) -> Option<gix::ObjectId> {
+        let entry = match self {
+            Self::Loaded(index) => index.entry_by_path(path.into()),
+            Self::Captured(index) => index.entry_by_path(path.into()),
+        };
+        entry.map(|entry| entry.id)
+    }
+}
+
 /// File conversions sharing one attribute cache and built-in Git pipeline.
 pub struct WorkingForms<'source> {
     source: &'source Repository,
@@ -94,7 +172,8 @@ pub struct WorkingForms<'source> {
     pipeline: gix::filter::plumbing::Pipeline,
     attributes: gix::worktree::Stack,
     selected: gix::attrs::search::Outcome,
-    index: gix::worktree::IndexPersistedOrInMemory,
+    index: FormsIndex,
+    has_read_index: bool,
 }
 
 impl std::fmt::Debug for WorkingForms<'_> {
@@ -106,7 +185,34 @@ impl std::fmt::Debug for WorkingForms<'_> {
     }
 }
 
-impl WorkingForms<'_> {
+impl<'source> WorkingForms<'source> {
+    fn new(
+        source: &'source Repository,
+        repository: gix::Repository,
+        (mut pipeline, attributes): (gix::filter::plumbing::Pipeline, gix::worktree::Stack),
+        index: FormsIndex,
+    ) -> Self {
+        pipeline.options_mut().drivers.clear();
+        let selected = attributes
+            .selected_attribute_matches([FILTER_ATTRIBUTE, WORKING_TREE_ENCODING_ATTRIBUTE]);
+        Self {
+            source,
+            repository,
+            pipeline,
+            attributes,
+            selected,
+            index,
+            has_read_index: false,
+        }
+    }
+
+    /// Whether the last conversion to the repository form depended on what Git's index stores
+    /// for its file, as one of CRLF text under `core.autocrlf` does.
+    #[must_use]
+    pub const fn has_read_index(&self) -> bool {
+        self.has_read_index
+    }
+
     /// `file` at its revision in the working form. A path whose attributes
     /// name a `filter` driver or a UTF-16 `working-tree-encoding` answers
     /// that attribute without reading the blob.
@@ -124,6 +230,7 @@ impl WorkingForms<'_> {
     /// # Errors
     /// Returns [`RiftError`] for unreadable attributes, index objects or failed conversions.
     pub fn repository_form(&mut self, path: &str, bytes: &[u8]) -> Result<WorkingForm, RiftError> {
+        self.has_read_index = false;
         self.convert(path, Conversion::ToRepository(bytes))
     }
 
@@ -163,7 +270,7 @@ impl WorkingForms<'_> {
             return convert_repository_bytes(
                 &mut self.pipeline,
                 &self.repository,
-                &self.index,
+                (&self.index, &mut self.has_read_index),
                 &platform,
                 &repository_path,
                 bytes,
@@ -198,7 +305,7 @@ impl WorkingForms<'_> {
 fn convert_repository_bytes(
     pipeline: &mut gix::filter::plumbing::Pipeline,
     repository: &gix::Repository,
-    index: &gix::worktree::IndexPersistedOrInMemory,
+    (index, has_read_index): (&FormsIndex, &mut bool),
     platform: &gix::worktree::stack::Platform<'_>,
     repository_path: &str,
     bytes: &[u8],
@@ -211,10 +318,11 @@ fn convert_repository_bytes(
                 platform.matching_attributes(outcome);
             },
             &mut |buffer| {
-                let Some(entry) = index.entry_by_path(repository_path.into()) else {
+                *has_read_index = true;
+                let Some(id) = index.blob(repository_path) else {
                     return Ok(None);
                 };
-                let blob = repository.find_blob(entry.id)?;
+                let blob = repository.find_blob(id)?;
                 buffer.clear();
                 buffer.extend_from_slice(&blob.data);
                 Ok(Some(()))

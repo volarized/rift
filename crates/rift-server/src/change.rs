@@ -18,12 +18,18 @@ use rift_protocol::{
     },
     configuration::WorkspaceConfiguration,
     identity::SymbolAddress,
-    read::{MatchedField, SearchHit, SearchParams, SearchResult},
+    read::{MatchedField, SearchParams, SearchResult},
 };
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
+
+mod reexports;
+mod stored_forms;
+
+use reexports::{NameAddresses, NameChange};
 
 /// The state one checkout published, and the configuration it was captured under.
 #[derive(Clone, Debug)]
@@ -42,6 +48,8 @@ pub struct ComparedReads<'a> {
     /// The configuration of `current`, when the caller holds it.
     configuration: Option<&'a WorkspaceConfiguration>,
     others: &'a [ComparedCheckout],
+    /// When the question was asked, before the published states were taken.
+    asked: SystemTime,
 }
 
 impl<'a> From<&'a ReadService> for ComparedReads<'a> {
@@ -50,19 +58,26 @@ impl<'a> From<&'a ReadService> for ComparedReads<'a> {
             current,
             configuration: None,
             others: &[],
+            asked: SystemTime::now(),
         }
     }
 }
 
 impl<'a> ComparedReads<'a> {
-    /// The state of the checkout that answers beside those of `others`. The saved files of a
-    /// checkout that is not among them are read from the disk.
+    /// The state of the checkout that answers beside those of `others`, for a question that was
+    /// `asked` before they were taken. The saved files of a checkout that is not among them are
+    /// read from the disk.
     #[must_use]
-    pub fn beside(current: &'a ComparedCheckout, others: &'a [ComparedCheckout]) -> Self {
+    pub fn beside(
+        current: &'a ComparedCheckout,
+        others: &'a [ComparedCheckout],
+        asked: SystemTime,
+    ) -> Self {
         Self {
             current: &current.reads,
             configuration: Some(&current.configuration),
             others,
+            asked,
         }
     }
 
@@ -133,6 +148,8 @@ struct SelectedSide {
     files: std::rc::Rc<BTreeMap<String, rift_history::TreeFile>>,
     /// The selected commit read from the index in memory, when that tells of all its files.
     held: Option<std::sync::Arc<WorkspaceIndex>>,
+    /// When the question was asked.
+    asked: SystemTime,
 }
 
 impl SelectedSide {
@@ -245,6 +262,7 @@ impl SelectedSide {
             snapshot,
             files: std::rc::Rc::new(files),
             held: None,
+            asked: reads.asked,
         })
     }
 
@@ -382,6 +400,9 @@ impl SelectedSide {
                 .map(|(component, _)| component.as_str().to_owned())
                 .filter(|component| visible.includes(component)),
         );
+        let forms = (repository_form && self.selected.is_none())
+            .then(|| stored_forms::StoredForms::of((&self.root, self.asked), paths))
+            .transpose()?;
         let index = if let Some(held) = &self.held {
             SideIndex::Held(std::sync::Arc::clone(held))
         } else if let Some(selected) = &self.selected {
@@ -408,31 +429,16 @@ impl SelectedSide {
         } else {
             SideIndex::Selected(self.read_saved(limits, &asked, (cache, ended))?)
         };
-        let mut working = BTreeMap::new();
-        if repository_form && self.selected.is_none() {
-            let repository = Repository::open(&self.root)?;
-            let mut forms = repository.working_forms()?;
-            for path in paths {
-                let project_path = ProjectPath::new(path.clone())?;
-                let Some(file) = index.index().file(&project_path) else {
-                    continue;
-                };
-                let transformed = match forms.repository_form(path, file.source().as_bytes())? {
-                    // The index holds the declarations of these bytes.
-                    rift_history::WorkingForm::Converted(bytes)
-                        if bytes == file.source().as_bytes() =>
-                    {
-                        continue;
-                    }
-                    rift_history::WorkingForm::Converted(bytes) => {
-                        WorkingFile::parse(index.index(), file, bytes)
-                    }
-                    rift_history::WorkingForm::Filtered { .. }
-                    | rift_history::WorkingForm::Encoded { .. } => None,
-                };
-                working.insert(path.clone(), transformed);
-            }
-        }
+        let working = if let (Some(forms), Some(policy)) = (&forms, &self.policy) {
+            let saved = stored_forms::SavedFiles {
+                index: index.index(),
+                policy,
+                is_published: matches!(index, SideIndex::Published(_)),
+            };
+            forms.read(saved, paths, self.snapshot.as_ref())?
+        } else {
+            BTreeMap::new()
+        };
         let known = published.filter(|known| !std::ptr::eq(*known, index.index()));
         let templates = templates_by_component(std::iter::once(index.index()).chain(known));
         let mut lacks_template = false;
@@ -735,18 +741,29 @@ impl Side<'_> {
             )
     }
 
-    fn covers(&self, row: &Row<'_>, coverage: &Coverage) -> bool {
+    /// Whether this side knows all that the file at `path` declares.
+    fn covers(&self, path: &ProjectPath, coverage: &Coverage) -> bool {
         let index = self.index.index();
         !coverage.unknown
-            && self.visible.includes(row.matched.file.path().as_str())
+            && self.visible.includes(path.as_str())
             && self
                 .selected
                 .as_ref()
-                .is_none_or(|selected| selected.entry(row.matched.file.path().as_str()).is_ok())
-            && !coverage.paths.contains(row.matched.file.path())
-            && self.policy.as_ref().is_none_or(|policy| {
-                policy.visible(&index.root().join(row.matched.file.path().as_str()))
-            })
+                .is_none_or(|selected| selected.entry(path.as_str()).is_ok())
+            && !coverage.paths.contains(path)
+            && self
+                .policy
+                .as_ref()
+                .is_none_or(|policy| policy.visible(&index.root().join(path.as_str())))
+    }
+
+    /// The compared files that this side holds with a known language.
+    fn files(&self) -> impl Iterator<Item = &rift_index::IndexedFile> {
+        let index = self.index.index();
+        self.paths
+            .iter()
+            .filter_map(|path| ProjectPath::new(path.clone()).ok())
+            .filter_map(|path| index.file(&path))
     }
 
     fn declaration_text<'a>(
@@ -788,9 +805,10 @@ impl Side<'_> {
     }
 
     #[rift_tracing::timed("change.rows", component = "change")]
-    fn rows(&self, cancelled: &dyn Fn() -> bool) -> Result<(Vec<Row<'_>>, Coverage), RiftError> {
+    fn rows(&self, cancelled: &dyn Fn() -> bool) -> Result<SideRows<'_>, RiftError> {
         let index = self.index.index();
         let mut rows = Vec::new();
+        let mut addresses = NameAddresses::default();
         let mut lines = FileLines::default();
         // A file whose framework context is unresolved still holds every declaration.
         let mut coverage = Coverage {
@@ -821,12 +839,7 @@ impl Side<'_> {
                     .collect::<Result<Vec<_>, _>>()?,
             );
         }
-        let files = self
-            .paths
-            .iter()
-            .filter_map(|path| ProjectPath::new(path.clone()).ok())
-            .filter_map(|path| index.file(&path))
-            .collect::<Vec<_>>();
+        let files = self.files().collect::<Vec<_>>();
         let symbols = files
             .iter()
             .flat_map(|file| {
@@ -876,7 +889,9 @@ impl Side<'_> {
                     let Some(&symbol) =
                         symbols.get(&(path.clone(), source.range().start(), source.range().end()))
                     else {
-                        coverage.paths.insert(path);
+                        if !addresses.note(&path, member, owner) {
+                            coverage.paths.insert(path);
+                        }
                         continue;
                     };
                     let identity = match self.files.get(path.as_str()) {
@@ -916,8 +931,20 @@ impl Side<'_> {
                 }
             }
         }
-        Ok((rows, coverage))
+        Ok(SideRows {
+            rows,
+            addresses,
+            coverage,
+        })
     }
+}
+
+/// What one side holds of the compared files.
+#[derive(Default)]
+struct SideRows<'a> {
+    rows: Vec<Row<'a>>,
+    addresses: NameAddresses,
+    coverage: Coverage,
 }
 
 #[derive(Default)]
@@ -1016,7 +1043,12 @@ struct Row<'a> {
     matched: SymbolMatch<'a>,
     identity: ChangeIdentity,
 }
-impl Row<'_> {
+impl<'a> Row<'a> {
+    /// The file and the position this declaration begins at.
+    fn place(&self) -> (&'a ProjectPath, u64) {
+        (self.matched.file.path(), self.matched.symbol.range.start)
+    }
+
     fn order_key(&self) -> impl Ord + '_ {
         (
             self.matched.file.path(),
@@ -1251,7 +1283,48 @@ fn unpaired_rows<Key: Ord>(
     groups.into_values().collect()
 }
 
-type ComparedRows<'a> = (Vec<Row<'a>>, Vec<Row<'a>>, Vec<Compared>, Coverage);
+/// The declarations of both sides, and those of them that differ.
+struct ComparedRows<'a> {
+    before: SideRows<'a>,
+    after: SideRows<'a>,
+    changes: Vec<Compared>,
+}
+
+impl ComparedRows<'_> {
+    fn wire(&self, change: &Compared) -> Option<ContributionChange> {
+        change.wire(&self.before.rows, &self.after.rows)
+    }
+
+    /// The row a change is listed at: that of the side compared to, where it has one.
+    fn shown(&self, change: &Compared) -> Option<&Row<'_>> {
+        change
+            .after
+            .map(|position| &self.after.rows[position])
+            .or_else(|| change.before.map(|position| &self.before.rows[position]))
+    }
+
+    /// Whether each change is known. A comparison names the first file it could not read.
+    /// History compares declarations alone and reports the paths with the index warnings.
+    fn settle(&self, names: Option<&[NameChange<'_>]>) -> bool {
+        let (before, after) = (&self.before.coverage, &self.after.coverage);
+        let complete = before.complete()
+            && after.complete()
+            && self.changes.iter().all(|change| change.kind.is_some())
+            && names.is_none_or(|names| names.iter().all(|change| change.kind.is_some()));
+        if !complete {
+            let files = before.paths.union(&after.paths);
+            let files = files.collect::<std::collections::BTreeSet<_>>();
+            rift_tracing::warn!(
+                component = "change",
+                operation = "change.compare",
+                files = files.len(),
+                example = names.and_then(|_| files.first().map(|path| path.as_str())),
+                "selected source evidence cannot establish every contribution change"
+            );
+        }
+        complete
+    }
+}
 
 struct Comparison<'a> {
     before: Side<'a>,
@@ -1341,8 +1414,20 @@ impl<'a> Comparison<'a> {
             }
         }
     }
-    fn changes(&self, cancelled: &dyn Fn() -> bool) -> Result<ComparedRows<'_>, RiftError> {
-        compare_sides(Some(&self.before), &self.after, cancelled)
+
+    /// The declarations that differ, and the re-exported names that do.
+    fn changes(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(ComparedRows<'_>, Vec<NameChange<'_>>), RiftError> {
+        let rows = compare_sides(Some(&self.before), &self.after, cancelled)?;
+        go_on(cancelled)?;
+        let names = reexports::changed(
+            (&self.before, &rows.before),
+            (&self.after, &rows.after),
+            cancelled,
+        )?;
+        Ok((rows, names))
     }
 }
 
@@ -1351,22 +1436,23 @@ fn compare_sides<'a>(
     after_side: &'a Side<'_>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ComparedRows<'a>, RiftError> {
-    let (after, after_complete) = after_side.rows(cancelled)?;
-    let (before, before_complete) = match before_side {
-        Some(side) => side.rows(cancelled)?,
-        None => (Vec::new(), Coverage::default()),
-    };
+    let after = after_side.rows(cancelled)?;
+    let before = before_side
+        .map(|side| side.rows(cancelled))
+        .transpose()?
+        .unwrap_or_default();
     let changes = compare(
-        (&before, &after),
+        (&before.rows, &after.rows),
         before_side.is_none_or(|side| side.repository == after_side.repository),
-        |row| before_side.is_none_or(|side| side.covers(row, &before_complete)),
-        |row| after_side.covers(row, &after_complete),
+        |row| before_side.is_none_or(|side| side.covers(row.place().0, &before.coverage)),
+        |row| after_side.covers(row.place().0, &after.coverage),
         cancelled,
     )?;
-    let mut covered = before_complete;
-    covered.unknown |= after_complete.unknown;
-    covered.paths.extend(after_complete.paths);
-    Ok((before, after, changes, covered))
+    Ok(ComparedRows {
+        before,
+        after,
+        changes,
+    })
 }
 
 impl Compared {
@@ -1432,6 +1518,7 @@ pub(crate) fn committed_changes(
             snapshot: None,
             files: std::rc::Rc::new(files),
             held: None,
+            asked: SystemTime::now(),
             selector: LocalState {
                 revision: Some(revision.commit_id()),
                 ..LocalState::default()
@@ -1464,9 +1551,8 @@ pub(crate) fn committed_changes(
     if cancelled() {
         return errors::index::workspace_cancelled().fail();
     }
-    let (before_rows, after_rows, changes, covered) =
-        compare_sides(before_side.as_ref(), &after_side, &|| false)?;
-    let complete = covered.complete() && changes.iter().all(|change| change.kind.is_some());
+    let compared = compare_sides(before_side.as_ref(), &after_side, &|| false)?;
+    let complete = compared.settle(None);
     let bytes = after_side
         .index
         .index()
@@ -1480,10 +1566,10 @@ pub(crate) fn committed_changes(
                 .map(|file| file.content().len() as u64)
                 .sum::<u64>()
         });
-    // The index warnings already name the omitted files.
-    warn_comparison(complete, covered.paths.len(), None);
+    let (before_rows, after_rows) = (&compared.before.rows, &compared.after.rows);
     Ok((
-        changes
+        compared
+            .changes
             .iter()
             .filter_map(|change| {
                 Some(rift_history_store::ContributionRecord {
@@ -1493,7 +1579,7 @@ pub(crate) fn committed_changes(
                     after: change
                         .after
                         .and_then(|position| after_rows[position].owner.cloned()),
-                    change: change.wire(&before_rows, &after_rows)?,
+                    change: compared.wire(change)?,
                 })
             })
             .collect(),
@@ -1523,13 +1609,16 @@ pub fn local_change(
             .unwrap_or(rift_protocol::read::MAX_RESULTS_DEFAULT),
     )?;
     let compared = Comparison::open(root, params, reads, limits, cancelled)?;
-    let (before, after, changes, covered) = compared.changes(cancelled)?;
-    let complete = covered.complete() && changes.iter().all(|change| change.kind.is_some());
-    let changes = changes
+    let (rows, names) = compared.changes(cancelled)?;
+    rows.settle(Some(&names));
+    let declarations = rows.changes.iter().filter_map(|change| {
+        let place = rows.shown(change)?.place();
+        Some((place, rows.wire(change)?))
+    });
+    let names = names
         .iter()
-        .filter_map(|change| change.wire(&before, &after))
-        .collect::<Vec<_>>();
-    warn_comparison(complete, covered.paths.len(), covered.paths.first());
+        .filter_map(|change| Some((change.place()?, change.wire()?)));
+    let changes = in_file_order(declarations.chain(names).collect());
     let (changes, pagination) = page(changes, params.page, limit);
     Ok(ChangeResult {
         from: None,
@@ -1554,43 +1643,41 @@ pub fn search_change(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<SearchResult, RiftError> {
     validate_search(params)?;
+    let limit = rows.limit(params)?;
     let compared = Comparison::open(root, selection, reads, limits, cancelled)?;
-    let (before, after, changes, covered) = compared.changes(cancelled)?;
-    let mut results = Vec::<SearchHit>::new();
+    let (rows, names) = compared.changes(cancelled)?;
+    rows.settle(Some(&names));
+    let payloads = HitPayloads::requested(params);
+    let mut results = Vec::new();
     let (mut before_lines, mut after_lines) = (FileLines::default(), FileLines::default());
-    let mut complete = covered.complete();
-    for change in changes {
+    for change in &rows.changes {
         go_on(cancelled)?;
-        complete &= change.kind.is_some();
-        let Some(wire) = change.wire(&before, &after) else {
+        let (Some(wire), Some(row)) = (rows.wire(change), rows.shown(change)) else {
             continue;
         };
-        let (index, row, lines) = match (change.before, change.after) {
-            (_, Some(position)) => (
-                compared.after.index.index(),
-                &after[position],
-                &mut after_lines,
-            ),
-            (Some(position), None) => (
-                compared.before.index.index(),
-                &before[position],
-                &mut before_lines,
-            ),
-            (None, None) => continue,
+        let (side, lines) = if change.after.is_some() {
+            (&compared.after, &mut after_lines)
+        } else {
+            (&compared.before, &mut before_lines)
         };
         let mut hit = build_symbol_hit(
-            index,
+            side.index.index(),
             row.matched,
             None,
             vec![MatchedField::Change],
-            HitPayloads::requested(params),
+            payloads,
         )?;
         // The hits come from the compared revisions' own indexes, not the published one.
         let SymbolMatch { file, symbol, .. } = row.matched;
         hit.line = Some(lines.line(file.path().as_str(), file.source(), symbol.range.start));
         hit.change = Some(wire);
-        results.push(hit);
+        results.push((row.place(), hit));
     }
+    for name in &names {
+        go_on(cancelled)?;
+        results.extend(name.place().zip(name.hit(payloads)?));
+    }
+    let mut results = in_file_order(results);
     let requested = crate::search::path_matcher(root, params.paths.as_ref())?;
     results.retain(|hit| {
         hit.path.as_ref().is_none_or(|path| {
@@ -1609,8 +1696,7 @@ pub fn search_change(
                 .filter(|warning| side.warns_of_compared(warning)),
         ));
     }
-    warn_comparison(complete, covered.paths.len(), covered.paths.first());
-    let (results, pagination) = page(results, params.page, rows.limit(params)?);
+    let (results, pagination) = page(results, params.page, limit);
     Ok(SearchResult {
         view: None,
         revision: None,
@@ -1618,6 +1704,12 @@ pub fn search_change(
         pagination,
         warnings,
     })
+}
+
+/// The changes in the order of their files and of their positions there.
+fn in_file_order<Change>(mut changes: Vec<((&ProjectPath, u64), Change)>) -> Vec<Change> {
+    changes.sort_by_key(|(place, _)| *place);
+    changes.into_iter().map(|(_, change)| change).collect()
 }
 
 #[cfg(test)]
@@ -1701,19 +1793,6 @@ fn warn_ignored(edited: &std::collections::BTreeSet<String>) {
             files = edited.len(),
             example = example.as_str(),
             "edited files that the rules of the checkout ignore are not compared"
-        );
-    }
-}
-
-/// Only a requested comparison names a file whose declarations a side could not read.
-fn warn_comparison(complete: bool, files: usize, example: Option<&ProjectPath>) {
-    if !complete {
-        rift_tracing::warn!(
-            component = "change",
-            operation = "change.compare",
-            files,
-            example = example.map(ProjectPath::as_str),
-            "selected source evidence cannot establish every contribution change"
         );
     }
 }
