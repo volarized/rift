@@ -798,6 +798,7 @@ use rift_syntax::DocumentPlacement;
 
 mod ecmascript_large_files;
 mod external_owners;
+mod javascript_packages;
 mod javascript_values;
 mod lookup_bounds;
 mod python_aliases;
@@ -2475,7 +2476,10 @@ fn javascript_dynamic_imports_apply_static_package_and_workspace_importer_guards
                     "rift://symbol/javascript/packages/leaf/index",
                 ),
             ];
-            if language == rift_syntax::ShippedLanguage::TypeScript || dynamic_esm {
+            if dynamic_esm
+                || language == rift_syntax::ShippedLanguage::TypeScript
+                    && config != Some(r#"{"compilerOptions":{"moduleResolution":"node10"}}"#)
+            {
                 expected.push((importer, "'#leaf'", "rift://symbol/javascript/leaf"));
             }
             if dynamic_esm {

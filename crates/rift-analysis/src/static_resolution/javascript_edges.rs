@@ -1619,7 +1619,7 @@ impl<'source> Index<'source> {
             );
         }
         if kind != ImportKind::Require
-            && let Some(imported) = javascript_exports::workspace_import_file(
+            && let Some(imported) = javascript_exports::package_module_file(
                 &self.files,
                 &self.javascript,
                 file,

@@ -936,7 +936,7 @@ const PACKAGES: Tree = Tree {
                     "{\n  \"name\": \"beacon\",\n  \"version\": \"1.0.0\",\n  \"exports\": \"./src/index.ts\",\n  \"imports\": {\n    \"#plain\": \"./src/plain.ts\"\n  },\n  \"workspaces\": [\n    \"packages/*\"\n  ],\n  \"dependencies\": {\n    \"@app/tool\": \"^1.0.0\",\n    \"left\": \"^1.0.0\",\n    \"zod\": \"^3.0.0\"\n  }\n}\n",
                 ),
             )],
-            resolves: Resolves::Files(&["src/member.ts"]),
+            resolves: Resolves::Nothing,
         },
         ManifestEdit {
             name: "the entry of a workspace package",

@@ -14,7 +14,9 @@ use crate::context::{InstallFolder, InstallLocation, is_whole_version};
 use crate::manifest::{StaticFileFailure, WorkspacePaths};
 use crate::resolver::StaticInputs;
 
+mod pnpm;
 mod registry;
+pub use pnpm::{PNPM_WORKSPACE_FILE_NAME, PnpmWorkspace, pnpm_workspace};
 pub(crate) use registry::{
     BUNFIG, NPMRC, REGISTRY_SETTING_FILES, RegistryConfig, RegistryDegradations, npm_registry,
 };
@@ -269,30 +271,7 @@ impl PackageManifest {
         else {
             return Ok(None);
         };
-        if globs.is_empty() {
-            return Ok(None);
-        }
-        let mut builder = OverrideBuilder::new(directory);
-        let mut invalid = Vec::new();
-        for glob in globs {
-            let kept = glob.trim_start_matches('!');
-            let negation = if (glob.len() - kept.len()) % 2 == 1 {
-                "!"
-            } else {
-                ""
-            };
-            let relative = kept
-                .strip_prefix('.')
-                .filter(|rest| rest.starts_with('/'))
-                .unwrap_or(kept)
-                .trim_start_matches('/');
-            if let Err(error) = builder.add(&format!("{negation}/{relative}")) {
-                invalid.push(error);
-            }
-        }
-        builder.add(NODE_MODULES_GLOB)?;
-        let matcher = builder.build()?;
-        Ok(Some(WorkspaceGlobs { matcher, invalid }))
+        compiled_globs(directory, globs)
     }
 
     /// One entry per declared dependency, in map then key order. `availability` answers
@@ -338,6 +317,50 @@ pub fn node_workspace_globs(directory: &Path, bytes: &[u8]) -> Option<Override> 
         .workspace_globs(directory)
         .ok()?
         .map(|globs| globs.matcher)
+}
+
+/// Compiles the globs of a workspace against `directory`, the folder holding its root.
+/// Returns no matcher without a glob. A glob that is not valid names no member.
+///
+/// # Errors
+///
+/// Returns the matcher's error when the valid globs do not compile together.
+pub fn workspace_globs(
+    directory: &Path,
+    globs: &[String],
+) -> Result<Option<Override>, ignore::Error> {
+    Ok(compiled_globs(directory, globs)?.map(|globs| globs.matcher))
+}
+
+/// What [`workspace_globs`] compiles, with the globs that are not valid.
+fn compiled_globs(
+    directory: &Path,
+    globs: &[String],
+) -> Result<Option<WorkspaceGlobs>, ignore::Error> {
+    if globs.is_empty() {
+        return Ok(None);
+    }
+    let mut builder = OverrideBuilder::new(directory);
+    let mut invalid = Vec::new();
+    for glob in globs {
+        let kept = glob.trim_start_matches('!');
+        let negation = if (glob.len() - kept.len()) % 2 == 1 {
+            "!"
+        } else {
+            ""
+        };
+        let relative = kept
+            .strip_prefix('.')
+            .filter(|rest| rest.starts_with('/'))
+            .unwrap_or(kept)
+            .trim_start_matches('/');
+        if let Err(error) = builder.add(&format!("{negation}/{relative}")) {
+            invalid.push(error);
+        }
+    }
+    builder.add(NODE_MODULES_GLOB)?;
+    let matcher = builder.build()?;
+    Ok(Some(WorkspaceGlobs { matcher, invalid }))
 }
 
 /// The package name and version text one `package.json` dependency value declares. An

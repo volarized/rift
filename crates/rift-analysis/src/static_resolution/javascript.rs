@@ -15,15 +15,16 @@ use rift_syntax::{
 use rift_syntax::{EcmaScriptExtension, EcmaScriptKeyword, EcmaScriptNodeKind};
 
 use super::javascript_scopes::Scopes;
-use super::javascript_workspaces::WorkspacePackages;
+use super::javascript_workspaces::{PackageManifests, PackagePlace, WorkspacePackages};
 use super::manifest_files::ManifestFiles;
 use super::replay::packages::{PackageQuestion, record_package};
 use super::replay::{record_file, record_module_form};
 use super::{Binding, File, Index, StaticOccurrence, StaticReplay, StaticResolution, Target, Work};
 use crate::ModulePlacementInput;
 use crate::analyzer::module::typescript::{
-    Loader, Manifest, ModuleType, PackageFileField, PackageFileFields, PackageFiles,
-    PackageImports, ResolutionModes, manifest_directory, nested_runtime_candidates,
+    Loader, Manifest, MappedPaths, ModuleReader, ModuleType, PackageFileField, PackageFileFields,
+    PackageFiles, PackageLookup, PackageOptions, PackageRoutes, ResolutionModes, folder_path,
+    manifest_directory, nested_runtime_candidates,
 };
 
 /// A member site awaiting proof of its receiver's call-result assignment.
@@ -63,6 +64,30 @@ impl ImportKind {
             Self::Require => Loader::CommonJs,
             Self::Dynamic => modes.dynamic_import_mode(from),
         }
+    }
+
+    /// Who loads a package named in `from`, a TypeScript file or a JavaScript one. `None`
+    /// where the options look for no package in the project.
+    pub(super) fn reader(
+        self,
+        modes: &PackageModes<'_>,
+        from: &str,
+        typescript: bool,
+    ) -> Option<ModuleReader> {
+        let written = match self {
+            Self::Static | Self::Dynamic => Loader::Module,
+            Self::Require => Loader::CommonJs,
+        };
+        if !typescript {
+            return Some(ModuleReader::Node(written));
+        }
+        Some(match modes.package_lookup(from) {
+            PackageLookup::Node => ModuleReader::TypeScript(self.loader(modes, from)),
+            PackageLookup::Bundler => ModuleReader::Bundler(written),
+            PackageLookup::Folders => ModuleReader::Folders,
+            PackageLookup::Nowhere => return None,
+            PackageLookup::Unstated => ModuleReader::Unstated(written),
+        })
     }
 }
 
@@ -111,7 +136,8 @@ pub(super) struct ModuleContext {
     typescript: ResolutionModes,
     /// What the manifest of each folder names for a specifier of the folder.
     folders: BTreeMap<String, Folder>,
-    imports: Option<PackageImports>,
+    /// The private imports each manifest states for the files of its own scope.
+    imports: BTreeMap<String, PackageRoutes>,
     workspace: WorkspacePackages,
     owner: String,
 }
@@ -126,21 +152,25 @@ impl ModuleContext {
         let mut work = Work::new();
         let mut modes = BTreeMap::new();
         let mut folders = BTreeMap::new();
-        let workspace_matcher = WorkspacePackages::matcher(namespace);
-        let mut workspace = WorkspacePackages::default();
+        let mut packages = PackageManifests::new(namespace);
+        let is_local = namespace.namespace().is_local();
+        let mut imports = BTreeMap::new();
         let sources = || namespace.files().iter().chain(namespace.context_sources());
         for source in sources() {
             let Some(directory) = manifest_directory(source.path().as_str()) else {
                 continue;
             };
-            let manifest = (source.text().len() <= namespace.syntax().source_bytes_max())
-                .then(|| serde_json::from_str(source.text()).ok())
-                .flatten();
-            if let Some(manifest) = &manifest
-                && let Some(matcher) = &workspace_matcher
-                && (directory.is_empty() || matcher.matched(directory, true).is_whitelist())
-            {
-                workspace.record(directory, source.text(), manifest, &mut work);
+            let manifest: Option<Manifest> = (source.text().len()
+                <= namespace.syntax().source_bytes_max())
+            .then(|| serde_json::from_str(source.text()).ok())
+            .flatten();
+            if let Some(manifest) = manifest.as_ref().filter(|_| is_local) {
+                packages.record(directory, source.text(), manifest, &mut work);
+                if manifest.get("imports").is_some()
+                    && let Some(routes) = PackageRoutes::stated_imports(source.text())
+                {
+                    imports.entry(directory.to_owned()).or_insert(routes);
+                }
             }
             modes
                 .entry(directory.to_owned())
@@ -149,12 +179,15 @@ impl ModuleContext {
                 .entry(directory.to_owned())
                 .or_insert_with(|| folder(manifest.as_ref()));
         }
+        if !is_local && let Some(routes) = PackageRoutes::captured(namespace) {
+            imports.insert(String::new(), routes);
+        }
         let context = Self {
             modes,
             typescript: ResolutionModes::captured(sources().copied()),
             folders,
-            imports: PackageImports::captured(namespace),
-            workspace,
+            imports,
+            workspace: packages.linked(),
             owner: namespace.namespace().local_scope().unwrap_or_default(),
         };
         (context, work.used)
@@ -214,8 +247,47 @@ impl ModuleContext {
         })
     }
 
-    pub(super) fn loaders(&self, directory: &str) -> (Loader, Loader) {
-        self.typescript.loaders(directory)
+    /// How TypeScript loads what the files of `directory` name: an import call, a static
+    /// import, and a package.
+    pub(super) fn loaders(&self, directory: &str) -> (Loader, Loader, PackageLookup) {
+        let (dynamic, stated) = self.typescript.loaders(directory);
+        let lookup = self.typescript.package_lookup(&format!("{directory}/"));
+        (dynamic, stated, lookup)
+    }
+
+    fn package_options(&self, directory: &str) -> Option<&PackageOptions> {
+        self.typescript.package_options(&format!("{directory}/"))
+    }
+
+    /// Who reads the private imports of the root manifest from `directory`. Where a
+    /// configuration that is not there can ask for the lookup of Node, they are read so.
+    fn root_reader(&self, directory: &str, reader: ModuleReader) -> ModuleReader {
+        match reader {
+            ModuleReader::Unstated(loader) | ModuleReader::Bundler(loader)
+                if self
+                    .package_options(directory)
+                    .is_some_and(|options| options.can_ask_for_node) =>
+            {
+                ModuleReader::TypeScript(loader)
+            }
+            stated => stated,
+        }
+    }
+
+    /// The conditions the configuration of `directory` adds for `reader`.
+    fn added_conditions(&self, directory: &str, reader: ModuleReader) -> &[String] {
+        if !reader.language().is_typescript() {
+            return &[];
+        }
+        self.package_options(directory)
+            .map_or(&[], |options| &options.conditions)
+    }
+
+    /// The paths the configuration of `directory` has for a specifier before any package.
+    pub(super) fn mapped(&self, directory: &str, specifier: &str) -> MappedPaths {
+        self.package_options(directory)
+            .map(|options| options.mapped(specifier))
+            .unwrap_or_default()
     }
 
     pub(super) fn folder(&self, directory: &str) -> Option<&Folder> {
@@ -227,40 +299,55 @@ impl ModuleContext {
         directories(directory).take_while(|directory| !directory.is_empty())
     }
 
-    pub(super) fn workspace_entry(
-        &self,
-        directory: &str,
-        package: &str,
-        work: &mut Work,
-    ) -> Option<&rift_core::ProjectPath> {
-        let entry = self.workspace.entry(package)?;
-        let owner = Self::nested(directory)
-            .find(|directory| {
-                work.charge();
-                self.folders.contains_key(*directory)
-            })
-            .unwrap_or("");
-        self.workspace.depends_on(owner, package).then_some(entry)
+    /// The folder of the nearest manifest, which is the package scope of `directory`.
+    fn scope(&self, directory: &str, work: &mut Work) -> Option<&str> {
+        directories(directory).find_map(|directory| {
+            work.charge();
+            let (scope, _) = self.folders.get_key_value(directory)?;
+            Some(scope.as_str())
+        })
     }
 
-    /// `consumer` tells whether TypeScript reads the specifier and whether a `require` does.
+    /// Where a package specifier leads from the files of `directory`.
+    pub(super) fn package_place(
+        &self,
+        directory: &str,
+        specifier: &str,
+        reader: ModuleReader,
+        work: &mut Work,
+    ) -> Option<PackagePlace<'_>> {
+        let owner = self.scope(directory, work)?;
+        let added = self.added_conditions(directory, reader);
+        self.workspace.place(owner, specifier, reader, added, work)
+    }
+
+    /// The file a private import names by the manifest of its package scope.
     pub(super) fn import_alias(
         &self,
         directory: &str,
         specifier: &str,
-        (typescript, require): (bool, bool),
+        reader: ModuleReader,
         work: &mut Work,
     ) -> Option<rift_core::ProjectPath> {
-        let imports = self.imports.as_ref()?;
-        if Self::nested(directory).any(|directory| self.folders.contains_key(directory)) {
-            return None;
+        let scope = self.scope(directory, work)?;
+        let imports = self.imports.get(scope)?;
+        let reader = if scope.is_empty() {
+            self.root_reader(directory, reader)
+        } else {
+            reader
+        };
+        let added = self.added_conditions(directory, reader);
+        let path = imports.destination(specifier, reader, added, || work.charge())?;
+        if scope.is_empty() {
+            return Some(path);
         }
-        imports.destination(specifier, typescript, require, || work.charge())
+        rift_core::ProjectPath::new(folder_path(scope, path.as_str())?).ok()
     }
 
-    pub(super) fn exact_import(&self, specifier: &str) -> bool {
-        self.imports
-            .as_ref()
+    /// Whether the package scope of `directory` spells a private import in full.
+    pub(super) fn exact_import(&self, directory: &str, specifier: &str, work: &mut Work) -> bool {
+        self.scope(directory, work)
+            .and_then(|scope| self.imports.get(scope))
             .is_some_and(|imports| imports.has_exact(specifier))
     }
 
@@ -270,7 +357,9 @@ impl ModuleContext {
         specifier: &str,
         work: &mut Work,
     ) -> bool {
-        self.exact_import(specifier)
+        self.imports
+            .get("")
+            .is_some_and(|imports| imports.has_exact(specifier))
             && Self::nested(directory)
                 .find_map(|directory| {
                     work.charge();
@@ -328,10 +417,8 @@ impl ModuleContext {
                 (main.saturating_add(types).saturating_add(entry), tracker)
             });
         let (typescript, tracker) = self.typescript.retained_size(tracker);
-        let (imports, tracker) = match &self.imports {
-            Some(imports) => imports.retained_size(tracker),
-            None => (0, tracker),
-        };
+        let (imports, tracker) =
+            retained_map_material(&self.imports, tracker, PackageRoutes::retained_size);
         let (workspace, tracker) = self.workspace.retained_size(tracker);
         let bytes = modes
             .saturating_add(typescript)
@@ -417,6 +504,19 @@ impl<'source> PackageModes<'source> {
         self.context.typescript.dynamic_import_mode(from)
     }
 
+    /// How TypeScript looks for a package that `from` names.
+    fn package_lookup(&self, from: &str) -> PackageLookup {
+        Self::record_loaders(from);
+        self.context.typescript.package_lookup(from)
+    }
+
+    /// The paths TypeScript tries for a specifier of `from` before any package.
+    pub(super) fn mapped(&self, from: &str, specifier: &str) -> MappedPaths {
+        let directory = directory_of(from);
+        record_package(|| PackageQuestion::Mapped(directory.into(), specifier.into()));
+        self.context.mapped(directory, specifier)
+    }
+
     fn record_loaders(from: &str) {
         record_package(|| PackageQuestion::Loaders(directory_of(from).into()));
     }
@@ -427,48 +527,54 @@ impl<'source> PackageModes<'source> {
         self.context.folder(directory)
     }
 
-    pub(super) fn workspace_entry(
+    /// Where a package specifier leads by the manifests of the project itself.
+    pub(super) fn package_place(
         &self,
         from: &str,
-        package: &str,
+        specifier: &str,
+        reader: ModuleReader,
         work: &mut Work,
-    ) -> Option<&rift_core::ProjectPath> {
+    ) -> Option<PackagePlace<'_>> {
         // No package has such a name.
-        if package.starts_with(['.', '/', '#']) {
+        if specifier.starts_with(['.', '/', '#']) {
             return None;
         }
         let directory = directory_of(from);
-        record_package(|| PackageQuestion::WorkspaceEntry(directory.into(), package.into()));
-        self.context.workspace_entry(directory, package, work)
+        record_package(|| PackageQuestion::PackagePlace {
+            directory: directory.into(),
+            specifier: specifier.into(),
+            reader,
+        });
+        self.context
+            .package_place(directory, specifier, reader, work)
     }
 
-    /// The root imports map applies only to sources within the root manifest's own scope.
+    /// The imports map of a manifest applies only to the files of its own scope.
     pub(super) fn import_alias(
         &self,
         from: &str,
         specifier: &str,
-        typescript: bool,
-        require: bool,
+        reader: ModuleReader,
         work: &mut Work,
     ) -> Option<rift_core::ProjectPath> {
         let directory = directory_of(from);
         record_package(|| PackageQuestion::ImportAlias {
             directory: directory.into(),
             specifier: specifier.into(),
-            typescript,
-            require,
+            reader,
         });
         self.context
-            .import_alias(directory, specifier, (typescript, require), work)
+            .import_alias(directory, specifier, reader, work)
     }
 
-    pub(super) fn exact_import(&self, specifier: &str) -> bool {
+    pub(super) fn exact_import(&self, from: &str, specifier: &str, work: &mut Work) -> bool {
         // Every key of the map starts so.
         if !specifier.starts_with('#') {
             return false;
         }
-        record_package(|| PackageQuestion::ExactImport(specifier.into()));
-        self.context.exact_import(specifier)
+        let directory = directory_of(from);
+        record_package(|| PackageQuestion::ExactImport(directory.into(), specifier.into()));
+        self.context.exact_import(directory, specifier, work)
     }
 
     /// Whether the exact root import points inside a checked nested package scope.

@@ -182,7 +182,7 @@ impl<'source> Stars<'source> {
         };
         let mut gone = Vec::new();
         for module in edit.stars_gone() {
-            let found = exports.imported(file, module, &mut Work::new())?;
+            let found = exports.imported_module(file, module, &mut Work::new())?;
             let module = std::iter::once(module);
             let names = exports.star_names(file, module, &mut Work::new());
             gone.push(GoneStar {

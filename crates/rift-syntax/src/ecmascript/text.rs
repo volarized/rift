@@ -124,13 +124,29 @@ text_enum! {
 }
 
 text_enum! {
-    /// Well-known ECMAScript names and exact standard constructs recognized by resolution.
-    EcmaScriptWellKnownName, ecmascript_well_known_names_round_trip {
-        Commonjs => "commonjs",
+    /// Values of the compiler options `module` and `moduleResolution`, in lower case.
+    EcmaScriptModuleOption, ecmascript_module_options_round_trip {
         Node16 => "node16",
         Node18 => "node18",
         Node20 => "node20",
         NodeNext => "nodenext",
+        Node => "node",
+        Node10 => "node10",
+        Classic => "classic",
+        Bundler => "bundler",
+        Preserve => "preserve",
+        Es6 => "es6",
+        Es2015 => "es2015",
+        Es2020 => "es2020",
+        Es2022 => "es2022",
+        EsNext => "esnext",
+    }
+}
+
+text_enum! {
+    /// Well-known ECMAScript names and exact standard constructs recognized by resolution.
+    EcmaScriptWellKnownName, ecmascript_well_known_names_round_trip {
+        Commonjs => "commonjs",
         Undefined => "undefined",
         Module => "module",
         Exports => "exports",

@@ -5547,12 +5547,61 @@ const PACKAGE_EDITS: &[PackageEdit] = &[
     },
 ];
 
+/// Files that name more of the workspace package than its entry, beside [`PACKAGE_FILES`].
+const PACKAGE_USERS: &[(&str, &str)] = &[
+    (
+        "packages/tool/own.ts",
+        "import { tool as own } from '#own';\nimport { tool } from '@app/tool';\nexport function both() { own(); tool(); }\n",
+    ),
+    (
+        "src/near.ts",
+        "import { tool } from '@app/tool/near';\nexport function near() { tool(); }\n",
+    ),
+];
+
+const PACKAGE_USER_EDITS: &[PackageEdit] = &[
+    PackageEdit {
+        name: "an exported path of a workspace package",
+        path: "packages/tool/package.json",
+        texts: [
+            TOOL_PACKAGE,
+            r#"{"name":"@app/tool","exports":{".":"./index.ts","./near":"./second.ts"},"main":"./index.ts"}"#,
+        ],
+        recomputed_max: 1,
+    },
+    PackageEdit {
+        name: "a private import of a workspace package",
+        path: "packages/tool/package.json",
+        texts: [
+            TOOL_PACKAGE,
+            r##"{"name":"@app/tool","exports":"./index.ts","main":"./index.ts","imports":{"#own":"./second.ts"}}"##,
+        ],
+        recomputed_max: 1,
+    },
+    // The three files that name the package, and the one that names its folder.
+    PackageEdit {
+        name: "the types of a workspace package without exports",
+        path: "packages/tool/package.json",
+        texts: [
+            TOOL_PACKAGE,
+            r#"{"name":"@app/tool","types":"./second.ts","main":"./index.ts"}"#,
+        ],
+        recomputed_max: 4,
+    },
+];
+
 /// After an edit of a package manifest or of the compiler options only the files that asked
 /// for what it changes are resolved again, and the result equals a build from nothing.
 #[test]
 fn a_package_edit_equals_a_cold_build_and_resolves_only_who_asked() {
+    assert_package_edits(&[], PACKAGE_EDITS);
+    assert_package_edits(PACKAGE_USERS, PACKAGE_USER_EDITS);
+}
+
+fn assert_package_edits(users: &[(&str, &str)], edits: &[PackageEdit]) {
     let kept = PACKAGE_FILES
         .iter()
+        .chain(users)
         .map(|&(path, text)| source_file(path, text))
         .collect::<Vec<_>>();
     let files = kept.iter().collect::<Vec<_>>();
@@ -5562,7 +5611,7 @@ fn a_package_edit_equals_a_cold_build_and_resolves_only_who_asked() {
         ("tsconfig.json", PACKAGE_CONFIG),
     ]
     .map(|(path, text)| (ProjectPath::new(path).expect("manifest path"), text));
-    for edit in PACKAGE_EDITS {
+    for edit in edits {
         let name = edit.name;
         let build = |tree: usize, revision, previous: Option<&WorkspaceSemantics>| {
             let metadata = manifests

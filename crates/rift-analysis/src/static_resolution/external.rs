@@ -78,6 +78,11 @@ const NPM_FOREIGN_PREFIXES: [&str; 9] = [
 ];
 const NPM_ALIAS_PREFIX: &str = "npm:";
 const NODE_SCHEME: &str = "node:";
+
+/// Whether Node has a module of its own by this name, which it takes before any package.
+pub(super) fn is_node_module(name: &str) -> bool {
+    names::NODE_BUILTIN_MODULES.binary_search(&name).is_ok()
+}
 const NPM_INSTALL_DIRECTORY: &str = "node_modules";
 /// Suffixes of a package entry written in TypeScript.
 const TYPESCRIPT_SUFFIXES: [EcmaScriptExtension; 4] = [
@@ -504,7 +509,7 @@ impl<'source> Owners<'source> {
         } else {
             first
         };
-        if names::NODE_BUILTIN_MODULES.binary_search(&name).is_ok() {
+        if is_node_module(name) {
             return Some((
                 StandardLibrary::Node.symbol_namespace(),
                 specifier.to_owned(),
