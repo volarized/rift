@@ -94,6 +94,8 @@ async fn run(server: RiftMcp, idle: Arc<IdleTracker>, status: Arc<Mutex<IndexCom
             );
             held.state = IndexJobState::Failed;
             held.failure = Some(IndexJobFailure {
+                configuration: rift_protocol::lock::ConfigurationFailure::read(&error)
+                    .map(Box::new),
                 slug: error.slug().as_str().to_owned(),
                 message: error.to_string(),
             });

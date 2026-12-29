@@ -3418,6 +3418,57 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_queued_sync_reports_the_configuration_it_found_on_its_turn()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use rift_protocol::lock::{IndexJobState, IndexSyncMode, IndexSyncRequest};
+
+        let _log = diagnostic_log()?;
+        let (_directory, _parent, main, linked) = main_and_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        let warm = changes_between(&server, (&linked, &main)).await?;
+        assert_ne!(warm.is_error, Some(true), "{warm:?}");
+        let lock = recorded_lock(&server);
+        let turn = crate::collection_gate::test_hold::hold(&main);
+        let request = IndexSyncRequest {
+            mode: IndexSyncMode::Initial,
+            max_revisions: Some(1),
+        };
+        let mut status = crate::request_index_sync(&lock, &main, request)
+            .await
+            .map_err(|failure| failure.to_string())?;
+        assert_eq!(status.state, IndexJobState::Queued, "{status:?}");
+        let file = main.join("rift.toml");
+        std::fs::write(&file, "[server]\nnum_worker = 2\n")?;
+        drop(turn);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !status.state.ended() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                status = crate::read_index_sync(&lock, &main, status.id)
+                    .await
+                    .map_err(|failure| failure.to_string())?;
+            }
+            Ok::<_, String>(())
+        })
+        .await??;
+        assert_eq!(status.state, IndexJobState::Failed, "{status:?}");
+        let failure = status.failure.ok_or("sync failure")?;
+        let problem = failure.configuration.ok_or("configuration diagnostic")?;
+        assert_eq!(problem.path, file.to_string_lossy());
+        assert_eq!(problem.key.as_deref(), Some("server.num_worker"));
+        assert_eq!((problem.diagnostic.line, problem.diagnostic.column), (2, 1));
+        assert!(
+            problem
+                .accepted
+                .as_deref()
+                .is_some_and(|keys| keys.contains("num_workers"))
+        );
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
     /// Three worktrees are synced at once while the main worktree's build, which takes
     /// several turns, keeps the collection lane: the two linked worktrees, which build as
     /// overlays of it, answer queued, the one asked last first, no request is refused, and
@@ -4885,7 +4936,15 @@ mod tests {
     /// the server of `main`.
     async fn changes_between(
         server: &HttpServer,
+        roots: (&Path, &Path),
+    ) -> Result<rmcp::model::CallToolResult, Box<dyn std::error::Error>> {
+        comparison(server, roots, "change").await
+    }
+
+    async fn comparison(
+        server: &HttpServer,
         (linked, main): (&Path, &Path),
+        tool: &'static str,
     ) -> Result<rmcp::model::CallToolResult, Box<dyn std::error::Error>> {
         let mut config = StreamableHttpClientTransportConfig::with_uri(format!(
             "http://127.0.0.1:{}/api/mcp",
@@ -4897,13 +4956,44 @@ mod tests {
             HeaderValue::from_str(&main.to_string_lossy())?,
         );
         let service = ().serve(StreamableHttpClientTransport::from_config(config)).await?;
-        let arguments = serde_json::json!({
-            "from": worktree_context(main)?,
-            "to": worktree_context(linked)?,
-        });
+        let arguments = if tool == "change" {
+            serde_json::json!({
+                "from": worktree_context(main)?,
+                "to": worktree_context(linked)?,
+            })
+        } else {
+            serde_json::json!({"change": {"from": {"worktree": main}, "to": {"worktree": linked}}})
+        };
         let arguments = arguments.as_object().cloned().ok_or("an object")?;
-        let request = CallToolRequestParams::new("change").with_arguments(arguments);
+        let request = CallToolRequestParams::new(tool).with_arguments(arguments);
         Ok(service.call_tool(request).await?)
+    }
+
+    #[tokio::test]
+    async fn a_ready_peer_leaves_the_serving_index_its_whole_wait()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _log = diagnostic_log()?;
+        let (_directory, _parent, main, linked) = main_and_linked_worktree()?;
+        let file = main.join("rift.toml");
+        let mut settings = std::fs::read_to_string(&file)?;
+        settings.push_str("\n[server.timeouts]\nindex='5s'\nchange='300ms'\nsearch='300ms'\n");
+        std::fs::write(file, settings)?;
+        let server = repository_server(&main).await?;
+        let warm = changes_between(&server, (&linked, &main)).await?;
+        assert_ne!(warm.is_error, Some(true), "{warm:?}");
+        let registry = server.repository_workspaces.as_ref().ok_or("repository")?;
+        let (asked, _activity) = registry.server_for(&main).await?.ok_or("served")?;
+        asked.delay_capture(Duration::from_millis(450));
+        for tool in ["change", "search_retrieval"] {
+            let answer = comparison(&server, (&linked, &main), tool).await?;
+            assert_ne!(answer.is_error, Some(true), "{tool}: {answer:?}");
+            let content = answer.structured_content.ok_or("comparison")?;
+            assert!(content.to_string().contains("cedar"), "{tool}: {content}");
+        }
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
     }
 
     /// A comparison with a worktree nobody asked about opens it, as a question that names it

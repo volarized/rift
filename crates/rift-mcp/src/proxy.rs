@@ -4591,6 +4591,56 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn registered_worktree_and_profiles_use_the_main_server_time() -> TestResult {
+        let main = tempfile::tempdir()?;
+        rift_history::fixture::init(main.path());
+        let file = main.path().join("rift.toml");
+        std::fs::write(&file, "[server.timeouts]\nindex='2s'\nsearch='30s'\n")?;
+        rift_history::fixture::commit_all(main.path(), "set timeouts");
+        let primary = tempfile::tempdir()?;
+        let linked = primary.path().join("agent-a");
+        rift_history::fixture::git(
+            main.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                linked.to_str().ok_or("temporary path")?,
+                "HEAD",
+            ],
+        );
+        std::fs::create_dir(linked.join("docs"))?;
+        std::fs::write(
+            linked.join("rift.toml"),
+            "[server.timeouts]\nindex='1s'\nsearch='1s'\n[profiles.docs]\nroot='docs'\n",
+        )?;
+        std::fs::write(
+            primary.path().join("rift.toml"),
+            "[projects]\nsample='agent-a'\n",
+        )?;
+        let configuration = rift_server::load_configuration(primary.path())?;
+        let registrations = super::projects::Registrations::accept(
+            primary.path(),
+            &configuration.projects,
+            &[],
+            None,
+        )?
+        .with_profiles(primary.path(), &configuration)?;
+        std::fs::write(file, "[server.timeouts]\nsearch='3s'\n")?;
+        for key in ["sample", "sample:docs"] {
+            let server = registrations
+                .server(key)
+                .ok_or("registered project or profile")?;
+            assert_eq!(
+                super::forward_budget(server, "search"),
+                Duration::from_secs(42)
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn linked_projects_and_their_profiles_keep_their_own_search_time() -> TestResult {
         let directory = tempfile::tempdir()?;

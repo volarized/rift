@@ -1878,10 +1878,7 @@ async fn served_sync(
     ticker.abort();
     let _ = ticker.await;
     if let Some(failure) = ended.failure {
-        return errors::cli::index_sync_failed()
-            .server_slug(failure.slug)
-            .detail(failure.message)
-            .fail();
+        return Err(sync_failure(failure));
     }
     let pages = progress.finish();
     drop(progress);
@@ -1895,6 +1892,16 @@ async fn served_sync(
         unmarked: None,
         elapsed: started.elapsed(),
     })
+}
+
+fn sync_failure(failure: rift_protocol::lock::IndexJobFailure) -> RiftError {
+    if let Some(configuration) = failure.configuration {
+        return configuration.into_error();
+    }
+    errors::cli::index_sync_failed()
+        .server_slug(failure.slug)
+        .detail(failure.message)
+        .error()
 }
 
 /// Prints on stderr where a sync waits among the builds of the server, where the stage
@@ -2770,6 +2777,30 @@ mod tests {
                 }
             })
         ));
+    }
+
+    #[test]
+    fn a_served_sync_renders_the_same_configuration_as_the_precheck()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("rift.toml");
+        std::fs::write(&file, "[server]\nnum_worker = 2\n")?;
+        let error = rift_server::load_configuration(root.path()).expect_err("wrong key");
+        let failure = rift_protocol::lock::IndexJobFailure {
+            slug: error.slug().as_str().to_owned(),
+            message: error.to_string(),
+            configuration: rift_protocol::lock::ConfigurationFailure::read(&error).map(Box::new),
+        };
+        let sent = serde_json::to_vec(&failure)?;
+        std::fs::write(file, "[server]\nnum_workers = 2\n")?;
+        let direct = crate::CliError::Index(error);
+        let served = crate::CliError::Index(super::sync_failure(serde_json::from_slice(&sent)?));
+        assert_eq!(served.rendered(), direct.rendered());
+        assert_eq!(
+            serde_json::to_value(served.document("index sync"))?,
+            serde_json::to_value(direct.document("index sync"))?
+        );
+        Ok(())
     }
 
     /// A sync the server refused for the worktree limit names the limit and the held count,

@@ -429,7 +429,22 @@ impl RiftProxy {
             Err(response) => return Ok(*response),
         };
         let budget = std::time::Duration::from_millis(self.server.timeouts.search.milliseconds());
-        let limits = limits.with_evaluation_deadline(std::time::Instant::now() + budget, budget);
+        crate::server::ToolTime::new("search", budget)
+            .after_producers(|deadline| {
+                let limits = limits.with_evaluation_deadline(deadline, budget);
+                self.combined_answer(query, limits, params, context, selected)
+            })
+            .await?
+    }
+
+    async fn combined_answer(
+        &self,
+        query: GraphQuery,
+        limits: GraphLimits,
+        params: QueryParams,
+        context: rift_protocol::context::AnswerContext,
+        selected: Vec<SearchResult>,
+    ) -> Result<Response, RiftError> {
         let revision = self
             .query_routes
             .combined_revision(selected.iter().map(|result| result.revision.as_ref()))?;
@@ -543,7 +558,7 @@ impl RiftProxy {
     async fn collect_producers(
         &self,
         query: &GraphQuery,
-    ) -> Result<Result<Vec<Box<SearchResult>>, Box<Response>>, RiftError> {
+    ) -> Result<Result<Vec<SearchResult>, Box<Response>>, RiftError> {
         let mut selected = Vec::new();
         let mut publication = PublicationAgreement::default();
         let staged = Revision::staged();
@@ -622,7 +637,7 @@ impl RiftProxy {
             if request.revision.as_ref() == Some(&staged) {
                 result.revision = None;
             }
-            selected.push(result);
+            selected.push(*result);
         }
         Ok(Ok(selected))
     }
@@ -938,7 +953,7 @@ fn answer_key(
     language: rift_protocol::query::QueryLanguage,
     revision: Option<&Revision>,
     context: &rift_protocol::context::AnswerContext,
-    produced: &[Box<SearchResult>],
+    produced: &[SearchResult],
 ) -> Result<Vec<u8>, RiftError> {
     let selections = query.retrieval_requests();
     if selections.len() != produced.len() {
@@ -1040,7 +1055,7 @@ fn served_revision(
 
 fn retrieval_dataset(
     query: &GraphQuery,
-    selected: &[Box<SearchResult>],
+    selected: &[SearchResult],
     limits: GraphLimits,
     cancellation: &QueryCancellation,
 ) -> Result<(GraphDataset, Vec<ReadWarning>), RiftError> {

@@ -59,8 +59,9 @@ pub(super) fn local_source_bytes(
     address: &SourceAddress,
     policy: &WorkspaceSourcePolicy,
     cache: &WorkspaceContentCache,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<LocalSourceBytes, RiftError> {
-    LocalSourceBytes::new(resolved_file(address, policy, cache)?)
+    LocalSourceBytes::new(resolved_file(address, policy, cache, cancelled)?)
 }
 
 /// Reads the files of several source addresses, one after another. The configuration, the
@@ -98,6 +99,7 @@ impl SourceFiles {
         &mut self,
         address: &SourceAddress,
         cache: &WorkspaceContentCache,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(SourceAddress, Arc<Vec<u8>>), RiftError> {
         let address = &address.without_range();
         let relative = relative_path(address, local_path(address)?);
@@ -119,7 +121,7 @@ impl SourceFiles {
                 policy
             }
         };
-        let file = selected_file(address, policy, cache, &mut self.pauses)?;
+        let file = selected_file(address, policy, cache, cancelled, &mut self.pauses)?;
         Ok((file.address, file.bytes))
     }
 }
@@ -136,15 +138,16 @@ fn resolved_file(
     address: &SourceAddress,
     policy: &WorkspaceSourcePolicy,
     cache: &WorkspaceContentCache,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<ResolvedFile, RiftError> {
     let relative = relative_path(address, local_path(address)?);
     let mut pauses = WorkspaceSourcePolicy::READ_PAUSES_MAX;
     let Some(state) = other_root(address, policy) else {
-        return selected_file(address, policy, cache, &mut pauses);
+        return selected_file(address, policy, cache, cancelled, &mut pauses);
     };
     let mut policy = root_policy(policy, &state)?;
     policy.select_source(&relative)?;
-    selected_file(address, &policy, cache, &mut pauses)
+    selected_file(address, &policy, cache, cancelled, &mut pauses)
 }
 
 /// The path of the file `address` names in its project, profile or submodule.
@@ -202,6 +205,7 @@ fn selected_file(
     address: &SourceAddress,
     policy: &WorkspaceSourcePolicy,
     cache: &WorkspaceContentCache,
+    cancelled: &dyn Fn() -> bool,
     pauses: &mut u32,
 ) -> Result<ResolvedFile, RiftError> {
     let path = local_path(address)?;
@@ -216,7 +220,13 @@ fn selected_file(
     // The rules for files show a folder that those for folders hide: it answers as a missing one.
     let hides_folder = !policy.may_include_descendant(&absolute);
     let git = |file: &rift_history::GitSourceFile| -> Result<_, RiftError> {
+        if cancelled() {
+            return errors::server::read_cancelled().fail();
+        }
         let bytes = cache.git_source_bytes(file, policy.source_limits())?;
+        if cancelled() {
+            return errors::server::read_cancelled().fail();
+        }
         let identity = FileIdentity::Blob {
             id: file.blob(),
             length: bytes.len() as u64,
@@ -258,7 +268,7 @@ fn selected_file(
             if let Some(submodule) = submodule {
                 rift_history::validate_saved_submodule(root, submodule)?;
             }
-            let read = policy.settled_source_bytes(&relative, pauses);
+            let read = policy.settled_source_bytes(&relative, pauses, cancelled);
             let (bytes, stat) = read.map_err(|error| {
                 if absent(&absolute) || hides_folder && !absolute.is_file() {
                     not_found(address)

@@ -29,7 +29,21 @@ impl ReadService {
         policy: &rift_index::WorkspaceSourcePolicy,
         cache: &rift_index::WorkspaceContentCache,
     ) -> Result<ReadSourceResult, RiftError> {
-        let source = local::local_source_bytes(&request.uri, policy, cache)?;
+        self.read_source_until(request, policy, cache, &|| false)
+    }
+
+    /// Reads as [`Self::read_source`] while the caller waits for the bytes.
+    ///
+    /// # Errors
+    /// Also refuses a cancelled read.
+    pub fn read_source_until(
+        &self,
+        request: &ReadSourceParams,
+        policy: &rift_index::WorkspaceSourcePolicy,
+        cache: &rift_index::WorkspaceContentCache,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<ReadSourceResult, RiftError> {
+        let source = local::local_source_bytes(&request.uri, policy, cache, cancelled)?;
         let file = source.address().without_range();
         let path = publication_path(&file)?;
         let range = source

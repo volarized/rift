@@ -613,33 +613,19 @@ struct ConfigurationProblem {
 
 impl ConfigurationProblem {
     fn read(error: &rift_error::RiftError) -> Option<Self> {
-        use std::error::Error as _;
-        let source = error.source()?;
-        if error.slug() != rift_error::errors::core::configuration_malformed::SLUG {
-            if error.slug() == rift_error::errors::cli::index_operation_incomplete::SLUG {
-                return None;
-            }
-            return Self::read(source.downcast_ref()?);
-        }
-        let diagnostic = source.downcast_ref::<rift_core::acceptance::ConfigurationDiagnostic>()?;
-        let field = |key| {
-            error.fields().iter().find_map(|field| match field.value() {
-                rift_error::ErrorValue::Display(value) if field.key() == key => Some(value.clone()),
-                _ => None,
-            })
-        };
+        let failure = rift_protocol::lock::ConfigurationFailure::read(error)?;
         Some(Self {
-            path: field("path").or_else(|| field("file"))?,
-            revision: field("revision"),
-            line: diagnostic.line,
-            column: diagnostic.column,
-            key: field("key"),
-            accepted: field("accepted").map_or_else(Vec::new, |list| {
+            path: failure.path,
+            revision: failure.revision,
+            line: failure.diagnostic.line,
+            column: failure.diagnostic.column,
+            key: failure.key,
+            accepted: failure.accepted.map_or_else(Vec::new, |list| {
                 list.split(", ").map(str::to_owned).collect()
             }),
-            problem: diagnostic.to_string(),
-            hint: error.visible_action(),
-            excerpt: diagnostic.lines.clone(),
+            problem: failure.diagnostic.problem,
+            hint: failure.remedy,
+            excerpt: failure.diagnostic.lines,
         })
     }
 
@@ -693,11 +679,15 @@ impl ConfigurationProblem {
                 let key = self.key.as_deref().and_then(|path| path.rsplit('.').next());
                 let (at, width) = key
                     .and_then(|key| {
-                        let before_value =
-                            text.split_once('=').map_or(text.as_str(), |(name, _)| name);
-                        before_value
-                            .rfind(key)
-                            .map(|offset| (offset, key.width().max(1)))
+                        // An unknown key has its own parser span. For a wrong
+                        // value the span starts after the assignment instead.
+                        let offset = if text[start..].starts_with(key) {
+                            start
+                        } else {
+                            let (name, _) = text[..start].rsplit_once('=')?;
+                            name.rfind(key)?
+                        };
+                        Some((offset, key.width().max(1)))
                     })
                     .unwrap_or((start, 1));
                 let padding = prefix.len() + rift_core::visible(&text[..at]).width();
@@ -1695,6 +1685,15 @@ mod tests {
             )
             .expect_err("invalid configuration"),
         )
+    }
+
+    #[test]
+    fn configuration_shape_underlines_the_key_before_a_comment() {
+        let text = configuration_shape_error("[search.vector] # vector\n").rendered();
+        assert!(
+            text.contains("    1 | [search.vector] # vector\n                ^^^^^^\n"),
+            "{text}"
+        );
     }
 
     #[test]

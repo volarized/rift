@@ -162,7 +162,9 @@ impl Registrations {
                     continue;
                 }
             };
-            self.servers.insert(project.clone(), configuration.server);
+            let server = crate::repository::repository_serving(project_root)
+                .map_or(configuration.server, |serving| serving.server);
+            self.servers.insert(project.clone(), server);
             for (name, path) in roots {
                 profiles.push((
                     super::identity::project_profile_key(project, &name),

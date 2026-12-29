@@ -454,10 +454,7 @@ impl<Kind: LaneKind> Lane<Kind> {
     ) -> Result<WorkerPermit, RiftError> {
         // The admission's timer and lock records live on the heap: every blocking operation
         // awaits this body, and its callers' futures sit near `clippy::large_futures`.
-        Box::pin(crate::server::admit_for_request(
-            self.admitted(operation, cancellation),
-        ))
-        .await
+        Box::pin(self.admitted(operation, cancellation)).await
     }
 
     /// Waits for a permit an operation gave back, or one no request waits on, until
@@ -709,6 +706,12 @@ impl std::fmt::Debug for WorkerLanes {
 }
 
 impl WorkerLanes {
+    #[cfg(test)]
+    pub(crate) fn hold_tool_workers(&self) -> [tokio::sync::OwnedSemaphorePermit; 2] {
+        [&self.read.operations, &self.graph_queries]
+            .map(|lane| Arc::clone(lane).try_acquire_owned().expect("idle worker"))
+    }
+
     /// Sizes the lanes from one accepted `[server]` table. `main`
     /// names the main worktree the gate puts ahead of the others; with none, every
     /// workspace collects as the main one.
@@ -763,9 +766,9 @@ impl WorkerLanes {
     {
         let places = Arc::clone(&self.graph_queries);
         let place = Box::pin(async move {
-            let admission =
-                rift_tracing::lock(GRAPH_QUERY_PLACE).acquire_fallible(permit(places, operation));
-            crate::server::admit_for_request(admission).await
+            rift_tracing::lock(GRAPH_QUERY_PLACE)
+                .acquire_fallible(permit(places, operation))
+                .await
         });
         self.run_query(operation, place, work).await
     }

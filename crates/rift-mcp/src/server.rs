@@ -1573,15 +1573,69 @@ struct AnswerReads {
     asked_engine: std::sync::atomic::AtomicBool,
 }
 
-/// A request starts waiting for the index on arrival. The first publication gives the
-/// whole answer one new deadline, shared by retries, list entries and graph searches.
+/// The time for a complete answer once all its indexes are ready.
+#[derive(Clone, Copy)]
+pub(crate) struct ToolTime {
+    name: &'static str,
+    budget: Duration,
+}
+
+impl ToolTime {
+    pub(crate) fn new(name: &'static str, budget: Duration) -> Self {
+        Self { name, budget }
+    }
+
+    fn failure(self) -> RiftError {
+        let step = REQUEST_TIME
+            .try_with(|time| time.unfinished.take())
+            .ok()
+            .flatten();
+        let step = step.as_deref().unwrap_or(self.name);
+        errors::server::read_unavailable()
+            .operation(self.name)
+            .detail(format!(
+                "{step} did not finish within {}ms (`server.timeouts.{}`)",
+                self.budget.as_millis(),
+                self.name
+            ))
+            .error()
+    }
+
+    /// Includes worker admission and rendering. A last poll that runs past the
+    /// deadline can return a value even though the timer has expired.
+    async fn finish<T>(
+        self,
+        deadline: RequestDeadline,
+        answer: impl Future<Output = T>,
+    ) -> Result<T, RiftError> {
+        match tokio::time::timeout_at(deadline.at, answer).await {
+            Ok(value) if !deadline.is_spent() => Ok(value),
+            _ => Err(self.failure()),
+        }
+    }
+
+    /// A combined answer starts here after its producers have answered, each
+    /// under the time of its own project.
+    pub(crate) async fn after_producers<T, F: Future<Output = T>>(
+        self,
+        answer: impl FnOnce(std::time::Instant) -> F,
+    ) -> Result<T, RiftError> {
+        let deadline = RequestDeadline::starting(self.budget);
+        self.finish(deadline, answer(deadline.at.into_std())).await
+    }
+}
+
+/// A request waits for the index from arrival. One tool deadline then covers
+/// all retries, list entries and graph searches.
 struct RequestTime {
     index: RequestDeadline,
-    tool: &'static str,
-    budget: Duration,
+    tool: ToolTime,
     ready: tokio::sync::watch::Sender<Option<RequestDeadline>>,
-    queued: std::cell::Cell<Duration>,
     unfinished: std::cell::Cell<Option<String>>,
+    #[cfg(test)]
+    workers: Option<WorkerLanes>,
+    #[cfg(test)]
+    held: std::cell::OnceCell<[tokio::sync::OwnedSemaphorePermit; 2]>,
 }
 
 tokio::task_local! {
@@ -1594,45 +1648,14 @@ impl RequestTime {
             if started.is_some() || tokio::time::Instant::now() >= self.index.at {
                 return false;
             }
-            *started = Some(RequestDeadline {
-                at: tokio::time::Instant::now() + self.budget.saturating_sub(self.queued.get()),
-                budget: self.budget,
-            });
+            #[cfg(test)]
+            if let Some(workers) = &self.workers {
+                self.held.get_or_init(|| workers.hold_tool_workers());
+            }
+            *started = Some(RequestDeadline::starting(self.tool.budget));
             true
         });
     }
-
-    fn failure(&self, step: &str) -> RiftError {
-        errors::server::read_unavailable()
-            .operation(self.tool)
-            .detail(format!(
-                "{step} did not finish within {}ms (`server.timeouts.{}`)",
-                self.budget.as_millis(),
-                self.tool
-            ))
-            .error()
-    }
-}
-
-/// Admission can precede the publication, for example when parsing a graph query to
-/// find out which stores it needs. Even that wait must fit in the time of the tool.
-pub(crate) async fn admit_for_request<T>(
-    admission: impl Future<Output = Result<T, RiftError>>,
-) -> Result<T, RiftError> {
-    let Ok(Some(left)) = REQUEST_TIME.try_with(|time| {
-        time.ready
-            .borrow()
-            .is_none()
-            .then(|| time.budget.saturating_sub(time.queued.get()))
-    }) else {
-        return admission.await;
-    };
-    let began = tokio::time::Instant::now();
-    let result = tokio::time::timeout(left, admission).await;
-    REQUEST_TIME.with(|time| {
-        time.queued.set(time.queued.get() + began.elapsed());
-        result.unwrap_or_else(|_| Err(time.failure("waiting for a worker")))
-    })
 }
 
 impl RiftMcp {
@@ -1655,45 +1678,46 @@ impl RiftMcp {
             budget,
         };
         let (ready, mut started) = tokio::sync::watch::channel(None);
+        let limit = ToolTime::new(tool, Duration::from_millis(time.milliseconds()));
         let time = RequestTime {
             index,
-            tool,
-            budget: Duration::from_millis(time.milliseconds()),
+            tool: limit,
             ready,
-            queued: std::cell::Cell::new(Duration::ZERO),
             unfinished: std::cell::Cell::new(None),
+            #[cfg(test)]
+            workers: self.hold_tool_workers.then(|| self.lanes.clone()),
+            #[cfg(test)]
+            held: std::cell::OnceCell::new(),
         };
         REQUEST_TIME
             .scope(time, async {
-                let answer = LIST_DEADLINE.scope(index, answer);
-                let expires = async {
-                    tokio::select! {
-                        biased;
-                        _ = started.changed() => {
-                            let deadline: Option<RequestDeadline> = *started.borrow();
-                            if let Some(deadline) = deadline {
-                                tokio::time::sleep_until(deadline.at).await;
-                            }
-                        }
-                        () = tokio::time::sleep_until(index.at) => {}
-                    }
-                };
-                tokio::select! {
+                let mut answer = std::pin::pin!(LIST_DEADLINE.scope(index, answer));
+                let completed = tokio::select! {
                     biased;
-                    result = answer => {
-                        if !index.is_spent() {
-                            return Ok(result);
+                    result = &mut answer => Some(result),
+                    _ = started.changed() => None,
+                    () = tokio::time::sleep_until(index.at) => None,
+                };
+                let deadline = *started.borrow();
+                let error = if let Some(deadline) = deadline {
+                    // The poll that made the last index ready may also have
+                    // completed the answer. Never poll a completed future again.
+                    let rest = async {
+                        match completed {
+                            Some(result) => result,
+                            None => answer.await,
                         }
-                    }
-                    () = expires => {}
-                }
-                let error = if started.borrow().is_some() {
-                    REQUEST_TIME.with(|time| {
-                        let step = time.unfinished.take();
-                        time.failure(step.as_deref().unwrap_or(tool))
-                    })
+                    };
+                    return limit
+                        .finish(deadline, rest)
+                        .await
+                        .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read));
+                } else if let Some(result) = completed
+                    && !index.is_spent()
+                {
+                    return Ok(result);
                 } else {
-                    let progress = self.readiness_stall(index.budget).await;
+                    let progress = self.readiness_stall(index.budget, None).await;
                     errors::server::read_unavailable()
                         .operation(tool)
                         .detail(format!("{progress} (`server.timeouts.index`)"))
@@ -1999,6 +2023,8 @@ pub struct RiftMcp {
     /// bounded reconciliation loop is reached without racing filesystem events.
     #[cfg(test)]
     forced_capture: ForcedCapture,
+    #[cfg(test)]
+    hold_tool_workers: bool,
     tool_router: ToolRouter<Self>,
     local_views: Arc<std::sync::OnceLock<rift_server::LocalSymbolViews>>,
     commit_snapshots: Arc<CommitSnapshots>,
@@ -2526,6 +2552,8 @@ impl RiftMcp {
             history,
             #[cfg(test)]
             forced_capture: ForcedCapture::default(),
+            #[cfg(test)]
+            hold_tool_workers: false,
             tool_router: Self::tool_router(),
             local_views,
             commit_snapshots: Arc::default(),
@@ -3149,7 +3177,7 @@ impl RiftMcp {
             let Some((server, activity)) = opened else {
                 continue;
             };
-            let resolved = Box::pin(server.published_for_revisions(
+            let resolved = Box::pin(server.wait_for_publication(
                 wire::ErrorPhase::Read,
                 deadline,
                 StoreRead::Unread,
@@ -4966,6 +4994,19 @@ impl RiftMcp {
         deadline: RequestDeadline,
         read: StoreRead,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
+        let resolved = self.wait_for_publication(phase, deadline, read).await?;
+        let _ = REQUEST_TIME.try_with(RequestTime::start_tool);
+        Ok(resolved)
+    }
+
+    /// A comparison reads its other checkouts here before waiting for the
+    /// serving workspace. None of those publications alone starts the tool.
+    async fn wait_for_publication(
+        &self,
+        phase: wire::ErrorPhase,
+        deadline: RequestDeadline,
+        read: StoreRead,
+    ) -> Result<ResolvedWorkspace, ToolFailure> {
         // Held until the read answers: a rebuild registered meanwhile is asked for too.
         let _waiting = self.lanes.gate.request_waiting(&self.root);
         self.supervise().await;
@@ -4977,11 +5018,7 @@ impl RiftMcp {
         )
         .await
         {
-            Ok(Ok(resolved)) => {
-                let _ = REQUEST_TIME.try_with(RequestTime::start_tool);
-                Ok(resolved)
-            }
-            Ok(Err(failure)) => Err(failure),
+            Ok(result) => result,
             Err(_elapsed) => Err(self
                 .readiness_error_for(deadline, Some(&freshness))
                 .await
@@ -9890,6 +9927,94 @@ done
     }
 
     #[tokio::test]
+    async fn admission_before_readiness_spends_only_index_time() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        super::hermetic_workspace(
+            directory.path(),
+            "[server]\nnum_workers=1\n[server.timeouts]\nindex='1s'\nsearch='100ms'\n",
+        )?;
+        let assembled = unsupervised_server(directory.path()).await?;
+        let server = &assembled.server;
+        server.delay_capture(Duration::from_millis(10));
+        tokio::time::pause();
+        for wait in [50, 150] {
+            let permit = Arc::clone(&server.lanes.read.operations)
+                .acquire_owned()
+                .await?;
+            let release = async move {
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                drop(permit);
+            };
+            let answer = async {
+                let deadline = server.request_deadline().await;
+                let token = tokio_util::sync::CancellationToken::new();
+                let parser = server.lanes.read.admit("graph query parse", &token).await?;
+                drop(parser);
+                server
+                    .published_for_revisions(
+                        super::wire::ErrorPhase::Read,
+                        deadline,
+                        super::StoreRead::Unread,
+                    )
+                    .await?;
+                assert_eq!(deadline.remaining(), Duration::from_millis(100));
+                Ok::<_, Box<dyn std::error::Error>>(())
+            };
+            let timed = server.timed_request(tokio::time::Instant::now(), "search", answer);
+            let (result, ()) = tokio::join!(timed, release);
+            result??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_source_timeout_releases_a_worker_already_reading_bytes() -> TestResult {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let directory = tempfile::tempdir()?;
+        fs::write(directory.path().join("file"), vec![b'x'; 256 * 1024])?;
+        super::hermetic_workspace(
+            directory.path(),
+            "[server]\nnum_workers=1\n[server.timeouts]\nsources='100ms'\n",
+        )?;
+        let assembled = unsupervised_server(directory.path()).await?;
+        let server = &assembled.server;
+        let checks = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&checks);
+        let (send, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let hold = move |ended: &tokio_util::sync::CancellationToken| {
+            // The first chunk has been read and the worker still owns its permit.
+            if observed.fetch_add(1, Ordering::Relaxed) == 1 {
+                let began = std::time::Instant::now();
+                while !ended.is_cancelled() && began.elapsed() < Duration::from_secs(2) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let _ = send.send(ended.is_cancelled());
+            }
+        };
+        let answer = server.read_source_resource("rift://source?namespace=local&path=file");
+        let read = super::source::BYTE_READ.scope(Arc::new(hold), answer);
+        let failure = server
+            .timed_request(tokio::time::Instant::now(), "sources", read)
+            .await
+            .expect_err("the byte read is held");
+        assert!(
+            failure.to_string().contains("server.timeouts.sources"),
+            "{failure}"
+        );
+        assert!(checks.load(Ordering::Relaxed) >= 2);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), received.recv()).await?,
+            Some(true)
+        );
+        let _permit = tokio::time::timeout(
+            Duration::from_secs(1),
+            server.lanes.read.operations.acquire(),
+        )
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn each_tool_timeout_includes_the_wait_for_a_worker() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
@@ -9910,10 +10035,10 @@ map = "47ms"
 "#,
         )?;
         let assembled = unsupervised_server(directory.path()).await?;
-        let server = assembled.server.clone();
-        let _held = Arc::clone(&server.lanes.read.operations)
-            .acquire_owned()
-            .await?;
+        let mut server = assembled.server.clone();
+        // Let parsing, capture and store validation use the read worker.
+        // Hold both the read and graph workers once the index is ready.
+        server.hold_tool_workers = true;
         let (transport, connection) = tokio::io::duplex(64 * 1024);
         let (serving, client) = tokio::join!(server.serve(transport), ().serve(connection));
         let (serving, client) = (serving?, client?);
@@ -12419,6 +12544,13 @@ done
         let (saved, _) = server.capture_tree(&current).await?;
         assert!(saved.get(&source).is_some(), "{saved:?}");
         Ok(())
+    }
+
+    impl RiftMcp {
+        pub(crate) fn delay_capture(&self, duration: Duration) {
+            let root = self.root.clone();
+            self.force_capture_after(duration, move |current| captured_tree(&root, current));
+        }
     }
 
     /// Most one test waits for a request the bounded loop answers on its own.

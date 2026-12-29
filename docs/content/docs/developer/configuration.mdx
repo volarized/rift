@@ -1433,7 +1433,7 @@ matcher exceeds this guard is refused. Every matching file and range reaches the
 range matches of a pattern. A pattern with more fails with `invalid_request`: narrow it, or
 select fewer files with `paths`.
 
-A pattern read waits for pending trigram batches within `server.timeouts.search`.
+A pattern read waits for pending trigram batches within `server.timeouts.index`.
 If the deadline expires first, the read fails with indexing progress. While the search rows of
 the whole tree are being written, it reads the file text in memory instead and doesn't wait.
 

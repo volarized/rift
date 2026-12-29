@@ -20,6 +20,11 @@ use super::{ConfigurationState, ResolvedWorkspace, RiftMcp, wire};
 use crate::failure::{McpErrorExt as _, WireFailure as _};
 use crate::output::ToolFailure;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static BYTE_READ: std::sync::Arc<dyn Fn(&tokio_util::sync::CancellationToken) + Send + Sync>;
+}
+
 /// What the read of one requested address gave.
 enum SourceOutcome {
     /// The requested page of its lines.
@@ -197,7 +202,9 @@ impl RiftMcp {
                     if ended.is_cancelled() {
                         return errors::server::read_cancelled().fail();
                     }
-                    let text = local_source_text(files.as_mut(), &address, &cache);
+                    let text = local_source_text(files.as_mut(), &address, &cache, &|| {
+                        ended.is_cancelled()
+                    });
                     outcomes.push((position, SourceOutcome::of(address, text, lines)));
                 }
                 Ok(outcomes)
@@ -277,11 +284,19 @@ impl RiftMcp {
             let selection = self.source_selection();
             let cache = self.lanes.content_cache();
             let reads = std::sync::Arc::clone(&resolved.published.reads);
+            #[cfg(test)]
+            let observe = BYTE_READ.try_with(std::sync::Arc::clone).ok();
             self.lanes
                 .read
-                .run("local source bytes", move || {
+                .run_while_awaited("local source bytes", move |ended| {
                     let policy = selection.policy_of(&request.uri)?;
-                    reads.read_source(&request, &policy, &cache)
+                    reads.read_source_until(&request, &policy, &cache, &|| {
+                        #[cfg(test)]
+                        if let Some(observe) = &observe {
+                            observe(ended);
+                        }
+                        ended.is_cancelled()
+                    })
                 })
                 .await
                 .map_err(|error| refused(error.to_string()))?
@@ -370,10 +385,11 @@ fn local_source_text(
     files: Option<&mut rift_server::SourceFiles>,
     address: &SourceAddress,
     cache: &rift_index::WorkspaceContentCache,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<SourceText, RiftError> {
     let selected = connection_source(address)?;
     let files = files.ok_or_else(|| unavailable(&selected))?;
-    let (file, bytes) = files.read(&selected, cache)?;
+    let (file, bytes) = files.read(&selected, cache, cancelled)?;
     let (text, first_line) = text_of_range(&selected, &bytes)?;
     let file = match selected.range() {
         Some(range) => file.with_range(range.clone())?,

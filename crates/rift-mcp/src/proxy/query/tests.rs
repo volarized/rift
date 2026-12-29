@@ -28,6 +28,8 @@ type ReceivedCall = (String, Value);
 #[derive(Clone, Default)]
 struct RecordingUpstream {
     received: Arc<Mutex<Vec<ReceivedCall>>>,
+    /// Take all final query workers as this producer answers.
+    hold_workers: Option<(usize, Arc<tokio::sync::Semaphore>)>,
     /// The revision its pattern search names, as a served project names its own.
     revision: Option<String>,
     root: String,
@@ -41,6 +43,17 @@ struct RecordingUpstream {
 }
 
 impl RecordingUpstream {
+    fn hold_query_workers(&self, call: usize) {
+        if let Some((after, workers)) = &self.hold_workers
+            && call == *after
+        {
+            assert_eq!(
+                workers.forget_permits(super::QUERY_WORKERS),
+                super::QUERY_WORKERS
+            );
+        }
+    }
+
     fn received(&self) -> Vec<ReceivedCall> {
         self.received
             .lock()
@@ -211,6 +224,7 @@ impl rmcp::ServerHandler for RecordingUpstream {
         }
         std::future::ready(match request.name.as_ref() {
             "search_retrieval" => {
+                self.hold_query_workers(call);
                 let mut result = CallToolResult::structured(retrieval);
                 crate::server::candidates::set_retrieval_publication(&mut result, &publication);
                 Ok(result.into())
@@ -1079,6 +1093,50 @@ async fn test_an_unnamed_scope_stays_with_the_primary_project_by_default() -> Te
     Ok(())
 }
 
+#[tokio::test]
+async fn combined_pages_stop_waiting_for_a_worker_after_the_producers_answer() -> TestResult {
+    use std::time::Duration;
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    std::fs::write(
+        primary.path().join("rift.toml"),
+        "[search]\ndefault_scope='all'\n[server.timeouts]\nsearch='100ms'\n",
+    )?;
+    for page in [1, 2] {
+        let mut proxy = proxy_with_api(primary.path(), registered.path())?;
+        proxy.server = Arc::new(rift_server::load_configuration(primary.path())?.server);
+        let workers = Arc::clone(&proxy.query_routes.blocking);
+        let revised = |digit: &str| RecordingUpstream {
+            revision: Some(format!("{}.1", digit.repeat(16))),
+            symbol: Some(format!("rift://symbol/rust/app#beacon_{digit}")),
+            ..RecordingUpstream::default()
+        };
+        let (_local, _local_connection) = connect_upstream(&proxy, revised("a")).await?;
+        let mut last = revised("b");
+        last.hold_workers = Some((page - 1, workers));
+        let (_api, _api_connection) = connect_upstream(&proxy.backends["api"], last).await?;
+        let mut arguments = pattern_search("")?.arguments.unwrap_or_default();
+        arguments.insert("max_results".into(), json!(1));
+        if page == 2 {
+            // Let the first page finish, then leave the same answer retained.
+            let first = CallToolRequestParams::new("search").with_arguments(arguments.clone());
+            proxy.query_forward(&first).await??;
+            assert_eq!(proxy.query_routes.retained.lock().expect("pages").len(), 1);
+        }
+        arguments.insert("page".into(), json!(page));
+        let request = CallToolRequestParams::new("search").with_arguments(arguments);
+        let error = tokio::time::timeout(Duration::from_secs(1), proxy.query_forward(&request))
+            .await?
+            .expect_err("the final worker is held");
+        let text = error.to_string();
+        assert!(
+            text.contains("server.timeouts.search") && text.contains("100ms"),
+            "{text}"
+        );
+    }
+    Ok(())
+}
+
 /// A combined query names its context under the heading. Every page reads that context.
 #[tokio::test]
 async fn test_a_combined_query_pages_in_its_context() -> TestResult {
@@ -1660,7 +1718,7 @@ fn a_cancelled_query_writes_no_hits_of_its_producers() -> TestResult {
         "results": [{"hit": {"target": "file", "size": 1}, "path": "a.rs"}],
         "pagination": {"page": 1, "pages": 1, "max_results": 1, "total": 1},
     }))?;
-    let selected = [Box::new(result)];
+    let selected = [result];
     let cancellation = QueryCancellation::new();
     let (dataset, _) = super::retrieval_dataset(&query, &selected, limits, &cancellation)?;
     assert!(dataset.triple_count() > 0);

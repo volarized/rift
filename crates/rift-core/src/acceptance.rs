@@ -317,10 +317,10 @@ impl NamedMembers<'_> {
             .is_some_and(|members| {
                 members.keys().any(|name| {
                     let name = name.replace(':', "_").to_ascii_uppercase();
-                    match rest.rsplit_once(&marker) {
-                        Some((owner, _)) => name == owner,
-                        None => rest.starts_with(&format!("{name}_")),
-                    }
+                    rest.strip_prefix(&name).is_some_and(|tail| {
+                        tail.starts_with(&marker)
+                            || (!rest.contains(&marker) && tail.starts_with('_'))
+                    })
                 })
             })
     }
@@ -545,7 +545,7 @@ fn malformed_document(
         }
     });
     errors::core::configuration_malformed()
-        .diagnostic(ConfigurationDiagnostic::new(problem, raw, position))
+        .diagnostic(configuration_diagnostic(problem, raw, position))
         .remedy(remedy)
         .file(file)
         .location(format!("{file}:{position}"))
@@ -559,7 +559,7 @@ fn malformed_document(
 fn malformed_toml(file: &str, raw: &str, error: &toml::de::Error) -> RiftError {
     let position = position_of(raw, error.span().map_or(0, |span| span.start));
     errors::core::configuration_malformed()
-        .diagnostic(ConfigurationDiagnostic::new(
+        .diagnostic(configuration_diagnostic(
             error.message().to_owned(),
             raw,
             position,
@@ -585,45 +585,27 @@ fn unknown_key_hint(key: Option<&str>, accepted: &[String]) -> String {
     "remove the unknown key".to_owned()
 }
 
-/// The parser's refusal and the lines as read, even if the file has since changed.
-#[derive(Debug)]
-pub struct ConfigurationDiagnostic {
+fn configuration_diagnostic(
     problem: String,
-    /// One-based line of the refused key or value.
-    pub line: usize,
-    /// One-based character column.
-    pub column: usize,
-    /// The line and its immediate neighbors, each with its line number.
-    pub lines: Vec<(usize, String)>,
-}
-
-impl ConfigurationDiagnostic {
-    fn new(problem: String, raw: &str, position: Position) -> Self {
-        let Position { line, column } = position;
-        let lines = raw
-            .split('\n')
-            .enumerate()
-            .skip(line.saturating_sub(2))
-            .take(if line == 1 { 2 } else { 3 })
-            .filter(|(index, text)| *index < line || !text.is_empty())
-            .map(|(index, text)| (index + 1, text.trim_end_matches('\r').to_owned()))
-            .collect();
-        Self {
-            problem,
-            line,
-            column,
-            lines,
-        }
+    raw: &str,
+    position: Position,
+) -> rift_protocol::lock::ConfigurationDiagnostic {
+    let Position { line, column } = position;
+    let lines = raw
+        .split('\n')
+        .enumerate()
+        .skip(line.saturating_sub(2))
+        .take(if line == 1 { 2 } else { 3 })
+        .filter(|(index, text)| *index < line || !text.is_empty())
+        .map(|(index, text)| (index + 1, text.trim_end_matches('\r').to_owned()))
+        .collect();
+    rift_protocol::lock::ConfigurationDiagnostic {
+        problem,
+        line,
+        column,
+        lines,
     }
 }
-
-impl std::fmt::Display for ConfigurationDiagnostic {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.problem)
-    }
-}
-
-impl std::error::Error for ConfigurationDiagnostic {}
 
 /// One refusal of a variable's value, described against its key's schema.
 fn variable_malformed(variable: &str, key: &DeclaredKey, schema: &Value) -> RiftError {

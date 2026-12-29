@@ -530,6 +530,22 @@ mod tests {
     }
 
     #[test]
+    fn a_second_timeout_section_is_an_unknown_key_of_the_declared_process() {
+        let variable = "RIFT_LSP_SHARED_TIMEOUTS_UNKNOWN_TIMEOUTS_START";
+        let result = accept_workspace(
+            WORKSPACE_CONFIGURATION_FILE,
+            Some("[lsp.shared]\ncommand = ['engine']"),
+            &ConfigurationEnvironment::from_variables([(variable, "12s")]),
+        );
+        let error = result.expect_err("the setting belongs to shared");
+        assert_eq!(
+            error.slug(),
+            errors::core::configuration_variable_unknown::SLUG
+        );
+        assert!(error.to_string().contains(variable), "{error}");
+    }
+
+    #[test]
     fn process_variables_belong_to_projects_that_define_the_process() {
         let apply = |raw, variable| {
             accept_workspace(
