@@ -152,6 +152,9 @@ async fn refused_global_api_fails_the_whole_search() -> TestResult {
     Ok(())
 }
 
+/// What a read says that a request deadline of one second ended.
+const UNFINISHED: &str = "reading the global index did not finish within 1000ms";
+
 /// How long the fixture holds capability discovery. A server that ignored the one-second
 /// request deadline could answer only after it, and one that honors the deadline answers
 /// well before it, however slow the machine running the test.
@@ -201,7 +204,7 @@ async fn request_deadline_bounds_global_capability_discovery() -> TestResult {
         "{}",
         failure.text
     );
-    assert!(failure.text.contains("deadline"), "{}", failure.text);
+    assert!(failure.text.contains(UNFINISHED), "{}", failure.text);
     assert_eq!(fixture.requests().await.len(), 1);
     client.cancel().await?;
     server_task.await?;
@@ -245,7 +248,7 @@ async fn request_deadline_bounds_the_remote_package_read() -> TestResult {
             "{}",
             failure.text
         );
-        assert!(failure.text.contains("deadline"), "{}", failure.text);
+        assert!(failure.text.contains(UNFINISHED), "{}", failure.text);
     }
     let started = tokio::time::Instant::now();
     let symbol = global_api::collected_identity(SymbolFixture::Valid, "beacon");
@@ -263,7 +266,7 @@ async fn request_deadline_bounds_the_remote_package_read() -> TestResult {
         "{}",
         refused.text
     );
-    assert!(refused.text.contains("deadline"), "{}", refused.text);
+    assert!(refused.text.contains(UNFINISHED), "{}", refused.text);
     let other = global_api::collected_identity(SymbolFixture::Valid, "helper_beacon");
     let started = tokio::time::Instant::now();
     let listed = failed_call(
@@ -284,7 +287,7 @@ async fn request_deadline_bounds_the_remote_package_read() -> TestResult {
         "{}",
         listed.text
     );
-    assert!(listed.text.contains("deadline"), "{}", listed.text);
+    assert!(listed.text.contains(UNFINISHED), "{}", listed.text);
     drop(directory);
     client.cancel().await?;
     server_task.await?;

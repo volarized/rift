@@ -728,7 +728,8 @@ async fn within_deadline<T>(
         .await
         .map_err(|error| {
             if deadline.is_spent() {
-                crate::server::deadline_failure(operation)
+                let step = crate::server::GLOBAL_READ_STEP;
+                crate::server::deadline_failure(operation, step, deadline)
             } else {
                 read_failure(error)
             }

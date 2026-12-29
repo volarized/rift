@@ -54,7 +54,8 @@ impl PageBudget {
 /// Ends the request with the typed deadline failure once the shared deadline is spent.
 fn within(deadline: crate::server::RequestDeadline) -> Result<(), super::super::ToolFailure> {
     if deadline.is_spent() {
-        return Err(crate::server::deadline_failure("edges"));
+        let step = "reading the edges";
+        return Err(crate::server::deadline_failure("edges", step, deadline));
     }
     Ok(())
 }
@@ -862,9 +863,12 @@ mod tests {
         assert!(within(deadline).is_ok());
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         let failure = within(deadline).expect_err("a spent deadline fails");
-        assert!(
-            format!("{failure:?}").contains("deadline"),
-            "typed deadline failure: {failure:?}"
-        );
+        let failure = format!("{failure:?}");
+        for expected in [
+            "cannot complete edges now",
+            "reading the edges did not finish within 1000ms",
+        ] {
+            assert!(failure.contains(expected), "{expected}: {failure}");
+        }
     }
 }

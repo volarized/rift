@@ -74,10 +74,29 @@ use crate::validation::{
     read_published, run_index_supervisor, workspace_watcher,
 };
 
-fn deadline_failure(operation: &str) -> ToolFailure {
+/// What a request does while it waits for the global index.
+const GLOBAL_READ_STEP: &str = "reading the global index";
+
+/// The error of `operation` whose `step` was not done when `deadline` ended. `ending` ends the
+/// sentence.
+fn unfinished_read(
+    operation: &str,
+    step: &str,
+    ending: &str,
+    deadline: RequestDeadline,
+) -> RiftError {
     errors::server::read_unavailable()
         .operation(operation)
-        .detail("the request readiness deadline elapsed")
+        .detail(format!(
+            "{step} did not finish within {}ms{ending}",
+            deadline.waited().as_millis()
+        ))
+        .error()
+}
+
+/// [`unfinished_read`] as the failure of a tool call.
+fn deadline_failure(operation: &str, step: &str, deadline: RequestDeadline) -> ToolFailure {
+    unfinished_read(operation, step, "", deadline)
         .mcp()
         .tool_failure(wire::ErrorPhase::Read)
 }
@@ -3132,7 +3151,7 @@ impl RiftMcp {
         .await;
         if let crate::global::RouteState::Unavailable { class, .. } = route.state {
             if deadline.is_spent() {
-                return Err(deadline_failure("global read"));
+                return Err(deadline_failure("global read", GLOBAL_READ_STEP, deadline));
             }
             let detail = if class == rift_protocol::read::GlobalFailureClass::Timeout {
                 "a request to the global API passed its deadline without an answer"
@@ -3155,7 +3174,7 @@ impl RiftMcp {
             Err(error) => {
                 route.discard_remote(&error);
                 if deadline.is_spent() {
-                    return Err(deadline_failure("global read"));
+                    return Err(deadline_failure("global read", GLOBAL_READ_STEP, deadline));
                 }
                 Err(error.mcp().tool_failure(wire::ErrorPhase::Read))
             }
@@ -3368,7 +3387,10 @@ impl RiftMcp {
         let matches = Box::pin(self.engine_tree_matches(published));
         tokio::time::timeout_at(deadline.at(), matches)
             .await
-            .unwrap_or_else(|_elapsed| Err(deadline_failure(operation)))
+            .unwrap_or_else(|_elapsed| {
+                let step = "comparing the files of the project with the index";
+                Err(deadline_failure(operation, step, deadline))
+            })
     }
 
     /// Runs the search index for one request against `published` - the exact snapshot the

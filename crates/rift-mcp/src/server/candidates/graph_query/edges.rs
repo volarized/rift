@@ -798,14 +798,8 @@ impl RiftMcp {
         } else {
             ""
         };
-        let unfinished = |operation: &str, read: &str| {
-            errors::server::read_unavailable()
-                .operation(operation)
-                .detail(format!(
-                    "{read} did not finish within {}ms{kept}",
-                    deadline.waited().as_millis()
-                ))
-                .error()
+        let unfinished = |operation: &str, step: &str| {
+            crate::server::unfinished_read(operation, step, kept, deadline)
         };
         let error = match late {
             Some(late @ Late::Queued) => super::late_failure(late, deadline.budget()),
