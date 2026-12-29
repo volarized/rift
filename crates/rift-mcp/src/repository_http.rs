@@ -328,7 +328,7 @@ struct RepositoryWorkspace {
     engines: Arc<EngineHold>,
     database: Arc<rift_index::WorkspaceDatabase>,
     /// Registration retained through a cancelled or completed workspace build.
-    _database_use: Option<Arc<()>>,
+    database_use: Option<Arc<()>>,
     logs: Arc<rift_tracing::LogStore>,
     /// The consumer writing the records that name this workspace into `logs`, when the
     /// process runs a routing log drain.
@@ -402,11 +402,15 @@ pub(crate) struct RepositoryWorkspaceRegistry {
 }
 
 type WorkspaceCell = Arc<OnceCell<RepositoryWorkspace>>;
+type WorkspaceLease = (Arc<ElectionGuard>, Arc<WorkspaceIdentity>);
+type ReleasingWorkspace = (Arc<WorkspaceIdentity>, std::sync::Weak<ElectionGuard>);
 type LiveWorkspaces = std::collections::BTreeMap<PathBuf, WorkspaceCell>;
 
 #[derive(Default)]
 struct WorkspacePlaces {
     live: LiveWorkspaces,
+    // A replacement may open under the same election while its predecessor stops.
+    releasing: std::collections::BTreeMap<PathBuf, ReleasingWorkspace>,
     /// Indexed places whose workspace was closed, with the last completed read.
     stored: std::collections::BTreeMap<PathBuf, Option<Instant>>,
 }
@@ -918,7 +922,9 @@ impl RepositoryWorkspaceRegistry {
                 let mut held: Vec<_> = workspaces
                     .stored
                     .iter()
-                    .filter(|(path, _)| !workspaces.contains_key(*path))
+                    .filter(|(path, _)| {
+                        **path != self.authority_root && !workspaces.contains_key(*path)
+                    })
                     .map(|(path, read)| (path.clone(), None, *read))
                     .collect();
                 let mut transitioning = false;
@@ -1168,6 +1174,7 @@ impl RepositoryWorkspaceRegistry {
             return Err(Self::stopping());
         }
         let lease_root = root.clone();
+        let releasing = self.workspaces.lock().await.releasing.get(&root).cloned();
         let (lease, root_identity) = self
             .lanes
             .read
@@ -1175,11 +1182,10 @@ impl RepositoryWorkspaceRegistry {
                 permit,
                 "workspace.election",
                 self.stop.clone(),
-                move |_, _| Ok(claim_workspace(&lease_root)),
+                move |_, _| Ok(reopen_workspace(&lease_root, releasing)),
             )
             .await
             .map_err(|_| Self::stopping())??;
-        let lease = Arc::new(lease);
         let storage = WorkspaceStorage::open_shared(&root, Arc::clone(&lease), &self.databases)
             .await
             .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "workspace build failed"))?;
@@ -1241,7 +1247,7 @@ impl RepositoryWorkspaceRegistry {
             supervisor,
             engines,
             database,
-            _database_use: database_use,
+            database_use,
             logs,
             log_consumer: AsyncMutex::new(log_consumer),
             stop: service_stop,
@@ -1523,11 +1529,12 @@ impl RepositoryWorkspaceRegistry {
             let mut workspaces = self.workspaces.lock().await;
             for (root, _) in &current {
                 // Leave a place for the main worktree to open.
-                let reserve = usize::from(!workspaces.contains_key(&self.authority_root));
-                if workspaces.indexed_count() + reserve < limit
-                    && root != &self.authority_root
-                    && !workspaces.contains_key(root)
-                {
+                let reserve = usize::from(
+                    root != &self.authority_root
+                        && !workspaces.contains_key(&self.authority_root)
+                        && !workspaces.stored.contains_key(&self.authority_root),
+                );
+                if workspaces.indexed_count() + reserve < limit && !workspaces.contains_key(root) {
                     workspaces.stored.entry(root.clone()).or_default();
                 }
             }
@@ -1545,6 +1552,16 @@ impl RepositoryWorkspaceRegistry {
     async fn index_in_background(
         &self,
         wanted: &crate::worktree_indexing::Wanted,
+    ) -> Result<(), (StatusCode, &'static str)> {
+        self.index_saving(wanted, RiftMcp::save_background_index)
+            .await
+    }
+
+    #[cfg(not(windows))]
+    async fn index_saving(
+        &self,
+        wanted: &crate::worktree_indexing::Wanted,
+        save: impl AsyncFnOnce(&RiftMcp) -> Result<(), RiftError> + Send,
     ) -> Result<(), (StatusCode, &'static str)> {
         use crate::index_management::WorktreeState;
         use crate::server::maintenance::BackgroundProgress;
@@ -1567,6 +1584,7 @@ impl RepositoryWorkspaceRegistry {
             .get_or_try_init(|| self.build_workspace(root.clone()))
             .await;
         let Ok(workspace) = built else {
+            self.store_state(wanted, WorktreeState::NotIndexed).await;
             self.remove_failed_cell(&root, &cell).await;
             return Ok(());
         };
@@ -1574,13 +1592,10 @@ impl RepositoryWorkspaceRegistry {
         workspace.server.supervise_unasked().await;
         let mut stored = None;
         let mut looks = 0;
-        loop {
+        let indexed = loop {
             let progress = workspace.server.background_progress().await;
             let state = match progress {
-                BackgroundProgress::Failed => {
-                    self.store_state(wanted, WorktreeState::NotIndexed).await;
-                    return Ok(());
-                }
+                BackgroundProgress::Failed => break false,
                 BackgroundProgress::Ready(served) => {
                     looks += 1;
                     let live = workspace.server.live_index().await;
@@ -1589,21 +1604,17 @@ impl RepositoryWorkspaceRegistry {
                         let totals = (counts.symbols, counts.edges);
                         if root != self.authority_root {
                             let saved = tokio::select! {
-                                () = self.stop.cancelled() => return Ok(()),
-                                () = workspace.stop.cancelled() => return Ok(()),
-                                saved = workspace.server.save_background_index() => saved,
+                                () = self.stop.cancelled() => break false,
+                                () = workspace.stop.cancelled() => break false,
+                                saved = save(&workspace.server) => saved,
                             };
                             if let Err(error) = saved {
                                 rift_tracing::warn!(component = "mcp", root = %root.display(),
                                     %error, "the worktree index could not be stored");
-                                return Ok(());
+                                break false;
                             }
                         }
-                        if self.store_indexed(wanted, totals, &workspace.stop).await {
-                            drop(active);
-                            self.release_background(&root, cell).await;
-                        }
-                        return Ok(());
+                        break self.store_indexed(wanted, totals, &workspace.stop).await;
                     }
                     WorktreeState::Indexing { percent: 99 }
                 }
@@ -1614,20 +1625,27 @@ impl RepositoryWorkspaceRegistry {
                 stored = Some(state);
             }
             tokio::select! {
-                () = self.stop.cancelled() => return Ok(()),
-                () = workspace.stop.cancelled() => return Ok(()),
+                () = self.stop.cancelled() => break false,
+                () = workspace.stop.cancelled() => break false,
                 () = tokio::time::sleep(POLL) => {}
             }
+        };
+        if !indexed {
+            self.store_state(wanted, WorktreeState::NotIndexed).await;
         }
+        drop(active);
+        self.release_background(&root, cell, indexed).await;
+        Ok(())
     }
 
     #[cfg(not(windows))]
-    async fn release_background(&self, root: &Path, cell: WorkspaceCell) {
+    async fn release_background(&self, root: &Path, cell: WorkspaceCell, indexed: bool) {
+        // Main supplies the base of linked worktrees and serves the first requests.
         if root == self.authority_root {
             return;
         }
         let _pass = self.release_gate.lock().await;
-        let workspaces = self.workspaces.lock().await;
+        let mut workspaces = self.workspaces.lock().await;
         let Some(workspace) = cell.get().filter(|_| {
             workspaces
                 .get(root)
@@ -1644,6 +1662,20 @@ impl RepositoryWorkspaceRegistry {
         workspace
             .storing
             .store(true, std::sync::atomic::Ordering::Release);
+        workspaces.remove(root);
+        if indexed {
+            workspaces
+                .stored
+                .insert(root.to_path_buf(), workspace.activity.last_read());
+        } else {
+            workspaces.stored.remove(root);
+        }
+        if let Some(lease) = workspace.lease.lock().await.as_ref() {
+            workspaces.releasing.insert(
+                root.to_path_buf(),
+                (Arc::clone(&workspace.root_identity), Arc::downgrade(lease)),
+            );
+        }
         workspace.stop.cancel();
         drop(workspaces);
         if let Err(error) = stop_repository_workspace(
@@ -1656,13 +1688,8 @@ impl RepositoryWorkspaceRegistry {
         {
             rift_tracing::warn!(component = "mcp", root = %root.display(), %error,
                 "workspace shutdown failed");
-            return;
         }
-        let mut workspaces = self.workspaces.lock().await;
-        if workspaces.remove(root).is_some() {
-            workspaces.stored.entry(root.to_path_buf()).or_default();
-        }
-        drop(workspaces);
+        self.workspaces.lock().await.releasing.remove(root);
         let _dropped = tokio::task::spawn_blocking(move || drop(cell)).await;
         rift_tracing::info!(component = "mcp", root = %root.display(), cause = "background",
             "workspace released");
@@ -1886,6 +1913,23 @@ fn warn_not_stored(error: &RiftError) {
     );
 }
 
+/// A stored workspace can reopen while the previous owner finishes stopping.
+fn reopen_workspace(
+    root: &Path,
+    releasing: Option<ReleasingWorkspace>,
+) -> Result<WorkspaceLease, (StatusCode, &'static str)> {
+    if let Some((identity, lease)) = releasing
+        && let Some(lease) = lease.upgrade()
+    {
+        return if identity.matches(root) {
+            Ok((lease, identity))
+        } else {
+            Err(WORKSPACE_CHANGING)
+        };
+    }
+    claim_workspace(root).map(|(lease, identity)| (Arc::new(lease), identity))
+}
+
 /// Claims storage only after retaining the identities its workspace will serve.
 fn claim_workspace(
     root: &Path,
@@ -1949,7 +1993,7 @@ async fn close_refused_storage(
     logs: &rift_tracing::LogStore,
     deadline: Instant,
 ) {
-    if let Err(error) = databases.release(root, database, deadline).await {
+    if let Err(error) = databases.release(root, database, None, deadline).await {
         rift_tracing::warn!(
             component = "mcp",
             %error,
@@ -1993,7 +2037,14 @@ async fn stop_workspace_indexing(
             .source(error)
             .error()
     });
-    let index = databases.release(root, &workspace.database, deadline).await;
+    let index = databases
+        .release(
+            root,
+            &workspace.database,
+            workspace.database_use.as_ref(),
+            deadline,
+        )
+        .await;
     let database = index.map_err(|error| {
         errors::mcp::http_serve_failed()
             .operation("SQLite worker shutdown")
@@ -5218,79 +5269,216 @@ mod tests {
 
     #[cfg(not(windows))]
     #[tokio::test]
-    async fn stored_worktrees_answer_their_first_request() -> Result<(), Box<dyn std::error::Error>>
-    {
-        use crate::index_management::WorktreeState;
-        for tool in ["symbols", "sources", "change"] {
-            let (_directory, _parent, main, linked) = main_and_edited_linked_worktree()?;
-            let serving =
-                crate::repository::repository_serving(&main).ok_or("fixture repository")?;
-            let server = super::serve_repository_http(
-                serving,
-                CancellationToken::new(),
-                WorkspaceIndexLimits::default(),
-                TokenCheck::Required,
-                BuildCheckout::Unversioned,
+    async fn a_failed_background_save_releases_the_unread_worktree()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, _parent, main, linked) = main_and_edited_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        let registry = server.repository_workspaces.as_ref().ok_or("registry")?;
+        let wanted = crate::worktree_indexing::wanted(&main, 2)?
+            .into_iter()
+            .find(|entry| entry.root() == linked)
+            .ok_or("linked")?
+            .measured()?;
+        wanted.store(
+            &main,
+            crate::index_management::WorktreeState::Indexing { percent: 99 },
+        )?;
+        let saving = std::sync::atomic::AtomicBool::new(false);
+        registry
+            .index_saving(&wanted, async |_| {
+                saving.store(true, std::sync::atomic::Ordering::Release);
+                rift_error::errors::server::read_cancelled().fail()
+            })
+            .await
+            .map_err(|(_, message)| message)?;
+        assert!(saving.load(std::sync::atomic::Ordering::Acquire));
+        let row = crate::index_management::worktree_states(&main)?
+            .into_iter()
+            .find(|entry| entry.root == linked)
+            .ok_or("linked")?;
+        assert_eq!(
+            row.state,
+            crate::index_management::WorktreeState::NotIndexed
+        );
+        assert!(!registry.indexed_places().await.contains(&linked));
+        stop_server(server).await?;
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_read_during_background_release_opens_before_shutdown_finishes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, _parent, main, linked) = main_and_edited_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        let registry = server.repository_workspaces.as_ref().ok_or("registry")?;
+        let cell = registry
+            .workspace_cell(&linked, asked())
+            .await
+            .map_err(|(_, message)| message)?;
+        let workspace = cell
+            .get_or_try_init(|| registry.build_workspace(linked.clone()))
+            .await
+            .map_err(|(_, message)| message)?;
+        let held = workspace.log_consumer.lock().await;
+        let wanted = crate::worktree_indexing::wanted(&main, 2)?
+            .into_iter()
+            .find(|entry| entry.root() == linked)
+            .ok_or("linked")?
+            .measured()?;
+        let (indexed, read) = tokio::join!(registry.index_in_background(&wanted), async {
+            tokio::time::timeout(STEP_MAX, workspace.stop.cancelled()).await?;
+            let result = tokio::time::timeout(
+                Duration::from_millis(1_500),
+                repository_sources(&server, &linked),
+            )
+            .await;
+            drop(held);
+            result?
+        });
+        indexed.map_err(|(_, message)| message)?;
+        assert_eq!(read?["sources"][0]["text"], "pub fn cedar() {}");
+        stop_server(server).await?;
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    #[derive(Debug, PartialEq)]
+    enum FirstAnswer {
+        Symbols(Box<rift_protocol::mcp_symbol::SymbolsResult>),
+        Sources(Box<rift_protocol::mcp_sources::SourcesToolResult>),
+        Change(Box<rift_protocol::change::ChangeToolResult>),
+        Edges(Box<rift_protocol::mcp_edges::EdgesToolResult>),
+    }
+
+    #[cfg(not(windows))]
+    async fn first_answer(
+        server: &HttpServer,
+        main: &Path,
+        linked: &Path,
+        tool: &'static str,
+        symbol: &serde_json::Value,
+    ) -> Result<FirstAnswer, Box<dyn std::error::Error>> {
+        match tool {
+            "sources" => {
+                return Ok(FirstAnswer::Sources(serde_json::from_value(
+                    repository_sources(server, linked).await?,
+                )?));
+            }
+            "change" => {
+                return Ok(FirstAnswer::Change(serde_json::from_value(
+                    changes_between(server, (linked, main))
+                        .await?
+                        .structured_content
+                        .ok_or("change")?,
+                )?));
+            }
+            _ => {}
+        }
+        let mut config = StreamableHttpClientTransportConfig::with_uri(format!(
+            "http://127.0.0.1:{}/api/mcp",
+            server.port()
+        ));
+        config.auth_header = Some(server.token().to_owned());
+        config.custom_headers.insert(
+            HeaderName::from_static(WORKSPACE_ROOT_HEADER),
+            HeaderValue::from_str(&linked.to_string_lossy())?,
+        );
+        let service = ().serve(StreamableHttpClientTransport::from_config(config)).await?;
+        let args = serde_json::json!({"symbol": symbol, "context": worktree_context(linked)?});
+        let answer = service
+            .call_tool(
+                CallToolRequestParams::new(tool)
+                    .with_arguments(args.as_object().cloned().ok_or("arguments")?),
             )
             .await?;
-            let registry = server
-                .repository_workspaces
-                .as_ref()
-                .ok_or("workspace registry")?;
-            let stored = async {
-                loop {
-                    let places = registry.workspaces.lock().await;
-                    if places.stored.contains_key(&linked) {
-                        assert!(!places.contains_key(&linked), "the workspace was released");
-                        break;
-                    }
-                    drop(places);
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            };
-            tokio::time::timeout(STEP_MAX, stored).await?;
-            let before = crate::index_management::worktree_states(&main)?
+        let value = answer.structured_content.ok_or("answer")?;
+        if tool == "symbols" {
+            Ok(FirstAnswer::Symbols(serde_json::from_value(value)?))
+        } else {
+            let edges: rift_protocol::mcp_edges::EdgesToolResult = serde_json::from_value(value)?;
+            assert!(
+                edges.symbols[0]
+                    .edges
+                    .outgoing
+                    .as_ref()
+                    .is_some_and(|page| page.total > 0)
+            );
+            Ok(FirstAnswer::Edges(Box::new(edges)))
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn stored_worktrees_answer_their_first_request() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for tool in ["symbols", "sources", "change", "edges"] {
+            let (_directory, _parent, main, linked) = main_and_edited_linked_worktree()?;
+            std::fs::write(
+                linked.join("lib.rs"),
+                "pub fn cedar() { alder(); }\npub fn alder() {}\n",
+            )?;
+            let baseline = repository_server(&main).await?;
+            let symbol =
+                repository_symbol(&baseline, &linked, "cedar").await?.entry["symbol"].clone();
+            let expected = first_answer(&baseline, &main, &linked, tool, &symbol).await?;
+            stop_server(baseline).await?;
+            let server = repository_server(&main).await?;
+            let registry = server.repository_workspaces.as_ref().ok_or("registry")?;
+            let wanted = crate::worktree_indexing::wanted(&main, 2)?
                 .into_iter()
-                .find(|row| row.root == linked)
-                .ok_or("the worktree is listed")?;
-            assert!(matches!(before.state, WorktreeState::Indexed { .. }));
+                .find(|entry| entry.root() == linked)
+                .ok_or("linked")?
+                .measured()?;
+            registry
+                .index_in_background(&wanted)
+                .await
+                .map_err(|(_, message)| message)?;
+            assert!(
+                registry
+                    .workspaces
+                    .lock()
+                    .await
+                    .stored
+                    .contains_key(&linked)
+            );
+            assert!(!registry.workspaces.lock().await.contains_key(&linked));
+            assert!(
+                crate::worktree_indexing::wanted(&main, 2)?
+                    .into_iter()
+                    .find(|entry| entry.root() == linked)
+                    .ok_or("linked")?
+                    .is_current()?
+            );
             tokio::time::timeout(STEP_MAX, async {
                 while registry.peers.indexed_roots().await.contains(&linked) {
                     tokio::task::yield_now().await;
                 }
             })
             .await?;
-
+            let cache = registry.lanes.content_cache();
+            let restored = cache.restored_files();
+            let started = tokio::time::Instant::now();
+            let actual = first_answer(&server, &main, &linked, tool, &symbol).await?;
+            let elapsed = started.elapsed();
+            eprintln!("{tool} answered in {elapsed:?}");
+            assert!(elapsed < Duration::from_secs(1), "{tool}: {elapsed:?}");
+            assert_eq!(actual, expected);
+            assert!(
+                cache.restored_files() > restored,
+                "{tool} reads saved facts"
+            );
+            assert!(registry.workspaces.lock().await.contains_key(&linked));
             if tool == "sources" {
                 std::fs::write(
                     linked.join("lib.rs"),
                     "pub fn cedar() {}\npub fn alder() {}\n",
                 )?;
+                assert_eq!(
+                    repository_sources(&server, &linked).await?["sources"][0]["text"],
+                    "pub fn cedar() {}\npub fn alder() {}"
+                );
             }
-            let started = tokio::time::Instant::now();
-            match tool {
-                "symbols" => {
-                    let answer = repository_symbol(&server, &linked, "cedar").await?;
-                    assert_repository_symbol(&answer, "cedar")?;
-                }
-                "sources" => {
-                    let answer = repository_sources(&server, &linked).await?;
-                    assert_eq!(
-                        answer["sources"][0]["text"],
-                        "pub fn cedar() {}\npub fn alder() {}"
-                    );
-                }
-                _ => {
-                    let answer = changes_between(&server, (&linked, &main)).await?;
-                    assert_ne!(answer.is_error, Some(true), "{answer:?}");
-                    let content = answer.structured_content.ok_or("an answer")?;
-                    assert!(content.to_string().contains("cedar"), "{content}");
-                }
-            }
-            let elapsed = started.elapsed();
-            eprintln!("{tool} answered in {elapsed:?}");
-            assert!(elapsed < Duration::from_secs(1), "{tool}: {elapsed:?}");
-            assert!(registry.workspaces.lock().await.contains_key(&linked));
             stop_server(server).await?;
         }
         Ok(())
@@ -8411,6 +8599,10 @@ mod tests {
             tried.keys().collect::<std::collections::BTreeSet<_>>(),
             std::collections::BTreeSet::from([&main, &linked[0]]),
             "both worktrees match their stored state"
+        );
+        assert_eq!(
+            registry.indexed_places().await,
+            std::collections::BTreeSet::from([main.clone(), linked[0].clone()])
         );
 
         // A look that read this status again would answer the worktree.

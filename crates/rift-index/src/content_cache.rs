@@ -87,6 +87,8 @@ pub struct WorkspaceContentCache {
     /// Set at most once and shared by every clone, so a repository created after the
     /// server started is attached by one publication and read by every later one.
     repository: Arc<OnceLock<AttachedRepository>>,
+    #[cfg(feature = "fixtures")]
+    restored: Arc<AtomicU64>,
     replay: Option<crate::repository_generation::RepositoryView>,
 }
 
@@ -116,6 +118,8 @@ impl Default for WorkspaceContentCache {
             _entry_count_reading: entry_count_reading,
             repositories: Arc::default(),
             repository: Arc::default(),
+            #[cfg(feature = "fixtures")]
+            restored: Arc::default(),
             replay: None,
         }
     }
@@ -352,9 +356,20 @@ impl WorkspaceContentCache {
         context: (SyntaxLimits, u8),
         provider: &dyn SyntaxProvider,
     ) -> Option<Arc<SyntaxFacts>> {
-        self.content()
+        let facts = self
+            .content()
             .filter(|_| is_registered_provider(provider))?
-            .restore(identity, source, context, provider)
+            .restore(identity, source, context, provider)?;
+        #[cfg(feature = "fixtures")]
+        self.restored.fetch_add(1, Ordering::Relaxed);
+        Some(facts)
+    }
+
+    /// File facts this cache read from the repository database.
+    #[cfg(feature = "fixtures")]
+    #[must_use]
+    pub fn restored_files(&self) -> u64 {
+        self.restored.load(Ordering::Relaxed)
     }
 
     /// The first key from `key` on, over the contents found under its stat record, that names

@@ -572,9 +572,32 @@ impl Repository {
         head: &ResolvedRevision,
         includes: &dyn Fn(&str) -> bool,
     ) -> Result<ChangedBlobs, RiftError> {
+        self.changed_blobs_until(base, head, includes, &|| false)?
+            .ok_or_else(|| {
+                errors::history::storage()
+                    .operation("compare commit trees")
+                    .detail("the tree comparison stopped unexpectedly")
+                    .error()
+            })
+    }
+
+    /// Lists changed files until cancellation, discarding a partial comparison.
+    ///
+    /// # Errors
+    /// Returns a storage error for an unreadable commit or tree.
+    pub fn changed_blobs_until(
+        &self,
+        base: Option<&ResolvedRevision>,
+        head: &ResolvedRevision,
+        includes: &dyn Fn(&str) -> bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<ChangedBlobs>, RiftError> {
+        if cancelled() {
+            return Ok(None);
+        }
         let head_tree = self.commit_tree(head)?;
         let base_tree = base.map(|base| self.commit_tree(base)).transpose()?;
-        let mut recorder = ChangedPathRecorder::new(self, includes);
+        let mut recorder = ChangedPathRecorder::new(self, includes, cancelled);
         let base_entries = match &base_tree {
             Some(tree) => tree_entries(tree),
             None => gix::objs::TreeRefIter::from_bytes(&[], head_tree.id.kind()),
@@ -588,6 +611,7 @@ impl Repository {
         );
         match outcome {
             Ok(()) => {}
+            Err(gix::diff::tree::Error::Cancelled) => return Ok(None),
             Err(error) => {
                 return errors::history::storage()
                     .operation("compare commit trees")
@@ -599,9 +623,12 @@ impl Repository {
         let base = base_tree.as_ref().map(|tree| (tree, &base_names));
         let mut blobs = Vec::new();
         for change in recorder.into_changes() {
+            if cancelled() {
+                return Ok(None);
+            }
             blobs.extend(self.changed_blob(change, (base, (&head_tree, &head_names)))?);
         }
-        Ok(ChangedBlobs { blobs })
+        Ok(Some(ChangedBlobs { blobs }))
     }
 
     /// The files `base` and `head` serve at the path of `change`, or `None` when they are the

@@ -504,7 +504,18 @@ impl HistoryAnalysis {
                 parsed_bytes: 0,
             }));
         }
-        let changed = self.changed_blobs(&repository, pending)?;
+        if cancelled() {
+            return Ok(None);
+        }
+        let Some(changed) = repository.changed_blobs_until(
+            pending.base.as_ref(),
+            &pending.revision,
+            &|path| self.includes(path),
+            cancelled,
+        )?
+        else {
+            return Ok(None);
+        };
         let compared = crate::change::committed_changes(
             &self.root,
             (pending.base.as_ref(), &pending.revision, changed.blobs()),
@@ -577,8 +588,12 @@ impl HistoryAnalysis {
         pending: &PendingCommit,
     ) -> Result<rift_history::ChangedBlobs, RiftError> {
         repository.changed_blobs(pending.base.as_ref(), &pending.revision, &|path| {
-            self.visible.includes(path) && !self.language.excludes_lockfile(Path::new(path))
+            self.includes(path)
         })
+    }
+
+    fn includes(&self, path: &str) -> bool {
+        self.visible.includes(path) && !self.language.excludes_lockfile(Path::new(path))
     }
 }
 
