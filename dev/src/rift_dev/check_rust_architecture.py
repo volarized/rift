@@ -53,6 +53,7 @@ EXPECTED_EDGES = {
     "rift-dependency -> rift-protocol",
     "rift-history -> rift-core",
     "rift-history -> rift-error",
+    "rift-history -> rift-tracing",
     "rift-history-store -> rift-core",
     "rift-history-store -> rift-error",
     "rift-history-store -> rift-protocol",

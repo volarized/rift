@@ -12,6 +12,12 @@ where the server stores its own state. Normalized means Unicode NFC.
 
 The index skips symlinks. A linked file answers under its own path when the source policy includes it.
 
+The index leaves out a file whose name no `ProjectPath` can spell, such as `back\slash.rs` or a name
+that is not UTF-8, and the server log names it once. Every other file of the project answers as usual.
+A macOS volume takes the composed and the decomposed Unicode form for one name, so a file stored there
+in the decomposed form answers under its NFC path. Linux, Windows, and Git commits keep the two forms
+apart, and there the index leaves the decomposed name out.
+
 ## Source locations
 
 `TextRange` is a pair of half-open UTF-8 byte offsets.

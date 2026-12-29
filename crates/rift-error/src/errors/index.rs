@@ -123,6 +123,17 @@ error_namespace! {
         },
     }
 
+    workspace_ignore_file_too_large {
+        message = "ignore file exceeds the workspace byte limit of {maximum}",
+        action = "shorten the ignore file, or raise workspace_size under [source] in rift.toml, and retry",
+        fields = {
+            field: required(string),
+            maximum: required(unsigned),
+            observed: required(unsigned),
+            path: required(path),
+        },
+    }
+
     workspace_filesystem {
         message = "workspace filesystem operation failed",
         action = "check filesystem permissions and free space, then retry",

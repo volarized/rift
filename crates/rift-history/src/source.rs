@@ -358,47 +358,44 @@ impl GitSourceSelection {
     /// Submodules and symlinks are excluded. Conflicts and intent-to-add entries are omitted and named
     /// by `uncovered_paths`, so callers cannot infer absence at those paths.
     ///
+    /// A file whose name no project path can spell is left out.
+    ///
     /// # Errors
-    /// Refuses unreadable or invalid paths.
+    /// Refuses an unreadable tree.
     pub fn files(&self, includes: &dyn Fn(&str) -> bool) -> Result<Vec<TreeFile>, RiftError> {
         match &self.state {
             SelectedState::Commit(revision) => self.repository.tree_files(revision, includes),
-            SelectedState::Index(index) => self.index_files(index, includes),
+            SelectedState::Index(index) => Ok(self.index_files(index, includes)),
         }
     }
 
     /// Index paths whose conflict or intent-to-add state establishes no readable blob.
-    ///
-    /// # Errors
-    /// Refuses index paths that cannot be represented relative to this workspace.
-    pub fn uncovered_paths(&self) -> Result<std::collections::BTreeSet<String>, RiftError> {
+    #[must_use]
+    pub fn uncovered_paths(&self) -> std::collections::BTreeSet<String> {
         let mut paths = std::collections::BTreeSet::new();
         if let SelectedState::Index(index) = &self.state {
             for entry in index.entries() {
                 if (entry.flags.stage() != gix::index::entry::Stage::Unconflicted
                     || entry.flags.contains(Flags::INTENT_TO_ADD))
-                    && let Some(path) = self.repository.workspace_relative(entry.path(index))?
+                    && let Some(path) = self.repository.selected_name(entry.path(index), &|_| true)
                 {
-                    paths.insert(path);
+                    paths.insert(path.to_owned());
                 }
             }
         }
-        Ok(paths)
+        paths
     }
 
     fn index_files(
         &self,
         index: &gix::worktree::Index,
         includes: &dyn Fn(&str) -> bool,
-    ) -> Result<Vec<TreeFile>, RiftError> {
+    ) -> Vec<TreeFile> {
         let mut files = Vec::new();
         for entry in index.entries() {
-            let Some(path) = self.repository.workspace_relative(entry.path(index))? else {
+            let Some(path) = self.repository.selected_name(entry.path(index), includes) else {
                 continue;
             };
-            if !includes(&path) {
-                continue;
-            }
             if entry.flags.stage() != gix::index::entry::Stage::Unconflicted
                 || entry.flags.contains(Flags::INTENT_TO_ADD)
             {
@@ -406,13 +403,13 @@ impl GitSourceSelection {
             }
             if matches!(entry.mode, Mode::FILE | Mode::FILE_EXECUTABLE) {
                 files.push(TreeFile {
-                    path,
+                    path: path.to_owned(),
                     blob: entry.id,
                     executable: entry.mode == Mode::FILE_EXECUTABLE,
                 });
             }
         }
-        Ok(files)
+        files
     }
 }
 
@@ -619,6 +616,37 @@ mod tests {
     }
 
     #[test]
+    fn staged_names_no_project_path_spells_are_left_out() -> TestResult {
+        let root = tempfile::tempdir()?;
+        init(root.path());
+        crate::fixture::commit_raw_paths(
+            root.path(),
+            &[
+                (b"tab\there.rs", ""),
+                (b"evil-\xff.rs", ""),
+                (b"kept.rs", ""),
+            ],
+            "refs/heads/raw",
+        );
+        // Git for Windows checks even index-only names for control characters.
+        git(
+            root.path(),
+            &[
+                "-c",
+                "core.protectNTFS=false",
+                "read-tree",
+                "refs/heads/raw",
+            ],
+        );
+        let staged = Repository::open(root.path())?.select_source(GitSourceState::Index, None)?;
+        let files = staged.files(&|_| true)?;
+        let files: Vec<_> = files.iter().map(crate::TreeFile::path).collect();
+        assert_eq!(files, ["kept.rs"]);
+        assert!(staged.uncovered_paths().is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn index_and_commit_inventories_share_identity_filtering() -> TestResult {
         let root = tempfile::tempdir()?;
         init(root.path());
@@ -691,7 +719,7 @@ mod tests {
         let selection =
             Repository::open(root.path())?.select_source(GitSourceState::Index, None)?;
         assert_eq!(
-            selection.uncovered_paths()?.into_iter().collect::<Vec<_>>(),
+            selection.uncovered_paths().into_iter().collect::<Vec<_>>(),
             ["file"]
         );
         assert!(selection.files(&|_| true)?.is_empty());

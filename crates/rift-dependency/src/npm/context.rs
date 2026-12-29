@@ -131,11 +131,11 @@ fn link_members(
 ) {
     for (manifest, package) in parsed {
         let directory = manifest_directory(manifest);
+        let manifest_path = &manifest.0;
         let globs = match package.workspace_globs(&manifest_directory_path(root, manifest)) {
             Ok(Some(globs)) => globs,
             Ok(None) => continue,
             Err(error) => {
-                let manifest_path = &manifest.0;
                 answer.degradations.push(format!(
                     "{manifest_path}: its workspaces globs could not be parsed: {error}; no \
                      members read"
@@ -143,10 +143,19 @@ fn link_members(
                 continue;
             }
         };
+        answer
+            .degradations
+            .extend(globs.invalid.iter().map(|error| {
+                format!(
+                    "{manifest_path}: one of its workspaces globs could not be parsed: {error}; \
+                     members read from the others"
+                )
+            }));
         for (member, member_package) in parsed {
             let member_directory = manifest_directory(member);
             let named = is_ancestor_directory(directory, member_directory)
                 && globs
+                    .matcher
                     .matched(manifest_directory_path(root, member), true)
                     .is_whitelist();
             if named {
@@ -1191,37 +1200,45 @@ mod tests {
     }
 
     #[test]
-    fn test_an_invalid_workspaces_glob_is_a_degradation_and_the_declarations_stand() {
-        let manifest = r#"{"name":"probe","workspaces":["packages/["],"dependencies":{"api":"*"}}"#;
-        let mut inspector = RecordedInspector::default()
-            .with_file(
-                format!("{ROOT}/.npmrc"),
-                "registry=https://registry.npmjs.org/\n",
-            )
-            .with_file(format!("{ROOT}/package.json"), manifest)
-            .with_file(
-                format!("{ROOT}/packages/api/package.json"),
-                r#"{"name":"api"}"#,
+    fn test_an_invalid_workspaces_glob_is_a_degradation_and_the_other_globs_name_members() {
+        for (globs, entries) in [
+            (r#"["packages/["]"#, vec!["api: requirement *"]),
+            (r#"["packages/*","old/{a,b","old/[z-a]"]"#, vec![]),
+            (r#"["old/[","packages/*"]"#, vec![]),
+        ] {
+            let manifest =
+                format!(r#"{{"name":"probe","workspaces":{globs},"dependencies":{{"api":"*"}}}}"#);
+            let mut inspector = RecordedInspector::default()
+                .with_file(
+                    format!("{ROOT}/.npmrc"),
+                    "registry=https://registry.npmjs.org/\n",
+                )
+                .with_file(format!("{ROOT}/package.json"), manifest.as_str())
+                .with_file(
+                    format!("{ROOT}/packages/api/package.json"),
+                    r#"{"name":"api"}"#,
+                );
+
+            let answer = context(
+                &["package.json", "packages/api/package.json"],
+                &mut inspector,
             );
 
-        let answer = context(
-            &["package.json", "packages/api/package.json"],
-            &mut inspector,
-        );
-
-        assert_eq!(
-            reported(&answer),
-            [(
-                "api: requirement *".to_owned(),
-                PackageAvailability::Canonical
-            )]
-        );
-        assert_eq!(answer.degradations.len(), 1);
-        assert!(
-            answer.degradations[0]
-                .starts_with("package.json: its workspaces globs could not be parsed: "),
-            "{:?}",
-            answer.degradations[0]
-        );
+            let reported: Vec<_> = reported(&answer)
+                .into_iter()
+                .map(|(entry, _)| entry)
+                .collect();
+            assert_eq!(reported, entries, "{globs}");
+            let invalid = globs.matches("old/").count().max(1);
+            assert_eq!(answer.degradations.len(), invalid, "{globs}");
+            for degradation in &answer.degradations {
+                assert!(
+                    degradation.starts_with(
+                        "package.json: one of its workspaces globs could not be parsed: "
+                    ),
+                    "{degradation:?}"
+                );
+            }
+        }
     }
 }

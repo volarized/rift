@@ -1110,6 +1110,38 @@ fn change_answers_the_rest_when_one_changed_blob_is_not_utf8() -> TestResult {
     Ok(())
 }
 
+/// Git stores names that no project path can spell. Such a file is in no answer, and every
+/// other changed path answers.
+#[test]
+fn change_answers_the_rest_when_a_commit_holds_a_name_no_project_path_spells() -> TestResult {
+    let fixture = Fixture::baseline(&[("src/lib.rs", "pub fn kept() {}\n")])?;
+    let root = fixture.directory.path();
+    for (branch, name) in [("before", "beacon"), ("after", "maple")] {
+        let source = format!("pub fn {name}() {{}}\n");
+        let files: [(&[u8], &str); 4] = [
+            (b"back\\slash.rs", &source),
+            (b"tab\there.rs", &source),
+            (b"evil-\xff.rs", &source),
+            (b"plain.rs", &source),
+        ];
+        let branch = format!("refs/heads/{branch}");
+        rift_history::fixture::commit_raw_paths(root, &files, &branch);
+    }
+
+    let answer = fixture.search(&json!({
+        "change": {"from": {"revision": "before"}, "to": {"revision": "after"}}
+    }))?;
+
+    let changed = changes(&answer);
+    assert!(!changed.is_empty());
+    for (_, _, before, after) in &changed {
+        for path in [before, after].into_iter().flatten() {
+            assert_eq!(path, "plain.rs");
+        }
+    }
+    Ok(())
+}
+
 /// `paths` narrows which changed paths are compared, through the same glob
 /// engine every other selector uses.
 #[test]

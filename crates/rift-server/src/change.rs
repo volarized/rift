@@ -703,7 +703,7 @@ impl Side<'_> {
         if let Some(selected) = &self.selected {
             coverage.paths.extend(
                 selected
-                    .uncovered_paths()?
+                    .uncovered_paths()
                     .into_iter()
                     .filter(|path| self.paths.contains(path))
                     .map(ProjectPath::new)

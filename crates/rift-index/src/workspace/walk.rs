@@ -10,6 +10,7 @@ use std::sync::{
 use ignore::{DirEntry, WalkBuilder, WalkState};
 use rift_error::{RiftError, errors};
 
+use super::names::into_served_path;
 use super::{SOURCE_FILES_FIELD, check_cancelled, denied_below, walked_entry};
 
 const SCOPE: rift_tracing::InstrumentScope =
@@ -22,6 +23,7 @@ static DIRECTORY_WALKS: rift_tracing::Counter<0> =
 ///
 /// Successful walks sort at the join. A refusal repeats the serial traversal so the
 /// first error and the path crossing a bound stay independent of worker scheduling.
+/// Each selected path is the one that serves its file.
 pub(super) fn selected_walk<T: Send>(
     root: &Path,
     builder: WalkBuilder,
@@ -116,8 +118,9 @@ fn walk<Selected: Send, Value: Send>(
                         .maximum(files_max)
                         .fail();
                 }
-                let value = project(entry.path(), value)?;
-                Ok(Some((entry.into_path(), value)))
+                let path = into_served_path(root, entry);
+                let value = project(&path, value)?;
+                Ok(Some((path, value)))
             })();
             match projected {
                 Ok(Some(value)) => selected
@@ -142,11 +145,17 @@ fn walk<Selected: Send, Value: Send>(
     if refused.load(Ordering::Relaxed) {
         return serial_projected_walk(root, &builder, files_max, held, cancelled, select, project);
     }
-    let mut selected = selected
+    let selected = selected
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Ok(in_path_order(selected))
+}
+
+/// `selected` sorted by path. Two hard links whose names have one NFC form are one path.
+fn in_path_order<Value>(mut selected: Vec<(PathBuf, Value)>) -> Vec<(PathBuf, Value)> {
     selected.sort_by(|left, right| left.0.cmp(&right.0));
-    Ok(selected)
+    selected.dedup_by(|next, kept| next.0 == kept.0);
+    selected
 }
 
 #[cfg(test)]
@@ -196,18 +205,18 @@ fn serial_projected_walk<Selected, Value>(
                 .maximum(files_max)
                 .fail();
         }
-        let value = project(entry.path(), value)?;
-        selected.push((entry.into_path(), value));
+        let path = into_served_path(root, entry);
+        let value = project(&path, value)?;
+        selected.push((path, value));
     }
-    selected.sort_by(|left, right| left.0.cmp(&right.0));
-    Ok(selected)
+    Ok(in_path_order(selected))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{projected_walk, selected_walk, serial_selected_walk};
     use crate::workspace::{
-        GitignorePolicy, WorkspaceIndexLimits, source_walk_builder, walked_file,
+        GitignoreChain, WorkspaceIndexLimits, source_walk_builder, walked_file,
     };
     use ignore::DirEntry;
     use rift_analysis::PathMatcher;
@@ -251,11 +260,24 @@ mod tests {
         directory
     }
 
-    fn compare_walks(root: &Path, gitignore: GitignorePolicy) -> Vec<PathBuf> {
+    fn compare_walks(root: &Path, respect_gitignore: bool) -> Vec<PathBuf> {
         let matcher =
             Arc::new(PathMatcher::build(root, &[], &["too/**".to_owned()]).expect("source policy"));
-        let builder = source_walk_builder(root, 8, gitignore, Some(matcher), None);
-        let select = |entry: &DirEntry| walked_file(entry, 8).map(|file| file.map(|_| ()));
+        let limits = WorkspaceIndexLimits::default();
+        let chain = respect_gitignore.then(|| {
+            GitignoreChain::build_cancellable(root, limits, Arc::clone(&matcher), &|| false)
+                .map(Arc::new)
+                .expect("ignore files")
+        });
+        let builder = source_walk_builder(root, 8, chain.clone(), Some(matcher), None);
+        let select = |entry: &DirEntry| {
+            let file = walked_file(root, entry, 8)?.filter(|path| {
+                chain
+                    .as_ref()
+                    .is_none_or(|chain| !chain.excludes(path, false))
+            });
+            Ok(file.map(|_| ()))
+        };
         let parallel = selected_walk(
             root,
             builder.clone(),
@@ -282,7 +304,7 @@ mod tests {
     #[test]
     fn parallel_and_serial_walk_select_the_same_ignored_nested_and_refused_files() {
         let directory = fixture();
-        let selected = compare_walks(directory.path(), GitignorePolicy::Respect);
+        let selected = compare_walks(directory.path(), true);
         for kept in ["src/lib.rs", "nested/kept.rs", "refused.rs", "large.txt"] {
             assert!(
                 selected.contains(&PathBuf::from(kept)),
@@ -303,7 +325,7 @@ mod tests {
                 "{hidden}: {selected:?}"
             );
         }
-        let unignored = compare_walks(directory.path(), GitignorePolicy::Ignore);
+        let unignored = compare_walks(directory.path(), false);
         assert!(unignored.contains(&PathBuf::from("ignored/forced.rs")));
     }
 
@@ -316,7 +338,7 @@ mod tests {
             .expect("file link");
         std::os::unix::fs::symlink(root.join("src"), root.join("linked-dir"))
             .expect("directory link");
-        let selected = compare_walks(root, GitignorePolicy::Respect);
+        let selected = compare_walks(root, true);
         assert!(!selected.contains(&PathBuf::from("linked.rs")));
         assert!(!selected.contains(&PathBuf::from("linked-dir/lib.rs")));
     }
@@ -329,7 +351,7 @@ mod tests {
         commit_all(&root.join("nested"), "nested source");
         commit_all(root, "fixture source");
         git(root, &["worktree", "add", "--detach", "linked", "HEAD"]);
-        let selected = compare_walks(root, GitignorePolicy::Respect);
+        let selected = compare_walks(root, true);
         assert!(selected.iter().all(|path| !path.starts_with("linked")));
     }
 
@@ -350,7 +372,7 @@ mod tests {
         );
         let builder = forced_walk(root, 8, matcher.force_include_reach(), Arc::clone(&matcher));
         let select = |entry: &DirEntry| {
-            Ok(walked_file(entry, 8)?
+            Ok(walked_file(root, entry, 8)?
                 .filter(|path| matcher.verdict(path) == PathVerdict::ForceIncluded)
                 .map(|_| ()))
         };
@@ -377,7 +399,7 @@ mod tests {
         let root = directory.path();
         fs::write(root.join("a.rs"), "pub fn first() {}").expect("first path");
         fs::write(root.join("b.rs"), "pub fn second() {}").expect("second path");
-        let select = |entry: &DirEntry| walked_file(entry, 4).map(|path| path.map(|_| ()));
+        let select = |entry: &DirEntry| walked_file(root, entry, 4).map(|path| path.map(|_| ()));
         let project = |path: &Path, ()| {
             if path.file_name() == Some(std::ffi::OsStr::new("b.rs")) {
                 return errors::index::workspace_invalid_path().path(path).fail();
@@ -388,7 +410,7 @@ mod tests {
             (1, errors::index::workspace_too_many_files::SLUG),
             (2, errors::index::workspace_invalid_path::SLUG),
         ] {
-            let builder = source_walk_builder(root, 4, GitignorePolicy::Ignore, None, None);
+            let builder = source_walk_builder(root, 4, None, None, None);
             let error = projected_walk(root, builder, maximum, 0, &|| false, select, project)
                 .expect_err("ordered refusal");
             assert_eq!(error.slug(), expected);
@@ -400,8 +422,11 @@ mod tests {
         let directory = fixture();
         let root = directory.path();
         for (depth, maximum) in [(1, 100), (8, 1)] {
-            let builder = source_walk_builder(root, depth, GitignorePolicy::Ignore, None, None);
-            let select = |entry: &DirEntry| walked_file(entry, depth).map(|path| path.map(|_| ()));
+            let builder = source_walk_builder(root, depth, None, None, None);
+            let select = |entry: &DirEntry| {
+                let path = walked_file(root, entry, depth)?;
+                Ok(path.map(|_| ()))
+            };
             let parallel = selected_walk(
                 root,
                 builder.clone(),
@@ -417,7 +442,7 @@ mod tests {
             assert_eq!(parallel.slug(), serial.slug());
             assert_eq!(parallel.to_string(), serial.to_string());
         }
-        let builder = source_walk_builder(root, 8, GitignorePolicy::Ignore, None, None);
+        let builder = source_walk_builder(root, 8, None, None, None);
         let error = selected_walk(
             root,
             builder,

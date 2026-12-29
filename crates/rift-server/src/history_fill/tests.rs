@@ -912,10 +912,19 @@ fn a_commit_keeps_every_changed_path() -> TestResult {
 }
 
 #[test]
-fn a_committed_path_the_project_contract_forbids_is_changed_with_no_declaration() -> TestResult {
+fn a_commit_records_the_paths_beside_one_the_project_contract_forbids() -> TestResult {
     let directory = three_commits()?;
-    rift_history::fixture::commit_raw_path(directory.path(), b"src\\evil.rs", "refs/heads/main");
-    assert!(head_record(&analysis(directory.path(), &everything())?).is_err());
+    let files: [(&[u8], &str); 2] = [
+        (b"src\\evil.rs", "pub fn evil() {}\n"),
+        (b"kept.rs", "pub fn kept() {}\n"),
+    ];
+    rift_history::fixture::commit_raw_paths(directory.path(), &files, "refs/heads/main");
+    let analysis = analysis(directory.path(), &everything())?;
+    let plan = analysis.plan(&HashMap::new())?;
+    let record = analysis
+        .analyze(&plan.pending()[0], &|| false)?
+        .ok_or("analyzed commit")?;
+    assert_eq!(record.record().paths, ["kept.rs"]);
     Ok(())
 }
 

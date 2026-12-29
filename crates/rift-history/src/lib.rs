@@ -11,6 +11,7 @@ mod commits;
 #[cfg(any(test, feature = "fixtures"))]
 pub mod fixture;
 mod git_index;
+mod names;
 mod repository;
 mod source;
 mod status;
@@ -22,6 +23,7 @@ pub use source::{
 
 pub use commits::{ChangedBlob, ChangedBlobs, CommitFacts, TaggedCommit, WindowCommit};
 pub use git_index::{GitIndexSnapshot, GitIndexSource};
+pub use names::served_name;
 pub use repository::{Repository, ResolvedRevision, TreeFile, WorkingTreeRows};
 pub use working::{WorkingForm, WorkingForms};
 pub use worktrees::{GitWorktree, NamedRevision};

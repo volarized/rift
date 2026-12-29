@@ -1709,22 +1709,35 @@ path = "src/lib.rs"
     }
 
     #[test]
-    fn test_at_revision_refuses_a_committed_path_the_project_contract_forbids() {
+    fn test_at_revision_serves_the_files_beside_a_name_the_project_contract_forbids() {
         let directory = committed_workspace();
-        // A backslash is legal in a git tree entry and on unix filesystems,
-        // and `ProjectPath` refuses it on every platform; plumbing commits it
-        // without touching the host filesystem.
-        rift_history::fixture::commit_raw_path(directory.path(), b"bad\\path.rs", "refs/heads/raw");
+        // Git stores each of these names, and `ProjectPath` refuses them on every platform;
+        // plumbing commits them without touching the host filesystem.
+        rift_history::fixture::commit_raw_paths(
+            directory.path(),
+            &[
+                (b"bad\\path.rs", "pub fn odd() {}\n"),
+                (b"c:notes.rs", "pub fn odd() {}\n"),
+                (b"tab\there.txt", "odd\n"),
+                (b"evil-\xff.rs", "pub fn odd() {}\n"),
+                (b"kept.rs", "pub fn kept() {}\n"),
+                (b"README.txt", "kept\n"),
+            ],
+            "refs/heads/raw",
+        );
         let (repository, _) = open_head(directory.path());
         let raw = repository.resolve("raw").expect("raw branch resolves");
-        let error = WorkspaceIndex::at_revision(
+        let index = WorkspaceIndex::at_revision(
             &repository,
             &raw,
             WorkspaceIndexLimits::default(),
             &SourceVisibility::default(),
         )
-        .expect_err("a committed backslash path must refuse");
-        assert_eq!(error.slug(), errors::index::workspace_invalid_path::SLUG);
+        .expect("the other committed files are served");
+        let path = |text: &str| ProjectPath::new(text).expect("path");
+        assert!(index.file(&path("kept.rs")).is_some());
+        assert!(index.text_file(&path("README.txt")).is_some());
+        assert_eq!(index.files().count(), 1);
     }
 
     #[test]

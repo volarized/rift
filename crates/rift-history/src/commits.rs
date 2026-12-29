@@ -572,7 +572,7 @@ impl Repository {
     ) -> Result<ChangedBlobs, RiftError> {
         let head_tree = self.commit_tree(head)?;
         let base_tree = base.map(|base| self.commit_tree(base)).transpose()?;
-        let mut recorder = ChangedPathRecorder::new(self.prefix.as_bytes(), includes);
+        let mut recorder = ChangedPathRecorder::new(self, includes);
         let base_entries = match &base_tree {
             Some(tree) => tree_entries(tree),
             None => gix::objs::TreeRefIter::from_bytes(&[], head_tree.id.kind()),

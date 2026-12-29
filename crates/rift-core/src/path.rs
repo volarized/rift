@@ -154,21 +154,22 @@ impl ProjectPath {
     /// Returns [`RiftError`] for non-canonical or unsafe filesystem paths.
     pub fn new(value: impl Into<String>) -> Result<Self, RiftError> {
         let value = value.into();
-        validate_common(&value, PathKind::Project, PROJECT_PATH_BYTES_MAX)?;
-        if value.chars().nfc().ne(value.chars()) {
-            return errors::core::path_non_canonical_unicode()
-                .path_kind("project")
-                .fail();
-        }
-        if value == RIFT_STATE_DIRECTORY || value.starts_with(RIFT_STATE_DIRECTORY_PREFIX) {
-            return errors::core::path_rift_state().path_kind("project").fail();
-        }
-        if value.split('/').any(str::is_empty) && !value.is_empty() {
-            return errors::core::path_empty_segment()
-                .path_kind("project")
-                .fail();
-        }
+        validate_project(&value)?;
         Ok(Self(Arc::from(value)))
+    }
+
+    /// The text of `name`, the path of a stored file with `/` between its parts, when a
+    /// project path can spell it. A stored name is one a file system or a commit holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first folder of `name`, or the file, whose name keeps the path from being
+    /// a project path.
+    pub fn stored_text(name: &[u8]) -> Result<&str, UnservedName> {
+        match std::str::from_utf8(name) {
+            Ok(text) if validate_project(text).is_ok() => Ok(text),
+            _ => Err(UnservedName::first_in(name)),
+        }
     }
 
     /// Returns canonical project-relative text.
@@ -197,6 +198,76 @@ impl Borrow<str> for ProjectPath {
     fn borrow(&self) -> &str {
         self.as_str()
     }
+}
+
+/// The first part of a stored path that no [`ProjectPath`] can spell. Every file at or below
+/// it has no project path either.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnservedName {
+    path: String,
+    reason: String,
+}
+
+impl UnservedName {
+    /// The first part of `name` that ends at a separator, or `name` itself, and is no
+    /// project path.
+    fn first_in(name: &[u8]) -> Self {
+        let separators = name.iter().enumerate().filter(|(_, byte)| **byte == b'/');
+        let parts = separators.map(|(end, _)| &name[..end]);
+        for part in parts.filter(|part| !part.is_empty()) {
+            if let Some(reason) = Self::reason_against(part) {
+                return Self::of(part, reason);
+            }
+        }
+        let reason = Self::reason_against(name).unwrap_or_default();
+        Self::of(name, reason)
+    }
+
+    fn of(path: &[u8], reason: String) -> Self {
+        let mut printed = String::with_capacity(path.len());
+        for character in String::from_utf8_lossy(path).chars() {
+            if character.is_control() {
+                printed.extend(character.escape_default());
+            } else {
+                printed.push(character);
+            }
+        }
+        Self {
+            path: printed,
+            reason,
+        }
+    }
+
+    /// Why `name` is no project path; `None` for one that is.
+    fn reason_against(name: &[u8]) -> Option<String> {
+        match std::str::from_utf8(name) {
+            Ok(text) => validate_project(text).err().map(|error| error.to_string()),
+            Err(error) => Some(format!("path is not UTF-8: {error}")),
+        }
+    }
+
+    /// The folder or file as a log prints it: control characters are escaped, and a
+    /// replacement character stands for bytes that are not UTF-8.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The rule for project paths that the name breaks.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+}
+
+/// The Unicode NFC form of `text`, or `None` when `text` is in that form.
+#[must_use]
+pub fn composed(text: &str) -> Option<String> {
+    (!is_composed(text)).then(|| text.nfc().collect())
+}
+
+fn is_composed(text: &str) -> bool {
+    text.is_ascii() || text.chars().nfc().eq(text.chars())
 }
 
 /// Validated path relative to one source location.
@@ -255,6 +326,24 @@ impl fmt::Display for SourcePath {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
     }
+}
+
+fn validate_project(value: &str) -> Result<(), RiftError> {
+    validate_common(value, PathKind::Project, PROJECT_PATH_BYTES_MAX)?;
+    if !is_composed(value) {
+        return errors::core::path_non_canonical_unicode()
+            .path_kind("project")
+            .fail();
+    }
+    if value == RIFT_STATE_DIRECTORY || value.starts_with(RIFT_STATE_DIRECTORY_PREFIX) {
+        return errors::core::path_rift_state().path_kind("project").fail();
+    }
+    if value.split('/').any(str::is_empty) && !value.is_empty() {
+        return errors::core::path_empty_segment()
+            .path_kind("project")
+            .fail();
+    }
+    Ok(())
 }
 
 fn validate_common(value: &str, kind: PathKind, bytes_max: usize) -> Result<(), RiftError> {
@@ -324,8 +413,8 @@ mod tests {
     use std::path::{Path, Prefix};
 
     use super::{
-        ProjectPath, SourcePath, is_ignored_workspace_name, may_resolve, may_resolve_prefix,
-        without_verbatim_prefix,
+        ProjectPath, SourcePath, composed, is_ignored_workspace_name, may_resolve,
+        may_resolve_prefix, without_verbatim_prefix,
     };
 
     #[test]
@@ -468,6 +557,36 @@ mod tests {
             let error = ProjectPath::new(value).expect_err("fixture must be rejected");
             assert_eq!(error.slug().as_str(), expected_slug);
         }
+    }
+
+    #[test]
+    fn a_stored_name_is_its_text_or_names_the_first_part_no_project_path_spells() {
+        for name in ["", "lib.rs", "src/caf\u{e9}.rs", "src/a b/c:d.rs"] {
+            assert_eq!(ProjectPath::stored_text(name.as_bytes()), Ok(name));
+        }
+        let long = format!("src/{}/lib.rs", "a".repeat(1_000));
+        let cases: [(&[u8], &str, &str); 8] = [
+            (b"src/bad\\dir/a/b.rs", "src/bad\\dir", "backslash"),
+            (b"src/a\tb/c.rs", "src/a\\tb", "control character"),
+            (b"src/line\n.rs", "src/line\\n.rs", "control character"),
+            (b"c:notes.py", "c:notes.py", "absolute"),
+            (b"ok/\xff/a\\b.rs", "ok/\u{fffd}", "not UTF-8"),
+            (b"src//lib.rs", "src/", "empty"),
+            ("cafe\u{301}/a.rs".as_bytes(), "cafe\u{301}", "NFC"),
+            (long.as_bytes(), &long[..1_004], "byte limit"),
+        ];
+        for (name, part, reason) in cases {
+            let unserved = ProjectPath::stored_text(name).expect_err("no project path spells it");
+            assert_eq!(unserved.path(), part);
+            assert!(unserved.reason().contains(reason), "{}", unserved.reason());
+        }
+    }
+
+    #[test]
+    fn composed_answers_only_for_text_in_another_form() {
+        assert_eq!(composed("src/lib.rs"), None);
+        assert_eq!(composed("caf\u{e9}.rs"), None);
+        assert_eq!(composed("cafe\u{301}.rs").as_deref(), Some("caf\u{e9}.rs"));
     }
 
     #[test]
