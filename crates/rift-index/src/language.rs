@@ -79,9 +79,9 @@ pub struct WorkspaceLanguagePolicy {
     languages: Vec<EffectiveLanguage>,
     text: Option<PathMatcher>,
     /// The patterns `text` was compiled from.
-    text_include: Vec<String>,
+    text_inclusion: TextFileInclusion,
     excluded_lockfiles: BTreeSet<String>,
-    frameworks: Vec<rift_protocol::configuration::SyntaxFrameworkConfiguration>,
+    selections: LanguageFileSelections,
 }
 
 impl WorkspaceLanguagePolicy {
@@ -160,9 +160,9 @@ impl WorkspaceLanguagePolicy {
             root: root.to_path_buf(),
             languages,
             text,
-            text_include: text_inclusion.include().to_vec(),
+            text_inclusion: text_inclusion.clone(),
             excluded_lockfiles: text_inclusion_lockfiles(text_inclusion),
-            frameworks: selections.frameworks().to_vec(),
+            selections: selections.clone(),
         })
     }
 
@@ -189,6 +189,23 @@ impl WorkspaceLanguagePolicy {
         })
     }
 
+    pub(crate) fn rebuild(&self) -> Result<Self, RiftError> {
+        Self::build(&self.root, &self.selections, &self.text_inclusion)
+    }
+
+    pub(crate) fn selections(&self) -> (&TextFileInclusion, &LanguageFileSelections) {
+        (&self.text_inclusion, &self.selections)
+    }
+
+    pub(crate) fn compiled_for(
+        &self,
+        root: &Path,
+        languages: &LanguageFileSelections,
+        text: &TextFileInclusion,
+    ) -> bool {
+        self.root == root && self.selections == *languages && self.text_inclusion == *text
+    }
+
     /// Whether `other` selects the paths of its root as this policy selects the paths of
     /// its own: the same effective language entries, text patterns, left-out lockfiles,
     /// and frameworks. The roots may differ.
@@ -208,9 +225,9 @@ impl WorkspaceLanguagePolicy {
             .iter()
             .map(entry)
             .eq(other.languages.iter().map(entry))
-            && self.text_include == other.text_include
+            && self.text_inclusion.include() == other.text_inclusion.include()
             && self.excluded_lockfiles == other.excluded_lockfiles
-            && self.frameworks == other.frameworks
+            && self.frameworks() == other.frameworks()
     }
 
     /// Effective entries in exact identity order.
@@ -286,7 +303,7 @@ impl WorkspaceLanguagePolicy {
     pub(crate) fn frameworks(
         &self,
     ) -> &[rift_protocol::configuration::SyntaxFrameworkConfiguration] {
-        &self.frameworks
+        self.selections.frameworks()
     }
 
     /// Whether the index leaves `path` out of search as a lockfile: its final path segment

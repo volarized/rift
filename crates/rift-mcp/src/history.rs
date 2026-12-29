@@ -645,7 +645,7 @@ impl HistoryLane {
         }
         let opening =
             OpenedStore::open_with_owner((root, owner), configuration, &history, analyzer_revision);
-        let opened = tokio::task::spawn_blocking(opening).await.ok()??;
+        let opened = blocking(opening).await??;
         let wake = Arc::new(Notify::new());
         let signal = Arc::clone(&wake);
         let stored = StoredHistory::new(
@@ -715,7 +715,9 @@ impl HistoryFill {
 
     /// Spawns the task that fills the lane's store.
     pub(crate) fn start(self) {
-        tokio::spawn(self.task.run(self.wake, self.cancellation));
+        tokio::spawn(
+            rift_tracing::Span::current().instrument(self.task.run(self.wake, self.cancellation)),
+        );
     }
 }
 
@@ -1625,7 +1627,8 @@ fn selected_held(plan: &FillPlan, held: &HashMap<String, HeldCommit>) -> usize {
 /// Runs `work` on the runtime's blocking threads; `None` when it panicked,
 /// which is logged.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-    match tokio::task::spawn_blocking(work).await {
+    let span = rift_tracing::Span::current();
+    match tokio::task::spawn_blocking(move || span.in_scope(work)).await {
         Ok(value) => Some(value),
         Err(error) => {
             fill_failed(&error.to_string());

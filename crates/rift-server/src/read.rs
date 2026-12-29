@@ -293,17 +293,19 @@ impl ReadService {
             .inspect_err(|_| {
                 span.record("outcome", "error");
             })?;
-            let source_policy = WorkspaceSourcePolicy::build_with_languages_cancellable(
-                root,
-                limits,
-                visibility,
-                text_inclusion,
-                languages,
-                cancelled,
-            )
-            .inspect_err(|_| {
-                span.record("outcome", "error");
-            })?;
+            let source_policy = index
+                .content_cache()
+                .path_rules()
+                .policy(
+                    root,
+                    limits,
+                    visibility,
+                    (text_inclusion, languages),
+                    cancelled,
+                )
+                .inspect_err(|_| {
+                    span.record("outcome", "error");
+                })?;
             let tree_revision = index.tree_revision();
             span.record("files_count", index.file_count());
             span.record("text_files_count", index.text_file_count());
@@ -893,17 +895,19 @@ impl ReadService {
                 span.record("outcome", "kept");
                 return Ok(None);
             };
-            let source_policy = WorkspaceSourcePolicy::build_with_languages_cancellable(
-                root,
-                self.index.limits(),
-                visibility,
-                text_inclusion,
-                languages,
-                cancelled,
-            )
-            .inspect_err(|_| {
-                span.record("outcome", "error");
-            })?;
+            let source_policy = index
+                .content_cache()
+                .path_rules()
+                .policy(
+                    root,
+                    self.index.limits(),
+                    visibility,
+                    (text_inclusion, languages),
+                    cancelled,
+                )
+                .inspect_err(|_| {
+                    span.record("outcome", "error");
+                })?;
             let tree_revision = index.tree_revision();
             // A rescan may move any input of the context, so the snapshot awaits a read
             // of its own before it can answer package reads. The read runs off

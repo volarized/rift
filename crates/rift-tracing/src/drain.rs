@@ -599,11 +599,15 @@ impl LogRoutes {
     /// Hands `record` to the consumer of the workspace it names, or, when it names none,
     /// to the consumer of the fallback workspace; a record with no consumer is left to
     /// stderr.
-    fn route(&self, record: LogRecord) {
-        let Some(workspace) = workspace_of(&record).or_else(|| self.fallback()) else {
+    fn route(&self, mut record: LogRecord) {
+        let Some(workspace) = record.workspace.take().or_else(|| {
+            workspace_of(&record)
+                .or_else(|| self.fallback())
+                .map(Arc::<str>::from)
+        }) else {
             return;
         };
-        if let Some(route) = self.consumers().routes.get(&workspace) {
+        if let Some(route) = self.consumers().routes.get(workspace.as_ref()) {
             route.send(record);
         }
     }

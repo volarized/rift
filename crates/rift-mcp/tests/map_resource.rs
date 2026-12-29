@@ -334,7 +334,7 @@ async fn a_text_read_of_the_map_carries_no_json_and_a_query_that_runs() -> TestR
         .read_resource(ReadResourceRequestParams::new("rift://map"))
         .await?;
     assert_eq!(full.contents.len(), 2, "{:?}", full.contents);
-    assert!(resource_text(&full, "rift://map")?.contains("\t1 more in the JSON\n"));
+    let full_text = resource_text(&full, "rift://map")?;
     let body = resource_json(&full, "rift://map")?;
 
     let answer = text_client
@@ -345,7 +345,21 @@ async fn a_text_read_of_the_map_carries_no_json_and_a_query_that_runs() -> TestR
     assert!(text.contains("\t20 of 21 used symbols."), "{text}");
     assert!(!text.contains("JSON"), "{text}");
 
-    let unnamed = body["hubs"][20]["symbol"].as_str().ok_or("ranked symbol")?;
+    let hubs = body["hubs"].as_array().ok_or("ranked symbols")?;
+    assert_map_ranking(hubs, text, full_text)?;
+    assert_eq!(body["referenced_symbols"], 21);
+    let next = body["pagination"]["next"].as_str().ok_or("next page")?;
+    assert_eq!(next, "rift://map?page=2");
+    let rest = resource_body(&client, next).await?;
+    assert_eq!(rest["revision"], body["revision"]);
+    assert_eq!(rest["pagination"]["page"], 2);
+    assert_eq!(rest["pagination"]["pages"], 2);
+    let more = rest["hubs"].as_array().ok_or("remaining symbols")?;
+    assert_eq!(body["pagination"]["total"], hubs.len() + more.len());
+    assert_eq!(rest["pagination"]["total"], body["pagination"]["total"]);
+    assert!(more.iter().any(|hub| hub["references"] == 0));
+    let unnamed = more[0]["symbol"].as_str().ok_or("ranked symbol")?;
+    assert_eq!(unnamed, "rift://symbol/rust/fixture#used_20");
     assert!(!text.contains(unnamed), "{text}");
     let query = text
         .lines()
@@ -366,6 +380,27 @@ async fn a_text_read_of_the_map_carries_no_json_and_a_query_that_runs() -> TestR
     let (guard, _, stopped) = server.stopped(Duration::from_secs(10)).await;
     stopped?;
     drop(guard);
+    Ok(())
+}
+
+fn assert_map_ranking(hubs: &[Value], text: &str, full_text: &str) -> TestResult {
+    assert_eq!(hubs.len(), 20);
+    for rendered in [text, full_text] {
+        let mut lines = rendered
+            .split_once("most referenced:\n")
+            .ok_or("ranking")?
+            .1
+            .lines();
+        for hub in hubs {
+            let symbol = hub["symbol"].as_str().ok_or("ranked symbol")?;
+            assert_eq!(hub["references"], 1);
+            assert_eq!(
+                lines.next().ok_or("ranked line")?.trim(),
+                format!("{symbol} | 1 reference")
+            );
+        }
+    }
+    assert_eq!(full_text, text);
     Ok(())
 }
 
@@ -470,7 +505,7 @@ fn assert_single_map_page(body: &Value) {
         body["pagination"],
         serde_json::json!({
             "page": 1, "pages": 1, "total": hubs.len(),
-            "max_results": rift_protocol::read::PAGE_LIMIT_MAX,
+            "max_results": rift_protocol::map::MAP_HUBS_MAX,
         })
     );
 }

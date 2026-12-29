@@ -949,6 +949,37 @@ fn kotlin_expect_and_actual_declarations_stay_one_candidate() {
 }
 
 #[test]
+fn undeclared_modules_stop_at_one_file_and_check_each_advance() {
+    let root = tempfile::tempdir().expect("workspace");
+    for path in ["a.js", "a.mjs", "b.js"] {
+        std::fs::write(root.path().join(path), "// no declarations\n").expect("source");
+    }
+    let index = WorkspaceIndex::build(
+        root.path(),
+        crate::WorkspaceIndexLimits::default(),
+        &rift_core::SourceVisibility::default(),
+        &rift_core::TextFileInclusion::default(),
+    )
+    .expect("index");
+    let visited = std::cell::Cell::new(0);
+    let mut modules = index.undeclared_file_modules(|| {
+        visited.set(visited.get() + 1);
+        Ok(())
+    });
+    let first = modules.next().expect("first module").expect("read");
+    assert_eq!(visited.get(), 1);
+    let rest = modules
+        .collect::<Result<Vec<_>, _>>()
+        .expect("remaining modules");
+    assert_eq!(visited.get(), 3);
+    assert_eq!(rest.len(), 1);
+    assert_ne!(first, rest[0]);
+    let mut cancelled = index
+        .undeclared_file_modules(|| Err(rift_error::errors::index::workspace_provider().error()));
+    assert!(matches!(cancelled.next(), Some(Err(_))));
+}
+
+#[test]
 fn file_module_addresses_retain_each_captured_extension_candidate() {
     let root = tempfile::tempdir().expect("workspace");
     for (path, text) in [

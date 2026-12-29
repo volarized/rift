@@ -170,18 +170,22 @@ impl WorkspaceIndex {
         Ok(rows)
     }
 
-    /// The modules of JavaScript and TypeScript files that no record declares, in address order.
+    /// The modules of JavaScript and TypeScript files that no record declares.
     ///
-    /// Every such file is a module, and [`Self::symbol_candidates`] reads one by its address. A
-    /// record exists for the ones an edge or a declaration names, so an inventory of the
-    /// records alone leaves the others out. Walks the served files once.
-    #[must_use]
-    pub fn undeclared_file_modules(&self) -> BTreeSet<SymbolAddress> {
-        let modules = self
-            .files
-            .iter()
-            .filter_map(|(path, file)| self.file_module(path.as_str(), file));
-        modules.filter(|module| !self.declares(module)).collect()
+    /// Walk files on demand, checking cancellation even for files that yield no module.
+    /// Two extensions can denote the same module, so return each address only once.
+    pub fn undeclared_file_modules(
+        &self,
+        mut check: impl FnMut() -> Result<(), RiftError>,
+    ) -> impl Iterator<Item = Result<SymbolAddress, RiftError>> {
+        let mut seen = BTreeSet::new();
+        self.files.iter().filter_map(move |(path, file)| {
+            if let Err(error) = check() {
+                return Some(Err(error));
+            }
+            let module = self.file_module(path.as_str(), file)?;
+            (!self.declares(&module) && seen.insert(module.clone())).then_some(Ok(module))
+        })
     }
 
     /// The module that the JavaScript or TypeScript file at `path` is. A component file, such

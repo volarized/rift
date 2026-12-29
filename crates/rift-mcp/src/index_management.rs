@@ -147,16 +147,8 @@ pub fn submodule_paths(root: &Path) -> Result<Vec<std::path::PathBuf>, RiftError
 /// # Errors
 /// Reports a value the repository holds no worktree for, naming the worktrees it holds.
 pub fn worktree_folder(start: &Path, value: &str) -> Result<std::path::PathBuf, RiftError> {
-    let unknown = || {
-        errors::server::context_worktree_unknown()
-            .worktree(value)
-            .worktrees(String::new())
-            .error()
-    };
-    if value.is_empty() || value.contains(['&', '=', '#']) {
-        return Err(unknown());
-    }
-    let context = rift_protocol::context::ReadContext::parse(&format!("worktree={value}"))?;
+    let context = rift_protocol::context::ReadContext::default()
+        .with_worktree(rift_protocol::context::Worktree::parse(value));
     // The worktree is wanted whole, so it needs no folder that matches `start`.
     let start =
         crate::repository::other_than_worktree_root(start).unwrap_or_else(|| start.to_path_buf());

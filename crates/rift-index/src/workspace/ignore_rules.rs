@@ -55,16 +55,18 @@ fn repository_exclude(folder: &Path) -> Option<PathBuf> {
     Some(repository.exclude_path())
 }
 
+type CompiledRules = (Arc<Gitignore>, Arc<[u8]>);
+
 /// The rules read on a worker and any refusal the calling thread must report.
 pub(super) struct ProjectRules {
-    layer: Gitignore,
+    layer: Arc<Gitignore>,
     bytes: Arc<[u8]>,
     left_out: Option<RiftError>,
 }
 
 impl ProjectRules {
     /// Reports an excluded folder to the log of the discovery that requested it.
-    pub(super) fn finish(self, path: &Path, directory: &Path) -> (Gitignore, Arc<[u8]>) {
+    pub(super) fn finish(self, path: &Path, directory: &Path) -> CompiledRules {
         if let Some(reason) = self.left_out {
             log_folder_left_out(path, directory, &reason);
         }
@@ -81,9 +83,10 @@ pub(super) fn project_rules(
     (path, directory): (&Path, &Path),
     limits: WorkspaceIndexLimits,
     ignore_case: bool,
+    previous: Option<&super::GitignoreChain>,
 ) -> Result<ProjectRules, RiftError> {
     let is_nested = directory != root && directory.starts_with(root);
-    match compiled_gitignore(path, directory, limits, ignore_case) {
+    match compiled_gitignore(path, directory, limits, ignore_case, previous) {
         Err(error)
             if is_nested
                 && error.slug() == errors::index::workspace_ignore_file_too_large::SLUG =>
@@ -104,13 +107,13 @@ pub(super) fn project_rules(
 }
 
 /// Rules that hide every file in `directory`, beside the bytes that spell them.
-fn closed_folder(directory: &Path) -> Result<(Gitignore, Arc<[u8]>), RiftError> {
+fn closed_folder(directory: &Path) -> Result<CompiledRules, RiftError> {
     let mut builder = GitignoreBuilder::new(directory);
     let rules = builder
         .add_line(None, EVERY_FILE)
         .and_then(|builder| builder.build())
         .map_err(|error| unreadable_rules(directory, error))?;
-    Ok((rules, Arc::from(EVERY_FILE.as_bytes())))
+    Ok((Arc::new(rules), Arc::from(EVERY_FILE.as_bytes())))
 }
 
 fn log_folder_left_out(path: &Path, directory: &Path, reason: &RiftError) {
@@ -139,8 +142,21 @@ pub(super) fn compiled_gitignore(
     directory: &Path,
     limits: WorkspaceIndexLimits,
     ignore_case: bool,
-) -> Result<(Gitignore, Arc<[u8]>), RiftError> {
+    previous: Option<&super::GitignoreChain>,
+) -> Result<CompiledRules, RiftError> {
     let bytes = rule_bytes(path, limits)?;
+    // Read through the same bounds even on filesystems without a reliable change time.
+    if let Some(previous) = previous
+        && previous.ignore_case == ignore_case
+        && let Some(held) = previous.inputs.get(path)
+        && held.as_ref() == bytes.as_slice()
+        && let Some((_, layer)) = previous
+            .layers
+            .get(directory)
+            .and_then(|layers| layers.iter().find(|(source, _)| source == path))
+    {
+        return Ok((Arc::clone(layer), Arc::clone(held)));
+    }
     let mut builder = GitignoreBuilder::new(directory);
     builder
         .case_insensitive(ignore_case)
@@ -157,7 +173,7 @@ pub(super) fn compiled_gitignore(
     let rules = builder
         .build()
         .map_err(|error| unreadable_rules(path, error))?;
-    Ok((rules, Arc::from(bytes)))
+    Ok((Arc::new(rules), Arc::from(bytes)))
 }
 
 fn unreadable_rules(path: &Path, error: ignore::Error) -> RiftError {
@@ -697,7 +713,7 @@ mod tests {
             fs::write(path, rules).expect("ignore file");
             let limits = WorkspaceIndexLimits::default();
             let (compiled, bytes) =
-                compiled_gitignore(path, root, limits, ignore_case).expect("rules");
+                compiled_gitignore(path, root, limits, ignore_case, None).expect("rules");
             let ignored: Vec<_> = names
                 .iter()
                 .copied()
@@ -889,7 +905,7 @@ mod tests {
         let path = root.join(".gitignore");
         fs::write(&path, b"*.log\nfoo\\\ncaf\xe9\n").expect("ignore file");
         for _ in 0..3 {
-            compiled_gitignore(&path, &root, WorkspaceIndexLimits::default(), false)
+            compiled_gitignore(&path, &root, WorkspaceIndexLimits::default(), false, None)
                 .expect("rules");
         }
         let named = drain
@@ -920,7 +936,8 @@ mod tests {
             .capture("warn")
             .install()
             .expect("capture records");
-        compiled_gitignore(&path, &root, WorkspaceIndexLimits::default(), false).expect("no rules");
+        compiled_gitignore(&path, &root, WorkspaceIndexLimits::default(), false, None)
+            .expect("no rules");
         let records = drain.queued_records();
         let served = source_paths(&root);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("open file");

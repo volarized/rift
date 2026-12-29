@@ -969,3 +969,120 @@ async fn fixture() -> TestResult<(tempfile::TempDir, RiftMcp)> {
     let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
     Ok((directory, server))
 }
+
+/// Count the materialized triples before evaluating the slice. Counting answer rows alone
+/// cannot distinguish an early stop from a walk of the entire project.
+async fn inventory_triples(server: &RiftMcp, text: &str) -> TestResult<usize> {
+    let published = Arc::clone(&server.published.read().await.current);
+    let reads = &published.reads;
+    let input = reads.local_search_view_input()?;
+    let limits = super::GraphLimits::default();
+    let query = super::GraphQuery::parse(text, &limits)?;
+    let cancellation = super::QueryCancellation::new();
+    let mut dataset = super::GraphDataset::builder(limits);
+    let acquired = super::AcquiredAdjacency::default();
+    super::project_inventory(
+        super::InventoryProjection {
+            query: &query,
+            input: &input,
+            reads,
+            acquired: &acquired,
+            local_semantics: query.semantic_inventory(),
+            exact: None,
+        },
+        &mut dataset,
+        &cancellation,
+        server.request_deadline().await,
+    )?;
+    Ok(dataset.build_cancellable(&cancellation)?.triple_count())
+}
+
+#[tokio::test]
+async fn symbol_inventory_stops_after_enough_proven_matches() -> TestResult {
+    use std::fmt::Write as _;
+
+    let directory = tempfile::tempdir()?;
+    crate::server::hermetic_workspace(directory.path(), "[global]\nenabled = false\n")?;
+    let mut source = String::new();
+    for index in 0..256 {
+        writeln!(source, "export function f_{index:04}() {{}}")?;
+    }
+    std::fs::write(directory.path().join("many.mjs"), source)?;
+    let root = directory.path().canonicalize()?;
+    let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+
+    // Each symbol has five triples and all share one revision.
+    for (query, symbols, rows) in [
+        ("ASK { ?s a :Symbol }", 1, 1),
+        ("ASK { ?s a :Symbol } OFFSET 2", 3, 1),
+        ("SELECT ?s { ?s a :Symbol } LIMIT 1", 1, 1),
+        ("SELECT ?s { ?s a :Symbol } LIMIT 1 OFFSET 2", 3, 1),
+        (
+            "SELECT DISTINCT ?s { ?s a :Symbol; :name ?n } LIMIT 2",
+            2,
+            2,
+        ),
+        ("SELECT ?s { ?s a :Symbol } LIMIT 0 OFFSET 2", 0, 0),
+    ] {
+        let count = inventory_triples(&server, query).await?;
+        if symbols == 0 {
+            assert_eq!(count, 0, "{query}");
+        } else {
+            assert!(
+                (symbols * 5 + 1..=symbols * 5 + 2).contains(&count),
+                "{query}: {count}"
+            );
+        }
+        assert_eq!(answered(&server, query).await?.0.len(), rows, "{query}");
+    }
+
+    let ordered = "SELECT ?n { ?s a :Symbol; :name ?n } ORDER BY DESC(?n) LIMIT 1";
+    let count = "SELECT (COUNT(*) AS ?n) { ?s a :Symbol }";
+    let limited_count = format!("{count} LIMIT 1");
+    let missing = "ASK { ?s a :Symbol; :kind 'missing' }";
+    let repeated = "SELECT DISTINCT ?k { ?s a :Symbol; :kind ?k } LIMIT 2";
+    for query in [ordered, &limited_count, repeated, missing] {
+        assert!(inventory_triples(&server, query).await? > 1000, "{query}");
+    }
+    assert!(answered(&server, missing).await?.0.is_empty());
+    let absent = "ASK { ?s a :Symbol FILTER NOT EXISTS { ?other :name 'f_0255' } }";
+    assert!(answered(&server, absent).await?.0.is_empty());
+    let ascending = ordered.replace("DESC", "ASC");
+    assert_ne!(
+        answered(&server, ordered).await?.0,
+        answered(&server, &ascending).await?.0
+    );
+    assert_eq!(
+        answered(&server, count).await?.0,
+        answered(&server, &limited_count).await?.0
+    );
+    let late = "SELECT ?s { ?s a :Symbol; :name ?n FILTER(?n = 'f_0255') } LIMIT 1";
+    assert_eq!(answered(&server, late).await?.0.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn file_modules_answer_one_row_or_the_whole_inventory() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    crate::server::hermetic_workspace(
+        directory.path(),
+        "[global]\nenabled = false\n[languages.toml]\nenabled = false\n",
+    )?;
+    for index in 0..32 {
+        std::fs::write(
+            directory.path().join(format!("module{index}.js")),
+            "// no declarations\n",
+        )?;
+    }
+    let root = directory.path().canonicalize()?;
+    let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+    for query in ["ASK { ?s a :Symbol }", "SELECT ?s { ?s a :Symbol } LIMIT 1"] {
+        assert!((6..=7).contains(&inventory_triples(&server, query).await?));
+        assert_eq!(answered(&server, query).await?.0.len(), 1);
+    }
+    let all = "SELECT ?s { ?s a :Symbol } ORDER BY ?s";
+    let rows = answered(&server, all).await?.0;
+    assert_eq!(rows.len(), 32);
+    assert!(rows.iter().all(|row| row.contains("module")));
+    Ok(())
+}

@@ -412,6 +412,24 @@ fn older_checkout(
     Ok((root, worktree, shared))
 }
 
+#[test]
+fn sync_selects_literal_worktree_names_and_absolute_folders() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("project");
+    fs::create_dir(&root)?;
+    fixture(&root)?;
+    for name in ["a&b", "a=b", "a#b", "a%41b"] {
+        let linked = directory.path().join(name);
+        let path = linked.to_str().expect("fixture path");
+        git(&root, &["worktree", "add", "--detach", path, "HEAD"]);
+        assert_eq!(super::worktree_folder(&root, name)?, linked.canonicalize()?);
+        assert_eq!(super::worktree_folder(&root, path)?, linked.canonicalize()?);
+        assert_eq!(super::worktree_folder(&linked, ".")?, root.canonicalize()?);
+    }
+    assert!(super::worktree_folder(&root, "relative/absent").is_err());
+    Ok(())
+}
+
 /// A worktree is found from every folder of its repository, also from one it does not have.
 #[test]
 fn a_worktree_is_found_from_a_folder_it_does_not_have() -> TestResult {

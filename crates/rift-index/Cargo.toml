@@ -43,6 +43,7 @@ same-file.workspace = true
 nix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+rift-analysis = { workspace = true, features = ["fixtures"] }
 regex-syntax.workspace = true
 rift-history = { workspace = true, features = ["fixtures"] }
 rift-tracing = { workspace = true, features = ["fixtures"] }

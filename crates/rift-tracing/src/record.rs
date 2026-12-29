@@ -29,6 +29,8 @@ pub(crate) const LOG_KIND: &str = "log";
 /// where it came from, and what it said.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogRecord {
+    /// Routing metadata shared with the span, independent of bounded JSON and never persisted.
+    pub(crate) workspace: Option<std::sync::Arc<str>>,
     pub(crate) recorded_at_ms: i64,
     pub(crate) level: String,
     pub(crate) target: String,
@@ -54,6 +56,7 @@ impl LogRecord {
         fields: &str,
     ) -> Self {
         Self {
+            workspace: None,
             recorded_at_ms,
             level: bounded(&level.to_lowercase(), LOG_LABEL_BYTES_MAX),
             target: bounded(target, LOG_LABEL_BYTES_MAX),

@@ -624,11 +624,11 @@ pub struct WorkspaceSourcePolicy {
     watched_root: PathBuf,
     limits: WorkspaceIndexLimits,
     matcher: Arc<PathMatcher>,
-    gitignore: Option<GitignoreChain>,
+    gitignore: Option<Arc<GitignoreChain>>,
     /// The ignore files on the way to the recorded files that other names led to, for a policy
     /// of [`Self::for_sources`], whose `gitignore` holds those of the requested paths.
     recorded_ignore_files: Mutex<Option<GitignoreChain>>,
-    language: WorkspaceLanguagePolicy,
+    language: Arc<WorkspaceLanguagePolicy>,
 }
 
 /// The next serial assigned to a semantic admission in this process.
@@ -716,7 +716,8 @@ impl WorkspaceSourcePolicy {
         policy.gitignore = visibility
             .respect_gitignore()
             .then(|| GitignoreChain::for_root(&policy.root, limits))
-            .transpose()?;
+            .transpose()?
+            .map(Arc::new);
         policy.selected_source = Some(policy.root.clone());
         Ok(policy)
     }
@@ -745,7 +746,7 @@ impl WorkspaceSourcePolicy {
         // Looked for before its ignore file, so that a folder opened meanwhile is not read without.
         let closed = crate::source_bytes::closed_folder(&self.root, path);
         if let Some(gitignore) = &mut self.gitignore {
-            gitignore.read_ancestors(checkout.unwrap_or(&selected), self.limits)?;
+            Arc::make_mut(gitignore).read_ancestors(checkout.unwrap_or(&selected), self.limits)?;
         }
         if checkout.is_some() {
             return Err(self.hidden_refusal(path));
@@ -800,34 +801,43 @@ impl WorkspaceSourcePolicy {
         languages: &LanguageFileSelections,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
-        let watched_root = root.to_path_buf();
-        let root = canonical_root(root)?;
-        let source_root_identity = crate::source_bytes::root_identity(&root)?;
-        let matcher = Arc::new(PathMatcher::build_with_force_include(
-            visibility.pattern_root(&root),
-            visibility.include(),
-            visibility.exclude(),
-            visibility.force_include(),
-        )?);
-        let language = WorkspaceLanguagePolicy::build(&root, languages, text_inclusion)?;
-        let gitignore = visibility
-            .respect_gitignore()
-            .then(|| {
-                GitignoreChain::build_cancellable(&root, limits, Arc::clone(&matcher), cancelled)
-            })
-            .transpose()?;
-        Ok(Self {
+        WorkspacePathRules::default().policy(
+            root,
+            limits,
+            visibility,
+            (text_inclusion, languages),
+            cancelled,
+        )
+    }
+
+    fn verify_ignores(&self, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<(), RiftError> {
+        if self.selected_source.is_none()
+            && let Some(chain) = &self.gitignore
+        {
+            chain.verify(self.limits, &self.matcher, cancelled)?;
+        }
+        Ok(())
+    }
+
+    fn from_rules(
+        root: PathBuf,
+        watched_root: PathBuf,
+        source_root_identity: RootIdentity,
+        limits: WorkspaceIndexLimits,
+        rules: &SelectionRules,
+    ) -> Self {
+        Self {
             selected_source: None,
             closed_folder: None,
             source_root_identity,
             root,
             watched_root,
             limits,
-            matcher,
-            gitignore,
+            matcher: Arc::clone(&rules.matcher),
+            gitignore: rules.ignore_chain.clone(),
             recorded_ignore_files: Mutex::new(None),
-            language,
-        })
+            language: Arc::clone(&rules.language),
+        }
     }
 
     /// Whether `path` is visible to the workspace: above the hard floor, kept by the
@@ -924,7 +934,7 @@ impl WorkspaceSourcePolicy {
             return Ok(false);
         }
         if self.gitignore.is_none() || self.selected_source.is_none() {
-            let ignore_files = self.gitignore.as_ref();
+            let ignore_files = self.gitignore.as_deref();
             return Ok(selection_includes(&self.matcher, ignore_files, &absolute));
         }
         let mut held = self
@@ -961,7 +971,7 @@ impl WorkspaceSourcePolicy {
 
     /// Effective language entries and text selection used by this policy.
     #[must_use]
-    pub const fn language_policy(&self) -> &WorkspaceLanguagePolicy {
+    pub fn language_policy(&self) -> &WorkspaceLanguagePolicy {
         &self.language
     }
 
@@ -985,6 +995,7 @@ impl WorkspaceSourcePolicy {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Vec<ProjectPath>, RiftError> {
         let (paths, _) = self.walk_visible(cancelled)?;
+        self.verify_ignores(cancelled)?;
         Ok(paths)
     }
 
@@ -996,7 +1007,9 @@ impl WorkspaceSourcePolicy {
     pub fn visible_paths_and_closed_folders(
         &self,
     ) -> Result<(Vec<ProjectPath>, Vec<ProjectPath>), RiftError> {
-        self.walk_visible(&|| false)
+        let walked = self.walk_visible(&|| false)?;
+        self.verify_ignores(&|| false)?;
+        Ok(walked)
     }
 
     fn walk_visible(
@@ -1174,7 +1187,7 @@ impl WorkspaceSourcePolicy {
         project: impl Fn(FileState) -> K,
     ) -> Result<WorkspaceFileKeys<K>, RiftError> {
         let mut file_keys = Vec::new();
-        for path in self.visible_paths_cancellable(cancelled)? {
+        for path in self.walk_visible(cancelled)?.0 {
             check_cancelled(cancelled)?;
             let absolute = self.root.join(path.as_str());
             match self.capture_file_state(&absolute) {
@@ -1187,6 +1200,7 @@ impl WorkspaceSourcePolicy {
                 },
             }
         }
+        self.verify_ignores(cancelled)?;
         Ok(WorkspaceFileKeys::new(file_keys))
     }
 
@@ -1197,8 +1211,14 @@ impl WorkspaceSourcePolicy {
     pub fn same_inclusion_rules(&self, other: &Self) -> bool {
         self.root == other.root
             && self.selected_source == other.selected_source
-            && self.gitignore.as_ref().map(|chain| &chain.inputs)
-                == other.gitignore.as_ref().map(|chain| &chain.inputs)
+            && self
+                .gitignore
+                .as_ref()
+                .map(|chain| (chain.ignore_case, &chain.inputs))
+                == other
+                    .gitignore
+                    .as_ref()
+                    .map(|chain| (chain.ignore_case, &chain.inputs))
     }
 
     /// Carries the checks [`Self::visible`] and [`Self::includes`] share, against a path
@@ -1222,7 +1242,7 @@ impl WorkspaceSourcePolicy {
 
     /// Applies source selection to a path whose traversal already checked the hard floor.
     fn visible_selection(&self, path: &Path) -> bool {
-        selection_includes(&self.matcher, self.gitignore.as_ref(), path)
+        selection_includes(&self.matcher, self.gitignore.as_deref(), path)
     }
 
     /// Returns whether one directory can contain visible Rust source.
@@ -2411,6 +2431,7 @@ impl WorkspaceIndexPreparation {
             self.limits,
             visibility,
             &self.language,
+            &self.content_cache.path_rules,
             &self.progress,
             cancelled,
         )?;
@@ -2647,7 +2668,7 @@ impl WorkspaceIndexPreparation {
             && last.selection_for(self.limits).is_some()
             && let Some(boundary) = last.recorded_boundary()
             && let Some(inputs) = current.inputs
-            && let Some((matcher, ignore_chain)) = current.policy
+            && let Some(rules) = current.policy
             && let Some(selection) = &mut last.selection
             && selection.root == self.root
             && selection
@@ -2661,11 +2682,7 @@ impl WorkspaceIndexPreparation {
         {
             let selection = Arc::make_mut(selection);
             selection.inputs = Some(inputs);
-            selection.rules = Some(Arc::new(SelectionRules {
-                matcher,
-                ignore_chain,
-                language: Arc::clone(&self.language),
-            }));
+            selection.rules = Some(rules);
             selection.boundary = Some(boundary);
         }
         Ok(true)
@@ -2685,11 +2702,13 @@ impl WorkspaceIndexPreparation {
         let Some(original) = &self.discovered else {
             return Ok(None);
         };
-        let mut current = discover_cancellable(
+        let mut current = discover_counted(
             &self.root,
             self.limits,
             visibility,
             &self.language,
+            &self.content_cache.path_rules,
+            &PreparationProgress::default(),
             cancelled,
         )?;
         if self.pages_ahead {
@@ -3997,17 +4016,21 @@ impl WorkspaceIndex {
         validate_project_owner(&owner)?;
         let root = canonical_root(root)?;
         let cache = cache.cloned().unwrap_or_default();
-        let language = Arc::new(WorkspaceLanguagePolicy::build(
+        let rules = cache.path_rules.load(
             &root,
-            languages,
-            text_inclusion,
-        )?);
+            limits,
+            visibility,
+            (text_inclusion, languages),
+            None,
+            cancelled,
+        )?;
+        let language = Arc::clone(&rules.language);
         cache.on_workers(|| {
             Self::scanned(
                 (root, owner),
                 (limits, uses),
                 visibility,
-                language,
+                (language, Some(&rules)),
                 text_inclusion,
                 (None, None),
                 &cache,
@@ -4051,7 +4074,7 @@ impl WorkspaceIndex {
                 (self.root.clone(), self.owner.clone()),
                 (self.limits, StaticUses::Resolved),
                 visibility,
-                Arc::clone(&self.language),
+                (Arc::clone(&self.language), None),
                 &self.text_inclusion,
                 (Some(self), None),
                 &self.content_cache,
@@ -4139,7 +4162,7 @@ impl WorkspaceIndex {
                     (self.root.clone(), self.owner.clone()),
                     (self.limits, StaticUses::Resolved),
                     visibility,
-                    Arc::clone(&self.language),
+                    (Arc::clone(&self.language), None),
                     &self.text_inclusion,
                     (Some(self), Some(base)),
                     &self.content_cache,
@@ -4171,7 +4194,7 @@ impl WorkspaceIndex {
         (root, owner): (PathBuf, SymbolNamespace),
         (limits, uses): (WorkspaceIndexLimits, StaticUses),
         visibility: &SourceVisibility,
-        language: Arc<WorkspaceLanguagePolicy>,
+        (language, initial): (Arc<WorkspaceLanguagePolicy>, Option<&Arc<SelectionRules>>),
         text_inclusion: &TextFileInclusion,
         (previous, rebase): (Option<&Self>, Option<&WorkspaceBase>),
         content_cache: &WorkspaceContentCache,
@@ -4181,10 +4204,11 @@ impl WorkspaceIndex {
         let lineage = previous.map_or_else(|| IndexLineage::open(&root), Self::shared_lineage);
         let read = lineage.read(&root);
         let reusable = previous.map(Self::reuse_basis);
-        let classified =
-            rift_tracing::traced!(component = "index", operation = "index.discover", {
-                discover_cancellable(&root, limits, visibility, &language, cancelled)
-            })?;
+        let classified = scan_paths(
+            (&root, limits),
+            (visibility, &language, initial),
+            (content_cache, cancelled),
+        )?;
         if let Some(base) = rebase.or_else(|| previous.and_then(Self::under).map(|(base, _)| base))
         {
             // A rebase takes the files Git proves clean from the new base, as a build over
@@ -4240,11 +4264,11 @@ impl WorkspaceIndex {
             reusable_documentation(reusable),
             cancelled,
         )?;
-        let documentation_declarations = declarations.into_filed();
         let lexical_projection_changes = previous.map_or_else(Vec::new, |prior| {
             prior.projection_changes(&files, &raw_syntax, &frameworks)
         });
         Ok(Self {
+            documentation_declarations: declarations.into_filed(),
             layer: IndexLayer::Whole,
             root,
             owner,
@@ -4268,7 +4292,6 @@ impl WorkspaceIndex {
             read_proof,
             semantics: Arc::new(semantics),
             documentation: Arc::new(documentation),
-            documentation_declarations,
             documentation_layer: OnceLock::new(),
             symbol_declarations: OnceLock::new(),
             symbol_view: OnceLock::new(),
@@ -8544,13 +8567,13 @@ fn leave_out_refused_contributions(
     Ok(())
 }
 
-/// Source, text, and lockfile paths [`discover`] found below one root, each list sorted
+/// Source, text, and lockfile paths [`discover_matching`] found below one root, each list sorted
 /// by path.
 #[derive(Debug, Default)]
 struct DiscoveredPaths {
     inputs: Option<Arc<SelectionInputs>>,
     /// The `[source]` globs and the ignore files that selected the paths.
-    policy: Option<(Arc<PathMatcher>, Option<Arc<GitignoreChain>>)>,
+    policy: Option<Arc<SelectionRules>>,
     /// Each source path with the provider that claimed it, so the caller
     /// never asks the language table the same question twice.
     source: Vec<(PathBuf, &'static dyn SyntaxProvider)>,
@@ -8637,43 +8660,108 @@ impl DiscoveredPaths {
 /// error. Both returned lists are sorted by path. Source and text paths share one
 /// `files_max` budget, counted as they are discovered, and [`discover_forced`] spends the same
 /// budget on what the `.gitignore`-respecting walk could not reach.
-fn discover_cancellable(
-    root: &Path,
-    limits: WorkspaceIndexLimits,
-    visibility: &SourceVisibility,
-    language: &WorkspaceLanguagePolicy,
-    cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<DiscoveredPaths, RiftError> {
-    discover_counted(
-        root,
-        limits,
-        visibility,
-        language,
-        &PreparationProgress::default(),
-        cancelled,
-    )
-}
-
-/// [`discover_cancellable`], advancing `found` per selected file the walk yields.
 fn discover_counted(
     root: &Path,
     limits: WorkspaceIndexLimits,
     visibility: &SourceVisibility,
-    language: &WorkspaceLanguagePolicy,
+    language: &Arc<WorkspaceLanguagePolicy>,
+    rules: &WorkspacePathRules,
     found: &PreparationProgress,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<DiscoveredPaths, RiftError> {
-    let matcher = Arc::new(PathMatcher::build_with_force_include(
+    let rules = rules.load(
+        root,
+        limits,
+        visibility,
+        language.selections(),
+        Some(language),
+        cancelled,
+    )?;
+    discover_matching(root, limits, &rules, found, cancelled)
+}
+
+fn source_matcher(
+    root: &Path,
+    visibility: &SourceVisibility,
+) -> Result<Arc<PathMatcher>, RiftError> {
+    PathMatcher::build_with_force_include(
         visibility.pattern_root(root),
         visibility.include(),
         visibility.exclude(),
         visibility.force_include(),
-    )?);
-    let ignore_chain = visibility
+    )
+    .map(Arc::new)
+}
+
+fn ignore_chain(
+    root: &Path,
+    limits: WorkspaceIndexLimits,
+    visibility: &SourceVisibility,
+    matcher: &Arc<PathMatcher>,
+    previous: Option<&GitignoreChain>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<Arc<GitignoreChain>>, RiftError> {
+    visibility
         .respect_gitignore()
-        .then(|| GitignoreChain::build_cancellable(root, limits, Arc::clone(&matcher), cancelled))
-        .transpose()?
-        .map(Arc::new);
+        .then(|| {
+            GitignoreChain::build_cancellable(
+                root,
+                limits,
+                Arc::clone(matcher),
+                previous,
+                cancelled,
+            )
+        })
+        .transpose()
+        .map(|chain| chain.map(Arc::new))
+}
+
+/// Lists the paths one scan reads, with the rules the caller prepared or, without them,
+/// the rules of the current ignore files.
+fn scan_paths(
+    (root, limits): (&Path, WorkspaceIndexLimits),
+    (visibility, language, initial): (
+        &SourceVisibility,
+        &Arc<WorkspaceLanguagePolicy>,
+        Option<&Arc<SelectionRules>>,
+    ),
+    (content_cache, cancelled): (&WorkspaceContentCache, &(dyn Fn() -> bool + Sync)),
+) -> Result<DiscoveredPaths, RiftError> {
+    rift_tracing::traced!(component = "index", operation = "index.discover", {
+        let refreshed;
+        let rules = if let Some(rules) = initial {
+            rules
+        } else {
+            refreshed = content_cache.path_rules.load(
+                root,
+                limits,
+                visibility,
+                language.selections(),
+                Some(language),
+                cancelled,
+            )?;
+            &refreshed
+        };
+        discover_matching(
+            root,
+            limits,
+            rules,
+            &PreparationProgress::default(),
+            cancelled,
+        )
+    })
+}
+
+fn discover_matching(
+    root: &Path,
+    limits: WorkspaceIndexLimits,
+    rules: &Arc<SelectionRules>,
+    found: &PreparationProgress,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<DiscoveredPaths, RiftError> {
+    let matcher = &rules.matcher;
+    let ignore_chain = &rules.ignore_chain;
+    let language = &rules.language;
     let directory_inputs = Arc::new(DiscoveryInputs::new(
         limits.files_max.saturating_add(limits.directory_depth_max),
     ));
@@ -8682,7 +8770,7 @@ fn discover_counted(
         root,
         limits.directory_depth_max,
         ignore_chain.clone(),
-        Some(Arc::clone(&matcher)),
+        Some(Arc::clone(matcher)),
         ignore_chain
             .is_none()
             .then(|| Arc::clone(&directory_inputs)),
@@ -8694,7 +8782,7 @@ fn discover_counted(
         let Some(path) = walked_file(root, entry, limits.directory_depth_max)? else {
             return Ok(None);
         };
-        if !selection_includes(&matcher, ignore_chain.as_deref(), &path) {
+        if !selection_includes(matcher, ignore_chain.as_deref(), &path) {
             return Ok(None);
         }
         let class = served_class(root, &path, language)?;
@@ -8715,16 +8803,19 @@ fn discover_counted(
     for (path, class) in selected {
         discovered.admit_classified(limits.files_max, &path, class, language)?;
     }
-    discover_forced(root, limits, &matcher, language, &mut discovered, cancelled)?;
+    discover_forced(root, limits, matcher, language, &mut discovered, cancelled)?;
     // A closed folder that can hold no selected file costs none.
     discovered
         .denied
         .retain(|folder| matcher.may_include_descendant(folder));
-    discovered.inputs = match &ignore_chain {
+    discovered.inputs = match ignore_chain {
         Some(chain) => chain.observations.as_ref().map(Arc::clone),
         None => directory_inputs.finish(),
     };
-    discovered.policy = Some((matcher, ignore_chain));
+    if let Some(chain) = ignore_chain {
+        chain.verify(limits, matcher, cancelled)?;
+    }
+    discovered.policy = Some(Arc::clone(rules));
     discovered
         .source
         .sort_by(|left, right| left.0.cmp(&right.0));
@@ -8829,6 +8920,8 @@ fn walked_file<'entry>(
     Ok(Some(served_path(root, entry.path())))
 }
 
+type IgnoreLayers = BTreeMap<PathBuf, Vec<(PathBuf, Arc<Gitignore>)>>;
+
 /// Compiles bounded workspace `.gitignore` chain for direct event matching.
 /// The workspace's `.gitignore` files, each compiled against the directory that declares
 /// it, indexed by that directory.
@@ -8838,10 +8931,10 @@ fn walked_file<'entry>(
 /// up: a `.ruff_cache/.gitignore` holding `*` - which `ruff` writes into any workspace it
 /// runs in - would then exclude every file in the workspace, and the watcher that consults
 /// this policy would see no source event at all.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct GitignoreChain {
     observations: Option<Arc<SelectionInputs>>,
-    layers: BTreeMap<PathBuf, Vec<Gitignore>>,
+    layers: IgnoreLayers,
     inputs: BTreeMap<PathBuf, Arc<[u8]>>,
     root: PathBuf,
     ignore_case: bool,
@@ -8849,6 +8942,28 @@ pub(crate) struct GitignoreChain {
 }
 
 impl GitignoreChain {
+    /// Include newly added or deleted ignore files, even without reliable change times.
+    fn verify(
+        &self,
+        limits: WorkspaceIndexLimits,
+        matcher: &Arc<PathMatcher>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), RiftError> {
+        let current = Self::build_cancellable(
+            &self.root,
+            limits,
+            Arc::clone(matcher),
+            Some(self),
+            cancelled,
+        )?;
+        if self.inputs != current.inputs || self.ignore_case != current.ignore_case {
+            return errors::index::workspace_changed_during_capture()
+                .path(&self.root)
+                .fail();
+        }
+        Ok(())
+    }
+
     /// The repository exclusions and the ignore file of `root`, without those below it.
     fn for_root(root: &Path, limits: WorkspaceIndexLimits) -> Result<Self, RiftError> {
         let mut chain = Self {
@@ -8925,14 +9040,19 @@ impl GitignoreChain {
         directory: &Path,
         limits: WorkspaceIndexLimits,
     ) -> Result<(), RiftError> {
-        let (layer, bytes) =
-            project_rules(&self.root, (path, directory), limits, self.ignore_case)?
-                .finish(path, directory);
+        let (layer, bytes) = project_rules(
+            &self.root,
+            (path, directory),
+            limits,
+            self.ignore_case,
+            None,
+        )?
+        .finish(path, directory);
         self.inputs.insert(path.to_path_buf(), bytes);
         self.layers
             .entry(directory.to_path_buf())
             .or_default()
-            .push(layer);
+            .push((path.to_path_buf(), layer));
         Ok(())
     }
 
@@ -8945,12 +9065,13 @@ impl GitignoreChain {
         root: &Path,
         limits: WorkspaceIndexLimits,
         matcher: Arc<PathMatcher>,
+        previous: Option<&Self>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
         let observations = Arc::new(DiscoveryInputs::new(
             limits.files_max.saturating_add(limits.directory_depth_max),
         ));
-        let mut layers: BTreeMap<PathBuf, Vec<Gitignore>> = BTreeMap::new();
+        let mut layers = IgnoreLayers::new();
         let mut inputs = BTreeMap::new();
         let mut ignore_case = false;
         if let Ok(repository) = rift_history::Repository::open(root) {
@@ -8960,13 +9081,13 @@ impl GitignoreChain {
             if exclude.is_file() {
                 let repository_root = repository.worktree_root();
                 let (layer, file_key) =
-                    compiled_gitignore(&exclude, repository_root, limits, ignore_case)?;
+                    compiled_gitignore(&exclude, repository_root, limits, ignore_case, previous)?;
                 observations.policy(&exclude);
-                inputs.insert(exclude, file_key);
+                inputs.insert(exclude.clone(), file_key);
                 layers
                     .entry(repository_root.to_path_buf())
                     .or_default()
-                    .push(layer);
+                    .push((exclude, layer));
             }
         }
         let builder = source_walk_builder(
@@ -8997,7 +9118,8 @@ impl GitignoreChain {
             |folder, files| {
                 let compiled = files.into_iter().map(|path| {
                     observations.policy(&path);
-                    let compiled = project_rules(root, (&path, folder), limits, ignore_case);
+                    let compiled =
+                        project_rules(root, (&path, folder), limits, ignore_case, previous);
                     observations.policy(&path);
                     compiled.map(|compiled| (path, compiled))
                 });
@@ -9008,8 +9130,11 @@ impl GitignoreChain {
             check_cancelled(cancelled)?;
             for (path, rules) in compiled {
                 let (layer, file_key) = rules.finish(&path, &folder);
-                if inputs.insert(path, file_key).is_none() {
-                    layers.entry(folder.clone()).or_default().push(layer);
+                if inputs.insert(path.clone(), file_key).is_none() {
+                    layers
+                        .entry(folder.clone())
+                        .or_default()
+                        .push((path, layer));
                 }
             }
         }
@@ -9063,7 +9188,7 @@ impl GitignoreChain {
             let Some(layers) = self.layers.get(directory) else {
                 continue;
             };
-            for layer in layers.iter().rev() {
+            for (_, layer) in layers.iter().rev() {
                 match layer.matched(path, is_directory) {
                     Match::Ignore(_) => return true,
                     Match::Whitelist(_) => return false,
@@ -9322,7 +9447,7 @@ impl WorkspaceIndex {
         ),
         RiftError,
     > {
-        let paths = policy.visible_paths_cancellable(cancelled)?;
+        let (paths, _) = policy.walk_visible(cancelled)?;
         let mut file_keys = Vec::with_capacity(paths.len());
         let mut refused = BTreeMap::new();
         for batch in paths.chunks(self.content_cache.batch_size(SOURCE_BATCH_FILES)) {
@@ -9343,6 +9468,7 @@ impl WorkspaceIndex {
                 }
             }
         }
+        policy.verify_ignores(cancelled)?;
         Ok((WorkspaceFileKeys::new(file_keys), refused))
     }
 
@@ -9816,6 +9942,41 @@ pub fn capture_visible_file_states_retaining_with_languages_cancellable(
         .fail()
 }
 
+impl LastCapture {
+    /// The exact path rules of the completed discovery, if this capture walked the workspace.
+    ///
+    /// # Errors
+    /// Refuses a workspace root that moved during the capture.
+    pub fn discovered_policy(
+        &self,
+        watched_root: &Path,
+        limits: WorkspaceIndexLimits,
+    ) -> Result<Option<WorkspaceSourcePolicy>, RiftError> {
+        let Some(selection) = self.selection_for(limits) else {
+            return Ok(None);
+        };
+        let Some(rules) = selection.rules.as_deref() else {
+            return Ok(None);
+        };
+        let root = &selection.root;
+        let identity = crate::source_bytes::root_identity(root)?;
+        if (watched_root != root && canonical_root(watched_root)? != *root)
+            || self.root_identity().is_some_and(|held| held != identity)
+        {
+            return errors::index::workspace_changed_during_capture()
+                .path(root)
+                .fail();
+        }
+        Ok(Some(WorkspaceSourcePolicy::from_rules(
+            root.clone(),
+            watched_root.to_path_buf(),
+            identity,
+            limits,
+            rules,
+        )))
+    }
+}
+
 fn recorded_capture_visible_attempt(
     root: &Path,
     limits: WorkspaceIndexLimits,
@@ -9825,7 +9986,8 @@ fn recorded_capture_visible_attempt(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<RecordedCapture<(TreeCapture, WorkspaceFileKeys<FileState>)>, RiftError> {
     check_cancelled(cancelled)?;
-    let root = canonical_root(root)?;
+    let watched_root = root;
+    let root = canonical_root(watched_root)?;
     let recorded = recorded_capture_attempt(
         &root,
         limits,
@@ -9839,19 +10001,14 @@ fn recorded_capture_visible_attempt(
         let mut indexed = recorded.answer?;
         let policy =
             rift_tracing::traced!(component = "index", operation = "capture.source_policy", {
-                WorkspaceSourcePolicy::build_with_languages_cancellable(
-                    &root,
-                    limits,
-                    visibility,
-                    text_inclusion,
-                    languages,
-                    cancelled,
-                )
-            })?;
+                next.discovered_policy(watched_root, limits)?
+                    .expect("a completed discovery retains its selection rules")
+            });
         let paths =
             rift_tracing::traced!(component = "index", operation = "capture.visible_paths", {
-                policy.visible_paths_cancellable(cancelled)
-            })?;
+                policy.walk_visible(cancelled)
+            })?
+            .0;
         let mut visible = Vec::with_capacity(paths.len());
         rift_tracing::traced!(
             component = "index",
@@ -9904,21 +10061,133 @@ fn recorded_capture_visible_attempt(
                 Ok::<(), RiftError>(())
             }
         )?;
+        policy.verify_ignores(cancelled)?;
         Ok((indexed, WorkspaceFileKeys::new(visible)))
     })();
     Ok(RecordedCapture { answer, last: next })
+}
+
+/// The latest compiled path filters of an accepted workspace configuration.
+/// Clones of the configuration and its index share this slot even when they
+/// start a fresh capture. Never hold the slot lock across filesystem work.
+#[derive(Debug, Default)]
+pub struct WorkspacePathRules {
+    held: Mutex<Option<HeldRules>>,
+}
+
+#[derive(Debug)]
+struct HeldRules {
+    root: RootIdentity,
+    limits: WorkspaceIndexLimits,
+    rules: Arc<SelectionRules>,
+}
+
+impl WorkspacePathRules {
+    fn load(
+        &self,
+        root: &Path,
+        limits: WorkspaceIndexLimits,
+        visibility: &SourceVisibility,
+        (text, languages): (&TextFileInclusion, &LanguageFileSelections),
+        prepared: Option<&Arc<WorkspaceLanguagePolicy>>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Arc<SelectionRules>, RiftError> {
+        check_cancelled(cancelled)?;
+        let identity = crate::source_bytes::root_identity(root)?;
+        let previous = self
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|held| {
+                held.root == identity
+                    && held.limits == limits
+                    && held.rules.visibility == *visibility
+                    && held.rules.language.compiled_for(root, languages, text)
+            })
+            .map(|held| Arc::clone(&held.rules));
+        let language = match previous.as_ref().map(|rules| &rules.language).or(prepared) {
+            Some(language) => Arc::clone(language),
+            None => Arc::new(WorkspaceLanguagePolicy::build(root, languages, text)?),
+        };
+        let rules = Arc::new(SelectionRules::build(
+            root,
+            limits,
+            visibility,
+            language,
+            previous.as_deref(),
+            cancelled,
+        )?);
+        *self.held.lock().unwrap_or_else(PoisonError::into_inner) = Some(HeldRules {
+            root: identity,
+            limits,
+            rules: Arc::clone(&rules),
+        });
+        Ok(rules)
+    }
+
+    /// Compiles the policy once and refreshes the ignore inputs at each use.
+    ///
+    /// # Errors
+    /// Returns invalid configuration, filesystem, configured bound and cancellation errors.
+    pub fn policy(
+        &self,
+        root: &Path,
+        limits: WorkspaceIndexLimits,
+        visibility: &SourceVisibility,
+        selection: (&TextFileInclusion, &LanguageFileSelections),
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<WorkspaceSourcePolicy, RiftError> {
+        let watched = root.to_path_buf();
+        let root = canonical_root(root)?;
+        let identity = crate::source_bytes::root_identity(&root)?;
+        let rules = self.load(&root, limits, visibility, selection, None, cancelled)?;
+        Ok(WorkspaceSourcePolicy::from_rules(
+            root, watched, identity, limits, &rules,
+        ))
+    }
 }
 
 /// What one discovery selected its paths by. It holds for a retained selection while no
 /// policy file moved.
 #[derive(Debug)]
 pub(crate) struct SelectionRules {
+    visibility: SourceVisibility,
     matcher: Arc<PathMatcher>,
     ignore_chain: Option<Arc<GitignoreChain>>,
     language: Arc<WorkspaceLanguagePolicy>,
 }
 
 impl SelectionRules {
+    fn build(
+        root: &Path,
+        limits: WorkspaceIndexLimits,
+        visibility: &SourceVisibility,
+        language: Arc<WorkspaceLanguagePolicy>,
+        previous: Option<&Self>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Self, RiftError> {
+        let mut matcher = match previous {
+            Some(held) => Arc::clone(&held.matcher),
+            None => source_matcher(root, visibility)?,
+        };
+        let held = previous.and_then(|rules| rules.ignore_chain.as_deref());
+        let ignore_chain = ignore_chain(root, limits, visibility, &matcher, held, cancelled)?;
+        let mut language = language;
+        if let (Some(held), Some(current)) = (held, &ignore_chain)
+            && (held.ignore_case != current.ignore_case || held.inputs != current.inputs)
+        {
+            matcher = source_matcher(root, visibility)?;
+            language = Arc::new(language.rebuild()?);
+        }
+        Ok(Self {
+            matcher,
+            ignore_chain,
+            language,
+            visibility: visibility.clone(),
+        })
+    }
+
     /// Whether a discovery now finds in `folder` what the retained one found: `known` of its
     /// entries, each a path of `selected` or a folder `inputs` walked. An entry that no
     /// discovery takes, such as the file an editor stages a save in, changes nothing.
@@ -10187,13 +10456,22 @@ fn recorded_capture_attempt(
     let root = canonical_root(root)?;
     let boundary = last.boundary_at(&root);
     let root_identity = root_identity(&root);
-    let language = rift_tracing::traced!(
-        component = "index",
-        operation = "capture.language_policy",
-        { WorkspaceLanguagePolicy::build(&root, languages, text_inclusion) }
+    let rules = published.content_cache.path_rules.load(
+        &root,
+        limits,
+        visibility,
+        (text_inclusion, languages),
+        None,
+        cancelled,
     )?;
     let classified = rift_tracing::traced!(component = "index", operation = "capture.discover", {
-        discover_cancellable(&root, limits, visibility, &language, cancelled)
+        discover_matching(
+            &root,
+            limits,
+            &rules,
+            &PreparationProgress::default(),
+            cancelled,
+        )
     })?;
     let source = classified.source.len();
     let text = classified.text.len() + classified.lockfiles.len();
@@ -10216,14 +10494,8 @@ fn recorded_capture_attempt(
             recorded.answer
         }
     );
-    if let Some((matcher, ignore_chain)) = classified.policy
-        && let Some(selection) = &mut next.selection
-    {
-        Arc::make_mut(selection).rules = Some(Arc::new(SelectionRules {
-            matcher,
-            ignore_chain,
-            language: Arc::new(language),
-        }));
+    if let Some(selection) = &mut next.selection {
+        Arc::make_mut(selection).rules = Some(rules);
     }
     Ok(RecordedCapture { answer, last: next })
 }
@@ -11972,7 +12244,8 @@ mod tests {
             &root,
             WorkspaceIndexLimits::default(),
             &SourceVisibility::default(),
-            &language,
+            &Arc::new(language),
+            &WorkspacePathRules::default(),
             &found,
             &|| false,
         )
@@ -14926,6 +15199,93 @@ mod tests {
     }
 
     #[test]
+    fn discovery_reuses_the_ignore_layer_only_for_the_same_bytes() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path().canonicalize().expect("root");
+        let ignore = root.join(".gitignore");
+        let published = WorkspaceIndex::build(
+            &root,
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+        )
+        .expect("publication");
+        let layer = |capture: &LastCapture| {
+            let rules = capture
+                .selection
+                .as_ref()
+                .and_then(|held| held.rules.as_ref())
+                .expect("rules");
+            let chain = rules.ignore_chain.as_ref().expect("ignore files");
+            Arc::clone(
+                &chain.layers[&root]
+                    .iter()
+                    .find(|(path, _)| path == &ignore)
+                    .expect("root layer")
+                    .1,
+            )
+        };
+        fs::write(&ignore, "one.rs\n").expect("ignore file");
+        let (_, first) = captured_against(&root, &published, &LastCapture::default());
+        let (_, second) = captured_against(&root, &published, &first);
+        assert!(Arc::ptr_eq(&layer(&first), &layer(&second)));
+        fs::write(&ignore, "two.rs\n").expect("same-length edit");
+        let (_, changed) = captured_against(&root, &published, &second);
+        assert!(!Arc::ptr_eq(&layer(&second), &layer(&changed)));
+    }
+
+    #[test]
+    fn visible_walk_rejects_an_ignore_edit_since_discovery() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        let path = root.join("notes.dat");
+        fs::write(&path, "notes").expect("visible file");
+        let policy = || {
+            WorkspaceSourcePolicy::build(
+                root,
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &TextFileInclusion::default(),
+            )
+            .expect("policy")
+        };
+        let first = policy();
+        let notes = ProjectPath::new("notes.dat").expect("path");
+        assert!(
+            first
+                .visible_file_states_cancellable(&|| false)
+                .expect("unchanged")
+                .get(&notes)
+                .is_some()
+        );
+        let edited = std::sync::atomic::AtomicBool::new(false);
+        let walked = first.visible_paths_cancellable(&|| {
+            if !edited.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                fs::write(root.join(".gitignore"), "notes.dat\n").expect("new rules");
+            }
+            false
+        });
+        assert_eq!(
+            walked.expect_err("rules changed during walk").slug(),
+            errors::index::workspace_changed_during_capture::SLUG
+        );
+        assert_eq!(
+            first
+                .visible_file_states_cancellable(&|| false)
+                .expect_err("stale policy")
+                .slug(),
+            errors::index::workspace_changed_during_capture::SLUG
+        );
+        assert!(
+            policy()
+                .visible_file_states_cancellable(&|| false)
+                .expect("fresh policy")
+                .get(&notes)
+                .is_none()
+        );
+    }
+
+    #[test]
     fn test_source_policy_compares_ignore_inputs_and_preserves_cancellation() {
         let directory = tempfile::tempdir().expect("workspace");
         let root = directory.path();
@@ -14971,7 +15331,7 @@ mod tests {
             assert!(dependency.add(&path).is_none());
             let dependency = dependency.build().expect("dependency matcher");
             let (captured, bytes) =
-                compiled_gitignore(&path, &root, WorkspaceIndexLimits::default(), false)
+                compiled_gitignore(&path, &root, WorkspaceIndexLimits::default(), false, None)
                     .expect("captured matcher");
             assert_eq!(&*bytes, text.as_bytes());
             assert!(
@@ -20579,11 +20939,13 @@ mod tests {
         let text_inclusion = TextFileInclusion::default();
         let language = WorkspaceLanguagePolicy::build(root, &languages, &text_inclusion)
             .expect("language policy");
-        let paths = discover_cancellable(
+        let paths = discover_counted(
             root,
             WorkspaceIndexLimits::default(),
             &SourceVisibility::default(),
-            &language,
+            &Arc::new(language),
+            &WorkspacePathRules::default(),
+            &PreparationProgress::default(),
             &|| false,
         )
         .expect("discover fixture paths");

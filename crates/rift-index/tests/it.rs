@@ -35,3 +35,64 @@ mod rust_static;
 mod toasty_sqlite_compatibility;
 mod trigram_index;
 mod whitespace_sources;
+
+#[test]
+fn discovery_builds_matchers_once_per_configuration() -> Result<(), Box<dyn std::error::Error>> {
+    use rift_analysis::PathMatcher;
+    use rift_core::{LanguageFileSelections, ProjectPath, SourceVisibility, TextFileInclusion};
+    use rift_index::{
+        LastCapture, WorkspaceIndexLimits, capture_visible_keys_with_languages_cancellable,
+    };
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let ignore = root.join(".gitignore");
+    std::fs::write(&ignore, "one.rs\n")?;
+    let limits = WorkspaceIndexLimits::default();
+    let visibility = SourceVisibility::default();
+    let text = TextFileInclusion::default();
+    let languages = LanguageFileSelections::default();
+    let published = rift_index::WorkspaceIndexPreparation::new(root, limits, &text, &languages)?
+        .empty_snapshot()?;
+    let capture = |visibility: &SourceVisibility, last: &LastCapture| {
+        capture_visible_keys_with_languages_cancellable(
+            root,
+            limits,
+            visibility,
+            (&text, &languages),
+            (&published, last),
+            &|| false,
+        )
+    };
+    let before = PathMatcher::builds();
+    let (_, _, first) = capture(&visibility, &LastCapture::default())?;
+    let built = PathMatcher::builds();
+    assert!(built > before);
+
+    // A selected-path recapture would miss these new files.
+    std::fs::write(root.join("one.rs"), "pub fn one() {}\n")?;
+    std::fs::write(root.join("two.rs"), "pub fn two() {}\n")?;
+    let one = ProjectPath::new("one.rs")?;
+    let two = ProjectPath::new("two.rs")?;
+    let (found, _, second) = capture(&visibility, &first)?;
+    assert!(found.get(&two).is_some());
+    assert!(found.get(&one).is_none());
+    assert_eq!(PathMatcher::builds(), built);
+
+    let (fresh, _, _) = capture(&visibility, &LastCapture::default())?;
+    assert!(fresh.get(&two).is_some());
+    assert_eq!(PathMatcher::builds(), built);
+
+    std::fs::write(&ignore, "two.rs\n")?;
+    let (found, _, third) = capture(&visibility, &second)?;
+    assert!(found.get(&one).is_some());
+    assert!(found.get(&two).is_none());
+    let rebuilt = PathMatcher::builds();
+    assert!(rebuilt > built);
+
+    let updated = visibility.with_force_include(vec!["two.rs".to_owned()]);
+    let (found, _, _) = capture(&updated, &third)?;
+    assert!(found.get(&two).is_some());
+    assert!(PathMatcher::builds() > rebuilt);
+    Ok(())
+}

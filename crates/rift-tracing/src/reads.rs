@@ -234,6 +234,7 @@ fn stored_record(row: &Row<'_>) -> rusqlite::Result<StoredLogRecord> {
     Ok(StoredLogRecord {
         identity: row.get(0)?,
         record: LogRecord {
+            workspace: None,
             recorded_at_ms: row.get(1)?,
             level: row.get(2)?,
             target: row.get(3)?,

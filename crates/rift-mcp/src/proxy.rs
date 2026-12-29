@@ -5072,6 +5072,7 @@ mod tests {
                 references: 20_001 - index,
             })
             .collect();
+        map.referenced_symbols = map.hubs.len();
         assert!(serde_json::to_vec(&map)?.len() > crate::transport::INBOUND_FRAME_BYTES_MAX);
         let expected = map.hubs.clone();
         assert!(published.map.set(map.into()).is_ok());

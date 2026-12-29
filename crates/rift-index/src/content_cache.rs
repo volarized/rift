@@ -73,6 +73,7 @@ struct BuildPathRequests {
 /// file-count and aggregate-byte limits.
 #[derive(Debug, Clone)]
 pub struct WorkspaceContentCache {
+    pub(crate) path_rules: Arc<crate::WorkspacePathRules>,
     state: Arc<RwLock<ContentCacheState>>,
     workers: Option<Arc<rayon::ThreadPool>>,
     pub(crate) memory_limit: Option<u64>,
@@ -110,6 +111,7 @@ impl Default for WorkspaceContentCache {
             })
             .map(Arc::new);
         Self {
+            path_rules: Arc::default(),
             state: Arc::new(RwLock::new(ContentCacheState::default())),
             workers: None,
             memory_limit: None,
@@ -139,6 +141,19 @@ struct AttachedRepository {
 }
 
 impl WorkspaceContentCache {
+    /// Path matchers shared with the workspace configuration that owns this cache.
+    #[must_use]
+    pub fn path_rules(&self) -> &crate::WorkspacePathRules {
+        &self.path_rules
+    }
+
+    /// Shares the accepted configuration's matchers with each build of this workspace.
+    #[must_use]
+    pub fn with_path_rules(mut self, rules: Arc<crate::WorkspacePathRules>) -> Self {
+        self.path_rules = rules;
+        self
+    }
+
     /// Shares the server pool with work scheduled after publication.
     #[must_use]
     pub fn with_workers(
