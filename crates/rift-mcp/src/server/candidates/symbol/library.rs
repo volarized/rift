@@ -172,7 +172,7 @@ impl RiftMcp {
             .published_workspace(
                 super::super::wire::ErrorPhase::Read,
                 deadline,
-                crate::server::StoreRead::Unread,
+                crate::server::StoreRead::Code,
             )
             .await?;
         let reads = std::sync::Arc::clone(&resolved.published.reads);
@@ -214,7 +214,7 @@ impl RiftMcp {
             .published_workspace(
                 super::super::wire::ErrorPhase::Read,
                 deadline,
-                crate::server::StoreRead::Unread,
+                crate::server::StoreRead::Code,
             )
             .await
             .ok()?;

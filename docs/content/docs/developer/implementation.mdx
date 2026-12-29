@@ -703,17 +703,24 @@ no read. An edit to a toolchain or version pin file always starts one, because t
 managers a probe runs under read the whole file. While the context is pending, an edit to any of
 its inputs starts a new read.
 
-Rift waits for the current index when files or installed packages change. If the request
-deadline expires, Rift refuses the read with the indexing progress. If a rebuild fails, Rift
-reports the cause immediately for reads of the working tree, including folders without Git.
+When files or installed packages change, Rift waits up to `server.timeouts.index` for the
+current index. At that limit, Rift refuses the read with the indexing progress. If a
+rebuild fails, Rift reports the cause immediately for reads of the working tree, including
+folders without Git. When only `[documentation] exclude` changes, code reads can use the
+current symbols and edges while Rift collects the selected pages.
 
-Reads that need package facts and the `rift://map` resource wait for the dependency context
-until the same request deadline. These reads include searches outside `local`, outgoing walks,
-symbols outside the project, edges that reach a package, flows and graph queries.
-A read of a symbol the project declares can answer while the reader runs.
+Once the index is ready, the tool gets its full time. Reads that need package facts spend
+part of that time waiting for the dependency context. These include searches that can
+reach the global index, outgoing walks, symbols outside the project, edges that reach a
+package, flows, graph queries and `rift://map`. If another index arrives during the wait,
+Rift checks it and continues with the time left. The map uses `server.timeouts.map` for
+the wait and the rest of the answer together.
 
-- At the deadline, Rift refuses the read with the elapsed wait and the status of package
-  discovery and version commands. Retry after the commands finish.
+A project symbol can answer while the reader runs. With `[global] enabled = false`,
+a symbol search with `scope: "all"` and no traversal can also answer then.
+
+- If the context is still pending at the tool deadline, Rift reports the time limit and
+  the version commands still running. Retry after the commands finish.
 - If the context reader fails, Rift refuses the read immediately with the cause. Fix the
   reported problem and update the affected dependency file to start another read.
 

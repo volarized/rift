@@ -74,18 +74,15 @@ fn has_project_edge(
 /// What `query` reads beside the published tree. A query whose searches all match a
 /// `pattern` reads file text alone.
 fn store_read(query: &GraphQuery) -> StoreRead {
-    let searches = query.retrieval_requests();
     if query.history_selection().is_some() {
         StoreRead::History
-    } else if searches.is_empty() {
-        StoreRead::Unread
-    } else if searches
-        .iter()
-        .all(|search| search.request.pattern.is_some())
-    {
-        StoreRead::Text
     } else {
-        StoreRead::Rows
+        StoreRead::searches(
+            query
+                .retrieval_requests()
+                .iter()
+                .map(|search| &search.request),
+        )
     }
 }
 
@@ -99,6 +96,36 @@ struct ReleasedCandidates {
     >,
     /// The refusal of a query no address of which resolves.
     refusal: Option<ToolFailure>,
+}
+
+impl ReleasedCandidates {
+    /// A failed probe leaves no release entry. Keep its cause ahead of a
+    /// missing package when no project edge or other release answers.
+    fn note_missing_release(
+        &mut self,
+        address: &rift_protocol::identity::SymbolAddress,
+        dependencies: &rift_dependency::DependencyContext,
+        inferred: Option<&rift_server::DependencyHolders>,
+        unplaced: Option<&str>,
+    ) {
+        if let Some(holders) = inferred {
+            for owner in holders.owners.iter().chain(holders.fallback.as_ref()) {
+                if let Err(error) = rift_server::require_runtime_version(dependencies, owner) {
+                    self.refusal = Some(read_failure(error));
+                    return;
+                }
+            }
+        }
+        if let Some(manager) = unplaced
+            && self.refusal.is_none()
+        {
+            rift_tracing::info!(
+                component = "search",
+                "no locked package is known to hold a searched symbol"
+            );
+            self.refusal = Some(unplaced_address(address, manager));
+        }
+    }
 }
 
 impl RiftMcp {
@@ -225,15 +252,8 @@ impl RiftMcp {
                     Err(error) => return Err(error),
                 }
             }
-            if let Some(manager) = unplaced
-                && answer.refusal.is_none()
-            {
-                rift_tracing::info!(
-                    component = "search",
-                    "no locked package is known to hold a searched symbol"
-                );
-                answer.refusal = Some(unplaced_address(&address, manager));
-            }
+            let inferred = (named.is_none() && !used && owners.is_empty()).then_some(&holders);
+            answer.note_missing_release(&address, dependencies, inferred, unplaced);
             answer.owners.insert(address, owners);
         }
         if !left_out.is_empty() {
@@ -769,9 +789,7 @@ impl RiftMcp {
         };
         if !retrieved.is_empty()
             && reads_current_tree
-            && !self
-                .searched_tree_matches(&resolved.published, deadline)
-                .await?
+            && !self.searched_tree_matches(resolved, deadline).await?
         {
             return Err(read_failure(refuse_moved_tree("search")));
         }
@@ -795,18 +813,18 @@ impl RiftMcp {
         }))
     }
 
-    /// Whether the tree still matches `published` once the searches of a query are done. A
+    /// Whether the tree still matches `resolved` once the searches of a query are done. A
     /// query whose time ends before that is known took too long: the same query would again.
     pub(super) async fn searched_tree_matches(
         &self,
-        published: &Arc<super::super::PublishedWorkspace>,
+        resolved: &super::super::ResolvedWorkspace,
         deadline: RequestDeadline,
     ) -> Result<bool, ToolFailure> {
         let late = || read_failure(deadline_failure(deadline.budget()));
         if deadline.is_spent() {
             return Err(late());
         }
-        let matches = Box::pin(self.engine_tree_matches(published));
+        let matches = Box::pin(self.engine_tree_matches(resolved));
         tokio::time::timeout_at(deadline.at(), matches)
             .await
             .map_err(|_elapsed| late())?

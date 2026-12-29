@@ -126,7 +126,7 @@ impl RiftMcp {
                 self.published_for_revisions(
                     wire::ErrorPhase::Read,
                     deadline,
-                    super::StoreRead::Unread,
+                    super::StoreRead::Code,
                 )
                 .await,
             )
@@ -276,7 +276,7 @@ impl RiftMcp {
             .published_for_revisions(
                 wire::ErrorPhase::Read,
                 deadline,
-                crate::server::StoreRead::Unread,
+                crate::server::StoreRead::Code,
             )
             .await
             .map_err(ErrorData::from)?;

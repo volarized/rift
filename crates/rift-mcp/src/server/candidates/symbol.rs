@@ -107,13 +107,7 @@ impl RiftMcp {
                     .published_workspace(
                         super::wire::ErrorPhase::Read,
                         deadline,
-                        if params.include.contains(
-                            &rift_protocol::symbol_read::SymbolSourceInclude::Documentation,
-                        ) {
-                            crate::server::StoreRead::Unread
-                        } else {
-                            crate::server::StoreRead::Code
-                        },
+                        crate::server::StoreRead::symbols(&params),
                     )
                     .await?;
                 if let Some(held) = self

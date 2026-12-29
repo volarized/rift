@@ -86,7 +86,8 @@ fn unfinished_read(
     deadline: RequestDeadline,
 ) -> RiftError {
     if deadline.is_spent() {
-        let _ = REQUEST_TIME.try_with(|time| time.unfinished.set(Some(step.to_owned())));
+        let _ = REQUEST_TIME
+            .try_with(|time| time.unfinished.set(Some(Unfinished::Step(step.to_owned()))));
     }
     errors::server::read_unavailable()
         .operation(operation)
@@ -378,6 +379,11 @@ struct RevisionRead {
 /// The publication and capture of one current-tree request.
 #[derive(Clone)]
 struct ResolvedWorkspace {
+    /// The exact documentation-only edit accepted at the read gate. A later
+    /// comparison must still reject any further configuration or source edit.
+    documentation_edit: Option<Arc<ConfigurationFileState>>,
+    /// Stores to revalidate if another index lands while the context is pending.
+    read: StoreRead,
     published: Arc<PublishedWorkspace>,
     /// Why a Git workspace cannot serve this publication as its current tree. A read that
     /// uses the current tree raises it; a read of committed revisions alone does not.
@@ -450,6 +456,8 @@ impl ResolvedWorkspace {
         Self {
             published,
             current_tree_refusal: None,
+            read: StoreRead::Unread,
+            documentation_edit: None,
             capture_elapsed,
             installation: Arc::default(),
             python_files: Arc::default(),
@@ -890,6 +898,53 @@ enum StoreRead {
     History,
 }
 
+impl StoreRead {
+    fn symbols(request: &rift_protocol::mcp_symbol::SymbolsRequest) -> Self {
+        if request
+            .include
+            .contains(&rift_protocol::symbol_read::SymbolSourceInclude::Documentation)
+        {
+            Self::Unread
+        } else {
+            Self::Code
+        }
+    }
+
+    fn code_only(self) -> bool {
+        matches!(self, Self::Code | Self::CodeRows | Self::CodeText)
+    }
+
+    fn stores(self) -> Self {
+        match self {
+            Self::Code => Self::Unread,
+            Self::CodeRows => Self::Rows,
+            Self::CodeText => Self::Text,
+            other => other,
+        }
+    }
+
+    /// A graph without retrieval reads only code. Otherwise every search
+    /// must select symbols to be independent of documentation collection.
+    fn searches<'a>(requests: impl IntoIterator<Item = &'a SearchParams>) -> Self {
+        let mut requests = requests.into_iter().peekable();
+        if requests.peek().is_none() {
+            return Self::Code;
+        }
+        let mut symbols = true;
+        let mut patterns = true;
+        for request in requests {
+            symbols &= request.target == rift_protocol::read::SearchParamsTarget::Symbol;
+            patterns &= request.pattern.is_some();
+        }
+        match (symbols, patterns) {
+            (true, true) => Self::CodeText,
+            (true, false) => Self::CodeRows,
+            (false, true) => Self::Text,
+            (false, false) => Self::Rows,
+        }
+    }
+}
+
 /// What the search store answered for both query phases of one request.
 #[derive(Debug)]
 struct PhasedRanking {
@@ -1124,6 +1179,8 @@ struct AnswerReads {
     /// Whether a language engine was asked. It reads the files of the tree, which can move
     /// away from the publication.
     asked_engine: std::sync::atomic::AtomicBool,
+    /// A context wait saw a new tree. Recompute any edges already read.
+    replaced: std::sync::atomic::AtomicBool,
 }
 
 /// The time for a complete answer once all its indexes are ready.
@@ -1143,14 +1200,22 @@ impl ToolTime {
             .try_with(|time| time.unfinished.take())
             .ok()
             .flatten();
-        let step = step.as_deref().unwrap_or(self.name);
+        let limit = format!(
+            "{}ms (`server.timeouts.{}`)",
+            self.budget.as_millis(),
+            self.name
+        );
+        let detail = match step {
+            Some(Unfinished::Dependencies(reads)) => format!(
+                "Rift is still reading the dependency context after {limit}. {} Retry when package discovery finishes.",
+                reads.version_command_status()
+            ),
+            Some(Unfinished::Step(step)) => format!("{step} did not finish within {limit}"),
+            None => format!("{} did not finish within {limit}", self.name),
+        };
         errors::server::read_unavailable()
             .operation(self.name)
-            .detail(format!(
-                "{step} did not finish within {}ms (`server.timeouts.{}`)",
-                self.budget.as_millis(),
-                self.name
-            ))
+            .detail(detail)
             .error()
     }
 
@@ -1178,6 +1243,12 @@ impl ToolTime {
     }
 }
 
+enum Unfinished {
+    Step(String),
+    /// Look up the active commands when the timer expires.
+    Dependencies(Arc<rift_server::ReadService>),
+}
+
 /// A request waits for the index from arrival. One tool deadline then covers
 /// all retries, list entries and graph searches.
 struct RequestTime {
@@ -1186,7 +1257,7 @@ struct RequestTime {
     opening: std::cell::Cell<Option<PathBuf>>,
     tool: ToolTime,
     ready: tokio::sync::watch::Sender<Option<RequestDeadline>>,
-    unfinished: std::cell::Cell<Option<String>>,
+    unfinished: std::cell::Cell<Option<Unfinished>>,
     #[cfg(test)]
     workers: Option<WorkerLanes>,
     #[cfg(test)]
@@ -2362,29 +2433,30 @@ impl RiftMcp {
             .and_then(|(commit, context)| Ok((params.request(commit)?, context)))
         {
             Ok((request, context)) => {
-                // The symbol read and the placing of its edges share one readiness budget and
-                // one publication. Neither asks a language engine, so the tree is not compared
-                // again after them.
-                self.under_one_deadline(Box::pin(async {
-                    match Box::pin(self.read_symbols_with_libraries(request.clone())).await {
-                        Ok(Json(mut answer)) => {
-                            answer.context = Some(context);
-                            let mut result =
-                                rift_protocol::mcp_symbol::SymbolsResult::present(answer, &params);
-                            let attached = self
-                                .attach_source_edges(&mut result, &params, &request)
-                                .await;
-                            attached.map(|()| Json(result))
+                // Reading the symbol and attaching its edges must use the same tree.
+                self.answered_from_one_tree("symbols", || {
+                    Box::pin(async {
+                        match Box::pin(self.read_symbols_with_libraries(request.clone())).await {
+                            Ok(Json(mut answer)) => {
+                                answer.context = Some(context.clone());
+                                let mut result = rift_protocol::mcp_symbol::SymbolsResult::present(
+                                    answer, &params,
+                                );
+                                let attached = self
+                                    .attach_source_edges(&mut result, &params, &request)
+                                    .await;
+                                attached.map(|()| Json(result))
+                            }
+                            Err(failure) => Err(candidates::naming_context(
+                                failure,
+                                "symbols",
+                                &params.symbol,
+                                params.source.as_ref(),
+                                &context,
+                            )),
                         }
-                        Err(failure) => Err(candidates::naming_context(
-                            failure,
-                            "symbols",
-                            &params.symbol,
-                            params.source.as_ref(),
-                            &context,
-                        )),
-                    }
-                }))
+                    })
+                })
                 .await
             }
             Err(error) => Err(candidates::read_failure(error)),
@@ -3409,8 +3481,9 @@ impl RiftMcp {
             .await?;
         // Engine startup can still be in progress when the outer request timer fires.
         let _ = REQUEST_TIME.try_with(|time| {
-            time.unfinished
-                .set(Some("the language engine read".to_owned()));
+            time.unfinished.set(Some(Unfinished::Step(
+                "the language engine read".to_owned(),
+            )));
         });
         let references = Box::pin(resolve_engine_references(
             &resolved.published.reads,
@@ -3424,7 +3497,7 @@ impl RiftMcp {
         }
         let references =
             references.map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
-        if self.engine_tree_matches(&resolved.published).await? {
+        if self.engine_tree_matches(resolved).await? {
             Ok(Some(references))
         } else {
             Ok(None)
@@ -3505,18 +3578,16 @@ impl RiftMcp {
     }
 
     /// Whether the captured source and configuration still match the publication.
-    async fn engine_tree_matches(
-        &self,
-        published: &Arc<PublishedWorkspace>,
-    ) -> Result<bool, ToolFailure> {
-        self.tree_matches(published)
+    async fn engine_tree_matches(&self, resolved: &ResolvedWorkspace) -> Result<bool, ToolFailure> {
+        self.tree_matches(resolved)
             .await
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))
     }
 
     /// [`Self::engine_tree_matches`], with the error of a comparison that failed. A tree whose
     /// files move under the comparison does not match.
-    async fn tree_matches(&self, published: &Arc<PublishedWorkspace>) -> Result<bool, RiftError> {
+    async fn tree_matches(&self, resolved: &ResolvedWorkspace) -> Result<bool, RiftError> {
+        let published = &resolved.published;
         let captured = self.compare_tree(published).await;
         if captured.as_ref().is_err_and(files_moved) {
             return Ok(false);
@@ -3528,8 +3599,14 @@ impl RiftMcp {
         // The answer already names the files left out of this publication. A later
         // write to one of them changes none of the files the answer read.
         Ok(captured.is_some_and(|(tree, configuration)| {
-            configuration == published.configuration.file_state
+            let edit = resolved.documentation_edit.as_deref();
+            &configuration == edit.unwrap_or(&published.configuration.file_state)
                 && tree.changes().iter().all(|(path, change)| {
+                    if edit.is_some()
+                        && path.as_str() == rift_core::constants::WORKSPACE_CONFIGURATION_FILE
+                    {
+                        return true;
+                    }
                     change != PathChange::Removed
                         && matches!(
                             published.reads.file_warning(path),
@@ -3543,11 +3620,11 @@ impl RiftMcp {
     /// `operation`: a comparison of a large tree can outlast the request.
     async fn engine_tree_matches_by(
         &self,
-        published: &Arc<PublishedWorkspace>,
+        resolved: &ResolvedWorkspace,
         deadline: RequestDeadline,
         operation: &str,
     ) -> Result<bool, ToolFailure> {
-        let matches = Box::pin(self.engine_tree_matches(published));
+        let matches = Box::pin(self.engine_tree_matches(resolved));
         tokio::time::timeout_at(deadline.at(), matches)
             .await
             .unwrap_or_else(|_elapsed| {
@@ -3976,7 +4053,10 @@ impl RiftMcp {
             .published_workspace(
                 wire::ErrorPhase::Read,
                 deadline,
-                crate::server::StoreRead::Unread,
+                match documentation {
+                    rift_index::SnapshotDocumentation::LeftOut => StoreRead::Code,
+                    rift_index::SnapshotDocumentation::Collected => StoreRead::Unread,
+                },
             )
             .await?;
         self.source_state_read(&resolved, (files, documentation), operation)
@@ -4003,7 +4083,7 @@ impl RiftMcp {
     {
         let deadline = self.request_deadline().await;
         let resolved = self
-            .published_workspace(wire::ErrorPhase::Read, deadline, StoreRead::Unread)
+            .published_workspace(wire::ErrorPhase::Read, deadline, StoreRead::Code)
             .await?;
         let documentation = rift_index::SnapshotDocumentation::LeftOut;
         self.source_state_read(&resolved, (selection, documentation), operation)
@@ -4285,22 +4365,14 @@ impl RiftMcp {
         params: &SearchParams,
         deadline: RequestDeadline,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
-        let symbols = params.target == rift_protocol::read::SearchParamsTarget::Symbol;
-        let read = match (symbols, params.pattern.is_some()) {
-            (true, true) => StoreRead::CodeText,
-            (true, false) => StoreRead::CodeRows,
-            (false, true) => StoreRead::Text,
-            (false, false) => StoreRead::Rows,
-        };
+        let read = StoreRead::searches(std::iter::once(params));
         let resolved = self
             .published_workspace(wire::ErrorPhase::Read, deadline, read)
             .await?;
         self.with_search_context(resolved, params, deadline).await
     }
 
-    /// `resolved` as one search attempt reads it. A search of another scope than `local`,
-    /// and an outgoing walk of any scope, answers from the dependency context: the first
-    /// resolve and every retry share the request deadline.
+    /// Only outgoing walks and searches that can reach packages need the context.
     async fn with_search_context(
         &self,
         resolved: ResolvedWorkspace,
@@ -4311,14 +4383,24 @@ impl RiftMcp {
             .traversal
             .as_ref()
             .is_some_and(|traversal| traversal.direction == TraversalDirection::Out);
-        if params.scope != SearchScope::Local || outgoing {
+        let packages = !params.scope.is_project()
+            && (params.pattern.is_some()
+                || (params.target != rift_protocol::read::SearchParamsTarget::File
+                    && params.query.is_some()))
+            && resolved
+                .published
+                .configuration
+                .global_configuration()
+                .enabled;
+        if packages || outgoing {
             self.with_known_dependency_context(resolved, deadline).await
         } else {
             Ok(resolved)
         }
     }
 
-    /// Waits for the package facts of the index this request validated.
+    /// The tool clock keeps running while the reader works, including when
+    /// the request has to validate a replacement publication.
     async fn with_known_dependency_context(
         &self,
         mut resolved: ResolvedWorkspace,
@@ -4333,7 +4415,8 @@ impl RiftMcp {
                 .tool_failure(wire::ErrorPhase::Read)
         };
         loop {
-            match resolved.published.reads.dependency_context_state() {
+            let reads = &resolved.published.reads;
+            match reads.dependency_context_state() {
                 DependencyContextState::Known => return Ok(resolved),
                 DependencyContextState::Failed(reason) => {
                     return Err(unavailable(format!(
@@ -4342,32 +4425,56 @@ impl RiftMcp {
                 }
                 DependencyContextState::Pending => {}
             }
-            let changed = self.validation.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            let current = Arc::clone(&read_published(&self.published).await.current);
-            if !std::ptr::eq(
-                current.reads.workspace_index(),
-                resolved.published.reads.workspace_index(),
-            ) || current.configuration.file_state != resolved.published.configuration.file_state
-            {
-                return Err(unavailable("The workspace changed while Rift read the dependency context. Retry the request.".to_owned()));
+            let _ = REQUEST_TIME.try_with(|time| {
+                time.unfinished
+                    .set(Some(Unfinished::Dependencies(Arc::clone(reads))));
+            });
+            let next = tokio::time::timeout_at(deadline.at(), async {
+                loop {
+                    let changed = self.validation.changed.notified();
+                    tokio::pin!(changed);
+                    changed.as_mut().enable();
+                    let current = Arc::clone(&read_published(&self.published).await.current);
+                    if !Arc::ptr_eq(&current, &resolved.published) {
+                        return current;
+                    }
+                    changed.await;
+                }
+            })
+            .await;
+            if !deadline.is_spent() {
+                let _ = REQUEST_TIME.try_with(|time| time.unfinished.take());
             }
-            if current.reads.dependency_context_state() != DependencyContextState::Pending {
+            let current = next.map_err(|_| unavailable(format!(
+                "Rift is still reading the dependency context after {}ms. {} Retry when package discovery finishes.",
+                deadline.waited().as_millis(), reads.version_command_status()
+            )))?;
+            if std::ptr::eq(current.reads.workspace_index(), reads.workspace_index())
+                && current.configuration.file_state == resolved.published.configuration.file_state
+            {
                 resolved.published = current;
-                continue;
-            }
-            if tokio::time::timeout_at(deadline.at(), changed)
-                .await
-                .is_err()
-            {
-                let status = current.reads.version_command_status();
-                return Err(unavailable(format!(
-                    "Rift is still reading the dependency context after {}ms. {status} Retry when package discovery finishes.",
-                    deadline.waited().as_millis()
-                )));
+            } else {
+                // A shared answer may already contain edges from the previous tree.
+                let _ =
+                    ANSWER_READS.try_with(|answer| answer.replaced.store(true, Ordering::Relaxed));
+                resolved = self
+                    .current_workspace(wire::ErrorPhase::Read, deadline, resolved.read)
+                    .await?;
             }
         }
+    }
+
+    async fn current_workspace(
+        &self,
+        phase: wire::ErrorPhase,
+        deadline: RequestDeadline,
+        read: StoreRead,
+    ) -> Result<ResolvedWorkspace, ToolFailure> {
+        let resolved = Box::pin(self.published_for_revisions(phase, deadline, read)).await?;
+        if let Some(refusal) = &resolved.current_tree_refusal {
+            return refusal.as_ref().mcp().tool_failure(phase).fail();
+        }
+        Ok(resolved)
     }
 
     /// Returns one atomically published index and configuration policy.
@@ -4383,17 +4490,13 @@ impl RiftMcp {
         deadline: RequestDeadline,
         read: StoreRead,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
-        let shares = matches!(read, StoreRead::Unread | StoreRead::Code);
+        let shares = read.stores() == StoreRead::Unread;
         if shares
             && let Ok(Some(held)) = ANSWER_READS.try_with(|reads| reads.publication.get().cloned())
         {
             return Ok(held);
         }
-        // The reconciliation future is large; boxing it keeps every caller's future small.
-        let resolved = Box::pin(self.published_for_revisions(phase, deadline, read)).await?;
-        if let Some(refusal) = &resolved.current_tree_refusal {
-            return refusal.as_ref().mcp().tool_failure(phase).fail();
-        }
+        let resolved = self.current_workspace(phase, deadline, read).await?;
         if shares
             && let Ok(held) = ANSWER_READS
                 .try_with(|reads| reads.publication.get_or_init(|| resolved.clone()).clone())
@@ -4415,12 +4518,6 @@ impl RiftMcp {
         progress_of_read: &mut ReadProgress,
         read: StoreRead,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
-        let (read, code_only) = match read {
-            StoreRead::Code => (StoreRead::Unread, true),
-            StoreRead::CodeRows => (StoreRead::Rows, true),
-            StoreRead::CodeText => (StoreRead::Text, true),
-            read => (read, false),
-        };
         let progress = (read == StoreRead::History)
             .then(|| self.history.as_ref().map(|lane| lane.stored().progress()))
             .flatten();
@@ -4428,7 +4525,7 @@ impl RiftMcp {
         let _awaited = (read == StoreRead::History)
             .then(|| self.history.as_ref().map(HistoryLane::awaited))
             .flatten();
-        let compared_later = compared_later(read);
+        let compared_later = compared_later(read.stores());
         let mut matched: Option<MatchedTree> = None;
         loop {
             let history_changed = progress.as_ref().map(|progress| progress.changed());
@@ -4440,12 +4537,12 @@ impl RiftMcp {
                 let resolved = match self.unmoved_since(matched.as_ref()).await {
                     Some(resolved) => resolved,
                     None => {
-                        self.reconcile_workspace(phase, progress_of_read, read, code_only)
+                        self.reconcile_workspace(phase, progress_of_read, read)
                             .await?
                     }
                 };
                 if resolved.published.preparation.is_none() {
-                    if self.stores_ready(&resolved.published, read).await {
+                    if self.stores_ready(&resolved.published, read.stores()).await {
                         return Ok(resolved);
                     }
                     progress_of_read.waiting_for_rows = compared_later;
@@ -4577,7 +4674,8 @@ impl RiftMcp {
         deadline: RequestDeadline,
         read: StoreRead,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
-        let resolved = self.wait_for_publication(phase, deadline, read).await?;
+        let mut resolved = self.wait_for_publication(phase, deadline, read).await?;
+        resolved.read = read;
         let _ = REQUEST_TIME.try_with(RequestTime::start_tool);
         Ok(resolved)
     }
@@ -4774,7 +4872,11 @@ impl RiftMcp {
         loop {
             let attempt = ANSWER_READS.scope(AnswerReads::default(), async {
                 let answered = answer().await;
-                let stands = self.engines_saw_publication(operation, deadline).await;
+                let stands = if ANSWER_READS.with(|reads| reads.replaced.load(Ordering::Relaxed)) {
+                    Ok(false)
+                } else {
+                    self.engines_saw_publication(operation, deadline).await
+                };
                 (answered, stands)
             });
             let (answered, stands) = LIST_DEADLINE.scope(deadline, attempt).await;
@@ -4807,7 +4909,7 @@ impl RiftMcp {
         let Ok(Some(asked)) = asked else {
             return Ok(true);
         };
-        self.engine_tree_matches_by(&asked.published, deadline, operation)
+        self.engine_tree_matches_by(&asked, deadline, operation)
             .await
     }
 
@@ -4863,7 +4965,6 @@ impl RiftMcp {
         phase: wire::ErrorPhase,
         progress_of_read: &mut ReadProgress,
         read: StoreRead,
-        code_only: bool,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
         let mut wait = ReadWait::Capture;
         let mut previous: Option<PreviousCapture> = None;
@@ -4913,7 +5014,7 @@ impl RiftMcp {
             let (requested_epoch, named) = self
                 .request_rebuild(&current, captured, phase, attempts)
                 .await?;
-            if code_only
+            if read.code_only()
                 && !configuration_matches
                 && current.preparation.is_none()
                 && capture
@@ -4926,10 +5027,12 @@ impl RiftMcp {
                     .only_documentation_changed(&current, &capture.configuration, phase)
                     .await?
             {
-                return Ok(ResolvedWorkspace::current(current, capture.capture_elapsed));
+                let mut resolved = ResolvedWorkspace::current(current, capture.capture_elapsed);
+                resolved.documentation_edit = Some(Arc::new(capture.configuration));
+                return Ok(resolved);
             }
             if named
-                && read == StoreRead::Unread
+                && read.stores() == StoreRead::Unread
                 && current.preparation.is_none()
                 && !progress_of_read.moving.is_empty()
             {
@@ -5590,7 +5693,28 @@ impl RiftMcp {
     /// The map describes the current tree, so in a Git workspace a recorded rebuild failure
     /// refuses it as it refuses every read of that tree. `output` names the representations
     /// the reader gets.
+    async fn read_map_at(
+        &self,
+        arrived: tokio::time::Instant,
+        uri: &str,
+        output: OutputPolicy,
+    ) -> Result<ReadResourceResult, ErrorData> {
+        self.timed_request(arrived, "map", self.map_answer(uri, output))
+            .await
+            .map_err(ErrorData::from)?
+    }
+
+    #[cfg(test)]
     async fn read_map(
+        &self,
+        uri: &str,
+        output: OutputPolicy,
+    ) -> Result<ReadResourceResult, ErrorData> {
+        self.read_map_at(tokio::time::Instant::now(), uri, output)
+            .await
+    }
+
+    async fn map_answer(
         &self,
         uri: &str,
         output: OutputPolicy,
@@ -6032,9 +6156,8 @@ impl ServerHandler for RiftMcp {
                         .map_err(ErrorData::from)?
                 } else if resource::is_map_uri(&request.uri) {
                     let output = OutputPolicy::requested(&context.extensions);
-                    self.timed_request(arrived, "map", self.read_map(&request.uri, output))
+                    self.read_map_at(arrived, &request.uri, output)
                         .await
-                        .map_err(ErrorData::from)?
                         .map(Into::into)
                 } else {
                     Err(ErrorData::invalid_params(
@@ -9192,9 +9315,17 @@ done
         let assembled = unsupervised_server(directory.path()).await?;
         let server = &assembled.server;
         let published = Arc::clone(&server.published.read().await.current);
-        assert!(server.engine_tree_matches(&published).await?);
+        assert!(
+            server
+                .engine_tree_matches(&resolved_tree(&published))
+                .await?
+        );
         fs::write(directory.path().join("lib.rs"), "pub fn later() {}\n")?;
-        assert!(!server.engine_tree_matches(&published).await?);
+        assert!(
+            !server
+                .engine_tree_matches(&resolved_tree(&published))
+                .await?
+        );
         let resolved = super::ResolvedWorkspace::current(Arc::clone(&published), Duration::ZERO);
         let seed = captured_traversal_seed(&published.reads, "beacon")?;
         for contributions in [json!(["calls"]), json!(["implements"])] {
@@ -9220,9 +9351,17 @@ done
         let assembled = unsupervised_server(directory.path()).await?;
         let server = &assembled.server;
         let published = Arc::clone(&server.published.read().await.current);
-        assert!(server.engine_tree_matches(&published).await?);
+        assert!(
+            server
+                .engine_tree_matches(&resolved_tree(&published))
+                .await?
+        );
         super::hermetic_workspace(directory.path(), "[languages.rust]\nenabled = false\n")?;
-        assert!(!server.engine_tree_matches(&published).await?);
+        assert!(
+            !server
+                .engine_tree_matches(&resolved_tree(&published))
+                .await?
+        );
         server
             .validation
             .observe_paths([CoreProjectPath::new("lib.rs")?])?;
@@ -9232,9 +9371,17 @@ done
             RebuildOutcome::Published
         );
         let restored = Arc::clone(&server.published.read().await.current);
-        assert!(server.engine_tree_matches(&restored).await?);
+        assert!(
+            server
+                .engine_tree_matches(&resolved_tree(&restored))
+                .await?
+        );
         super::hermetic_workspace(directory.path(), "[languages.rust]\nenabled = false\n")?;
-        assert!(!server.engine_tree_matches(&restored).await?);
+        assert!(
+            !server
+                .engine_tree_matches(&resolved_tree(&restored))
+                .await?
+        );
         Ok(())
     }
 
@@ -11246,7 +11393,7 @@ done
             "{refused}"
         );
         assert!(
-            !server.tree_matches(&current).await?,
+            !server.tree_matches(&resolved_tree(&current)).await?,
             "an answer compared with that tree is read again"
         );
         Ok(())
@@ -11738,7 +11885,14 @@ done
     ) -> TestResult<(RiftMcp, std::sync::mpsc::Sender<()>)> {
         fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
         captured_rust_traversal_metadata(root)?;
-        super::hermetic_workspace(root, "[global]\nenabled = false\n")?;
+        fs::write(
+            root.join("rift.toml"),
+            concat!(
+                "[dependencies]\nresolution='auto'\n[global]\nenabled=false\n",
+                "[server]\nlimits.cpu=1\n[server.timeouts]\n",
+                "search='1500ms'\nsymbols='1500ms'\nmap='1500ms'\nflows='1500ms'\nedges='1500ms'\n",
+            ),
+        )?;
         fs::write(
             root.join("Cargo.lock"),
             "version = 4\n[[package]]\nname = 'demo'\nversion = '1.0.0'\nsource = 'registry+https://github.com/rust-lang/crates.io-index'\n",
@@ -11755,24 +11909,39 @@ done
         .await?;
         let (release, held) = std::sync::mpsc::channel::<()>();
         let held = std::sync::Mutex::new(held);
+        let (started, running) = tokio::sync::oneshot::channel();
+        let started = std::sync::Mutex::new(Some(started));
         let reader = crate::validation::workspace_context_reader();
         assembled.context.context_reader = Arc::new(move |folder, policy, snapshot, cancelled| {
-            // Returns when the test releases it or drops the sender.
-            let _released = held
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .recv();
-            reader(folder, policy, snapshot, cancelled)
+            reader(folder, policy, snapshot, &|| {
+                // The child has started. Keep its wait open until the test drops the sender.
+                if snapshot
+                    .version_command_status()
+                    .contains("rustc --version")
+                    && let Some(signal) = started
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                {
+                    let _ = signal.send(());
+                    let _ = held
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .recv();
+                }
+                cancelled()
+            })
         });
         crate::validation::prepare_initial_workspace(&assembled.context).await?;
         let server = assembled.supervised().await;
+        tokio::time::timeout(UNWAITED_READ_MAX, running).await??;
         Ok((server, release))
     }
 
-    async fn assert_demo_is_listed(server: &RiftMcp) -> TestResult {
-        let map = server.read_map("rift://map", OutputPolicy::All).await?;
+    fn assert_demo_is_listed(map: &rmcp::model::ReadResourceResult, revision: &str) -> TestResult {
         let body: serde_json::Value =
-            serde_json::from_str(&resource_json_text(&map, "rift://map")?)?;
+            serde_json::from_str(&resource_json_text(map, "rift://map")?)?;
+        assert_eq!(body["revision"], revision);
         assert!(
             body["packages"]
                 .as_array()
@@ -11782,22 +11951,113 @@ done
         Ok(())
     }
 
-    /// Only reads that need package facts spend the remaining deadline on the reader.
+    #[tokio::test]
+    async fn disabled_global_search_returns_beacon_during_a_version_command() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (server, release) = server_with_held_context(directory.path()).await?;
+        let search = || async {
+            let params = serde_json::from_value(json!({
+                "pattern": "beacon", "target": "symbol", "scope": "all"
+            }))?;
+            let answer = tokio::time::timeout(
+                Duration::from_secs(1),
+                server.answered_search(Parameters(params)),
+            )
+            .await
+            .map_err(|_| "a project search waited for rustc")??
+            .0;
+            assert!(answer.results.iter().any(|hit| matches!(
+            &hit.hit, rift_protocol::search::SearchHitTarget::Symbol { symbol } if symbol.name == "beacon"
+        )), "{answer:?}");
+            TestResult::Ok(())
+        };
+        search().await?;
+        drop(release);
+        tokio::time::timeout(UNWAITED_READ_MAX, server.known_dependency_context()).await?;
+        search().await
+    }
+
+    #[tokio::test]
+    async fn map_worker_shares_the_time_spent_waiting_for_packages() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (server, release) = server_with_held_context(directory.path()).await?;
+        let mut map = Box::pin(server.read_map("rift://map", OutputPolicy::All));
+        let started = tokio::time::Instant::now();
+        tokio::select! {
+            result = &mut map => return Err(format!("map finished during rustc: {result:?}").into()),
+            () = tokio::time::sleep(Duration::from_millis(900)) => {}
+        }
+        let _held = server.lanes.hold_tool_workers();
+        drop(release);
+        let publication = tokio::time::timeout_at(
+            started + Duration::from_millis(1500),
+            server.known_dependency_context(),
+        )
+        .await?;
+        assert_eq!(
+            publication.reads.dependency_context_state(),
+            rift_server::DependencyContextState::Known
+        );
+        let failure = tokio::time::timeout_at(started + Duration::from_secs(2), map)
+            .await
+            .map_err(|_| "the map worker outlived the map budget")?
+            .expect_err("the map worker is held");
+        assert!(started.elapsed() >= Duration::from_millis(1500));
+        assert!(failure.message.contains("server.timeouts.map"), "{failure}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn map_follows_a_publication_during_a_version_command() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (server, release) = server_with_held_context(directory.path()).await?;
+        let before = current_publication(&server).await;
+        let mut map = Box::pin(server.read_map("rift://map", OutputPolicy::All));
+        tokio::select! {
+            result = &mut map => return Err(format!("map finished during rustc: {result:?}").into()),
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        fs::write(directory.path().join("README.md"), "# Example\n")?;
+        search_symbols(&server, "beacon").await?;
+        let after = current_publication(&server).await;
+        assert!(!std::ptr::eq(
+            before.reads.workspace_index(),
+            after.reads.workspace_index()
+        ));
+        drop(release);
+        let result = tokio::time::timeout(Duration::from_millis(1500), map).await??;
+        assert_demo_is_listed(&result, after.reads.tree_revision())
+    }
+
+    async fn command_deadline<T, E: std::fmt::Display>(
+        operation: &str,
+        read: impl std::future::Future<Output = Result<T, E>>,
+    ) -> TestResult {
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(2), read)
+            .await
+            .map_err(|_| format!("{operation} exceeded its deadline"))?;
+        let elapsed = started.elapsed();
+        let Err(failure) = result else {
+            return Err(format!("{operation} needs package facts").into());
+        };
+        assert!(
+            (Duration::from_millis(1500)..Duration::from_secs(2)).contains(&elapsed),
+            "{operation}: {elapsed:?}"
+        );
+        let message = failure.to_string();
+        assert!(
+            message.contains("rustc --version")
+                && message.contains(&format!("server.timeouts.{operation}")),
+            "{message}"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn package_reads_and_map_wait_until_the_deadline_for_version_commands() -> TestResult {
         let directory = tempfile::tempdir()?;
         let (server, release) = server_with_held_context(directory.path()).await?;
-        let read = || async {
-            let params = serde_json::from_value(json!({
-                "pattern": "beacon", "target": "symbol", "scope": "all"
-            }))?;
-            let answer = server
-                .answered_search(Parameters(params))
-                .await
-                .map_err(rmcp::ErrorData::from)?
-                .0;
-            TestResult::Ok(answer)
-        };
         let seed = captured_traversal_seed(&current_publication(&server).await.reads, "beacon")?;
         let walk = || async {
             let params = serde_json::from_value(json!({"scope": "local", "traversal": {
@@ -11842,42 +12102,32 @@ done
         };
         symbols(&seed).await?;
         edges("in").await?;
-        let budget = Duration::from_millis(1500);
-        let started = tokio::time::Instant::now();
-        let deadline = super::RequestDeadline::starting(budget);
-        let (search, outgoing, flow, symbol, edge, map) =
-            Box::pin(super::LIST_DEADLINE.scope(deadline, async {
-                tokio::join!(
-                    read(),
-                    walk(),
-                    flows(),
-                    symbols("rift://symbol/rust/std/vec#Vec"),
-                    edges("out"),
-                    server.read_map("rift://map", OutputPolicy::All)
-                )
-            }))
-            .await;
-        let elapsed = started.elapsed();
+        let now = tokio::time::Instant::now;
+        Box::pin(async {
+            tokio::try_join!(
+                command_deadline("search", server.timed_request(now(), "search", walk())),
+                command_deadline("flows", server.timed_request(now(), "flows", flows())),
+                command_deadline(
+                    "symbols",
+                    server.timed_request(
+                        now(),
+                        "symbols",
+                        symbols("rift://symbol/rust/std/vec#Vec")
+                    )
+                ),
+                command_deadline("edges", server.timed_request(now(), "edges", edges("out"))),
+                command_deadline("map", server.read_map("rift://map", OutputPolicy::All))
+            )
+        })
+        .await?;
         drop(release);
-        assert!(elapsed >= budget, "elapsed={elapsed:?}, budget={budget:?}");
-        for failure in [
-            search.expect_err("search requires the dependency context"),
-            outgoing.expect_err("walk requires the dependency context"),
-            flow.expect_err("flow requires the dependency context"),
-            symbol.expect_err("library symbol requires the dependency context"),
-            edge.expect_err("outgoing edge requires the dependency context"),
-            map.expect_err("workspace map requires the dependency context")
-                .into(),
-        ] {
-            assert!(
-                failure.to_string().contains("version commands"),
-                "{failure}"
-            );
-        }
-        assert_demo_is_listed(&server).await?;
+        let map = server.read_map("rift://map", OutputPolicy::All).await?;
+        assert_demo_is_listed(
+            &map,
+            current_publication(&server).await.reads.tree_revision(),
+        )?;
         walk().await?;
         flows().await?;
-        read().await?;
         Ok(())
     }
 
@@ -11914,6 +12164,96 @@ done
         assembled.context.context_reader = reader;
         crate::validation::prepare_initial_workspace(&assembled.context).await?;
         Ok(assembled.supervised().await)
+    }
+
+    #[tokio::test]
+    async fn an_inferred_node_module_reports_its_failed_version_command() -> TestResult {
+        use rift_dependency::{DependencyContext, StandardLibrary, StandardLibraryAnswer};
+        let fixture =
+            super::global_api::GlobalFixture::start(super::global_api::SymbolFixture::Valid)
+                .await?;
+        let directory = tempfile::tempdir()?;
+        fs::write(
+            directory.path().join("index.js"),
+            "export function beacon() {}\n",
+        )?;
+        let server = package_server(
+            directory.path(),
+            &fixture.endpoint,
+            Arc::new(|_, _, _, _| {
+                let mut context = DependencyContext::default();
+                context.add_standard_libraries(StandardLibraryAnswer {
+                    failed_versions: vec![(
+                        StandardLibrary::Node,
+                        "node --version: toolchain missing".into(),
+                    )],
+                    ..Default::default()
+                });
+                Ok(context)
+            }),
+        )
+        .await?;
+        let result = server
+            .graph_query(rift_protocol::query::QueryParams {
+                query: "SELECT ?from { ?from :calls <rift://symbol/javascript/util#promisify> }"
+                    .to_owned(),
+                ..Default::default()
+            })
+            .await;
+        let Err(failure) = result else {
+            return Err("the inferred Node.js runtime needs its version".into());
+        };
+        let message = rmcp::ErrorData::from(failure).message;
+        for detail in ["node --version", "toolchain missing", "Fix the toolchain"] {
+            assert!(message.contains(detail), "{message}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn project_calls_answer_while_documentation_selection_is_pending() -> TestResult {
+        use rift_protocol::query::{QueryAnswer, QueryParams, QueryReadResult};
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::write(
+            root.join("service.py"),
+            "def serve(port: int) -> int:\n    return port\n",
+        )?;
+        fs::write(root.join("main.py"), main_module(1))?;
+        captured_python_traversal_metadata(root)?;
+        super::hermetic_workspace(root, "")?;
+        let assembled = unsupervised_server(root).await?;
+        let server = &assembled.server;
+        let reads = &server.known_dependency_context().await.reads;
+        let caller = captured_traversal_seed(reads, "caller")?;
+        let serve = captured_traversal_seed(reads, "serve")?;
+        let calls = || {
+            server.graph_query(QueryParams {
+                context: rift_protocol::identity::SymbolNamespace::Local,
+                query: "SELECT ?caller ?callee { ?caller :calls ?callee }".to_owned(),
+                ..Default::default()
+            })
+        };
+        for changed in [false, true] {
+            if changed {
+                super::hermetic_workspace(root, "[documentation]\nexclude = ['guide.md']\n")?;
+            }
+            let answer = tokio::time::timeout(Duration::from_secs(2), calls())
+                .await
+                .map_err(|_| "a local call waited for the documentation collection")?
+                .map_err(rmcp::ErrorData::from)?
+                .0;
+            let QueryReadResult::Results(rows) = answer.result else {
+                return Err("expected the local call".into());
+            };
+            let QueryAnswer::Bindings { bindings, .. } = rows.answer else {
+                return Err("expected call bindings".into());
+            };
+            assert_eq!(bindings.len(), 1);
+            let edge = serde_json::to_string(&bindings)?;
+            assert!(edge.contains(&caller) && edge.contains(&serve), "{edge}");
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -12789,9 +13129,9 @@ done
     async fn a_tree_that_moves_under_its_comparison_does_not_match() -> TestResult {
         let (_directory, server) = fixture().await?;
         let current = Arc::clone(&server.published.read().await.current);
-        assert!(server.tree_matches(&current).await?);
+        assert!(server.tree_matches(&resolved_tree(&current)).await?);
         server.force_capture(|_current| moving_files());
-        assert!(!server.tree_matches(&current).await?);
+        assert!(!server.tree_matches(&resolved_tree(&current)).await?);
         Ok(())
     }
 
@@ -13753,6 +14093,10 @@ done
             "{refused}"
         );
         Ok(())
+    }
+
+    fn resolved_tree(published: &Arc<PublishedWorkspace>) -> super::ResolvedWorkspace {
+        super::ResolvedWorkspace::current(Arc::clone(published), Duration::ZERO)
     }
 
     /// The publication `server` currently answers from.
@@ -15737,7 +16081,7 @@ done
         let published = current_publication(server).await;
         assert!(!server.lanes.gate.is_urgent());
 
-        assert!(server.tree_matches(&published).await?);
+        assert!(server.tree_matches(&resolved_tree(&published)).await?);
 
         assert!(urgent.load(Ordering::SeqCst));
         assert!(!server.lanes.gate.is_urgent());

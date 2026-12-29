@@ -708,13 +708,29 @@ fn check_rust_toolchain(root: &Path, inputs: &mut dyn ContextInputs) -> Result<(
     Ok(())
 }
 
+fn failed_version_command(command: &str, output: &CommandOutput) -> String {
+    let status = output.exit_code.map_or_else(
+        || "terminated without an exit code".to_owned(),
+        |code| format!("exit status {code}"),
+    );
+    let mut cause = format!("{command}: {status}");
+    for stream in [&output.stderr, &output.stdout] {
+        let line = first_line(stream.trim());
+        if !line.is_empty() {
+            cause.push_str(": ");
+            cause.push_str(line);
+        }
+    }
+    cause
+}
+
 fn probe_rustc(root: &Path, inputs: &mut dyn ContextInputs) -> Result<String, String> {
     let rustc = probe_command("rustc", &VERSION_ARGUMENTS, root.to_path_buf());
     let output = inputs
         .run(&rustc)
         .map_err(|failure| format!("rustc --version: {}", failure.reason))?;
     if output.exit_code != Some(0) {
-        return Err(format!("rustc --version: {}", first_line(&output.stderr)));
+        return Err(failed_version_command("rustc --version", &output));
     }
     rustc_version(&output.stdout).ok_or_else(|| {
         format!(
@@ -942,7 +958,7 @@ fn node_version(
 
 fn node_probe_version(output: &CommandOutput) -> Result<String, String> {
     if output.exit_code != Some(0) {
-        return Err(format!("node --version: {}", first_line(&output.stderr)));
+        return Err(failed_version_command("node --version", output));
     }
     match node_version_word(first_line(&output.stdout)) {
         Pin::Exact(version) => Ok(version),
@@ -1616,6 +1632,36 @@ mod tests {
     }
 
     #[test]
+    fn version_failures_report_exit_status_even_with_empty_stderr() {
+        for (library, command) in [
+            (StandardLibrary::Rust, "rustc --version"),
+            (StandardLibrary::Node, "node --version"),
+        ] {
+            for stdout in ["", "toolchain unavailable"] {
+                let mut inputs = RecordedInspector::default().with_command(
+                    command,
+                    Ok(super::CommandOutput {
+                        exit_code: Some(7),
+                        stdout: stdout.to_owned(),
+                        stderr: String::new(),
+                        stdout_truncated: false,
+                    }),
+                );
+                let result = answer(&[library], true, &mut inputs);
+                let [(failed, cause)] = result.failed_versions.as_slice() else {
+                    panic!("{result:?}")
+                };
+                assert_eq!(*failed, library);
+                assert!(
+                    cause.contains(command) && cause.contains("exit status 7"),
+                    "{cause}"
+                );
+                assert!(cause.contains(stdout), "{cause}");
+            }
+        }
+    }
+
+    #[test]
     fn failed_rust_version_reports_command_and_cause() {
         for (file, text) in [
             ("rust-toolchain.toml", "[toolchain]\nchannel = 'stable'\n"),
@@ -1632,7 +1678,7 @@ mod tests {
                 answer.failed_versions,
                 [(
                     StandardLibrary::Rust,
-                    "rustc --version: toolchain not installed".to_owned()
+                    "rustc --version: exit status 101: toolchain not installed".to_owned()
                 )]
             );
         }
@@ -2569,7 +2615,7 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
             answer_failed.failed_versions,
             [(
                 StandardLibrary::Node,
-                "node --version: node: bad option".to_owned()
+                "node --version: exit status 101: node: bad option".to_owned()
             )]
         );
 

@@ -997,7 +997,7 @@ mod captured_search_startup_tests {
         let merge = Box::pin(server.captured_query(&params, rows, Some(&compared)));
         let merged = LIST_DEADLINE.scope(spent, merge).await.map(drop);
         let matched = server
-            .searched_tree_matches(&compared.published, spent)
+            .searched_tree_matches(&compared, spent)
             .await
             .map(drop);
         for (step, outcome) in [("keep", kept), ("merge", merged), ("compare", matched)] {
