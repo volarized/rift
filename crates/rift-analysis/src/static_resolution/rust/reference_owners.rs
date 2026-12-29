@@ -6,7 +6,7 @@
 //! whose `self` is `&` and then `&mut` of it. Where a type and a reference to it both have a
 //! method of one name, the references in front of the type of the value decide.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use rift_syntax::{
     ByteRange, RustKeyword, RustSymbolKind, StaticBinding, StaticBindingKind, StaticCall,
@@ -19,7 +19,7 @@ use super::trait_scope::{Visible, settled};
 use super::value_types::Written;
 use super::{
     Around, DeclarationKey, Method, Namespaces, SelfKind, TableName, declaration_key, inner_value,
-    is_value_binding, receiver_form, record_declaration,
+    is_value_binding, receiver_form,
 };
 use crate::static_resolution::{Binding, File, Target, Work};
 
@@ -344,11 +344,11 @@ impl<'source> Namespaces<'source> {
             read.cloned_at.get_or_insert(at);
             return Some(Step::Next(receiver));
         }
-        let (callable, _) = self.call_in_crate(file, call, work)?;
+        let (callable, declared) = self.call_in_crate(file, call, work)?;
         if RustSymbolKind::Struct.matches(callable.symbol.kind) {
             return Some(Step::Settled);
         }
-        let (declaring, written) = self.declared_type(callable)?;
+        let (declaring, written) = self.written_return(declared, callable)?;
         let signature = declaring.text(ByteRange {
             start: callable.symbol.name_range?.end,
             end: written.start,
@@ -367,21 +367,17 @@ impl<'source> Namespaces<'source> {
     ) -> Option<Step> {
         let (receiver, member) = file.text(value)?.rsplit_once('.')?;
         let receiver = subrange(file, value, receiver)?;
-        let ReceiverOwner::Target(owner, _) = self.receiver_owner(file, receiver, work)? else {
+        let ReceiverOwner::Target(owner, declared) = self.receiver_owner(file, receiver, work)?
+        else {
             return None;
         };
         let mut path = self.key_path(self.field_owner(owner))?;
         path.push(member.trim().to_owned());
         let field = self.stated(TableName::Fields, &path).target()?;
-        record_declaration(field);
-        let declaring = self.source_files.naming(field)?;
-        let declared = ByteRange {
-            start: field.symbol.name_range?.end,
-            end: field.symbol.item_range.end,
-        };
-        let written = declaring.text(declared)?.trim_start().strip_prefix(':')?;
-        let written = subrange(declaring, declared, written.trim())?;
-        self.type_step((declaring, written), "", read, work)
+        if !self.is_read_in_own_crate(declared, field) {
+            return None;
+        }
+        self.type_step(self.field_type_text(field)?, "", read, work)
     }
 
     /// The references of the type a parameter or a local is declared with.
@@ -414,9 +410,9 @@ impl<'source> Namespaces<'source> {
 
     /// Takes in the references written `before` a type and those of the type, through every
     /// alias it is written with.
-    fn type_step<'index>(
-        &'index self,
-        (mut file, mut range): Written<'index, 'source>,
+    fn type_step(
+        &self,
+        written: Written<'_, 'source>,
         before: &str,
         read: &mut ValueReferences,
         work: &mut Work,
@@ -424,25 +420,9 @@ impl<'source> Namespaces<'source> {
         let (references, rest) = split_references(before);
         rest.is_empty().then_some(())?;
         read.references.extend(references);
-        // An alias met twice names no type.
-        let mut visited = BTreeSet::new();
-        while visited.insert((file.document.path.as_str(), range)) {
-            work.charge();
-            let (references, named) = split_references(file.text(range)?);
-            read.references.extend(references);
-            range = subrange(file, range, named)?;
-            let named = self.edge_type_target_in_crate(file, range, work);
-            let Some((alias, declared)) =
-                named.filter(|(target, _)| RustSymbolKind::TypeAlias.matches(target.symbol.kind))
-            else {
-                return Some(Step::Settled);
-            };
-            if !self.is_read_in_own_crate(declared, alias) {
-                return None;
-            }
-            (file, range) = self.declared_type(alias)?;
-        }
-        None
+        read.references
+            .extend(self.written_references(written, work)?);
+        Some(Step::Settled)
     }
 }
 

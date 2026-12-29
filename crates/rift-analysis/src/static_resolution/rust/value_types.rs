@@ -1,27 +1,31 @@
-//! The type `?` takes out of a value.
+//! The types values are written with, behind aliases and behind `?`.
 //!
+//! A value written with a type alias has the members of the type the alias stands for. Where
+//! that type is a parameter of the alias, it is the argument the alias is used with.
 //! `value?` has the type the standard library gives the value inside `Result` or `Option`: the
 //! first type argument, written with the function that returns the value or with the local that
 //! holds it. A type alias of the package is followed to the type it stands for. A type behind
 //! an alias of another package is not known.
 
-use rift_syntax::{ByteRange, RustStdName, RustSymbolKind, StaticBindingKind, StaticRustUse};
 use std::collections::BTreeSet;
 
+use rift_syntax::{ByteRange, RustStdName, RustSymbolKind, StaticBindingKind, StaticRustUse};
+
 use super::receivers::{
-    UndeclaredType, argument_ranges, arguments_after, split_references, subrange,
+    Reference, UndeclaredType, argument_ranges, arguments_after, split_references, subrange,
 };
 use super::reference_owners::VALUES_FOLLOWED_MAX;
 use super::references::ReceiverOwner;
 use super::{
-    Around, Namespaces, inner_value, is_type_binding, is_value_binding, path_segments,
-    structural_owner,
+    Around, Namespaces, ReadCrate, inner_value, is_type_binding, is_value_binding, path_segments,
+    record_declaration, structural_owner,
 };
 use crate::static_resolution::external::RUST_RUNTIME_CRATES;
 use crate::static_resolution::{Binding, File, Target, Work};
 
-/// Most aliases the type of a tried value stands behind.
-const ALIASES_MAX: usize = 32;
+/// Most aliases and arguments one written type is followed through. An alias that uses another
+/// one twice doubles the steps of that one, so a few lines can ask for any number of them.
+const ALIASES_FOLLOWED_MAX: usize = 1 << 10;
 
 /// Most imports of a file that a `?` reads to know that none gives the name `Result` or
 /// `Option`. Every `?` of the file reads them again.
@@ -37,12 +41,94 @@ const TRIED: [RustStdName; 3] = [
 /// A type where it is written.
 pub(super) type Written<'index, 'source> = (&'index File<'source>, ByteRange);
 
+/// What a type names, with the crate its path ends in; `None` where no selected source
+/// declares it.
+type Named<'source> = Option<(Target<'source>, ReadCrate<'source>)>;
+
 /// A use of a type alias and the parameters the alias declares.
+#[derive(Clone)]
 struct AliasUse<'index, 'source> {
-    used: &'index File<'source>,
+    /// Where the alias is written with its arguments; `None` where these are not known.
+    used: Option<Written<'index, 'source>>,
     arguments: Vec<ByteRange>,
     declared: &'index File<'source>,
     parameters: Vec<ByteRange>,
+}
+
+/// A written type, with the uses of the aliases it is written in, the innermost last.
+#[derive(Clone)]
+struct BehindAliases<'index, 'source> {
+    written: Written<'index, 'source>,
+    aliases: Vec<AliasUse<'index, 'source>>,
+    /// The places of these uses.
+    open: BTreeSet<(&'index str, ByteRange)>,
+}
+
+fn place<'index>((file, range): Written<'index, '_>) -> (&'index str, ByteRange) {
+    (file.document.path.as_str(), range)
+}
+
+impl<'index, 'source> BehindAliases<'index, 'source> {
+    const fn new(written: Written<'index, 'source>) -> Self {
+        Self {
+            written,
+            aliases: Vec::new(),
+            open: BTreeSet::new(),
+        }
+    }
+
+    /// Goes on with the argument where the type is a parameter of the innermost alias, and
+    /// tells whether it is one. `None` for a parameter whose argument is not known.
+    fn take_argument(&mut self) -> Option<bool> {
+        let (file, range) = self.written;
+        let name = file.text(range)?;
+        let Some(alias) = self.aliases.last_mut() else {
+            return Some(false);
+        };
+        let declared = alias.declared;
+        let mut parameters = alias.parameters.iter();
+        let Some(position) = parameters.position(|parameter| {
+            let written = declared.text(*parameter);
+            written.is_some_and(|written| parameter_name(written) == name)
+        }) else {
+            return Some(false);
+        };
+        let used = alias.used?;
+        if let Some(&argument) = alias.arguments.get(position) {
+            // The argument is written outside the alias.
+            self.aliases.pop();
+            self.open.remove(&place(used));
+            self.written = (used.0, argument);
+            return Some(true);
+        }
+        let parameter = alias.parameters[position];
+        let (_, default) = declared.text(parameter)?.split_once('=')?;
+        self.written = (declared, subrange(declared, parameter, default.trim())?);
+        // A default names the parameters in front of its own alone.
+        alias.parameters.truncate(position);
+        Some(true)
+    }
+
+    /// Removes the references in front of the type and returns them.
+    fn split_references(&mut self) -> Option<Vec<Reference>> {
+        let (file, range) = self.written;
+        let (references, named) = split_references(file.text(range)?);
+        self.written = (file, subrange(file, range, named)?);
+        Some(references)
+    }
+
+    /// Goes on with the type the alias stands for that the type names. `None` for an alias
+    /// that is met again while it is followed, which stands for no type.
+    fn enter(
+        &mut self,
+        (written, alias): (Written<'index, 'source>, AliasUse<'index, 'source>),
+    ) -> Option<()> {
+        let is_new = alias.used.is_none_or(|used| self.open.insert(place(used)));
+        is_new.then_some(())?;
+        self.aliases.push(alias);
+        self.written = written;
+        Some(())
+    }
 }
 
 impl<'source> Namespaces<'source> {
@@ -53,16 +139,147 @@ impl<'source> Namespaces<'source> {
         tried: ByteRange,
         work: &mut Work,
     ) -> Option<ReceiverOwner<'source>> {
-        let ((file, written), count) = self.written_type(file, tried, work)?;
-        let mut taken = (file, written);
+        let (written, count) = self.written_type(file, tried, work)?;
+        let mut taken = BehindAliases::new(written);
         for _ in 0..count {
-            taken = self.taken_type(taken, work)?;
+            self.take_tried(&mut taken, work)?;
         }
-        let (file, range) = taken;
-        let (_, named) = split_references(file.text(range)?);
-        let named = subrange(file, range, named)?;
-        let (owner, ended) = self.edge_type_target_in_crate(file, named, work)?;
+        let (owner, ended) = self.follow_aliases(&mut taken, work)?.1?;
         (!structural_owner(owner)).then_some(ReceiverOwner::Target(owner, ended))
+    }
+
+    /// The type whose members a value of the type `owner` has in the crate `declared`: where
+    /// `owner` is a type alias, the type it stands for at the place it is `written`. An alias
+    /// of a built-in type or of a type no selected source declares stands for no known one,
+    /// and so does an alias of itself, and an alias of a parameter whose argument is not
+    /// known.
+    pub(super) fn behind_alias<'index>(
+        &'index self,
+        (owner, declared): (Target<'source>, ReadCrate<'source>),
+        written: impl FnOnce(&mut Work) -> Option<Written<'index, 'source>>,
+        work: &mut Work,
+    ) -> Option<(Target<'source>, ReadCrate<'source>)> {
+        if !RustSymbolKind::TypeAlias.matches(owner.symbol.kind) {
+            return Some((owner, declared));
+        }
+        if !self.is_read_in_own_crate(declared, owner) {
+            return None;
+        }
+        let used = written(work);
+        let (written, alias) = self.alias_use(owner, used, work)?;
+        let mut behind = BehindAliases::new(written);
+        behind.enter((written, alias))?;
+        let found = self.follow_aliases(&mut behind, work)?.1?;
+        // The references in front of a built-in type choose its methods, and the ones an
+        // alias writes are not known where the value is.
+        (!structural_owner(found.0)).then_some(found)
+    }
+
+    /// The references a value has in front of its type that is written at `written`, through
+    /// every alias.
+    pub(super) fn written_references(
+        &self,
+        written: Written<'_, 'source>,
+        work: &mut Work,
+    ) -> Option<Vec<Reference>> {
+        let mut behind = BehindAliases::new(written);
+        self.follow_aliases(&mut behind, work)
+            .map(|(references, _)| references)
+    }
+
+    /// The generic arguments of the type written at `written` behind its aliases, each where
+    /// it is written: `Pair<u16, u8>` for `Swapped<u8, u16>` where `Swapped<A, B>` stands
+    /// for `Pair<B, A>`.
+    pub(super) fn arguments_behind<'index>(
+        &'index self,
+        written: Written<'index, 'source>,
+        work: &mut Work,
+    ) -> Option<Vec<Written<'index, 'source>>> {
+        let mut behind = BehindAliases::new(written);
+        self.follow_aliases(&mut behind, work)?;
+        let (file, range) = behind.written;
+        let arguments = argument_ranges(file, arguments_after(file, range, work)?)?;
+        let mut taken = Vec::with_capacity(arguments.len());
+        for argument in arguments {
+            let mut argument = BehindAliases {
+                written: (file, argument),
+                ..behind.clone()
+            };
+            // Each step leaves an alias or one of its parameters behind.
+            while argument.take_argument()? {}
+            let (declared, written) = argument.written;
+            let text = declared.text(written)?;
+            if argument.aliases.iter().any(|alias| {
+                alias.parameters.iter().any(|&parameter| {
+                    declared.text(parameter).is_some_and(|parameter| {
+                        let parameter = parameter_name(parameter);
+                        text.split(|c: char| !c.is_alphanumeric() && c != '_')
+                            .any(|word| word == parameter)
+                    })
+                })
+            }) {
+                work.rust_owners.end_walk(declared, "alias arguments");
+                return None;
+            }
+            taken.push(argument.written);
+        }
+        Some(taken)
+    }
+
+    /// Follows `behind` to the type that is no alias and no parameter of one. Returns the
+    /// references on the way to it and what it names. `None` where one of the aliases is not
+    /// known.
+    fn follow_aliases<'index>(
+        &'index self,
+        behind: &mut BehindAliases<'index, 'source>,
+        work: &mut Work,
+    ) -> Option<(Vec<Reference>, Named<'source>)> {
+        let mut references = Vec::new();
+        for _ in 0..ALIASES_FOLLOWED_MAX {
+            work.charge();
+            references.extend(behind.split_references()?);
+            if behind.take_argument()? {
+                continue;
+            }
+            let (file, range) = behind.written;
+            let found = self.edge_type_target_in_crate(file, range, work);
+            let Some((alias, declared)) =
+                found.filter(|(target, _)| RustSymbolKind::TypeAlias.matches(target.symbol.kind))
+            else {
+                return Some((references, found));
+            };
+            if !self.is_read_in_own_crate(declared, alias) {
+                return None;
+            }
+            behind.enter(self.alias_use(alias, Some(behind.written), work)?)?;
+        }
+        work.rust_owners.end_walk(behind.written.0, "aliases");
+        None
+    }
+
+    /// The type `alias` stands for, with its use at `used`.
+    fn alias_use<'index>(
+        &'index self,
+        alias: Target<'source>,
+        used: Option<Written<'index, 'source>>,
+        work: &mut Work,
+    ) -> Option<(Written<'index, 'source>, AliasUse<'index, 'source>)> {
+        let written = self.declared_type(alias)?;
+        let mut listed = |(file, range): Written<'index, 'source>| {
+            arguments_after(file, range, work)
+                .and_then(|arguments| argument_ranges(file, arguments))
+                .unwrap_or_default()
+        };
+        let declared = written.0;
+        let parameters = listed((declared, alias.symbol.name_range?));
+        let arguments = used.map(&mut listed).unwrap_or_default();
+        let alias = AliasUse {
+            used,
+            arguments,
+            declared,
+            parameters,
+        };
+        Some((written, alias))
     }
 
     /// The type written for the value behind every `?` of `tried?`, and their number.
@@ -78,10 +295,7 @@ impl<'source> Namespaces<'source> {
             let call = self.initializer(file, value);
             if !matches!(call, rift_syntax::StaticCallMatch::Missing) {
                 let (callable, declared) = self.call_in_crate(file, call.unique()?, work)?;
-                if !self.is_read_in_own_crate(declared, callable) {
-                    return None;
-                }
-                return Some((self.declared_type(callable)?, tries));
+                return Some((self.written_return(declared, callable)?, tries));
             }
             if let Some((around, inner)) = inner_value(file, value) {
                 match around {
@@ -109,6 +323,58 @@ impl<'source> Namespaces<'source> {
         None
     }
 
+    /// The type `callable` returns, where it is written; `None` where it is read in another
+    /// crate than its file's own for a value that names it in the crate `declared`.
+    pub(super) fn written_return(
+        &self,
+        declared: ReadCrate<'source>,
+        callable: Target<'source>,
+    ) -> Option<Written<'_, 'source>> {
+        self.is_read_in_own_crate(declared, callable)
+            .then(|| self.declared_type(callable))
+            .flatten()
+    }
+
+    /// The type the field `field` of `owner` is declared with, where it is written. `None`
+    /// where it is read in another crate than its file's own for a value that names it in the
+    /// crate `declared`, for a generic `owner`, whose parameters the type can name, and for a
+    /// type that is no path or a reference to one.
+    pub(super) fn written_field(
+        &self,
+        declared: ReadCrate<'source>,
+        (owner, field): (Target<'source>, Target<'source>),
+        work: &mut Work,
+    ) -> Option<Written<'_, 'source>> {
+        if !self.is_read_in_own_crate(declared, field) {
+            return None;
+        }
+        record_declaration(owner);
+        let (file, range) = self.field_type_text(field)?;
+        if owner.file.path != field.file.path
+            || arguments_after(file, owner.symbol.name_range?, work).is_some()
+        {
+            return None;
+        }
+        let (_, named) = split_references(file.text(range)?);
+        let is_path =
+            named.starts_with(|first: char| first.is_alphabetic() || matches!(first, '_' | ':'));
+        is_path
+            .then(|| subrange(file, range, named))
+            .flatten()
+            .map(|named| (file, named))
+    }
+
+    /// The type written after the name of the field `field`.
+    pub(super) fn field_type_text(&self, field: Target<'source>) -> Option<Written<'_, 'source>> {
+        let file = self.source_files.naming(field)?;
+        let after = ByteRange {
+            start: field.symbol.name_range?.end,
+            end: field.symbol.item_range.end,
+        };
+        let written = file.text(after)?.trim_start().strip_prefix(':')?;
+        Some((file, subrange(file, after, written.trim())?))
+    }
+
     /// The type a callable returns or an alias stands for, where it is written.
     pub(super) fn declared_type(&self, target: Target<'source>) -> Option<Written<'_, 'source>> {
         let file = self.source_files.naming(target)?;
@@ -117,43 +383,20 @@ impl<'source> Namespaces<'source> {
         Some((file, written))
     }
 
-    /// What `?` takes out of a value of the type `written`.
-    fn taken_type<'index>(
+    /// Goes on with what `?` takes out of a value of the type `behind`.
+    fn take_tried<'index>(
         &'index self,
-        mut written: Written<'index, 'source>,
+        behind: &mut BehindAliases<'index, 'source>,
         work: &mut Work,
-    ) -> Option<Written<'index, 'source>> {
-        let mut aliases = Vec::new();
-        for _ in 0..ALIASES_MAX {
-            work.charge();
-            let (file, range) = written;
-            let arguments = arguments_after(file, range, work)
-                .and_then(|arguments| argument_ranges(file, arguments))
-                .unwrap_or_default();
-            let Some((alias, declared)) = self.edge_type_target_in_crate(file, range, work) else {
-                let first = *arguments.first()?;
-                return self
-                    .is_tried(file, range, work)
-                    .then(|| behind_aliases((file, first), &aliases))
-                    .flatten();
-            };
-            if !RustSymbolKind::TypeAlias.matches(alias.symbol.kind)
-                || !self.is_read_in_own_crate(declared, alias)
-            {
-                return None;
-            }
-            written = self.declared_type(alias)?;
-            let parameters = arguments_after(written.0, alias.symbol.name_range?, work)
-                .and_then(|parameters| argument_ranges(written.0, parameters))
-                .unwrap_or_default();
-            aliases.push(AliasUse {
-                used: file,
-                arguments,
-                declared: written.0,
-                parameters,
-            });
+    ) -> Option<()> {
+        let (references, found) = self.follow_aliases(behind, work)?;
+        let (file, range) = behind.written;
+        if found.is_some() || !references.is_empty() || !self.is_tried(file, range, work) {
+            return None;
         }
-        None
+        let arguments = argument_ranges(file, arguments_after(file, range, work)?)?;
+        behind.written = (file, *arguments.first()?);
+        Some(())
     }
 
     /// Whether the type at `range`, which no selected source declares, is one of [`TRIED`].
@@ -216,34 +459,6 @@ fn is_tried_path(path: &[String]) -> bool {
     };
     let below = below.join("::");
     RustStdName::Std.matches(root) && TRIED.iter().any(|name| name.matches(&below))
-}
-
-/// The type `written` behind the innermost of `aliases`, with the argument in its place where
-/// it is a parameter of the alias.
-fn behind_aliases<'index, 'source>(
-    mut written: Written<'index, 'source>,
-    aliases: &[AliasUse<'index, 'source>],
-) -> Option<Written<'index, 'source>> {
-    for alias in aliases.iter().rev() {
-        let name = written.0.text(written.1)?;
-        let mut parameters = alias.parameters.iter().enumerate();
-        let Some((position, &parameter)) = parameters.find(|(_, parameter)| {
-            alias
-                .declared
-                .text(**parameter)
-                .is_some_and(|text| parameter_name(text) == name)
-        }) else {
-            // The type names nothing the aliases further out give.
-            return Some(written);
-        };
-        let Some(&argument) = alias.arguments.get(position) else {
-            let (_, default) = alias.declared.text(parameter)?.split_once('=')?;
-            let default = subrange(alias.declared, parameter, default.trim())?;
-            return Some((alias.declared, default));
-        };
-        written = (alias.used, argument);
-    }
-    Some(written)
 }
 
 /// The name of a written type parameter, without its bounds and default.

@@ -1786,7 +1786,14 @@ impl<'source> Namespaces<'source> {
             .lookup_in_crate(file, position, receiver, Namespace::Type, work)
             .map(ended)
         {
-            let site = owner_site(file, call.callee_range, &parts);
+            let is_alias = RustSymbolKind::TypeAlias.matches(owner.symbol.kind);
+            // The arguments written after an alias are not those of the type behind it.
+            let site = if is_alias {
+                ArgumentSite::Unknown
+            } else {
+                owner_site(file, call.callee_range, &parts)
+            };
+            let (owner, declared) = self.behind_alias((owner, declared), |_| None, work)?;
             return self
                 .inherent_method(file, position, (owner, member), site, work)
                 .map(|method| (method, declared));

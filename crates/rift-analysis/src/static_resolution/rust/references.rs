@@ -1117,7 +1117,8 @@ impl<'source> Namespaces<'source> {
             else {
                 return None;
             };
-            let mut path = self.key_path(self.field_owner(target))?;
+            let holder = self.field_owner(target);
+            let mut path = self.key_path(holder)?;
             path.push(member.trim().to_owned());
             let field = self
                 .stated(TableName::Fields, &path)
@@ -1128,8 +1129,10 @@ impl<'source> Namespaces<'source> {
                 })?;
             // The field's type is read in the crate that declares the field for the
             // value; its members belong to the crate that type resolves in.
+            let found = self.field_type(declared, field, &path)?;
+            let written = |work: &mut Work| self.written_field(declared, (holder, field), work);
             return self
-                .field_type(declared, field, &path)
+                .behind_alias(found, written, work)
                 .map(|(owner, ended)| ReceiverOwner::Target(owner, ended));
         }
         let receiver = file.text(range)?.trim();
@@ -1137,12 +1140,13 @@ impl<'source> Namespaces<'source> {
         match file.binding(receiver, range.start, is_value_binding, work) {
             Binding::Found(binding) => match binding.kind {
                 // The members of the value are read in the crate its type path ends in.
-                StaticBindingKind::RustReceiver { type_path } => Some(
-                    self.edge_type_target_in_crate(file, type_path, work)
-                        .map_or(ReceiverOwner::TypePath(type_path), |(owner, ended)| {
-                            ReceiverOwner::Target(owner, ended)
-                        }),
-                ),
+                StaticBindingKind::RustReceiver { type_path } => {
+                    let Some(found) = self.edge_type_target_in_crate(file, type_path, work) else {
+                        return Some(ReceiverOwner::TypePath(type_path));
+                    };
+                    self.behind_alias(found, |_| Some((file, type_path)), work)
+                        .map(|(owner, ended)| ReceiverOwner::Target(owner, ended))
+                }
                 StaticBindingKind::RustValue { initializer } => {
                     self.receiver_owner(file, initializer, work)
                 }
@@ -1247,8 +1251,11 @@ impl<'source> Namespaces<'source> {
         }
         // The declared type is read in the crate of the callable; its owner belongs to
         // the crate that type resolves in.
-        self.returned(declared, callable)
-            .map(|returned| ReceiverOwner::Target(returned.owner, returned.owner_crate(declared)))
+        let returned = self.returned(declared, callable)?;
+        let found = (returned.owner, returned.owner_crate(declared));
+        let written = |_: &mut Work| self.written_return(declared, callable);
+        self.behind_alias(found, written, work)
+            .map(|(owner, ended)| ReceiverOwner::Target(owner, ended))
     }
 
     /// The owner of a closure parameter passed to a local function: the callee declares

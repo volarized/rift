@@ -214,14 +214,25 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<Method<'source>> {
         let path = site.owner_path(file, position, work)?;
-        let written = arguments_after(file, path, work)?;
-        let arguments = argument_ranges(file, written)?;
+        // A path call names the last segment of its owner alone, which is no alias.
+        let plain = match site {
+            ArgumentSite::Owner(_) => Some((file, path)),
+            _ => self.argument_type((file, path), work),
+        };
+        let arguments = match plain {
+            Some((file, path)) => {
+                let written = arguments_after(file, path, work)?;
+                let arguments = argument_ranges(file, written)?.into_iter();
+                arguments.map(|argument| (file, argument)).collect()
+            }
+            None => self.arguments_behind((file, path), work)?,
+        };
         let mut fits = Vec::new();
         for method in methods {
             work.charge();
             let declared = self.source_files.naming(method.target)?;
             let header = arguments_after(declared, method.implementation.type_path, work)?;
-            let fit = self.header_fit((file, &arguments), (declared, header), work)?;
+            let fit = self.header_fit(&arguments, (declared, header), work)?;
             fits.push((fit, *method));
         }
         fitting_method(&fits)
@@ -243,16 +254,22 @@ impl<'source> Namespaces<'source> {
         let Some(path) = site.owner_path(file, position, work) else {
             return Some(Fit::FULL);
         };
-        let (file, path) = self.argument_type((file, path), work)?;
-        let Some(written) = arguments_after(file, path, work) else {
-            return Some(Fit::FULL);
+        let plain = self.argument_type((file, path), work);
+        let arguments = match plain {
+            Some((file, path)) => {
+                let Some(written) = arguments_after(file, path, work) else {
+                    return Some(Fit::FULL);
+                };
+                let arguments = argument_ranges(file, written)?.into_iter();
+                arguments.map(|argument| (file, argument)).collect()
+            }
+            None => self.arguments_behind((file, path), work)?,
         };
-        let arguments = argument_ranges(file, written)?;
         // What a type takes for an argument left out is not read.
         if arguments.len() < argument_ranges(declared, header)?.len() {
             return None;
         }
-        let fit = self.header_fit((file, &arguments), (declared, header), work)?;
+        let fit = self.header_fit(&arguments, (declared, header), work)?;
         // Nor is a value compared with the constant parameter that takes it.
         let generics = declared.text(ByteRange {
             start: implementation.range.start,
@@ -280,8 +297,9 @@ impl<'source> Namespaces<'source> {
         let Some(header) = arguments_after(declared.0, declared.1, work) else {
             return Some(Fit::NONE);
         };
-        let arguments = argument_ranges(site.0, written)?;
-        self.header_fit((site.0, &arguments), (declared.0, header), work)
+        let arguments = argument_ranges(site.0, written)?.into_iter();
+        let arguments = arguments.map(|argument| (site.0, argument));
+        self.header_fit(&arguments.collect::<Vec<_>>(), (declared.0, header), work)
     }
 
     /// Whether the self type written at `site` is known to have the generic arguments of the
@@ -307,12 +325,12 @@ impl<'source> Namespaces<'source> {
                 .is_some_and(|fit| fit.by_path)
     }
 
-    /// How the written generic `arguments` at `site` fit the ones an implementation writes
+    /// How the written generic `arguments` of a site fit the ones an implementation writes
     /// in `header` at `declared`, each impl parameter bound to one written type. A
     /// different number of arguments does not fit.
     fn header_fit(
         &self,
-        (site, arguments): (&File<'source>, &[ByteRange]),
+        arguments: &[Place<'_, 'source>],
         (declared, header): (&File<'source>, ByteRange),
         work: &mut Work,
     ) -> Option<Fit> {
@@ -324,7 +342,7 @@ impl<'source> Namespaces<'source> {
         let mut fit = Fit::FULL;
         for (&argument, &parameter) in arguments.iter().zip(&parameters) {
             fit = fit.joined(self.same_argument(
-                (site, argument),
+                argument,
                 (declared, parameter),
                 &mut comparison,
                 work,

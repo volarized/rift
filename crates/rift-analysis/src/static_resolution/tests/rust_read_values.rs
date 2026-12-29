@@ -387,6 +387,17 @@ fn a_question_mark_after_a_type_of_unknown_origin_gives_no_target() {
 
 #[test]
 fn a_walk_past_its_limit_leaves_the_value_without_a_target() {
+    // Each alias uses the one before it twice, so the steps double with every line.
+    let doubled = |count: usize| {
+        let mut aliases = "type A0<T> = T;".to_owned();
+        for at in 1..=count {
+            let before = at - 1;
+            write!(aliases, "type A{at}<T> = A{before}<A{before}<T>>;").expect("write");
+        }
+        let body = format!("{aliases} pub fn run(k: A{count}<K>) {{ k.go(); }}");
+        calls(&body, "k.go()").len()
+    };
+    assert_eq!([doubled(4), doubled(24)], [1, 0]);
     let chained = |count: usize| {
         let mut locals = "let k0 = r;".to_owned();
         for at in 1..=count {
@@ -434,6 +445,162 @@ fn an_edit_of_the_returned_type_alone_asks_again_for_the_value_behind_a_question
         &sources(before.as_str()),
         &sources(after.as_str()),
         "g()?.go()",
+    );
+    assert_eq!(first, [format!("{ROOT}#K/go")]);
+    assert_eq!(second, [format!("{ROOT}#J/go")]);
+}
+
+#[test]
+fn a_value_written_with_an_alias_has_the_members_of_the_type_behind_it() {
+    for (body, site) in [
+        ("type A = K; pub fn run(k: A) { k.go(); }", "k.go()"),
+        ("type A = K; pub fn run(k: &A) { k.go(); }", "k.go()"),
+        (
+            "type A = &'static K; pub fn run(k: A) { k.go(); }",
+            "k.go()",
+        ),
+        (
+            "type A = B; type B = K; pub fn run(k: A) { k.go(); }",
+            "k.go()",
+        ),
+        (
+            "type A = K; pub fn g() -> A { loop {} } pub fn run() { g().go(); }",
+            "g().go()",
+        ),
+        (
+            "type A = K; pub struct S { k: A } pub fn run(s: S) { s.k.go(); }",
+            "s.k.go()",
+        ),
+        (
+            "type A = K; pub fn run() { let k = A { inner: J }; k.go(); }",
+            "k.go()",
+        ),
+        ("type A = K; pub fn run(k: &K) { A::go(k); }", "A::go(k)"),
+        (
+            "type A = K; fn g() -> Option<A> { None } pub fn run() -> Option<()> { g()?.go(); None }",
+            "g()?.go()",
+        ),
+        (
+            "mod own { pub type A = super::K; } use own::A; pub fn run(k: A) { k.go(); }",
+            "k.go()",
+        ),
+    ] {
+        assert_calls(body, site, "K/go");
+    }
+    let body = "type A = K; pub fn run(k: A) { k.inner.go(); }";
+    assert_calls(body, "k.inner.go()", "J/go");
+}
+
+#[test]
+fn an_alias_without_a_known_type_behind_it_gives_no_target() {
+    for body in [
+        "type A = A; pub fn run(k: A) { k.go(); }",
+        "type A = B; type B = A; pub fn run(k: A) { k.go(); }",
+        "type A<T> = T; pub fn run<T>(k: A<T>) { k.go(); }",
+        "type A<T> = B<T>; type B<T> = A<T>; pub fn run(k: A<K>) { k.go(); }",
+        "type A<K> = K; pub struct S<T> { k: A<T> } pub fn run(s: S<K>) { let k = s.k; k.go(); }",
+        "type A = Box<K>; pub fn run(k: A) { k.go(); }",
+    ] {
+        assert!(calls(body, "k.go()").is_empty(), "{body}");
+    }
+}
+
+#[test]
+fn the_type_behind_an_alias_supplies_the_arguments_that_choose_an_implementation() {
+    let types = "pub struct Pair<A, B>(A, B);\n\
+                 impl Pair<u8, u16> { pub fn get(&self) -> u8 { 1 } }\n\
+                 impl Pair<u16, u8> { pub fn get(&self) -> u8 { 2 } }\n\
+                 type Low = Pair<u8, u16>;\n\
+                 type Swapped<A, B> = Pair<B, A>;\n\
+                 type Twice<A, B> = Swapped<B, A>;\n\
+                 type Filled<B, A = u8> = Pair<A, B>;\n";
+    let taken = |parameter: &str| {
+        let source = format!("{types}pub fn run(k: {parameter}) {{ k.get(); }}");
+        let result = resolution("rust", &[("src/lib.rs", &source)], &[MANIFEST]);
+        let calls = result.occurrences.iter().filter(|occurrence| {
+            occurrence.role == ReferenceRole::Call && source_of(occurrence, &source) == "k.get()"
+        });
+        calls
+            .map(|call| {
+                let range = call.target_binding.as_ref().expect("a declaration").range();
+                let start = usize::try_from(range.start()).expect("fixture start");
+                let end = usize::try_from(range.end()).expect("fixture end");
+                source[start..end].to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(taken("Low"), ["pub fn get(&self) -> u8 { 1 }"]);
+    assert_eq!(taken("Pair<u16, u8>"), ["pub fn get(&self) -> u8 { 2 }"]);
+    // The arguments are those of the alias, in another order than the type takes them.
+    assert_eq!(taken("Swapped<u8, u16>"), ["pub fn get(&self) -> u8 { 2 }"]);
+    assert_eq!(taken("Swapped<u16, u8>"), ["pub fn get(&self) -> u8 { 1 }"]);
+    assert_eq!(taken("Twice<u8, u16>"), ["pub fn get(&self) -> u8 { 1 }"]);
+    assert_eq!(taken("Filled<u16>"), ["pub fn get(&self) -> u8 { 1 }"]);
+}
+
+#[test]
+fn a_parameter_of_an_alias_is_the_argument_the_alias_is_used_with() {
+    for (body, site) in [
+        ("type A<T> = T; pub fn run(k: A<K>) { k.go(); }", "k.go()"),
+        (
+            "type A<T> = &'static T; pub fn run(k: A<K>) { k.go(); }",
+            "k.go()",
+        ),
+        (
+            "type A<T> = T; pub fn run(k: A<A<K>>) { k.go(); }",
+            "k.go()",
+        ),
+        (
+            "type A<T, U> = U; type B<T> = A<T, K>; pub fn run(k: B<J>) { k.go(); }",
+            "k.go()",
+        ),
+        ("type A<T = K> = T; pub fn run(k: A) { k.go(); }", "k.go()"),
+        (
+            "type A<T, U = T> = U; pub fn run(k: A<K>) { k.go(); }",
+            "k.go()",
+        ),
+        (
+            "type A<T> = T; fn g() -> A<K> { loop {} } pub fn run() { g().go(); }",
+            "g().go()",
+        ),
+        (
+            "type A<T> = T; pub struct S { k: A<K> } pub fn run(s: S) { s.k.go(); }",
+            "s.k.go()",
+        ),
+        (
+            "type A<T> = Option<B<T>>; type B<T> = T; fn g() -> A<K> { None }\n\
+             pub fn run() -> Option<()> { g()?.go(); None }",
+            "g()?.go()",
+        ),
+    ] {
+        assert_calls(body, site, "K/go");
+    }
+}
+
+#[test]
+fn a_long_chain_of_aliases_and_locals_is_followed_to_its_end() {
+    let mut aliases = "type A0 = K;".to_owned();
+    let mut locals = "let k0 = k;".to_owned();
+    for at in 1..=70 {
+        let before = at - 1;
+        write!(aliases, "type A{at} = A{before};").expect("write to a string");
+        write!(locals, "let k{at} = k{before};").expect("write to a string");
+    }
+    let body = format!("{aliases} pub fn run(k: A70) {{ {locals} k70.go(); }}");
+    assert_calls(&body, "k70.go()", "K/go");
+    let locals = locals.replace("let k0 = k;", "let k0 = r;");
+    let body = format!("pub fn run(r: Option<K>) -> Option<()> {{ {locals} k70?.go(); None }}");
+    assert_calls(&body, "k70?.go()", "K/go");
+}
+
+#[test]
+fn an_edit_of_an_alias_alone_asks_again_for_the_values_written_with_it() {
+    let library = format!("{TYPES}mod own; use own::A; pub fn run(k: A) {{ k.go(); }}");
+    let sources = |own| [("src/lib.rs", library.as_str()), ("src/own.rs", own)];
+    let [first, second] = after_an_edit(
+        &sources("pub type A = crate::K;"),
+        &sources("pub type A = crate::J;"),
+        "k.go()",
     );
     assert_eq!(first, [format!("{ROOT}#K/go")]);
     assert_eq!(second, [format!("{ROOT}#J/go")]);
@@ -640,4 +807,12 @@ fn unrelated_reference_owners_do_not_use_the_methods_limit() {
         header_taken(&source, "k.read()").as_deref(),
         Some("impl Read for &K")
     );
+}
+
+#[test]
+fn compound_alias_arguments_are_refused_until_their_parameters_are_substituted() {
+    let source = "pub struct P<T>(T); impl P<Option<u8>> { pub fn go(&self) {} }
+        impl P<Option<u16>> { pub fn go(&self) {} } type A<T> = P<Option<T>>;
+        pub fn run(k: A<u8>) { k.go(); }";
+    assert!(header_taken(source, "k.go()").is_none());
 }
