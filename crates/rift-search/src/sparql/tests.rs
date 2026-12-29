@@ -1909,3 +1909,84 @@ fn contribution_syntax_renumbers_parents_from_the_item_and_slices_read_bytes()
     );
     Ok(())
 }
+
+#[test]
+fn an_unresolved_address_in_values_keeps_the_other_exports() -> Result<(), RiftError> {
+    let export = symbol("rift://symbol/python/pkg#X");
+    let mut graph = GraphDataset::builder(GraphLimits::default());
+    graph.insert(GraphFact::SymbolDetails {
+        address: super::SymbolNode::Established(&export),
+        name: "X",
+        kind: "export",
+        language: &export.language(),
+        revision: &revision(TREE),
+    })?;
+    let dataset = graph.build();
+    let queries = GraphQuery::resolve_symbols(
+        "SELECT DISTINCT ?s { VALUES ?s { <rift://symbol/python/pkg#Y> <rift://symbol/python/pkg#X> } ?s :name ?name } ORDER BY ?s",
+        dataset.limits(),
+        |address| {
+            Ok((address == &export)
+                .then(|| export.clone())
+                .into_iter()
+                .collect())
+        },
+    )?;
+    let [query] = queries.as_slice() else {
+        panic!("one query must reach the declaration of X");
+    };
+    let GraphAnswer::Solutions(table) = dataset
+        .evaluate(query, &QueryCancellation::new())?
+        .expect("one resolution")
+    else {
+        panic!("expected SELECT bindings");
+    };
+    assert_eq!(table.rows, [vec![Some(GraphTerm::Iri(export.to_string()))]]);
+    Ok(())
+}
+
+#[test]
+fn only_a_list_can_name_an_unresolved_address_beside_others() -> Result<(), RiftError> {
+    let known = symbol("rift://symbol/python/pkg#X");
+    let reached = |text: &str| -> Result<usize, RiftError> {
+        let queries = GraphQuery::resolve_symbols(text, &GraphLimits::default(), |address| {
+            Ok((address == &known)
+                .then(|| known.clone())
+                .into_iter()
+                .collect())
+        })?;
+        Ok(queries.len())
+    };
+    let x = "<rift://symbol/python/pkg#X>";
+    let y = "<rift://symbol/python/pkg#Y>";
+    let z = "<rift://symbol/python/pkg#Z>";
+    for (query, expected) in [
+        // One known alternative is enough.
+        (
+            format!("SELECT ?t {{ {x} :calls ?t FILTER(?t IN ({y}, {x})) }}"),
+            1,
+        ),
+        (
+            format!("SELECT ?s {{ VALUES ?s {{ {y} {x} }} ?s :name ?n }}"),
+            1,
+        ),
+        // No alternative is known.
+        (
+            format!("SELECT ?t {{ {x} :calls ?t FILTER(?t IN ({y}, {z})) }}"),
+            0,
+        ),
+        (
+            format!("SELECT ?s {{ VALUES ?s {{ {y} {z} }} ?s :name ?n }}"),
+            0,
+        ),
+        // The pattern itself needs the address.
+        (format!("ASK {{ {x} :calls {y} }}"), 0),
+        (
+            format!("SELECT ?s {{ VALUES ?s {{ {x} {z} }} ?s :calls {y} }}"),
+            0,
+        ),
+    ] {
+        assert_eq!(reached(&query)?, expected, "{query}");
+    }
+    Ok(())
+}
