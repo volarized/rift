@@ -139,6 +139,45 @@ terms! {
 }
 
 terms! {
+    /// Macros of the standard library that write no item.
+    RustStandardMacro;
+    Assert => "assert",
+    AssertEq => "assert_eq",
+    AssertNe => "assert_ne",
+    Cfg => "cfg",
+    Column => "column",
+    CompileError => "compile_error",
+    Concat => "concat",
+    Dbg => "dbg",
+    DebugAssert => "debug_assert",
+    DebugAssertEq => "debug_assert_eq",
+    DebugAssertNe => "debug_assert_ne",
+    Env => "env",
+    Eprint => "eprint",
+    Eprintln => "eprintln",
+    File => "file",
+    Format => "format",
+    FormatArgs => "format_args",
+    IncludeBytes => "include_bytes",
+    IncludeStr => "include_str",
+    Line => "line",
+    Matches => "matches",
+    ModulePath => "module_path",
+    OptionEnv => "option_env",
+    Panic => "panic",
+    Print => "print",
+    Println => "println",
+    Stringify => "stringify",
+    ThreadLocal => "thread_local",
+    Todo => "todo",
+    Unimplemented => "unimplemented",
+    Unreachable => "unreachable",
+    Vec => "vec",
+    Write => "write",
+    Writeln => "writeln",
+}
+
+terms! {
     /// Attribute names and attribute arguments interpreted during resolution.
     RustAttribute;
     LocalInnerMacros(LOCAL_INNER_MACROS) => "local_inner_macros",

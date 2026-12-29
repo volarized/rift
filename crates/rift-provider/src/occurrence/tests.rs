@@ -119,6 +119,36 @@ fn read(publication: &OccurrencePublication, request: &OccurrenceSelection) -> O
 }
 
 #[test]
+fn distinct_sources_keep_encoded_order_without_encoding_whole_claims() {
+    let first = row(EdgeProvider::Static);
+    let same_source = row(EdgeProvider::Lsp);
+    let mut other_source = first.clone();
+    other_source.source = source("src/caller.ts", 2, 20);
+    let mut read_use = other_source.clone();
+    read_use.kind = ExactKind("reads".to_owned());
+    read_use.kinds = vec![EdgeKind::Reads];
+    let rows = vec![read_use, other_source, same_source, first.clone(), first];
+    let mut expected = rows.clone();
+    expected.sort_by_key(|row| serde_json::to_vec(row).expect("encoded claim"));
+    expected.dedup();
+
+    ENCODED.set(0);
+    let answer = read(&publication(rows), &request(TraversalDirection::Out));
+    assert_eq!(answer.candidates[0].records, expected);
+    assert_eq!(ENCODED.get(), 3);
+}
+
+#[test]
+fn an_occurrence_read_reuses_qualified_sources() {
+    let mut claim = row(EdgeProvider::Static);
+    claim.target.source = Some(source("src/caller.ts", 0, 100));
+    QUALIFIED.set(0);
+    let answer = read(&publication(vec![claim]), &request(TraversalDirection::In));
+    assert_eq!(answer.candidates[0].portable.len(), 1);
+    assert_eq!(QUALIFIED.get(), 0);
+}
+
+#[test]
 fn exact_provider_records_remain_while_portable_agreement_counts_one_use() {
     let static_row = row(EdgeProvider::Static);
     let mut lsp = row(EdgeProvider::Lsp);

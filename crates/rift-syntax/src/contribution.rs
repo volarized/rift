@@ -420,6 +420,12 @@ impl DocumentPlacement {
         self.identity_anchors.as_ref()
     }
 
+    /// Shares the identities of physical declarations that have the same qualified name.
+    #[must_use]
+    pub const fn shared_scoped_identity_anchors(&self) -> Option<&Arc<ScopedIdentityAnchors>> {
+        self.scoped_identity_anchors.as_ref()
+    }
+
     /// Supplies the established module of the document.
     #[must_use]
     pub fn with_module(mut self, module: Option<SymbolAddress>) -> Self {

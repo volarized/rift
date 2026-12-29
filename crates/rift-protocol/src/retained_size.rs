@@ -400,6 +400,16 @@ pub fn retained_value_material<V: GetSize, T: GetSizeTracker>(value: &V, tracker
     (std::mem::size_of::<V>().saturating_add(heap), tracker)
 }
 
+/// How many bytes `values` hold: their own size and their heap material, shared material once.
+#[must_use]
+pub fn retained_bytes<'value, V: GetSize + 'value>(
+    values: impl IntoIterator<Item = &'value V>,
+) -> usize {
+    let tracker = get_size2::StandardTracker::default();
+    let (bytes, _) = retained_sequence_material(values, 0, tracker, retained_value_material);
+    bytes
+}
+
 /// Counts an allocation and its elements' owned heap material.
 #[must_use]
 pub fn retained_sequence_material<'a, V: 'a, T: GetSizeTracker>(

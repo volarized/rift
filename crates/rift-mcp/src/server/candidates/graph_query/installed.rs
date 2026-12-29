@@ -5,9 +5,11 @@ use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rift_analysis::{PackageImportRoot, PackageImportRootOrigin};
+use rift_analysis::{AnalyzedFile, PackageAnalysis, PackageImportRoot, PackageImportRootOrigin};
 use rift_error::RiftError;
-use rift_protocol::read::{SourceAddress, SourceUnitSpan, Symbol, SymbolAddress};
+use rift_protocol::read::{
+    Language, SourceAddress, SourceUnitSpan, Symbol, SymbolAddress, SymbolKind,
+};
 use rift_protocol::revision::Revision;
 use rift_search::sparql::{
     GraphDatasetBuilder, GraphFact, RevisionIri, SymbolNode, SyntaxAddress, SyntaxFact,
@@ -17,13 +19,19 @@ use rift_server::{CalleePackage, CalleeRoots, PackageCallee};
 
 use super::edges::coverage_failure;
 
+mod kept;
 mod sources;
+use kept::Kept;
 use sources::Sources;
+
+/// Most bytes of package analyses a served workspace keeps between questions. Past it the
+/// analyses nobody asked for the longest are released.
+const KEPT_BYTES_MAX: usize = 64 << 20;
 
 #[derive(Debug)]
 pub(super) struct InstalledTarget {
     pub(super) callee: PackageCallee,
-    pub(super) symbol: Symbol,
+    pub(super) symbol: InstalledSymbol,
     pub(super) revision: Revision,
     pub(super) unit: SourceAddress,
     pub(super) target_source: SourceUnitSpan,
@@ -36,10 +44,64 @@ pub(super) struct InstalledTarget {
 ///
 /// Every engine target that lands in an already captured source set is served from that
 /// set's single analysis. The map holds at most one entry per distinct source set the
-/// walk's targets landed in, and lives only as long as the walk.
+/// walk's targets landed in, and lives only as long as the walk. [`KeptAnalyses`] serves the
+/// next walk.
 #[derive(Debug, Default)]
 pub(super) struct InstalledAnalyses {
     analyses: BTreeMap<SourceSet, Option<Arc<CapturedAnalysis>>>,
+}
+
+/// The package analyses kept from earlier questions, within [`KEPT_BYTES_MAX`].
+///
+/// One is used again while the stat record of each file it read is the same and the
+/// configuration sets the same bounds.
+#[derive(Debug)]
+pub(crate) struct KeptAnalyses(Mutex<Kept<SourceSet, Arc<CapturedAnalysis>>>);
+
+impl Default for KeptAnalyses {
+    fn default() -> Self {
+        Self(Mutex::new(Kept::within(KEPT_BYTES_MAX)))
+    }
+}
+
+impl KeptAnalyses {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Kept<SourceSet, Arc<CapturedAnalysis>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keeps `captured` for the next question about `set`, unless a file changed while it was
+    /// analyzed. One over a bound is logged and not kept, so the next question analyzes the
+    /// files again.
+    fn keep(&self, set: &SourceSet, captured: &Arc<CapturedAnalysis>) {
+        let is_over = captured.sources.is_over();
+        if captured.stats.is_none() && !is_over {
+            return;
+        }
+        let bytes = captured
+            .retained_bytes()
+            .saturating_add(set.retained_bytes());
+        if is_over || !self.lock().insert(set.clone(), Arc::clone(captured), bytes) {
+            rift_tracing::warn!(
+                component = "edges",
+                package = %set.package,
+                file = %set.path,
+                bytes,
+                bytes_max = KEPT_BYTES_MAX,
+                "the analysis of an installed file is too large to keep, so each question about \
+                 it analyzes the file again"
+            );
+        }
+    }
+
+    /// Releases the analyses `targets` were placed in, whose files have changed.
+    pub(super) fn release<'target>(
+        &self,
+        targets: impl IntoIterator<Item = &'target InstalledTarget>,
+    ) {
+        let changed: Vec<_> = targets.into_iter().map(|target| &target.sources).collect();
+        self.lock()
+            .retain(|held| !changed.iter().any(|one| Arc::ptr_eq(one, &held.sources)));
+    }
 }
 
 /// Which captured sources an engine target needs: its exact package or runtime release,
@@ -128,13 +190,32 @@ impl SourceSet {
             path: callee.path().clone(),
         })
     }
+
+    /// The bytes a kept analysis holds for this key.
+    fn retained_bytes(&self) -> usize {
+        let package = match &self.package {
+            SourcePackage::Installed(package) => rift_protocol::retained_bytes([package]),
+            SourcePackage::Runtime(runtime) => rift_protocol::retained_bytes([runtime]),
+        };
+        rift_protocol::btree_material_bytes::<Self, Arc<CapturedAnalysis>>(1)
+            .saturating_add(package)
+            .saturating_add(self.document.as_ref().map_or(0, String::capacity))
+            .saturating_add(rift_protocol::retained_bytes([&self.path]))
+    }
 }
 
-/// One source set's bounded sources and the single package analysis built from them.
+/// One source set's bounded sources, and what the single package analysis built from them
+/// says about the document the engine answered.
 #[derive(Debug)]
 struct CapturedAnalysis {
     sources: Arc<Sources>,
-    analysis: rift_analysis::PackageAnalysis,
+    /// The stat records of `sources`, absent when a file changed while it was analyzed.
+    stats: Option<Vec<rift_core::FileStat>>,
+    file: AnalyzedFile,
+    revision: Revision,
+    declarations: Vec<InstalledDeclaration>,
+    /// The symbols `declarations` declare.
+    symbols: Vec<InstalledSymbol>,
 }
 
 impl CapturedAnalysis {
@@ -146,19 +227,78 @@ impl CapturedAnalysis {
     ) -> Result<Self, RiftError> {
         let mut sources = Sources::capture(callee, roots, tree, accepted)?;
         let analysis = sources.analyze(callee, roots, tree)?;
+        let stats = sources.settled_stats(callee, roots, tree);
+        Self::of(sources, stats, analysis, callee.path())
+    }
+
+    /// What `analysis`, the one of `sources`, says about the document at `path`.
+    fn of(
+        sources: Sources,
+        stats: Option<Vec<rift_core::FileStat>>,
+        analysis: PackageAnalysis,
+        path: &rift_core::ProjectPath,
+    ) -> Result<Self, RiftError> {
+        let (publication, files, ..) = analysis.into_parts();
+        let file = files
+            .into_iter()
+            .find(|file| file.file().path() == path)
+            .ok_or_else(coverage_failure)?;
+        let unit = file.placement().unit().to_string();
+        let declarations: Vec<_> = publication
+            .declarations
+            .iter()
+            .filter(|item| item.unit.as_str() == unit)
+            .map(InstalledDeclaration::of)
+            .collect();
+        let named: BTreeSet<_> = declarations.iter().map(|item| &item.symbol).collect();
+        let symbols = publication.objects.into_iter();
+        let symbols = symbols
+            .filter_map(InstalledSymbol::of)
+            .filter(|symbol| named.contains(&symbol.id))
+            .collect();
         Ok(Self {
+            stats,
             sources: Arc::new(sources),
-            analysis,
+            file,
+            revision: publication.revision,
+            declarations,
+            symbols,
         })
+    }
+
+    /// The bytes this analysis holds.
+    fn retained_bytes(&self) -> usize {
+        let parts = [
+            std::mem::size_of::<Self>(),
+            self.stats.as_deref().map_or(0, std::mem::size_of_val),
+            self.file.retained_bytes(),
+            self.sources.retained_bytes(),
+        ];
+        let declarations = self.declarations.iter();
+        let declarations = declarations.map(InstalledDeclaration::retained_bytes);
+        let symbols = self.symbols.iter().map(InstalledSymbol::retained_bytes);
+        let all = parts.into_iter().chain(declarations).chain(symbols);
+        all.fold(0, usize::saturating_add)
+    }
+
+    fn still_current(
+        &self,
+        at: (&PackageCallee, &CalleeRoots, &Path),
+        accepted: &rift_protocol::configuration::WorkspaceConfiguration,
+    ) -> bool {
+        self.stats
+            .as_ref()
+            .is_some_and(|stats| self.sources.still_current(stats, at, accepted))
     }
 }
 
 impl InstalledAnalyses {
-    /// Places `callee` in its source set's analysis, capturing and analyzing that set only
+    /// Places `callee` in its source set's analysis, which is taken from `kept` or captured
     /// the first time a target of this walk lands in it. A set whose capture or analysis
     /// failed names none of its targets, and `refusals` logs why once per package.
     pub(super) fn target(
         &mut self,
+        kept: &KeptAnalyses,
         callee: PackageCallee,
         roots: &CalleeRoots,
         tree: &Path,
@@ -171,12 +311,18 @@ impl InstalledAnalyses {
         let captured = match self.analyses.entry(set) {
             Entry::Occupied(held) => held.get().clone(),
             Entry::Vacant(vacant) => {
-                let captured = CapturedAnalysis::capture(&callee, roots, tree, accepted)
-                    .inspect_err(|error| {
-                        refusals.log(&vacant.key().package, callee.path(), error);
-                    })
-                    .ok()
-                    .map(Arc::new);
+                let set = vacant.key();
+                let held = kept.lock().get(set).cloned();
+                let current =
+                    held.filter(|held| held.still_current((&callee, roots, tree), accepted));
+                let captured = current.or_else(|| {
+                    let captured = CapturedAnalysis::capture(&callee, roots, tree, accepted)
+                        .inspect_err(|error| refusals.log(&set.package, callee.path(), error))
+                        .ok()
+                        .map(Arc::new)?;
+                    kept.keep(set, &captured);
+                    Some(captured)
+                });
                 vacant.insert(captured).clone()
             }
         }
@@ -185,10 +331,63 @@ impl InstalledAnalyses {
     }
 }
 
-#[derive(Debug)]
+/// What names one symbol of an installed document.
+#[derive(Clone, Debug)]
+pub(super) struct InstalledSymbol {
+    id: SymbolAddress,
+    name: String,
+    /// Its kind in the words of its language.
+    kind: String,
+    pub(super) kinds: Vec<SymbolKind>,
+    pub(super) language: Language,
+}
+
+impl InstalledSymbol {
+    /// `None` for a symbol without an established address.
+    fn of(symbol: Symbol) -> Option<Self> {
+        Some(Self {
+            id: symbol.fqdn?,
+            name: symbol.name,
+            kind: symbol.kind.0,
+            kinds: symbol.kinds,
+            language: symbol.language,
+        })
+    }
+
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(rift_protocol::retained_bytes([&self.id]))
+            .saturating_add(rift_protocol::retained_bytes([&self.name, &self.kind]))
+            .saturating_add(rift_protocol::retained_bytes(&self.kinds))
+            .saturating_add(rift_protocol::retained_bytes([&self.language]))
+    }
+}
+
+/// One declaration of an installed document.
+#[derive(Clone, Debug)]
 struct InstalledDeclaration {
+    symbol: SymbolAddress,
+    unit: SourceAddress,
     range: rift_protocol::read::TextRange,
     kind: Option<String>,
+}
+
+impl InstalledDeclaration {
+    fn of(item: &rift_protocol::index::PackageSymbol) -> Self {
+        Self {
+            symbol: item.symbol.clone(),
+            unit: item.unit.clone(),
+            range: item.range.clone(),
+            kind: item.syntax_element_kind.clone(),
+        }
+    }
+
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(rift_protocol::retained_bytes([&self.symbol]))
+            .saturating_add(rift_protocol::retained_bytes([&self.unit]))
+            .saturating_add(self.kind.as_ref().map_or(0, String::capacity))
+    }
 }
 
 impl InstalledTarget {
@@ -204,7 +403,6 @@ impl InstalledTarget {
 
     /// The declaration at `callee`'s position in an analysis of its own source set.
     fn select(callee: PackageCallee, captured: &CapturedAnalysis) -> Result<Self, RiftError> {
-        let analysis = &captured.analysis;
         let source = Arc::clone(
             captured
                 .sources
@@ -213,27 +411,23 @@ impl InstalledTarget {
                 .ok_or_else(coverage_failure)?,
         );
         let offset = u64::try_from(callee.byte_offset(&source)?).map_err(|_| coverage_failure())?;
-        let selected = declaration_at(analysis, callee.path(), offset)?;
-        let publication = analysis.publication();
-        let symbol = publication
-            .objects
+        let selected = declaration_at(&captured.file, &captured.declarations, offset)?;
+        let symbol = captured
+            .symbols
             .iter()
-            .find(|symbol| symbol.fqdn.as_ref() == Some(&selected.symbol))
+            .find(|symbol| symbol.id == selected.symbol)
             .ok_or_else(coverage_failure)?
             .clone();
-        let declarations = publication
+        let declarations = captured
             .declarations
             .iter()
             .filter(|item| item.symbol == selected.symbol && item.unit == selected.unit)
-            .map(|item| InstalledDeclaration {
-                range: item.range.clone(),
-                kind: item.syntax_element_kind.clone(),
-            })
+            .cloned()
             .collect();
         Ok(Self {
             callee,
             symbol,
-            revision: publication.revision.clone(),
+            revision: captured.revision.clone(),
             unit: selected.unit.clone(),
             target_source: SourceUnitSpan {
                 unit: selected.unit.clone(),
@@ -245,8 +439,8 @@ impl InstalledTarget {
         })
     }
 
-    pub(super) fn id(&self) -> Result<&SymbolAddress, RiftError> {
-        self.symbol.fqdn.as_ref().ok_or_else(coverage_failure)
+    pub(super) const fn id(&self) -> &SymbolAddress {
+        &self.symbol.id
     }
 
     pub(super) fn same_origin(&self, other: &Self) -> bool {
@@ -289,12 +483,12 @@ impl InstalledTarget {
         dataset: &mut GraphDatasetBuilder,
         include_syntax_element: Option<bool>,
     ) -> Result<(), RiftError> {
-        let id = self.id()?;
+        let id = self.id();
         let revision = RevisionIri::of(&self.revision)?;
         dataset.insert(GraphFact::SymbolDetails {
             address: SymbolNode::Established(id),
             name: &self.symbol.name,
-            kind: &self.symbol.kind.0,
+            kind: &self.symbol.kind,
             language: &self.symbol.language,
             revision: &revision,
         })?;
@@ -350,16 +544,12 @@ fn python_import_root(
     )
 }
 
+/// The one of `declarations` whose name in `file` stands at `offset`.
 fn declaration_at<'a>(
-    analysis: &'a rift_analysis::PackageAnalysis,
-    path: &rift_core::ProjectPath,
+    file: &AnalyzedFile,
+    declarations: &'a [InstalledDeclaration],
     offset: u64,
-) -> Result<&'a rift_protocol::index::PackageSymbol, RiftError> {
-    let file = analysis
-        .files()
-        .iter()
-        .find(|file| file.file().path() == path)
-        .ok_or_else(coverage_failure)?;
+) -> Result<&'a InstalledDeclaration, RiftError> {
     let declaration = file
         .file()
         .enclosing_symbol(offset, offset.checked_add(1).ok_or_else(coverage_failure)?)
@@ -376,9 +566,7 @@ fn declaration_at<'a>(
         .logical_identity_for_symbol(declaration)
         .ok_or_else(coverage_failure)?;
     let unit = file.placement().unit().to_string();
-    analysis
-        .publication()
-        .declarations
+    declarations
         .iter()
         .find(|item| {
             item.symbol.as_str() == identity.as_str()
@@ -414,6 +602,14 @@ pub(super) mod runs {
             runs.get(&(tree.to_path_buf(), document.to_owned()))
                 .copied()
                 .unwrap_or(0)
+        })
+    }
+
+    /// How many package analyses `tree`'s reads ran for any document.
+    pub(in crate::server::candidates::graph_query) fn total(tree: &Path) -> usize {
+        RUNS.lock().map_or(0, |runs| {
+            let own = runs.iter().filter(|((root, _), _)| root == tree);
+            own.map(|(_, count)| count).sum()
         })
     }
 }

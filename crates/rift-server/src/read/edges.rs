@@ -1,6 +1,7 @@
 //! Candidate edges projected from the occurrence publication of one read.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
+use std::sync::Arc;
 
 use rift_error::RiftError;
 use rift_index::PublicationEnd;
@@ -19,9 +20,14 @@ use rift_provider::{CandidateOccurrences, OccurrenceSelection, SymbolCandidateId
 
 use super::ReadService;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static ENCODINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Grouping of occurrences into one edge: owning contribution and candidate, target candidate,
 /// exact kind, portable kind and compatible target evidence.
-type EdgeKey = (String, Vec<u8>, OccurrenceCandidate, String, Vec<u8>);
+type EdgeKey = (String, Arc<[u8]>, OccurrenceCandidate, String, Arc<[u8]>);
 /// One physical occurrence with its target evidence.
 type EntryKey = (String, String, Vec<u8>);
 
@@ -415,25 +421,21 @@ impl ReadService {
     /// its byte range, or of the start of its owner when it has none. An occurrence whose
     /// file the index does not hold keeps no line.
     fn place_entries(&self, candidates: &mut [CandidateEdges]) {
-        let mut files = BTreeMap::<String, Option<Vec<usize>>>::new();
+        let mut files = BTreeMap::<&str, Option<Vec<usize>>>::new();
         for edge in candidates
             .iter_mut()
             .flat_map(|candidate| candidate.edges.iter_mut())
         {
             for entry in &mut edge.entries {
                 let (file, start) = match (&entry.source, &entry.range) {
-                    (Some(occurrence), _) => (
-                        occurrence.without_range(),
-                        occurrence.range().map(|range| range.start),
-                    ),
-                    (None, Some(range)) => (edge.from.without_range(), Some(range.start)),
-                    (None, None) => (
-                        edge.from.without_range(),
-                        edge.from.range().map(|range| range.start),
-                    ),
+                    (Some(occurrence), _) => {
+                        (occurrence, occurrence.range().map(|range| range.start))
+                    }
+                    (None, Some(range)) => (&edge.from, Some(range.start)),
+                    (None, None) => (&edge.from, edge.from.range().map(|range| range.start)),
                 };
-                let starts = files.entry(file.to_string()).or_insert_with(|| {
-                    let path = super::source_bytes::publication_path(&file).ok()?;
+                let starts = files.entry(file.unit_str()).or_insert_with(|| {
+                    let path = super::source_bytes::publication_path(file).ok()?;
                     let served = self.index.file(&path)?;
                     Some(rift_core::line::line_starts(served.source()))
                 });
@@ -541,7 +543,23 @@ fn binding(binding: &SymbolBinding) -> Option<SymbolBinding> {
 }
 
 fn encoded(value: &impl serde::Serialize) -> Result<Vec<u8>, SymbolUnavailableReason> {
+    #[cfg(test)]
+    ENCODINGS.set(ENCODINGS.get() + 1);
     serde_json::to_vec(value).map_err(|_| SymbolUnavailableReason::CorruptPublication)
+}
+
+/// Encodes each distinct key once for this projection.
+fn order_key<K: Ord + serde::Serialize>(
+    keys: &mut BTreeMap<K, Arc<[u8]>>,
+    key: K,
+) -> Result<Arc<[u8]>, SymbolUnavailableReason> {
+    match keys.entry(key) {
+        Entry::Occupied(held) => Ok(Arc::clone(held.get())),
+        Entry::Vacant(slot) => {
+            let bytes = encoded(slot.key())?.into();
+            Ok(Arc::clone(slot.insert(bytes)))
+        }
+    }
 }
 
 /// Adds the owned records of `candidate` as grouped edges: its selected records and the
@@ -555,26 +573,28 @@ fn project(
     include: EdgesInclude,
     adjacency: &mut CandidateEdgeProjection,
 ) -> Result<(), SymbolUnavailableReason> {
-    let occurrence = |record: &StoredOccurrence| {
-        (
-            record.source.without_range().to_string(),
-            record.key.clone(),
-        )
-    };
-    let mut widest = BTreeMap::<_, TextRange>::new();
+    fn occurrence(record: &StoredOccurrence) -> (&str, &str) {
+        (record.source.unit_str(), &record.key)
+    }
+    let mut widest = BTreeMap::<_, (&TextRange, &SourceAddress)>::new();
     for record in &candidate.records {
         if let Some(range) = record.source.range() {
             widest
                 .entry(occurrence(record))
                 .and_modify(|kept| {
-                    if width(range) > width(kept) {
-                        kept.clone_from(range);
+                    if width(range) > width(kept.0) {
+                        *kept = (range, &record.source);
                     }
                 })
-                .or_insert_with(|| range.clone());
+                .or_insert((range, &record.source));
         }
     }
+    // A caller can have several ranges and kinds. All callers of the same
+    // target share its order key for each kind.
+    let mut targets = BTreeMap::new();
+    let mut owners = BTreeMap::new();
     for portable in &candidate.portable {
+        let target = order_key(&mut targets, (portable.kind, &portable.target))?;
         for index in &portable.records {
             let record = &candidate.records[*index];
             let Some(owner) = &record.owner else {
@@ -583,10 +603,10 @@ fn project(
             let incoming = direction == TraversalDirection::In;
             let key = (
                 owner.source.to_string(),
-                encoded(&owner.candidate)?,
+                order_key(&mut owners, &owner.candidate)?,
                 record.target.candidate.clone(),
                 record.kind.0.clone(),
-                encoded(&(portable.kind, &portable.target))?,
+                Arc::clone(&target),
             );
             let (edge, entries) = adjacency.edges.entry(key).or_insert_with(|| {
                 (
@@ -608,18 +628,14 @@ fn project(
             if include.providers {
                 edge.providers.insert(record.provider);
             }
-            let source = match widest.get(&occurrence(record)) {
-                Some(range) => record
-                    .source
-                    .with_range(range.clone())
-                    .map_err(|_| SymbolUnavailableReason::CorruptPublication)?,
-                None => record.source.clone(),
-            };
-            let entry = entry(record, &source, &owner.source);
             let (unit, occurrence) = occurrence(record);
+            let source = widest
+                .get(&(unit, occurrence))
+                .map_or(&record.source, |(_, source)| *source);
+            let entry = entry(record, source, &owner.source);
             let key = (
-                unit,
-                occurrence,
+                unit.to_owned(),
+                occurrence.to_owned(),
                 encoded(&(
                     &entry.target_source,
                     &entry.target_binding,
@@ -644,14 +660,14 @@ pub(super) fn entry(
     occurrence: &SourceAddress,
     from: &SourceAddress,
 ) -> EdgeEntry {
-    let local = occurrence.without_range() == from.without_range();
+    let local = occurrence.unit_str() == from.unit_str();
     let target = &record.target;
     let (range, source) = match &target.scope {
         Some(scope)
             if target
                 .source
                 .as_ref()
-                .is_some_and(|source| source.without_range() == scope.without_range()) =>
+                .is_some_and(|source| source.unit_str() == scope.unit_str()) =>
         {
             (scope.range().cloned(), None)
         }

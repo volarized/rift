@@ -23,6 +23,7 @@ mod provider;
 mod python;
 pub mod registry;
 mod rust;
+mod spelling;
 mod static_analysis;
 mod text;
 mod toml;
@@ -53,7 +54,9 @@ pub use held_tree::HeldTree;
 pub use html::HtmlSyntaxProvider;
 pub use javascript::JavaScriptSyntaxProvider;
 pub use json::JsonSyntaxProvider;
-pub use jvm::{JvmLanguage, JvmOccurrence, JvmOccurrenceKind, JvmOccurrences};
+pub use jvm::{
+    JvmLanguage, JvmOccurrence, JvmOccurrenceKind, JvmOccurrences, java_infers, java_infers_kind,
+};
 pub use language::{LanguageDefinition, ShippedLanguage, definitions};
 pub use markdown::{
     MARKDOWN_INLINE_RANGES_MAX, MARKDOWN_PROGRESS_CALLBACKS_MAX, MarkdownBlockFact,
@@ -67,8 +70,12 @@ pub use python::{
 };
 pub use rust::{
     RustAttribute, RustGrammarSyntaxKind, RustKeyword, RustMacroName, RustQuery, RustQueryCapture,
-    RustSourceModule, RustStandardDerive, RustStdName, RustSymbolKind, RustSyntaxProvider,
-    RustToolNamespace,
+    RustSourceModule, RustStandardDerive, RustStandardMacro, RustStdName, RustSymbolKind,
+    RustSyntaxProvider, RustToolNamespace,
+};
+pub use spelling::{
+    RustRename, RustWords, leading_name, name_places, names_in, placed_names, plain_name,
+    rust_macro_calls, rust_renames, rust_words,
 };
 pub use static_analysis::{
     HeritageEdge, PythonClassCheck, PythonDeletion, PythonPosition, RustPreludeMacros,

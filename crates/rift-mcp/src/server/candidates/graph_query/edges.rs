@@ -1541,10 +1541,12 @@ impl<'request> AdjacencyWalk<'request> {
         let Some((target, error)) = changed.first() else {
             return Ok(());
         };
+        let targets = changed.iter().map(|(target, _)| target.as_ref());
+        self.server.installed_analyses.release(targets);
         accept_changed_dependency(target, changed.len(), error)?;
         let changed = changed
             .iter()
-            .filter_map(|(target, _)| target.id().ok().cloned())
+            .map(|(target, _)| target.id().clone())
             .collect();
         self.acquired.leave_out_edges_of(&changed);
         Ok(())

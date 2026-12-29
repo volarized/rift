@@ -388,6 +388,16 @@ class Sample {
         let end = usize::try_from(range.end).expect("fixture offset");
         assert_eq!(text.get(start..end), Some(name));
     }
+    assert!(rift_syntax::java_infers(text));
+    assert!(rift_syntax::java_infers(
+        "class A { void a() { var b = c(); } }"
+    ));
+    assert!(!rift_syntax::java_infers(
+        "class A { int value; void a(B variable) {} }"
+    ));
+    for (kind, infers) in [("parameter", true), ("variable", true), ("field", false)] {
+        assert_eq!(rift_syntax::java_infers_kind(kind), infers, "{kind}");
+    }
     let (complete, references) = occurrences(text, JvmLanguage::Java, JvmOccurrenceKind::Reference);
     assert!(complete);
     for name in ["plainArg", "wrappedArg", "item", "opened"] {

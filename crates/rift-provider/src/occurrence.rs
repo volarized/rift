@@ -1,5 +1,6 @@
 //! Candidate-bound occurrence publication, selection and portable grouping.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{ContributionReference, ProviderId, ProviderSymbolId};
@@ -15,8 +16,14 @@ use rift_protocol::{
 
 use crate::{CandidateContribution, SymbolCandidateCatalog, SymbolCandidateIdentity};
 
-type OriginalRows = BTreeMap<Vec<u8>, StoredOccurrence>;
-type CandidateRows = BTreeMap<OccurrenceCandidate, OriginalRows>;
+type OriginalRows<'a> = BTreeMap<Vec<u8>, Vec<&'a StoredOccurrence>>;
+type CandidateRows<'a> = BTreeMap<&'a OccurrenceCandidate, OriginalRows<'a>>;
+
+#[cfg(test)]
+thread_local! {
+    static ENCODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static QUALIFIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Converts stable internal candidate membership to its stored representation.
 impl From<&SymbolCandidateIdentity> for OccurrenceCandidate {
@@ -269,7 +276,7 @@ impl OccurrencePublication {
                 let rows = rows
                     .remove(&OccurrenceCandidate::from(identity))
                     .unwrap_or_default();
-                let records = rows.into_values().collect::<Vec<_>>();
+                let records = ordered_records(rows)?;
                 let portable = group(&records, context, &request.kinds)?;
                 Ok(CandidateOccurrences {
                     identity: identity.clone(),
@@ -294,61 +301,66 @@ impl OccurrencePublication {
         candidates: &BTreeMap<&SymbolCandidateIdentity, Vec<&CandidateContribution>>,
         context: &LocalContext,
         request: &OccurrenceSelection,
-    ) -> Result<CandidateRows, SymbolUnavailableReason> {
+    ) -> Result<CandidateRows<'_>, SymbolUnavailableReason> {
         let mut rows = CandidateRows::new();
         let members = candidates
             .iter()
-            .map(|(identity, members)| (OccurrenceCandidate::from(*identity), (*identity, members)))
+            .map(|(identity, members)| (OccurrenceCandidate::from(*identity), members))
             .collect::<BTreeMap<_, _>>();
-        let applicable = || {
-            self.records
-                .iter()
-                .filter(|row| applicable_row(row, context, request))
-        };
-        for row in applicable() {
+        let mut physical = BTreeMap::<_, Vec<_>>::new();
+        for row in &self.records {
+            if !applicable_row(row, context, request) {
+                continue;
+            }
             let endpoint = match request.direction {
                 TraversalDirection::In => Some(&row.target.candidate),
                 TraversalDirection::Out => row.owner.as_ref().map(|owner| &owner.candidate),
             };
-            let Some((identity, members)) = endpoint.and_then(|key| members.get(key)) else {
-                continue;
-            };
-            if selected_row(row, identity, members, request) {
-                retain_record(
-                    rows.entry(OccurrenceCandidate::from(*identity))
-                        .or_default(),
-                    row,
-                )?;
-            }
+            let selected = endpoint.filter(|&key| {
+                members
+                    .get(key)
+                    .is_some_and(|held| selected_row(row, held, request))
+            });
+            physical
+                .entry((unit_key(&row.source, context)?, &row.key))
+                .or_default()
+                .push((row, selected));
         }
-        // Competing claims at a selected physical occurrence follow its selected records. Claims
-        // compare on their complete target evidence: candidate, source and callable scope.
-        let mut physical = BTreeMap::<(String, String), BTreeMap<_, BTreeSet<_>>>::new();
-        for (candidate, records) in &rows {
-            for record in records.values() {
-                physical
-                    .entry(physical_key(record, context)?)
-                    .or_default()
-                    .entry(candidate.clone())
-                    .or_default()
-                    .insert((
-                        record.target.candidate.clone(),
-                        target_key(&record.target, context)?,
-                    ));
-            }
-        }
-        for row in applicable() {
-            let Some(selected) = physical.get(&physical_key(row, context)?) else {
-                continue;
-            };
-            let target = (
-                row.target.candidate.clone(),
-                target_key(&row.target, context)?,
-            );
-            for (candidate, targets) in selected {
-                if !targets.contains(&target) {
-                    let records = rows.entry(candidate.clone()).or_default();
+
+        for claims in physical.into_values() {
+            // If every claim selects the same candidate, it already has every
+            // competing claim, including the other ranges of the same call.
+            if let Some(candidate) = claims[0].1
+                && claims
+                    .iter()
+                    .all(|(_, selected)| *selected == Some(candidate))
+            {
+                let records = rows.entry(candidate).or_default();
+                for (row, _) in claims {
                     retain_record(records, row)?;
+                }
+                continue;
+            }
+            // Each selected candidate also keeps claims with different target evidence.
+            let mut selected = BTreeMap::<_, BTreeSet<_>>::new();
+            let mut targets = Vec::new();
+            for (row, candidate) in claims {
+                let target = (&row.target.candidate, target_key(&row.target, context)?);
+                if let Some(candidate) = candidate {
+                    retain_record(rows.entry(candidate).or_default(), row)?;
+                    selected
+                        .entry(candidate)
+                        .or_default()
+                        .insert(target.clone());
+                }
+                targets.push((row, target));
+            }
+            for (candidate, held) in selected {
+                let records = rows.entry(candidate).or_default();
+                for (row, target) in &targets {
+                    if !held.contains(target) {
+                        retain_record(records, row)?;
+                    }
                 }
             }
         }
@@ -373,10 +385,14 @@ fn validate(row: &StoredOccurrence) -> Result<(), SymbolUnavailableReason> {
     identity(&row.target.candidate)?;
     if let Some(owner) = &row.owner {
         identity(&owner.candidate)?;
-        ProviderId::new(&owner.provider)
-            .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
-        ProviderSymbolId::new(&owner.member)
-            .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
+        if owner.provider != owner.candidate.provider {
+            ProviderId::new(&owner.provider)
+                .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
+        }
+        if owner.member != owner.candidate.member {
+            ProviderSymbolId::new(&owner.member)
+                .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
+        }
     }
     Ok(())
 }
@@ -385,23 +401,60 @@ fn in_context(source: &SourceAddress, context: &LocalContext) -> bool {
     source.namespace() != SourceNamespace::Local || context.accept_source(source).is_ok()
 }
 
-fn physical_key(
-    row: &StoredOccurrence,
-    context: &LocalContext,
-) -> Result<(String, String), SymbolUnavailableReason> {
-    Ok((
-        qualified(&row.source.without_range(), context)?,
-        row.key.clone(),
-    ))
+/// Groups claims by the encoded source, the first field of an encoded record.
+fn retain_record<'a>(
+    records: &mut OriginalRows<'a>,
+    row: &'a StoredOccurrence,
+) -> Result<(), SymbolUnavailableReason> {
+    let source =
+        serde_json::to_vec(&row.source).map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
+    records.entry(source).or_default().push(row);
+    Ok(())
 }
 
-/// Retains `row` once under its encoded claim.
-fn retain_record(
-    records: &mut OriginalRows,
-    row: &StoredOccurrence,
+/// Claims are ordered by their encoded fields. After the source come the key,
+/// owner, target and exact kind. When the endpoints and key agree, the kind
+/// sorts as plain text because its alphabet needs no JSON escapes.
+fn ordered_records(
+    rows: OriginalRows<'_>,
+) -> Result<Vec<StoredOccurrence>, SymbolUnavailableReason> {
+    let mut records = Vec::with_capacity(rows.len());
+    for mut claims in rows.into_values() {
+        let first = claims[0];
+        if claims.len() == 1 {
+            records.push(first.clone());
+        } else if claims.iter().all(|row| {
+            row.key == first.key && row.owner == first.owner && row.target == first.target
+        }) {
+            claims.sort_by(|left, right| left.kind.0.cmp(&right.kind.0));
+            for group in claims.chunk_by(|left, right| left.kind == right.kind) {
+                append_distinct(group, &mut records)?;
+            }
+        } else {
+            append_distinct(&claims, &mut records)?;
+        }
+    }
+    Ok(records)
+}
+
+/// Keeps the first copy of each claim in encoded order.
+fn append_distinct(
+    claims: &[&StoredOccurrence],
+    records: &mut Vec<StoredOccurrence>,
 ) -> Result<(), SymbolUnavailableReason> {
-    let key = serde_json::to_vec(row).map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
-    records.entry(key).or_insert_with(|| row.clone());
+    if let [only] = claims {
+        records.push((*only).clone());
+        return Ok(());
+    }
+    let mut distinct = BTreeMap::new();
+    for &row in claims {
+        #[cfg(test)]
+        ENCODED.set(ENCODED.get() + 1);
+        let key =
+            serde_json::to_vec(row).map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
+        distinct.entry(key).or_insert(row);
+    }
+    records.extend(distinct.into_values().cloned());
     Ok(())
 }
 
@@ -433,64 +486,58 @@ fn applicable_row(
 
 fn selected_row(
     row: &StoredOccurrence,
-    selected: &SymbolCandidateIdentity,
     members: &[&CandidateContribution],
     request: &OccurrenceSelection,
 ) -> bool {
-    let key = OccurrenceCandidate::from(selected);
     match request.direction {
         TraversalDirection::Out => row.owner.as_ref().is_some_and(|owner| {
-            owner.candidate == key
-                && members.iter().any(|member| {
-                    owner.provider == member.member().provider().as_str()
-                        && owner.member == member.member().symbol().as_str()
-                        && member.matches_source(&owner.source)
-                })
+            members.iter().any(|member| {
+                owner.provider == member.member().provider().as_str()
+                    && owner.member == member.member().symbol().as_str()
+                    && member.matches_source(&owner.source)
+            })
         }),
-        TraversalDirection::In => {
-            row.target.candidate == key
-                && row
-                    .target
-                    .source
-                    .as_ref()
-                    .is_none_or(|source| members.iter().any(|member| member.matches_source(source)))
-        }
+        TraversalDirection::In => row
+            .target
+            .source
+            .as_ref()
+            .is_none_or(|source| members.iter().any(|member| member.matches_source(source))),
     }
 }
 
-#[derive(Eq, Ord, PartialEq, PartialOrd)]
-struct GroupKey {
-    source: String,
-    occurrence: String,
-    owner: Vec<u8>,
-    candidate: OccurrenceCandidate,
-    kind: Option<EdgeKind>,
-}
-type TargetKey = (Option<String>, Option<String>);
-fn qualified(
-    source: &SourceAddress,
+type TargetKey<'a> = (Option<Cow<'a, str>>, Option<Cow<'a, str>>);
+
+fn qualified<'a>(
+    source: &'a SourceAddress,
     context: &LocalContext,
-) -> Result<String, SymbolUnavailableReason> {
+    spelling: fn(&SourceAddress) -> &str,
+) -> Result<Cow<'a, str>, SymbolUnavailableReason> {
+    if context.is_qualified(source) {
+        return Ok(Cow::Borrowed(spelling(source)));
+    }
+    #[cfg(test)]
+    QUALIFIED.set(QUALIFIED.get() + 1);
     context
         .qualify_source(source)
-        .map(|source| source.to_string())
+        .map(|source| Cow::Owned(spelling(&source).to_owned()))
         .map_err(|_| SymbolUnavailableReason::Selection)
 }
-fn target_key(
-    target: &OccurrenceTarget,
+
+fn unit_key<'a>(
+    source: &'a SourceAddress,
     context: &LocalContext,
-) -> Result<TargetKey, SymbolUnavailableReason> {
+) -> Result<Cow<'a, str>, SymbolUnavailableReason> {
+    qualified(source, context, SourceAddress::unit_str)
+}
+
+fn target_key<'a>(
+    target: &'a OccurrenceTarget,
+    context: &LocalContext,
+) -> Result<TargetKey<'a>, SymbolUnavailableReason> {
+    let key = |source| qualified(source, context, SourceAddress::as_str);
     Ok((
-        target
-            .source
-            .as_ref()
-            .map(|source| qualified(source, context))
-            .transpose()?,
-        target
-            .scope
-            .as_ref()
-            .map(|source| qualified(source, context))
-            .transpose()?,
+        target.source.as_ref().map(key).transpose()?,
+        target.scope.as_ref().map(key).transpose()?,
     ))
 }
 fn extends(richer: &TargetKey, partial: &TargetKey) -> bool {
@@ -509,40 +556,49 @@ fn group(
     context: &LocalContext,
     kinds: &BTreeSet<EdgeKind>,
 ) -> Result<Vec<PortableOccurrence>, SymbolUnavailableReason> {
-    let mut groups = BTreeMap::<GroupKey, Vec<usize>>::new();
+    let mut places = BTreeMap::<_, Vec<_>>::new();
     for (index, row) in records.iter().enumerate() {
-        let owner = serde_json::to_vec(
-            &row.owner
-                .as_ref()
-                .map(|owner| {
-                    qualified(&owner.source, context).map(|source| (&owner.candidate, source))
-                })
-                .transpose()?,
-        )
-        .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
-        for kind in row
-            .kinds
-            .iter()
-            .copied()
-            .map(Some)
-            .chain(row.kinds.is_empty().then_some(None))
-            .filter(|kind| kinds.is_empty() || kind.is_some_and(|kind| kinds.contains(&kind)))
-        {
-            groups
-                .entry(GroupKey {
-                    source: qualified(&row.source.without_range(), context)?,
-                    occurrence: row.key.clone(),
-                    owner: owner.clone(),
-                    candidate: row.target.candidate.clone(),
-                    kind,
-                })
-                .or_default()
-                .push(index);
-        }
+        let owner = row
+            .owner
+            .as_ref()
+            .map(|owner| {
+                qualified(&owner.source, context, SourceAddress::as_str)
+                    .map(|source| (&owner.candidate, source))
+            })
+            .transpose()?;
+        let place = (unit_key(&row.source, context)?, &row.key);
+        places.entry(place).or_default().push((index, owner));
     }
     let mut result = Vec::new();
-    for (key, indices) in groups {
-        group_targets(records, context, key.kind, &indices, &mut result)?;
+    for claims in places.into_values() {
+        // Only different owners of the same physical use need an encoded order.
+        let shared = claims.iter().any(|(_, owner)| *owner != claims[0].1);
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        for (index, owner) in claims {
+            let owner = if shared {
+                serde_json::to_vec(&owner)
+                    .map_err(|_| SymbolUnavailableReason::CorruptPublication)?
+            } else {
+                Vec::new()
+            };
+            let row = &records[index];
+            for kind in row
+                .kinds
+                .iter()
+                .copied()
+                .map(Some)
+                .chain(row.kinds.is_empty().then_some(None))
+                .filter(|kind| kinds.is_empty() || kind.is_some_and(|kind| kinds.contains(&kind)))
+            {
+                groups
+                    .entry((owner.clone(), &row.target.candidate, kind))
+                    .or_default()
+                    .push(index);
+            }
+        }
+        for ((_, _, kind), indices) in groups {
+            group_targets(records, context, kind, indices, &mut result)?;
+        }
     }
     Ok(result)
 }
@@ -551,15 +607,27 @@ fn group_targets(
     records: &[StoredOccurrence],
     context: &LocalContext,
     kind: Option<EdgeKind>,
-    indices: &[usize],
+    indices: Vec<usize>,
     result: &mut Vec<PortableOccurrence>,
 ) -> Result<(), SymbolUnavailableReason> {
-    let targets = indices
-        .iter()
-        .map(|index| {
-            target_key(&records[*index].target, context).map(|key| (key, &records[*index].target))
-        })
-        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    let mut keys = Vec::with_capacity(indices.len());
+    let mut targets = BTreeMap::new();
+    for &index in &indices {
+        let target = &records[index].target;
+        let key = target_key(target, context)?;
+        targets.insert(key.clone(), target);
+        keys.push(key);
+    }
+    if targets.len() == 1
+        && let Some(&target) = targets.values().next()
+    {
+        result.push(PortableOccurrence {
+            kind,
+            target: target.clone(),
+            records: indices,
+        });
+        return Ok(());
+    }
     let maximal = targets
         .keys()
         .filter(|target| {
@@ -569,15 +637,14 @@ fn group_targets(
         })
         .collect::<Vec<_>>();
     let mut selected = BTreeMap::<TargetKey, Vec<usize>>::new();
-    for index in indices {
-        let key = target_key(&records[*index].target, context)?;
+    for (index, key) in indices.into_iter().zip(keys) {
         let mut compatible = maximal.iter().filter(|target| extends(target, &key));
         let first = compatible.next();
         let binding = match (first, compatible.next()) {
             (Some(only), None) => (*only).clone(),
             _ => key,
         };
-        selected.entry(binding).or_default().push(*index);
+        selected.entry(binding).or_default().push(index);
     }
     result.extend(
         selected

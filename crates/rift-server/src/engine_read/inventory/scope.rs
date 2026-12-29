@@ -19,6 +19,13 @@ pub enum EngineInventoryScope {
     Nothing,
     /// The declarations of the address name every such edge.
     Address,
+    /// The address is a type of the project. The Rust and Java declarations that can have one
+    /// are those [`ReadService::engine_incoming_files`] reads.
+    Naming {
+        /// Whether a declaration of another language can have one. Such a declaration can
+        /// leave its type out, so each of them is asked about.
+        inferring: bool,
+    },
     /// Each declaration of the project can name one.
     Project,
 }
@@ -74,12 +81,27 @@ impl ReadService {
         }
         // Each of these edges ends at a type. An address the project does not declare can be
         // a type of a dependency.
-        let ends = files.is_empty()
-            || graph_bindings(self.index(), address)?
-                .iter()
-                .any(|declaration| declaration.symbol.kinds.contains(&SymbolKind::Type));
-        Ok(if ends {
+        let is_type = |declaration: &rift_index::SymbolMatch<'_>| {
+            declaration.symbol.kinds.contains(&SymbolKind::Type)
+        };
+        Ok(if files.is_empty() {
             EngineInventoryScope::Project
+        } else if graph_bindings(self.index(), address)?.iter().any(is_type) {
+            // No declaration of another language reaches a type of Rust, and only those of
+            // Kotlin reach one of Java.
+            let is_kotlin = |file: &IndexedFile| {
+                matches!(
+                    ShippedLanguage::of(file.syntax().language()),
+                    Some(ShippedLanguage::Kotlin | ShippedLanguage::KotlinScript)
+                )
+            };
+            EngineInventoryScope::Naming {
+                inferring: match ShippedLanguage::of(&address.language()) {
+                    Some(ShippedLanguage::Rust) => false,
+                    Some(ShippedLanguage::Java) => self.index().files().any(is_kotlin),
+                    _ => true,
+                },
+            }
         } else {
             EngineInventoryScope::Nothing
         })

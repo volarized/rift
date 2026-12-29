@@ -5,9 +5,24 @@ use rift_core::{ContributionOrigin, PackageIdentity, ProjectPath, SourceKind, So
 use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::read::RuntimeIdentity;
 
-use super::{InstalledRefusals, SourcePackage, declaration_at};
+use super::{InstalledDeclaration, InstalledRefusals, SourcePackage, coverage_failure};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn declaration_at(
+    analysis: &rift_analysis::PackageAnalysis,
+    path: &ProjectPath,
+    offset: u64,
+) -> Result<InstalledDeclaration, rift_error::RiftError> {
+    let file = analysis
+        .files()
+        .iter()
+        .find(|file| file.file().path() == path)
+        .ok_or_else(coverage_failure)?;
+    let declarations = &analysis.publication().declarations;
+    let declarations: Vec<_> = declarations.iter().map(InstalledDeclaration::of).collect();
+    super::declaration_at(file, &declarations, offset).cloned()
+}
 
 #[test]
 fn installed_declarations_use_original_namespace_and_engine_position() -> TestResult {

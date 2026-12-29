@@ -21,7 +21,8 @@ mod keywords;
 pub(crate) mod local_bindings;
 mod outside_body;
 pub use keywords::{
-    RustAttribute, RustKeyword, RustMacroName, RustStandardDerive, RustStdName, RustToolNamespace,
+    RustAttribute, RustKeyword, RustMacroName, RustStandardDerive, RustStandardMacro, RustStdName,
+    RustToolNamespace,
 };
 pub(crate) use outside_body::is_same_outside_body;
 

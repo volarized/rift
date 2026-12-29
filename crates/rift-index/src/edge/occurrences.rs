@@ -568,6 +568,8 @@ impl crate::WorkspaceIndex {
 pub(crate) struct OccurrenceMembers {
     contributions: Vec<CandidateContribution>,
     coordinates: Vec<Coordinate>,
+    /// One member with the qualified address of each admitted file.
+    files: BTreeMap<SourceUnitId, usize>,
     members: BTreeMap<Coordinate, Vec<usize>>,
     scopes: Owners,
     by_owner: BTreeMap<SymbolAddress, Vec<usize>>,
@@ -632,7 +634,7 @@ impl OccurrenceMembers {
             .in_local_context(context)
             .map_err(|_| SymbolUnavailableReason::Selection)?;
         let mut members = Self::empty();
-        members.admit(catalog.contributions(), true)?;
+        members.admit(catalog.into_contributions(), true)?;
         members.scopes = owner_scopes(members.members.keys());
         members.with_modules(index, language, context)
     }
@@ -642,6 +644,7 @@ impl OccurrenceMembers {
         Self {
             contributions: Vec::new(),
             coordinates: Vec::new(),
+            files: BTreeMap::new(),
             members: BTreeMap::new(),
             scopes: BTreeMap::new(),
             by_owner: BTreeMap::new(),
@@ -651,9 +654,9 @@ impl OccurrenceMembers {
 
     /// Adds each of `contributions` that has a local file coordinate. One that is `placed`
     /// owns the uses it encloses; a file module encloses nothing, so no coordinate reaches it.
-    fn admit<'a>(
+    fn admit(
         &mut self,
-        contributions: impl Iterator<Item = &'a CandidateContribution>,
+        contributions: impl Iterator<Item = CandidateContribution>,
         placed: bool,
     ) -> Result<(), SymbolUnavailableReason> {
         for contribution in contributions {
@@ -661,6 +664,7 @@ impl OccurrenceMembers {
                 continue;
             };
             let position = self.contributions.len();
+            self.files.entry(coordinate.0.clone()).or_insert(position);
             if placed {
                 self.members
                     .entry(coordinate.clone())
@@ -675,7 +679,7 @@ impl OccurrenceMembers {
                 .entry(contribution.member().clone())
                 .or_default()
                 .push(position);
-            self.contributions.push(contribution.clone());
+            self.contributions.push(contribution);
             self.coordinates.push(coordinate);
         }
         Ok(())
@@ -701,7 +705,7 @@ impl OccurrenceMembers {
             .map_err(|_| SymbolUnavailableReason::ReadFailed)?
             .in_local_context(context)
             .map_err(|_| SymbolUnavailableReason::Selection)?;
-        self.admit(modules.contributions(), false)?;
+        self.admit(modules.into_contributions(), false)?;
         Ok(self)
     }
 
@@ -797,6 +801,26 @@ impl OccurrenceMembers {
             .collect()
     }
 
+    /// Uses in a declared file share the local context of its declarations.
+    fn source_at(
+        &self,
+        coordinate: &Coordinate,
+        context: &LocalContext,
+    ) -> Result<SourceAddress, SymbolUnavailableReason> {
+        let (unit, start, end) = coordinate;
+        if let Some(position) = self.files.get(unit) {
+            return self.contributions[*position]
+                .source()
+                .uri
+                .with_range(TextRange {
+                    start: *start,
+                    end: *end,
+                })
+                .map_err(|_| SymbolUnavailableReason::CorruptPublication);
+        }
+        local_source(coordinate, context)
+    }
+
     /// The use of one captured static row.
     fn static_use(
         &self,
@@ -815,7 +839,7 @@ impl OccurrenceMembers {
         let target = row.target_source.map(coordinate);
         let targets = self.normalized_targets(&row.target, target.as_ref(), context)?;
         Ok(Use {
-            source: local_source(&unit, context)?,
+            source: self.source_at(&unit, context)?,
             unit,
             key: format!("{}-{}", range.start, range.end),
             callee: row.callee,
@@ -854,7 +878,7 @@ impl OccurrenceMembers {
         let targets = self.normalized_targets(edge.target(), target.as_ref(), context)?;
         let kind = rift_analysis::edge_kind(edge.kind());
         Ok(Some(Use {
-            source: local_source(&unit, context)?,
+            source: self.source_at(&unit, context)?,
             key: format!("{}-{}", unit.1, unit.2),
             unit,
             callee: None,
@@ -923,7 +947,7 @@ impl OccurrenceMembers {
             context,
         )?;
         Ok(Some(Use {
-            source: local_source(&unit, context)?,
+            source: self.source_at(&unit, context)?,
             key: format!("{}-{}", unit.1, unit.2),
             unit,
             callee: None,
@@ -985,7 +1009,7 @@ impl OccurrenceMembers {
         if holders.is_empty() {
             return Ok(Vec::new());
         }
-        let scope = local_source(source, context)?;
+        let scope = self.source_at(source, context)?;
         Ok(holders
             .iter()
             .map(|position| (*position, Some(scope.clone())))
@@ -1129,6 +1153,9 @@ fn unresolved(
     SymbolAddress,
     Option<rift_protocol::identity::SymbolAddressNamespace>,
 )> {
+    if !targets.is_empty() {
+        return None;
+    }
     let NormalizedTarget::Symbol(symbol) = target else {
         return None;
     };
@@ -1140,7 +1167,7 @@ fn unresolved(
         )
     });
     let module = !release && symbol.path().declarations().is_empty();
-    (targets.is_empty() && (release || module)).then(|| (symbol.clone(), owner.cloned()))
+    (release || module).then(|| (symbol.clone(), owner.cloned()))
 }
 
 fn membership(member: &CandidateContribution) -> Membership {

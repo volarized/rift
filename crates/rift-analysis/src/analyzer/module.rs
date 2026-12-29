@@ -21,6 +21,7 @@ use crate::{
 };
 
 mod errors;
+mod jvm;
 pub(crate) mod python;
 mod rust;
 mod rust_cache;
@@ -383,7 +384,7 @@ fn prepare_partitions<T: Send, R: Send>(
 }
 
 type HeldDocumentAnchors<'a> =
-    dyn Fn(&SelectedFile<'_>) -> Option<Arc<BTreeMap<String, SymbolAddress>>> + 'a;
+    dyn Fn(&SelectedFile<'_>) -> Option<Arc<rift_syntax::DocumentPlacement>> + 'a;
 
 /// The files of a captured workspace, and what an earlier capture of it prepared from them.
 struct CapturedWorkspace<'a> {
@@ -434,6 +435,7 @@ fn finish_context(
         .map(|source| (source.path().as_str(), *source))
         .collect::<BTreeMap<_, _>>();
     let python = prepare_python(input, selected, &captured, workspace, &mut prepared);
+    jvm::prepare(input, selected, &mut prepared, workspace);
     prepare_documents(input, selected, &captured, &mut prepared, workspace);
     (prepared, python)
 }
@@ -556,8 +558,9 @@ fn prepare_documents(
         {
             continue;
         }
-        let anchors = if let Some(anchors) =
-            workspace.and_then(|workspace| (workspace.anchors)(file))
+        let anchors = if let Some(anchors) = workspace
+            .and_then(|workspace| (workspace.anchors)(file))
+            .and_then(|placement| placement.shared_identity_anchors().cloned())
         {
             reused += 1;
             anchors

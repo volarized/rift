@@ -4,6 +4,7 @@ use super::{ByteRange, SyntaxDocument};
 use crate::ShippedLanguage;
 use crate::ecmascript::EcmaScriptKeyword;
 use crate::rust::RustKeyword;
+use crate::spelling::in_word;
 
 impl SyntaxDocument {
     /// The range of every name in `source`, the text of this document, in source order.
@@ -126,10 +127,6 @@ fn words(
         }
         at += word.len() as u64;
     }
-}
-
-fn in_word(letter: char) -> bool {
-    letter.is_alphanumeric() || matches!(letter, '_' | '$')
 }
 
 #[cfg(test)]

@@ -33,6 +33,7 @@ use super::super::{
 };
 use edges::AcquiredAdjacency;
 pub(crate) use edges::EngineInventoryCache;
+pub(crate) use installed::KeptAnalyses;
 
 /// Settings and presentation retained with one query execution.
 pub(crate) struct QueryPageOptions<'a> {

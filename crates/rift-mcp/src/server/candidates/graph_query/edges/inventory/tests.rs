@@ -373,11 +373,11 @@ async fn a_second_capture_of_a_package_symbol_keeps_the_walk()
         return Err("two captures".into());
     };
     let read = |target: &Arc<super::super::InstalledTarget>| {
-        let id = target.id()?.clone();
-        Ok::<_, RiftError>(InventoryRead {
+        let id = target.id().clone();
+        InventoryRead {
             installed: BTreeMap::from([(id, Arc::clone(target))]),
             ..Default::default()
-        })
+        }
     };
     let in_time = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(600));
     for (second, reread_until, ended) in [
@@ -386,15 +386,15 @@ async fn a_second_capture_of_a_package_symbol_keeps_the_walk()
         (edited, None, AttemptEnd::Answered),
     ] {
         let mut acquired = super::super::AcquiredAdjacency::default();
-        acquired.admit_package_details(&read(first)?)?;
-        let second = read(second)?;
+        acquired.admit_package_details(&read(first))?;
+        let second = read(second);
         let (admitted, end) = noting_moved_tree(reread_until, async {
             acquired.admit_package_details(&second)
         })
         .await;
         assert_eq!(end, ended);
         assert_eq!(admitted.is_ok(), ended == AttemptEnd::Answered);
-        assert!(Arc::ptr_eq(&acquired.installed[first.id()?], first));
+        assert!(Arc::ptr_eq(&acquired.installed[first.id()], first));
     }
     Ok(())
 }
@@ -539,7 +539,7 @@ async fn a_dropped_preparation_gives_its_worker_place_back()
     let input = resolved.published.reads.local_search_view_input()?;
     let (seeds, _) = input.inventory_seeds()?;
     let inventory = InventorySelection {
-        seeds: &seeds,
+        seeds: InventorySeeds::Declarations(&seeds),
         facts: rift_server::EngineInventorySelection {
             calls: false,
             references: true,
@@ -840,6 +840,7 @@ async fn the_names_in_a_declaration_give_the_references_of_the_whole_read()
                 types: rift_search::sparql::TypeSelection::default(),
                 batch_inputs: 4,
             };
+            let seeds = InventorySeeds::Declarations(seeds);
             let inventory = InventorySelection { seeds, facts };
             let end = tokio::time::Instant::now() + SPELLED_READ_MAX;
             Box::pin(server.read_engine_inventory(&resolved, &engines, &inventory, end)).await
@@ -920,6 +921,388 @@ async fn the_edges_of_one_function_ask_nothing_about_the_rest_of_the_project()
             let found = targets.iter().any(|one| one.ends_with(target));
             assert!(found, "{target}: {targets:?}");
         }
+        server.engine_pool().await.shutdown().await;
+        let requests = std::fs::read_to_string(beside.path().join("requests"))?;
+        let questions = requests
+            .lines()
+            .filter(|one| one.starts_with("textDocument/"));
+        asked.push(questions.count());
+    }
+    assert_eq!(asked[0], asked[1]);
+    Ok(())
+}
+
+/// A field, a renamed import, the header of an `impl`, a variant, and a closure, whose type is
+/// written nowhere.
+#[cfg(unix)]
+const TYPED_RUST: [(&str, &str); 3] = [
+    SPELLED_MANIFEST,
+    (
+        "lib.rs",
+        r"mod base;
+use base::{Shape, Square as Quad};
+pub struct Round;
+impl Shape for Round {
+    fn area(&self) -> usize {
+        1
+    }
+}
+pub struct Holder {
+    pub held: Quad,
+    pub count: usize,
+}
+impl Holder {
+    pub fn new(held: Quad) -> Self {
+        Holder { held, count: 1 }
+    }
+    pub fn untouched() {}
+}
+pub enum Mode {
+    Fast,
+}
+pub fn caller() {
+    let made = || Quad;
+    made();
+}
+",
+    ),
+    (
+        "base.rs",
+        r"pub trait Shape {
+    fn area(&self) -> usize;
+}
+pub struct Square;
+pub fn plain(count: usize) -> usize {
+    count
+}
+",
+    ),
+];
+
+/// A base class, a return type, a member and a value of an inferred type.
+#[cfg(unix)]
+const TYPED_PYTHON: [(&str, &str); 2] = [
+    ("base.py", "class Base:\n    pass\n"),
+    (
+        "main.py",
+        "from base import Base as Root\n\n\nclass Child(Root):\n    held: Root = None\n\n\n\
+         def make() -> Root:\n    return Root()\n\n\nmade = Root()\ncount = 1\n",
+    ),
+];
+
+/// The same in TypeScript, for a class that its module exports by default and an interface.
+#[cfg(unix)]
+const TYPED_TYPESCRIPT: [(&str, &str); 2] = [
+    (
+        "base.ts",
+        r"export interface Shape {
+  size: number;
+}
+export default class Square implements Shape {
+  size = 1;
+}
+",
+    ),
+    (
+        "main.ts",
+        r"import Quad, { type Shape as Form } from './base';
+export class Box implements Form {
+  size = 2;
+  held: Quad = new Quad();
+}
+export function build(): Quad {
+  return new Quad();
+}
+export const made = new Quad();
+export const count = 1;
+",
+    ),
+];
+
+/// Types with a name that a macro gives them, one from a group of a `use`, and one that is a
+/// keyword.
+#[cfg(unix)]
+const RENAMED_RUST: [(&str, &str); 3] = [
+    SPELLED_MANIFEST,
+    (
+        "lib.rs",
+        r"mod base;
+use base::Mode::{self as Pace, Fast};
+use base::r#type;
+macro_rules! shown {
+    ($name:ident) => {
+        pub use crate::base::Square as $name;
+    };
+}
+macro_rules! pasted {
+    ($name:ident) => {
+        paste! { pub use crate::base::{Round as [<$name One>], Oval as [<$name Two>]}; }
+    };
+}
+macro_rules! given {
+    ($($path:tt)*) => {
+        pub use $($path)*;
+    };
+}
+macro_rules! handed {
+    ($name:ident) => {
+        outside!($name);
+    };
+}
+shown!(Tile);
+pasted!(Pair);
+given!(crate::base::Cube as Block);
+outside!(Slab);
+handed!(Plate);
+//= Tile Square
+//= PairTwo Oval
+//= Block Cube
+//= Floor Slab
+//= Cover Plate
+pub fn tiled(_: Tile) {}
+pub fn paired(_: PairTwo) {}
+pub fn blocked(_: Block) {}
+pub fn floored(_: Floor) {}
+pub fn covered(_: Cover) {}
+pub fn paced(_: Pace) {}
+pub fn raw(_: r#type) {}
+pub fn plain(_: usize) {}
+",
+    ),
+    (
+        "base.rs",
+        r"pub struct Square;
+pub struct Round;
+pub struct Oval;
+pub struct Cube;
+pub struct Slab;
+pub struct Plate;
+pub enum Mode {
+    Fast,
+}
+pub struct r#type;
+",
+    ),
+];
+
+/// A type with another name, in a file whose comments look like items without an end.
+#[cfg(unix)]
+const UNREAD_RUST: [(&str, &str); 3] = [
+    SPELLED_MANIFEST,
+    (
+        "lib.rs",
+        r"mod base;
+// use (use (use (use (use (use (use (use (use (use (use (use (use (use (use (use (
+use base::Square as Tile;
+pub fn tiled(_: Tile) {}
+",
+    ),
+    ("base.rs", "pub struct Square;\n"),
+];
+
+/// Values whose type Java infers, in a file that does not name the type.
+#[cfg(unix)]
+const TYPED_JAVA: [(&str, &str); 3] = [
+    ("Held.java", "class Held {\n    void area() {}\n}\n"),
+    (
+        "Maker.java",
+        "class Maker {\n    Held kept;\n    static Held make() { return new Held(); }\n}\n",
+    ),
+    (
+        "Use.java",
+        r"class Use {
+    void one() {
+        var held = Maker.make();
+    }
+    void each() {
+        for (var held : Maker.all()) {}
+    }
+    void all() {
+        Maker.all().forEach(held -> held.area());
+    }
+}
+",
+    ),
+];
+
+/// The edges to a type, read from the declarations that name it or infer their type, are those
+/// the whole project gives it.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_declarations_that_can_reach_a_type_give_the_edges_of_the_whole_read()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use EdgeKind::{Extends, HasType, Implements};
+
+    let rust = [
+        ("#Round", "#Shape", Implements),
+        ("held", "#Square", HasType),
+        ("new", "#Square", HasType),
+        ("Fast", "#Mode", HasType),
+        ("made", "#Square", HasType),
+    ];
+    let renamed = [
+        ("#tiled", "#Square", HasType),
+        ("#paired", "#Oval", HasType),
+        ("#blocked", "#Cube", HasType),
+        ("#floored", "#Slab", HasType),
+        ("#covered", "#Plate", HasType),
+        ("#paced", "#Mode", HasType),
+        ("#raw", "type", HasType),
+    ];
+    let java = [
+        ("make", "Held", HasType),
+        ("kept", "Held", HasType),
+        ("held", "Held", HasType),
+    ];
+    let python = [
+        ("#Child", "base#", Extends),
+        ("make", "base#", HasType),
+        ("made", "base#", HasType),
+    ];
+    let typescript = [
+        ("#Box", "base#", Implements),
+        ("held", "base#", HasType),
+        ("#build", "base#", HasType),
+        ("#made", "base#", HasType),
+    ];
+    for (language, files, expected) in [
+        ("rust", &TYPED_RUST[..], &rust[..]),
+        ("rust", &RENAMED_RUST[..], &renamed[..]),
+        ("rust", &UNREAD_RUST[..], &renamed[..1]),
+        ("java", &TYPED_JAVA[..], &java[..]),
+        ("python", &TYPED_PYTHON[..], &python[..]),
+        ("typescript", &TYPED_TYPESCRIPT[..], &typescript[..]),
+    ] {
+        let (directory, beside) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let root = directory.path().canonicalize()?;
+        let server = spelled_workspace((&root, beside.path()), language, files).await?;
+        let published = Arc::clone(&server.published.read().await.current);
+        let resolved = ResolvedWorkspace::current(published, std::time::Duration::ZERO);
+        let engines = server.engine_pool_for(&resolved.published).await;
+        let input = resolved.published.reads.local_search_view_input()?;
+        let (declared, _) = input.inventory_seeds()?;
+        let inventory = InventorySelection {
+            seeds: InventorySeeds::Declarations(&declared),
+            facts: rift_server::EngineInventorySelection {
+                calls: false,
+                references: false,
+                reference_sites: rift_server::ReferenceSites::Uses,
+                enclosing: false,
+                occurrences: None,
+                types: rift_search::sparql::TypeSelection {
+                    definitions: true,
+                    extends: true,
+                    implements: true,
+                },
+                batch_inputs: 4,
+            },
+        };
+        let end = tokio::time::Instant::now() + SPELLED_READ_MAX;
+        let whole = server.read_engine_inventory(&resolved, &engines, &inventory, end);
+        let whole = Box::pin(whole).await?;
+        for (from, to, kind) in expected {
+            let named = |edge: &rift_protocol::index::StoredEdge| {
+                edge.from.as_str().ends_with(from)
+                    && edge.to.as_str().contains(to)
+                    && edge.kinds.contains(kind)
+            };
+            assert!(
+                whole.edge_facts.iter().any(named),
+                "{from} {kind:?} {to}: {whole:#?}"
+            );
+        }
+        for address in &declared {
+            let end = tokio::time::Instant::now() + SPELLED_READ_MAX;
+            let at = (address, TraversalDirection::In);
+            let one = Box::pin(server.inventory_of_types(&resolved, at, end)).await?;
+            let rows = |read: &InventoryRead| -> BTreeSet<String> {
+                let edges = read.edge_facts.iter();
+                edges
+                    .filter(|edge| edge.to == *address)
+                    .map(|edge| format!("{edge:?}"))
+                    .collect()
+            };
+            assert_eq!(rows(&one), rows(&whole), "{}", address.as_str());
+            assert!(!one.partial, "{:?}", one.warnings);
+        }
+        server.engine_pool().await.shutdown().await;
+    }
+    Ok(())
+}
+
+/// The edges to a type are remembered until the project changes. In a language that infers
+/// types the first question about a type also answers those about the others.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_second_question_about_a_type_asks_no_language_server_again()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    for (language, files, types) in [
+        ("rust", &TYPED_RUST[..], &["Square"; 2][..]),
+        (
+            "typescript",
+            &TYPED_TYPESCRIPT[..],
+            &["Square", "Shape"][..],
+        ),
+    ] {
+        let (directory, beside) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let root = directory.path().canonicalize()?;
+        let server = spelled_workspace((&root, beside.path()), language, files).await?;
+        let published = Arc::clone(&server.published.read().await.current);
+        let resolved = ResolvedWorkspace::current(published, std::time::Duration::ZERO);
+        let mut asked = Vec::new();
+        for name in types {
+            let address = crate::server::declared_fqdn(&resolved.published.reads, name)?;
+            let end = tokio::time::Instant::now() + SPELLED_READ_MAX;
+            let at = (&address, TraversalDirection::In);
+            let read = Box::pin(server.inventory_of_types(&resolved, at, end)).await?;
+            assert!(!read.edge_facts.is_empty(), "{name}");
+            let requests = std::fs::read_to_string(beside.path().join("requests"))?;
+            asked.push(requests.lines().count());
+        }
+        assert_eq!(asked[0], asked[1], "{language}");
+        server.engine_pool().await.shutdown().await;
+    }
+    Ok(())
+}
+
+/// The edges to one type take as many questions to the language server in a larger project as
+/// in a small one, where the rest of the project does not name the type.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_edges_to_one_type_ask_nothing_about_the_rest_of_the_project()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::fmt::Write as _;
+
+    let mut asked = Vec::new();
+    for count in [2, 40] {
+        let (directory, beside) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let root = directory.path().canonicalize()?;
+        let library = "mod others;\npub struct Held;\npub fn caller(_: &Held) {}\n";
+        // The `use` items of this file cannot be told.
+        let mut others = format!("// {}\npub struct Free;\n", "use (".repeat(100));
+        for other in 0..count {
+            writeln!(others, "pub fn other_{other}(_: &Free) {{}}")?;
+        }
+        let files = [
+            SPELLED_MANIFEST,
+            ("lib.rs", library),
+            ("others.rs", others.as_str()),
+        ];
+        let server = spelled_workspace((&root, beside.path()), "rust", &files).await?;
+        let published = Arc::clone(&server.published.read().await.current);
+        let held = crate::server::declared_fqdn(&published.reads, "Held")?;
+        let resolved = ResolvedWorkspace::current(published, std::time::Duration::ZERO);
+        let end = tokio::time::Instant::now() + SPELLED_READ_MAX;
+        let at = (&held, TraversalDirection::In);
+        let read = Box::pin(server.inventory_of_types(&resolved, at, end)).await?;
+        let sources: Vec<_> = read
+            .edges(&held, EdgeKind::HasType, TraversalDirection::In)
+            .map(|edge| edge.from.as_str())
+            .collect();
+        assert!(
+            matches!(sources[..], [one] if one.ends_with("#caller")),
+            "{sources:?}"
+        );
         server.engine_pool().await.shutdown().await;
         let requests = std::fs::read_to_string(beside.path().join("requests"))?;
         let questions = requests

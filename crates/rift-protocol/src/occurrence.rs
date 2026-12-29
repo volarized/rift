@@ -44,7 +44,7 @@ pub struct OccurrenceOwner {
 }
 
 /// Target candidate and exact contribution or callable scope established by a provider.
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OccurrenceTarget {
     /// Established target candidate.

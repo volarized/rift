@@ -13,7 +13,7 @@ use crate::{
 };
 
 use declarations::{DeclarationKind, Rules};
-use grammar::{Kinds, NodeKind};
+use grammar::{Keyword, Kinds, NodeKind};
 
 pub use occurrences::{JvmOccurrence, JvmOccurrenceKind, JvmOccurrences};
 
@@ -27,6 +27,16 @@ pub enum JvmLanguage {
 }
 
 impl JvmLanguage {
+    /// Whether this Kotlin declaration belongs to its source file's private scope.
+    #[must_use]
+    pub fn file_private(self, symbol: &crate::SyntaxSymbol) -> bool {
+        self == Self::Kotlin
+            && !symbol
+                .kinds
+                .contains(&rift_protocol::read::SymbolKind::Member)
+            && symbol.visibility.as_deref() == Some(<&str>::from(grammar::Keyword::Private))
+    }
+
     /// The grammar that claims `extension`, without its leading dot.
     #[must_use]
     pub fn from_extension(extension: &str) -> Option<Self> {
@@ -67,6 +77,26 @@ impl JvmLanguage {
     ) -> Result<JvmOccurrences, RiftError> {
         occurrences::collect(&Rules::new(self), source, limits, kind)
     }
+}
+
+/// Whether the Java text `source` can leave the type of a variable or a parameter to be
+/// inferred, as `var`, a lambda and the `val` of a common library do.
+#[must_use]
+pub fn java_infers(source: &str) -> bool {
+    source.contains("->")
+        || [Keyword::Var, Keyword::Val].into_iter().any(|keyword| {
+            crate::name_places(source, <&str>::from(keyword))
+                .next()
+                .is_some()
+        })
+}
+
+/// Whether a Java declaration of the kind `name` can be one whose type is inferred.
+#[must_use]
+pub fn java_infers_kind(name: &str) -> bool {
+    [DeclarationKind::Variable, DeclarationKind::Parameter]
+        .into_iter()
+        .any(|kind| <&str>::from(kind) == name)
 }
 
 impl LanguageDefinition for JvmLanguage {

@@ -164,17 +164,8 @@ impl CalleeRoots {
             .filesystem_path()
             .canonicalize()
             .map_err(|_| unavailable())?;
-        let text = if relative.as_str().is_empty() && root.is_file() {
-            capture_admitted_text(
-                root.parent().ok_or_else(unavailable)?,
-                root.file_name()
-                    .and_then(std::ffi::OsStr::to_str)
-                    .ok_or_else(unavailable)?,
-                bytes_max,
-            )?
-        } else {
-            capture_admitted_text(&root, relative.as_str(), bytes_max)?
-        };
+        let (folder, name) = admitted_file(&root, relative.as_str())?;
+        let text = capture_admitted_text(folder, name, bytes_max)?;
         let metadata = if matches!(callee.package(), CalleePackage::Installed(package) if package.manager == NPM_MANAGER)
         {
             Some(capture_admitted_text(
@@ -206,6 +197,40 @@ impl CalleeRoots {
             .canonicalize()
             .map_err(|_| installed_source_unavailable())?;
         capture_admitted_text(&root, path.as_str(), bytes_max)
+    }
+
+    /// The stat records of `paths`, sources of `callee`'s package, in their order. Its own file
+    /// is the one the engine named.
+    ///
+    /// # Errors
+    /// Refuses a changed owner, an escaped path or a source that is no file.
+    pub fn package_stats<'path>(
+        &self,
+        callee: &PackageCallee,
+        trees: &[&Path],
+        paths: impl IntoIterator<Item = &'path ProjectPath>,
+    ) -> Result<Vec<rift_core::FileStat>, RiftError> {
+        let unavailable = installed_source_unavailable;
+        let file = self.package_file(callee, trees)?;
+        let uri = callee.document().ok_or_else(unavailable)?;
+        let own = file.root().project_path(uri)?;
+        let root = file
+            .root()
+            .filesystem_path()
+            .canonicalize()
+            .map_err(|_| unavailable())?;
+        paths
+            .into_iter()
+            .map(|path| {
+                let (folder, name) = if path == callee.path() {
+                    admitted_file(&root, own.as_str())?
+                } else {
+                    (root.as_path(), path.as_str())
+                };
+                let (_, metadata) = admitted_path(folder, name)?;
+                Ok(rift_core::FileStat::of(&metadata))
+            })
+            .collect()
     }
 
     fn package_file(
@@ -240,6 +265,37 @@ fn installed_source_unavailable() -> RiftError {
         .error()
 }
 
+/// The folder and the name to read `relative` below `root` by, whose root can be the one file
+/// of a package.
+fn admitted_file<'path>(
+    root: &'path Path,
+    relative: &'path str,
+) -> Result<(&'path Path, &'path str), RiftError> {
+    if !relative.is_empty() || !root.is_file() {
+        return Ok((root, relative));
+    }
+    root.parent()
+        .zip(root.file_name().and_then(std::ffi::OsStr::to_str))
+        .ok_or_else(installed_source_unavailable)
+}
+
+/// The real path of the file `relative` below `root`, and its metadata.
+fn admitted_path(root: &Path, relative: &str) -> Result<(PathBuf, fs::Metadata), RiftError> {
+    let unavailable = || installed_source_unavailable().with(ErrorContext::new("path", relative));
+    let path = root
+        .join(relative)
+        .canonicalize()
+        .map_err(|_| unavailable())?;
+    if path == root || !path.starts_with(root) {
+        return Err(unavailable());
+    }
+    let observed = fs::metadata(&path).map_err(|_| unavailable())?;
+    if !observed.is_file() {
+        return Err(unavailable());
+    }
+    Ok((path, observed))
+}
+
 /// The text of `relative` below `root`. Every refusal names the file, and one over the byte
 /// bound names its size and the bound.
 fn capture_admitted_text(root: &Path, relative: &str, bytes_max: u64) -> Result<String, RiftError> {
@@ -255,15 +311,7 @@ fn capture_admitted_text(root: &Path, relative: &str, bytes_max: u64) -> Result<
                 ErrorValue::unsigned(bytes_max),
             ))
     };
-    let original = root.join(relative);
-    let path = original.canonicalize().map_err(|_| unavailable())?;
-    if path == root || !path.starts_with(root) {
-        return Err(unavailable());
-    }
-    let observed = fs::metadata(&path).map_err(|_| unavailable())?;
-    if !observed.is_file() {
-        return Err(unavailable());
-    }
+    let (path, observed) = admitted_path(root, relative)?;
     if observed.len() > bytes_max {
         return Err(too_large(observed.len()));
     }
@@ -280,7 +328,8 @@ fn capture_admitted_text(root: &Path, relative: &str, bytes_max: u64) -> Result<
     if length > bytes_max {
         return Err(too_large(length));
     }
-    if original.canonicalize().map_err(|_| unavailable())? != path {
+    let read = root.join(relative).canonicalize();
+    if read.map_err(|_| unavailable())? != path {
         return Err(unavailable());
     }
     String::from_utf8(bytes).map_err(|_| unavailable())
@@ -1392,6 +1441,19 @@ mod tests {
                 .capture_package_source(&target, &[&tree], &manifest_path, 4)
                 .is_err()
         );
+        let stats = || roots.package_stats(&target, &[&tree], [&path, &manifest_path]);
+        let before = stats()?;
+        assert_eq!(before, stats()?);
+        std::fs::write(
+            library.join(manifest_path.as_str()),
+            format!("{manifest}\n"),
+        )?;
+        let after = stats()?;
+        assert_eq!(before[0], after[0]);
+        assert_ne!(before[1], after[1]);
+        std::fs::remove_file(library.join(path.as_str()))?;
+        assert!(stats().is_err());
+        std::fs::write(library.join(path.as_str()), source)?;
         target.package = CalleePackage::Runtime(rift_protocol::read::RuntimeIdentity {
             runtime: "rust".to_owned(),
             version: "1.97.0".to_owned(),
@@ -1568,6 +1630,8 @@ mod tests {
         assert_eq!(held, source);
         assert!(metadata.is_none());
         assert!(roots.capture_package_call(&target, &[&tree], 4).is_err());
+        let stats = roots.package_stats(&target, &[&tree], [&path])?;
+        assert_eq!(stats[0].length, u64::try_from(source.len())?);
         Ok(())
     }
 
