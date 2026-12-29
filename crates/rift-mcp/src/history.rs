@@ -1128,7 +1128,7 @@ impl HistoryTask {
     /// Whether the fill hands the filler back before its next batch: the server stops, or a
     /// served sync's history pass waits for this boundary. The next fill replans.
     fn hands_back(&self, cancellation: &CancellationToken) -> bool {
-        if self.builds.memory.pause_history() {
+        if self.builds.memory.under_pressure() {
             self.analysis.clear_objects();
             return true;
         }
@@ -1307,7 +1307,7 @@ impl HistoryTask {
             // The analysis asks before each file, and at each path it looks for in the tree,
             // whether it stops: here it pauses first.
             let stopped = || {
-                if pause.builds.memory.pause_history() {
+                if pause.builds.memory.under_pressure() {
                     return true;
                 }
                 if pause.due() {
@@ -1323,7 +1323,7 @@ impl HistoryTask {
                             remaining.set(left);
                             break;
                         }
-                        if pause.builds.memory.pause_history() {
+                        if pause.builds.memory.under_pressure() {
                             return true;
                         }
                         // A stolen task may use Tokio's blocking APIs.

@@ -75,6 +75,7 @@ struct BuildPathRequests {
 pub struct WorkspaceContentCache {
     state: Arc<RwLock<ContentCacheState>>,
     workers: Option<Arc<rayon::ThreadPool>>,
+    pub(crate) memory_limit: Option<u64>,
     pub(crate) object_bytes: Arc<Mutex<crate::source_bytes::ObjectBytes>>,
     held_trees: Arc<Mutex<HeldTrees>>,
     held_size: HeldSizeReading,
@@ -110,6 +111,7 @@ impl Default for WorkspaceContentCache {
         Self {
             state: Arc::new(RwLock::new(ContentCacheState::default())),
             workers: None,
+            memory_limit: None,
             object_bytes: Arc::default(),
             held_trees: Arc::default(),
             held_size: HeldSizeReading::default(),
@@ -137,7 +139,8 @@ struct AttachedRepository {
 impl WorkspaceContentCache {
     /// Shares the server pool with work scheduled after publication.
     #[must_use]
-    pub fn with_workers(mut self, workers: Arc<rayon::ThreadPool>) -> Self {
+    pub fn with_workers(mut self, workers: Arc<rayon::ThreadPool>, memory_limit: u64) -> Self {
+        self.memory_limit = Some(memory_limit);
         self.workers = Some(workers);
         self
     }

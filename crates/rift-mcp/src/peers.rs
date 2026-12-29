@@ -821,6 +821,20 @@ impl Yielding {
             .gate
             .pool()
             .ok_or_else(|| failed("no worker pool".to_owned()))?;
+        // A worker waiting for the parallel part of a read can take this job
+        // itself. Waiting for that read inside the pool then waits for the
+        // worker's own return. Give way before submitting the job, until a
+        // comparison asks for this very commit.
+        {
+            let free = self.gate.give_way(&self.reads, &self.cancellation);
+            tokio::pin!(free);
+            while !is_awaited() {
+                tokio::select! {
+                    _ = &mut free => break,
+                    () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+                }
+            }
+        }
         crate::blocking::on_pool(&pool, move || {
             let gives_way = || {
                 let ends = || self.cancellation.is_cancelled() || is_awaited();

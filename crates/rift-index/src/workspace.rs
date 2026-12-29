@@ -2113,7 +2113,7 @@ impl PreparationProgress {
         self.symbols
             .store(wide(index.symbol_count()), Ordering::Relaxed);
         self.edges
-            .store(wide(index.static_uses().count()), Ordering::Relaxed);
+            .store(wide(index.static_use_count()), Ordering::Relaxed);
     }
 }
 
@@ -3561,7 +3561,7 @@ pub struct WorkspaceIndex {
     read_proof: ReadProof,
     semantics: Arc<WorkspaceSemantics>,
     documentation: Arc<DocumentationCollection>,
-    documentation_declarations: DeclarationFiles,
+    pub(crate) documentation_declarations: DeclarationFiles,
     /// The documentation layer over `documentation`, built by the first read that projects
     /// onto it; the next publication is a new index and builds its own.
     documentation_layer: OnceLock<Result<Arc<DocumentationLayer<'static>>, RiftError>>,
@@ -5006,7 +5006,7 @@ impl WorkspaceIndex {
             &files,
             &semantics,
             &owner,
-            AttachmentSelection::Scan,
+            AttachmentSelection::DuringAdmission,
             previous.map(|index| &index.documentation_declarations),
         );
         check_cancelled(cancelled)?;
@@ -5189,8 +5189,9 @@ impl WorkspaceIndex {
     /// view and the documentation layer both read the declaration inventory, so it is
     /// built first and the two then build side by side on the calling pool.
     ///
-    /// An index that holds every file assembles its objects here too. The edits laid over it
-    /// share them, so neither they nor a read that follows assemble one of them again.
+    /// An index that holds every file can also cache the presentation of each
+    /// symbol. Leave at least half the server budget for publication, edits and
+    /// queries. A read assembles any object we leave out, once, on demand.
     pub fn prepare_reads(&self) {
         self.content_cache.on_workers(|| {
             let _ = self
@@ -5201,7 +5202,17 @@ impl WorkspaceIndex {
                     if let Ok(view) = self.symbol_view()
                         && self.base().is_none()
                     {
-                        view.objects().for_each(drop);
+                        let mut objects = view.objects();
+                        while self
+                            .content_cache
+                            .memory_limit
+                            .is_none_or(|limit| rift_tracing::server_memory_bytes() < limit / 2)
+                        {
+                            const BATCH: usize = 256;
+                            if objects.by_ref().take(BATCH).count() < BATCH {
+                                break;
+                            }
+                        }
                     }
                 },
                 || {
@@ -7315,18 +7326,20 @@ impl WorkspaceIndex {
             let segment = file.syntax().language().identity_segment();
             for (index, symbol) in file.syntax().symbols().iter().enumerate() {
                 let provider = symbol.provider_address(&segment, file.path().as_str());
+                // Most addresses have one binding. Growing from an empty Vec
+                // would keep four slots for every address in both directories.
+                let identity =
+                    self.declaration_identity(&provider, &declarations.objects, &records)?;
                 declarations
                     .provider
-                    .entry(provider.clone())
-                    .or_default()
+                    .entry(provider)
+                    .or_insert_with(|| Vec::with_capacity(1))
                     .push((file.path().clone(), index));
-                if let Some(identity) =
-                    self.declaration_identity(&provider, &declarations.objects, &records)?
-                {
+                if let Some(identity) = identity {
                     declarations
                         .canonical
                         .entry(identity)
-                        .or_default()
+                        .or_insert_with(|| Vec::with_capacity(1))
                         .push((file.path().clone(), index));
                 }
             }
@@ -11745,6 +11758,10 @@ mod tests {
             assert!(symbols > 0);
             assert_eq!(progress.symbols(), Some(symbols), "true counts at {target}");
             assert_eq!(progress.edges(), Some(edges), "true counts at {target}");
+            assert!(
+                index.counts_prepared(),
+                "reuse the file counts after reporting progress"
+            );
         }
     }
 

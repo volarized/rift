@@ -861,6 +861,11 @@ impl CollectionGate {
         let started = Instant::now();
         let mut urgent_at = started;
         while !cancellation.is_cancelled() && started.elapsed() < left {
+            // An urgent edit can be waiting for this check's memory reservation.
+            // Finish the check instead of waiting for the edit that needs it.
+            if self.memory.under_pressure() {
+                break;
+            }
             if self.is_urgent() {
                 urgent_at = Instant::now();
             } else if urgent_at.elapsed() >= CALM_TIME {

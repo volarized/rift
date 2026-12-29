@@ -126,15 +126,20 @@ struct CheckPause {
 impl CheckPause {
     /// Pauses while the gate names urgent work. The threads of one check pause together.
     fn give_way(&self) {
-        if !self.gate.is_urgent() {
+        if !self.gate.is_urgent() || self.gate.memory.under_pressure() {
             return;
         }
-        let mut left = self
-            .left
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.gate.is_urgent() {
-            *left = self.gate.blocking_calm(*left, &self.cancellation);
+        // A yield can run another part of this check on this very thread.
+        // Leave it no pause to spend and no lock to wait on.
+        let budget = || {
+            self.left
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let left = std::mem::take(&mut *budget());
+        if !left.is_zero() {
+            let remaining = self.gate.blocking_calm(left, &self.cancellation);
+            *budget() = remaining;
         }
     }
 
@@ -1055,6 +1060,46 @@ fn listed_in_directory(path: &Path) -> std::io::Result<bool> {
 mod tests {
     use super::*;
     use crate::validation::tests::{initial_preparation_context, pinned_workspace};
+
+    #[test]
+    fn validation_can_run_another_part_of_itself_while_yielding() {
+        let gate = CollectionGate::new(None);
+        let _comparison = gate.comparing();
+        let pause = CheckPause {
+            gate,
+            left: Mutex::new(CHECK_PAUSE_MAX),
+            cancellation: CancellationToken::new(),
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("one worker");
+        pool.scope(|scope| {
+            scope.spawn(|_| {
+                pause.cancellation.cancel();
+                let left = pause.left.try_lock().expect("validation yielded unlocked");
+                assert!(left.is_zero());
+            });
+            pause.give_way();
+        });
+        assert!(pause.cancellation.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn validation_does_not_pause_with_the_last_memory_reservation() {
+        let gate = CollectionGate::new(None).with_memory(1);
+        let _validation = gate.memory.admit(1, true).await.expect("validation");
+        let _request = gate.memory.admit(1, false).await.expect("request");
+        let _comparison = gate.comparing();
+        let allowance = Duration::from_millis(50);
+        let pause = CheckPause {
+            gate,
+            left: Mutex::new(allowance),
+            cancellation: tokio_util::sync::CancellationToken::new(),
+        };
+        pause.give_way();
+        assert_eq!(*pause.left.lock().expect("pause budget"), allowance);
+    }
 
     fn denied(_: &Path) -> std::io::Result<()> {
         Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))

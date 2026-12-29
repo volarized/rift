@@ -3117,6 +3117,9 @@ impl RiftMcp {
             return None;
         }
         let (current, _) = read_published(&self.published).await.snapshot();
+        // A comparison can already be waiting behind the preparation of HEAD
+        // in the shared pool. Let that preparation proceed during discovery.
+        let awaited = current.reads.await_commit();
         let (reads, named) = (Arc::clone(&current.reads), change.clone());
         let head = self
             .lanes
@@ -3127,7 +3130,6 @@ impl RiftMcp {
             .await
             .ok()
             .flatten()?;
-        let awaited = current.reads.await_commit();
         self.note_question();
         let preparer = CommitPreparer {
             root: &self.root,

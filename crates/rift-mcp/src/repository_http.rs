@@ -8666,7 +8666,7 @@ mod tests {
         budget.repository(&registry);
         let held = budget.admit(80, false).await?;
         let next = budget.admit(30, true).await?;
-        assert!(budget.pause_history());
+        assert!(budget.under_pressure());
         assert!(!registry.release_for_memory().await);
         {
             let places = registry.workspaces.lock().await;

@@ -229,7 +229,12 @@ impl fmt::Display for SourceResolverId {
 /// Its text form is the canonical [`rift_protocol::identity::SourceAddress`] with no state
 /// selector.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SourceUnitId {
+pub struct SourceUnitId(Arc<SourceUnit>);
+
+// Each declaration and reference to a file retains the same resolver, path
+// and owner. Keep those fields once, even when both ends of a use name it.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct SourceUnit {
     resolver: SourceResolverId,
     key: SourcePath,
     // Local units make up most declaration and occurrence bindings. Keep the optional
@@ -273,11 +278,11 @@ impl SourceUnitId {
                 )
                 .fail();
         }
-        let identity = Self {
+        let identity = Self(Arc::new(SourceUnit {
             resolver,
             key,
             owner: None,
-        };
+        }));
         Ok(identity)
     }
 
@@ -346,7 +351,7 @@ impl SourceUnitId {
     /// Defining released owner, absent for a project file or typeshed stub.
     #[must_use]
     pub fn source_owner(&self) -> Option<&rift_protocol::identity::SymbolAddressNamespace> {
-        self.owner.as_deref()
+        self.0.owner.as_deref()
     }
 
     /// The source unit established by an exact released owner and relative path.
@@ -380,11 +385,11 @@ impl SourceUnitId {
             _ => return errors::core::identity_invalid().fail(),
         };
         let key = SourcePath::new(path)?;
-        Ok(Self {
+        Ok(Self(Arc::new(SourceUnit {
             resolver,
             key,
             owner: Some(Arc::new(owner)),
-        })
+        })))
     }
 
     /// Parses the canonical source address of a project file, released file or typeshed stub.
@@ -430,15 +435,15 @@ impl SourceUnitId {
     /// its constructors.
     #[must_use]
     pub fn address(&self) -> rift_protocol::identity::SourceAddress {
-        match (&self.owner, self.resolver.as_str()) {
+        match (&self.0.owner, self.0.resolver.as_str()) {
             (Some(owner), _) => {
-                rift_protocol::identity::SourceAddress::released_file(owner, self.key.as_str())
+                rift_protocol::identity::SourceAddress::released_file(owner, self.0.key.as_str())
             }
             (None, "external") => rift_protocol::identity::SourceAddress::released_file(
                 &TYPESHED_RUNTIME,
-                self.key.as_str(),
+                self.0.key.as_str(),
             ),
-            _ => rift_protocol::identity::SourceAddress::local_file(self.key.as_str()),
+            _ => rift_protocol::identity::SourceAddress::local_file(self.0.key.as_str()),
         }
         .unwrap_or_else(|error| {
             panic!("a validated source unit must form a source address: {error}")
@@ -449,22 +454,22 @@ impl SourceUnitId {
     #[must_use]
     pub fn identity_path(&self) -> String {
         rift_protocol::identity::file_identity_path(
-            self.owner.as_deref(),
-            self.resolver.as_str(),
-            self.key.as_str(),
+            self.0.owner.as_deref(),
+            self.0.resolver.as_str(),
+            self.0.key.as_str(),
         )
     }
 
     /// Returns resolver identity.
     #[must_use]
-    pub const fn resolver(&self) -> &SourceResolverId {
-        &self.resolver
+    pub fn resolver(&self) -> &SourceResolverId {
+        &self.0.resolver
     }
 
     /// Returns decoded canonical unit key.
     #[must_use]
-    pub const fn key(&self) -> &SourcePath {
-        &self.key
+    pub fn key(&self) -> &SourcePath {
+        &self.0.key
     }
 }
 
@@ -527,18 +532,20 @@ impl get_size2::GetSize for SourceUnitId {
     }
 
     fn get_heap_size_with_tracker<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
-        let (resolver, tracker) =
-            get_size2::GetSize::get_heap_size_with_tracker(&self.resolver, tracker);
-        let (key, tracker) = get_size2::GetSize::get_heap_size_with_tracker(&self.key, tracker);
-        let (owner, tracker) = match &self.owner {
-            Some(owner) => rift_protocol::retained_arc_material(
-                owner,
-                tracker,
-                get_size2::GetSize::get_heap_size_with_tracker,
-            ),
-            None => (0, tracker),
-        };
-        (resolver.saturating_add(key).saturating_add(owner), tracker)
+        rift_protocol::retained_arc_material(&self.0, tracker, |file, tracker| {
+            let (resolver, tracker) =
+                get_size2::GetSize::get_heap_size_with_tracker(&file.resolver, tracker);
+            let (key, tracker) = get_size2::GetSize::get_heap_size_with_tracker(&file.key, tracker);
+            let (owner, tracker) = match &file.owner {
+                Some(owner) => rift_protocol::retained_arc_material(
+                    owner,
+                    tracker,
+                    get_size2::GetSize::get_heap_size_with_tracker,
+                ),
+                None => (0, tracker),
+            };
+            (resolver.saturating_add(key).saturating_add(owner), tracker)
+        })
     }
 }
 
@@ -808,7 +815,7 @@ mod tests {
                 Some(id.key().as_str()),
                 value.strip_prefix("rift://source?namespace=local&path=")
             );
-            assert!(id.owner.is_none());
+            assert!(id.source_owner().is_none());
         }
         let runtime = "rift://source?namespace=stdlib&runtime=cpython&path=Lib/sys.py";
         let id = SourceUnitId::parse(runtime).expect("runtime source owner");
@@ -863,6 +870,8 @@ mod tests {
                 .expect("runtime source owner");
         let clone = unit.clone();
         assert_eq!(unit, clone);
+        assert!(std::ptr::eq(unit.key(), clone.key()));
+        assert!(std::ptr::eq(unit.resolver(), clone.resolver()));
         assert!(std::ptr::eq(
             unit.source_owner().expect("original owner"),
             clone.source_owner().expect("cloned owner"),

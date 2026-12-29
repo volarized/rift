@@ -605,31 +605,55 @@ impl<Kind: LaneKind> Lane<Kind> {
                 let parent = rift_tracing::Span::current();
                 let pool = Arc::clone(&rayon_pool);
                 let queued = WorkerWait::begin();
+                // Other lanes can still occupy the shared pool after we get
+                // our permit. A foreground operation pays for that wait too.
+                let (started, waiting) = if OPERATION_END.try_with(|_| ()).is_ok() {
+                    let (send, receive) = tokio::sync::oneshot::channel();
+                    (Some(send), Some(receive))
+                } else {
+                    (None, None)
+                };
                 let run = move || {
                     drop(queued);
                     let _held = permit;
+                    if started.is_some_and(|send| send.send(()).is_err()) {
+                        return errors::server::read_cancelled().fail();
+                    }
                     parent.in_scope(|| {
                         rift_tracing::debug!(work = operation, "worker execution started");
                         work(&cancellation, &pool)
                     })
                 };
-                match execution {
-                    Execution::Blocking => tokio::task::spawn_blocking(run)
-                        .await
-                        .map_err(|error| error.to_string()),
-                    Execution::Compute => on_pool(&rayon_pool, run)
-                        .await
-                        .map_err(|_| "worker panicked".to_owned()),
+                let mut answer = std::pin::pin!(async move {
+                    match execution {
+                        Execution::Blocking => tokio::task::spawn_blocking(run)
+                            .await
+                            .map_err(|error| error.to_string()),
+                        Execution::Compute => on_pool(&rayon_pool, run)
+                            .await
+                            .map_err(|_| "worker panicked".to_owned()),
+                    }
+                    .map_err(|detail| {
+                        errors::server::read_task()
+                            .operation(operation)
+                            .detail(detail)
+                            .error()
+                    })?
+                });
+                if let Some(waiting) = waiting {
+                    tokio::select! {
+                        biased;
+                        result = &mut answer => return result,
+                        started = wait_for_worker(waiting, operation) => {
+                            // A worker panic closes the channel. The join reports it.
+                            let _ = started?;
+                        }
+                    }
                 }
+                answer.await
             }),
         )
         .await
-        .map_err(|detail| {
-            errors::server::read_task()
-                .operation(operation)
-                .detail(detail)
-                .error()
-        })?
     }
 }
 
@@ -802,6 +826,8 @@ impl WorkerLanes {
         let read = ReadLane::new(workers, Some(gate.clone()), &pool, &gate.memory);
         let collection = CollectionLane::new(workers, None, &pool, &gate.memory);
         let validation = ValidationLane::new(1, None, &pool, &gate.memory);
+        let content_cache =
+            rift_index::WorkspaceContentCache::default().with_workers(pool, gate.memory.limit());
         Ok(Self {
             memory: Arc::clone(&gate.memory),
             _permit_readings: permit_readings(&read, &collection, workers),
@@ -810,7 +836,7 @@ impl WorkerLanes {
             validation,
             gate,
             graph_queries: Arc::new(Semaphore::new(workers.saturating_sub(1).max(1))),
-            content_cache: rift_index::WorkspaceContentCache::default().with_workers(pool),
+            content_cache,
         })
     }
 
@@ -828,13 +854,17 @@ impl WorkerLanes {
     where
         Output: Send + 'static,
     {
+        let queued = WorkerWait::begin();
         self.run_query(
             operation,
             true,
             self.graph_place(operation),
             move |token, pool| {
                 let parent = rift_tracing::Span::current();
-                pool.install(|| parent.in_scope(|| work(token)))
+                pool.install(move || {
+                    drop(queued);
+                    parent.in_scope(|| work(token))
+                })
             },
         )
         .await
@@ -1668,7 +1698,7 @@ mod tests {
             _ = &mut next => panic!("a second build ran while memory was full"),
             () = tokio::task::yield_now() => {}
         }
-        assert!(lane.memory.pause_history());
+        assert!(lane.memory.under_pressure());
         let worker =
             tokio::time::timeout(STEP_MAX, lane.readmitted("publisher", &cancellation)).await??;
         drop((worker, reservation));
@@ -1879,6 +1909,33 @@ mod tests {
             .run("operation after queued cancellation", || Ok(()))
             .await
             .expect("cancelled queue wait must retain no permit");
+    }
+
+    /// A read can own its lane permit while collection still holds the shared CPU.
+    #[tokio::test(start_paused = true)]
+    async fn the_operation_deadline_includes_the_shared_pool_queue() -> TestResult {
+        let lanes = WorkerLanes::isolated(1);
+        let (entered, busy) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        lanes.collection.rayon_pool.spawn(move || {
+            let _ = entered.send(());
+            let _ = held.recv();
+        });
+        busy.await?;
+        let ran = Arc::new(AtomicBool::new(false));
+        let executed = Arc::clone(&ran);
+        let read = lanes.read.run("queued on shared pool", move || {
+            executed.store(true, Ordering::Release);
+            Ok(())
+        });
+        let end = tokio::time::Instant::now() + Duration::from_millis(25);
+        let result = tokio::time::timeout(STEP_MAX, super::OPERATION_END.scope(end, read)).await;
+        release.send(())?;
+        let error = result?.expect_err("the CPU was still busy when the deadline passed");
+        assert_eq!(error.slug(), errors::server::read_unavailable::SLUG);
+        lanes.read.run("next read", || Ok(())).await?;
+        assert!(!ran.load(Ordering::Acquire));
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]

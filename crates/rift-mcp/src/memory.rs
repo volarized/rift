@@ -67,7 +67,7 @@ impl MemoryBudget {
         self.limit
     }
 
-    pub(crate) fn pause_history(&self) -> bool {
+    pub(crate) fn under_pressure(&self) -> bool {
         self.pressure.load(Ordering::Acquire) > 0 || !self.fits()
     }
 
@@ -147,7 +147,7 @@ mod tests {
         budget.used = || 80;
         let budget = Arc::new(budget);
         let first = budget.admit(30, true).await?;
-        assert!(budget.pause_history());
+        assert!(budget.under_pressure());
         let next = budget.admit(30, true);
         tokio::pin!(next);
         tokio::select! {
@@ -157,7 +157,7 @@ mod tests {
         }
         drop(first);
         drop(next.await?);
-        assert!(!budget.pause_history());
+        assert!(!budget.under_pressure());
         drop(budget.admit(100, true).await?);
         let Err(error) = budget.admit(101, true).await else {
             panic!("oversized request")

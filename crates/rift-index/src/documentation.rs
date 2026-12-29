@@ -239,6 +239,7 @@ pub(crate) fn declarations<'source>(
             Arc::clone(prior)
         } else {
             let language = file.syntax().language().identity_segment();
+            let mut last = None;
             let rows = symbols
                 .iter()
                 .enumerate()
@@ -251,7 +252,14 @@ pub(crate) fn declarations<'source>(
                             let prior = prior
                                 .into_iter()
                                 .flat_map(|prior| prior.identities_near(row, symbols.len()));
-                            ReadableIdentity::at(semantics, position, &namespace, prior)
+                            last = ReadableIdentity::at(
+                                semantics,
+                                position,
+                                &namespace,
+                                prior,
+                                last.as_deref(),
+                            );
+                            last.clone()
                         })
                         .clone()
                 })
@@ -418,6 +426,7 @@ impl ReadableIdentity {
         position: usize,
         owner: &rift_protocol::identity::SymbolAddressNamespace,
         mut prior: impl Iterator<Item = &'prior Arc<Self>>,
+        last: Option<&Self>,
     ) -> Option<Arc<Self>> {
         let canonical = semantics.readable_identity_at(position)?;
         let mut member_owners =
@@ -440,11 +449,20 @@ impl ReadableIdentity {
         }) {
             return Some(Arc::clone(prior));
         }
-        let symbol = DocumentationSymbol::new(canonical.clone(), identity_owner.clone());
+        let symbol = DocumentationSymbol::following(
+            canonical.clone(),
+            identity_owner.clone(),
+            last.map(|row| row.symbol.as_ref()),
+        );
         let (_, language) = symbol.scope();
         Some(Arc::new(Self {
             canonical: canonical.clone(),
-            language: Arc::new(language.clone()),
+            language: last
+                .filter(|row| row.language.as_ref() == language)
+                .map_or_else(
+                    || Arc::new(language.clone()),
+                    |row| Arc::clone(&row.language),
+                ),
             owned: in_workspace,
             symbol: Arc::new(symbol),
         }))
@@ -1639,6 +1657,27 @@ mod tests {
                 .iter()
                 .any(|row| row.authored == "beacon")
         );
+    }
+
+    #[test]
+    fn declarations_in_one_scope_share_their_language() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        write_attachment_library(root, "pub fn first() {}\npub fn second() {}\n");
+        let index = attachment_workspace(root, &TextFileInclusion::default());
+        let rows = index
+            .documentation_declarations
+            .0
+            .get(&rift_core::ProjectPath::new("src/lib.rs").expect("library path"))
+            .expect("library declarations")
+            .rows
+            .iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        assert!(rows.len() >= 2);
+        for row in &rows[1..] {
+            assert!(std::ptr::eq(rows[0].symbol.scope().1, row.symbol.scope().1));
+        }
     }
 
     #[test]
