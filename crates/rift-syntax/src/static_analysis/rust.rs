@@ -128,6 +128,9 @@ struct ValueKinds {
     jumps: [u16; 3],
     label: u16,
     alternative: u16,
+    operations: [u16; 3],
+    literals: [u16; 6],
+    operator: u16,
 }
 
 pub(super) fn kinds() -> &'static Kinds {
@@ -328,6 +331,22 @@ fn resolve_value_kinds() -> ValueKinds {
         .map(K::id),
         label: id(K::Label),
         alternative: field("alternative"),
+        operations: [
+            K::UnaryExpression,
+            K::BinaryExpression,
+            K::CompoundAssignmentExpr,
+        ]
+        .map(K::id),
+        literals: [
+            K::IntegerLiteral,
+            K::FloatLiteral,
+            K::CharLiteral,
+            K::BooleanLiteral,
+            K::StringLiteral,
+            K::RawStringLiteral,
+        ]
+        .map(K::id),
+        operator: field("operator"),
     }
 }
 
@@ -404,6 +423,9 @@ impl Kinds {
             self.record_function_field(syntax_element, facts)?;
         } else if self.assignment.contains(&id) {
             self.record_mutation(syntax_element, facts)?;
+            self.record_operation(syntax_element, source, facts)?;
+        } else if self.values.operations[..2].contains(&id) {
+            self.record_operation(syntax_element, source, facts)?;
         } else if id == self.edge_macro {
             facts.unsupported_bindings.push(byte_range(syntax_element)?);
             self.record_macro_binding(visited, source, macros, facts)?;
@@ -417,15 +439,7 @@ impl Kinds {
         } else if id == self.impl_item {
             self.record_impl(syntax_element, facts)?;
         } else if id == self.type_item {
-            if let Some(name) = syntax_element.child_by_field_id(self.name)
-                && let Some(value) = syntax_element.child_by_field_id(self.value_type)
-                && !name.is_missing()
-                && !value.is_missing()
-            {
-                facts
-                    .declared_types
-                    .push((byte_range(name)?, byte_range(value)?));
-            }
+            self.record_declared_type(syntax_element, facts)?;
         } else if id == self.type_parameter || id == self.where_predicate {
             self.record_bounds(visited, facts)?;
         } else if id == self.attribute || id == self.inner_attribute {
@@ -440,6 +454,24 @@ impl Kinds {
             self.record_pattern(syntax_element, scope, facts)?;
         } else if id == self.parameters || id == self.closure_parameters {
             self.record_patterns(visited, facts)?;
+        }
+        Ok(())
+    }
+
+    /// Records the name and the written type of a `type` item.
+    fn record_declared_type(
+        &self,
+        syntax_element: Node<'_>,
+        facts: &mut StaticFactsParts,
+    ) -> Result<(), RiftError> {
+        if let Some(name) = syntax_element.child_by_field_id(self.name)
+            && let Some(value) = syntax_element.child_by_field_id(self.value_type)
+            && !name.is_missing()
+            && !value.is_missing()
+        {
+            facts
+                .declared_types
+                .push((byte_range(name)?, byte_range(value)?));
         }
         Ok(())
     }

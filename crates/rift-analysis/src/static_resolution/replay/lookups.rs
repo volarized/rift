@@ -48,6 +48,8 @@ pub(in crate::static_resolution) enum TableName {
     Referents,
     /// The implementation owners `&T` and `&mut T` of a type `T`, by that type.
     ReferenceOwners,
+    /// The traits that declare a method with the name of one of the standard iterators.
+    IteratorTraits,
     ConditionalModules,
     InactiveModules,
     Bases,
@@ -130,6 +132,7 @@ impl TableName {
             | Self::LocalDeref
             | Self::Referents
             | Self::ReferenceOwners
+            | Self::IteratorTraits
             | Self::ConditionalModules
             | Self::InactiveModules
             | Self::Bases

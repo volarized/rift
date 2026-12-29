@@ -21,8 +21,8 @@ mod keywords;
 pub(crate) mod local_bindings;
 mod outside_body;
 pub use keywords::{
-    RustAttribute, RustKeyword, RustMacroName, RustStandardDerive, RustStandardMacro, RustStdName,
-    RustToolNamespace,
+    RustAttribute, RustIteratorMethod, RustKeyword, RustMacroName, RustOperator,
+    RustStandardDerive, RustStandardMacro, RustStdName, RustToolNamespace,
 };
 pub(crate) use outside_body::is_same_outside_body;
 
@@ -562,6 +562,14 @@ grammar_kinds! {
     StringLiteral => "string_literal",
     /// Grammar node `raw_string_literal`.
     RawStringLiteral => "raw_string_literal",
+    /// Grammar node `integer_literal`.
+    IntegerLiteral => "integer_literal",
+    /// Grammar node `float_literal`.
+    FloatLiteral => "float_literal",
+    /// Grammar node `char_literal`.
+    CharLiteral => "char_literal",
+    /// Grammar node `boolean_literal`.
+    BooleanLiteral => "boolean_literal",
     /// Grammar node `string_content`.
     StringContent => "string_content",
     /// Grammar node `metavariable`.

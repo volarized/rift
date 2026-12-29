@@ -545,6 +545,7 @@ impl StaticFacts {
             python_operations: _,
             closure_calls: _,
             rust_branch_values: _,
+            rust_operators: _,
         } = &self.0;
         let now = &new.0;
         let types = |references: &[StaticReference]| {

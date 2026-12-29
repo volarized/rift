@@ -27,9 +27,13 @@ use crate::static_resolution::{Binding, File, Target, Work};
 /// one twice doubles the steps of that one, so a few lines can ask for any number of them.
 const ALIASES_FOLLOWED_MAX: usize = 1 << 10;
 
-/// Most imports of a file that a `?` reads to know that none gives the name `Result` or
-/// `Option`. Every `?` of the file reads them again.
+/// Most imports of a file that are read to know that none gives a name of the standard
+/// prelude, such as `Result`. Every `?` of the file reads them again.
 pub(super) const IMPORTS_READ_MAX: usize = 1 << 10;
+
+/// Most modules of a file whose imports are read for one glob import, each through a glob of
+/// the one before it.
+const MODULES_READ_MAX: usize = 8;
 
 /// The standard types whose first type argument is what `?` gives.
 const TRIED: [RustStdName; 3] = [
@@ -44,6 +48,15 @@ pub(super) type Written<'index, 'source> = (&'index File<'source>, ByteRange);
 /// What a type names, with the crate its path ends in; `None` where no selected source
 /// declares it.
 type Named<'source> = Option<(Target<'source>, ReadCrate<'source>)>;
+
+/// A type behind the aliases and references it is written with.
+pub(super) struct Behind<'index, 'source> {
+    pub(super) references: Vec<Reference>,
+    /// Where the type itself is written.
+    pub(super) written: Written<'index, 'source>,
+    /// Its declaration; `None` where no selected source declares it.
+    pub(super) named: Option<Target<'source>>,
+}
 
 /// A use of a type alias and the parameters the alias declares.
 #[derive(Clone)]
@@ -129,6 +142,17 @@ impl<'index, 'source> BehindAliases<'index, 'source> {
         self.written = written;
         Some(())
     }
+
+    /// Goes on with the element type of a slice or an array, and tells whether it is one.
+    fn enter_elements(&mut self) -> bool {
+        let (file, range) = self.written;
+        let elements = file.text(range).and_then(element_type);
+        let elements = elements.and_then(|elements| subrange(file, range, elements));
+        if let Some(elements) = elements {
+            self.written = (file, elements);
+        }
+        elements.is_some()
+    }
 }
 
 impl<'source> Namespaces<'source> {
@@ -145,6 +169,27 @@ impl<'source> Namespaces<'source> {
             self.take_tried(&mut taken, work)?;
         }
         let (owner, ended) = self.follow_aliases(&mut taken, work)?.1?;
+        (!structural_owner(owner)).then_some(ReceiverOwner::Target(owner, ended))
+    }
+
+    /// The owner of the items of a container whose type is written at `written`: a slice, an
+    /// array, or one of the standard types `among`, behind any references.
+    pub(super) fn item_owner(
+        &self,
+        written: Written<'_, 'source>,
+        among: &[RustStdName],
+        work: &mut Work,
+    ) -> Option<ReceiverOwner<'source>> {
+        let mut behind = BehindAliases::new(written);
+        behind.split_references()?;
+        if !behind.enter_elements() {
+            let (_, found) = self.follow_aliases(&mut behind, work)?;
+            if !behind.enter_elements() {
+                found.is_none().then_some(())?;
+                self.take_first(&mut behind, among, work)?;
+            }
+        }
+        let (owner, ended) = self.follow_aliases(&mut behind, work)?.1?;
         (!structural_owner(owner)).then_some(ReceiverOwner::Target(owner, ended))
     }
 
@@ -175,16 +220,19 @@ impl<'source> Namespaces<'source> {
         (!structural_owner(found.0)).then_some(found)
     }
 
-    /// The references a value has in front of its type that is written at `written`, through
-    /// every alias.
-    pub(super) fn written_references(
-        &self,
-        written: Written<'_, 'source>,
+    /// The type written at `written`, through every alias, with the references in front of it.
+    pub(super) fn type_behind<'index>(
+        &'index self,
+        written: Written<'index, 'source>,
         work: &mut Work,
-    ) -> Option<Vec<Reference>> {
+    ) -> Option<Behind<'index, 'source>> {
         let mut behind = BehindAliases::new(written);
-        self.follow_aliases(&mut behind, work)
-            .map(|(references, _)| references)
+        let (references, named) = self.follow_aliases(&mut behind, work)?;
+        Some(Behind {
+            references,
+            written: behind.written,
+            named: named.map(|(target, _)| target),
+        })
     }
 
     /// The generic arguments of the type written at `written` behind its aliases, each where
@@ -390,8 +438,22 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<()> {
         let (references, found) = self.follow_aliases(behind, work)?;
+        if found.is_some() || !references.is_empty() {
+            return None;
+        }
+        self.take_first(behind, &TRIED, work)
+    }
+
+    /// Goes on with the first type argument of `behind`, where that is one of the standard
+    /// types `among`.
+    fn take_first<'index>(
+        &'index self,
+        behind: &mut BehindAliases<'index, 'source>,
+        among: &[RustStdName],
+        work: &mut Work,
+    ) -> Option<()> {
         let (file, range) = behind.written;
-        if found.is_some() || !references.is_empty() || !self.is_tried(file, range, work) {
+        if !self.is_among(file, range, among, work) {
             return None;
         }
         let arguments = argument_ranges(file, arguments_after(file, range, work)?)?;
@@ -399,16 +461,32 @@ impl<'source> Namespaces<'source> {
         Some(())
     }
 
-    /// Whether the type at `range`, which no selected source declares, is one of [`TRIED`].
-    fn is_tried(&self, file: &File<'source>, range: ByteRange, work: &mut Work) -> bool {
+    /// Whether the type at `range`, which no selected source declares, is one of `among`.
+    fn is_among(
+        &self,
+        file: &File<'source>,
+        range: ByteRange,
+        among: &[RustStdName],
+        work: &mut Work,
+    ) -> bool {
+        let is_one = |path: &[String]| {
+            let mut among = among.iter();
+            among.any(|name| is_standard_path(path, name.as_str()))
+        };
         let Some(UndeclaredType::Path(path)) = self.undeclared_type(file, range, work) else {
             return false;
         };
-        is_tried_path(&path) && self.keeps_prelude_name(file, range, work)
+        is_one(&path) && self.keeps_prelude_name((file, range), is_one, work)
     }
 
-    /// Whether no glob import gives the name at `range` in front of the standard prelude.
-    fn keeps_prelude_name(&self, file: &File<'source>, range: ByteRange, work: &mut Work) -> bool {
+    /// Whether no glob import gives the name at `range` in front of the standard prelude,
+    /// but for a path that `accepts` holds for.
+    pub(super) fn keeps_prelude_name(
+        &self,
+        (file, range): Written<'_, 'source>,
+        accepts: impl Fn(&[String]) -> bool,
+        work: &mut Work,
+    ) -> bool {
         let position = range.start;
         let Some(parts) = file
             .text(range)
@@ -442,31 +520,25 @@ impl<'source> Namespaces<'source> {
             work.rust_owners.end_walk(file, "imports");
             return false;
         }
-        let mut imports = imports.iter();
-        if !imports.any(|import| import.glob && import.scope.contains(position)) {
+        let mut gives = |import: &StaticRustUse, _: &mut Work| {
+            // Which names a glob of the standard library has is not known here.
+            let binding = file.rust_imports().binding(import.range);
+            let bound = binding.and_then(|binding| file.text(binding.name));
+            import.glob || bound.is_none_or(|bound| bound == *name)
+        };
+        let mut globs = imports.iter().filter(|import| import.glob);
+        let can_give = globs.any(|import| {
+            import.scope.contains(position) && self.glob_can_give(file, import, &mut gives, work)
+        });
+        if !can_give {
             return true;
         }
         matches!(
             self.glob_type(file, position, name, work),
-            Some(UndeclaredType::Path(path)) if is_tried_path(&path)
+            Some(UndeclaredType::Path(path)) if accepts(&path)
         )
     }
-}
 
-fn is_tried_path(path: &[String]) -> bool {
-    let Some((root, below)) = path.split_first() else {
-        return false;
-    };
-    let below = below.join("::");
-    RustStdName::Std.matches(root) && TRIED.iter().any(|name| name.matches(&below))
-}
-
-/// The name of a written type parameter, without its bounds and default.
-fn parameter_name(written: &str) -> &str {
-    written.split([':', '=']).next().unwrap_or(written).trim()
-}
-
-impl<'source> Namespaces<'source> {
     /// Whether the glob `import` can give what `gives` tells of an import. It is asked for
     /// each import of a module of `file`, as the one around `mod tests { use super::*; }`,
     /// and for a glob of the standard library. The items the module declares are left to the
@@ -523,9 +595,36 @@ impl<'source> Namespaces<'source> {
     }
 }
 
-const MODULES_READ_MAX: usize = 8;
+/// Whether `path` is the one of `below` in the standard library.
+pub(super) fn is_standard_path(path: &[String], below: &str) -> bool {
+    path.split_first().is_some_and(|(root, rest)| {
+        RustStdName::Std.matches(root) && rest.iter().map(String::as_str).eq(below.split("::"))
+    })
+}
+
+/// Whether the glob import takes the names of a module of the standard library.
 fn is_of_runtime(file: &File<'_>, import: &StaticRustUse) -> bool {
     let first = import.path.first().and_then(|first| file.text(*first));
     let root = first.and_then(|first| first.split("::").next());
     root.is_some_and(|root| RUST_RUNTIME_CRATES.contains(&root.trim()))
+}
+
+/// The type of the elements in the written type `[T]` or `[T; N]`.
+fn element_type(written: &str) -> Option<&str> {
+    let inner = written.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let mut depth = 0_usize;
+    for (at, byte) in inner.bytes().enumerate() {
+        match byte {
+            b'[' | b'(' | b'<' | b'{' => depth += 1,
+            b']' | b')' | b'>' | b'}' => depth = depth.saturating_sub(1),
+            b';' if depth == 0 => return Some(inner.get(..at)?.trim()),
+            _ => {}
+        }
+    }
+    Some(inner.trim())
+}
+
+/// The name of a written type parameter, without its bounds and default.
+fn parameter_name(written: &str) -> &str {
+    written.split([':', '=']).next().unwrap_or(written).trim()
 }

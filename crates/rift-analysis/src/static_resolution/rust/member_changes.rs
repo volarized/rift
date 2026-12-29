@@ -38,11 +38,13 @@ const MEMBERS: [TableName; 7] = [
     TableName::ContextReturnOwners,
 ];
 
-/// The tables with one row for a reference type or a wrapper.
-const WRAPPERS: [TableName; 3] = [
+/// The tables with one row for a reference type or a wrapper, and the one of the traits with
+/// methods of iterators.
+const WRAPPERS: [TableName; 4] = [
     TableName::LocalDeref,
     TableName::Referents,
     TableName::ReferenceOwners,
+    TableName::IteratorTraits,
 ];
 
 /// Whether `rows` names every differing row of the tables that follow from the types the
@@ -446,6 +448,11 @@ impl WrapperRows {
         for (key, row) in namespaces.reference_owners.prepared_rows() {
             let rows = files.entry(key.0.into()).or_default();
             rows.push((TableName::ReferenceOwners, key.key(), written_out(row)));
+        }
+        // Traits of several files can share a row, which stands for no file.
+        for (key, row) in namespaces.iterator_traits.prepared_rows() {
+            let rows = files.entry("".into()).or_default();
+            rows.push((TableName::IteratorTraits, key.key(), written_out(row)));
         }
         Self(files)
     }

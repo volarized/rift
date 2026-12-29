@@ -95,6 +95,19 @@ pub(super) enum UndeclaredType {
     Word(String),
 }
 
+impl UndeclaredType {
+    /// Whether it is a type of the language or of the standard library.
+    pub(super) fn is_standard(&self) -> bool {
+        match self {
+            Self::Path(path) => path
+                .first()
+                .is_some_and(|root| RustStdName::Std.matches(root)),
+            Self::Globs(_) => false,
+            Self::Word(word) => standard::is_primitive(word),
+        }
+    }
+}
+
 /// How the generic arguments an implementation header writes fit the ones of a site.
 ///
 /// The paths only choose between implementations. Two packages can export one type, so

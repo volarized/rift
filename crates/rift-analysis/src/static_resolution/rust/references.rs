@@ -822,6 +822,7 @@ impl<'source> Index<'source> {
             }
         }
         self.rust_declaration_edges(file, work, result);
+        self.rust_operators(file, work, result);
         let uses = file.facts.rust_uses();
         let found = each_site(file, uses.len(), work, |at, work| {
             let imported = &uses[at];
@@ -1272,7 +1273,8 @@ impl<'source> Namespaces<'source> {
     /// bound's parameter at the closure parameter's position is (a reference to) another
     /// type parameter of the callee, and the argument for the callee parameter declared
     /// with that type parameter has a known owner. A tuple pattern takes the element of a
-    /// tuple argument. Any other shape leaves the parameter unresolved.
+    /// tuple argument. A method of a standard iterator gives the item of the container the
+    /// iterator is made from. Any other shape leaves the parameter unresolved.
     fn closure_parameter_owner(
         &self,
         file: &File<'source>,
@@ -1293,7 +1295,9 @@ impl<'source> Namespaces<'source> {
         let (parameter, element) = closure_parameter_position(file.text(closure)?, offset)?;
         let call = self.initializer(file, *call_range).unique()?;
         let member = matches!(call.callee, rift_syntax::StaticCallee::Member { .. });
-        let callee = self.call(file, call, work)?;
+        let Some(callee) = self.call(file, call, work) else {
+            return self.iterated_owner(file, call, (arguments, binding), work);
+        };
         if !callee.symbol.kinds.contains(&SymbolKind::Callable) {
             return None;
         }
@@ -1677,7 +1681,7 @@ pub(super) fn callee_parameters(
 }
 
 /// The operand of a written `*value`, else the range itself.
-fn dereferenced(file: &File<'_>, range: ByteRange) -> Option<ByteRange> {
+pub(super) fn dereferenced(file: &File<'_>, range: ByteRange) -> Option<ByteRange> {
     let Some(rest) = file.text(range)?.strip_prefix('*') else {
         return Some(range);
     };

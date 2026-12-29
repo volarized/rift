@@ -51,6 +51,9 @@ pub(super) struct ValueReferences {
     cloned_at: Option<usize>,
     /// Whether every one is read.
     is_settled: bool,
+    /// Whether the value is declared with a type no selected source declares, such as
+    /// `Box<Item>`, which has the methods of `Item` too.
+    is_held: bool,
 }
 
 impl ValueReferences {
@@ -58,6 +61,11 @@ impl ValueReferences {
     pub(super) fn known(&self) -> Option<&[Reference]> {
         let is_cloned = self.cloned_at.is_some_and(|at| at != self.references.len());
         (self.is_settled && !is_cloned).then_some(self.references.as_slice())
+    }
+
+    /// The references, where all of them are known and stand in front of the type itself.
+    pub(super) fn before_type(&self) -> Option<&[Reference]> {
+        self.known().filter(|_| !self.is_held)
     }
 }
 
@@ -186,6 +194,32 @@ impl<'source> Namespaces<'source> {
         let key = declaration_key(owner.file.path.as_str(), owner.symbol);
         let others = self.reference_owners.get(&key);
         others.map_or(&[], Vec::as_slice)
+    }
+
+    /// The methods `member` of the implementations for `owner` itself behind `references`,
+    /// not those a value of that type also reaches.
+    pub(super) fn methods_of_type(
+        &self,
+        (owner, member): (Target<'source>, &str),
+        references: &[Reference],
+        work: &mut Work,
+    ) -> Option<Vec<Method<'source>>> {
+        let mut places = Vec::new();
+        if references.is_empty() {
+            places.push(self.key_path(owner)?);
+        } else {
+            for other in self.owners_of_references(owner) {
+                work.charge();
+                if split_references(&other.symbol.name).0 == references {
+                    places.push(self.key_path(*other)?);
+                }
+            }
+        }
+        let methods = places.into_iter().flat_map(|mut path| {
+            path.push(member.to_owned());
+            self.methods_at(&path)
+        });
+        Some(methods.collect())
     }
 
     /// How `method` takes its receiver.
@@ -365,6 +399,18 @@ impl<'source> Namespaces<'source> {
         read: &mut ValueReferences,
         work: &mut Work,
     ) -> Option<Step> {
+        let field = self.field_read(file, value, work)?;
+        self.type_step(self.field_type_text(field)?, "", read, work)
+    }
+
+    /// The field that `value` reads; `None` where its type is read in another crate than
+    /// its file's own.
+    pub(super) fn field_read(
+        &self,
+        file: &File<'source>,
+        value: ByteRange,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
         let (receiver, member) = file.text(value)?.rsplit_once('.')?;
         let receiver = subrange(file, value, receiver)?;
         let ReceiverOwner::Target(owner, declared) = self.receiver_owner(file, receiver, work)?
@@ -374,10 +420,7 @@ impl<'source> Namespaces<'source> {
         let mut path = self.key_path(self.field_owner(owner))?;
         path.push(member.trim().to_owned());
         let field = self.stated(TableName::Fields, &path).target()?;
-        if !self.is_read_in_own_crate(declared, field) {
-            return None;
-        }
-        self.type_step(self.field_type_text(field)?, "", read, work)
+        self.is_read_in_own_crate(declared, field).then_some(field)
     }
 
     /// The references of the type a parameter or a local is declared with.
@@ -420,8 +463,9 @@ impl<'source> Namespaces<'source> {
         let (references, rest) = split_references(before);
         rest.is_empty().then_some(())?;
         read.references.extend(references);
-        read.references
-            .extend(self.written_references(written, work)?);
+        let behind = self.type_behind(written, work)?;
+        read.references.extend(behind.references);
+        read.is_held = behind.named.is_none();
         Some(Step::Settled)
     }
 }

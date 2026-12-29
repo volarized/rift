@@ -8,6 +8,7 @@ mod field_sites;
 mod file_headers;
 mod file_steps;
 mod imports;
+mod iterated;
 mod late;
 mod local_crates;
 mod macro_calls;
@@ -16,6 +17,7 @@ mod member_changes;
 mod member_rows;
 mod members;
 mod module_selection;
+mod operators;
 mod receiver_owners;
 mod receivers;
 mod reference_owners;
@@ -160,6 +162,8 @@ pub(super) struct Namespaces<'source> {
     /// The implementation owners `&T` and `&mut T` of each nominal type `T`, one for each
     /// path their methods lie at.
     reference_owners: Table<DeclarationKey<'source>, Vec<Target<'source>>>,
+    /// The traits that declare a method with the name of a [`rift_syntax::RustIteratorMethod`].
+    iterator_traits: Table<String, Vec<Target<'source>>>,
     /// The crate root of each crate name and each target crate key: `None` when library
     /// roots of several packages share the name.
     crate_roots: BTreeMap<String, Option<&'source str>>,
@@ -209,6 +213,7 @@ impl Default for Namespaces<'_> {
             local_deref: Table::new(TableName::LocalDeref),
             referents: Table::new(TableName::Referents),
             reference_owners: Table::new(TableName::ReferenceOwners),
+            iterator_traits: Table::new(TableName::IteratorTraits),
             crate_roots: BTreeMap::new(),
             single_roots: Table::new(TableName::CrateRoots),
             crate_keys: Table::new(TableName::CrateKeys),
@@ -388,6 +393,7 @@ impl<'source> Namespaces<'source> {
             TableName::LocalDeref => &self.local_deref,
             TableName::Referents => &self.referents,
             TableName::ReferenceOwners => &self.reference_owners,
+            TableName::IteratorTraits => &self.iterator_traits,
             TableName::Imports => &*self.imports,
             TableName::CrateRoots => &self.single_roots,
             TableName::CrateKeys => &self.crate_keys,
@@ -1173,6 +1179,8 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<()> {
         let mut owners = reference_owners::OwnersByPath::new();
+        let mut iterator_implementations = BTreeSet::new();
+        let mut iterator_traits: BTreeMap<String, Vec<Target<'source>>> = BTreeMap::new();
         for (&path, file) in files
             .iter()
             .filter(|(_, file)| file.language == Some(ShippedLanguage::Rust))
@@ -1184,6 +1192,25 @@ impl<'source> Namespaces<'source> {
                 for implementation in file.facts.inherent_impls() {
                     self.index_local_deref(file, implementation, &traits, work);
                 }
+            }
+            if let Some(rows) = self.types.rows(path) {
+                for place in &rows.iterator_traits {
+                    if let Some(bound) = place.bind(self.sources()) {
+                        let declared = bound.owner;
+                        iterator_implementations.insert(declaration_key(
+                            declared.file.path.as_str(),
+                            declared.symbol,
+                        ));
+                    }
+                }
+            }
+            for &(method, ordinal) in &headers.iterator_methods {
+                let declaring = Target {
+                    file: file.document,
+                    symbol: &file.document.facts.symbols()[ordinal],
+                };
+                let traits = iterator_traits.entry(method.as_str().to_owned());
+                traits.or_default().push(declaring);
             }
             for reference in &headers.reference_owners {
                 let owner = Target {
@@ -1209,6 +1236,15 @@ impl<'source> Namespaces<'source> {
                 }
             }
         }
+        for traits in iterator_traits.values_mut() {
+            traits.retain(|declared| {
+                iterator_implementations.contains(&declaration_key(
+                    declared.file.path.as_str(),
+                    declared.symbol,
+                ))
+            });
+        }
+        self.iterator_traits.set_rows(iterator_traits);
         self.set_reference_owners(owners);
         Some(())
     }

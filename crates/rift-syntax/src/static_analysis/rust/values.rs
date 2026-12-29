@@ -3,9 +3,10 @@
 use rift_error::RiftError;
 use tree_sitter::Node;
 
+use super::super::{StaticRustOperand, StaticRustOperator};
 use super::{Kinds, StaticFactsParts};
-use crate::ByteRange;
 use crate::extract::byte_range;
+use crate::{ByteRange, RustOperator};
 
 /// What evaluating an expression gives.
 enum Outcome<'tree> {
@@ -67,6 +68,80 @@ impl Kinds {
             return Ok(Some(value));
         }
         self.is_read(value, read)
+            .then(|| byte_range(value))
+            .transpose()
+    }
+
+    /// Records an operator that a type can implement, with the expressions its operands have
+    /// their values from. No project type implements one for a literal on the left.
+    pub(super) fn record_operation(
+        &self,
+        element: Node<'_>,
+        source: &str,
+        facts: &mut StaticFactsParts,
+    ) -> Result<(), RiftError> {
+        if element.has_error() {
+            return Ok(());
+        }
+        let is_in_front = element.kind_id() == self.values.operations[0];
+        let (token, left) = if is_in_front {
+            (element.child(0), only_child(element))
+        } else {
+            let [token, left] =
+                [self.values.operator, self.left].map(|field| element.child_by_field_id(field));
+            (token, left)
+        };
+        let Some((token, left)) = token.zip(left) else {
+            return Ok(());
+        };
+        let Some(written) = source.get(token.byte_range()) else {
+            return Ok(());
+        };
+        let has_method = if is_in_front {
+            RustOperator::in_front(written).is_some_and(|operator| operator != RustOperator::Deref)
+        } else {
+            RustOperator::between(written).is_some()
+        };
+        if !has_method {
+            return Ok(());
+        }
+        let Some(left) = self.operand(left, source)? else {
+            return Ok(());
+        };
+        let right = match element.child_by_field_id(self.right) {
+            None => StaticRustOperand::Absent,
+            Some(right) if self.values.literals.contains(&right.kind_id()) => {
+                StaticRustOperand::Literal
+            }
+            Some(right) => match self.operand(right, source)? {
+                Some(value) => StaticRustOperand::Value { value },
+                None => StaticRustOperand::Unread,
+            },
+        };
+        facts.rust_operators.push(StaticRustOperator {
+            token: byte_range(token)?,
+            left,
+            right,
+        });
+        Ok(())
+    }
+
+    /// The expression an operand has its value from, with the `*` in front of it.
+    fn operand(&self, element: Node<'_>, source: &str) -> Result<Option<ByteRange>, RiftError> {
+        let Some(Outcome::Value(value)) = self.outcome(element) else {
+            return Ok(None);
+        };
+        let is_dereferenced = value.kind_id() == self.values.operations[0]
+            && value
+                .child(0)
+                .and_then(|token| source.get(token.byte_range()))
+                .is_some_and(|token| RustOperator::in_front(token) == Some(RustOperator::Deref));
+        let read = if is_dereferenced {
+            only_child(value)
+        } else {
+            Some(value)
+        };
+        read.is_some_and(|read| self.is_read(read, &self.initializers()))
             .then(|| byte_range(value))
             .transpose()
     }

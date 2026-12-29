@@ -11,10 +11,10 @@ const MANIFEST: (&str, &str) = (
     "Cargo.toml",
     "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
 );
-const ROOT: &str = "rift://symbol/rust/fixture";
+pub(super) const ROOT: &str = "rift://symbol/rust/fixture";
 
 /// The type every value of these fixtures has, beside one with a method of the same name.
-const TYPES: &str = "pub struct K { pub inner: J }\n\
+pub(super) const TYPES: &str = "pub struct K { pub inner: J }\n\
                      impl K { pub fn go(&self) {} pub fn next(&self) -> K { loop {} } }\n\
                      pub struct J;\n\
                      impl J { pub fn go(&self) {} }\n\
@@ -40,7 +40,7 @@ fn calls_in(sources: &[(&str, &str)], path: &str, site: &str) -> Vec<String> {
 }
 
 /// The targets of the calls written as `site` in a library of [`TYPES`] and `body`.
-fn calls(body: &str, site: &str) -> Vec<String> {
+pub(super) fn calls(body: &str, site: &str) -> Vec<String> {
     let source = format!("{TYPES}{body}");
     calls_in(&[("src/lib.rs", &source)], "src/lib.rs", site)
 }
@@ -201,7 +201,7 @@ fn a_match_has_the_owner_of_its_branches_however_many_these_are() {
 
 /// The line before the method that the call written as `site` takes in `source`: the header
 /// of its implementation.
-fn header_taken(source: &str, site: &str) -> Option<String> {
+pub(super) fn header_taken(source: &str, site: &str) -> Option<String> {
     let result = resolution("rust", &[("src/lib.rs", source)], &[MANIFEST]);
     let mut calls = result.occurrences.iter().filter(|occurrence| {
         occurrence.role == ReferenceRole::Call && source_of(occurrence, source) == site
@@ -210,7 +210,7 @@ fn header_taken(source: &str, site: &str) -> Option<String> {
     assert!(calls.next().is_none(), "one method");
     let start = usize::try_from(binding.range().start()).expect("fixture offset");
     let header = source[..start].rsplit('\n').next()?;
-    Some(header.trim_end_matches([' ', '{']).to_owned())
+    Some(header.split('{').next()?.trim_end().to_owned())
 }
 
 /// A type and a reference to it that both have a method `read`, which takes `receiver`.
@@ -413,7 +413,11 @@ fn a_walk_past_its_limit_leaves_the_value_without_a_target() {
 /// Resolves `before`, then `after` with what the first pass retained, and requires the answer
 /// a pass without it gives. Returns the targets of the calls written as `site` in `src/lib.rs`
 /// before and after.
-fn after_an_edit(before: &[(&str, &str)], after: &[(&str, &str)], site: &str) -> [Vec<String>; 2] {
+pub(super) fn after_an_edit(
+    before: &[(&str, &str)],
+    after: &[(&str, &str)],
+    site: &str,
+) -> [Vec<String>; 2] {
     let mut previous: Option<std::sync::Arc<super::super::StaticReplay>> = None;
     [before, after].map(|sources| {
         let parsed = parse_sources(sources);

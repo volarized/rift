@@ -190,6 +190,33 @@ pub struct StaticRustFieldSite {
     pub literal: Option<ByteRange>,
 }
 
+/// One Rust operator between two operands, or in front of one, that a type can implement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StaticRustOperator {
+    /// The written operator.
+    pub token: ByteRange,
+    /// The expression the left or only operand has its value from.
+    pub left: ByteRange,
+    /// The right operand.
+    pub right: StaticRustOperand,
+}
+
+/// What stands to the right of a Rust operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum StaticRustOperand {
+    /// Nothing: the operator stands in front of its only operand.
+    Absent,
+    /// A literal, whose type is a built-in one.
+    Literal,
+    /// An expression without a readable type.
+    Unread,
+    /// The operand has its value from this expression.
+    Value {
+        /// Range of the expression.
+        value: ByteRange,
+    },
+}
+
 /// One member expression with its original receiver and property spans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticMember {
@@ -1143,6 +1170,8 @@ pub struct StaticFactsParts {
     /// Rust `if` and `match` expressions a receiver or a local has its value from, in source
     /// order, with the expression each branch that gives a value takes it from.
     pub rust_branch_values: Vec<(ByteRange, Vec<ByteRange>)>,
+    /// Rust operators with a readable left operand that is no literal.
+    pub rust_operators: Vec<StaticRustOperator>,
 }
 
 crate::extract::row_lists! {
@@ -1229,6 +1258,7 @@ crate::extract::row_lists! {
         python_operations,
         closure_calls,
         rust_branch_values,
+        rust_operators,
     } values {
         javascript_module_syntax,
         javascript_module_statement,
@@ -1845,6 +1875,12 @@ impl StaticFacts {
         Some(&rows[at].1)
     }
 
+    /// Rust operators whose left operand is no literal and has a readable type.
+    #[must_use]
+    pub fn rust_operators(&self) -> &[StaticRustOperator] {
+        &self.0.rust_operators
+    }
+
     /// Rust use paths with their captured group components.
     #[must_use]
     pub fn rust_uses(&self) -> &[StaticRustUse] {
@@ -2344,6 +2380,7 @@ impl StaticFacts {
             vector_capacity(&self.0.skippable),
             vector_capacity(&self.0.closure_calls),
             vector_capacity(&self.0.rust_branch_values),
+            vector_capacity(&self.0.rust_operators),
         ]
         .into_iter()
         .fold(0, usize::saturating_add)
@@ -2436,6 +2473,7 @@ impl StaticFacts {
             self.skippable().len(),
             self.closure_calls().len(),
             self.0.rust_branch_values.len(),
+            self.rust_operators().len(),
         ];
         if lengths
             .into_iter()
@@ -2527,6 +2565,7 @@ impl StaticFacts {
                 .copied()
                 .all(valid)
             && self.rust_macro_ranges_valid(valid)
+            && self.rust_operators_valid(valid)
             && self.rust_field_sites().iter().all(|site| {
                 valid(site.owner)
                     && valid(site.field)
@@ -2537,6 +2576,23 @@ impl StaticFacts {
                             && literal.encloses(site.field)
                     })
             })
+    }
+
+    fn rust_operators_valid(&self, valid: &impl Fn(ByteRange) -> bool) -> bool {
+        self.rust_operators().iter().all(|operator| {
+            let is_ordered = match operator.right {
+                StaticRustOperand::Absent => operator.token.end <= operator.left.start,
+                StaticRustOperand::Literal | StaticRustOperand::Unread => {
+                    operator.left.end <= operator.token.start
+                }
+                StaticRustOperand::Value { value } => {
+                    valid(value)
+                        && operator.left.end <= operator.token.start
+                        && operator.token.end <= value.start
+                }
+            };
+            valid(operator.token) && valid(operator.left) && is_ordered
+        })
     }
 
     fn rust_macro_ranges_valid(&self, valid: &impl Fn(ByteRange) -> bool) -> bool {

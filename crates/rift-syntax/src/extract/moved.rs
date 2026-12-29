@@ -238,6 +238,7 @@ moved_rows! {
     StaticRustMacroBarrier { item, scope, block, expands, prelude }
     StaticRustMacroCall { range, name }
     StaticRustMacroDefinition { name, item, scope }
+    StaticRustOperator { token, left, right }
     StaticRustUse { range, path, scope, glob, visibility }
     StaticRustValueRead { range, pattern, plain_let }
     StaticTypeUnionBranch { owner, union, branch }
@@ -262,6 +263,12 @@ moved_kinds! {
         Indexed { container, index, is_number },
         Entered { context, is_async },
         Await { call },
+    }
+    StaticRustOperand {
+        Absent,
+        Literal,
+        Unread,
+        Value { value },
     }
     StaticCallee {
         Direct,

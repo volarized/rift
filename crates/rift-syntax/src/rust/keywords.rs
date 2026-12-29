@@ -121,6 +121,8 @@ terms! {
     Result => "result::Result",
     IoResult => "io::Result",
     Option => "option::Option",
+    HashSet => "collections::HashSet",
+    BTreeSet => "collections::BTreeSet",
     String(STRING) => "string::String",
     PathBuf(PATH_BUF) => "path::PathBuf",
     OsString(OS_STRING) => "ffi::OsString",
@@ -273,11 +275,176 @@ terms! {
     Default => "Default",
 }
 
+terms! {
+    /// Methods of the standard library that lead from a container to the closures its items
+    /// are passed to.
+    RustIteratorMethod;
+    Iter => "iter",
+    IterMut => "iter_mut",
+    IntoIter => "into_iter",
+    Filter => "filter",
+    Rev => "rev",
+    Take => "take",
+    Skip => "skip",
+    ForEach => "for_each",
+    Any => "any",
+    All => "all",
+    Find => "find",
+    Map => "map",
+}
+
+impl RustIteratorMethod {
+    /// Whether the method makes an iterator over the items of a container.
+    #[must_use]
+    pub const fn iterates(self) -> bool {
+        matches!(self, Self::Iter | Self::IterMut | Self::IntoIter)
+    }
+
+    /// Whether what the method returns has the items it was called on.
+    #[must_use]
+    pub const fn keeps_items(self) -> bool {
+        matches!(self, Self::Filter | Self::Rev | Self::Take | Self::Skip)
+    }
+
+    /// Whether the method passes each item, or a reference to it, to a closure.
+    #[must_use]
+    pub const fn gives_items(self) -> bool {
+        matches!(
+            self,
+            Self::Filter | Self::ForEach | Self::Any | Self::All | Self::Find | Self::Map
+        )
+    }
+}
+
+terms! {
+    /// The operators a type can implement, by the method each one calls.
+    RustOperator;
+    Add => "add",
+    Sub => "sub",
+    Mul => "mul",
+    Div => "div",
+    Rem => "rem",
+    BitAnd => "bitand",
+    BitOr => "bitor",
+    BitXor => "bitxor",
+    Shl => "shl",
+    Shr => "shr",
+    AddAssign => "add_assign",
+    SubAssign => "sub_assign",
+    MulAssign => "mul_assign",
+    DivAssign => "div_assign",
+    RemAssign => "rem_assign",
+    BitAndAssign => "bitand_assign",
+    BitOrAssign => "bitor_assign",
+    BitXorAssign => "bitxor_assign",
+    ShlAssign => "shl_assign",
+    ShrAssign => "shr_assign",
+    Eq => "eq",
+    Ne => "ne",
+    Lt => "lt",
+    Le => "le",
+    Gt => "gt",
+    Ge => "ge",
+    Neg => "neg",
+    Not => "not",
+    Deref => "deref",
+}
+
+impl RustOperator {
+    /// The operator written as `token` between two operands. `&&`, `||` and `=` call no
+    /// method.
+    #[must_use]
+    pub fn between(token: &str) -> Option<Self> {
+        Some(match token {
+            "+" => Self::Add,
+            "-" => Self::Sub,
+            "*" => Self::Mul,
+            "/" => Self::Div,
+            "%" => Self::Rem,
+            "&" => Self::BitAnd,
+            "|" => Self::BitOr,
+            "^" => Self::BitXor,
+            "<<" => Self::Shl,
+            ">>" => Self::Shr,
+            "+=" => Self::AddAssign,
+            "-=" => Self::SubAssign,
+            "*=" => Self::MulAssign,
+            "/=" => Self::DivAssign,
+            "%=" => Self::RemAssign,
+            "&=" => Self::BitAndAssign,
+            "|=" => Self::BitOrAssign,
+            "^=" => Self::BitXorAssign,
+            "<<=" => Self::ShlAssign,
+            ">>=" => Self::ShrAssign,
+            "==" => Self::Eq,
+            "!=" => Self::Ne,
+            "<" => Self::Lt,
+            "<=" => Self::Le,
+            ">" => Self::Gt,
+            ">=" => Self::Ge,
+            _ => return None,
+        })
+    }
+
+    /// The operator written as `token` in front of its one operand.
+    #[must_use]
+    pub fn in_front(token: &str) -> Option<Self> {
+        Some(match token {
+            "-" => Self::Neg,
+            "!" => Self::Not,
+            "*" => Self::Deref,
+            _ => return None,
+        })
+    }
+
+    /// The trait of the standard library that declares the method, below `std`.
+    #[must_use]
+    pub const fn trait_path(self) -> &'static str {
+        match self {
+            Self::Add => "ops::Add",
+            Self::Sub => "ops::Sub",
+            Self::Mul => "ops::Mul",
+            Self::Div => "ops::Div",
+            Self::Rem => "ops::Rem",
+            Self::BitAnd => "ops::BitAnd",
+            Self::BitOr => "ops::BitOr",
+            Self::BitXor => "ops::BitXor",
+            Self::Shl => "ops::Shl",
+            Self::Shr => "ops::Shr",
+            Self::AddAssign => "ops::AddAssign",
+            Self::SubAssign => "ops::SubAssign",
+            Self::MulAssign => "ops::MulAssign",
+            Self::DivAssign => "ops::DivAssign",
+            Self::RemAssign => "ops::RemAssign",
+            Self::BitAndAssign => "ops::BitAndAssign",
+            Self::BitOrAssign => "ops::BitOrAssign",
+            Self::BitXorAssign => "ops::BitXorAssign",
+            Self::ShlAssign => "ops::ShlAssign",
+            Self::ShrAssign => "ops::ShrAssign",
+            Self::Eq | Self::Ne => "cmp::PartialEq",
+            Self::Lt | Self::Le | Self::Gt | Self::Ge => "cmp::PartialOrd",
+            Self::Neg => "ops::Neg",
+            Self::Not => "ops::Not",
+            Self::Deref => "ops::Deref",
+        }
+    }
+
+    /// The method that every implementation of the trait writes.
+    #[must_use]
+    pub const fn required_method(self) -> &'static str {
+        match self {
+            Self::Ne => Self::Eq.as_str(),
+            Self::Lt | Self::Le | Self::Gt | Self::Ge => "partial_cmp",
+            _ => self.as_str(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        RustAttribute, RustKeyword, RustMacroName, RustStandardDerive, RustStdName,
-        RustToolNamespace,
+        RustAttribute, RustIteratorMethod, RustKeyword, RustMacroName, RustOperator,
+        RustStandardDerive, RustStdName, RustToolNamespace,
     };
     use strum::VariantArray;
 
@@ -289,6 +456,35 @@ mod tests {
             assert_eq!(RustKeyword::parse(name.as_str()), None);
         }
         assert_eq!(RustStdName::parse("unknown Rust standard name"), None);
+    }
+
+    #[test]
+    fn rust_iterator_methods_have_one_use_beside_their_closure() {
+        for method in RustIteratorMethod::VARIANTS {
+            assert_eq!(RustIteratorMethod::parse(method.as_str()), Some(*method));
+            assert!(method.matches(method.as_str()));
+            assert!(!(method.iterates() && (method.keeps_items() || method.gives_items())));
+        }
+        assert_eq!(RustIteratorMethod::parse("collect"), None);
+        assert!(RustIteratorMethod::Filter.keeps_items());
+        assert!(!RustIteratorMethod::Map.keeps_items());
+    }
+
+    #[test]
+    fn rust_operators_name_the_methods_of_their_traits() {
+        for operator in RustOperator::VARIANTS {
+            assert_eq!(RustOperator::parse(operator.as_str()), Some(*operator));
+            assert!(operator.matches(operator.as_str()));
+        }
+        assert_eq!(RustOperator::between("-"), Some(RustOperator::Sub));
+        assert_eq!(RustOperator::in_front("-"), Some(RustOperator::Neg));
+        assert_eq!(RustOperator::between(">>="), Some(RustOperator::ShrAssign));
+        assert_eq!(RustOperator::between("&&"), None);
+        assert_eq!(RustOperator::in_front("&"), None);
+        assert_eq!(RustOperator::Ne.required_method(), "eq");
+        assert_eq!(RustOperator::Ge.required_method(), "partial_cmp");
+        assert_eq!(RustOperator::Ge.trait_path(), "cmp::PartialOrd");
+        assert_eq!(RustOperator::Neg.required_method(), "neg");
     }
 
     #[test]
