@@ -125,6 +125,11 @@
   --sidebar: var(--card);
 }
 
+/* Shiki gives a blank text row an empty token span, so Fumadocs' .line:empty misses it. */
+.shiki:not(.not-fumadocs-codeblock *) .line:has(> span:only-child:empty) {
+  height: 1lh;
+}
+
 /* Fumadocs code blocks color every `code span` with --shiki-light and --shiki-dark. */
 .answer-text .answer-address {
   --shiki-light: var(--answer-address);

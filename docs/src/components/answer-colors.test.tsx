@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { evaluate } from "@mdx-js/mdx";
+import { applyMdxPreset } from "fumadocs-mdx/config";
+import * as runtime from "react/jsx-runtime";
 import { renderToStaticMarkup } from "react-dom/server";
 import { colorText, edgeKinds } from "./answer-colors";
 import { TypingCode } from "./typing-code";
@@ -136,6 +139,19 @@ test("answer component puts each source line in one element, color spans inside"
         '<span class="answer-address">rift://symbol/rust/example_project#main</span>' +
         '<span> | </span><span class="answer-place">src/main.rs:1</span></span>',
     ].join(""),
+  );
+});
+
+test("fenced text keeps a full line for a blank Shiki row", async () => {
+  const { default: Content } = await evaluate("```text\nfirst\n\nlast\n```", {
+    ...(await applyMdxPreset({})("runtime")),
+    ...runtime,
+  });
+  assert.match(renderToStaticMarkup(<Content />), /<span class="line"><span><\/span><\/span>/);
+  const css = readFileSync(new URL("../app/global.css", import.meta.url), "utf8");
+  assert.match(
+    css,
+    /\.shiki:not\(\.not-fumadocs-codeblock \*\) \.line:has\(> span:only-child:empty\)\s*\{\s*height: 1lh;/,
   );
 });
 
