@@ -397,7 +397,7 @@ impl ReadService {
         if let Some(pattern) = self.validated_pattern(params, store, references)? {
             rows.limit(params)?;
             let matches = self.match_pattern(params, &pattern, store, stopped)?;
-            return self.finish_pattern((params, rows), matches, stopped, std::convert::identity);
+            return self.finish_pattern((params, rows), &matches, stopped, std::convert::identity);
         }
         if params.change.is_some() {
             // One snapshot holds one tree; a comparison needs two, and reaches its own

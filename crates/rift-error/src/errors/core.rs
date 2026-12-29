@@ -584,6 +584,12 @@ error_namespace! {
         fields = {},
     }
 
+    server_memory_limit {
+        message = "this request alone exceeds server.limits.memory",
+        action = "narrow the request or raise server.limits.memory in rift.toml",
+        fields = {},
+    }
+
     source_unit_id_invalid_address {
         message = "source-unit identity does not use canonical Rift address structure",
         action = "correct the reported field and resend the request",
@@ -624,12 +630,6 @@ error_namespace! {
         fields = {
             identity: required(string),
         },
-    }
-
-    server_memory_limit {
-        message = "this request alone exceeds server.limits.memory",
-        action = "narrow the request or raise server.limits.memory in rift.toml",
-        fields = {},
     }
 
     symbol_fqdn_invalid {

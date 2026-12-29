@@ -513,6 +513,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
             Code::LimitExceeded,
             Retry::OperatorAction,
             &[
+                "rift.core.server_memory_limit",
                 "rift.search.graph_dataset_limit",
                 "rift.tracing.log_subscription_limit",
             ],

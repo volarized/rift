@@ -1863,6 +1863,7 @@ async fn info_tree_reads_current_folder_and_live_project_counts_once() -> TestRe
                 [("content-type", "application/json")],
                 serde_json::json!({
                     "tasks": {"running": 1, "idle": 1}, "memory_bytes": null,
+                    "memory_limit_bytes": rift_protocol::configuration::ServerConfiguration::default().limits.memory.bytes(),
                     "index": {"indexing": true, "prepared": 3, "total": 10,
                               "symbols": 48_210, "edges": 9_312}
                 })

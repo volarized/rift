@@ -1045,11 +1045,11 @@ async fn fill_pattern_source(
 
 /// Reads every page of package matches for an accepted `pattern` search.
 /// The request uses the advertised maximum result count.
-pub(crate) async fn package_patterns(
+pub(crate) async fn package_patterns<Hits: Future<Output = Result<Vec<SearchHit>, RiftError>>>(
     client: &GlobalClient,
     params: &SearchParams,
     packages: &[WirePackageIdentity],
-    (local_matches, local, page_limit): (u64, &[SearchHit], usize),
+    (local_matches, page_limit, local): (u64, usize, impl FnOnce() -> Hits),
 ) -> Result<GlobalPatternMatches, RiftError> {
     let Some(pattern) = params.pattern.clone() else {
         return Ok(GlobalPatternMatches::default());
@@ -1116,7 +1116,7 @@ pub(crate) async fn package_patterns(
             if !missing.is_empty()
                 && let Some(view) = &view
             {
-                let selected = collector.selected(params, local, page_limit);
+                let selected = collector.selected(params, &local().await?, page_limit);
                 fill_pattern_source(
                     client,
                     &request,
@@ -2350,9 +2350,14 @@ mod tests {
         .expect("disabled client");
         let params = serde_json::from_value(serde_json::json!({"query": "compass"}))
             .expect("query search request");
-        let matches = super::package_patterns(&client, &params, &[], (0, &[], 1))
-            .await
-            .expect("a search without a pattern does not call the remote client");
+        let matches = super::package_patterns(
+            &client,
+            &params,
+            &[],
+            (0, 1, || std::future::ready(Ok(Vec::new()))),
+        )
+        .await
+        .expect("a search without a pattern does not call the remote client");
         assert_eq!(matches, super::GlobalPatternMatches::default());
     }
 

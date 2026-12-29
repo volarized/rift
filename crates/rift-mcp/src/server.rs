@@ -3684,7 +3684,17 @@ impl RiftMcp {
             &configuration.registries,
         )
         .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
-        let local_matches = (local.file_count(), local.hits(), limit);
+        let local = Arc::new(local);
+        let held = Arc::clone(&local);
+        let reads = Arc::clone(&resolved.published.reads);
+        let target = params.target;
+        let local_matches = (local.file_count(), limit, move || {
+            self.lanes
+                .read
+                .run_while_awaited("select pattern source", move |token| {
+                    reads.pattern_hits(target, &held, &|| token.is_cancelled())
+                })
+        });
         let requested = &params;
         let (route, remote) = self
             .global_read(
@@ -3710,7 +3720,7 @@ impl RiftMcp {
                 collected.page = 1;
                 reads.finish_pattern(
                     (&collected, SearchRows::Every),
-                    local,
+                    &local,
                     &|| awaited.is_cancelled(),
                     |mut project| {
                         project.warnings.extend(warnings);

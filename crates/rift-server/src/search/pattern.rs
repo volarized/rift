@@ -251,21 +251,15 @@ fn text_span(span: &Range<u64>) -> Range<usize> {
     offset(span.start)..offset(span.end)
 }
 
-/// Project hits awaiting pagination with package matches, before attaching source.
+/// Verified ranges awaiting the combined project and package match count.
 pub struct PatternMatches {
     selected: Box<SelectedPaths>,
-    results: Vec<SearchHit>,
+    files: Vec<(ProjectPath, Vec<Range<usize>>)>,
     bounds: PatternBounds,
     file_count: u64,
 }
 
 impl PatternMatches {
-    /// Hits used to select the page before reading package source.
-    #[must_use]
-    pub fn hits(&self) -> &[SearchHit] {
-        &self.results
-    }
-
     /// The project matches that count against the package search limit.
     #[must_use]
     pub const fn file_count(&self) -> u64 {
@@ -565,21 +559,61 @@ impl ReadService {
         };
         let bounds = store.pattern_bounds();
         let found = matches_in(&candidates, pattern, params.target, bounds, stopped)?;
-        let mut file_count = 0;
-        let mut results = Vec::new();
-        for (position, ranges) in found {
-            if stopped() {
-                return errors::server::read_cancelled().fail();
-            }
-            file_count += ranges.len() as u64;
-            candidates[position].verified(&ranges, params.target, &mut results)?;
-        }
+        let file_count = found.iter().map(|(_, ranges)| ranges.len() as u64).sum();
+        let files = found
+            .into_iter()
+            .map(|(position, ranges)| (candidates[position].path().clone(), ranges))
+            .collect();
         Ok(PatternMatches {
             selected: Box::new(selected),
-            results,
+            files,
             bounds,
             file_count,
         })
+    }
+
+    fn pattern_candidate<'a>(
+        &'a self,
+        selected: &'a SelectedPaths,
+        path: &ProjectPath,
+    ) -> Result<Candidate<'a>, RiftError> {
+        let (owner, file) = selected
+            .force_include
+            .as_ref()
+            .and_then(|extra| extra.text_file(path).map(|file| (extra, file)))
+            .or_else(|| {
+                self.index()
+                    .text_file(path)
+                    .map(|file| (self.index(), file))
+            })
+            .ok_or_else(|| errors::server::read_not_found().path(path.as_str()).error())?;
+        Ok(Candidate::whole(owner, file))
+    }
+
+    /// Build hits only after the combined count is accepted. A package read
+    /// that needs another page of source uses these hits to find that page.
+    ///
+    /// # Errors
+    ///
+    /// Returns cancellation or a hit assembly failure.
+    pub fn pattern_hits(
+        &self,
+        target: SearchParamsTarget,
+        matches: &PatternMatches,
+        stopped: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Vec<SearchHit>, RiftError> {
+        let mut results = Vec::new();
+        for (path, found) in &matches.files {
+            if stopped() {
+                return errors::server::read_cancelled().fail();
+            }
+            self.pattern_candidate(&matches.selected, path)?.verified(
+                found,
+                target,
+                &mut results,
+            )?;
+        }
+        Ok(results)
     }
 
     /// Builds the accepted hits on the same publication, then attaches lines and
@@ -591,33 +625,14 @@ impl ReadService {
     pub fn finish_pattern(
         &self,
         (params, rows): (&SearchParams, SearchRows),
-        matches: PatternMatches,
+        matches: &PatternMatches,
         stopped: &(dyn Fn() -> bool + Sync),
         select: impl FnOnce(SearchResult) -> SearchResult,
     ) -> Result<SearchResult, RiftError> {
         let limit = rows.limit(params)?;
-        let PatternMatches {
-            selected,
-            mut results,
-            mut bounds,
-            ..
-        } = matches;
-        let candidate = |path: &ProjectPath| {
-            let (owner, file) = selected
-                .force_include
-                .as_ref()
-                .and_then(|extra| extra.text_file(path).map(|file| (extra, file)))
-                .or_else(|| {
-                    self.index()
-                        .text_file(path)
-                        .map(|file| (self.index(), file))
-                })
-                .ok_or_else(|| errors::server::read_not_found().path(path.as_str()).error())?;
-            Ok::<_, RiftError>(Candidate::whole(owner, file))
-        };
-        if stopped() {
-            return errors::server::read_cancelled().fail();
-        }
+        let mut results = self.pattern_hits(params.target, matches, stopped)?;
+        let mut bounds = matches.bounds;
+        let selected = &matches.selected;
         let mut warnings = self.warnings();
         warnings.extend(selected.warnings());
         if params.order != ResultOrder::Relevance {
@@ -651,7 +666,11 @@ impl ReadService {
                     .violation(error.to_string())
                     .error()
             })?;
-            candidate(&path)?.populate(hits, params.include.source, &mut bounds)?;
+            self.pattern_candidate(selected, &path)?.populate(
+                hits,
+                params.include.source,
+                &mut bounds,
+            )?;
         }
         Ok(answer)
     }

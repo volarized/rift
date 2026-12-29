@@ -1056,6 +1056,17 @@ impl RepositoryWorkspaceRegistry {
             .map(|(_, path, cell)| (path, cell))
     }
 
+    fn record_release(root: &Path, cause: &str, started: Instant) {
+        rift_tracing::info!(
+            component = "mcp",
+            root = %root.display(),
+            workspace = %root.display(),
+            cause,
+            elapsed_ms = started.elapsed().as_millis(),
+            "workspace released"
+        );
+    }
+
     /// Stops the workspace at `root` that leaves for a newer worktree and drops its place,
     /// unless the release pass that runs now released it first.
     async fn release_oldest(
@@ -1080,6 +1091,7 @@ impl RepositoryWorkspaceRegistry {
         rift_tracing::info!(
             component = "mcp",
             root = %root.display(),
+            workspace = %root.display(),
             cause = "oldest",
             "workspace shutdown started"
         );
@@ -1095,6 +1107,7 @@ impl RepositoryWorkspaceRegistry {
                 component = "mcp",
                 %error,
                 root = %root.display(),
+                workspace = %root.display(),
                 cause = "oldest",
                 elapsed_ms = started.elapsed().as_millis(),
                 "workspace shutdown failed"
@@ -1107,13 +1120,7 @@ impl RepositoryWorkspaceRegistry {
         workspaces.stored.remove(root);
         workspaces.remove(root);
         drop(workspaces);
-        rift_tracing::info!(
-            component = "mcp",
-            root = %root.display(),
-            cause = "oldest",
-            elapsed_ms = started.elapsed().as_millis(),
-            "workspace released"
-        );
+        Self::record_release(root, "oldest", started);
         let cell = Arc::clone(cell);
         drop(tokio::task::spawn_blocking(move || drop(cell)));
         Ok(())
@@ -1745,12 +1752,12 @@ impl RepositoryWorkspaceRegistry {
         )
         .await
         {
-            rift_tracing::warn!(component = "mcp", root = %root.display(), %error,
+            rift_tracing::warn!(component = "mcp", root = %root.display(), workspace = %root.display(), %error,
                 "workspace shutdown failed");
         }
         self.workspaces.lock().await.releasing.remove(root);
         let _dropped = tokio::task::spawn_blocking(move || drop(cell)).await;
-        rift_tracing::info!(component = "mcp", root = %root.display(), cause = if unread { "background" } else { "memory" },
+        rift_tracing::info!(component = "mcp", root = %root.display(), workspace = %root.display(), cause = if unread { "background" } else { "memory" },
             "workspace released");
         true
     }
@@ -1891,6 +1898,7 @@ impl RepositoryWorkspaceRegistry {
             rift_tracing::info!(
                 component = "mcp",
                 root = %root.display(),
+                workspace = %root.display(),
                 cause,
                 "workspace shutdown started"
             );
@@ -1901,6 +1909,7 @@ impl RepositoryWorkspaceRegistry {
                     component = "mcp",
                     %error,
                     root = %root.display(),
+                    workspace = %root.display(),
                     cause,
                     elapsed_ms = started.elapsed().as_millis(),
                     "workspace shutdown failed"
@@ -1923,13 +1932,7 @@ impl RepositoryWorkspaceRegistry {
                 workspaces.stored.remove(&root);
             }
             drop(workspaces);
-            rift_tracing::info!(
-                component = "mcp",
-                root = %root.display(),
-                cause,
-                elapsed_ms = started.elapsed().as_millis(),
-                "workspace released"
-            );
+            Self::record_release(&root, cause, started);
             drop(tokio::task::spawn_blocking(move || drop(cell)));
         }
     }

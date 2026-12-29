@@ -14261,7 +14261,9 @@ pub(crate) mod tests {
     /// Files keep changing: every capture meets a later observation of a file the
     /// publication does not hold. The capture that started still publishes what it read,
     /// under its own epoch, and the later file reaches the following publication.
-    #[tokio::test(start_paused = true)]
+    // A Rayon capture runs outside Tokio. A paused clock can jump to the
+    // deadline while the first capture is still running.
+    #[tokio::test]
     async fn supervisor_publishes_each_capture_while_files_keep_changing() -> TestResult {
         let directory = pinned_workspace()?;
         fs::write(directory.path().join("lib.rs"), "pub fn before() {}\n")?;
@@ -14421,7 +14423,9 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
+    // A Rayon capture runs outside Tokio. A paused clock can jump to the
+    // deadline while the first capture is still running.
+    #[tokio::test]
     async fn supervisor_records_a_superseded_rebuild_with_both_epochs() -> TestResult {
         let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
         let directory = pinned_workspace()?;
