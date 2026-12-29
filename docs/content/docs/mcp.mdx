@@ -533,6 +533,10 @@ With several checkouts, a side that reads live files, staged files or `HEAD` nam
 without `worktree` it is refused, and the refusal lists the worktrees. Files that the checkout's
 ignore rules name are not compared with its live files, also when Git tracks them.
 
+A Git submodule has one entry, when its commit differs between the two states: the entry names its
+folder and both commits. The symbols inside it are not listed. To compare those, start `rift mcp`
+in the submodule's folder.
+
 This request compares the `baseline` branch with `HEAD`, where the documentation of
 `load_config` changed:
 

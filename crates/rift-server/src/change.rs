@@ -28,6 +28,7 @@ use std::{
 
 mod reexports;
 mod stored_forms;
+mod submodules;
 
 use reexports::{NameAddresses, NameChange};
 
@@ -143,6 +144,9 @@ struct SelectedSide {
     languages: LanguageFileSelections,
     repository: PathBuf,
     identities: BTreeMap<String, Stamp>,
+    /// The submodules the selected Git state records, or Git's index beside the saved files
+    /// where their folders are there. None of the files inside is one of this side.
+    submodules: rift_history::RecordedSubmodules,
     /// Git's index beside the saved files; none for a commit or the staged files.
     snapshot: Option<rift_history::GitIndexSnapshot>,
     files: std::rc::Rc<BTreeMap<String, rift_history::TreeFile>>,
@@ -219,9 +223,11 @@ impl SelectedSide {
         let mut identities = BTreeMap::new();
         let mut files = BTreeMap::new();
         let mut snapshot = None;
+        let mut submodules;
         let policy = if let Some(selected) = &selected {
-            files = selected
-                .files(&|path| visible.includes(path))?
+            let (listed, recorded) = selected.inventory(&|path| visible.includes(path))?;
+            submodules = recorded;
+            files = listed
                 .into_iter()
                 .map(|file| (file.path().to_owned(), file))
                 .collect();
@@ -246,7 +252,12 @@ impl SelectedSide {
             };
             snapshot =
                 rift_history::GitIndexSource::open(&root).and_then(|source| source.snapshot());
+            submodules = repository.live_submodules(snapshot.as_ref());
             identities = saved_identities(&root, published, &policy, snapshot.as_ref())?;
+            if !submodules.is_empty() {
+                identities.retain(|path, _| !submodules::is_below(path, &submodules));
+                submodules.retain(|path, _| rift_history::is_saved_folder(&root, path));
+            }
             Some(policy)
         };
         Ok(Self {
@@ -259,6 +270,7 @@ impl SelectedSide {
             languages,
             repository: repository_id,
             identities,
+            submodules,
             snapshot,
             files: std::rc::Rc::new(files),
             held: None,
@@ -749,7 +761,7 @@ impl Side<'_> {
             && self
                 .selected
                 .as_ref()
-                .is_none_or(|selected| selected.entry(path.as_str()).is_ok())
+                .is_none_or(|selected| selected.covers(path.as_str()))
             && !coverage.paths.contains(path)
             && self
                 .policy
@@ -1329,6 +1341,8 @@ impl ComparedRows<'_> {
 struct Comparison<'a> {
     before: Side<'a>,
     after: Side<'a>,
+    /// The two states the sides were read from.
+    states: [SelectedSide; 2],
 }
 impl<'a> Comparison<'a> {
     fn open(
@@ -1395,8 +1409,15 @@ impl<'a> Comparison<'a> {
                 // A compared file can bring in an ignored one that depends on it.
                 leave_out_ignored(&mut left.paths, (&before, &after), &mut edited);
                 right.paths.clone_from(&left.paths);
-                left.paths.retain(|path| !left_kept.contains(path));
-                right.paths.retain(|path| !right_kept.contains(path));
+                // A folder of files can have become a submodule, or the other way round.
+                let is_left_out = |path: &str, state: &SelectedSide| {
+                    submodules::is_below(path, &state.submodules)
+                };
+                left.paths
+                    .retain(|path| !left_kept.contains(path) && !is_left_out(path, &before));
+                right
+                    .paths
+                    .retain(|path| !right_kept.contains(path) && !is_left_out(path, &after));
                 warn_ignored(&edited);
                 if same_repository && selection.from.profile == selection.to.profile {
                     left.leave_out_shared(&mut right);
@@ -1404,6 +1425,7 @@ impl<'a> Comparison<'a> {
                 break Ok(Self {
                     before: left,
                     after: right,
+                    states: [before, after],
                 });
             }
             if !is_left_settled {
@@ -1458,6 +1480,7 @@ fn compare_sides<'a>(
 impl Compared {
     fn wire(&self, before: &[Row<'_>], after: &[Row<'_>]) -> Option<ContributionChange> {
         Some(ContributionChange {
+            submodule: None,
             kind: self.kind?,
             before: self
                 .before
@@ -1515,6 +1538,7 @@ pub(crate) fn committed_changes(
             inclusion: inclusion.clone(),
             languages: languages.clone(),
             identities: BTreeMap::new(),
+            submodules: BTreeMap::new(),
             snapshot: None,
             files: std::rc::Rc::new(files),
             held: None,
@@ -1618,7 +1642,13 @@ pub fn local_change(
     let names = names
         .iter()
         .filter_map(|change| Some((change.place()?, change.wire()?)));
-    let changes = in_file_order(declarations.chain(names).collect());
+    let mut changes = in_file_order(declarations.chain(names).collect());
+    changes.extend(submodules::compare(
+        &compared.states,
+        reads,
+        limits,
+        cancelled,
+    )?);
     let (changes, pagination) = page(changes, params.page, limit);
     Ok(ChangeResult {
         from: None,

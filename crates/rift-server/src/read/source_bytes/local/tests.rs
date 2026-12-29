@@ -442,6 +442,46 @@ fn add_submodule(root: &Path, origin: &Path, path: &str) {
     );
 }
 
+/// An implicit child path reads the commit recorded by the selected outer revision.
+#[test]
+fn a_revision_source_inside_a_submodule_reads_its_recorded_bytes() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let origin = tempfile::tempdir()?;
+    init(directory.path());
+    init(origin.path());
+    fs::write(origin.path().join("file"), "recorded child")?;
+    commit_all(origin.path(), "initial");
+    let root = directory.path();
+    add_submodule(root, origin.path(), "vendor/lib");
+    commit_all(root, "record child");
+    git(root, &["tag", "recorded"]);
+    fs::write(root.join("vendor/lib/file"), "later child")?;
+    commit_all(&root.join("vendor/lib"), "move child");
+    commit_all(root, "move gitlink");
+    let (policy, cache) = reader(root);
+    for (selectors, path) in [
+        (vec![("revision", "recorded")], "vendor/lib/file"),
+        (
+            vec![("revision", "recorded"), ("submodule", "vendor/lib")],
+            "file",
+        ),
+    ] {
+        let source = address(&selectors, path);
+        let read = super::local_source_bytes(&source, &policy, &cache)?;
+        assert_eq!(read.bytes(), b"recorded child");
+        assert_eq!(read.address().target(), source.target());
+    }
+    let source = address(&[("revision", "HEAD")], "vendor/lib/file");
+    assert_eq!(
+        super::local_source_bytes(&source, &policy, &cache)?.bytes(),
+        b"later child"
+    );
+    fs::write(root.join(".gitignore"), "vendor/\n")?;
+    let (policy, cache) = reader(root);
+    assert!(super::local_source_bytes(&source, &policy, &cache).is_err());
+    Ok(())
+}
+
 #[test]
 fn source_byte_bound_applies_to_whole_files_and_slices() -> TestResult {
     let directory = tempfile::tempdir()?;

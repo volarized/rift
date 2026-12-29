@@ -5182,3 +5182,468 @@ fn a_checkout_with_converted_line_endings_is_compared_from_memory() -> TestResul
     }
     assert_memory_compares_as_built("converted line endings", &published(root.path())?)
 }
+
+/// Replacing a folder proves removal below it for commits and for the index.
+#[cfg(unix)]
+#[test]
+fn a_folder_replaced_by_a_link_keeps_its_removed_declarations() -> TestResult {
+    for gitlink in [false, true] {
+        let fixture = Fixture::baseline(&[("a/x.rs", "pub fn f() {}\n")])?;
+        let root = fixture.directory.path();
+        fs::rename(root.join("a"), root.join("b"))?;
+        fs::write(root.join("b/x.rs"), "pub fn changed() {}\n")?;
+        if gitlink {
+            let id = Repository::open(root)?.resolve("HEAD")?.commit_id();
+            git(root, &["rm", "--cached", "a/x.rs"]);
+            let entry = format!("160000,{id},a");
+            git(root, &["update-index", "--add", "--cacheinfo", &entry]);
+            git(root, &["add", "b"]);
+        } else {
+            std::os::unix::fs::symlink("b", root.join("a"))?;
+            git(root, &["add", "-A"]);
+        }
+        git(root, &["commit", "-q", "-m", "replace folder"]);
+        for to in [json!({"revision":"HEAD"}), json!({"cached":true})] {
+            let answer = fixture.search(&json!({"change":{
+                "from":{"revision":"baseline"}, "to":to
+            }}))?;
+            let rows = changes(&answer);
+            assert!(
+                rows.iter().any(|row| row.0 == "f" && row.1 == "removed"),
+                "{rows:?}"
+            );
+            let reversed = fixture.search(&json!({"change":{
+                "from":to, "to":{"revision":"baseline"}
+            }}))?;
+            assert!(
+                changes(&reversed)
+                    .iter()
+                    .any(|row| row.0 == "f" && row.1 == "added")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Cargo target discovery below a replaced source folder sees an empty directory.
+#[cfg(unix)]
+#[test]
+fn a_rust_source_link_ends_no_manifest_comparison() -> TestResult {
+    for gitlink in [false, true] {
+        let fixture = Fixture::baseline(&[
+            (
+                "crates/app/Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"1.0.0\"\n",
+            ),
+            ("crates/app/src/lib.rs", "pub fn f() {}\n"),
+        ])?;
+        let root = fixture.directory.path();
+        fs::rename(root.join("crates/app/src"), root.join("shared"))?;
+        if gitlink {
+            let id = Repository::open(root)?.resolve("HEAD")?.commit_id();
+            git(root, &["rm", "--cached", "crates/app/src/lib.rs"]);
+            let entry = format!("160000,{id},crates/app/src");
+            git(root, &["update-index", "--add", "--cacheinfo", &entry]);
+        } else {
+            std::os::unix::fs::symlink("../../shared", root.join("crates/app/src"))?;
+        }
+        fs::write(
+            root.join("crates/app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"2.0.0\"\n",
+        )?;
+        git(root, &["add", "crates/app/Cargo.toml", "shared"]);
+        git(root, &["commit", "-q", "-m", "change manifest"]);
+        git(root, &["tag", "replaced"]);
+        fs::write(
+            root.join("crates/app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"3.0.0\"\n",
+        )?;
+        git(root, &["add", "crates/app/Cargo.toml"]);
+        git(root, &["commit", "-q", "-m", "later checkout"]);
+        for to in [json!({"revision":"replaced"}), json!({"cached":true})] {
+            let answer = fixture.search(&json!({"change":{
+                "from":{"revision":"baseline"}, "to":to
+            }}))?;
+            assert!(
+                changes(&answer)
+                    .iter()
+                    .any(|row| row.0 == "f" && row.1 == "removed")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Recorded gitlinks need no initialized child or child object to establish commit rows.
+#[test]
+fn submodule_commit_rows_use_the_outer_inventory_and_page_every_row() -> TestResult {
+    let fixture = Fixture::baseline(&[("lib.rs", "pub fn kept() {}\n")])?;
+    let root = fixture.directory.path();
+    let old = "1111111111111111111111111111111111111111";
+    let new = "2222222222222222222222222222222222222222";
+    for number in 0..50 {
+        let path = format!("vendor/child{number}");
+        git(
+            root,
+            &["update-index", "--add", "--cacheinfo", "160000", old, &path],
+        );
+    }
+    git(root, &["commit", "-qm", "record children"]);
+    git(root, &["tag", "children"]);
+    git(
+        root,
+        &[
+            "update-index",
+            "--cacheinfo",
+            "160000",
+            new,
+            "vendor/child0",
+        ],
+    );
+    git(root, &["update-index", "--force-remove", "vendor/child1"]);
+    git(
+        root,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000",
+            new,
+            "vendor/added",
+        ],
+    );
+    git(root, &["commit", "-qm", "move children"]);
+    let current = published(root)?;
+    let mut kinds = Vec::new();
+    for number in 1..=3 {
+        let selection = serde_json::from_value(json!({
+            "from": {"revision": "children"}, "to": {"revision": "HEAD"},
+            "max_results": 1, "page": number,
+        }))?;
+        let answer = local_change(root, &selection, &current, fixture.limits)?;
+        assert_eq!(answer.pagination.total, 3);
+        assert_eq!(answer.pagination.pages, 3);
+        assert_eq!(answer.changes.len(), 1);
+        let row = &answer.changes[0];
+        let child = row.submodule.as_ref().ok_or("child commit row")?;
+        kinds.push(row.kind);
+        let wire = serde_json::to_value(rift_protocol::change::ChangeToolResult::from(
+            answer.clone(),
+        ))?;
+        assert_eq!(wire["changes"][0]["submodule"]["path"], child.path);
+        match row.kind {
+            ChangeKind::Added => {
+                assert_eq!((&child.before, child.after.as_deref()), (&None, Some(new)));
+            }
+            ChangeKind::Removed => {
+                assert_eq!((child.before.as_deref(), &child.after), (Some(old), &None));
+            }
+            ChangeKind::Modified => assert_eq!(
+                (child.before.as_deref(), child.after.as_deref()),
+                (Some(old), Some(new))
+            ),
+        }
+    }
+    assert_eq!(
+        kinds,
+        [ChangeKind::Added, ChangeKind::Modified, ChangeKind::Removed]
+    );
+    Ok(())
+}
+
+/// What `root` publishes under its own configuration.
+fn configured(root: &Path, limits: WorkspaceIndexLimits) -> TestResult<ReadService> {
+    let configuration = crate::load_configuration(root)?;
+    Ok(ReadService::build(
+        root,
+        limits,
+        &SourceVisibility::from(&configuration.source),
+        &TextFileInclusion::from(&configuration),
+        HistoryConfiguration::default(),
+    )?)
+}
+
+/// The folder need not match an include pattern; a visible file below it is sufficient.
+#[test]
+fn submodule_rows_apply_outer_rules_without_a_saved_side() -> TestResult {
+    for (configuration, expected) in [
+        ("[source]\ninclude = ['**/*.rs']\n", 1),
+        ("[source]\ninclude = ['src/**', '**/*.{rs,py}']\n", 1),
+        ("[source]\ninclude = ['vendor/*.rs']\n", 0),
+        ("[source]\nexclude = ['vendor/**']\n", 0),
+    ] {
+        let fixture = Fixture::baseline(&[("rift.toml", configuration), ("lib.rs", "")])?;
+        let root = fixture.directory.path();
+        git(
+            root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000",
+                "1111111111111111111111111111111111111111",
+                "vendor/child",
+            ],
+        );
+        git(root, &["commit", "-qm", "record child"]);
+        let current = configured(root, fixture.limits)?;
+        let selection = serde_json::from_value(json!({
+            "from": {"revision": "baseline"}, "to": {"revision": "HEAD"},
+        }))?;
+        let answer = local_change(root, &selection, &current, fixture.limits)?;
+        assert_eq!(answer.pagination.total, expected, "{configuration}");
+        assert_eq!(answer.changes.len() as u64, expected);
+    }
+    Ok(())
+}
+
+/// No publication for the named checkout may leave its ignored gitlink visible.
+#[test]
+fn submodule_rows_apply_named_worktree_and_profile_rules_without_publication() -> TestResult {
+    for profile in [false, true] {
+        let configuration = if profile {
+            "[profiles.docs]\nroot = 'docs'\n"
+        } else {
+            ""
+        };
+        let fixture = Fixture::baseline(&[("rift.toml", configuration), ("docs/own.py", "")])?;
+        let root = fixture.directory.path();
+        let path = if profile {
+            "docs/vendor/lib"
+        } else {
+            "vendor/lib"
+        };
+        git(
+            root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000",
+                "1111111111111111111111111111111111111111",
+                path,
+            ],
+        );
+        git(root, &["commit", "-qm", "record child"]);
+        let linked = tempfile::tempdir()?;
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                "-q",
+                linked.path().to_str().ok_or("worktree path")?,
+            ],
+        );
+        let rules = if profile {
+            linked.path().join("docs/.gitignore")
+        } else {
+            linked.path().join(".gitignore")
+        };
+        fs::write(rules, "vendor/\n")?;
+        let current = published(root)?;
+        let side = |revision: &str| LocalState {
+            revision: Some(revision.into()),
+            worktree: Some(linked.path().to_string_lossy().into_owned()),
+            profile: profile.then(|| "docs".into()),
+            ..Default::default()
+        };
+        let answer = local_change(
+            root,
+            &ChangeSelection {
+                from: side("baseline"),
+                to: side("HEAD"),
+                ..Default::default()
+            },
+            &current,
+            fixture.limits,
+        )?;
+        assert_eq!(answer.pagination.total, 0, "profile: {profile}");
+    }
+    Ok(())
+}
+
+/// A folder that became a submodule loses its own declarations. The saved files of the submodule
+/// are none of the outer project, whichever side they are on.
+#[test]
+fn a_folder_replaced_by_a_submodule_is_compared_without_the_files_inside() -> TestResult {
+    let fixture = Fixture::baseline(&[("a/x.rs", "pub fn own() {}\n")])?;
+    let child = Fixture::baseline(&[("x.rs", "pub fn inner() {}\n")])?;
+    let root = fixture.directory.path();
+    git(root, &["rm", "-rq", "a"]);
+    let origin = child.directory.path().to_str().ok_or("child path")?;
+    let adding = ["-c", "protocol.file.allow=always", "submodule", "add", "-q"];
+    git(root, &[&adding[..], &[origin, "a"]].concat());
+    let current = published(root)?;
+    for (from, to, declaration, submodule) in [
+        (
+            json!({"revision": "baseline"}),
+            json!({}),
+            "removed",
+            "added",
+        ),
+        (
+            json!({}),
+            json!({"revision": "baseline"}),
+            "added",
+            "removed",
+        ),
+    ] {
+        let selection = serde_json::from_value(json!({"from": from, "to": to}))?;
+        let answer = local_change(root, &selection, &current, fixture.limits)?;
+        let rows = serde_json::to_value(&answer.changes)?;
+        assert_eq!(answer.changes.len(), 2, "{rows}");
+        assert_eq!(rows[0]["kind"], declaration);
+        assert_eq!(answer.changes[0].submodule, None);
+        assert_eq!(rows[1]["kind"], submodule);
+        assert_eq!(rows[1]["submodule"]["path"], "a");
+    }
+    Ok(())
+}
+
+/// Adds a submodule with the files `child` at `path` to `root`, without a commit.
+fn add_child(root: &Path, child: &[(&str, &str)], path: &str) -> TestResult<PathBuf> {
+    let child = Fixture::baseline(child)?;
+    let origin = child.directory.path().to_str().ok_or("child origin")?;
+    let adding = ["-c", "protocol.file.allow=always", "submodule", "add", "-q"];
+    git(root, &[&adding[..], &["-f", origin, path]].concat());
+    Ok(root.join(path))
+}
+
+/// Requires that no answer names the submodule `vendor/child` that a commit adds beside the
+/// files `outer`: neither between two commits nor for the live files, and the same with nothing
+/// checked out. `rules` is an ignore file in the checkout of the submodule, whose rules are
+/// unknown without it.
+fn assert_unnamed(
+    outer: &[(&str, &str)],
+    rules: Option<&str>,
+    limits: WorkspaceIndexLimits,
+) -> TestResult {
+    let fixture = Fixture::baseline(outer)?;
+    let root = fixture.directory.path();
+    let child = add_child(root, &[("lib.rs", "pub fn inner() {}\n")], "vendor/child")?;
+    git(root, &["commit", "-qm", "record child"]);
+    if let Some(rules) = rules {
+        fs::write(child.join(".gitignore"), rules)?;
+    }
+    for is_checked_out in [true, false] {
+        if !is_checked_out {
+            if rules.is_some() {
+                break;
+            }
+            git(root, &["submodule", "deinit", "-q", "-f", "vendor/child"]);
+        }
+        let current = configured(root, limits)?;
+        for to in [json!({"revision": "HEAD"}), json!({})] {
+            let selection =
+                serde_json::from_value(json!({"from": {"revision": "baseline"}, "to": to}))?;
+            let answer = local_change(root, &selection, &current, limits)?;
+            assert_eq!(answer.pagination.total, 0, "{is_checked_out}: {answer:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_submodule_whose_files_the_outer_ignore_file_hides_is_not_named() -> TestResult {
+    for rules in ["vendor/child/*\n", "vendor/child/**\n"] {
+        assert_unnamed(
+            &[(".gitignore", rules)],
+            None,
+            WorkspaceIndexLimits::default(),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_submodule_whose_files_a_source_pattern_excludes_is_not_named() -> TestResult {
+    let configuration = "[source]\nexclude = ['vendor/child/*']\n";
+    let outer = [("rift.toml", configuration)];
+    assert_unnamed(&outer, None, WorkspaceIndexLimits::default())
+}
+
+/// A negated pattern leaves the folder itself open.
+#[test]
+fn a_submodule_excluded_beside_a_negated_pattern_is_not_named() -> TestResult {
+    let configuration = "[source]\nexclude = ['vendor/**', '!own/**']\n";
+    let outer = [("rift.toml", configuration)];
+    assert_unnamed(&outer, None, WorkspaceIndexLimits::default())
+}
+
+#[test]
+fn a_submodule_that_ignores_all_its_files_is_not_named() -> TestResult {
+    assert_unnamed(
+        &[("own.rs", "")],
+        Some("*\n"),
+        WorkspaceIndexLimits::default(),
+    )
+}
+
+/// Rift cannot tell what such an ignore file hides, so its folder is left out.
+#[test]
+fn a_submodule_with_a_too_large_ignore_file_is_not_named() -> TestResult {
+    let limits = WorkspaceIndexLimits::default().with_workspace_bounds(100, 4096)?;
+    let rules = "# a comment\n".repeat(1000);
+    assert_unnamed(&[("own.rs", "")], Some(&rules), limits)
+}
+
+/// An outer project and its submodule at `path`, whose checkout is returned beside it.
+fn child_at(path: &str) -> TestResult<(Fixture, PathBuf)> {
+    let outer = Fixture::baseline(&[("own.py", "def own(): pass\n")])?;
+    let root = outer.directory.path();
+    let inner = [
+        ("inner.py", "def innerone(): return 1\n"),
+        ("other.py", "def other(): return 1\n"),
+    ];
+    let child = add_child(root, &inner, path)?;
+    commit_all(root, "record child");
+    Ok((outer, child))
+}
+
+/// Git's index has no plain entry for a submodule with a conflict.
+#[test]
+fn a_submodule_with_a_conflict_stays_one() -> TestResult {
+    let (fixture, child) = child_at("vendored/lib")?;
+    let root = fixture.directory.path();
+    let edited = |name: &str| {
+        fs::write(child.join("inner.py"), format!("def {name}(): return 1\n"))?;
+        commit_all(&child, name);
+        commit_all(root, name);
+        TestResult::Ok(())
+    };
+    git(root, &["checkout", "-q", "-b", "other"]);
+    git(&child, &["checkout", "-q", "-b", "other"]);
+    edited("theirs")?;
+    git(root, &["checkout", "-q", "-"]);
+    git(&child, &["checkout", "-q", "-"]);
+    edited("ours")?;
+    merge_conflict(root, "other");
+    let current = published(root)?;
+    let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}}))?;
+    let answer = local_change(root, &selection, &current, fixture.limits)?;
+    assert_eq!(answer.pagination.total, 0, "{answer:?}");
+    Ok(())
+}
+
+/// As for Git, such a submodule is deleted, and a file in its place is one of the project.
+#[test]
+fn a_submodule_without_its_folder_is_removed() -> TestResult {
+    for replacement in [None, Some("pub fn replacement() {}\n")] {
+        let (fixture, child) = child_at("lib.rs")?;
+        let root = fixture.directory.path();
+        fs::remove_dir_all(&child)?;
+        if let Some(text) = replacement {
+            fs::write(&child, text)?;
+        }
+        let current = published(root)?;
+        let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}}))?;
+        let answer = local_change(root, &selection, &current, fixture.limits)?;
+        let (last, others) = answer.changes.split_last().ok_or("a removed submodule")?;
+        assert_eq!(last.kind, ChangeKind::Removed);
+        assert_eq!(last.submodule.as_ref().ok_or("child row")?.path, "lib.rs");
+        assert_eq!(!others.is_empty(), replacement.is_some(), "{others:?}");
+    }
+    Ok(())
+}

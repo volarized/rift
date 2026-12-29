@@ -33,9 +33,18 @@ const OBJECT_FORMATS_LOGGED_MAX: usize = 256;
 static OBJECT_FORMATS_UNREAD: rift_tracing::Mentions =
     rift_tracing::Mentions::new(OBJECT_FORMAT_OPERATION, OBJECT_FORMATS_LOGGED_MAX);
 
+/// Most repositories with an unreadable index one process writes to its log.
+const INDEXES_LOGGED_MAX: usize = 256;
+
+static INDEXES_UNREAD: rift_tracing::Mentions =
+    rift_tracing::Mentions::new(SUBMODULES_OPERATION, INDEXES_LOGGED_MAX);
+
 /// The files where a working tree differs from its `HEAD` commit, each with its stat record,
 /// or `None` where no file is. Paths are relative to the working tree's root.
 pub type WorkingTreeRows = BTreeMap<String, Option<FileStat>>;
+
+/// The commit a Git state records for each submodule below the workspace, by its path there.
+pub type RecordedSubmodules = BTreeMap<String, String>;
 
 /// One revision resolved to the commit it names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +147,14 @@ impl Repository {
     /// the filesystem cannot be read while discovering one. A repository in an
     /// object format this build does not read, such as SHA-256, versions nothing.
     pub fn open(root: &Path) -> Result<Self, RiftError> {
+        Self::open_noting(root, log_unread_object_format)
+    }
+
+    /// As [`Self::open`], handing a repository in an unread object format to `unread`.
+    pub(crate) fn open_noting(
+        root: &Path,
+        unread: fn(&Path, &gix::Error),
+    ) -> Result<Self, RiftError> {
         let root = std::fs::canonicalize(root).map_err(|error| {
             errors::history::storage()
                 .operation("canonicalize workspace root")
@@ -162,7 +179,7 @@ impl Repository {
                     | Error::NoGitRepositoryWithinFs { .. },
                 ) => unversioned(),
                 _ if names_unread_object_format(&error) => {
-                    log_unread_object_format(&root, &error);
+                    unread(&root, &error);
                     unversioned()
                 }
                 _ => errors::history::storage()
@@ -221,6 +238,31 @@ impl Repository {
             common_directory,
             prefix,
             workspace,
+        })
+    }
+
+    /// Opens the retained object store of a submodule whose checkout is unavailable.
+    pub(crate) fn retained_submodule(&self, folder: &str) -> Result<Self, RiftError> {
+        let directory = self
+            .common_directory()
+            .join("modules")
+            .join(&self.prefix)
+            .join(folder);
+        let inner = gix::open(&directory).map_err(|error| {
+            errors::history::storage()
+                .operation("open retained submodule")
+                .detail(error)
+                .error()
+        })?;
+        let root = self.root().join(folder);
+        Ok(Self {
+            workspace: WorkspaceFolder::new("", &root, &root),
+            worktree_root: root.clone(),
+            root,
+            git_directory: directory.clone(),
+            common_directory: directory,
+            prefix: String::new(),
+            inner,
         })
     }
 
@@ -452,6 +494,77 @@ impl Repository {
         revision: &ResolvedRevision,
         includes: &dyn Fn(&str) -> bool,
     ) -> Result<Vec<TreeFile>, RiftError> {
+        self.tree_entries(revision, includes, false)
+    }
+
+    /// Lists either regular files or gitlinks with the same spelling selection.
+    pub(crate) fn tree_entries(
+        &self,
+        revision: &ResolvedRevision,
+        includes: &dyn Fn(&str) -> bool,
+        gitlinks: bool,
+    ) -> Result<Vec<TreeFile>, RiftError> {
+        let records = self.tree_records(revision)?;
+        Ok(self.selected_records(&records, includes, gitlinks))
+    }
+
+    /// The files of [`Self::tree_files`] and the submodules of the revision, from one walk of
+    /// its tree. No submodule is opened, and one that no project path can spell is left out.
+    ///
+    /// # Errors
+    /// Returns [`RiftError`] for an unreadable object store.
+    pub(crate) fn tree_inventory(
+        &self,
+        revision: &ResolvedRevision,
+        includes: &dyn Fn(&str) -> bool,
+    ) -> Result<(Vec<TreeFile>, RecordedSubmodules), RiftError> {
+        let records = self.tree_records(revision)?;
+        let submodules = records
+            .iter()
+            .filter(|record| record.mode.is_commit())
+            .filter_map(|record| self.recorded_submodule(record.filepath.as_ref(), record.oid))
+            .collect();
+        Ok((self.selected_records(&records, includes, false), submodules))
+    }
+
+    /// The path in the workspace of the submodule stored as `filepath`, beside its commit. A
+    /// path without one is not logged: the rules of the workspace may hide the submodule.
+    pub(crate) fn recorded_submodule(
+        &self,
+        filepath: &[u8],
+        commit: gix::ObjectId,
+    ) -> Option<(String, String)> {
+        let path = self.workspace.served_path(filepath)?;
+        let path = rift_core::ProjectPath::new(path.into_owned()).ok()?;
+        Some((path.as_str().to_owned(), commit.to_string()))
+    }
+
+    /// The submodules of `HEAD`, for a checkout whose index file cannot be read; none without
+    /// such a file. The log names the checkout once.
+    pub(crate) fn submodules_without_index(&self) -> RecordedSubmodules {
+        if !self.inner.index_path().exists() {
+            return RecordedSubmodules::new();
+        }
+        let root = self.root.display();
+        if INDEXES_UNREAD.first(&root.to_string()) {
+            rift_tracing::warn!(
+                component = "index",
+                operation = SUBMODULES_OPERATION,
+                root = %root,
+                "Git's index cannot be read: the submodules are those of the last commit"
+            );
+        }
+        self.resolve("HEAD")
+            .and_then(|head| self.tree_inventory(&head, &|_| false))
+            .map(|(_, submodules)| submodules)
+            .unwrap_or_default()
+    }
+
+    /// Every entry of the revision's tree, in the order Git holds them.
+    fn tree_records(
+        &self,
+        revision: &ResolvedRevision,
+    ) -> Result<Vec<gix::traverse::tree::recorder::Entry>, RiftError> {
         let commit = self.inner.find_commit(revision.commit).map_err(|error| {
             errors::history::storage()
                 .operation("read commit")
@@ -471,9 +584,24 @@ impl Repository {
                 .detail(&error)
                 .error()
         })?;
+        Ok(recorder.records)
+    }
+
+    /// The files among `records`, or the gitlinks, whose path passes `includes`.
+    fn selected_records(
+        &self,
+        records: &[gix::traverse::tree::recorder::Entry],
+        includes: &dyn Fn(&str) -> bool,
+        gitlinks: bool,
+    ) -> Vec<TreeFile> {
         let mut files = Vec::new();
-        for record in recorder.records {
-            if !record.mode.is_blob() {
+        for record in records {
+            let is_selected = if gitlinks {
+                record.mode.is_commit()
+            } else {
+                record.mode.is_blob()
+            };
+            if !is_selected {
                 continue;
             }
             let Some(path) = self.selected_name(record.filepath.as_ref(), includes) else {
@@ -487,7 +615,7 @@ impl Repository {
             });
         }
         self.keep_one_per_path(&mut files);
-        Ok(files)
+        files
     }
 
     /// The revision's committed regular file at one workspace-relative path; `None` for an
@@ -533,16 +661,30 @@ impl Repository {
         (tree, names): NamedTree<'_, '_>,
         path: &str,
     ) -> gix::Result<Option<StoredEntry>> {
+        let entry = self.walk_entry((tree, names), path)?;
+        let depth = self.workspace.path_of(path).split('/').count();
+        Ok(entry.filter(|entry| entry.path.split('/').count() == depth))
+    }
+
+    /// The entry at `path`, or the non-folder entry where the walk stopped.
+    pub(crate) fn walk_entry(
+        &self,
+        (tree, names): NamedTree<'_, '_>,
+        path: &str,
+    ) -> gix::Result<Option<StoredEntry>> {
         let full = self.workspace.path_of(path);
         if full.is_ascii() {
-            let entry = tree.lookup_entry(full.split('/').map(str::as_bytes))?;
-            return Ok(entry.map(|entry| StoredEntry {
-                path: full,
-                mode: entry.mode(),
-                id: entry.object_id(),
-            }));
+            return entry_named(tree, &full);
         }
-        let entries = names.entries(&self.inner, tree.id, self.workspace.names(path, true))?;
+        let entries = names.walk(&self.inner, tree.id, self.workspace.names(path, true))?;
+        let depth = full.split('/').count();
+        let reaches = entries
+            .iter()
+            .any(|entry| entry.path.split('/').count() == depth);
+        let entries = entries
+            .into_iter()
+            .filter(|entry| !reaches || entry.path.split('/').count() == depth)
+            .collect();
         Ok(served_one(entries, &full))
     }
 
@@ -676,6 +818,31 @@ fn log_unread_object_format(root: &Path, error: &gix::Error) {
             "the repository's object format is not supported: its folder is served without Git"
         );
     }
+}
+
+/// Looks through folders alone: a gitlink belongs to another object store.
+fn entry_named(tree: &gix::Tree<'_>, path: &str) -> gix::Result<Option<StoredEntry>> {
+    let mut tree = tree.clone();
+    let mut stored = String::new();
+    let mut names = path.split('/').peekable();
+    while let Some(name) = names.next() {
+        let Some(entry) = tree.lookup_entry([name.as_bytes()])? else {
+            return Ok(None);
+        };
+        if !stored.is_empty() {
+            stored.push('/');
+        }
+        stored.push_str(name);
+        if names.peek().is_none() || !entry.mode().is_tree() {
+            return Ok(Some(StoredEntry {
+                path: stored,
+                mode: entry.mode(),
+                id: entry.object_id(),
+            }));
+        }
+        tree = entry.object().and_then(gix::Object::try_into_tree)?;
+    }
+    Ok(None)
 }
 
 /// [`Repository::selected_name`] for the repository whose Git folder is `folder`.

@@ -393,6 +393,7 @@ impl<'a> NameChange<'a> {
 
     pub(super) fn wire(&self) -> Option<ContributionChange> {
         Some(ContributionChange {
+            submodule: None,
             kind: self.kind?,
             before: self.before.as_ref().map(|name| name.identity.clone()),
             after: self.after.as_ref().map(|name| name.identity.clone()),

@@ -1716,6 +1716,8 @@ pub struct ContributionChange {
     pub before: Option<ChangeIdentity>,
     /// One contribution's Source address, binding and optional public symbol address.
     pub after: Option<ChangeIdentity>,
+    /// A Git submodule whose commit differs between the two states.
+    pub submodule: Option<SubmoduleChange>,
 }
 /// The established effect of the comparison on one contribution.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
@@ -1775,6 +1777,17 @@ pub struct SymbolBinding {
     /// Additional properties not defined in the schema.
     #[serde(flatten)]
     pub additional_properties: std::collections::HashMap<String, String>,
+}
+/// A Git submodule whose commit differs between the two states.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct SubmoduleChange {
+    /// Path of the submodule's folder in the project.
+    pub path: String,
+    /// Commit of the submodule in the first state; absent for an added submodule.
+    pub before: Option<String>,
+    /// Commit of the submodule in the second state; absent for a removed submodule.
+    pub after: Option<String>,
 }
 /// A bounded edge walk starting at one symbol.
 ///

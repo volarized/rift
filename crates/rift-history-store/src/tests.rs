@@ -32,6 +32,7 @@ fn changed(path: &str, old: Option<&str>, new: Option<&str>) -> ContributionReco
         before: old.map(|_| owner.clone()),
         after: new.map(|_| owner.clone()),
         change: ContributionChange {
+            submodule: None,
             kind: match (old, new) {
                 (None, _) => ChangeKind::Added,
                 (_, None) => ChangeKind::Removed,
