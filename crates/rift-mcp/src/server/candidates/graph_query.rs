@@ -2449,6 +2449,10 @@ mod tests {
             server
                 .validation
                 .observe_paths([rift_core::ProjectPath::new(name)?])?;
+            // The read can serve a retained page while an observed edit is still pending.
+            crate::server::tests::wait_for_complete_publication(&server)
+                .await
+                .map_err(|error| error.to_string())?;
             let (second, _) = rows_on_page(&server, query, 2).await?;
             assert_ne!(served_tree(&server).await?, before, "{name}, step {step}");
             assert_eq!(second.len(), 7, "{name}, step {step}");
@@ -2459,6 +2463,9 @@ mod tests {
             format!("{source}pub fn gamma() {{}}\n"),
         )?;
         server.validation.observe_whole_workspace()?;
+        crate::server::tests::wait_for_complete_publication(&server)
+            .await
+            .map_err(|error| error.to_string())?;
         let refused = rows_on_page(&server, query, 2)
             .await
             .expect_err("the files changed");

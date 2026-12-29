@@ -2015,7 +2015,7 @@ fn chunked_index(root: &Path) -> Result<rift_index::WorkspaceIndex, Box<dyn std:
     )?)
 }
 
-/// A file past `max_chunk` is stored as `path#N` rows, and each row carries its chunk's
+/// A file past `max_chunk` is stored as numbered parts, and each row carries its chunk's
 /// start in the file, so a position inside a chunk maps back to the file without chunking
 /// again: over CRLF text, multibyte text, and plain text.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2036,9 +2036,10 @@ async fn test_chunk_rows_carry_their_offset_in_the_file() -> TestResult {
         .replace_all(&workspace.index_documents(), "revision-1")
         .await?;
     for (name, text) in &files {
+        let path = ProjectPath::new(*name)?;
         let mut chunks = 0;
         while let Some(row) = index
-            .document(&identity(&format!("{name}#{chunks}"))?)
+            .document(&DocumentIdentity::for_file_part(&path, chunks))
             .await?
         {
             let offset =

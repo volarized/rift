@@ -53,22 +53,9 @@ impl ReadService {
             let reaching = uses.records().iter().filter(|record| !leaves(record));
             records.extend(reaching.cloned());
         }
-        if self.has_candidate_choice(&symbols, &records)? {
+        let Some(ends) = self.unambiguous_ends(&symbols, &records)? else {
             return Ok(None);
-        }
-        let view = self.index.symbol_view()?;
-        let ends = records
-            .iter()
-            .flat_map(|record| {
-                let owner = record.owner.iter().map(|owner| &owner.candidate.owner);
-                owner.chain([&record.target.candidate.owner])
-            })
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            // The inventory holds no facts of a package's symbol.
-            .filter(|end| !symbols.contains(*end) && view.established_identity(end).is_some())
-            .cloned()
-            .collect();
+        };
         Ok(Some(NamedFacts {
             symbols,
             ends,
@@ -76,13 +63,13 @@ impl ReadService {
         }))
     }
 
-    /// Whether an address of `symbols` or `records` can stand for more than one candidate
-    /// anywhere in the snapshot.
-    fn has_candidate_choice(
+    /// The other ends with local contributions, including file modules with no declaration
+    /// record. Returns none if an address can stand for several candidates in the snapshot.
+    fn unambiguous_ends(
         &self,
         symbols: &BTreeSet<SymbolAddress>,
         records: &[StoredOccurrence],
-    ) -> Result<bool, RiftError> {
+    ) -> Result<Option<BTreeSet<SymbolAddress>>, RiftError> {
         let mut candidates = symbols
             .iter()
             .map(|symbol| (symbol, BTreeSet::new()))
@@ -96,8 +83,12 @@ impl ReadService {
                 }
             }
         }
+        let mut ends = BTreeSet::new();
         for (address, mut held) in candidates {
             let declared = symbol_contributions(self, address)?;
+            if !symbols.contains(address) && declared.contributions().next().is_some() {
+                ends.insert(address.clone());
+            }
             held.extend(
                 declared
                     .contributions()
@@ -107,15 +98,15 @@ impl ReadService {
             // Another use can name a file module at the address of a package's module.
             let module = address.path().declarations().is_empty();
             if module && declared.contributions().next().is_none() && held.contains(&released) {
-                return Ok(true);
+                return Ok(None);
             }
             if self.external_target_owner(address).is_some() {
                 held.insert(released);
             }
             if held.len() > 1 {
-                return Ok(true);
+                return Ok(None);
             }
         }
-        Ok(false)
+        Ok(Some(ends))
     }
 }

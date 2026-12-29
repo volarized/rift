@@ -320,14 +320,14 @@ async fn patterns_of_symbols_answer_the_same_rows_without_their_class() -> TestR
         ),
         ("SELECT * { ?s :calls ?t . @t ?t :kind ?k; :name 'mid' }", 2),
         ("SELECT * { @ ?s :kind ?k; :extends ?t }", 1),
-        ("SELECT * { @ ?s :name 'leaf'; :kind ?k; :usages ?u }", 7),
+        ("SELECT * { @ ?s :name 'leaf'; :kind ?k; :usages ?u }", 13),
         (
             "SELECT * { @ ?s :name 'again' OPTIONAL { ?s :kind ?k } }",
             1,
         ),
         (
             "SELECT * { { @ ?s :name 'again'; :kind ?k } UNION { @ ?s :name 'mid'; :kind ?k } }",
-            2,
+            3,
         ),
         (
             "SELECT * { @ ?s :name 'again' FILTER EXISTS { ?s :kind 'function' } }",
@@ -368,8 +368,10 @@ async fn patterns_of_symbols_answer_the_same_rows_without_their_class() -> TestR
             1,
         ),
         ("SELECT * { @s <SYMBOL> :kind ?k }", 1),
+        ("SELECT * { @s <SYMBOL> :kind 'function'; :calls ?t }", 3),
+        ("SELECT * { @s <SYMBOL> :language ?l }", 1),
         (
-            "SELECT * { @s <SYMBOL> :kind ?k; :language ?l; :calls ?t }",
+            "SELECT * { VALUES ?s { <SYMBOL> } @ ?s :kind ?k; :language ?l; :calls ?t }",
             3,
         ),
         ("SELECT * { VALUES ?s { <SYMBOL> } @ ?s :kind ?k }", 1),
@@ -661,6 +663,10 @@ const NAMES_IN_ANY_FORM: &[(&str, bool)] = &[
     ),
     (
         "VALUES ?n { 'leaf' 'mid' } { SELECT ?s ?n { ?s :name ?n } ORDER BY DESC(?s) LIMIT 9 }",
+        false,
+    ),
+    (
+        "VALUES ?n { 'leaf' 'version' } { SELECT ?s ?n { ?s :name ?n } ORDER BY DESC(?s) LIMIT 9 }",
         true,
     ),
 ];
