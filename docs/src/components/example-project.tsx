@@ -102,7 +102,7 @@ export async function ExampleProject({
       className="not-prose @container my-6 rounded-none bg-fd-card"
       aria-label={label}
     >
-      <div className="grid @min-[40rem]:grid-cols-[11rem_minmax(0,1fr)]">
+      <div className="grid @min-[40rem]:grid-cols-[13.5rem_minmax(0,1fr)]">
         <div className="min-w-0 border-b @min-[40rem]:border-r @min-[40rem]:border-b-0">
           <div className="flex h-10 items-center justify-between border-b px-3 text-sm">
             <span>Files</span>

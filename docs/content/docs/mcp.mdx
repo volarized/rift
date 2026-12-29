@@ -44,9 +44,9 @@ When a repository has several worktrees, every code read names its worktree in `
 Use `worktree=.` for the main worktree, a Git worktree name such as `worktree=agent-a`, or an
 absolute folder path inside the checkout. Rift selects the deepest worktree containing that path.
 
-Each answer repeats the context it read. Copy that value for later calls, and check its folder
-against the agent's working directory. A missing context returns `invalid_request` with the
-available worktree names, folders and branches.
+When providing a response, Rift always includes the context information to ensure agent awareness.
+In case the context doesn't exist or is missing, Rift responds with a detailed message and points
+out available worktrees and branches.
 
 A branch, a tag or a commit ID is the same in every worktree, so `revision=main` needs no
 `worktree`. Live files, staged files and `HEAD` are not: with several worktrees, `staged=true` or
@@ -66,7 +66,7 @@ Context is a string of `key=value` pairs joined by `&`:
 | `profile` | A profile of the selected project | `project=docs-site&profile=docs` |
 
 With one checkout, an omitted context reads its live files. Each call selects its own context;
-see [Agents in worktrees](/docs/agentic-usage#agents-in-worktrees) for client helpers.
+see [Multi-worktree setup](/docs/agentic-usage#multi-worktree-setup) for client helpers.
 The [`change`](#tool-change) tool takes a context on each side as `from` and `to`, each under the
 same rule.
 

@@ -214,7 +214,8 @@ fn fenced<'page>(page: &'page str, before: &str, language: &str) -> Option<&'pag
 #[cfg(unix)]
 #[test]
 fn agentic_usage_page_shows_the_recommendations_rift_prints() -> TestResult {
-    const RECOMMEND: &str = "Run `rift config recommend` at the repository root.";
+    const RECOMMEND: &str =
+        "The `recommend` command will find them and propose relevant configurations:";
     const TABLES: &str = "Written out as tables, the root `rift.toml`";
     let page = include_str!("../../../docs/content/docs/agentic-usage.mdx");
     let example = include_str!("../../../docs/src/components/layout-example.ts");
