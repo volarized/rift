@@ -2859,12 +2859,6 @@ pub struct ReadWarning {
     pub detail: Option<String>,
     /// One bounded warning with repeated conditions counted per source.
     pub warning: Option<DocumentationWarning>,
-    /// One working tree revision, `<origin>.<serial>`: the origin names the index store in 16
-    /// lowercase hex characters, and the serial moves on each publication that changes a file.
-    pub index_tree_revision: Option<String>,
-    /// One working tree revision, `<origin>.<serial>`: the origin names the index store in 16
-    /// lowercase hex characters, and the serial moves on each publication that changes a file.
-    pub captured_tree_revision: Option<String>,
     /// The files past `max_chunk` the request's `paths` reach.
     pub skipped: Option<u64>,
     /// The files held as text alone.
@@ -3045,9 +3039,6 @@ impl<'de> serde::Deserialize<'de> for DocumentationWarningKind {
         }
     }
 }
-/// One working tree revision, `<origin>.<serial>`: the origin names the index store in 16
-/// lowercase hex characters, and the serial moves on each publication that changes a file.
-pub type TreeRevision = String;
 /// Bounded classes a global API failure can carry in a read warning.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
 pub enum GlobalFailureClass {

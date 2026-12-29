@@ -360,7 +360,16 @@ impl RiftMcp {
         let resolved = self
             .published_workspace(super::super::wire::ErrorPhase::Read, deadline, read)
             .await?;
-        let mut resolved = self.with_known_dependency_context(resolved, deadline).await;
+        let mut resolved = self
+            .with_known_dependency_context(resolved, deadline)
+            .await?;
+        if let Some(owner) = named_dependency(params) {
+            rift_server::require_runtime_version(
+                resolved.published.reads.dependency_context(),
+                &owner,
+            )
+            .map_err(read_failure)?;
+        }
         if let Some(files) = files {
             // A query over the tree alone can share the commit index with symbols and edges.
             // Searches inside a query need the documentation of the same snapshot.
@@ -374,7 +383,6 @@ impl RiftMcp {
                 .source_state_snapshot(&resolved, files, documentation)
                 .await?;
             resolved.published = Arc::new(resolved.published.at_reads(reads));
-            resolved.stale = None;
             resolved.current_tree_refusal = None;
         }
         // The wait for the dependency context can return another publication, so the store is
@@ -555,7 +563,7 @@ impl RiftMcp {
         resolved: &super::super::ResolvedWorkspace,
         deadline: RequestDeadline,
     ) {
-        if resolved.stale.is_some() || deadline.is_spent() || tree_ended_attempt() {
+        if deadline.is_spent() || tree_ended_attempt() {
             return;
         }
         let compared = Box::pin(self.accept_unmoved_tree(resolved));
@@ -1104,8 +1112,6 @@ fn add_read_warnings(
     resolved: &super::super::ResolvedWorkspace,
     retrieved: &[AcquiredRetrieval],
 ) {
-    warnings.extend(resolved.stale.iter().cloned());
-    warnings.extend(resolved.context_pending.iter().cloned());
     extend_warnings(warnings, resolved.published.reads.moving_sources());
     let retrieved = retrieved.iter().flat_map(|entry| &entry.result.warnings);
     extend_warnings(warnings, retrieved.cloned());

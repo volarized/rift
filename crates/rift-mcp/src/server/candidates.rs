@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use rift_error::{RiftError, errors};
 use rift_protocol::context::PublicationAgreement;
-use rift_protocol::read::{ReadWarning, SearchParams};
+use rift_protocol::read::SearchParams;
 use rift_protocol::symbol_read::CapturedView;
 use rift_server::{SearchCandidateInputs, SearchCandidateMatches, SearchRows};
 use rmcp::handler::server::tool::IntoCallToolResult as _;
@@ -19,7 +19,7 @@ use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, MetaO
 use crate::failure::{McpErrorExt as _, WireFailure as _};
 use serde::{Deserialize, Serialize};
 
-use super::{ReadAnswer, RiftMcp, ToolFailure, wire};
+use super::{RiftMcp, ToolFailure, wire};
 
 const BYTES_MAX: usize = crate::global::candidates::CANDIDATE_BYTES_MAX;
 /// Publication agreement carried by an internal retrieval producer, including empty pages.
@@ -126,12 +126,6 @@ struct SavedResponse<Params = SearchParams, Response = SearchCandidateResponse> 
     response: Response,
 }
 
-impl ReadAnswer for SearchCandidateInputs {
-    fn warnings_mut(&mut self) -> &mut Vec<ReadWarning> {
-        &mut self.warnings
-    }
-}
-
 #[cfg(test)]
 tokio::task_local! {
     /// Called each time a search asks whether its caller still waits, on the thread it asks on.
@@ -147,7 +141,6 @@ struct CandidateRead {
     params: SearchParams,
     answer: rift_server::StoreAnswer,
     references: rift_server::EngineReferences,
-    warnings: Vec<ReadWarning>,
     #[cfg(test)]
     asks: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -175,15 +168,13 @@ impl CandidateRead {
             }
             ended()
         };
-        let (mut inputs, material) = self.reads.search_candidate_view_input(
+        self.reads.search_candidate_view_input(
             &self.params,
             &self.answer,
             &self.references,
             matches,
             &stopped,
-        )?;
-        inputs.warnings.extend(self.warnings.iter().cloned());
-        Ok((inputs, material.with_warnings(self.warnings)?))
+        )
     }
 }
 
@@ -369,15 +360,11 @@ impl RiftMcp {
         if let Some(history) = &self.history {
             reads.attach_history_store(history.stored());
         }
-        let mut warnings = Vec::new();
-        warnings.extend(resolved.stale.clone());
-        warnings.extend(resolved.context_pending.clone());
         let read = CandidateRead {
             reads,
             params,
             answer,
             references,
-            warnings,
             #[cfg(test)]
             asks: SEARCH_ASKS.try_with(Arc::clone).ok(),
         };

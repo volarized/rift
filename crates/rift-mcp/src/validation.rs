@@ -44,7 +44,7 @@ use rift_protocol::configuration::{
 use rift_protocol::dependencies::DependenciesConfiguration;
 use rift_protocol::error as wire;
 use rift_protocol::map::{LspState, MapLanguage, MapLsp, WorkspaceMap};
-use rift_protocol::read::{Language, PathPattern, ReadWarning};
+use rift_protocol::read::{Language, PathPattern};
 use rift_protocol::source::SourceConfiguration;
 use rift_ranking::IndexDocument;
 use rift_search::SearchIndex;
@@ -823,13 +823,6 @@ fn publication_map(
     let mut map = rift_tracing::traced!(component = "index", operation = "index.map", {
         reads.workspace_map_until(cancelled)
     })?;
-    // A complete map built before the dependency context is known lists no package of it.
-    // The publication that carries the known context starts with no map, so this one is
-    // never served past the pending window.
-    if preparation.is_none() && reads.dependency_context_state() == DependencyContextState::Pending
-    {
-        map.warnings.push(ReadWarning::DependencyContextPending);
-    }
     update_map_configuration(&mut map, reads, preparation, configuration);
     Ok(map)
 }
@@ -1122,19 +1115,6 @@ impl IndexState {
     }
 }
 
-/// The pending rebuild one read waited its freshness window for: the publication it has
-/// yet to replace, and the tree that read captured ahead of it.
-///
-/// A restart of that rebuild moves neither, so the identity holds across restarts. A
-/// publication moves the published epoch and an edit moves the capture, reported by the
-/// watcher or not, so the rebuild either of them asks for gets a window of its own. One
-/// record is held, and its capture is bounded as every request-time capture is.
-#[derive(Debug)]
-struct StaleFallback {
-    published_epoch: u64,
-    capture: TreeCapture,
-}
-
 /// The rebuilds reads asked for and are owed.
 ///
 /// Asking for the whole workspace supersedes the capture that runs. Were each read to ask,
@@ -1216,8 +1196,6 @@ pub(crate) struct IndexValidation {
     /// How long reads wait for the files a Git command writes while it holds its index lock;
     /// see [`Self::git_ended`].
     git_writes: SyncMutex<GitWrites>,
-    /// The pending rebuild a read already waited out before it answered stale.
-    stale_fallback: SyncMutex<Option<StaleFallback>>,
     read_asks: SyncMutex<ReadAsks>,
     /// The publication linearization point, holding the work the next rebuild owes.
     /// Observation and publication both take it, so a path observed between a rebuild's
@@ -1383,7 +1361,7 @@ pub(crate) type DependencyContextReader = Arc<
     dyn Fn(
             &Path,
             &WorkspaceSourcePolicy,
-            &DependenciesConfiguration,
+            &ReadService,
             &(dyn Fn() -> bool + Sync),
         ) -> Result<DependencyContext, RiftError>
         + Send
@@ -1712,7 +1690,6 @@ impl IndexValidation {
                 superseded_epoch: AtomicU64::new(0),
                 questioned: AtomicBool::new(false),
                 git_writes: SyncMutex::default(),
-                stale_fallback: SyncMutex::new(None),
                 read_asks: SyncMutex::default(),
                 publication_lane: SyncMutex::new(PendingWork::default()),
                 publication_writer: SyncMutex::default(),
@@ -2340,42 +2317,6 @@ impl IndexValidation {
     /// Zero before the first one.
     pub(crate) fn superseded_epoch(&self) -> u64 {
         self.superseded_epoch.load(Ordering::SeqCst)
-    }
-
-    /// Records that a read captured `capture` ahead of the publication at
-    /// `published_epoch`, waited its whole freshness window for the rebuild, and answered
-    /// stale from that publication.
-    pub(crate) fn record_stale_fallback(&self, published_epoch: u64, capture: &TreeCapture) {
-        *self.locked_stale_fallback() = Some(StaleFallback {
-            published_epoch,
-            capture: capture.clone(),
-        });
-    }
-
-    /// Whether a read already waited out the pending rebuild a read that captured
-    /// `capture` ahead of the publication at `published_epoch` would wait for, so this
-    /// read answers stale at once.
-    ///
-    /// The record holds while that publication stands and the tree is as the recorded
-    /// read captured it: the same paths moved under the same stats, with no content read.
-    /// A recorded rebuild failure forgets it.
-    pub(crate) fn fell_back_from(&self, published_epoch: u64, capture: &TreeCapture) -> bool {
-        self.locked_stale_fallback()
-            .as_ref()
-            .is_some_and(|fallback| {
-                fallback.published_epoch == published_epoch && fallback.capture == *capture
-            })
-    }
-
-    /// Forgets the recorded fallback: the rebuild it named ended without a publication.
-    fn forget_stale_fallback(&self) {
-        *self.locked_stale_fallback() = None;
-    }
-
-    fn locked_stale_fallback(&self) -> std::sync::MutexGuard<'_, Option<StaleFallback>> {
-        self.stale_fallback
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Asks for the rebuild owed to a read that captured `capture` and `configuration` ahead
@@ -7236,8 +7177,7 @@ fn awaits_same_context(current: &PublishedWorkspace, pending: &PublishedWorkspac
 /// through [`answered_candidate`]. No lexical write is
 /// handed over, since no row changed.
 ///
-/// A read that fails publishes nothing and leaves the publication pending. The next
-/// publication that lands pending starts the read again.
+/// A failed read publishes its cause. A change to a dependency input starts another read.
 fn publish_dependency_context_after(
     context: &IndexSupervisorContext,
     pending: Arc<PublishedWorkspace>,
@@ -7258,12 +7198,7 @@ fn publish_dependency_context_after(
                 cancellation.is_cancelled()
                     || !awaits_same_context(&published.blocking_read().current, &pending)
             };
-            let read = reader(
-                &root,
-                source_policy,
-                &pending.configuration.dependencies_configuration(),
-                &cancelled,
-            );
+            let read = reader(&root, source_policy, &pending.reads, &cancelled);
             let Some(validation) = owner.upgrade() else {
                 return;
             };
@@ -7290,7 +7225,7 @@ fn publish_dependency_context_after(
                     previous.with_dependency_context(Arc::new(dependency_context)),
                 )),
                 // A failed read ends the wait: the context is known to be unavailable, so
-                // reads answer at once with its degradation. A later change to a context
+                // reads refuse at once with its cause. A later change to a context
                 // input reads again.
                 Err(error) if awaited => {
                     rift_tracing::warn!(
@@ -7363,7 +7298,7 @@ fn carrying_known_context(
     let comparable = candidate.preparation.is_none()
         && candidate.reads.dependency_context_state() == DependencyContextState::Pending
         && current.preparation.is_none()
-        && current.reads.dependency_context_state() == DependencyContextState::Known
+        && current.reads.dependency_context_state() != DependencyContextState::Pending
         && current.configuration.dependencies_configuration()
             == candidate.configuration.dependencies_configuration();
     let carried = comparable
@@ -8709,9 +8644,6 @@ pub(crate) fn record_rebuild_failure(
     } = enter_publication(validation, published, |_, _| ());
     let recorded = state.record_failure(epoch, observed_epoch, error);
     drop(state);
-    if recorded {
-        validation.forget_stale_fallback();
-    }
     drop(publication);
     drop(writer);
     if recorded {
@@ -9479,7 +9411,8 @@ pub(crate) mod tests {
         root: &std::path::Path,
         published: Arc<PublishedWorkspace>,
     ) -> TestResult<Arc<PublishedWorkspace>> {
-        if published.reads.dependency_context_state() == rift_server::DependencyContextState::Known
+        if published.reads.dependency_context_state()
+            != rift_server::DependencyContextState::Pending
         {
             return Ok(published);
         }
@@ -9487,12 +9420,8 @@ pub(crate) mod tests {
             .source_policy
             .as_deref()
             .ok_or("a current-tree publication holds its source policy")?;
-        let context = super::workspace_context_reader()(
-            root,
-            source_policy,
-            &published.configuration.dependencies_configuration(),
-            &|| false,
-        )?;
+        let context =
+            super::workspace_context_reader()(root, source_policy, &published.reads, &|| false)?;
         Ok(Arc::new(
             published.with_dependency_context(Arc::new(context)),
         ))
@@ -10292,65 +10221,6 @@ pub(crate) mod tests {
             Some(rift_tracing::SeriesValue::Last(f64::from(u32::try_from(
                 observed
             )?)))
-        );
-        Ok(())
-    }
-
-    /// The fallback record names one pending rebuild by the tree a read captured ahead of
-    /// one publication, and ends with a publication, a tree that moved again, or a
-    /// recorded failure.
-    #[test]
-    fn a_stale_fallback_holds_until_its_rebuild_publishes_fails_or_the_tree_moves() -> TestResult {
-        let fixture = publication_fixture()?;
-        let validation = &fixture.validation;
-        let capture = || {
-            super::capture_prepared_workspace(
-                fixture.root(),
-                &fixture.before,
-                &rift_index::LastCapture::default(),
-                &|| false,
-            )
-            .map(|(tree, _)| tree)
-        };
-        let published_epoch = fixture.before.epoch;
-        fs::write(fixture.root().join("lib.rs"), "pub fn first_edit() {}\n")?;
-        let first_edit = capture()?;
-        assert!(!validation.fell_back_from(published_epoch, &first_edit));
-
-        validation.record_stale_fallback(published_epoch, &first_edit);
-        assert!(
-            validation.fell_back_from(published_epoch, &capture()?),
-            "a later capture of the same tree names the same pending rebuild"
-        );
-        assert!(
-            !validation.fell_back_from(published_epoch + 1, &first_edit),
-            "a publication moves the published epoch past the record"
-        );
-        fs::write(
-            fixture.root().join("lib.rs"),
-            "pub fn second_edit_of_another_length() {}\n",
-        )?;
-        let second_edit = capture()?;
-        assert!(
-            !validation.fell_back_from(published_epoch, &second_edit),
-            "a tree that moved again asks for a rebuild with a window of its own"
-        );
-
-        validation.record_stale_fallback(published_epoch, &second_edit);
-        assert!(validation.fell_back_from(published_epoch, &second_edit));
-        let observed = validation.observe_whole_workspace()?;
-        assert!(record_rebuild_failure(
-            &fixture.state,
-            validation,
-            observed,
-            errors::server::read_unavailable()
-                .operation("test rebuild")
-                .detail("failed")
-                .error()
-        ));
-        assert!(
-            !validation.fell_back_from(published_epoch, &second_edit),
-            "a recorded failure ends the pending rebuild"
         );
         Ok(())
     }
@@ -13070,6 +12940,7 @@ pub(crate) mod tests {
                     "{file}: {stage}"
                 );
             }
+            let published = with_read_context(root, published)?;
             assert_eq!(published_facts(&published)?, facts, "{file}");
             let later = root.join("later.rs");
             for (publication, visible) in [(&previous, true), (&published, false)] {
@@ -15369,7 +15240,7 @@ pub(crate) mod tests {
         let known = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let current = Arc::clone(&context.published.read().await.current);
-                if current.reads.dependency_context_state() == DependencyContextState::Known {
+                if current.reads.dependency_context_state() != DependencyContextState::Pending {
                     return current;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -15472,7 +15343,7 @@ pub(crate) mod tests {
             changed.as_mut().enable();
             let current = Arc::clone(&context.published.read().await.current);
             if current.reads.dependency_context_state()
-                == rift_server::DependencyContextState::Known
+                != rift_server::DependencyContextState::Pending
             {
                 return current;
             }
@@ -15804,8 +15675,7 @@ pub(crate) mod tests {
 
     /// Brings `root` to a known dependency context, holds every later context read,
     /// applies `change`, and rebuilds. The rebuild publishes `declared` without waiting
-    /// for the held read, the publication awaits the context and its map warns that the
-    /// context is pending, and the released read is published onto the rebuilt index.
+    /// for package facts. The released reader publishes the context on the rebuilt index.
     async fn a_change_after_the_known_context_publishes_under_a_held_read(
         root: &std::path::Path,
         declared: &str,
@@ -15835,14 +15705,6 @@ pub(crate) mod tests {
             rift_server::DependencyContextState::Pending,
             "the rebuild reads no context"
         );
-        assert!(
-            rebuilt
-                .workspace_map(&|| false)?
-                .warnings
-                .contains(&super::ReadWarning::DependencyContextPending),
-            "a read of the rebuilt publication warns that the context is pending"
-        );
-
         tokio::time::timeout(Duration::from_secs(20), async {
             while reader.reads.load(Ordering::Acquire) < 2 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -16065,7 +15927,7 @@ pub(crate) mod tests {
 
     /// A dependency context read that fails does not leave the workspace pending: the
     /// same index is published with an empty context that names the failed read, so reads
-    /// stop waiting and report the degradation.
+    /// stop waiting and report the cause.
     #[tokio::test]
     async fn a_failed_dependency_context_read_publishes_the_context_as_unavailable() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -16091,6 +15953,8 @@ pub(crate) mod tests {
             known.reads.workspace_index(),
             pending.reads.workspace_index()
         ));
+        assert!(matches!(known.reads.dependency_context_state(),
+            rift_server::DependencyContextState::Failed(reason) if reason.contains("the fixture reader fails")));
         let dependency_context = known.reads.dependency_context();
         assert!(dependency_context.entries().is_empty());
         let degraded: Vec<_> = dependency_context
@@ -16164,11 +16028,10 @@ pub(crate) mod tests {
         let known = known_context_publication(&context).await;
         let read = || -> TestResult<Arc<rift_dependency::DependencyContext>> {
             let policy = known.source_policy.as_deref().ok_or("a source policy")?;
-            let dependencies = known.configuration.dependencies_configuration();
             Ok(Arc::new((context.context_reader)(
                 &context.root,
                 policy,
-                &dependencies,
+                &known.reads,
                 &|| false,
             )?))
         };
@@ -19496,7 +19359,7 @@ pub(crate) mod tests {
         let current = published.read().await.snapshot().0;
         assert_eq!(declarations_named(&current, "cedar_moved")?, 1);
         assert_eq!(
-            published_facts(&current)?,
+            published_facts(with_read_context(directory.path(), current)?.as_ref())?,
             published_facts(stable_candidate(directory.path(), 0)?.as_ref())?
         );
         Ok(())
@@ -19873,7 +19736,7 @@ pub(crate) mod tests {
             // one: the same files publish once more with the context.
             if current.reads.workspace_index().held_bytes() == *expected
                 && current.reads.dependency_context_state()
-                    == rift_server::DependencyContextState::Known
+                    != rift_server::DependencyContextState::Pending
             {
                 return Ok(current);
             }

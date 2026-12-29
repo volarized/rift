@@ -35,11 +35,10 @@ impl RiftMcp {
     ) -> Result<ProviderClaims, RiftError> {
         let inputs_end = deadline.walk_end(resolved.capture_elapsed).into_std();
         let mut claims = ProviderClaims::default();
-        if resolved.stale.is_some()
-            || !self
-                .engine_pool_for(&resolved.published)
-                .await
-                .serves_a_language()
+        if !self
+            .engine_pool_for(&resolved.published)
+            .await
+            .serves_a_language()
         {
             return Ok(claims);
         }
@@ -147,9 +146,6 @@ impl RiftMcp {
         end: tokio::time::Instant,
     ) -> Result<ProviderClaims, RiftError> {
         let mut claims = ProviderClaims::default();
-        if resolved.stale.is_some() {
-            return Ok(claims);
-        }
         let engines = self.engine_pool_for(&resolved.published).await;
         let requests = requests
             .iter()

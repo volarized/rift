@@ -35,8 +35,7 @@ pub(super) async fn read(
         &params,
         resolved.published.reads.dependency_context(),
         &configuration.registries,
-    )
-    .map_err(|owner| super::unserved_target(&owner))?;
+    )?;
     let slot = server
         .global
         .client(&configuration)
@@ -234,13 +233,13 @@ fn pin_request(resolved: &ResolvedWorkspace, params: &mut EdgesRequest) -> Resul
 }
 
 /// Refuses an edges read whose context, source or release revision names a package of a
-/// registry the global index does not serve, returning that owner. It runs before any
+/// registry the global index does not serve or a failed version command. It runs before any
 /// request is built.
 fn served_edges(
     params: &EdgesRequest,
     dependencies: &rift_dependency::DependencyContext,
     registries: &rift_protocol::configuration::RegistryConfiguration,
-) -> Result<(), rift_protocol::identity::SymbolAddressNamespace> {
+) -> Result<(), ToolFailure> {
     let context = params.context.address_namespace();
     let mut targets = Vec::new();
     if matches!(
@@ -270,6 +269,7 @@ fn served_edges(
         targets.push((owner, registry));
     }
     for (owner, registry) in targets {
+        rift_server::require_runtime_version(dependencies, &owner).map_err(read_failure)?;
         crate::global::served_release(
             dependencies,
             &owner,
@@ -280,7 +280,7 @@ fn served_edges(
                 .filter(|revision| revision.owner().as_ref() == Some(&owner)),
             registries,
         )
-        .map_err(|_| owner)?;
+        .map_err(|_| super::unserved_target(&owner))?;
     }
     Ok(())
 }

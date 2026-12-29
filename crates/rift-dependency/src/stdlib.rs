@@ -5,8 +5,8 @@
 //! for. The version comes from static pins first, then, under `resolution = "auto"`,
 //! from one version probe run with `RUSTUP_AUTO_INSTALL=0` and `MISE_AUTO_INSTALL=0`
 //! laid over its environment, so no toolchain manager installs what a pin names. A
-//! probe that answers nothing leaves the static reading, or the requirement `>=0`, and
-//! a degradation naming the entry. A Rust version the probe read also records the
+//! failed version command records the cause for reads of that library. A successful
+//! Rust probe also records the
 //! standard library's install folder below `rustc --print sysroot`, and one folder for
 //! each registry package the standard library source vendors.
 //! Java and Kotlin versions come from Gradle, Maven, and pin files read as text.
@@ -215,7 +215,7 @@ impl StandardLibrary {
     }
 
     /// The name a degradation carries: `stdlib/<name>`.
-    const fn resolver(self) -> ResolverName {
+    pub(crate) const fn resolver(self) -> ResolverName {
         match self {
             Self::Rust => ResolverName::StdlibRust,
             Self::Node => ResolverName::StdlibNode,
@@ -295,7 +295,9 @@ pub struct StandardLibraryAnswer {
     /// The workspace paths the pass read or would read; a change to any makes the
     /// answer stale.
     pub inputs: Vec<ProjectPath>,
-    /// Each fallback, by the entry it names.
+    /// Failed version commands, keyed by the library whose release is unknown.
+    pub failed_versions: Vec<(StandardLibrary, String)>,
+    /// Other observations the resolver could not complete.
     pub degradations: Vec<(ResolverName, String)>,
     /// The libraries named by the entries, including the JDK for Kotlin.
     pub libraries: Vec<StandardLibrary>,
@@ -349,49 +351,24 @@ pub fn standard_library_answer(
                 &mut answer.inputs,
                 node_packages.get(NODE_TYPES_PACKAGE),
             ),
-            StandardLibrary::Python => python_version(request.root, inputs, &mut answer.inputs),
-            StandardLibrary::Java => {
-                VersionOutcome::from_version(jvm.as_ref().and_then(|versions| {
+            StandardLibrary::Python => Ok(python_version(request.root, inputs, &mut answer.inputs)),
+            StandardLibrary::Java => Ok(VersionOutcome::from_version(jvm.as_ref().and_then(
+                |versions| {
                     if request.libraries.contains(&StandardLibrary::Kotlin) {
                         versions.kotlin_jdk.clone()
                     } else {
                         versions.java.clone()
                     }
-                }))
-            }
-            StandardLibrary::Kotlin => VersionOutcome::from_version(
-                jvm.as_ref().and_then(|versions| versions.kotlin.clone()),
-            ),
-        };
-        if let Some(version) = outcome.version {
-            answer.versions.insert(*library, version);
-        }
-        answer.degradations.extend(
-            outcome
-                .degradations
-                .into_iter()
-                .map(|reason| (library.resolver(), reason)),
-        );
-        if let (PackageSelector::Version(version), Some(folder)) =
-            (&outcome.selector, outcome.install_folder)
-        {
-            answer.install_folders.push(InstallFolder {
-                origin: rift_protocol::read::SourceLocation::Stdlib {
-                    runtime: Some(rift_protocol::read::RuntimeIdentity {
-                        runtime: library.runtime().to_owned(),
-                        version: version.clone(),
-                    }),
                 },
-                location: InstallLocation::Path(folder),
-            });
+            ))),
+            StandardLibrary::Kotlin => Ok(VersionOutcome::from_version(
+                jvm.as_ref().and_then(|versions| versions.kotlin.clone()),
+            )),
+        };
+        match outcome {
+            Err(reason) => answer.failed_versions.push((*library, reason)),
+            Ok(outcome) => answer.add_library(*library, outcome),
         }
-        answer.install_folders.extend(outcome.vendored_folders);
-        answer.entries.push(PackageContextEntry::new(
-            STANDARD_LIBRARY_MANAGER,
-            library.name(),
-            outcome.selector,
-            PackageAvailability::Canonical,
-        ));
         if *library == StandardLibrary::Node {
             let typescript = typescript_version(
                 request.root,
@@ -409,6 +386,40 @@ pub fn standard_library_answer(
         }
     }
     answer
+}
+
+impl StandardLibraryAnswer {
+    fn add_library(&mut self, library: StandardLibrary, outcome: VersionOutcome) {
+        if let Some(version) = outcome.version {
+            self.versions.insert(library, version);
+        }
+        self.degradations.extend(
+            outcome
+                .degradations
+                .into_iter()
+                .map(|reason| (library.resolver(), reason)),
+        );
+        if let (PackageSelector::Version(version), Some(folder)) =
+            (&outcome.selector, outcome.install_folder)
+        {
+            self.install_folders.push(InstallFolder {
+                origin: rift_protocol::read::SourceLocation::Stdlib {
+                    runtime: Some(rift_protocol::read::RuntimeIdentity {
+                        runtime: library.runtime().to_owned(),
+                        version: version.clone(),
+                    }),
+                },
+                location: InstallLocation::Path(folder),
+            });
+        }
+        self.install_folders.extend(outcome.vendored_folders);
+        self.entries.push(PackageContextEntry::new(
+            STANDARD_LIBRARY_MANAGER,
+            library.name(),
+            outcome.selector,
+            PackageAvailability::Canonical,
+        ));
+    }
 }
 
 /// One library's selector, where it is installed when the probe found it, the packages
@@ -504,7 +515,7 @@ fn rust_version(
     request: &StandardLibraryRequest<'_>,
     inputs: &mut dyn ContextInputs,
     read: &mut Vec<ProjectPath>,
-) -> VersionOutcome {
+) -> Result<VersionOutcome, String> {
     let pinned = RUST_TOOLCHAIN_FILES.iter().find_map(|file| {
         read.push(ProjectPath((*file).to_owned()));
         let text = pin_text(inputs, &request.root.join(file))?;
@@ -529,17 +540,15 @@ fn rust_version(
         });
         Some(outcome)
     });
-    let mut fallback = pinned.unwrap_or_else(|| VersionOutcome::read(any()));
     if !request.execution {
-        return fallback;
+        return Ok(pinned.unwrap_or_else(|| VersionOutcome::read(any())));
     }
-    let version = match probe_rustc(request.root, inputs) {
-        Ok(version) => version,
-        Err(reason) => {
-            fallback.degradations.push(reason);
-            return fallback;
-        }
-    };
+    if let Err(reason) = check_rust_toolchain(request.root, inputs) {
+        let mut declared = pinned.unwrap_or_else(|| VersionOutcome::read(any()));
+        declared.degradations.push(reason);
+        return Ok(declared);
+    }
+    let version = probe_rustc(request.root, inputs)?;
     let mut outcome = VersionOutcome::read(PackageSelector::Version(version.clone()));
     outcome.version = Some(LanguageVersion {
         kind: LanguageVersionKind::Version,
@@ -555,7 +564,7 @@ fn rust_version(
         ),
         Err(reason) => outcome.degradations.push(reason),
     }
-    outcome
+    Ok(outcome)
 }
 
 /// Runs `rustc --print sysroot` in the root, under the same install guards as the
@@ -678,10 +687,10 @@ fn names_tool_folder(text: &str) -> bool {
 }
 
 /// Runs `rustup --version` from a folder no toolchain file governs, then, when rustup
-/// is absent or honors `RUSTUP_AUTO_INSTALL`, `rustc --version` in the root. Under a
+/// is absent or honors `RUSTUP_AUTO_INSTALL`, permits `rustc --version` in the root. Under a
 /// toolchain file that names a folder nothing runs: the compiler there is a file the
 /// project chose, not an installed toolchain.
-fn probe_rustc(root: &Path, inputs: &mut dyn ContextInputs) -> Result<String, String> {
+fn check_rust_toolchain(root: &Path, inputs: &mut dyn ContextInputs) -> Result<(), String> {
     refuse_project_toolchain("rustc", root, inputs)?;
     let neutral = root.ancestors().last().unwrap_or(root).to_path_buf();
     let rustup = probe_command("rustup", &VERSION_ARGUMENTS, neutral);
@@ -696,8 +705,14 @@ fn probe_rustc(root: &Path, inputs: &mut dyn ContextInputs) -> Result<String, St
             ));
         }
     }
+    Ok(())
+}
+
+fn probe_rustc(root: &Path, inputs: &mut dyn ContextInputs) -> Result<String, String> {
     let rustc = probe_command("rustc", &VERSION_ARGUMENTS, root.to_path_buf());
-    let output = inputs.run(&rustc).map_err(|failure| failure.to_string())?;
+    let output = inputs
+        .run(&rustc)
+        .map_err(|failure| format!("rustc --version: {}", failure.reason))?;
     if output.exit_code != Some(0) {
         return Err(format!("rustc --version: {}", first_line(&output.stderr)));
     }
@@ -858,7 +873,7 @@ fn node_version(
     inputs: &mut dyn ContextInputs,
     read: &mut Vec<ProjectPath>,
     types: Option<&LanguageVersion>,
-) -> VersionOutcome {
+) -> Result<VersionOutcome, String> {
     let mut engines = None;
     for file in NODE_PIN_FILES {
         read.push(ProjectPath(file.to_owned()));
@@ -880,10 +895,27 @@ fn node_version(
             _ => mise_toml_node(&text),
         };
         if let Some(pin) = pin {
-            return VersionOutcome::declared(pin, file);
+            return Ok(VersionOutcome::declared(pin, file));
         }
     }
-    let mut fallback = match engines {
+    let guard = request
+        .execution
+        .then(|| refuse_tool_folder("node", request.root, inputs));
+    if matches!(guard, Some(Ok(()))) {
+        let node = probe_command("node", &VERSION_ARGUMENTS, request.root.to_path_buf());
+        let output = inputs
+            .run(&node)
+            .map_err(|failure| format!("node --version: {}", failure.reason))?;
+        let version = node_probe_version(&output)?;
+        let mut outcome = VersionOutcome::read(PackageSelector::Version(version.clone()));
+        outcome.version = Some(LanguageVersion {
+            kind: LanguageVersionKind::Version,
+            value: version,
+            file: None,
+        });
+        return Ok(outcome);
+    }
+    let mut declared = match engines {
         Some(range) => {
             VersionOutcome::declared(Pin::Requirement(range), PACKAGE_MANIFEST_FILE_NAME)
         }
@@ -902,28 +934,10 @@ fn node_version(
             },
         ),
     };
-    if !request.execution {
-        return fallback;
+    if let Some(Err(reason)) = guard {
+        declared.degradations.push(reason);
     }
-    let node = probe_command("node", &VERSION_ARGUMENTS, request.root.to_path_buf());
-    let probed = refuse_tool_folder("node", request.root, inputs)
-        .and_then(|()| inputs.run(&node).map_err(|failure| failure.to_string()))
-        .and_then(|output| node_probe_version(&output));
-    match probed {
-        Ok(version) => {
-            let mut outcome = VersionOutcome::read(PackageSelector::Version(version.clone()));
-            outcome.version = Some(LanguageVersion {
-                kind: LanguageVersionKind::Version,
-                value: version,
-                file: None,
-            });
-            outcome
-        }
-        Err(reason) => {
-            fallback.degradations.push(reason);
-            fallback
-        }
-    }
+    Ok(declared)
 }
 
 fn node_probe_version(output: &CommandOutput) -> Result<String, String> {
@@ -1602,20 +1616,10 @@ mod tests {
     }
 
     #[test]
-    fn test_rust_probe_failure_keeps_the_declared_version() {
-        for (file, text, kind, value) in [
-            (
-                "rust-toolchain.toml",
-                "[toolchain]\nchannel = 'stable'\n",
-                LanguageVersionKind::Channel,
-                "stable",
-            ),
-            (
-                "Cargo.toml",
-                "[package]\nrust-version = '1.90'\n",
-                LanguageVersionKind::Minimum,
-                "1.90",
-            ),
+    fn failed_rust_version_reports_command_and_cause() {
+        for (file, text) in [
+            ("rust-toolchain.toml", "[toolchain]\nchannel = 'stable'\n"),
+            ("Cargo.toml", "[package]\nrust-version = '1.90'\n"),
         ] {
             let mut inputs = RecordedInspector::default()
                 .with_file(format!("{ROOT}/{file}"), text)
@@ -1625,14 +1629,12 @@ mod tests {
                 );
             let answer = answer(&[StandardLibrary::Rust], true, &mut inputs);
             assert_eq!(
-                answer.versions[&StandardLibrary::Rust],
-                LanguageVersion {
-                    kind,
-                    value: value.to_owned(),
-                    file: Some(ProjectPath(file.to_owned()))
-                }
+                answer.failed_versions,
+                [(
+                    StandardLibrary::Rust,
+                    "rustc --version: toolchain not installed".to_owned()
+                )]
             );
-            assert_eq!(answer.degradations.len(), 1);
         }
     }
 
@@ -2076,7 +2078,7 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
     }
 
     #[test]
-    fn test_rust_probe_refused_by_an_absent_toolchain_goes_out_as_any() {
+    fn test_absent_toolchain_reports_the_failed_rust_command() {
         let mut inputs = RecordedInspector::default()
             .with_command(
                 "rustup --version",
@@ -2091,15 +2093,12 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
 
         let answer = answer(&[StandardLibrary::Rust], true, &mut inputs);
 
-        assert_eq!(selector_of(&answer, "rust"), range(">=0"));
-        assert_eq!(answer.degradations[0].0.as_str(), "stdlib/rust");
-        assert!(answer.degradations[0].1.contains("is not installed"));
+        assert_eq!(answer.failed_versions[0].0, StandardLibrary::Rust);
+        assert!(answer.failed_versions[0].1.contains("is not installed"));
     }
 
-    /// A `rustc` that answers without a version line, such as a wrapper printing its own
-    /// banner, degrades to the toolchain file's channel and names what it printed.
     #[test]
-    fn test_a_rustc_printing_no_version_degrades_to_the_toolchain_file() {
+    fn test_a_rustc_printing_no_version_reports_its_output() {
         let mut inputs = RecordedInspector::default()
             .with_file(
                 format!("{ROOT}/rust-toolchain.toml"),
@@ -2112,11 +2111,10 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
 
         let answer = answer(&[StandardLibrary::Rust], true, &mut inputs);
 
-        assert_eq!(selector_of(&answer, "rust"), range("~1.80"));
         assert_eq!(
-            answer.degradations,
+            answer.failed_versions,
             [(
-                ResolverName::StdlibRust,
+                StandardLibrary::Rust,
                 "rustc --version printed no version: rustc-wrapper 0.4".to_owned()
             )]
         );
@@ -2383,6 +2381,10 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
 
                 let answer = answer(&[StandardLibrary::Node], execution, &mut inputs);
 
+                if execution {
+                    assert!(answer.failed_versions[0].1.contains("node --version"));
+                    continue;
+                }
                 assert_eq!(selector_of(&answer, "node"), range("22"));
                 assert_eq!(
                     answer.versions[&StandardLibrary::Node],
@@ -2392,7 +2394,7 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
                         file: Some(ProjectPath(file.to_owned())),
                     }
                 );
-                assert_eq!(answer.degradations.len(), usize::from(execution));
+                assert!(answer.degradations.is_empty());
             }
         }
     }
@@ -2513,7 +2515,7 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
     }
 
     #[test]
-    fn test_node_probe_runs_without_a_pin_and_degrades_to_engines() {
+    fn test_node_probe_runs_without_a_pin_and_reports_a_missing_command() {
         let mut probed = RecordedInspector::default()
             .with_command("node --version", RecordedInspector::succeeded("v24.5.0\n"));
         let answer_probed = answer(&[StandardLibrary::Node], true, &mut probed);
@@ -2524,8 +2526,11 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
             r#"{"engines": {"node": ">=20"}}"#,
         );
         let answer_absent = answer(&[StandardLibrary::Node], true, &mut absent);
-        assert_eq!(selector_of(&answer_absent, "node"), range(">=20"));
-        assert_eq!(answer_absent.degradations[0].0.as_str(), "stdlib/node");
+        assert!(
+            answer_absent.failed_versions[0]
+                .1
+                .contains("node --version")
+        );
     }
 
     /// `.tool-versions` and `mise.toml` pin Node.js when no earlier file does, and no
@@ -2550,10 +2555,8 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
         }
     }
 
-    /// A `node` that exits nonzero, or answers without a whole version, degrades to
-    /// `engines.node` and names what it printed.
     #[test]
-    fn test_a_node_probe_without_a_version_degrades_naming_its_output() {
+    fn failed_node_version_reports_command_and_cause() {
         let engines = r#"{"engines": {"node": ">=20"}}"#;
         let mut failed = RecordedInspector::default()
             .with_file(format!("{ROOT}/package.json"), engines)
@@ -2562,11 +2565,10 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
                 RecordedInspector::failed("node: bad option\n"),
             );
         let answer_failed = answer(&[StandardLibrary::Node], true, &mut failed);
-        assert_eq!(selector_of(&answer_failed, "node"), range(">=20"));
         assert_eq!(
-            answer_failed.degradations,
+            answer_failed.failed_versions,
             [(
-                ResolverName::StdlibNode,
+                StandardLibrary::Node,
                 "node --version: node: bad option".to_owned()
             )]
         );
@@ -2575,11 +2577,10 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
             .with_file(format!("{ROOT}/package.json"), engines)
             .with_command("node --version", RecordedInspector::succeeded("v22\n"));
         let answer_partial = answer(&[StandardLibrary::Node], true, &mut partial);
-        assert_eq!(selector_of(&answer_partial, "node"), range(">=20"));
         assert_eq!(
-            answer_partial.degradations,
+            answer_partial.failed_versions,
             [(
-                ResolverName::StdlibNode,
+                StandardLibrary::Node,
                 "node --version printed no version: v22".to_owned()
             )]
         );

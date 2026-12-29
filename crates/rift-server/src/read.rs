@@ -77,12 +77,13 @@ pub struct ReadServiceBuild<'a> {
 }
 
 /// Whether a snapshot's dependency context is the one read for its file set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DependencyContextState {
     /// The context was read for the file set this snapshot serves.
     Known,
-    /// The read of the context is still under way: the snapshot serves the context it
-    /// holds until a later snapshot shares its index with the context that read answers.
+    /// The context reader failed. Reads of package facts report the cause.
+    Failed(String),
+    /// The context reader is still running.
     Pending,
 }
 
@@ -92,12 +93,12 @@ pub enum DependencyContextState {
 /// touched an input of the context or the set of languages it reads standard libraries
 /// for, so the context that read answers holds for each of them.
 #[derive(Debug, Clone)]
-struct AwaitedContextRead(Arc<()>);
+struct AwaitedContextRead(Arc<crate::dependency::VersionCommands>);
 
 impl AwaitedContextRead {
     /// A read no other snapshot awaits.
     fn fresh() -> Self {
-        Self(Arc::new(()))
+        Self(Arc::default())
     }
 }
 
@@ -107,7 +108,7 @@ pub struct ReadService {
     /// The index this snapshot answers from, shared with every snapshot that differs
     /// from it in dependency context alone.
     index: Arc<WorkspaceIndex>,
-    revisions: CapturedRevisions,
+    tree_revision: String,
     /// The resolved commit this service serves, or null for the current tree.
     revision: Option<RevisionId>,
     /// The submodule and index selectors of the Git state this service serves; both empty
@@ -233,7 +234,7 @@ impl ReadService {
         let context = Self::dependency_context_for_policy(
             root,
             awaiting.filesystem_policy("read the dependency context")?,
-            &awaiting.dependency_configuration,
+            &awaiting,
             cancelled,
         )?;
         Ok(awaiting.with_dependency_context(Arc::new(context)))
@@ -303,15 +304,15 @@ impl ReadService {
             .inspect_err(|_| {
                 span.record("outcome", "error");
             })?;
-            let revisions = captured_revisions(&index);
+            let tree_revision = index.tree_revision();
             span.record("files_count", index.file_count());
             span.record("text_files_count", index.text_file_count());
             span.record("left_out_count", index.left_out_file_count());
-            span.record("tree_revision", revisions.wire_tree_revision());
+            span.record("tree_revision", tree_revision.as_str());
             span.record("outcome", "ok");
             Ok(Self {
                 index: Arc::new(index),
-                revisions,
+                tree_revision,
                 revision: None,
                 source_state: SourceStateSelectors::default(),
                 history,
@@ -339,10 +340,10 @@ impl ReadService {
         history: HistoryConfiguration,
         dependencies: DependenciesConfiguration,
     ) -> Self {
-        let revisions = captured_revisions(&index);
+        let tree_revision = index.tree_revision();
         Self {
             index: Arc::new(index),
-            revisions,
+            tree_revision,
             revision: None,
             source_state: SourceStateSelectors::default(),
             history,
@@ -356,9 +357,19 @@ impl ReadService {
         }
     }
 
+    /// Only a pending snapshot can share its empty context with a new read.
+    fn empty_context(&self) -> Arc<DependencyContext> {
+        if self.awaited_context.is_some() {
+            Arc::clone(&self.context)
+        } else {
+            Arc::default()
+        }
+    }
+
     /// The same snapshot with its dependency context marked as still being read.
     #[must_use]
     pub fn awaiting_dependency_context(mut self) -> Self {
+        self.context = self.empty_context();
         self.awaited_context = Some(AwaitedContextRead::fresh());
         self
     }
@@ -370,7 +381,7 @@ impl ReadService {
     pub fn with_dependency_context(&self, context: Arc<DependencyContext>) -> Self {
         Self {
             index: Arc::clone(&self.index),
-            revisions: self.revisions.clone(),
+            tree_revision: self.tree_revision.clone(),
             revision: self.revision.clone(),
             source_state: self.source_state.clone(),
             history: self.history.clone(),
@@ -386,9 +397,16 @@ impl ReadService {
 
     /// Whether this snapshot's dependency context is known or still being read.
     #[must_use]
-    pub const fn dependency_context_state(&self) -> DependencyContextState {
+    pub fn dependency_context_state(&self) -> DependencyContextState {
         if self.awaited_context.is_some() {
             DependencyContextState::Pending
+        } else if let Some(failure) = self
+            .context
+            .degradations()
+            .iter()
+            .find(|failure| failure.resolver == rift_dependency::Degraded::Context)
+        {
+            DependencyContextState::Failed(failure.reason.clone())
         } else {
             DependencyContextState::Known
         }
@@ -419,10 +437,39 @@ impl ReadService {
     pub fn dependency_context_for_policy(
         root: &Path,
         source_policy: &WorkspaceSourcePolicy,
-        dependencies: &DependenciesConfiguration,
+        snapshot: &Self,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<DependencyContext, RiftError> {
-        resolved_context(root, source_policy, dependencies, cancelled)
+        resolved_context(
+            root,
+            source_policy,
+            &snapshot.dependency_configuration,
+            snapshot
+                .awaited_context
+                .as_ref()
+                .map(|read| read.0.as_ref()),
+            cancelled,
+        )
+    }
+
+    /// The version commands running for this snapshot at the request deadline.
+    #[must_use]
+    pub fn version_command_status(&self) -> String {
+        if self.dependency_configuration.resolution
+            == rift_protocol::dependencies::DependencyResolution::Static
+        {
+            return "This project disables version commands.".to_owned();
+        }
+        let running = self
+            .awaited_context
+            .as_ref()
+            .map(|read| read.0.names())
+            .unwrap_or_default();
+        if running.is_empty() {
+            "No version commands are running.".to_owned()
+        } else {
+            format!("Running version commands: {}.", running.join(", "))
+        }
     }
 
     /// Every file's identity key and executable state, in project-path order.
@@ -480,7 +527,7 @@ impl ReadService {
         crate::map::build_workspace_map(
             &self.index,
             &self.context,
-            self.revisions.wire_index_tree_revision(),
+            TreeRevision(self.tree_revision.clone()),
             cancelled,
         )
         .ok_or_else(|| errors::server::read_cancelled().error())
@@ -744,7 +791,7 @@ impl ReadService {
     ///
     /// The source policy is compiled again, so a rewritten ignore file decides what is
     /// visible. The snapshot awaits a new read of the dependency context, which runs off
-    /// this path, and serves the context it holds meanwhile. The language entries, bounds,
+    /// this path. Package reads wait for it. The language entries, bounds,
     /// text selection, history, and dependency configuration carry over, which is why a caller rescans only while the
     /// index-owned configuration is unchanged.
     ///
@@ -857,19 +904,19 @@ impl ReadService {
             .inspect_err(|_| {
                 span.record("outcome", "error");
             })?;
-            let revisions = captured_revisions(&index);
+            let tree_revision = index.tree_revision();
             // A rescan may move any input of the context, so the snapshot awaits a read
-            // of its own and serves the context it holds meanwhile. The read runs off
+            // of its own before it can answer package reads. The read runs off
             // this path: a version probe that hangs must hold no rescan.
             let awaited_context = Some(AwaitedContextRead::fresh());
-            let context = Arc::clone(&self.context);
+            let context = self.empty_context();
             let commit_trees = self.commit_trees.after(&self.index, &index);
             span.record("files_count", index.file_count());
-            span.record("tree_revision", revisions.wire_tree_revision());
+            span.record("tree_revision", tree_revision.as_str());
             span.record("outcome", "ok");
             Ok(Some(Self {
                 index: Arc::new(index),
-                revisions,
+                tree_revision,
                 revision: self.revision.clone(),
                 source_state: self.source_state.clone(),
                 history: self.history.clone(),
@@ -958,12 +1005,12 @@ impl ReadService {
     ) -> Self {
         Self {
             index: Arc::clone(&self.index),
-            revisions: captured_revisions(&self.index),
+            tree_revision: self.index.tree_revision(),
             revision: self.revision.clone(),
             source_state: self.source_state.clone(),
             history: self.history.clone(),
             source_policy: Some(source_policy),
-            context: Arc::clone(&self.context),
+            context: self.empty_context(),
             awaited_context: Some(AwaitedContextRead::fresh()),
             dependency_configuration: dependencies,
             stored_history: self.carried_history(),
@@ -1022,7 +1069,7 @@ impl ReadService {
         };
         let commit_trees = self.commit_trees.after(&self.index, &index);
         Ok(Some(Self {
-            revisions: captured_revisions(&index),
+            tree_revision: index.tree_revision(),
             index,
             revision: self.revision.clone(),
             source_state: self.source_state.clone(),
@@ -1060,15 +1107,15 @@ impl ReadService {
             let index = build().inspect_err(|_| {
                 span.record("outcome", "error");
             })?;
-            let revisions = captured_revisions(&index);
+            let tree_revision = index.tree_revision();
             let (context, awaited_context) = self.context_after(source_policy, changes, &index);
             let commit_trees = self.commit_trees.after(&self.index, &index);
             span.record("files_count", index.file_count());
-            span.record("tree_revision", revisions.wire_tree_revision());
+            span.record("tree_revision", tree_revision.as_str());
             span.record("outcome", "ok");
             Ok(Self {
                 index: Arc::new(index),
-                revisions,
+                tree_revision,
                 revision: self.revision.clone(),
                 source_state: self.source_state.clone(),
                 history: self.history.clone(),
@@ -1098,7 +1145,7 @@ impl ReadService {
     /// manifests and lockfiles and may run version probes, and one that hangs must hold
     /// no rebuild. A known context stays known while it outlives the change (see
     /// [`Self::dependency_context_after`]); otherwise the rebuilt snapshot awaits a
-    /// new read and serves the context it holds meanwhile. A snapshot that awaits a read
+    /// new read before it can answer package reads. A snapshot that awaits a read
     /// keeps that read while the change leaves the context as it was, and awaits a new
     /// one otherwise.
     ///
@@ -1120,7 +1167,7 @@ impl ReadService {
                 None => AwaitedContextRead::fresh(),
             },
         };
-        (Arc::clone(&self.context), Some(awaited))
+        (self.empty_context(), Some(awaited))
     }
 
     /// This snapshot's dependency context where it still answers for the snapshot
@@ -1144,6 +1191,14 @@ impl ReadService {
         rebuilt: &WorkspaceIndex,
     ) -> Option<Arc<DependencyContext>> {
         let source_policy = self.source_policy.as_deref()?;
+        if matches!(
+            self.dependency_context_state(),
+            DependencyContextState::Failed(_)
+        ) {
+            return self
+                .awaits_unchanged_context(source_policy, changes, rebuilt)
+                .then(|| Arc::clone(&self.context));
+        }
         self.context.resolver_inputs()?;
         // Never compare a manifest by reopening bytes that the capture had to omit.
         if changes.rewritten().any(|path| self.reads_context(path)) {
@@ -1463,10 +1518,10 @@ impl ReadService {
             &mut |file, bytes_max| repository.blob_bytes(file, bytes_max).map(Some),
             (cache, documentation),
         )?;
-        let revisions = captured_revisions(&index);
+        let tree_revision = index.tree_revision();
         Ok(Self {
             index: Arc::new(index),
-            revisions,
+            tree_revision,
             source_state: SourceStateSelectors {
                 submodule: selection.submodule.clone(),
                 cached: selection.cached,
@@ -1633,7 +1688,7 @@ impl ReadService {
     }
 
     pub(crate) fn engine_revision(&self) -> &str {
-        &self.revisions.tree_revision
+        &self.tree_revision
     }
 
     /// Returns at most two established identities retained during this snapshot's capture.
@@ -1766,24 +1821,18 @@ impl ReadService {
         &self.dependency_configuration
     }
 
-    /// Returns the warnings every answer from this service carries: one
-    /// `stale_index` when the published index lags the captured tree, one
-    /// `source_unavailable` for each file the index left out although no bound
-    /// excluded it, bounded by [`SOURCE_WARNINGS_MAX`], and none of either when
-    /// nothing applies.
+    /// Report unavailable sources up to [`SOURCE_WARNINGS_MAX`].
     ///
     /// The declarations of a file past a bound are outside the indexed set, as those of a
     /// file the source policy excludes are: the build names the file in the log, and it is
     /// not among these warnings. The text of a file past a syntax bound is in the index.
     pub(crate) fn warnings(&self) -> Vec<ReadWarning> {
-        let mut warnings = self.revisions.warnings();
-        warnings.extend(selected_source_warnings(
+        selected_source_warnings(
             self.index
                 .warnings()
                 .iter()
                 .filter(|warning| !warning.is_left_out_by_bound()),
-        ));
-        warnings
+        )
     }
 
     /// Files omitted from this publication because they kept changing.
@@ -1812,7 +1861,7 @@ impl ReadService {
     pub fn served_revision(&self) -> Result<Revision, RiftError> {
         match &self.revision {
             Some(commit) => Revision::commit(&commit.0),
-            None => Revision::tree(&self.revisions.index_tree_revision),
+            None => Revision::tree(&self.tree_revision),
         }
     }
 
@@ -1881,7 +1930,7 @@ impl ReadService {
     /// lexical revision against it, so the two never drift apart.
     #[must_use]
     pub fn tree_revision(&self) -> &str {
-        self.revisions.wire_tree_revision()
+        &self.tree_revision
     }
 
     /// Derives this snapshot's lexical search units: one per indexed
@@ -2352,51 +2401,6 @@ pub(crate) fn symbol_fqdn(
         .map(|identity| SymbolAddress::parse(identity.as_str()).expect("canonical symbol FQDN")))
 }
 
-/// Tree revisions captured when one read service is built, `<origin>.<serial>` each.
-#[derive(Clone, Debug)]
-pub(crate) struct CapturedRevisions {
-    /// Revision of the targeted tree when the read began.
-    tree_revision: String,
-    /// Revision of the tree the published index covers.
-    index_tree_revision: String,
-}
-
-impl CapturedRevisions {
-    /// Warnings for an answer served from these revisions: one `stale_index`
-    /// when the published index lags the tree the read captured, none when
-    /// the two revisions match.
-    pub(crate) fn warnings(&self) -> Vec<ReadWarning> {
-        if self.index_tree_revision == self.tree_revision {
-            return Vec::new();
-        }
-        let index_tree_revision = TreeRevision(self.index_tree_revision.clone());
-        let captured_tree_revision = TreeRevision(self.tree_revision.clone());
-        let detail = format!(
-            "the answer was computed from an index at tree revision {} that lags the \
-             captured tree revision {}; resend the request after the server publishes a \
-             fresh snapshot",
-            index_tree_revision.0, captured_tree_revision.0,
-        );
-        vec![ReadWarning::StaleIndex {
-            index_tree_revision,
-            captured_tree_revision,
-            detail,
-        }]
-    }
-
-    /// The captured tree revision as it reaches the wire.
-    pub(crate) fn wire_tree_revision(&self) -> &str {
-        &self.tree_revision
-    }
-
-    /// The published index's own tree revision as it reaches the wire. Distinct from
-    /// [`Self::wire_tree_revision`], the tree revision a read captured at request time -
-    /// the two agree exactly when the index is not stale.
-    pub(crate) fn wire_index_tree_revision(&self) -> TreeRevision {
-        TreeRevision(self.index_tree_revision.clone())
-    }
-}
-
 /// Reads the dependency context over every path `source_policy` makes visible.
 ///
 /// The resolvers read manifests and lockfiles, and the Python `RECORD` lists that name
@@ -2408,6 +2412,7 @@ fn resolved_context(
     root: &Path,
     source_policy: &WorkspaceSourcePolicy,
     configuration: &DependenciesConfiguration,
+    commands: Option<&crate::dependency::VersionCommands>,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<DependencyContext, RiftError> {
     let visible: Vec<ProjectPath> =
@@ -2424,6 +2429,7 @@ fn resolved_context(
         &configuration.packages,
         crate::dependency::ResolutionPolicy::from(configuration),
         &libraries,
+        commands,
         cancelled,
     )
 }
@@ -2511,11 +2517,6 @@ fn resolved_commit(
     repository.resolve(&rev.0)
 }
 
-/// The revisions one read service captures at build time. The captured tree
-/// and the indexed tree both derive from the one index the service holds, so
-/// a service built here observes them equal; `CapturedRevisions::warnings`
-/// guards the comparison all the same, so an index resolved apart from its
-/// capture cannot lag silently.
 /// The Git state one local source address selects with its `revision`, `cached` and
 /// `submodule` selectors.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2541,14 +2542,6 @@ fn base_of(laid: &Arc<WorkspaceIndex>) -> rift_index::WorkspaceBase {
     laid.base()
         .cloned()
         .unwrap_or_else(|| rift_index::WorkspaceBase::new(None, Arc::clone(laid)))
-}
-
-fn captured_revisions(index: &WorkspaceIndex) -> CapturedRevisions {
-    let tree_revision = index.tree_revision();
-    CapturedRevisions {
-        tree_revision: tree_revision.clone(),
-        index_tree_revision: tree_revision,
-    }
 }
 
 #[cfg(test)]
@@ -2741,7 +2734,7 @@ pub(crate) mod tests {
         let context = ReadService::dependency_context_for_policy(
             pending.index.root(),
             pending.filesystem_policy("read the dependency context")?,
-            &pending.dependency_configuration,
+            pending,
             &|| false,
         )?;
         Ok(pending.with_dependency_context(Arc::new(context)))
@@ -2906,7 +2899,7 @@ pub(crate) mod tests {
         )?;
         let (held, reread) = awaited("Cargo.toml");
         assert!(
-            reread && Arc::ptr_eq(&held, &service.context),
+            reread && *held == rift_dependency::DependencyContext::default(),
             "a dependency change awaits a new read of the context"
         );
         Ok(())
@@ -3452,51 +3445,13 @@ pub(crate) mod tests {
         Ok((directory, service))
     }
 
-    /// The wire carries the tree revision whole, `<origin>.<serial>`: the `stale_index`
-    /// comparison and a pinned read compare the same string.
+    /// The wire carries the full tree revision.
     #[test]
     fn workspace_revision_reaches_the_wire_whole() -> TestResult {
         let (_directory, service) = fixture()?;
         let full = service.index().tree_revision();
         assert_eq!(service.tree_revision(), full);
         assert!(rift_protocol::revision::is_tree_revision(&full), "{full}");
-        Ok(())
-    }
-
-    /// Equal index and capture revisions warn nothing: the answer's index covers the tree
-    /// the read captured.
-    #[test]
-    fn equal_captured_revisions_carry_no_warnings() {
-        let tree_revision = "aaaaaaaaaaaaaaaa.1".to_owned();
-        let revisions = super::CapturedRevisions {
-            tree_revision: tree_revision.clone(),
-            index_tree_revision: tree_revision,
-        };
-        assert_eq!(revisions.warnings(), Vec::new());
-    }
-
-    /// A lagging index emits one `stale_index` warning carrying both revisions, so the
-    /// caller sees which two trees disagree.
-    #[test]
-    fn captured_revisions_lagging_index_emits_stale_index_with_both_revisions() -> TestResult {
-        let revisions = super::CapturedRevisions {
-            tree_revision: "aaaaaaaaaaaaaaaa.2".to_owned(),
-            index_tree_revision: "aaaaaaaaaaaaaaaa.1".to_owned(),
-        };
-        let warnings = serde_json::to_value(revisions.warnings())?;
-        assert_eq!(warnings.as_array().map(Vec::len), Some(1));
-        let warning = &warnings[0];
-        assert_eq!(warning["code"], json!("stale_index"));
-        assert_eq!(warning["index_tree_revision"], json!("aaaaaaaaaaaaaaaa.1"));
-        assert_eq!(
-            warning["captured_tree_revision"],
-            json!("aaaaaaaaaaaaaaaa.2")
-        );
-        let detail = warning["detail"].as_str().ok_or("detail must be prose")?;
-        assert!(
-            detail.contains("aaaaaaaaaaaaaaaa.1") && detail.contains("aaaaaaaaaaaaaaaa.2"),
-            "the detail must state both revisions: {detail}"
-        );
         Ok(())
     }
 

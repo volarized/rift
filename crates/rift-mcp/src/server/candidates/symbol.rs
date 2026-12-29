@@ -116,7 +116,9 @@ impl RiftMcp {
                 {
                     return Ok(held);
                 }
-                let resolved = self.with_known_dependency_context(resolved, deadline).await;
+                let resolved = self
+                    .with_known_dependency_context(resolved, deadline)
+                    .await?;
                 self.symbols_in_publication(&resolved, params, missing)
                     .await?
             };
@@ -139,7 +141,7 @@ impl RiftMcp {
                 source.namespace() == rift_protocol::identity::SourceNamespace::Local
             });
         let pending = resolved.published.reads.dependency_context_state()
-            == rift_server::DependencyContextState::Pending;
+            != rift_server::DependencyContextState::Known;
         if !project || !pending {
             return None;
         }
@@ -171,7 +173,9 @@ impl RiftMcp {
                 crate::server::StoreRead::Unread,
             )
             .await?;
-        let resolved = self.with_known_dependency_context(resolved, deadline).await;
+        let resolved = self
+            .with_known_dependency_context(resolved, deadline)
+            .await?;
         self.release_symbols_in(&resolved, owner, params).await
     }
 
@@ -220,11 +224,8 @@ impl RiftMcp {
                 ));
             }
         });
-        let Json(mut answer) = self
-            .symbols_in_publication(resolved, params, MissingSymbols::Explained)
-            .await?;
-        answer.warnings.extend(resolved.context_pending.clone());
-        Ok(Json(answer))
+        self.symbols_in_publication(resolved, params, MissingSymbols::Explained)
+            .await
     }
 
     /// Reads candidate owners through the same complete release pages as `symbols`, under the
@@ -384,7 +385,8 @@ impl RiftMcp {
                 .directions()
                 .contains(&rift_protocol::read::TraversalDirection::Out);
             let resolved = if remote || outgoing {
-                self.with_known_dependency_context(resolved, deadline).await
+                self.with_known_dependency_context(resolved, deadline)
+                    .await?
             } else {
                 resolved
             };
@@ -452,10 +454,11 @@ impl RiftMcp {
             .read_by(deadline, Box::pin(publications))
             .await?
             .map_err(read_failure)?;
-        let resolved = if owners.is_empty() || resolved.context_pending.is_some() {
+        let resolved = if owners.is_empty() {
             resolved
         } else {
-            self.with_known_dependency_context(resolved, deadline).await
+            self.with_known_dependency_context(resolved, deadline)
+                .await?
         };
         #[cfg(test)]
         let _ = PUBLICATIONS
@@ -612,7 +615,9 @@ impl RiftMcp {
                         crate::server::StoreRead::Unread,
                     )
                     .await?;
-                let resolved = self.with_known_dependency_context(resolved, deadline).await;
+                let resolved = self
+                    .with_known_dependency_context(resolved, deadline)
+                    .await?;
                 resolved
                     .published
                     .configuration
@@ -633,9 +638,6 @@ impl RiftMcp {
                 .map_err(read_failure)?;
                 let mut answer =
                     within_deadline(&client, deadline, "flows", client.flows(&params)).await?;
-                answer
-                    .warnings_mut()
-                    .extend(resolved.context_pending.clone());
                 answer.echo(&params);
                 return finish_flow(answer, params.revision.as_ref())
                     .map(Json)
@@ -663,7 +665,9 @@ impl RiftMcp {
                     crate::server::StoreRead::Unread,
                 )
                 .await?;
-            let resolved = self.with_known_dependency_context(resolved, deadline).await;
+            let resolved = self
+                .with_known_dependency_context(resolved, deadline)
+                .await?;
             let (claims, standard) = self.flow_evidence(&resolved, &params, deadline).await?;
             let ends_at = deadline.walk_end(resolved.capture_elapsed).into_std();
             self.current_tree_read(&resolved, move |reads| {
@@ -682,6 +686,7 @@ fn select_package_release(
     registry: &mut Option<rift_protocol::identity::Registry>,
     revision: &mut Option<rift_protocol::revision::Revision>,
 ) -> Result<(), RiftError> {
+    rift_server::require_runtime_version(context, owner)?;
     if let SymbolNamespace::Package { manager, .. } = owner
         && registry.is_none()
     {
@@ -741,24 +746,6 @@ async fn within_deadline<T>(
                 read_failure(error)
             }
         })
-}
-
-impl super::ReadAnswer for FlowsToolResult {
-    fn warnings_mut(&mut self) -> &mut Vec<super::ReadWarning> {
-        self.warnings_mut()
-    }
-}
-
-impl super::ReadAnswer for EdgesResult {
-    fn warnings_mut(&mut self) -> &mut Vec<super::ReadWarning> {
-        &mut self.warnings
-    }
-}
-
-impl super::ReadAnswer for SymbolCandidateReads {
-    fn warnings_mut(&mut self) -> &mut Vec<super::ReadWarning> {
-        &mut self.warnings
-    }
 }
 
 fn source_revision(
@@ -1259,8 +1246,8 @@ fn unavailable_release(release: &str) -> super::ToolFailure {
 mod tests {
     use super::*;
     use crate::blocking::WorkerLanes;
-    use crate::server::{ResolvedWorkspace, StaleIndexReason, ToolFailure};
-    use rift_index::{PathChanges, WorkspaceIndexLimits};
+    use crate::server::ToolFailure;
+    use rift_index::WorkspaceIndexLimits;
     use rift_protocol::mcp_edges::SymbolEdgesResult;
     use rift_protocol::symbol_read::SymbolCandidatesResult;
     use serde_json::json;
@@ -1400,7 +1387,6 @@ mod tests {
                 crate::server::StoreRead::Rows,
             )
             .await?;
-        assert!(current.stale.is_none());
         assert!(current.published.preparation.is_none());
         let params = request()?;
         let accepted = server
@@ -1457,16 +1443,6 @@ mod tests {
             read_one(&server, params.clone()).await?
         );
 
-        let publication = Arc::clone(&current.published);
-        let captured = rift_index::TreeCapture::default();
-        let changes = PathChanges::default();
-        let reason = StaleIndexReason::RebuildSuperseded {
-            epoch: publication.epoch + 1,
-            changes: &changes,
-        };
-        let stale =
-            ResolvedWorkspace::stale(publication, &captured, None, &reason, phase, Duration::ZERO)?;
-        assert!(stale.stale.is_none());
         std::fs::write(
             directory.path().join("index.ts"),
             "export function known() {}\n",
@@ -1474,7 +1450,7 @@ mod tests {
         assert_eq!(
             accepted,
             server
-                .symbols_in_publication(&stale, params, MissingSymbols::Explained)
+                .symbols_in_publication(&current, params, MissingSymbols::Explained)
                 .await?
                 .0
         );

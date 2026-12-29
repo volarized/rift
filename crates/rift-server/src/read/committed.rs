@@ -14,7 +14,7 @@ use rift_protocol::dependencies::DependenciesConfiguration;
 use rift_protocol::read::RevisionId;
 use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
-use super::{ReadService, SourceStateSelection, SourceStateSelectors, base_of, captured_revisions};
+use super::{ReadService, SourceStateSelection, SourceStateSelectors, base_of};
 
 /// How long a preparation sleeps before it looks again whether a comparison reads.
 const COMPARISON_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
@@ -497,7 +497,7 @@ impl ReadService {
         };
         let held = self.named_commit_index(revision, &rules, &|| false)?;
         Ok(held.map(|(commit, index)| Self {
-            revisions: captured_revisions(&index),
+            tree_revision: index.tree_revision(),
             index,
             source_state: SourceStateSelectors::default(),
             revision: Some(RevisionId(commit)),

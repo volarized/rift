@@ -1007,9 +1007,6 @@ impl<'request> AdjacencyWalk<'request> {
     }
 
     async fn ensure_local(&mut self) -> Result<(), RiftError> {
-        if self.resolved.stale.is_some() {
-            return Err(coverage_failure());
-        }
         if self.local.is_some() {
             return Ok(());
         }

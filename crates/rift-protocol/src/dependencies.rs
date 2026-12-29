@@ -44,8 +44,8 @@ pub const REQUIREMENT_ANY: &str = ">=0";
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DependencyResolution {
-    /// A standard library version no pin names is read from `rustc --version` or
-    /// `syntax element --version`, and the static reading stands when the probe fails.
+    /// Run `rustc --version` or `node --version` when needed. If a command fails,
+    /// fix the reported error before reading that standard library.
     Auto,
     /// No program runs. Every standard library version comes from the pins and project
     /// files alone.

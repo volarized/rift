@@ -410,7 +410,7 @@ class EditSyntaxTests(unittest.IsolatedAsyncioTestCase):
             elif name == "index":
                 row["index"] = term(1)
             elif name == "warning":
-                page["warnings"] = [{"code": "dependency_context_pending"}]
+                page["warnings"] = [{"code": "global_access_disabled"}]
             elif name == "rows":
                 page["answer"]["bindings"] = []
             elif name == "missing":
@@ -484,7 +484,7 @@ class EditSyntaxTests(unittest.IsolatedAsyncioTestCase):
                 elif name == "marker":
                     entry["name"] = "other"
                 elif name == "warning":
-                    entry["warnings"] = [{"code": "stale_index"}]
+                    entry["warnings"] = [{"code": "global_access_disabled"}]
                 else:
                     entry["pages"] = 2
                 client = SimpleNamespace(

@@ -2801,7 +2801,15 @@ mod tests {
             endpoint: "ftp://global.example.test/rift/rest".to_owned(),
             ..rift_protocol::configuration::GlobalConfiguration::default()
         };
-        let context = context_with_path_dependencies(0);
+        let context = Arc::new(DependencyContext::default().with_requested(
+            &[rift_protocol::dependencies::RequestedPackage {
+                manager: "cargo".to_owned(),
+                registry: Some("crates.io".to_owned()),
+                name: "demo".to_owned(),
+                version: Some("1.0.0".to_owned()),
+            }],
+            rift_dependency::PACKAGES_MAX,
+        ));
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         let route = state
@@ -2930,7 +2938,7 @@ mod tests {
     }
 
     #[test]
-    fn importer_context_keeps_packages_and_runtime_owners() {
+    fn importer_context_keeps_typescript_when_runtime_commands_fail() {
         use rift_dependency::{StandardLibrary, StandardLibraryRequest, standard_library_answer};
         use rift_protocol::dependencies::ConfiguredPackage;
 
@@ -2952,7 +2960,11 @@ mod tests {
         let answer = standard_library_answer(
             &StandardLibraryRequest {
                 root: std::path::Path::new("/workspace"),
-                libraries: &[StandardLibrary::Rust, StandardLibrary::Node],
+                libraries: &[
+                    StandardLibrary::Rust,
+                    StandardLibrary::Node,
+                    StandardLibrary::Python,
+                ],
                 execution: true,
             },
             &mut NothingInputs,
@@ -2989,7 +3001,19 @@ mod tests {
             .iter()
             .map(|entry| entry.runtime.as_str())
             .collect();
-        assert_eq!(runtimes, ["node", "rust"]);
+        assert_eq!(runtimes, ["python"]);
+        for (runtime, command) in [("rust", "rustc --version"), ("node", "node --version")] {
+            let reason = &context
+                .degradations()
+                .iter()
+                .find(|item| item.resolver.as_str() == format!("stdlib/{runtime}"))
+                .expect("failed command")
+                .reason;
+            assert!(
+                reason.contains(command) && reason.contains("not on PATH"),
+                "{reason}"
+            );
+        }
         let degraded: Vec<&str> = context
             .degradations()
             .iter()

@@ -233,14 +233,6 @@ fn commit_target(commit: CommitHit) -> SearchHit {
     })
 }
 
-fn stale_index() -> ReadWarning {
-    ReadWarning::StaleIndex {
-        index_tree_revision: rift_protocol::read::TreeRevision("3f9a1c2e00000000.1".to_owned()),
-        captured_tree_revision: rift_protocol::read::TreeRevision("3f9a1c2e00000000.2".to_owned()),
-        detail: "index lags the captured tree".to_owned(),
-    }
-}
-
 /// Joins `lines` with a line feed after each, the way the writer ends every line.
 fn text(lines: &[&str]) -> String {
     let mut joined = lines.join("\n");
@@ -1613,7 +1605,7 @@ fn no_line_of_a_sample_of_each_tool_starts_with_a_space() {
         rendered(&search_result(
             vec![readme_hit(), main_hit(), reload_hit()],
             pagination(0, 1),
-            vec![stale_index()],
+            vec![ReadWarning::GlobalAccessDisabled],
         )),
     ];
     texts.extend(examples_of::<SearchResult>().iter().map(rendered));
@@ -1823,7 +1815,7 @@ fn warnings_leave_the_edge_tree_text_unchanged() {
     let answer = search_result(
         vec![readme_hit(), main_hit()],
         pagination(0, 1),
-        vec![stale_index()],
+        vec![ReadWarning::GlobalAccessDisabled],
     );
     golden(
         &answer,
@@ -3777,7 +3769,12 @@ fn a_symbol_read_renders_candidates_with_operator_diagnostics() {
 fn a_search_renders_no_results_found() {
     use rift_protocol::symbol_read::SymbolUnavailableReason;
     let reason = SymbolUnavailableReason::NoResultsFound;
-    let mut unavailable = unavailable_search(reason, vec![ReadWarning::DependencyContextPending]);
+    let mut unavailable = unavailable_search(
+        reason,
+        vec![ReadWarning::DocumentationUnavailable {
+            detail: "Documentation exceeds the limit.".to_owned(),
+        }],
+    );
     unavailable.log_warnings();
     let text = rendered(&unavailable);
     assert_eq!(text, "unavailable | no_results_found\n");
@@ -3788,7 +3785,9 @@ fn a_query_renders_no_results_found_with_operator_diagnostics() {
     use rift_protocol::query::QueryReadResult;
     use rift_protocol::symbol_read::SymbolUnavailableReason;
     let reason = SymbolUnavailableReason::NoResultsFound;
-    let warnings = vec![ReadWarning::DependencyContextPending];
+    let warnings = vec![ReadWarning::DocumentationUnavailable {
+        detail: "Documentation exceeds the limit.".to_owned(),
+    }];
     let answer = QueryReadResult::Unavailable(unavailable_search(reason, warnings));
     let mut output = super::QueryOutput::from(answer);
     output.log_warnings();

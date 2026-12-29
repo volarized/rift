@@ -386,9 +386,6 @@ impl RiftMcp {
                 batch_inputs: workers,
             },
         };
-        if resolved.stale.is_some() {
-            return Err(self.readiness_error(deadline).await);
-        }
         if seeds.is_empty() {
             return Ok(acquired);
         }

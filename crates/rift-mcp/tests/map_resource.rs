@@ -661,15 +661,7 @@ async fn the_map_lists_context_packages_and_follows_the_lockfile() -> TestResult
         directory.path().join("Cargo.lock"),
         LOCK_WITH_SERDE_AND_ITOA,
     )?;
-    // A tool call captures the tree and waits for the publication that indexes it; the
-    // map is computed for that same publication.
-    let request = workspace_client::tool_request(
-        "search_retrieval",
-        &serde_json::json!({ "query": "beacon", "target": "symbol" }),
-    );
-    let lookup = client.call_tool(request).await?;
-    assert_ne!(lookup.is_error, Some(true), "{lookup:#?}");
-
+    // The map itself must wait for the packages of the edited lockfile.
     let body = resource_body(&client, "rift://map").await?;
     let names: Vec<&str> = body["packages"]
         .as_array()
@@ -681,7 +673,7 @@ async fn the_map_lists_context_packages_and_follows_the_lockfile() -> TestResult
     assert_eq!(
         names,
         ["itoa", "serde", "rust"],
-        "map={body:#}; lookup={lookup:#?}; lockfile={:?}",
+        "map={body:#}; lockfile={:?}",
         std::fs::read_to_string(directory.path().join("Cargo.lock"))?
     );
 

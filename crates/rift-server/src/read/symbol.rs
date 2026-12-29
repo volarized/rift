@@ -339,6 +339,7 @@ impl ReadService {
             return Ok(None);
         }
         let context = self.dependency_context();
+        crate::require_runtime_version(context, &library.symbol_namespace().address_namespace())?;
         let version = context
             .entries()
             .iter()

@@ -44,6 +44,8 @@ pub enum Degraded {
     /// A resolver, or a standard library entry's probe, read less than the workspace
     /// states.
     Resolver(ResolverName),
+    /// The version command failed, so this library has no release selector.
+    Version(StandardLibrary),
     /// A read left out this package manager's entries sorted last, past the entry bound
     /// [`DependencyContext::with_requested`] holds it to. The manager is spelled as the
     /// entries spell it, such as `pypi`.
@@ -60,6 +62,7 @@ impl Degraded {
     pub fn as_str(&self) -> &str {
         match self {
             Self::Resolver(resolver) => resolver.as_str(),
+            Self::Version(library) => library.resolver().as_str(),
             Self::Manager(manager) => manager,
             Self::Context => "context",
         }
@@ -381,6 +384,16 @@ impl DependencyContext {
         &self.libraries
     }
 
+    /// The failed version command and repair for a runtime.
+    #[must_use]
+    pub fn version_failure(&self, runtime: &str) -> Option<&str> {
+        let library = StandardLibrary::from_runtime(runtime)?;
+        self.degradations
+            .iter()
+            .find(|item| item.resolver == Degraded::Version(library))
+            .map(|item| item.reason.as_str())
+    }
+
     /// The language versions read for the standard libraries, with kind and origin file.
     #[must_use]
     pub const fn standard_library_versions(&self) -> &BTreeMap<StandardLibrary, LanguageVersion> {
@@ -542,6 +555,12 @@ impl DependencyContext {
         self.readings.extend(answer.readings);
         self.libraries.extend(answer.libraries);
         self.versions.extend(answer.versions);
+        self.degradations.extend(answer.failed_versions.into_iter().map(|(library, reason)| {
+            Degradation {
+                resolver: Degraded::Version(library),
+                reason: format!("{reason}. Fix the toolchain so the version command succeeds in the project folder, then restart the workspace server."),
+            }
+        }));
         if let Some(version) = answer.typescript_version {
             self.typescript_version = Some(version);
         }
