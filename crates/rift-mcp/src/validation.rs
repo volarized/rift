@@ -18480,7 +18480,7 @@ pub(crate) mod tests {
             return Err(format!("one warning counts the files: {records:?}").into());
         };
         let fields: serde_json::Value = serde_json::from_str(warning.fields())?;
-        assert_eq!(fields["held_unparsed"], 1, "{warning:?}");
+        assert_eq!(fields["held_unparsed"], "1", "{warning:?}");
         assert_eq!(
             fields["past_limit"], "generated.rs: past [providers.syntax] max_syntax_elements",
             "{warning:?}"

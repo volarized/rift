@@ -453,8 +453,28 @@ impl<'source> Index<'source> {
             ));
         }
 
+        // A relative TypeScript import can load a module without binding any name.
+        // Leave named imports to the bindings that own their occurrences.
+        let mut unbound = BTreeMap::new();
+        if self.javascript.owner.is_local() {
+            for &literal in file.facts.typescript_module_imports() {
+                work.charge();
+                let module = ByteRange {
+                    start: literal.start + 1,
+                    end: literal.end.saturating_sub(1),
+                };
+                if module.start < module.end {
+                    unbound.insert(module, literal);
+                }
+            }
+        }
         for binding in file.facts.bindings() {
             work.charge();
+            if let StaticBindingKind::JavaScriptImport { module, .. }
+            | StaticBindingKind::JavaScriptEdgeNamespace { module } = binding.kind
+            {
+                unbound.remove(&module);
+            }
             if let StaticBindingKind::JavaScriptEdgeNamespace { module } = binding.kind {
                 let imported = self.javascript_namespace_import(file, binding.name, module, work);
                 let site = (binding.name, module);
@@ -477,6 +497,10 @@ impl<'source> Index<'source> {
                 let site = (binding.name, module);
                 self.record_module_import(file, site, imported, work, result);
             }
+        }
+        for (module, literal) in unbound {
+            let imported = self.javascript_namespace_import(file, literal, module, work);
+            self.record_module_import(file, (literal, module), imported, work, result);
         }
         for export in file.document.facts.export_bindings().unwrap_or_default() {
             work.charge();

@@ -1428,8 +1428,22 @@ mod tests {
         configuration: &str,
         body: &str,
     ) -> TestResult<(tempfile::TempDir, RiftMcp)> {
+        edge_server_with_dependency(file, configuration, body, None).await
+    }
+
+    /// The project declares the npm dependency whose uses the test reads.
+    async fn edge_server_with_dependency(
+        file: &str,
+        configuration: &str,
+        body: &str,
+        dependency: Option<&str>,
+    ) -> TestResult<(tempfile::TempDir, RiftMcp)> {
         let directory = tempfile::tempdir()?;
         crate::server::hermetic_workspace(directory.path(), configuration)?;
+        if let Some(name) = dependency {
+            let manifest = json!({"dependencies": { (name): "1.0.0" }});
+            std::fs::write(directory.path().join("package.json"), manifest.to_string())?;
+        }
         std::fs::write(directory.path().join(file), body)?;
         // Replayed setup events must not rebuild a preparation installed by the fixture.
         let server = Box::pin(RiftMcp::assemble_settled(
@@ -3167,7 +3181,8 @@ mod tests {
             "import {{ tool }} from 'ext';\nexport function main() {{ {}}}\n",
             "tool(); ".repeat(1_100)
         );
-        let (_directory, server) = edge_server(&body).await?;
+        let (_directory, server) =
+            edge_server_with_dependency("index.ts", "", &body, Some("ext")).await?;
         let params: FlowsToolParams = serde_json::from_value(json!({
             "from": "rift://symbol/typescript/index#main",
             "to": "rift://symbol/typescript/ext#tool"
