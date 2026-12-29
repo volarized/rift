@@ -706,7 +706,10 @@ async fn a_language_server_is_asked_again_only_after_an_installed_file_changed()
     // The second question is about a type of the project, so its answer leaves out the edge
     // that leads to the installed file.
     for (text, names_base) in [
-        ("SELECT DISTINCT ?target { ?source :extends ?target }", true),
+        (
+            "SELECT DISTINCT ?target { ?source :extends ?target } ORDER BY ?target",
+            true,
+        ),
         (
             "SELECT ?source { ?source :extends <rift://symbol/python/app#Child> }",
             false,

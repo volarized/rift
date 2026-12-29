@@ -11,8 +11,8 @@ macOS, and x86-64 Windows. Each environment runs seven test jobs, `mcp`, `analys
 own packages' test targets, runs their unit tests, and then their live suites from the same build.
 `cli` holds `rift` and `rift-index`, and `server` holds every package no other job names.
 
-The tests are divided into sixteen test groups. A group has the time limit of a test run to itself
-and writes a result file of its own. A job runs the group of its name, and five jobs run several
+The tests are divided into eighteen test groups. A group has the time limit of a test run to itself
+and writes a result file of its own. A job runs the group of its name, and six jobs run several
 groups one after another from one build, each of them also after an earlier one failed:
 
 - `mcp` runs the groups `mcp`, `mcp-worktrees`, and `mcp-integration`, all with tests of `rift-mcp`:
@@ -23,6 +23,11 @@ groups one after another from one build, each of them also after an earlier one 
   modules below `semantic::captured::tests` of `rift-analysis`, and `analysis-edits` those in that
   module itself and in `held_tree` of `rift-syntax`. The group `analysis` runs the remaining tests of
   these two packages, and those of `rift-search` and `rift-ranking`.
+- `cli` runs three groups so that the server and proxy tests that share a port range can run one
+  at a time while the other threads run independent tests. `cli-proxy` runs the integration tests
+  of `rift-index` and the proxy tests except for the `both_proxies_` output comparisons. `cli-server`
+  runs the server, log and end-to-end tests with the `workspace` unit tests of `rift-index`. `cli`
+  runs the output comparisons and the remaining tests of both packages.
 - `overlay-rust-angular` runs the groups `overlay-rust-angular-checkouts`, which compares every read of
   both checkouts and of the whole builds, and `overlay-rust-angular`, which has the other comparisons
   of its languages, above all those of the store the checkouts share.

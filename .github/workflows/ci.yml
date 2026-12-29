@@ -789,7 +789,7 @@ jobs:
         with:
           disable_search: true
           fail_ci_if_error: true
-          files: target/unit-linux-mcp.junit.xml,target/unit-linux-mcp-worktrees.junit.xml,target/unit-linux-mcp-integration.junit.xml,target/unit-linux-analysis.junit.xml,target/unit-linux-analysis-edits.junit.xml,target/unit-linux-analysis-modules.junit.xml,target/unit-linux-cli.junit.xml,target/unit-linux-server.junit.xml,target/unit-linux-overlay-rust-angular.junit.xml,target/unit-linux-overlay-rust-angular-checkouts.junit.xml,target/unit-linux-overlay-python.junit.xml,target/unit-linux-overlay-python-large-files.junit.xml,target/unit-linux-overlay-typescript.junit.xml,target/unit-linux-overlay-manifests.junit.xml,target/unit-linux-overlay-cargo-manifests.junit.xml,target/unit-linux-overlay-commits.junit.xml
+          files: target/unit-linux-mcp.junit.xml,target/unit-linux-mcp-worktrees.junit.xml,target/unit-linux-mcp-integration.junit.xml,target/unit-linux-analysis.junit.xml,target/unit-linux-analysis-edits.junit.xml,target/unit-linux-analysis-modules.junit.xml,target/unit-linux-cli.junit.xml,target/unit-linux-cli-proxy.junit.xml,target/unit-linux-cli-server.junit.xml,target/unit-linux-server.junit.xml,target/unit-linux-overlay-rust-angular.junit.xml,target/unit-linux-overlay-rust-angular-checkouts.junit.xml,target/unit-linux-overlay-python.junit.xml,target/unit-linux-overlay-python-large-files.junit.xml,target/unit-linux-overlay-typescript.junit.xml,target/unit-linux-overlay-manifests.junit.xml,target/unit-linux-overlay-cargo-manifests.junit.xml,target/unit-linux-overlay-commits.junit.xml
           flags: gate
           name: rift-gate
           report_type: test_results

@@ -226,22 +226,29 @@ async fn request_deadline_bounds_the_remote_package_read() -> TestResult {
          request_timeout = \"30s\"\nconnect_timeout = \"100ms\"\n\n{DEMO_PACKAGE}",
         fixture.endpoint
     );
-    let workspace = served_dependent_workspace(Some(&configuration)).await?;
-    let (directory, client, server_task) = workspace.served;
-    for args in [
-        json!({"query": "beacon", "target": "symbol", "scope": "all"}),
-        json!({"query": "beacon", "scope": "all"}),
+    let symbol = global_api::collected_identity(SymbolFixture::Valid, "beacon");
+    let mut single = package_edges_request(std::slice::from_ref(&symbol))?;
+    single["symbol"] = single["symbol"][0].clone();
+    let other = global_api::collected_identity(SymbolFixture::Valid, "helper_beacon");
+    for (tool, args) in [
+        (
+            "search_retrieval",
+            json!({"query": "beacon", "target": "symbol", "scope": "all"}),
+        ),
+        (
+            "search_retrieval",
+            json!({"query": "beacon", "scope": "all"}),
+        ),
+        ("edges", single),
+        ("edges", package_edges_request(&[symbol, other])?),
     ] {
+        // Each read must reach its own deadline. A client remembers an earlier timeout.
+        let workspace = served_dependent_workspace(Some(&configuration)).await?;
+        let (directory, client, server_task) = workspace.served;
+        let sent = fixture.requests().await.len();
         let started = tokio::time::Instant::now();
-        let failure = failed_call(
-            client
-                .call_tool(tool_request("search_retrieval", &args))
-                .await,
-        )?;
-        assert!(
-            started.elapsed() < READ_DELAY,
-            "one deadline bounds the search"
-        );
+        let failure = failed_call(client.call_tool(tool_request(tool, &args)).await)?;
+        assert!(started.elapsed() < READ_DELAY, "one deadline bounds {tool}");
         assert_eq!(
             failure.code,
             ErrorCode::TemporarilyUnavailable,
@@ -249,48 +256,14 @@ async fn request_deadline_bounds_the_remote_package_read() -> TestResult {
             failure.text
         );
         assert!(failure.text.contains(UNFINISHED), "{}", failure.text);
+        assert!(
+            fixture.requests().await.len() > sent,
+            "{tool} must ask the API"
+        );
+        drop(directory);
+        client.cancel().await?;
+        server_task.await?;
     }
-    let started = tokio::time::Instant::now();
-    let symbol = global_api::collected_identity(SymbolFixture::Valid, "beacon");
-    let mut single = package_edges_request(std::slice::from_ref(&symbol))?;
-    single["symbol"] = single["symbol"][0].clone();
-    let refused = failed_call(client.call_tool(tool_request("edges", &single)).await)?;
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < READ_DELAY,
-        "kinds: the request deadline must end the read wait: elapsed={elapsed:?}"
-    );
-    assert_eq!(
-        refused.code,
-        ErrorCode::TemporarilyUnavailable,
-        "{}",
-        refused.text
-    );
-    assert!(refused.text.contains(UNFINISHED), "{}", refused.text);
-    let other = global_api::collected_identity(SymbolFixture::Valid, "helper_beacon");
-    let started = tokio::time::Instant::now();
-    let listed = failed_call(
-        client
-            .call_tool(tool_request(
-                "edges",
-                &package_edges_request(&[symbol, other])?,
-            ))
-            .await,
-    )?;
-    assert!(
-        started.elapsed() < READ_DELAY,
-        "one deadline bounds the list"
-    );
-    assert_eq!(
-        listed.code,
-        ErrorCode::TemporarilyUnavailable,
-        "{}",
-        listed.text
-    );
-    assert!(listed.text.contains(UNFINISHED), "{}", listed.text);
-    drop(directory);
-    client.cancel().await?;
-    server_task.await?;
     Ok(())
 }
 
