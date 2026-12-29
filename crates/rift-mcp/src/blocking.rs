@@ -166,6 +166,13 @@ pub(crate) async fn answering_until<Output>(
     None
 }
 
+/// Whether the caller stopped waiting while a synchronous step ran.
+pub(crate) fn request_cancelled() -> bool {
+    REQUEST_ENDED
+        .try_with(CancellationToken::is_cancelled)
+        .unwrap_or(false)
+}
+
 /// Waits until the client stops waiting for the request this task answers, see
 /// [`answering`]. Outside a request it waits for ever.
 pub(crate) async fn request_ended() {

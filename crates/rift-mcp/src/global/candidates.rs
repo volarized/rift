@@ -48,9 +48,9 @@ pub(crate) struct SavedCandidateBackend {
     pub(crate) view: CapturedView,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SearchCandidatePool<Inputs = SearchCandidateInputs> {
+pub(crate) struct SearchCandidatePool {
     pub(crate) namespace: Option<rift_protocol::identity::SymbolNamespace>,
     pub(crate) backend: String,
     pub(crate) root: String,
@@ -61,7 +61,7 @@ pub(crate) struct SearchCandidatePool<Inputs = SearchCandidateInputs> {
     /// Covering publication evidence, retained even when the candidate orders are empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) publication: Option<rift_protocol::context::PublicationEvidence>,
-    pub(crate) inputs: Inputs,
+    pub(crate) inputs: SearchCandidateInputs,
 }
 
 /// Retains package input orders and their original captured selection.
@@ -123,7 +123,8 @@ pub(crate) fn package_candidate_pool(
 }
 
 /// Combines every captured input order, then selects the requested page.
-pub(crate) fn merge_candidate_pools(
+#[cfg(test)]
+fn merge_candidate_pools(
     params: &SearchParams,
     pools: &[SearchCandidatePool],
     weights: RankingWeights,

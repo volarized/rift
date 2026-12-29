@@ -171,15 +171,23 @@ impl From<RiftError> for ProducerFailure {
 }
 
 impl RiftProxy {
-    /// Reads the primary project's accepted bounds on the existing query worker.
+    fn query_root(&self) -> Result<Arc<Path>, RiftError> {
+        Ok(self
+            .own_route()?
+            .and_then(|route| route.root().map(Arc::from))
+            .unwrap_or_else(|| Arc::clone(&self.root)))
+    }
+
+    /// The checkout sets the view count. All worktrees share the server's memory limit.
     pub(super) async fn retention_limits(&self) -> Result<RetainedViewLimits, RiftError> {
-        let root = Arc::clone(&self.root);
+        let root = self.query_root()?;
+        let memory = self.server.limits.memory.bytes();
         self.query_routes
             .work(move || {
                 let accepted = ConfigurationState::accept(&root);
                 Ok(RetainedViewLimits::for_server(
                     &accepted.search_configuration().query,
-                    accepted.server_configuration().limits.memory.bytes(),
+                    memory,
                 ))
             })
             .await
@@ -211,7 +219,7 @@ impl RiftProxy {
             .is_some_and(ReadContext::search_lacks_worktree);
         let limits = GraphLimits::default();
         let deadline = tokio::time::Instant::now() + super::forward_budget(&self.server, "search");
-        let root = Arc::clone(&self.root);
+        let root = self.query_root()?;
         let parsed = tokio::time::timeout_at(
             deadline,
             self.query_routes.work(move || {
@@ -466,12 +474,12 @@ impl RiftProxy {
         }
         let cancellation = QueryCancellation::new();
         let _guard = CancelQuery(cancellation.clone());
-        let root = Arc::clone(&self.root);
+        let root = self.query_root()?;
+        let memory = self.server.limits.memory.bytes();
         let (mut answer, retained, retention) = self
             .query_routes
             .work(move || {
                 let accepted = ConfigurationState::accept(&root);
-                let memory = accepted.server_configuration().limits.memory.bytes();
                 let configuration = accepted.search_configuration().query;
                 let limits = limits.with_resolutions_max(configuration.resolutions);
                 let (dataset, warnings) =
@@ -689,7 +697,7 @@ impl RiftProxy {
         };
         let (include, page, max_results) =
             (params.include.clone(), params.page, params.max_results);
-        let root = Arc::clone(&self.root);
+        let root = self.query_root()?;
         let mut answer = self
             .query_routes
             .work(move || {
@@ -720,7 +728,10 @@ impl RiftProxy {
     }
 
     /// One project has one wait across its pages, starting when it is asked.
-    async fn producer_answer<T>(&self, answer: impl Future<Output = T>) -> Result<T, RiftError> {
+    pub(super) async fn producer_answer<T>(
+        &self,
+        answer: impl Future<Output = T>,
+    ) -> Result<T, RiftError> {
         let budget = super::forward_budget(&self.server, "search");
         crate::blocking::answering_until(tokio::time::Instant::now() + budget, answer)
             .await
@@ -1033,7 +1044,7 @@ fn query_failure(detail: &str) -> RiftError {
         .error()
 }
 
-fn worker_failure(error: tokio::task::JoinError) -> RiftError {
+pub(super) fn worker_failure(error: tokio::task::JoinError) -> RiftError {
     errors::mcp::forward_failed().source(error).error()
 }
 

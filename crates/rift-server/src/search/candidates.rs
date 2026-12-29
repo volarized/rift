@@ -19,7 +19,7 @@ use crate::engine_read::EngineReferences;
 use crate::file_lines::FileLines;
 
 /// One projected candidate and its original ranking evidence.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct SearchCandidateItem {
     /// Index-local identity, fields, file row and identifier comparison.
     pub ranked: RankedIdentity,
@@ -30,7 +30,7 @@ pub struct SearchCandidateItem {
 }
 
 /// One input order before combined ranking.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct SearchCandidateInput {
     /// The index that produced this order.
     pub kind: RankingInputKind,
@@ -43,7 +43,7 @@ pub struct SearchCandidateInput {
 /// Several orders rank the same hit. The encoded form writes it once, and each order names it
 /// by its place. No order names a place twice, and no phase has more orders than there are
 /// ranking inputs.
-#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Deserialize)]
 #[serde(try_from = "EncodedInputs")]
 pub struct SearchCandidateInputs {
     /// Exact query input orders.

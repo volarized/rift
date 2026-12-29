@@ -746,13 +746,24 @@ impl RiftProxy {
                 (name.to_owned(), backend)
             })
             .collect();
+        // A proxy can start in a linked worktree. Its server takes the
+        // process limits from the same main worktree for every route.
+        let mut primary = server.clone();
+        let repository = repositories.of(&root);
+        if let Some(repository) = &repository
+            && (repository.worktree != rift_protocol::context::Worktree::Main
+                || !repository.relative.as_os_str().is_empty())
+            && let Some(serving) = crate::repository::repository_serving(&root)
+        {
+            primary.limits = serving.server.limits;
+        }
         let mut proxy = Self::for_owner(
             &root,
             SymbolNamespace::Local,
             identity,
             output,
-            Arc::new(server.clone()),
-            repositories.of(&root),
+            Arc::new(primary),
+            repository,
         );
         proxy.accepted_root = registrations.primary_root().map(Arc::from);
         if let Some(primary) = registrations.primary_root() {
@@ -5868,6 +5879,7 @@ mod tests {
             &response.root,
         )
         .expect("candidate part")
+        .0
         .with_meta(Some(
             serde_json::from_value(json!({
                 crate::server::candidates::RETRIEVAL_PUBLICATION_KEY: {"state":"unread"}
