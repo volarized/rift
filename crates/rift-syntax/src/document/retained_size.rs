@@ -88,6 +88,7 @@ impl GetSize for SyntaxSymbol {
             .documentation_ranges
             .get_heap_size_with_tracker(tracker);
         let (module, tracker) = self.module_path.get_heap_size_with_tracker(tracker);
+        let (overload, tracker) = self.python_overload.get_heap_size_with_tracker(tracker);
         // Both retained Arc slices hold strong and weak counts. Repeated references
         // can overcharge these headers, while their data is deduplicated by tracker.
         let bytes = [
@@ -100,6 +101,7 @@ impl GetSize for SyntaxSymbol {
             documentation,
             ranges,
             module,
+            overload,
             4 * std::mem::size_of::<usize>(),
         ]
         .into_iter()

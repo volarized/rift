@@ -30,6 +30,17 @@ fn captured_symbol_material_keeps_source_graph_and_binding_facts() {
     let identity = object.identity().expect("established identity").clone();
     let view = index.symbol_view().expect("captured material");
     assert!(std::ptr::eq(view.normalized_graph(), index.own_graph()));
+    let graph = view.normalized_graph();
+    let member = (0..graph.record_count())
+        .flat_map(|position| graph.record_contributions(position))
+        .find(|row| row.facts().is_some_and(|facts| facts.name() == "kept"))
+        .expect("declaration");
+    let provider = member.key().reference().symbol().as_str();
+    assert!(
+        view.declarations
+            .own_provider()
+            .any(|rows| std::ptr::eq(rows[0].0.as_str(), provider))
+    );
     assert_eq!(
         view.object_by_identity(&identity)
             .expect("object")

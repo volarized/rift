@@ -78,12 +78,12 @@ fn test_overloads_keep_source_evidence_beside_unrelated_local_imports() {
     assert_eq!(functions.len(), 2);
     let Some(crate::PythonOverload::Overload {
         decorator, module, ..
-    }) = functions[0].python_overload
+    }) = functions[0].python_overload.as_deref()
     else {
         panic!("validated overload: {:?}", functions[0]);
     };
-    assert_eq!(spelled(text, decorator), "overload");
-    assert_eq!(spelled(text, module), "typing");
+    assert_eq!(spelled(text, *decorator), "overload");
+    assert_eq!(spelled(text, *module), "typing");
     assert_eq!(
         spelled(text, functions[0].name_range.expect("name")),
         "leaf"

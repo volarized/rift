@@ -4127,14 +4127,20 @@ fn joined<T: Clone, const BOUNDS: usize>(
     (base, base_starts): (&OccurrenceRows<T>, &[usize; BOUNDS]),
     taken: &[Range<usize>],
     unit: impl Fn(&T) -> &rift_core::SourceUnitId,
-    place: impl Fn(&T) -> T,
+    replacement: impl Fn(&T) -> Option<T>,
 ) -> (OccurrenceRows<T>, [usize; BOUNDS]) {
+    // Split the borrowed file runs at batch boundaries. Building a second
+    // array of every occurrence here held three copies during a comparison.
     let mut batches = vec![Vec::new(); BOUNDS];
-    for rows in taken {
-        for (position, row) in rows.clone().zip(base.range(rows.clone()).iter()) {
-            // An empty batch starts where the next one does.
-            let batch = base_starts.partition_point(|start| *start <= position);
-            batches[batch.saturating_sub(1)].push(place(row));
+    for run in taken {
+        let mut start = run.start;
+        while start < run.end {
+            let next = base_starts.partition_point(|bound| *bound <= start);
+            let end = run
+                .end
+                .min(base_starts.get(next).copied().unwrap_or(run.end));
+            batches[next.saturating_sub(1)].push(start..end);
+            start = end;
         }
     }
     let mut rows = OccurrenceRows::default();
@@ -4144,18 +4150,22 @@ fn joined<T: Clone, const BOUNDS: usize>(
         let start = own_starts[batch];
         let end = own_starts.get(batch + 1).copied().unwrap_or(start);
         let mut held = own.range(start..end).iter().peekable();
-        for row in taken {
-            let path = unit(&row).key().as_str();
-            while let Some(earlier) = held.next_if(|held| unit(held).key().as_str() < path) {
-                rows.push(earlier.clone());
+        let mut next = start;
+        for run in taken {
+            let path = unit(&base[run.start]).key().as_str();
+            let first = next;
+            while held
+                .next_if(|held| unit(held).key().as_str() < path)
+                .is_some()
+            {
+                next += 1;
             }
-            rows.push(row);
+            rows.append_range(own.range(first..next), |_| None);
+            rows.append_range(base.range(run), &replacement);
         }
-        for row in held {
-            rows.push(row.clone());
-        }
+        rows.append_range(own.range(next..end), |_| None);
+        rows.seal();
     }
-    rows.seal();
     (rows, starts)
 }
 
@@ -4195,7 +4205,7 @@ impl StaticResolution {
             (&base.occurrences, &held.internal),
             internal,
             |row| row.binding.unit(),
-            |row| places.placed(row),
+            |row| places.replacement(row),
         );
         let bounds = |boundaries: &BatchBoundaries, end| {
             let [supplemental, alias, qualifier, late] = boundaries.external;
@@ -4206,7 +4216,7 @@ impl StaticResolution {
             (&base.external, &bounds(&held, base.external.len())),
             external,
             |row| row.binding.unit(),
-            Clone::clone,
+            |_| None,
         );
         let [_, supplemental, alias, qualifier, late, _] = external_starts;
         self.occurrences = occurrences;

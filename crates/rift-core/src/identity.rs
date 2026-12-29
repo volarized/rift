@@ -141,6 +141,12 @@ define_id!(WorkspaceId, "Canonical workspace identity.");
 define_id!(ProviderId, "Provider component identity.");
 define_id!(ProviderSymbolId, "Provider-local symbol identity.");
 
+impl std::borrow::Borrow<str> for ProviderSymbolId {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
 impl ProviderSymbolId {
     /// Uses the complete declaration address or FQDN as the provider-local identity.
     /// The key identifies the provider Contribution and its physical source binding.

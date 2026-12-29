@@ -90,6 +90,12 @@ impl Moved for u64 {
     }
 }
 
+impl<Row: Moved> Moved for Box<Row> {
+    fn moved(self, place: Place) -> Option<Self> {
+        (*self).moved(place).map(Box::new)
+    }
+}
+
 impl<Row: Moved> Moved for Option<Row> {
     fn moved(self, place: Place) -> Option<Self> {
         match self {

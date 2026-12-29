@@ -53,7 +53,7 @@ struct CapturedSymbol {
     documentation: Arc<[Documentation]>,
     documentation_ranges: Vec<ByteRange>,
     module_path: Option<RustModulePath>,
-    python_overload: Option<PythonOverload>,
+    python_overload: Option<Box<PythonOverload>>,
     rust_structural_impl: bool,
     ecmascript_implicit_export: bool,
 }

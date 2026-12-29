@@ -1922,6 +1922,26 @@ impl WorkspaceSemantics {
         )
     }
 
+    /// The provider key for a syntax declaration, shared with the publication
+    /// when the provider admitted it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the declaration address is invalid.
+    pub fn declaration_key(
+        &self,
+        address: &str,
+    ) -> Result<ProviderSymbolId, rift_error::RiftError> {
+        let key = ProviderSymbolId::for_symbol(address)?;
+        Ok(self
+            .graph
+            .publications()
+            .provider(&self.syntax_provider)
+            .and_then(|syntax| syntax.symbol_key(&key))
+            .cloned()
+            .unwrap_or(key))
+    }
+
     /// Position of the normalized record that holds a syntax provider-local identity.
     ///
     /// Declarations merged into one record share its position, so a pass over every

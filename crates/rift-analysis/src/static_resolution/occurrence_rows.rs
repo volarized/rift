@@ -247,6 +247,33 @@ impl<T> OccurrenceRows<T> {
         self.open.iter_mut().for_each(change);
     }
 
+    /// Reuse every complete chunk that still names the same declarations.
+    /// Only a clipped chunk, a changed binding or the open tail needs a copy.
+    pub(super) fn append_range(
+        &mut self,
+        range: OccurrenceRange<'_, T>,
+        replacement: impl Fn(&T) -> Option<T>,
+    ) where
+        T: Clone,
+    {
+        if range.start == range.end {
+            return;
+        }
+        let slices = range.slices();
+        let placed = |row: &T| replacement(row).unwrap_or_else(|| row.clone());
+        for chunk in slices.chunks.as_slice() {
+            let rows = slices.clip(chunk);
+            if rows.len() == chunk.rows.len() && rows.iter().all(|row| replacement(row).is_none()) {
+                self.append_shared(&chunk.rows);
+            } else {
+                self.extend(rows.iter().map(&placed));
+            }
+        }
+        if let Some(tail) = slices.open {
+            self.extend(tail.iter().map(placed));
+        }
+    }
+
     pub(crate) fn range(&self, range: Range<usize>) -> OccurrenceRange<'_, T> {
         assert!(range.start <= range.end && range.end <= self.len());
         OccurrenceRange {
@@ -470,6 +497,44 @@ mod tests {
             edge_from: None,
             edge_kind: None,
         }
+    }
+
+    #[test]
+    fn joining_preserves_own_chunks_and_adjacent_borrowed_chunks() {
+        let mut own = OccurrenceRows::from(vec![occurrence(2)]);
+        own.seal();
+        let mut base = OccurrenceRows::from(vec![occurrence(0)]);
+        base.seal();
+        base.push(occurrence(1));
+        base.seal();
+        let (after, starts) = super::super::joined(
+            (&own, &[0, 1]),
+            (&base, &[0, 2]),
+            std::slice::from_ref(&(0..2)),
+            |row| row.binding.unit(),
+            |_| None,
+        );
+        assert_eq!(starts, [0, 3]);
+        assert_eq!(after.chunks.len(), 3);
+        for (original, joined) in base.chunks.iter().chain(&own.chunks).zip(&after.chunks) {
+            assert!(Arc::ptr_eq(&original.rows, &joined.rows));
+        }
+    }
+
+    #[test]
+    fn joining_a_complete_unchanged_file_shares_its_rows() {
+        let mut base = OccurrenceRows::from(vec![occurrence(0), occurrence(1)]);
+        base.seal();
+        let (after, starts) = super::super::joined(
+            (&OccurrenceRows::default(), &[0, 0]),
+            (&base, &[0, 2]),
+            std::slice::from_ref(&(0..2)),
+            |row| row.binding.unit(),
+            |_| None,
+        );
+        assert_eq!(starts, [0, 2]);
+        assert_eq!(after.len(), 2);
+        assert!(Arc::ptr_eq(&base.chunks[0].rows, &after.chunks[0].rows));
     }
 
     #[test]

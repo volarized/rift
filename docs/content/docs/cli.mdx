@@ -30,13 +30,14 @@ with `rift server restart`:
 rift config set --no-restart server.limits.cpu 8
 ```
 
-To give the server up to 8 GiB of memory, run
+To set the server memory budget to 8 GiB, run
 
 ```sh
 rift config set server.limits.memory 8gb
 ```
 
-Run `rift server status` to see how much memory the server uses and its limit.
+Run `rift server status` to see how much memory Rift counts against the budget.
+Your operating system can report a higher total.
 
 When the running server cannot be asked to keep its settings, `--no-restart` writes nothing
 and exits with code 1 and `config_hold_failed`.

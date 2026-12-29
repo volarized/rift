@@ -155,12 +155,13 @@ impl Places {
         row.target_binding.is_none() || self.of(row).is_some()
     }
 
-    /// `row` with the present place of the declaration it names.
-    pub(super) fn placed(&self, row: &StaticOccurrence) -> StaticOccurrence {
-        StaticOccurrence {
-            target_binding: self.of(row).cloned(),
+    /// A replacement only when the declaration this row names moved or disappeared.
+    pub(super) fn replacement(&self, row: &StaticOccurrence) -> Option<StaticOccurrence> {
+        let binding = self.of(row);
+        (binding != row.target_binding.as_ref()).then(|| StaticOccurrence {
+            target_binding: binding.cloned(),
             ..row.clone()
-        }
+        })
     }
 }
 

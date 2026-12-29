@@ -30,7 +30,7 @@ impl<'source> Index<'source> {
         let Some(second) = bindings.next() else {
             let signature = file.target_at(first.name).is_some_and(|target| {
                 matches!(
-                    target.symbol.python_overload,
+                    target.symbol.python_overload.as_deref(),
                     Some(PythonOverload::Overload { .. })
                 )
             });
@@ -45,7 +45,7 @@ impl<'source> Index<'source> {
             if &target.symbol.qualified_name != qualified {
                 return None;
             }
-            match target.symbol.python_overload.as_ref()? {
+            match target.symbol.python_overload.as_deref()? {
                 state @ PythonOverload::Overload { .. } => {
                     if !self.python_overload_import(file, state, work) {
                         return None;

@@ -161,7 +161,11 @@ memory = "4gb"
 - `server.limits.cpu` accepts 1 to 64 CPUs and defaults to 2. File discovery, indexing,
   graph queries and history analysis share this limit. Language servers run separately.
 - `server.limits.memory` accepts `512mb` to `1024gb` and defaults to `4gb` (4 GiB).
-  `rift server status` shows live allocations and language server memory together, and the limit.
+  Rift uses this budget to decide when to release memory and run large operations one at a time.
+  `rift server status` shows the budget and the sum of live Rust allocations and the resident
+  memory of language servers and their child processes. Rift counts each process once.
+  The operating system can report more memory, including pages the allocator keeps for reuse.
+  The server can exceed the budget during indexing.
 
 To change either value, run the corresponding command.
 

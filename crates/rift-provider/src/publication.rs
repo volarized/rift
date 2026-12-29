@@ -190,6 +190,14 @@ impl ProviderPublication {
         self.revision
     }
 
+    /// The provider's stored key. A directory can share its text without
+    /// materializing the contribution under the current revision.
+    #[must_use]
+    pub fn symbol_key(&self, symbol: &ProviderSymbolId) -> Option<&ProviderSymbolId> {
+        let contribution = self.template(self.ordinal(symbol)?)?;
+        Some(contribution.key().reference().symbol())
+    }
+
     pub(crate) fn ordinal(&self, symbol: &ProviderSymbolId) -> Option<usize> {
         self.positions.get(symbol)
     }

@@ -2007,7 +2007,7 @@ mod tests {
                 imported,
                 binding,
                 decorator,
-            }) = function.python_overload.as_ref()
+            }) = function.python_overload.as_deref()
             else {
                 panic!("captured overload import and decorator");
             };
@@ -2044,14 +2044,14 @@ mod tests {
                 .find(|symbol| symbol.name == "call")
                 .expect("retained function");
             assert_eq!(
-                function.python_overload,
-                Some(crate::PythonOverload::Unknown)
+                function.python_overload.as_deref(),
+                Some(&crate::PythonOverload::Unknown)
             );
         }
         let document = analyze("def call(): return 1\n");
         assert_eq!(
-            symbol(&document, "call").python_overload,
-            Some(crate::PythonOverload::Ordinary)
+            symbol(&document, "call").python_overload.as_deref(),
+            Some(&crate::PythonOverload::Ordinary)
         );
     }
 

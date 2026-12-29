@@ -588,7 +588,7 @@ fn python_overload_import_and_decorator_ranges_restore_without_inventing_old_fac
         .position(|symbol| symbol.name == "call")
         .expect("captured function");
     assert!(matches!(
-        captured.symbols[position].python_overload,
+        captured.symbols[position].python_overload.as_deref(),
         Some(rift_syntax::PythonOverload::Overload { .. })
     ));
     let restored = SyntaxFacts::from_parts(source, SyntaxLimits::default(), captured.clone())
@@ -608,7 +608,7 @@ fn python_overload_import_and_decorator_ranges_restore_without_inventing_old_fac
             imported,
             binding,
             decorator,
-        }) = &mut symbol.python_overload
+        }) = symbol.python_overload.as_deref_mut()
         else {
             panic!("captured overload");
         };

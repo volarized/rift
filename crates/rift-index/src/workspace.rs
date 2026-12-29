@@ -3594,14 +3594,18 @@ struct LeftOutReads {
     denied_places: OnceLock<Vec<denied_place::DeniedPlace>>,
 }
 
+type Binding = (ProjectPath, usize);
+type DeclarationRows<K> = Vec<(K, Binding)>;
+
 #[derive(Debug, Default)]
 struct SymbolDeclarations {
     /// The files holding a declaration without identity, by language segment and by the
     /// package of the file. A language stays complete for the packages it does not name;
     /// `None` is a file of unknown package and leaves the whole language incomplete.
     incomplete: BTreeMap<String, BTreeMap<Option<String>, BTreeSet<Option<ProjectPath>>>>,
-    canonical: BTreeMap<SymbolAddress, Vec<(ProjectPath, usize)>>,
-    provider: BTreeMap<String, Vec<(ProjectPath, usize)>>,
+    /// Sorted by key, then by definition rank. Most keys have a single binding.
+    canonical: DeclarationRows<SymbolAddress>,
+    provider: DeclarationRows<rift_core::ProviderSymbolId>,
     /// The record each symbol has in the graph of this directory's own files; `None` when
     /// independent records share it.
     objects: BTreeMap<SymbolAddress, Option<usize>>,
@@ -3609,7 +3613,8 @@ struct SymbolDeclarations {
     /// reads the ones of its base from the base's directory, so an edit assembles none of
     /// them again.
     records: Option<RecordObjects>,
-    addresses: BTreeMap<(ProjectPath, usize), SymbolAddress>,
+    /// One slot per declaration, in the file's syntax order.
+    addresses: BTreeMap<ProjectPath, Box<[Option<SymbolAddress>]>>,
     /// The base's directory an overlay reads for every path it does not shadow. The maps
     /// above then hold the overlay's own files alone.
     under: Option<DeclarationsUnder>,
@@ -3679,7 +3684,9 @@ impl SymbolDeclarations {
     /// The established symbol one declaration binds.
     pub(super) fn address(&self, path: &ProjectPath, position: usize) -> Option<&SymbolAddress> {
         self.addresses
-            .get(&(path.clone(), position))
+            .get(path)
+            .and_then(|rows| rows.get(position))
+            .and_then(Option::as_ref)
             .or_else(|| self.address_below(path, position))
     }
 
@@ -7162,16 +7169,25 @@ impl WorkspaceIndex {
     }
 
     /// Ranks the declarations that define a symbol before its implementations.
-    fn order_declarations(&self, bindings: &mut Vec<(ProjectPath, usize)>) {
-        let keys = self.order_keys(bindings, |held| {
-            self.semantics.graph().definition_ranks(held)
-        });
-        let mut ordered = keys
-            .into_iter()
-            .zip(std::mem::take(bindings))
-            .collect::<Vec<_>>();
-        ordered.sort_by_key(|(key, _)| *key);
-        bindings.extend(ordered.into_iter().map(|(_, binding)| binding));
+    fn order_declarations<K: Ord>(&self, rows: &mut [(K, Binding)]) {
+        rows.sort_by(|left, right| left.0.cmp(&right.0));
+        for group in rows.chunk_by_mut(|left, right| left.0 == right.0) {
+            if group.len() == 1 {
+                continue;
+            }
+            let bindings = group
+                .iter()
+                .map(|(_, binding)| binding.clone())
+                .collect::<Vec<_>>();
+            let keys = self.order_keys(&bindings, |held| {
+                self.semantics.graph().definition_ranks(held)
+            });
+            let mut ordered = keys.into_iter().zip(bindings).collect::<Vec<_>>();
+            ordered.sort_by_key(|(key, _)| *key);
+            for (row, (_, binding)) in group.iter_mut().zip(ordered) {
+                row.1 = binding;
+            }
+        }
     }
 
     /// The rank of each of `bindings` among the declarations of its symbol: a declaration
@@ -7322,43 +7338,41 @@ impl WorkspaceIndex {
                     .and_then(|(_, identity)| identity)
             }));
         let records = RecordObjects::of(&self.semantics);
+        let count = self
+            .files
+            .own()
+            .values()
+            .map(|file| file.syntax().symbols().len())
+            .sum();
+        declarations.provider.reserve_exact(count);
+        declarations.canonical.reserve_exact(count);
         for file in self.files.own().values() {
+            let mut addresses = Vec::with_capacity(file.syntax().symbols().len());
             let segment = file.syntax().language().identity_segment();
             for (index, symbol) in file.syntax().symbols().iter().enumerate() {
                 let provider = symbol.provider_address(&segment, file.path().as_str());
-                // Most addresses have one binding. Growing from an empty Vec
-                // would keep four slots for every address in both directories.
                 let identity =
                     self.declaration_identity(&provider, &declarations.objects, &records)?;
+                let key = self.semantics.declaration_key(&provider)?;
                 declarations
                     .provider
-                    .entry(provider)
-                    .or_insert_with(|| Vec::with_capacity(1))
-                    .push((file.path().clone(), index));
+                    .push((key, (file.path().clone(), index)));
+                addresses.push(identity.clone());
                 if let Some(identity) = identity {
                     declarations
                         .canonical
-                        .entry(identity)
-                        .or_insert_with(|| Vec::with_capacity(1))
-                        .push((file.path().clone(), index));
+                        .push((identity, (file.path().clone(), index)));
                 }
             }
-        }
-        for bindings in declarations
-            .canonical
-            .values_mut()
-            .chain(declarations.provider.values_mut())
-            .filter(|bindings| bindings.len() > 1)
-        {
-            self.order_declarations(bindings);
-        }
-        for (identity, bindings) in &declarations.canonical {
-            for binding in bindings {
+            if !addresses.is_empty() {
                 declarations
                     .addresses
-                    .insert(binding.clone(), identity.clone());
+                    .insert(file.path().clone(), addresses.into_boxed_slice());
             }
         }
+        declarations.canonical.shrink_to_fit();
+        self.order_declarations(&mut declarations.canonical);
+        self.order_declarations(&mut declarations.provider);
         declarations.records = Some(records);
         self.lay_declarations_over_base(&mut declarations)?;
         Ok(declarations)
@@ -10997,6 +11011,12 @@ pub(crate) fn included_text_file(
 /// fails its own operation outright (a single-file read) or is instead treated as an
 /// omission (a whole-workspace build or capture).
 fn source_utf8(bytes: Vec<u8>, context_path: &Path) -> Result<String, RiftError> {
+    // A read grows its buffer geometrically. Keep only the bytes the file used.
+    let bytes = if bytes.capacity() == bytes.len() {
+        bytes
+    } else {
+        bytes.as_slice().to_vec()
+    };
     String::from_utf8(bytes).map_err(|error| {
         errors::index::workspace_invalid_source()
             .path(context_path)
@@ -11724,6 +11744,16 @@ mod tests {
             .discover(&visibility, &|| false)
             .expect("selected paths");
         (directory, preparation, total)
+    }
+
+    #[test]
+    fn captured_source_keeps_just_its_utf8_bytes() {
+        let bytes = b"a short line";
+        let mut buffer = Vec::with_capacity(4096);
+        buffer.extend_from_slice(bytes);
+        let source = super::source_utf8(buffer, std::path::Path::new("lib.rs")).expect("text");
+        assert_eq!(source.as_bytes(), bytes);
+        assert_eq!(source.capacity(), source.len());
     }
 
     #[test]
@@ -19483,14 +19513,11 @@ mod tests {
                 }
             }
         }
-        assert_eq!(
-            held,
-            declarations.canonical.values().map(Vec::len).sum::<usize>()
-        );
+        assert_eq!(held, declarations.canonical.len());
         assert!(
             declarations
                 .canonical
-                .values()
+                .chunk_by(|a, b| a.0 == b.0)
                 .any(|bindings| bindings.len() == 3),
             "three declarations of open share one record assembly"
         );

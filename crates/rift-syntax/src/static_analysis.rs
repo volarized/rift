@@ -1142,6 +1142,25 @@ pub struct PythonClassCheck {
 }
 
 impl StaticFacts {
+    /// Keep just the occupied rows of the large syntax tables.
+    pub(crate) fn fit_rows(&mut self) {
+        use crate::document::fit_rows;
+        let parts = &mut self.0;
+        fit_rows(&mut parts.references);
+        fit_rows(&mut parts.members);
+        fit_rows(&mut parts.calls);
+        fit_rows(&mut parts.bindings);
+        fit_rows(&mut parts.rust_uses);
+        fit_rows(&mut parts.rust_value_reads);
+        fit_rows(&mut parts.rust_local_values);
+        fit_rows(&mut parts.rust_field_sites);
+        fit_rows(&mut parts.parameters);
+        fit_rows(&mut parts.assignments);
+        fit_rows(&mut parts.declared_types);
+        fit_rows(&mut parts.function_scopes);
+        fit_rows(&mut parts.object_members);
+    }
+
     /// Whether captured ECMAScript syntax requires module interpretation without an explicit mode.
     #[must_use]
     pub fn has_javascript_module_syntax(&self) -> bool {

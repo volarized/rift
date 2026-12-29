@@ -279,8 +279,7 @@ impl ContributionOrigin {
 /// Portable facts one provider supplies for one symbol.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PortableSymbolFacts {
-    language: Language,
-    kind: ExactKind,
+    class: Arc<SymbolClass>,
     container: Option<ContributionReference>,
     material: Arc<PortableMaterial>,
     signatures: Arc<[Signature]>,
@@ -291,11 +290,19 @@ pub struct PortableSymbolFacts {
 /// Portable values retained unchanged when an admitted declaration enters a new revision.
 #[derive(Debug, Clone, PartialEq)]
 struct PortableMaterial {
-    name: String,
-    qualified_name: String,
+    name: Box<str>,
+    // A top-level declaration often spells the same name twice.
+    qualified_name: Option<Box<str>>,
+    visibility: Option<Box<str>>,
+}
+
+/// Declarations of the same kind often have all these facts in common.
+#[derive(Debug, Clone, PartialEq)]
+struct SymbolClass {
+    language: Language,
+    kind: ExactKind,
     kinds: Vec<SymbolKind>,
     modifiers: Vec<String>,
-    visibility: Option<String>,
     types: Vec<TypeBinding>,
 }
 
@@ -308,17 +315,21 @@ impl PortableSymbolFacts {
         qualified_name: impl Into<String>,
         kind: ExactKind,
     ) -> Self {
+        let name = name.into();
+        let qualified_name = qualified_name.into();
         Self {
-            language,
-            kind,
-            container: None,
-            material: Arc::new(PortableMaterial {
-                name: name.into(),
-                qualified_name: qualified_name.into(),
+            class: Arc::new(SymbolClass {
+                language,
+                kind,
                 kinds: Vec::new(),
                 modifiers: Vec::new(),
-                visibility: None,
                 types: Vec::new(),
+            }),
+            container: None,
+            material: Arc::new(PortableMaterial {
+                qualified_name: (qualified_name != name).then(|| qualified_name.into_boxed_str()),
+                name: name.into_boxed_str(),
+                visibility: None,
             }),
             signatures: Arc::from([]),
             documentation: Arc::from([]),
@@ -326,10 +337,18 @@ impl PortableSymbolFacts {
         }
     }
 
+    /// Reuses the language, kind and type facts of another declaration when
+    /// they all agree. A later change to either declaration keeps the other intact.
+    pub fn share_class_with(&mut self, other: &Self) {
+        if self.class == other.class {
+            self.class = Arc::clone(&other.class);
+        }
+    }
+
     /// Sets portable kinds.
     #[must_use]
     pub fn kinds(mut self, kinds: Vec<SymbolKind>) -> Self {
-        Arc::make_mut(&mut self.material).kinds = kinds;
+        Arc::make_mut(&mut self.class).kinds = kinds;
         self
     }
 
@@ -343,14 +362,14 @@ impl PortableSymbolFacts {
     /// Sets language modifiers.
     #[must_use]
     pub fn modifiers(mut self, modifiers: Vec<String>) -> Self {
-        Arc::make_mut(&mut self.material).modifiers = modifiers;
+        Arc::make_mut(&mut self.class).modifiers = modifiers;
         self
     }
 
     /// Sets authored visibility spelling.
     #[must_use]
     pub fn visibility(mut self, visibility: impl Into<String>) -> Self {
-        Arc::make_mut(&mut self.material).visibility = Some(visibility.into());
+        Arc::make_mut(&mut self.material).visibility = Some(visibility.into().into_boxed_str());
         self
     }
 
@@ -371,7 +390,7 @@ impl PortableSymbolFacts {
     /// Sets type facts.
     #[must_use]
     pub fn types(mut self, types: Vec<TypeBinding>) -> Self {
-        Arc::make_mut(&mut self.material).types = types;
+        Arc::make_mut(&mut self.class).types = types;
         self
     }
 
@@ -398,8 +417,8 @@ impl PortableSymbolFacts {
 
     /// Returns language.
     #[must_use]
-    pub const fn language(&self) -> &Language {
-        &self.language
+    pub fn language(&self) -> &Language {
+        &self.class.language
     }
 
     /// Returns short name.
@@ -411,19 +430,22 @@ impl PortableSymbolFacts {
     /// Returns provider-qualified name.
     #[must_use]
     pub fn qualified_name(&self) -> &str {
-        &self.material.qualified_name
+        self.material
+            .qualified_name
+            .as_deref()
+            .unwrap_or(&self.material.name)
     }
 
     /// Returns exact provider kind.
     #[must_use]
-    pub const fn kind(&self) -> &ExactKind {
-        &self.kind
+    pub fn kind(&self) -> &ExactKind {
+        &self.class.kind
     }
 
     /// Returns portable kinds.
     #[must_use]
     pub fn symbol_kinds(&self) -> &[SymbolKind] {
-        &self.material.kinds
+        &self.class.kinds
     }
 
     /// Returns containing symbol reference.
@@ -435,7 +457,7 @@ impl PortableSymbolFacts {
     /// Returns language modifiers.
     #[must_use]
     pub fn modifier_words(&self) -> &[String] {
-        &self.material.modifiers
+        &self.class.modifiers
     }
 
     /// Returns authored visibility spelling.
@@ -447,7 +469,7 @@ impl PortableSymbolFacts {
     /// Returns type facts.
     #[must_use]
     pub fn type_bindings(&self) -> &[TypeBinding] {
-        &self.material.types
+        &self.class.types
     }
 
     /// Returns callable signatures.
@@ -664,11 +686,26 @@ struct ContributionMaterial {
     source: Option<DeclarationBinding>,
     identity_anchor: Option<SymbolAddress>,
     candidate_binding: Option<Arc<rift_protocol::symbol_read::SymbolBinding>>,
+    additional: Option<Box<AdditionalFacts>>,
+}
+
+// A syntax declaration normally carries none of these. Keep their buffers
+// together only for providers that supply them.
+#[derive(Debug, Default)]
+struct AdditionalFacts {
     equivalence: Vec<EquivalenceEvidence>,
     references: Vec<SemanticReference>,
     edges: Vec<ContributionEdge>,
     namespaced: Extensions,
     namespaced_material_bytes: usize,
+}
+
+impl ContributionMaterial {
+    fn additional(&self) -> &AdditionalFacts {
+        static EMPTY: std::sync::LazyLock<AdditionalFacts> =
+            std::sync::LazyLock::new(AdditionalFacts::default);
+        self.additional.as_deref().unwrap_or(&EMPTY)
+    }
 }
 
 impl PartialEq for ContributionMaterial {
@@ -678,10 +715,10 @@ impl PartialEq for ContributionMaterial {
             && self.source == other.source
             && self.identity_anchor == other.identity_anchor
             && self.candidate_binding == other.candidate_binding
-            && self.equivalence == other.equivalence
-            && self.references == other.references
-            && self.edges == other.edges
-            && self.namespaced == other.namespaced
+            && self.additional().equivalence == other.additional().equivalence
+            && self.additional().references == other.additional().references
+            && self.additional().edges == other.additional().edges
+            && self.additional().namespaced == other.additional().namespaced
     }
 }
 
@@ -689,7 +726,7 @@ impl Contribution {
     /// Material retained by validated provider-specific facts, including clones.
     #[must_use]
     pub fn namespaced_material_bytes(&self) -> usize {
-        self.material.namespaced_material_bytes
+        self.material.additional().namespaced_material_bytes
     }
 
     /// Starts one Contribution builder with portable facts.
@@ -785,25 +822,25 @@ impl Contribution {
     /// Returns association evidence.
     #[must_use]
     pub fn equivalence(&self) -> &[EquivalenceEvidence] {
-        &self.material.equivalence
+        &self.material.additional().equivalence
     }
 
     /// Returns semantic references.
     #[must_use]
     pub fn references(&self) -> &[SemanticReference] {
-        &self.material.references
+        &self.material.additional().references
     }
 
     /// Returns declared edges.
     #[must_use]
     pub fn edges(&self) -> &[ContributionEdge] {
-        &self.material.edges
+        &self.material.additional().edges
     }
 
     /// Returns provider-specific facts.
     #[must_use]
     pub fn namespaced(&self) -> &Extensions {
-        &self.material.namespaced
+        &self.material.additional().namespaced
     }
 }
 
@@ -831,11 +868,7 @@ impl ContributionBuilder {
                 source: None,
                 identity_anchor: None,
                 candidate_binding: None,
-                equivalence: Vec::new(),
-                references: Vec::new(),
-                edges: Vec::new(),
-                namespaced: Extensions(std::collections::BTreeMap::new()),
-                namespaced_material_bytes: 0,
+                additional: None,
             },
         }
     }
@@ -864,28 +897,28 @@ impl ContributionBuilder {
     /// Sets association evidence.
     #[must_use]
     pub fn equivalence(mut self, evidence: Vec<EquivalenceEvidence>) -> Self {
-        self.material.equivalence = evidence;
+        self.material.additional.get_or_insert_default().equivalence = evidence;
         self
     }
 
     /// Sets semantic references.
     #[must_use]
     pub fn references(mut self, references: Vec<SemanticReference>) -> Self {
-        self.material.references = references;
+        self.material.additional.get_or_insert_default().references = references;
         self
     }
 
     /// Sets declared edges.
     #[must_use]
     pub fn edges(mut self, edges: Vec<ContributionEdge>) -> Self {
-        self.material.edges = edges;
+        self.material.additional.get_or_insert_default().edges = edges;
         self
     }
 
     /// Sets provider-specific facts.
     #[must_use]
     pub fn namespaced(mut self, namespaced: Extensions) -> Self {
-        self.material.namespaced = namespaced;
+        self.material.additional.get_or_insert_default().namespaced = namespaced;
         self
     }
 
@@ -896,8 +929,10 @@ impl ContributionBuilder {
     /// Returns [`RiftError`] for invalid facts, bounds, origin, or identity evidence.
     pub fn build(mut self) -> Result<Contribution, RiftError> {
         validate_contribution(&self.material)?;
-        self.material.namespaced_material_bytes =
-            retained_extensions::compact(&mut self.material.namespaced);
+        if let Some(additional) = &mut self.material.additional {
+            additional.namespaced_material_bytes =
+                retained_extensions::compact(&mut additional.namespaced);
+        }
         Ok(Contribution {
             key: self.key,
             applicability: self.applicability,
@@ -1076,37 +1111,36 @@ fn validate_contribution(contribution: &ContributionMaterial) -> Result<(), Rift
     }
     validate_source_and_origin(contribution)?;
     validate_evidence(contribution)?;
-    if contribution.references.len() > CONTRIBUTION_FACTS_MAX
-        || contribution.edges.len() > CONTRIBUTION_FACTS_MAX
+    if contribution.additional().references.len() > CONTRIBUTION_FACTS_MAX
+        || contribution.additional().edges.len() > CONTRIBUTION_FACTS_MAX
     {
         return errors::core::contribution_too_many_facts()
             .field("references")
             .fail();
     }
-    validate_namespaced(&contribution.namespaced)
+    validate_namespaced(&contribution.additional().namespaced)
 }
 
 fn validate_portable_facts(facts: &PortableSymbolFacts) -> Result<(), RiftError> {
-    if !is_portable_name(&facts.material.name) || !is_portable_name(&facts.material.qualified_name)
-    {
+    if !is_portable_name(facts.name()) || !is_portable_name(facts.qualified_name()) {
         return errors::core::contribution_invalid_name()
             .field("facts.name")
             .fail();
     }
-    if !valid_language(&facts.language) {
+    if !valid_language(facts.language()) {
         return errors::core::contribution_invalid_language()
             .field("facts.language")
             .fail();
     }
-    if !facts.kind.is_valid() {
+    if !facts.kind().is_valid() {
         return errors::core::contribution_invalid_kind()
             .field("facts.kind")
             .fail();
     }
     let counts = [
-        facts.material.kinds.len(),
-        facts.material.modifiers.len(),
-        facts.material.types.len(),
+        facts.class.kinds.len(),
+        facts.class.modifiers.len(),
+        facts.class.types.len(),
         facts.signatures.len(),
         facts.documentation.len(),
     ];
@@ -1118,8 +1152,8 @@ fn validate_portable_facts(facts: &PortableSymbolFacts) -> Result<(), RiftError>
             .field("facts")
             .fail();
     }
-    let unique: BTreeSet<_> = facts.material.kinds.iter().copied().collect();
-    if unique.len() != facts.material.kinds.len() {
+    let unique: BTreeSet<_> = facts.class.kinds.iter().copied().collect();
+    if unique.len() != facts.class.kinds.len() {
         return errors::core::contribution_duplicate_fact()
             .field("facts.kinds")
             .fail();
@@ -1149,7 +1183,7 @@ fn validate_source_and_origin(contribution: &ContributionMaterial) -> Result<(),
 }
 
 fn validate_evidence(contribution: &ContributionMaterial) -> Result<(), RiftError> {
-    if contribution.equivalence.len() > CONTRIBUTION_EVIDENCE_MAX {
+    if contribution.additional().equivalence.len() > CONTRIBUTION_EVIDENCE_MAX {
         return errors::core::contribution_too_much_evidence()
             .field("equivalence")
             .fail();

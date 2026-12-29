@@ -151,7 +151,7 @@ pub struct SyntaxSymbol {
     /// Captured Rust module path state. Missing state remains unknown when facts are restored.
     pub module_path: Option<RustModulePath>,
     /// Captured Python overload state; absent for older or other language facts.
-    pub python_overload: Option<PythonOverload>,
+    pub python_overload: Option<Box<PythonOverload>>,
     /// Whether a Rust impl self type has a structural, rather than path, syntax.
     pub rust_structural_impl: bool,
     /// Whether an ECMAScript declaration stands in an ambient file, module or namespace body
@@ -800,6 +800,16 @@ impl PartialEq for SyntaxDocument {
     }
 }
 
+/// Move the rows out of the growable buffer. Shrinking it in place can keep
+/// the pages for the spare slots for the lifetime of the index.
+pub(crate) fn fit_rows<T>(rows: &mut Vec<T>) {
+    if rows.capacity() > rows.len() {
+        let mut held = Vec::with_capacity(rows.len());
+        held.append(rows);
+        *rows = held;
+    }
+}
+
 /// Numbers the declarations of every qualified name from 0, in source order.
 ///
 /// Several declarations spelling one qualified name are one logical symbol; the ordinal
@@ -832,7 +842,9 @@ fn leave_out_refused_names(symbols: &mut Vec<SyntaxSymbol>) -> (Vec<SyntaxSymbol
     let retained = |name: &str| symbol_name_is_retained(name, usize::MAX);
     let mut left_out = Vec::new();
     let mut count = 0;
-    for symbol in std::mem::take(symbols) {
+    let extracted = std::mem::take(symbols);
+    symbols.reserve_exact(extracted.len());
+    for symbol in extracted {
         if is_portable_name(&symbol.name) && is_portable_name(&symbol.qualified_name) {
             symbols.push(symbol);
             continue;
@@ -1007,6 +1019,7 @@ impl SyntaxDocument {
         {
             let facts = Arc::make_mut(&mut self.facts);
             facts.symbols.retain(|symbol| !symbol.is_package_binding());
+            fit_rows(&mut facts.symbols);
             facts.invalid_declarations.narrow(&facts.symbols);
         }
         self
@@ -1215,7 +1228,13 @@ impl SyntaxDocument {
     #[must_use]
     pub fn into_facts(mut self) -> Arc<SyntaxFacts> {
         if self.facts.syntax_elements.is_some() {
-            Arc::make_mut(&mut self.facts).syntax_elements = None;
+            let facts = Arc::make_mut(&mut self.facts);
+            facts.syntax_elements = None;
+            fit_rows(&mut facts.symbols);
+            fit_rows(&mut facts.left_out_symbols);
+            if let Some(static_facts) = &mut facts.static_facts {
+                static_facts.fit_rows();
+            }
         }
         self.facts
     }
@@ -1673,6 +1692,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn optional_overload_evidence_uses_one_word_per_declaration() {
+        let row = symbol("entry", 0);
+        assert_eq!(
+            std::mem::size_of_val(&row.python_overload),
+            std::mem::size_of::<usize>()
+        );
+    }
+
     /// A document whose declarations spell `names` in source order.
     fn document(names: &[&str]) -> SyntaxDocument {
         let symbols = names
@@ -2083,6 +2111,13 @@ mod tests {
     fn test_an_empty_symbol_list_stays_empty() {
         let document = document(&[]);
         assert!(document.symbols().is_empty());
+    }
+
+    #[test]
+    fn published_symbols_keep_only_the_rows_in_use() {
+        let facts = document(&["one", "two", "three", "four", "five"]).into_facts();
+        assert_eq!(facts.symbols.len(), 5);
+        assert_eq!(facts.symbols.capacity(), facts.symbols.len());
     }
 
     #[test]
