@@ -10,82 +10,172 @@ use crate::PackageSource;
 use rift_syntax::{EcmaScriptExtension, ShippedLanguage};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+mod ownership;
+use ownership::RootSelection;
 
 /// The folder npm installs dependencies into.
 const NODE_MODULES: &str = "node_modules";
+const TSCONFIG: &str = "tsconfig.json";
+const TSCONFIG_STEM: &str = "tsconfig";
+const JSCONFIG: &str = "jsconfig.json";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ResolutionModes {
     configs: BTreeMap<String, PackageOptions>,
     packages: BTreeMap<String, Loader>,
+    parsed: BTreeMap<String, Arc<ParsedConfig>>,
+    effective: BTreeMap<String, Option<CompilerOptions>>,
+    selections: BTreeMap<String, RootSelection>,
+    roots: BTreeMap<String, String>,
+    projects: BTreeMap<String, Vec<String>>,
+    dependents: BTreeMap<String, BTreeSet<String>>,
+    #[serde(skip)]
+    identities: BTreeMap<String, Option<rift_core::FileKey>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Config {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "readable_default")]
     compiler_options: CompilerOptions,
+    #[serde(default, deserialize_with = "super::compiler_options::readable")]
     extends: Option<Extends>,
+    #[serde(default, deserialize_with = "super::compiler_options::readable")]
+    files: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "super::compiler_options::readable")]
+    include: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "super::compiler_options::readable")]
+    exclude: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "readable_default")]
+    references: Vec<Reference>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+struct Reference {
+    path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(untagged)]
 enum Extends {
     Path(String),
     Paths(Vec<String>),
 }
 
+/// A configuration is parsed once for its captured identity, even when several roots extend it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct ParsedConfig {
+    config: Option<Config>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CONFIG_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn readable_default<'de, T: serde::de::DeserializeOwned + Default, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    Ok(super::compiler_options::readable(deserializer)?.unwrap_or_default())
+}
+
 impl Config {
-    /// Read captured JSONC and merge inherited compiler options in extends order.
+    fn parse(text: &str) -> Option<Self> {
+        #[cfg(test)]
+        CONFIG_PARSES.set(CONFIG_PARSES.get() + 1);
+        let mut reader = serde_json_lenient::Deserializer::from_str(text);
+        let parsed = match serde_json::Value::deserialize(&mut reader)
+            .and_then(|value| reader.end().map(|()| value))
+        {
+            Ok(value) => value,
+            Err(error) => {
+                rift_tracing::warn!(component = "analysis", %error, "configuration could not be read");
+                return None;
+            }
+        };
+        match serde_json::from_value(parsed) {
+            Ok(config) => Some(config),
+            Err(error) => {
+                rift_tracing::warn!(component = "analysis", %error, "configuration could not be read");
+                None
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn read(
         path: &str,
         sources: &BTreeMap<&str, &str>,
         visiting: &mut BTreeSet<String>,
         memo: &mut BTreeMap<String, Option<CompilerOptions>>,
     ) -> Option<CompilerOptions> {
-        if visiting.len() >= 64 || !visiting.insert(path.to_owned()) {
-            return None;
-        }
-        let result = if let Some(options) = memo.get(path) {
-            options.clone()
-        } else {
-            let options = Self::read_options(path, sources, visiting, memo);
-            memo.insert(path.to_owned(), options.clone());
-            options
-        };
-        visiting.remove(path);
-        result
+        ResolutionModes::default().read_options(path, sources, visiting, memo)
     }
+}
 
+impl ResolutionModes {
     fn read_options(
+        &mut self,
         path: &str,
         sources: &BTreeMap<&str, &str>,
         visiting: &mut BTreeSet<String>,
         memo: &mut BTreeMap<String, Option<CompilerOptions>>,
     ) -> Option<CompilerOptions> {
-        // Read a value first so trailing commas in unselected fields are accepted too.
-        let value: serde_json_lenient::Value =
-            serde_json_lenient::from_str(sources.get(path)?).ok()?;
-        let config: Self = serde_json_lenient::from_value(value).ok()?;
-        let mut options = CompilerOptions::default();
-        let inherited = match config.extends {
-            Some(Extends::Path(path)) => vec![path],
-            Some(Extends::Paths(paths)) => paths,
-            None => Vec::new(),
-        };
-        let directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
-        for base in inherited {
-            let inherited = config_path(directory, &base, sources)
-                .and_then(|base| Self::read(&base, sources, visiting, memo));
-            if let Some(inherited) = inherited {
-                options.merge(inherited);
-            } else {
-                options.has_unread_base = true;
-                options.can_ask_for_node = true;
-            }
+        if let Some(options) = memo.get(path) {
+            return options.clone();
         }
-        options.merge(config.compiler_options.written_in(directory));
-        Some(options)
+        if visiting.len() >= 64 || !visiting.insert(path.to_owned()) {
+            return None;
+        }
+        let parsed = self.parsed.entry(path.to_owned()).or_insert_with(|| {
+            Arc::new(ParsedConfig {
+                config: sources.get(path).and_then(|text| Config::parse(text)),
+            })
+        });
+        let parsed = Arc::clone(parsed);
+        let result = parsed.config.as_ref().map(|config| {
+            let mut options = CompilerOptions::default();
+            let mut selection = RootSelection::default();
+            let inherited: &[String] = match &config.extends {
+                Some(Extends::Path(path)) => std::slice::from_ref(path),
+                Some(Extends::Paths(paths)) => paths,
+                None => &[],
+            };
+            let directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
+            let mut probes = BTreeSet::new();
+            for base in inherited {
+                let base = config_path(directory, base, sources, &mut probes);
+                let inherited = base.and_then(|base| {
+                    probes.insert(base.clone());
+                    let options = self.read_options(&base, sources, visiting, memo);
+                    if let Some(inherited) = self.selections.get(&base) {
+                        selection.merge(inherited.clone());
+                    }
+                    options
+                });
+                if let Some(inherited) = inherited {
+                    options.merge(inherited);
+                } else {
+                    options.has_unread_base = true;
+                    options.can_ask_for_node = true;
+                }
+            }
+            for probe in probes {
+                self.dependents
+                    .entry(probe)
+                    .or_default()
+                    .insert(path.to_owned());
+            }
+            selection.merge(RootSelection::written_in(config, directory));
+            self.selections.insert(path.to_owned(), selection);
+            options.merge(config.compiler_options.clone().written_in(directory));
+            options
+        });
+        visiting.remove(path);
+        memo.insert(path.to_owned(), result.clone());
+        result
     }
 }
 
@@ -95,11 +185,17 @@ struct ConfigPackage {
     exports: Option<Exports>,
 }
 
-fn config_file(sources: &BTreeMap<&str, &str>, path: String) -> Option<String> {
+fn config_file(
+    sources: &BTreeMap<&str, &str>,
+    path: String,
+    probes: &mut BTreeSet<String>,
+) -> Option<String> {
+    probes.insert(path.clone());
     if sources.contains_key(path.as_str()) {
         Some(path)
     } else if !path.ends_with(EcmaScriptExtension::Json.as_str()) {
         let path = format!("{path}{}", EcmaScriptExtension::Json.as_str());
+        probes.insert(path.clone());
         sources.contains_key(path.as_str()).then_some(path)
     } else {
         None
@@ -114,9 +210,37 @@ fn expanded_target(target: &str, capture: Option<&str>) -> Option<String> {
     )
 }
 
-fn config_path(directory: &str, base: &str, sources: &BTreeMap<&str, &str>) -> Option<String> {
+fn configuration_export(exports: &Exports, rest: &str) -> Option<String> {
+    let subpath = if rest.is_empty() {
+        ".".to_owned()
+    } else {
+        format!("./{rest}")
+    };
+    let (target, capture) = match exports {
+        Exports::Direct(path) if rest.is_empty() => Some((path.as_str(), None)),
+        Exports::Subpaths(_) => exports
+            .subpath_claim(&subpath)
+            .and_then(|(target, capture)| {
+                target
+                    .selected_target(
+                        false,
+                        consumer_conditions(ShippedLanguage::TypeScript, Loader::CommonJs),
+                    )
+                    .map(|path| (path, capture))
+            }),
+        Exports::Direct(_) => None,
+    }?;
+    expanded_target(target, capture)
+}
+
+fn config_path(
+    directory: &str,
+    base: &str,
+    sources: &BTreeMap<&str, &str>,
+    probes: &mut BTreeSet<String>,
+) -> Option<String> {
     if base.starts_with("./") || base.starts_with("../") {
-        return config_file(sources, folder_path(directory, base)?);
+        return config_file(sources, folder_path(directory, base)?, probes);
     }
     // getExtendsConfigPath uses nodeNextJsonConfigResolver: JSON with require/node conditions.
     let split = if base.starts_with('@') {
@@ -132,6 +256,7 @@ fn config_path(directory: &str, base: &str, sources: &BTreeMap<&str, &str>) -> O
     let mut directory = Some(directory);
     while let Some(folder) = directory {
         let package = folder_path(folder, &format!("{NODE_MODULES}/{name}"))?;
+        probes.insert(format!("{package}/{PACKAGE_MANIFEST}"));
         let manifest = sources
             .get(format!("{package}/{PACKAGE_MANIFEST}").as_str())
             .and_then(|text| serde_json::from_str::<ConfigPackage>(text).ok());
@@ -139,38 +264,15 @@ fn config_path(directory: &str, base: &str, sources: &BTreeMap<&str, &str>) -> O
             .as_ref()
             .and_then(|manifest| manifest.exports.as_ref())
         {
-            let subpath = if rest.is_empty() {
-                ".".to_owned()
-            } else {
-                format!("./{rest}")
-            };
-            let exported = match exports {
-                Exports::Direct(path) if rest.is_empty() => Some((path.as_str(), None)),
-                Exports::Subpaths(_) => {
-                    exports
-                        .subpath_claim(&subpath)
-                        .and_then(|(target, capture)| {
-                            target
-                                .selected_target(
-                                    false,
-                                    consumer_conditions(
-                                        rift_syntax::ShippedLanguage::TypeScript,
-                                        Loader::CommonJs,
-                                    ),
-                                )
-                                .map(|path| (path, capture))
-                        })
-                }
-                Exports::Direct(_) => None,
-            };
-            if let Some((target, capture)) = exported
-                && let Some(target) = expanded_target(target, capture)
+            let exported = configuration_export(exports, rest);
+            if let Some(target) = exported
                 && target
                     .strip_prefix("./")
                     .is_some_and(export_subpath_is_valid)
                 && target.ends_with(EcmaScriptExtension::Json.as_str())
             {
                 let path = folder_path(&package, &target)?;
+                probes.insert(path.clone());
                 if path.starts_with(&format!("{package}/")) && sources.contains_key(path.as_str()) {
                     return Some(path);
                 }
@@ -181,9 +283,10 @@ fn config_path(directory: &str, base: &str, sources: &BTreeMap<&str, &str>) -> O
             } else {
                 format!("{package}/{rest}")
             };
-            if let Some(path) = config_file(sources, candidate.clone()) {
+            if let Some(path) = config_file(sources, candidate.clone(), probes) {
                 return Some(path);
             }
+            probes.insert(format!("{candidate}/{PACKAGE_MANIFEST}"));
             let nested = (!rest.is_empty())
                 .then(|| {
                     sources
@@ -198,11 +301,12 @@ fn config_path(directory: &str, base: &str, sources: &BTreeMap<&str, &str>) -> O
                 .and_then(serde_json::Value::as_str)
                 .filter(|path| !path.is_empty());
             if let Some(config) = config
-                && let Some(path) = config_file(sources, folder_path(&candidate, config)?)
+                && let Some(path) = config_file(sources, folder_path(&candidate, config)?, probes)
             {
                 return Some(path);
             }
-            if let Some(path) = config_file(sources, format!("{candidate}/tsconfig")) {
+            if let Some(path) = config_file(sources, format!("{candidate}/{TSCONFIG_STEM}"), probes)
+            {
                 return Some(path);
             }
         }
@@ -259,19 +363,42 @@ fn can_configure(extension: &str) -> bool {
 
 impl ResolutionModes {
     pub(crate) fn captured<'a>(sources: impl Iterator<Item = PackageSource<'a>>) -> Self {
+        Self::updated(sources, None)
+    }
+
+    /// Retains parsed files and inherited options whose captured inputs did not change.
+    pub(crate) fn updated<'a>(
+        sources: impl Iterator<Item = PackageSource<'a>>,
+        previous: Option<&Self>,
+    ) -> Self {
         let sources = configuration_sources(sources);
         let configs = sources
             .iter()
             .map(|source| (source.path().as_str(), source.text()))
             .collect::<BTreeMap<_, _>>();
-        let mut modes = Self::default();
+        let identities = sources
+            .iter()
+            .map(|source| {
+                (
+                    source.path().as_str().to_owned(),
+                    source.identity().cloned(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut modes = previous.cloned().unwrap_or_default();
+        modes.invalidate_inputs(identities);
+        modes.configs.clear();
+        modes.roots.clear();
+        modes.projects.clear();
+        modes.packages.clear();
+        let mut memo = std::mem::take(&mut modes.effective);
         for source in sources {
             let path = source.path().as_str();
             if let Some(directory) = manifest_directory(path) {
                 let module = serde_json::from_str::<NestedManifest>(source.text())
                     .is_ok_and(|manifest| manifest.module_type == Some(ModuleType::Module));
                 modes.packages.insert(directory.to_owned(), loader(module));
-            } else if let Some(directory) = path.strip_suffix("tsconfig.json")
+            } else if let Some(directory) = path.strip_suffix(TSCONFIG).or_else(|| path.strip_suffix(JSCONFIG))
                 && (directory.is_empty() || directory.ends_with('/'))
                 // A dependency's own tsconfig.json does not scope its files: the program's
                 // options apply to every file it loads, as TypeScript's program.ts does.
@@ -279,16 +406,102 @@ impl ResolutionModes {
                     .split('/')
                     .any(|segment| segment == NODE_MODULES)
             {
-                let options =
-                    Config::read(path, &configs, &mut BTreeSet::new(), &mut BTreeMap::new())
-                        .map(CompilerOptions::packages)
-                        .unwrap_or_default();
-                modes
-                    .configs
-                    .insert(directory.trim_end_matches('/').to_owned(), options);
+                let directory = directory.trim_end_matches('/').to_owned();
+                // TypeScript takes tsconfig before jsconfig in the same folder.
+                let root = modes
+                    .roots
+                    .entry(directory)
+                    .or_insert_with(|| path.to_owned());
+                if path.ends_with(&format!("/{TSCONFIG}")) || path == TSCONFIG {
+                    path.clone_into(root);
+                }
             }
         }
+        modes.read_projects(&configs, &mut memo);
+        modes.effective = memo;
         modes
+    }
+
+    fn read_projects(
+        &mut self,
+        configs: &BTreeMap<&str, &str>,
+        memo: &mut BTreeMap<String, Option<CompilerOptions>>,
+    ) {
+        let roots = self.roots.values().cloned().collect::<Vec<_>>();
+        for root in roots {
+            let mut pending = vec![root.clone()];
+            let mut seen = BTreeSet::new();
+            let mut projects = Vec::new();
+            while let Some(path) = pending.pop() {
+                if !seen.insert(path.clone()) {
+                    continue;
+                }
+                if let Some(options) = self.read_options(&path, configs, &mut BTreeSet::new(), memo)
+                {
+                    self.configs.insert(path.clone(), options.packages());
+                }
+                let references = self
+                    .parsed
+                    .get(&path)
+                    .and_then(|parsed| parsed.config.as_ref())
+                    .map(|config| config.references.clone())
+                    .unwrap_or_default();
+                let directory = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+                for reference in references.into_iter().rev() {
+                    let Some(candidate) = folder_path(directory, &reference.path) else {
+                        continue;
+                    };
+                    let target = if configs.contains_key(candidate.as_str()) {
+                        candidate
+                    } else {
+                        format!("{}/{TSCONFIG}", candidate.trim_end_matches('/'))
+                    };
+                    if configs.contains_key(target.as_str()) {
+                        pending.push(target);
+                    }
+                }
+                projects.push(path);
+            }
+            self.projects.insert(root, projects);
+        }
+    }
+
+    fn invalidate_inputs(
+        &mut self,
+        identities: BTreeMap<String, Option<rift_core::FileKey>>,
+    ) -> BTreeSet<String> {
+        let mut dirty = BTreeSet::new();
+        for path in self.identities.keys().chain(identities.keys()) {
+            let held = self.identities.get(path);
+            if held != identities.get(path) || held.is_some_and(Option::is_none) {
+                dirty.insert(path.clone());
+            }
+        }
+        let mut pending = dirty.iter().cloned().collect::<Vec<_>>();
+        while let Some(path) = pending.pop() {
+            if let Some(dependents) = self.dependents.get(&path) {
+                for dependent in dependents {
+                    if dirty.insert(dependent.clone()) {
+                        pending.push(dependent.clone());
+                    }
+                }
+            }
+        }
+        for path in &dirty {
+            if self.identities.get(path) != identities.get(path)
+                || identities.get(path).is_none_or(Option::is_none)
+            {
+                self.parsed.remove(path);
+            }
+            self.effective.remove(path);
+            self.selections.remove(path);
+        }
+        self.dependents.retain(|_, dependents| {
+            dependents.retain(|path| !dirty.contains(path));
+            !dependents.is_empty()
+        });
+        self.identities = identities;
+        dirty
     }
 
     /// Node module modes preserve import calls even in a `CommonJS` source file.
@@ -296,9 +509,56 @@ impl ResolutionModes {
         loader(self.package_lookup(from) == PackageLookup::Node)
     }
 
-    /// The options of the nearest configuration above the file `from`.
+    /// The selected program, or the captured nearest options when no program owns the file.
     pub(crate) fn package_options(&self, from: &str) -> Option<&PackageOptions> {
-        nearest(&self.configs, from)
+        let path = self
+            .owned_configuration(from)
+            .or_else(|| nearest(&self.roots, from).map(String::as_str))?;
+        self.configs.get(path)
+    }
+
+    pub(crate) fn owns(&self, from: &str) -> bool {
+        self.owned_configuration(from).is_some()
+            && self
+                .package_options(from)
+                .is_some_and(|options| options.selectable)
+    }
+
+    fn owned_configuration(&self, from: &str) -> Option<&str> {
+        let root = nearest(&self.roots, from)?;
+        if root.rsplit('/').next() == Some(JSCONFIG) {
+            for end in from
+                .rmatch_indices('/')
+                .map(|(end, _)| end)
+                .chain(std::iter::once(0))
+            {
+                if let Some(parent) = self.roots.get(&from[..end])
+                    && parent.rsplit('/').next() == Some(TSCONFIG)
+                    && let Some(owner) = self.selected_configuration(parent, from)
+                {
+                    return Some(owner);
+                }
+            }
+        }
+        self.selected_configuration(root, from)
+    }
+
+    fn selected_configuration<'a>(&'a self, root: &'a str, from: &str) -> Option<&'a str> {
+        if from.split('/').any(|part| part == NODE_MODULES) {
+            return Some(root);
+        }
+        let projects = self.projects.get(root)?;
+        projects
+            .iter()
+            .skip(1)
+            .chain(projects.first())
+            .find_map(|path| {
+                let directory = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+                self.selections
+                    .get(path)?
+                    .accepts(from, directory)
+                    .then_some(path.as_str())
+            })
     }
 
     pub(crate) fn package_lookup(&self, from: &str) -> PackageLookup {
@@ -309,10 +569,9 @@ impl ResolutionModes {
     /// The loader of an import call and that of a static import in the files of `directory`.
     /// The extension of a file can decide the second in place of the manifest, but only where
     /// the options select Node module modes.
-    pub(crate) fn loaders(&self, directory: &str) -> (Loader, Loader) {
-        let within = format!("{directory}/");
-        match self.dynamic_import_mode(&within) {
-            Loader::Module => (Loader::Module, self.package_loader(&within)),
+    pub(crate) fn loaders(&self, from: &str) -> (Loader, Loader) {
+        match self.dynamic_import_mode(from) {
+            Loader::Module => (Loader::Module, self.mode(from)),
             Loader::CommonJs => (Loader::CommonJs, Loader::CommonJs),
         }
     }
@@ -394,6 +653,103 @@ mod tests {
     }
 
     #[test]
+    fn named_references_select_files_and_inherit_selection_origins() {
+        let files = [
+            (
+                "tsconfig.json",
+                r#"{"files":[],"references":[{"path":"./app.json"},{"path":"./tests.json"}]}"#,
+            ),
+            (
+                "base.json",
+                r#"{"include":["src/**/*.ts"],"exclude":["src/skip/**"]}"#,
+            ),
+            (
+                "app.json",
+                r#"{"extends":"./base.json","compilerOptions":{"moduleResolution":"bundler"}}"#,
+            ),
+            (
+                "tests.json",
+                r#"{"files":["test.ts"],"compilerOptions":{"moduleResolution":"node16"}}"#,
+            ),
+            (
+                "web/jsconfig.json",
+                r#"{"include":["lib"],"compilerOptions":{"moduleResolution":"node10"}}"#,
+            ),
+        ];
+        let paths = files.map(|(path, _)| ProjectPath::new(path).expect("path"));
+        let modes = ResolutionModes::captured(
+            paths
+                .iter()
+                .zip(files)
+                .map(|(path, (_, text))| PackageSource::new(path, text)),
+        );
+        assert_eq!(modes.package_lookup("src/main.ts"), PackageLookup::Bundler);
+        assert_eq!(
+            modes.package_lookup("src/skip/main.ts"),
+            PackageLookup::Unstated
+        );
+        assert_eq!(modes.package_lookup("test.ts"), PackageLookup::Node);
+        assert_eq!(modes.package_lookup("other.ts"), PackageLookup::Unstated);
+        assert_eq!(
+            modes.package_lookup("web/lib/main.js"),
+            PackageLookup::Folders
+        );
+        assert!(!modes.owns("web/main.js"));
+        assert_eq!(modes.package_lookup("web/main.js"), PackageLookup::Folders);
+    }
+
+    #[test]
+    fn configurations_share_parses_and_only_changed_bases_are_parsed_again() {
+        let paths = [
+            "base.json",
+            "left/tsconfig.json",
+            "right/tsconfig.json",
+            "other/tsconfig.json",
+        ]
+        .map(|path| ProjectPath::new(path).expect("path"));
+        let first = [
+            r#"{"compilerOptions":{"moduleResolution":"node16"}}"#,
+            r#"{"extends":"../base.json"}"#,
+            r#"{"extends":"../base.json"}"#,
+            r#"{"compilerOptions":{"moduleResolution":"bundler"}}"#,
+        ];
+        let build = |texts: [&str; 4], previous: Option<&ResolutionModes>| {
+            let keys = texts.map(crate::test_capture::static_key);
+            ResolutionModes::updated(
+                paths
+                    .iter()
+                    .zip(texts)
+                    .zip(&keys)
+                    .map(|((path, text), key)| PackageSource::new(path, text).with_identity(key)),
+                previous,
+            )
+        };
+        super::CONFIG_PARSES.take();
+        let before = build(first, None);
+        assert_eq!(super::CONFIG_PARSES.take(), 4);
+        let same = build(first, Some(&before));
+        assert_eq!(super::CONFIG_PARSES.take(), 0);
+        assert!(std::sync::Arc::ptr_eq(
+            &before.parsed["base.json"],
+            &same.parsed["base.json"]
+        ));
+        let mut texts = first;
+        texts[0] = r#"{"compilerOptions":{"moduleResolution":"bundler"}}"#;
+        let after = build(texts, Some(&before));
+        assert_eq!(super::CONFIG_PARSES.take(), 1);
+        assert_eq!(after.package_lookup("left/main.ts"), PackageLookup::Bundler);
+        assert_eq!(
+            after.package_lookup("right/main.ts"),
+            PackageLookup::Bundler
+        );
+        assert!(std::sync::Arc::ptr_eq(
+            &before.parsed["other/tsconfig.json"],
+            &after.parsed["other/tsconfig.json"]
+        ));
+        assert_eq!(after.configs, build(texts, None).configs);
+    }
+
+    #[test]
     fn compiler_options_1738_decode_modes_case_insensitively() {
         use EcmaScriptModuleOption::{Bundler, Node16, Node18, Node20, NodeNext};
         for (value, expected) in [
@@ -471,7 +827,7 @@ mod tests {
                 "paths":{"@app/*":["lib/*","gen/*"],"@app/deep/*":["deep/*"]}}}"#,
         );
         assert_eq!(own.mapped("tool").paths, ["app/tool"]);
-        // The longest key stands first and the others behind it, as tried paths.
+        // Only the longest matching pattern supplies paths.
         assert_eq!(own.mapped("@app/deep/x").paths[0], "app/deep/x");
         assert_eq!(own.mapped("@app/x").paths[..2], ["app/lib/x", "app/gen/x"]);
 
@@ -747,5 +1103,33 @@ mod tests {
             assert_eq!(modes.mode("main.ts"), expected, "{config}");
             assert_eq!(modes.mode("main.cts"), Loader::CommonJs);
         }
+    }
+    #[test]
+    fn trailing_commas_keep_the_other_compiler_options() {
+        let text = r#"{"compilerOptions":{"module":"nodenext","lib":["ES2022",]}}"#;
+        assert_eq!(packages(text).lookup, PackageLookup::Node);
+    }
+
+    #[test]
+    fn unreadable_fields_keep_the_other_compiler_options() {
+        let text = r#"{"compilerOptions":{"module":"nodenext"},"include":"src"}"#;
+        assert_eq!(packages(text).lookup, PackageLookup::Node);
+    }
+    #[test]
+    fn parent_typescript_configuration_selects_files_below_jsconfig() {
+        let paths = ["tsconfig.json", "web/jsconfig.json"]
+            .map(|path| ProjectPath::new(path).expect("path"));
+        let texts = [
+            r#"{"include":["web/**/*.ts"],"compilerOptions":{"moduleResolution":"node16"}}"#,
+            r#"{"compilerOptions":{"moduleResolution":"bundler"}}"#,
+        ];
+        let modes = ResolutionModes::captured(
+            paths
+                .iter()
+                .zip(texts)
+                .map(|(path, text)| PackageSource::new(path, text)),
+        );
+        assert_eq!(modes.package_lookup("web/main.ts"), PackageLookup::Node);
+        assert_eq!(modes.package_lookup("web/main.js"), PackageLookup::Bundler);
     }
 }

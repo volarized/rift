@@ -54,7 +54,12 @@ fn an_import_pattern_names_a_path_up_to_the_path_bound() {
             }],
         };
         let reader = super::ModuleReader::TypeScript(super::Loader::Module);
-        imports.destination(&format!("#{capture}"), reader, &[], || {})
+        imports.destination(
+            &format!("#{capture}"),
+            reader,
+            super::ConfiguredConditions::Known(&[]),
+            || {},
+        )
     };
     // Twice the capture, a slash and the extension.
     let capture = "a".repeat((PROJECT_PATH_BYTES_MAX - "/.ts".len()) / 2);
@@ -77,7 +82,12 @@ fn a_manifest_states_one_file_for_each_reader() {
             "./out":"../out.js"}}"#,
     );
     let file = |subpath: &str, reader| {
-        let path = routes.exported(subpath, reader, &[], || {})?;
+        let path = routes.exported(
+            subpath,
+            reader,
+            super::ConfiguredConditions::Known(&[]),
+            || {},
+        )?;
         Some(path.as_str().to_owned())
     };
     let node = ModuleReader::Node(Loader::Module);
@@ -129,17 +139,32 @@ fn a_manifest_states_one_file_for_each_reader() {
         );
     }
     let root = PackageRoutes::stated_exports(r#"{"exports":"./index.js"}"#);
-    let path = |subpath: &str| root.exported(subpath, node, &[], || {});
+    let path = |subpath: &str| {
+        root.exported(
+            subpath,
+            node,
+            super::ConfiguredConditions::Known(&[]),
+            || {},
+        )
+    };
     assert_eq!(path("").expect("the entry").as_str(), "index.js");
     assert_eq!(path("index.js"), None);
     assert_eq!(PackageRoutes::stated_exports("{"), PackageRoutes::default());
 
-    // A target that writes a condition the configuration adds is left open.
+    // A custom condition participates in manifest declaration order.
     let adding = |subpath| {
         let reader = ModuleReader::Bundler(Loader::Module);
-        routes.exported(subpath, reader, &["node".to_owned()], || {})
+        routes.exported(
+            subpath,
+            reader,
+            super::ConfiguredConditions::Known(&["node".to_owned()]),
+            || {},
+        )
     };
-    assert_eq!(adding("node"), None);
+    assert_eq!(
+        adding("node").expect("custom node condition").as_str(),
+        "node.js"
+    );
     assert!(adding("part/one").is_some());
 }
 

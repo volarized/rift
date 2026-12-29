@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_syntax::StaticBindingKind;
 
-use super::super::{Loader, ModuleReader, PackageRoutes};
+use super::super::{Loader, PackageRoutes};
 use super::{
     ModulePlacementInput, NestedManifest, PackageFiles, PackageMetadata, ProjectPath, SelectedFile,
     declaration_targets, is_declaration_file, is_foreign, is_script, selected_source_is_valid,
@@ -95,8 +95,12 @@ fn declaration_modules(
         if !imports.exact.contains_key(name) {
             return None;
         }
-        let reader = ModuleReader::TypeScript(Loader::Module);
-        let target = imports.destination(name, reader, &[], || {})?;
+        let target = imports.destination(
+            name,
+            super::super::ModuleReader::TypeScript(Loader::Module),
+            super::super::ConfiguredConditions::Known(&[]),
+            || {},
+        )?;
         if is_declaration_file(target.as_str()) {
             Some(target)
         } else {

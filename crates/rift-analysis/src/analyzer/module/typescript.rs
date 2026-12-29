@@ -1817,93 +1817,74 @@ enum CapturedPackageImports {
     Unresolved(de::IgnoredAny),
 }
 
-/// The path a target gives each [`Loader`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
-struct LoadedPaths {
-    module: Option<String>,
-    common_js: Option<String>,
+/// Custom conditions are usable only when the importing program is known.
+#[derive(Clone, Copy)]
+pub(crate) enum ConfiguredConditions<'a> {
+    Known(&'a [String]),
+    Unknown(&'a [String]),
 }
 
-impl LoadedPaths {
-    fn selected(
-        target: &ExportTarget,
-        types: bool,
-        conditions: impl Fn(Loader) -> &'static [PackageCondition<'static>],
-    ) -> Self {
-        let path = |loader| {
-            let selected = target.selected_target(types, conditions(loader));
-            selected.map(str::to_owned)
-        };
-        Self {
-            module: path(Loader::Module),
-            common_js: path(Loader::CommonJs),
-        }
-    }
-
-    fn of(&self, loader: Loader) -> Option<&str> {
-        match loader {
-            Loader::Module => self.module.as_deref(),
-            Loader::CommonJs => self.common_js.as_deref(),
-        }
-    }
-}
-
-/// What one key of a manifest gives each [`ModuleReader`].
+/// The ordered target of one manifest key, evaluated with the importing program's conditions.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 struct RouteTargets {
-    node: LoadedPaths,
-    typescript: LoadedPaths,
-    bundler: LoadedPaths,
-    /// The conditions the target writes.
+    target: Option<ExportTarget>,
     conditions: BTreeSet<String>,
 }
 
 impl RouteTargets {
-    fn retained_size<T: get_size2::GetSizeTracker>(&self, mut tracker: T) -> (usize, T) {
+    fn retained_size<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
         use get_size2::GetSize as _;
-        let mut bytes = rift_protocol::btree_material_bytes::<String, ()>(self.conditions.len());
-        for paths in [&self.node, &self.typescript, &self.bundler] {
-            for path in [&paths.module, &paths.common_js] {
-                let (path, next) = path.get_heap_size_with_tracker(tracker);
-                bytes = bytes.saturating_add(path);
-                tracker = next;
-            }
-        }
-        for name in &self.conditions {
-            let (name, next) = name.get_heap_size_with_tracker(tracker);
-            bytes = bytes.saturating_add(name);
-            tracker = next;
-        }
-        (bytes, tracker)
+        let (names, tracker) = self.conditions.get_heap_size_with_tracker(tracker);
+        let (target, tracker) = match &self.target {
+            Some(target) => target.retained_size(tracker),
+            None => (0, tracker),
+        };
+        (names.saturating_add(target), tracker)
     }
 
     fn of(target: &ExportTarget) -> Self {
-        let follows_node = |language| move |loader| consumer_conditions(language, loader);
         Self {
-            node: LoadedPaths::selected(target, false, follows_node(ShippedLanguage::JavaScript)),
-            typescript: LoadedPaths::selected(
-                target,
-                true,
-                follows_node(ShippedLanguage::TypeScript),
-            ),
-            bundler: LoadedPaths::selected(target, true, bundler_conditions),
+            target: Some(target.clone()),
             conditions: target.condition_names(),
         }
     }
 
-    /// The path this gives `reader`, whose configuration adds the conditions `added`. A target
-    /// that writes one of these gives none.
-    fn path(&self, reader: ModuleReader, added: &[String]) -> Option<&str> {
-        if added.iter().any(|name| self.conditions.contains(name)) {
-            return None;
-        }
+    fn path(&self, reader: ModuleReader, added: ConfiguredConditions<'_>) -> Option<&str> {
+        let target = self.target.as_ref()?;
+        let added = match added {
+            ConfiguredConditions::Known(names) => names,
+            ConfiguredConditions::Unknown(names) => {
+                if names.iter().any(|name| self.conditions.contains(name)) {
+                    return None;
+                }
+                &[]
+            }
+        };
+        let select = |types, standard: &[PackageCondition<'_>]| {
+            let selected = standard
+                .iter()
+                .copied()
+                .chain(added.iter().map(|name| PackageCondition::parse(name)))
+                .collect::<Vec<_>>();
+            target.selected_file(types, &selected)
+        };
         match reader {
-            ModuleReader::Node(loader) => self.node.of(loader),
-            ModuleReader::TypeScript(loader) => self.typescript.of(loader),
-            ModuleReader::Bundler(loader) => self.bundler.of(loader),
+            ModuleReader::Node(loader) => select(
+                false,
+                consumer_conditions(ShippedLanguage::JavaScript, loader),
+            ),
+            ModuleReader::TypeScript(loader) => select(
+                true,
+                consumer_conditions(ShippedLanguage::TypeScript, loader),
+            ),
+            ModuleReader::Bundler(loader) => select(true, bundler_conditions(loader)),
             ModuleReader::Unstated(loader) => {
-                let path = self.bundler.of(loader)?;
-                (self.typescript.of(loader) == Some(path)).then_some(path)
+                let path = select(true, bundler_conditions(loader))?;
+                (select(
+                    true,
+                    consumer_conditions(ShippedLanguage::TypeScript, loader),
+                ) == Some(path))
+                .then_some(path)
             }
             ModuleReader::Folders => None,
         }
@@ -2048,7 +2029,7 @@ impl PackageRoutes {
         &self,
         specifier: &str,
         reader: ModuleReader,
-        added: &[String],
+        added: ConfiguredConditions<'_>,
         charge: impl FnMut(),
     ) -> Option<ProjectPath> {
         export_subpath_is_valid(specifier.strip_prefix(PRIVATE_IMPORT_PREFIX)?)
@@ -2061,7 +2042,7 @@ impl PackageRoutes {
         &self,
         subpath: &str,
         reader: ModuleReader,
-        added: &[String],
+        added: ConfiguredConditions<'_>,
         charge: impl FnMut(),
     ) -> Option<ProjectPath> {
         if subpath.is_empty() {
@@ -2081,7 +2062,7 @@ impl PackageRoutes {
         &self,
         key: &str,
         reader: ModuleReader,
-        added: &[String],
+        added: ConfiguredConditions<'_>,
         mut charge: impl FnMut(),
     ) -> Option<ProjectPath> {
         charge();
@@ -2352,7 +2333,7 @@ fn bundler_conditions(loader: Loader) -> &'static [PackageCondition<'static>] {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(untagged)]
 enum ExportTarget {
     Direct(String),
@@ -2361,7 +2342,7 @@ enum ExportTarget {
     Unresolved(UnresolvedTarget),
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(from = "Option<Vec<de::IgnoredAny>>")]
 enum UnresolvedTarget {
     /// `null`, which excludes the subpath for the conditions it is written under.
@@ -2377,6 +2358,12 @@ impl From<Option<Vec<de::IgnoredAny>>> for UnresolvedTarget {
             Some(_) => Self::List,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetUse {
+    Identity,
+    File,
 }
 
 /// What one export target gives a consumer.
@@ -2396,6 +2383,45 @@ enum SelectedTarget<'metadata> {
 }
 
 impl ExportTarget {
+    fn retained_size<T: get_size2::GetSizeTracker>(&self, mut tracker: T) -> (usize, T) {
+        use get_size2::GetSize as _;
+        let mut bytes = 0_usize;
+        let mut pending = vec![self];
+        while let Some(target) = pending.pop() {
+            match target {
+                Self::Direct(path) => {
+                    let (size, next) = path.get_heap_size_with_tracker(tracker);
+                    bytes = bytes.saturating_add(size);
+                    tracker = next;
+                }
+                Self::Conditions(conditions) => {
+                    bytes = bytes.saturating_add(
+                        conditions
+                            .0
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<(String, ExportTarget)>()),
+                    );
+                    for (name, target) in &conditions.0 {
+                        let (size, next) = name.get_heap_size_with_tracker(tracker);
+                        bytes = bytes.saturating_add(size);
+                        tracker = next;
+                        pending.push(target);
+                    }
+                }
+                Self::Alternatives(targets) => {
+                    bytes = bytes.saturating_add(
+                        targets
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<ExportTarget>()),
+                    );
+                    pending.extend(targets);
+                }
+                Self::Unresolved(_) => {}
+            }
+        }
+        (bytes, tracker)
+    }
+
     /// The target that holds the module identity for `language`: the one an ECMAScript
     /// module consumer selects in the declared order, else the one a `require` selects.
     fn target(&self, language: ShippedLanguage) -> Option<&str> {
@@ -2404,6 +2430,7 @@ impl ExportTarget {
                 language == ShippedLanguage::TypeScript,
                 consumer_conditions(language, loader),
                 false,
+                TargetUse::Identity,
             ) {
                 SelectedTarget::Path { path, .. } => return Some(path),
                 SelectedTarget::RefusedAlternative => return None,
@@ -2536,7 +2563,12 @@ impl ExportTarget {
         let mut unmatched = true;
         for loader in [Loader::Module, Loader::CommonJs] {
             let conditions = consumer_conditions(language, loader);
-            match self.select(language == ShippedLanguage::TypeScript, conditions, false) {
+            match self.select(
+                language == ShippedLanguage::TypeScript,
+                conditions,
+                false,
+                TargetUse::Identity,
+            ) {
                 SelectedTarget::Unmatched => continue,
                 SelectedTarget::Excluded => {}
                 SelectedTarget::Path { path, .. } if is_file(path) => {}
@@ -2581,12 +2613,19 @@ impl ExportTarget {
     }
 
     fn selected_target(&self, types: bool, selected: &[PackageCondition<'_>]) -> Option<&str> {
-        match self.select(types, selected, false) {
+        match self.select(types, selected, false, TargetUse::Identity) {
             SelectedTarget::Path { path, .. } => Some(path),
             SelectedTarget::Excluded
             | SelectedTarget::Refused
             | SelectedTarget::RefusedAlternative
             | SelectedTarget::Unmatched => None,
+        }
+    }
+
+    fn selected_file(&self, types: bool, selected: &[PackageCondition<'_>]) -> Option<&str> {
+        match self.select(types, selected, false, TargetUse::File) {
+            SelectedTarget::Path { path, .. } => Some(path),
+            _ => None,
         }
     }
 
@@ -2596,13 +2635,14 @@ impl ExportTarget {
         types: bool,
         selected: &[PackageCondition<'_>],
         declared: bool,
+        use_target: TargetUse,
     ) -> SelectedTarget<'_> {
         let conditions = match self {
             Self::Direct(path) => return SelectedTarget::Path { path, declared },
             Self::Unresolved(UnresolvedTarget::Excluded) => return SelectedTarget::Excluded,
             Self::Unresolved(UnresolvedTarget::List) => return SelectedTarget::Refused,
             Self::Alternatives(targets) => {
-                return Self::select_alternative(targets, types, selected, declared);
+                return Self::select_alternative(targets, types, selected, declared, use_target);
             }
             Self::Conditions(conditions) => conditions,
         };
@@ -2627,6 +2667,7 @@ impl ExportTarget {
                 selected,
                 declared
                     || condition == PackageCondition::Standard(EcmaScriptPackageCondition::Types),
+                use_target,
             ) {
                 SelectedTarget::Unmatched => {}
                 found => return found,
@@ -2645,26 +2686,35 @@ impl ExportTarget {
         types: bool,
         selected: &[PackageCondition<'_>],
         declared: bool,
+        use_target: TargetUse,
     ) -> SelectedTarget<'metadata> {
         if targets.is_empty() {
             return SelectedTarget::Excluded;
         }
         for target in targets {
-            match target.select(types, selected, declared) {
+            match target.select(types, selected, declared, use_target) {
                 SelectedTarget::Unmatched => {}
+                SelectedTarget::Excluded if use_target == TargetUse::File => {}
                 SelectedTarget::Refused => return SelectedTarget::RefusedAlternative,
                 SelectedTarget::Path { path, declared } => {
                     let Some(relative) = path.strip_prefix("./") else {
+                        if use_target == TargetUse::File {
+                            continue;
+                        }
                         return SelectedTarget::RefusedAlternative;
                     };
                     if !export_subpath_is_valid(&relative.replace('*', "pattern"))
                         || relative
                             .split('/')
                             .any(|part| part.eq_ignore_ascii_case("node_modules"))
-                        || (types
+                        || (use_target == TargetUse::Identity
+                            && types
                             && (!declared
                                 || !crate::static_resolution::is_declaration_file(relative)))
                     {
+                        if use_target == TargetUse::File {
+                            continue;
+                        }
                         return SelectedTarget::RefusedAlternative;
                     }
                     return SelectedTarget::Path { path, declared };
@@ -2703,6 +2753,7 @@ impl ExportTarget {
 }
 
 /// JSON condition order decides which target applies; retain the order from serde's map reader.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 struct OrderedConditions(Vec<(String, ExportTarget)>);
 
 impl<'de> Deserialize<'de> for OrderedConditions {
@@ -3031,6 +3082,11 @@ fn export_container(symbol: &SyntaxSymbol) -> Option<&str> {
         .container
         .as_deref()
         .filter(|container| *container != EXPORTS_NAME)
+}
+
+/// Whether an ECMAScript specifier is relative to the importing file.
+pub(crate) fn relative_specifier(specifier: &str) -> bool {
+    matches!(specifier, "." | "..") || specifier.starts_with("./") || specifier.starts_with("../")
 }
 
 #[cfg(test)]

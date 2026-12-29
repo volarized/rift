@@ -8,7 +8,7 @@ use std::path::Path;
 use rift_core::ReferenceRole;
 use rift_syntax::{ByteRange, StaticBindingKind};
 
-use super::super::super::{Loader, ModuleReader, ModuleType, binding_name, observations};
+use super::super::super::{Loader, ModuleType, binding_name, observations};
 use super::{
     NestedManifest, PackageFiles, PackageMetadata, PackageRoutes, PackageScopes, ProjectPath,
     SelectedFile, is_foreign, nearest_scope, selected_source_is_valid,
@@ -37,7 +37,12 @@ pub(super) fn modules(
                         .into_iter()
                         .filter(|specifier| imports.exact.contains_key(specifier.as_str()))
                         .filter_map(|specifier| {
-                            imports.destination(&specifier, ModuleReader::Node(loader), &[], || {})
+                            imports.destination(
+                                &specifier,
+                                super::super::super::ModuleReader::Node(loader),
+                                super::super::super::ConfiguredConditions::Known(&[]),
+                                || {},
+                            )
                         }),
                 );
             }

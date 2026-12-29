@@ -21,9 +21,8 @@ use super::lookups::TableGroup;
 use super::reads;
 use crate::analyzer::module::typescript::ModuleReader;
 
-/// One thing a step reads of the package manifests or the compiler options. The first name
-/// of a question about a file is the directory of the file, since every file there gets the
-/// same answer.
+/// One thing a step reads of manifests or compiler options. Compiler questions name the
+/// importing file; manifest scope questions name its directory.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub(in crate::static_resolution) enum PackageQuestion {
     /// The module format the nearest manifest states.

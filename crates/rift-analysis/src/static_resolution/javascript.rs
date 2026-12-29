@@ -23,9 +23,9 @@ use super::replay::{record_file, record_module_form};
 use super::{Binding, File, Index, StaticOccurrence, StaticReplay, StaticResolution, Target, Work};
 use crate::ModulePlacementInput;
 use crate::analyzer::module::typescript::{
-    Loader, Manifest, MappedPaths, ModuleReader, ModuleType, PackageFileField, PackageFileFields,
-    PackageFiles, PackageLookup, PackageOptions, PackageRoutes, ResolutionModes, folder_path,
-    manifest_directory, nested_runtime_candidates,
+    ConfiguredConditions, Loader, Manifest, MappedPaths, ModuleReader, ModuleType,
+    PackageFileField, PackageFileFields, PackageFiles, PackageLookup, PackageOptions,
+    PackageRoutes, ResolutionModes, folder_path, manifest_directory, nested_runtime_candidates,
 };
 
 /// A member site awaiting proof of its receiver's call-result assignment.
@@ -57,6 +57,16 @@ impl ImportKind {
     /// TypeScript preserves import calls as ESM only under Node module resolution modes.
     pub(super) fn is_esm_dynamic(self, modes: &PackageModes<'_>, from: &str) -> bool {
         self == Self::Dynamic && modes.dynamic_import_mode(from) == Loader::Module
+    }
+
+    /// Whether `from` is a `CommonJS` file in which this import names no module. A file that
+    /// is one only by the default of Node loads an ES module with `import()`.
+    pub(super) fn is_refused(self, modes: &PackageModes<'_>, from: &str, work: &mut Work) -> bool {
+        match self {
+            Self::Require => false,
+            Self::Static => modes.mode(from, work) == ModuleMode::CommonJs,
+            Self::Dynamic => !self.is_esm_dynamic(modes, from) && modes.states_commonjs(from, work),
+        }
     }
 
     pub(super) fn loader(self, modes: &PackageModes<'_>, from: &str) -> Loader {
@@ -147,7 +157,7 @@ impl ModuleContext {
     /// Reads every manifest and compiler configuration, and returns the work it took beside
     /// one unit for each file. What the paths of other files decide is left to
     /// [`Self::observe_entries`].
-    fn read(namespace: &ModulePlacementInput<'_>) -> (Self, usize) {
+    fn read(namespace: &ModulePlacementInput<'_>, previous: Option<&Self>) -> (Self, usize) {
         #[cfg(test)]
         MANIFEST_READS.set(MANIFEST_READS.get() + 1);
         let mut work = Work::new();
@@ -185,7 +195,10 @@ impl ModuleContext {
         }
         let context = Self {
             modes,
-            typescript: ResolutionModes::captured(sources().copied()),
+            typescript: ResolutionModes::updated(
+                sources().copied(),
+                previous.map(|held| &held.typescript),
+            ),
             folders,
             imports,
             workspace: packages.linked(),
@@ -240,33 +253,35 @@ impl ModuleContext {
         self.owner == other.owner
     }
 
-    /// The module format the nearest manifest states for the files of `directory`.
-    pub(super) fn format(&self, directory: &str, work: &mut Work) -> Option<ModuleMode> {
-        directories(directory).find_map(|directory| {
+    /// The module format the nearest manifest states for the files of `directory`. Without a
+    /// manifest it is the default of Node, as with one that states no `type`.
+    pub(super) fn format(&self, directory: &str, work: &mut Work) -> ModuleMode {
+        let stated = directories(directory).find_map(|directory| {
             work.charge();
             self.modes.get(directory).copied()
-        })
+        });
+        stated.unwrap_or(ModuleMode::NodeDefault)
     }
 
     /// How TypeScript loads what the files of `directory` name: an import call, a static
     /// import, and a package.
-    pub(super) fn loaders(&self, directory: &str) -> (Loader, Loader, PackageLookup) {
-        let (dynamic, stated) = self.typescript.loaders(directory);
-        let lookup = self.typescript.package_lookup(&format!("{directory}/"));
+    pub(super) fn loaders(&self, from: &str) -> (Loader, Loader, PackageLookup) {
+        let (dynamic, stated) = self.typescript.loaders(from);
+        let lookup = self.typescript.package_lookup(from);
         (dynamic, stated, lookup)
     }
 
-    fn package_options(&self, directory: &str) -> Option<&PackageOptions> {
-        self.typescript.package_options(&format!("{directory}/"))
+    fn package_options(&self, from: &str) -> Option<&PackageOptions> {
+        self.typescript.package_options(from)
     }
 
     /// Who reads the private imports of the root manifest from `directory`. Where a
     /// configuration that is not there can ask for the lookup of Node, they are read so.
-    fn root_reader(&self, directory: &str, reader: ModuleReader) -> ModuleReader {
+    fn root_reader(&self, from: &str, reader: ModuleReader) -> ModuleReader {
         match reader {
             ModuleReader::Unstated(loader) | ModuleReader::Bundler(loader)
                 if self
-                    .package_options(directory)
+                    .package_options(from)
                     .is_some_and(|options| options.can_ask_for_node) =>
             {
                 ModuleReader::TypeScript(loader)
@@ -276,19 +291,28 @@ impl ModuleContext {
     }
 
     /// The conditions the configuration of `directory` adds for `reader`.
-    fn added_conditions(&self, directory: &str, reader: ModuleReader) -> &[String] {
+    fn added_conditions(&self, from: &str, reader: ModuleReader) -> ConfiguredConditions<'_> {
         if !reader.language().is_typescript() {
-            return &[];
+            return ConfiguredConditions::Known(&[]);
         }
-        self.package_options(directory)
-            .map_or(&[], |options| &options.conditions)
+        let names = self
+            .package_options(from)
+            .map_or(&[][..], |options| options.conditions.as_slice());
+        if self.typescript.owns(from) {
+            ConfiguredConditions::Known(names)
+        } else {
+            ConfiguredConditions::Unknown(names)
+        }
     }
 
-    /// The paths the configuration of `directory` has for a specifier before any package.
-    pub(super) fn mapped(&self, directory: &str, specifier: &str) -> MappedPaths {
-        self.package_options(directory)
+    /// The paths the configuration of `from` has for a specifier before any package.
+    pub(super) fn mapped(&self, from: &str, specifier: &str) -> MappedPaths {
+        let mut mapped = self
+            .package_options(from)
             .map(|options| options.mapped(specifier))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        mapped.selectable &= self.typescript.owns(from);
+        mapped
     }
 
     pub(super) fn folder(&self, directory: &str) -> Option<&Folder> {
@@ -312,32 +336,32 @@ impl ModuleContext {
     /// Where a package specifier leads from the files of `directory`.
     pub(super) fn package_place(
         &self,
-        directory: &str,
+        from: &str,
         specifier: &str,
         reader: ModuleReader,
         work: &mut Work,
     ) -> Option<PackagePlace<'_>> {
-        let owner = self.scope(directory, work)?;
-        let added = self.added_conditions(directory, reader);
+        let owner = self.scope(directory_of(from), work)?;
+        let added = self.added_conditions(from, reader);
         self.workspace.place(owner, specifier, reader, added, work)
     }
 
     /// The file a private import names by the manifest of its package scope.
     pub(super) fn import_alias(
         &self,
-        directory: &str,
+        from: &str,
         specifier: &str,
         reader: ModuleReader,
         work: &mut Work,
     ) -> Option<rift_core::ProjectPath> {
-        let scope = self.scope(directory, work)?;
+        let scope = self.scope(directory_of(from), work)?;
         let imports = self.imports.get(scope)?;
         let reader = if scope.is_empty() {
-            self.root_reader(directory, reader)
+            self.root_reader(from, reader)
         } else {
             reader
         };
-        let added = self.added_conditions(directory, reader);
+        let added = self.added_conditions(from, reader);
         let path = imports.destination(specifier, reader, added, || work.charge())?;
         if scope.is_empty() {
             return Some(path);
@@ -446,7 +470,12 @@ impl<'source> PackageModes<'source> {
         let (mut context, manifest_work) = if let Some((context, used)) = held {
             (Arc::clone(context), used)
         } else {
-            let (context, used) = ModuleContext::read(namespace);
+            let (context, used) = ModuleContext::read(
+                namespace,
+                previous
+                    .and_then(StaticReplay::previous_module_context)
+                    .map(Arc::as_ref),
+            );
             (Arc::new(context), used)
         };
         work.used = work.used.saturating_add(manifest_work);
@@ -521,13 +550,12 @@ impl<'source> PackageModes<'source> {
 
     /// The paths TypeScript tries for a specifier of `from` before any package.
     pub(super) fn mapped(&self, from: &str, specifier: &str) -> MappedPaths {
-        let directory = directory_of(from);
-        record_package(|| PackageQuestion::Mapped(directory.into(), specifier.into()));
-        self.context.mapped(directory, specifier)
+        record_package(|| PackageQuestion::Mapped(from.into(), specifier.into()));
+        self.context.mapped(from, specifier)
     }
 
     fn record_loaders(from: &str) {
-        record_package(|| PackageQuestion::Loaders(directory_of(from).into()));
+        record_package(|| PackageQuestion::Loaders(from.into()));
     }
 
     /// What the manifest of a folder names, or `None` for a folder without one.
@@ -548,14 +576,12 @@ impl<'source> PackageModes<'source> {
         if specifier.starts_with(['.', '/', '#']) {
             return None;
         }
-        let directory = directory_of(from);
         record_package(|| PackageQuestion::PackagePlace {
-            directory: directory.into(),
+            directory: from.into(),
             specifier: specifier.into(),
             reader,
         });
-        self.context
-            .package_place(directory, specifier, reader, work)
+        self.context.package_place(from, specifier, reader, work)
     }
 
     /// The imports map of a manifest applies only to the files of its own scope.
@@ -566,14 +592,12 @@ impl<'source> PackageModes<'source> {
         reader: ModuleReader,
         work: &mut Work,
     ) -> Option<rift_core::ProjectPath> {
-        let directory = directory_of(from);
         record_package(|| PackageQuestion::ImportAlias {
-            directory: directory.into(),
+            directory: from.into(),
             specifier: specifier.into(),
             reader,
         });
-        self.context
-            .import_alias(directory, specifier, reader, work)
+        self.context.import_alias(from, specifier, reader, work)
     }
 
     pub(super) fn exact_import(&self, from: &str, specifier: &str, work: &mut Work) -> bool {
@@ -615,7 +639,7 @@ impl<'source> PackageModes<'source> {
         let directory = directory_of(path);
         record_package(|| PackageQuestion::Format(directory.into()));
         match self.context.format(directory, work) {
-            Some(ModuleMode::NodeDefault) => {
+            ModuleMode::NodeDefault => {
                 record_module_form(path);
                 if self.module_syntax.contains(path) {
                     ModuleMode::Esm
@@ -623,9 +647,15 @@ impl<'source> PackageModes<'source> {
                     ModuleMode::CommonJs
                 }
             }
-            Some(mode) => mode,
-            None => ModuleMode::Unknown,
+            mode => mode,
         }
+    }
+
+    /// Whether the extension or the nearest manifest states that the file is `CommonJS`.
+    fn states_commonjs(&self, path: &str, work: &mut Work) -> bool {
+        self.mode(path, work) == ModuleMode::CommonJs
+            && (path.ends_with(EcmaScriptExtension::Cjs.as_str())
+                || self.context.format(directory_of(path), work) != ModuleMode::NodeDefault)
     }
 }
 
@@ -1452,21 +1482,34 @@ impl<'source> Index<'source> {
             StaticBindingKind::JavaScriptTypeImport { module, export }
                 if role == rift_core::ReferenceRole::Type =>
             {
-                let mode = match self.javascript.mode(file.document.path.as_str(), work) {
-                    ModuleMode::CommonJs => ModuleMode::CommonJs,
-                    _ => ModuleMode::Esm,
-                };
-                self.javascript_export(
-                    file,
-                    file.text(module)?,
-                    file.text(export)?,
-                    mode,
-                    role,
-                    work,
-                )
+                self.javascript_documented_import(file, module, export, work)
             }
             _ => None,
         }
+    }
+
+    /// The type `export` that a documentation comment takes from `module`. Only the format of
+    /// the file it reaches decides which exports it has, so a relative path is looked up as
+    /// the file of the comment loads modules, and then as the other format. The conditions of
+    /// a package are those of the file of the comment.
+    fn javascript_documented_import(
+        &self,
+        file: &File<'source>,
+        module: ByteRange,
+        export: ByteRange,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let (module, export) = (file.text(module)?, file.text(export)?);
+        let role = ReferenceRole::Type;
+        let modes = match self.javascript.mode(file.document.path.as_str(), work) {
+            ModuleMode::CommonJs => [ModuleMode::CommonJs, ModuleMode::Esm],
+            _ => [ModuleMode::Esm, ModuleMode::CommonJs],
+        };
+        let tried = if module.starts_with('.') { 2 } else { 1 };
+        modes
+            .into_iter()
+            .take(tried)
+            .find_map(|mode| self.javascript_export(file, module, export, mode, role, work))
     }
 
     fn javascript_require_value(

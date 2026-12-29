@@ -563,6 +563,10 @@ fn declaration_names_length(text: &str) -> usize {
 /// The single named type a written type states: one name, possibly in parentheses, with
 /// `?`, `!` or `=` marks and union members `null` and `undefined`.
 fn named_type(source: &str, written: ByteRange) -> Option<ByteRange> {
+    // The exported name has a type import binding at its place in the comment.
+    if let Some((_, export)) = type_import(source, written) {
+        return Some(export);
+    }
     let text = range_text(source, written)?;
     let mut named = None;
     let mut offset = 0_usize;

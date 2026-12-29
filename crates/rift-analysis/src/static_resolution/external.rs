@@ -81,6 +81,7 @@ const NODE_SCHEME: &str = "node:";
 
 /// Whether Node has a module of its own by this name, which it takes before any package.
 pub(super) fn is_node_module(name: &str) -> bool {
+    let name = name.strip_prefix(NODE_SCHEME).unwrap_or(name);
     names::NODE_BUILTIN_MODULES.binary_search(&name).is_ok()
 }
 const NPM_INSTALL_DIRECTORY: &str = "node_modules";
@@ -1238,6 +1239,11 @@ impl<'source> Index<'source> {
         if !dependency_specifier(specifier) || specifier.ends_with('/') {
             return None;
         }
+        if super::javascript_exports::mapped_file(&self.files, &self.javascript, file, specifier)
+            .is_some()
+        {
+            return None;
+        }
         let occurrence = self
             .javascript_import_target(file, import, tail)
             .and_then(|target| {
@@ -1264,6 +1270,11 @@ impl<'source> Index<'source> {
         (specifier, export): (&str, Option<&str>),
         tail: &[String],
     ) -> Option<ExternalTarget> {
+        if super::javascript_exports::mapped_file(&self.files, &self.javascript, file, specifier)
+            .is_some()
+        {
+            return None;
+        }
         let (owner, module) = self
             .owners
             .javascript(file.document.path.as_str(), specifier)?;

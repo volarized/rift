@@ -10,8 +10,8 @@ use super::Work;
 use super::external::is_node_module;
 use crate::ModulePlacementInput;
 use crate::analyzer::module::typescript::{
-    Manifest, ModuleReader, ModuleType, PACKAGE_MANIFEST, PackageFileField, PackageFileFields,
-    PackageRoutes, folder_path,
+    ConfiguredConditions, Manifest, ModuleReader, ModuleType, PACKAGE_MANIFEST, PackageFileField,
+    PackageFileFields, PackageRoutes, folder_path,
 };
 
 mod ranges;
@@ -386,7 +386,7 @@ impl WorkspacePackages {
         owner: &str,
         specifier: &str,
         reader: ModuleReader,
-        added: &[String],
+        added: ConfiguredConditions<'_>,
         work: &mut Work,
     ) -> Option<PackagePlace<'context>> {
         let (name, subpath) = package_name(specifier)?;

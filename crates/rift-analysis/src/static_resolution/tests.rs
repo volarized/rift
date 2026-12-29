@@ -825,6 +825,7 @@ mod replay_retention;
 mod rust_passes_ahead;
 mod rust_source_shapes;
 mod static_lookup_shapes;
+mod typescript_paths;
 
 #[test]
 fn test_python_property_returns_resolve_instance_members_and_aliases() {
@@ -2185,12 +2186,12 @@ fn javascript_js_modules_follow_the_nearest_explicit_package_mode() {
     assert_eq!(calls(&result, "common/main.js").count(), 1);
     assert_eq!(calls(&result, "esm/main.js").count(), 0);
     let missing = resolution("javascript", &files, &[]);
-    assert!(
-        !missing
-            .occurrences
-            .iter()
-            .any(|edge| edge.role == ReferenceRole::Call)
-    );
+    for importer in ["common/main.js", "esm/main.js"] {
+        assert_eq!(
+            calls(&missing, importer).map(target).collect::<Vec<_>>(),
+            ["rift://symbol/javascript/jobs#start"]
+        );
+    }
 }
 
 #[test]

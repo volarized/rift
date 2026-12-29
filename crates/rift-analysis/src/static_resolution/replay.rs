@@ -4495,6 +4495,10 @@ impl StaticReplay {
         held.filter(|held| Arc::ptr_eq(&held.files, files))
     }
 
+    pub(super) fn previous_module_context(&self) -> Option<&Arc<ModuleContext>> {
+        Some(&self.javascript.as_ref()?.modules)
+    }
+
     /// The ECMAScript context read from `files`, and the work of reading it.
     pub(super) fn module_context(
         &self,
