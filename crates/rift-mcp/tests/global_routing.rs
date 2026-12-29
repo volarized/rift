@@ -165,7 +165,7 @@ async fn request_deadline_bounds_global_capability_discovery() -> TestResult {
     let hold = Some(Hold::Capabilities(RESOLUTION_DELAY));
     let fixture = GlobalFixture::start_holding(SymbolFixture::Valid, hold).await?;
     let configuration = format!(
-        "[server]\ntimeouts.index = \"1s\"\n\n\
+        "[server]\ntimeouts.search = \"1s\"\n\n\
          [global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
          timeouts.request = \"30s\"\ntimeouts.connect = \"100ms\"\n\n{DEMO_PACKAGE}",
         fixture.endpoint
@@ -221,7 +221,7 @@ async fn request_deadline_bounds_the_remote_package_read() -> TestResult {
     let hold = Some(Hold::Read(READ_DELAY));
     let fixture = GlobalFixture::start_holding(SymbolFixture::Valid, hold).await?;
     let configuration = format!(
-        "[server]\ntimeouts.index = \"1s\"\n\n\
+        "[server]\ntimeouts.search = \"1s\"\ntimeouts.edges = \"1s\"\n\n\
          [global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
          timeouts.request = \"30s\"\ntimeouts.connect = \"100ms\"\n\n{DEMO_PACKAGE}",
         fixture.endpoint
@@ -230,19 +230,26 @@ async fn request_deadline_bounds_the_remote_package_read() -> TestResult {
     let mut single = package_edges_request(std::slice::from_ref(&symbol))?;
     single["symbol"] = single["symbol"][0].clone();
     let other = global_api::collected_identity(SymbolFixture::Valid, "helper_beacon");
-    for (tool, args) in [
+    for (tool, args, key) in [
         (
             "search_retrieval",
             json!({"query": "beacon", "target": "symbol", "scope": "all"}),
+            "server.timeouts.search",
         ),
         (
             "search_retrieval",
             json!({"query": "beacon", "scope": "all"}),
+            "server.timeouts.search",
         ),
-        ("edges", single),
-        ("edges", package_edges_request(&[symbol, other])?),
+        ("edges", single, "server.timeouts.edges"),
+        (
+            "edges",
+            package_edges_request(&[symbol, other])?,
+            "server.timeouts.edges",
+        ),
     ] {
-        // Each read must reach its own deadline. A client remembers an earlier timeout.
+        // Each read reaches the endpoint. A client that has already timed out remembers
+        // that failure for `global.failure_ttl` and answers the next request at once.
         let workspace = served_dependent_workspace(Some(&configuration)).await?;
         let (directory, client, server_task) = workspace.served;
         let sent = fixture.requests().await.len();
@@ -256,10 +263,8 @@ async fn request_deadline_bounds_the_remote_package_read() -> TestResult {
             failure.text
         );
         assert!(failure.text.contains(UNFINISHED), "{}", failure.text);
-        assert!(
-            fixture.requests().await.len() > sent,
-            "{tool} must ask the API"
-        );
+        assert!(failure.text.contains(key), "{}", failure.text);
+        assert!(fixture.requests().await.len() > sent);
         drop(directory);
         client.cancel().await?;
         server_task.await?;
@@ -282,7 +287,7 @@ async fn a_held_global_answer_is_waited_for_once() -> TestResult {
     ] {
         let fixture = GlobalFixture::start_holding(SymbolFixture::Valid, Some(hold)).await?;
         let configuration = format!(
-            "[server]\ntimeouts.index = \"4s\"\n\n\
+            "[server]\ntimeouts.search = \"4s\"\ntimeouts.edges = \"4s\"\n\n\
              [global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
              timeouts.request = \"30s\"\ntimeouts.connect = \"100ms\"\nfailure_ttl = \"1h\"\n\n\
              {DEMO_PACKAGE}",
@@ -344,7 +349,7 @@ async fn a_graph_query_waits_for_a_held_global_answer_once() -> TestResult {
     ] {
         let fixture = GlobalFixture::start_holding(SymbolFixture::Valid, Some(hold)).await?;
         let configuration = format!(
-            "[server]\ntimeouts.index = \"4s\"\n\n\
+            "[server]\ntimeouts.search = \"4s\"\n\n\
              [global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
              timeouts.request = \"30s\"\ntimeouts.connect = \"100ms\"\nfailure_ttl = \"1h\"\n\n\
              {DEMO_PACKAGE}",
@@ -384,7 +389,7 @@ async fn a_graph_query_waits_for_a_held_global_answer_once() -> TestResult {
 /// request deadline [`CALLEE_WALK_BUDGET`] sets, however slow the machine running the test.
 const CALLEE_HOLD: Duration = Duration::from_secs(60);
 
-/// The `server.timeouts.index` an outgoing walk against a held global answer runs
+/// The `server.timeouts.search` an outgoing walk against a held global answer runs
 /// under: the scripted engine's walk fits in the nine tenths of it the walk may spend,
 /// and the held answer outlasts all of it.
 const CALLEE_WALK_BUDGET: &str = "5s";
@@ -443,7 +448,7 @@ async fn outgoing_walk_past_a_held_global_answer(hold: Hold) -> TestResult {
     })
     .await?;
     let configuration = format!(
-        "[server]\ntimeouts.index = \"{CALLEE_WALK_BUDGET}\"\n\n\
+        "[server]\ntimeouts.search = \"{CALLEE_WALK_BUDGET}\"\n\n\
          [global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
          timeouts.request = \"30s\"\ntimeouts.connect = \"100ms\"\n",
         fixture.endpoint

@@ -412,7 +412,7 @@ impl RiftMcp {
     ) -> Result<Json<QueryOutput>, ToolFailure> {
         accept_query_page(&params)?;
         let deadline = self.request_deadline().await;
-        let mut reread_until = deadline.halfway();
+        let mut reread_until = Some(deadline);
         loop {
             let attempt = self.graph_query_attempt(params.clone(), context.as_ref(), deadline);
             let (answer, end) = noting_moved_tree(reread_until, Box::pin(attempt)).await;
@@ -449,6 +449,8 @@ impl RiftMcp {
             Ok(selected) => selected,
             Err(reason) => return Ok(Json(QueryReadResult::Unavailable(reason).into())),
         };
+        // The worker has no task-local state. Pass it the deadline after index readiness.
+        let deadline = deadline.current();
         let Some(query) = queries.first() else {
             return Ok(Json(
                 QueryReadResult::Unavailable(unavailable(SymbolUnavailableReason::NoResultsFound))
@@ -501,12 +503,10 @@ impl RiftMcp {
             &params.context,
         )
         .map_err(read_failure)?;
-        let configuration = resolved
-            .published
-            .configuration
-            .search_configuration()
-            .query;
-        let limits = limits.with_resolutions_max(configuration.resolutions);
+        let configuration = search_configuration.query.clone();
+        let limits = limits
+            .with_resolutions_max(configuration.resolutions)
+            .with_evaluation_deadline(deadline.at().into_std(), deadline.budget());
         let continues = params.page > 1;
         let named = params.revision.as_ref() == Some(&revision)
             && query

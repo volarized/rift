@@ -289,8 +289,16 @@ const RELEASE: &str =
 /// A workspace that depends on the package of [`RELEASE`], served with `fixture` as its global
 /// index.
 async fn served_with_release(fixture: &GlobalFixture) -> TestResult<ServedWorkspace> {
+    served_with_settings(fixture, "", "1m").await
+}
+
+async fn served_with_settings(
+    fixture: &GlobalFixture,
+    settings: &str,
+    request: &str,
+) -> TestResult<ServedWorkspace> {
     served(Some(format!(
-        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\ntimeouts.request = \"1m\"\n\n[[dependencies.packages]]\nmanager = \"cargo\"\nregistry = \"crates.io\"\nname = \"demo\"\nversion = \"1.0.0\"\n",
+        "{settings}[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\ntimeouts.request = \"{request}\"\n\n[[dependencies.packages]]\nmanager = \"cargo\"\nregistry = \"crates.io\"\nname = \"demo\"\nversion = \"1.0.0\"\n",
         fixture.endpoint,
     )))
     .await
@@ -408,18 +416,12 @@ async fn a_whole_global_file_over_one_read_asks_for_a_range() -> TestResult {
 /// How long the fixture holds each source answer: past the end of the test.
 const HELD: Duration = Duration::from_mins(10);
 
-/// The default `server.timeouts.index`, which this workspace keeps, so the local part of the
-/// call has the time every other read of the suite has.
-const READINESS_DEFAULT: Duration = Duration::from_secs(10);
-
-/// An endpoint that accepts a request and never answers it leaves the local addresses of the
-/// call answered. All global addresses share the one deadline of the call: with a deadline each,
-/// the call could end only after [`READINESS_DEFAULT`] times their number.
+/// When the global request ends before the tool deadline, the local files still answer.
 #[tokio::test]
 async fn a_silent_endpoint_leaves_the_local_addresses_answered() -> TestResult {
     let fixture =
         GlobalFixture::start_holding(SymbolFixture::Valid, Some(Hold::Read(HELD))).await?;
-    let (_directory, client, server_task) = served_with_release(&fixture).await?;
+    let (_directory, client, server_task) = served_with_settings(&fixture, "", "1s").await?;
     let file = "rift://source?namespace=local&path=src/lib.rs";
     let nested = format!("rift://source?namespace=local&path={NESTED_PATH}");
     let global = ["", "#0-10", "#0-11", "#0-12"].map(|range| format!("{RELEASE}{range}"));
@@ -430,7 +432,7 @@ async fn a_silent_endpoint_leaves_the_local_addresses_answered() -> TestResult {
     )
     .await?;
     assert!(
-        started.elapsed() < READINESS_DEFAULT * 4,
+        started.elapsed() < Duration::from_secs(4),
         "one deadline bounds the call"
     );
     let sources = answer["sources"].as_array().ok_or("sources")?;
@@ -455,6 +457,40 @@ async fn a_silent_endpoint_leaves_the_local_addresses_answered() -> TestResult {
         Some(""),
         "the endpoint received the first global read"
     );
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
+/// A silent endpoint spends the time of the whole call. No later range starts.
+#[tokio::test]
+async fn a_silent_endpoint_ends_the_sources_call_at_its_deadline() -> TestResult {
+    let fixture =
+        GlobalFixture::start_holding(SymbolFixture::Valid, Some(Hold::Read(HELD))).await?;
+    let (_directory, client, server_task) =
+        served_with_settings(&fixture, "[server.timeouts]\nsources = '500ms'\n", "1m").await?;
+    let file = "rift://source?namespace=local&path=src/lib.rs";
+    let nested = format!("rift://source?namespace=local&path={NESTED_PATH}");
+    let global = ["", "#0-10", "#0-11", "#0-12"].map(|range| format!("{RELEASE}{range}"));
+    let started = tokio::time::Instant::now();
+    let request = tool_request(
+        "sources",
+        &json!({"source": [global[0], file, global[1], global[2], nested, global[3]]}),
+    );
+    let failure = failed_call(client.call_tool(request).await)?;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "one deadline bounds the call"
+    );
+    assert_eq!(
+        failure.code,
+        rift_protocol::error::ErrorCode::TemporarilyUnavailable
+    );
+    assert!(
+        failure.text.contains("server.timeouts.sources") && failure.text.contains("500ms"),
+        "{failure:?}"
+    );
+    assert_eq!(requested_ranges(&fixture).await, [""]);
     client.cancel().await?;
     server_task.await?;
     Ok(())

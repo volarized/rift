@@ -1,6 +1,6 @@
 //! Bounds on one graph query: its text, its computed values, and its evaluation time.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rift_error::{RiftError, errors};
 
@@ -22,8 +22,6 @@ pub const PATTERNS_MAX: usize = 128;
 pub const EXPRESSION_BYTES_MAX: usize = 1024 * 1024;
 /// Default most bytes every computed string of one evaluation may hold together, 64 MiB.
 pub const COMPUTED_BYTES_MAX: usize = 64 * 1024 * 1024;
-/// Default evaluation time before the query is cancelled.
-pub const EVALUATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Every bound one graph query is evaluated within. Each crossing is a typed refusal, never a
 /// silently shortened answer.
@@ -37,7 +35,7 @@ pub struct GraphLimits {
     expression_bytes_max: usize,
     computed_bytes_max: usize,
     resolutions_max: usize,
-    evaluation_timeout: Duration,
+    evaluation: Option<(Instant, Duration)>,
 }
 
 impl Default for GraphLimits {
@@ -52,7 +50,7 @@ impl Default for GraphLimits {
             computed_bytes_max: COMPUTED_BYTES_MAX,
             resolutions_max: usize::try_from(rift_protocol::query::QUERY_RESOLUTIONS_DEFAULT)
                 .unwrap_or(usize::MAX),
-            evaluation_timeout: EVALUATION_TIMEOUT,
+            evaluation: None,
         }
     }
 }
@@ -121,10 +119,17 @@ impl GraphLimits {
         self.computed_bytes_max
     }
 
-    /// Evaluation time before the query is cancelled.
+    /// The deadline of the request and its whole budget, when the caller supplied one.
     #[must_use]
-    pub const fn evaluation_timeout(&self) -> Duration {
-        self.evaluation_timeout
+    pub const fn evaluation_deadline(&self) -> Option<(Instant, Duration)> {
+        self.evaluation
+    }
+
+    /// Ends evaluation at the deadline of the request, including time spent preparing the graph.
+    #[must_use]
+    pub const fn with_evaluation_deadline(mut self, end: Instant, budget: Duration) -> Self {
+        self.evaluation = Some((end, budget));
+        self
     }
 }
 
@@ -184,18 +189,11 @@ impl GraphLimitsBuilder {
         self
     }
 
-    /// Sets the evaluation time before the query is cancelled.
-    pub const fn evaluation_timeout(mut self, value: Duration) -> Self {
-        self.limits.evaluation_timeout = value;
-        self
-    }
-
     /// Accepts the bounds.
     ///
     /// # Errors
     ///
-    /// Returns `graph_limit_zero` naming the first count bound set to zero. A zero evaluation
-    /// timeout is accepted: it cancels at the first dataset read or solution.
+    /// Returns `graph_limit_zero` naming the first count bound set to zero.
     pub fn build(self) -> Result<GraphLimits, RiftError> {
         let limits = self.limits;
         let counts = [
@@ -218,7 +216,6 @@ impl GraphLimitsBuilder {
 #[cfg(test)]
 mod tests {
     use super::GraphLimits;
-    use std::time::Duration;
 
     #[test]
     fn test_graph_limits_builder_sets_every_bound() {
@@ -230,7 +227,6 @@ mod tests {
             .algebra_depth_max(12)
             .expression_bytes_max(8)
             .computed_bytes_max(11)
-            .evaluation_timeout(Duration::from_millis(6))
             .build()
             .expect("nonzero bounds are accepted");
         assert_eq!(
@@ -242,9 +238,8 @@ mod tests {
                 limits.algebra_depth_max(),
                 limits.expression_bytes_max(),
                 limits.computed_bytes_max(),
-                limits.evaluation_timeout(),
             ),
-            (1, 7, 9, 10, 12, 8, 11, Duration::from_millis(6))
+            (1, 7, 9, 10, 12, 8, 11)
         );
         assert_eq!(
             GraphLimits::builder().build().ok(),

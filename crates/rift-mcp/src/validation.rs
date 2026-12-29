@@ -441,7 +441,7 @@ pub(crate) struct PublishedWorkspace {
     /// Visible files left out by the per-file bound, keyed for observation comparisons.
     visible_refused: Arc<BTreeMap<ProjectPath, rift_index::WorkspaceIndexWarning>>,
     /// Workspace orientation computed on the first `rift://map` read of this publication.
-    pub(crate) map: Arc<OnceLock<WorkspaceMap>>,
+    pub(crate) map: Arc<tokio::sync::OnceCell<WorkspaceMap>>,
     pub(crate) epoch: u64,
 }
 
@@ -502,10 +502,16 @@ impl PublishedWorkspace {
                 .is_ok_and(|served| served.git_revision().is_some())
     }
 
-    pub(crate) fn workspace_map(&self) -> &WorkspaceMap {
-        self.map.get_or_init(|| {
-            publication_map(&self.reads, self.preparation.as_ref(), &self.configuration)
-        })
+    pub(crate) fn workspace_map(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<WorkspaceMap, RiftError> {
+        publication_map(
+            &self.reads,
+            self.preparation.as_ref(),
+            &self.configuration,
+            cancelled,
+        )
     }
 
     /// Offers the complete startup capture to the first current request alone.
@@ -548,7 +554,7 @@ impl PublishedWorkspace {
                 self.preparation.as_ref(),
                 &configuration,
             );
-            Arc::new(OnceLock::from(map))
+            Arc::new(tokio::sync::OnceCell::from(map))
         } else {
             Arc::default()
         };
@@ -810,10 +816,11 @@ fn publication_map(
     reads: &ReadService,
     preparation: Option<&LocalIndexPreparation>,
     configuration: &ConfigurationState,
-) -> WorkspaceMap {
+    cancelled: &dyn Fn() -> bool,
+) -> Result<WorkspaceMap, RiftError> {
     let mut map = rift_tracing::traced!(component = "index", operation = "index.map", {
-        reads.workspace_map()
-    });
+        reads.workspace_map_until(cancelled)
+    })?;
     // A complete map built before the dependency context is known lists no package of it.
     // The publication that carries the known context starts with no map, so this one is
     // never served past the pending window.
@@ -822,7 +829,7 @@ fn publication_map(
         map.warnings.push(ReadWarning::DependencyContextPending);
     }
     update_map_configuration(&mut map, reads, preparation, configuration);
-    map
+    Ok(map)
 }
 
 /// Adds accepted language settings and advisory observations to the cached index map.
@@ -11775,9 +11782,10 @@ pub(crate) mod tests {
         );
         assert_eq!(published.visible_keys, cold.visible_keys);
         assert_eq!(published.visible_refused, cold.visible_refused);
-        let mut published_map = published.workspace_map().clone();
-        published_map.revision = cold.workspace_map().revision.clone();
-        assert_eq!(&published_map, cold.workspace_map());
+        let mut published_map = published.workspace_map(&|| false)?;
+        let cold_map = cold.workspace_map(&|| false)?;
+        published_map.revision = cold_map.revision.clone();
+        assert_eq!(published_map, cold_map);
         assert_eq!(
             published.visible_keys.get(&ProjectPath::new("docs")?),
             None,
@@ -15734,7 +15742,7 @@ pub(crate) mod tests {
         );
         assert!(
             rebuilt
-                .workspace_map()
+                .workspace_map(&|| false)?
                 .warnings
                 .contains(&super::ReadWarning::DependencyContextPending),
             "a read of the rebuilt publication warns that the context is pending"

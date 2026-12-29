@@ -601,7 +601,7 @@ pub(super) async fn run(
                     .await
                     .map(Some)
             }
-            StartMode::Foreground => serve_foreground(
+            StartMode::Foreground => Box::pin(serve_foreground(
                 &foreground_root(root)?,
                 drain,
                 retention_records,
@@ -609,7 +609,7 @@ pub(super) async fn run(
                 export,
                 output,
                 replacement,
-            )
+            ))
             .await
             .map(|()| None),
         },

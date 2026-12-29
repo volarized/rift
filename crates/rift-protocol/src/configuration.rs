@@ -55,12 +55,12 @@ pub const SERVER_IDLE_TIMEOUT_MS_MIN: u64 = 1_000;
 /// Milliseconds the server serves after the last request completes before
 /// it stops, at most: one day.
 pub const SERVER_IDLE_TIMEOUT_MS_MAX: u64 = 86_400_000;
-/// Milliseconds a request waits for the workspace and its language services to
-/// prove they are ready to answer, at least: one second.
+/// Milliseconds a request waits for the index, at least: one second.
 pub const SERVER_READINESS_TIMEOUT_MS_MIN: u64 = 1_000;
-/// Milliseconds a request waits for the workspace and its language services to
-/// prove they are ready to answer, at most: one hour.
+/// Milliseconds a request waits for the index, at most: one hour.
 pub const SERVER_READINESS_TIMEOUT_MS_MAX: u64 = 3_600_000;
+/// Longest time a tool may take once the index is ready.
+pub const SERVER_TOOL_TIMEOUT_MS_MAX: u64 = 3_600_000;
 /// Milliseconds [`ServerTimeouts::index`] defaults to.
 const SERVER_READINESS_TIMEOUT_MS_DEFAULT: u64 = 10_000;
 /// Milliseconds between background filesystem validations, at least.
@@ -899,16 +899,13 @@ pub struct ResolvedLspConfiguration<'configuration> {
     pub configuration: &'configuration LspConfiguration,
 }
 
-/// Timeouts for index readiness, the Git index lock and idle shutdown.
+/// Timeouts for the index, tools, the Git index lock and idle shutdown.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(transform = crate::schema::declare_server_timeout_ranges)]
 pub struct ServerTimeouts {
-    /// Wall-clock bound one request waits for the workspace's index and
-    /// its language services to prove they are ready to answer, 1s to 1h.
-    /// One deadline: index validation starts it, and once a request
-    /// resolves the languages it needs, waiting on those services spends
-    /// what remains of it.
+    /// Time from the arrival of a request until the index is ready, 1s to 1h.
+    /// Each tool then has its own time, including the wait for a worker.
     pub index: Duration,
     /// Maximum span publication waits for the worktree's Git index lock,
     /// 1ms to 30s. A lock retained past this bound is logged and passed.
@@ -916,6 +913,20 @@ pub struct ServerTimeouts {
     /// Wall-clock span after the last served request completes that stops
     /// the server while no request remains active, 1s to 1d.
     pub idle: Duration,
+    /// Time for `symbols` once the index is ready, 1ms to 1h.
+    pub symbols: Duration,
+    /// Time for `sources` once the index is ready, 1ms to 1h.
+    pub sources: Duration,
+    /// Time for `change` once the index is ready, 1ms to 1h.
+    pub change: Duration,
+    /// Time for `edges` once the index is ready, 1ms to 1h.
+    pub edges: Duration,
+    /// Time for `flows` once the index is ready, 1ms to 1h.
+    pub flows: Duration,
+    /// Time for `rift://map` once the index is ready, 1ms to 1h.
+    pub map: Duration,
+    /// Time for `search` once the index is ready, 1ms to 1h.
+    pub search: Duration,
 }
 
 impl Default for ServerTimeouts {
@@ -924,6 +935,13 @@ impl Default for ServerTimeouts {
             index: Duration::from_millis(SERVER_READINESS_TIMEOUT_MS_DEFAULT),
             git: Duration::from_millis(3_000),
             idle: Duration::from_millis(1_800_000),
+            symbols: Duration::from_millis(1_500),
+            sources: Duration::from_millis(1_500),
+            change: Duration::from_millis(1_500),
+            edges: Duration::from_millis(10_000),
+            flows: Duration::from_millis(10_000),
+            map: Duration::from_millis(10_000),
+            search: Duration::from_millis(10_000),
         }
     }
 }
@@ -947,7 +965,7 @@ pub struct ServerConfiguration {
     pub workspaces: u64,
     /// Wall-clock bound one request waits for a free worker, 1ms to 1h.
     pub worker_queue_timeout: Duration,
-    /// Timeouts for index readiness, the Git index lock and idle shutdown.
+    /// Timeouts for the index, tools, the Git index lock and idle shutdown.
     pub timeouts: ServerTimeouts,
     /// Maximum span between background filesystem validations, 1s to 1h.
     /// Requests and filesystem events do not reset this interval.
@@ -1036,6 +1054,21 @@ impl ServerConfiguration {
                 SERVER_VERSION_CONTROL_TIMEOUT_MS_MAX,
             ),
         ])
+        .or_else(|| {
+            [
+                ("server.timeouts.symbols", self.timeouts.symbols),
+                ("server.timeouts.sources", self.timeouts.sources),
+                ("server.timeouts.change", self.timeouts.change),
+                ("server.timeouts.edges", self.timeouts.edges),
+                ("server.timeouts.flows", self.timeouts.flows),
+                ("server.timeouts.map", self.timeouts.map),
+                ("server.timeouts.search", self.timeouts.search),
+            ]
+            .into_iter()
+            .find_map(|(key, time)| {
+                out_of_range(key, time.milliseconds(), 1, SERVER_TOOL_TIMEOUT_MS_MAX)
+            })
+        })
         .or_else(|| self.port_violation())
     }
 
@@ -3911,6 +3944,38 @@ mod tests {
                 Ok(()),
                 "server.timeouts.index {timeout_ms}ms must be accepted"
             );
+        }
+    }
+
+    #[test]
+    fn tool_timeouts_have_independent_defaults_and_bounds() {
+        let defaults = serde_json::to_value(ServerConfiguration::default()).expect("server");
+        for (tool, default) in [
+            ("symbols", "1500ms"),
+            ("sources", "1500ms"),
+            ("change", "1500ms"),
+            ("edges", "10s"),
+            ("flows", "10s"),
+            ("map", "10s"),
+            ("search", "10s"),
+        ] {
+            assert_eq!(defaults["timeouts"][tool], default, "{tool}");
+            for time in ["0ms", "1ms", "1h", "3600001ms"] {
+                let configuration: WorkspaceConfiguration =
+                    serde_json::from_value(json!({"server": {"timeouts": {(tool): time}}}))
+                        .expect("duration");
+                let result = configuration.validate();
+                if matches!(time, "1ms" | "1h") {
+                    assert_eq!(result, Ok(()), "{tool} {time}");
+                } else {
+                    assert!(
+                        matches!(result, Err(ConfigurationViolation::LimitOutOfRange {
+                        field, min: 1, max: 3_600_000, ..
+                    }) if field == format!("server.timeouts.{tool}")),
+                        "{tool} {time}"
+                    );
+                }
+            }
         }
     }
 

@@ -465,11 +465,25 @@ impl ReadService {
     /// snapshot's already-loaded index.
     #[must_use]
     pub fn workspace_map(&self) -> WorkspaceMap {
+        self.workspace_map_until(&|| false)
+            .unwrap_or_else(|_| unreachable!("the map was never cancelled"))
+    }
+
+    /// Builds the map while the caller waits for it.
+    ///
+    /// # Errors
+    /// Returns a cancelled read if the caller stopped waiting.
+    pub fn workspace_map_until(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<WorkspaceMap, RiftError> {
         crate::map::build_workspace_map(
             &self.index,
             &self.context,
             self.revisions.wire_index_tree_revision(),
+            cancelled,
         )
+        .ok_or_else(|| errors::server::read_cancelled().error())
     }
 
     /// Observes installed language servers for this snapshot's captured source catalog.

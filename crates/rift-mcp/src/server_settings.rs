@@ -104,6 +104,7 @@ mod tests {
                 idle: rift_protocol::configuration::Duration::from_millis(5_000),
                 index: rift_protocol::configuration::Duration::from_millis(2_000),
                 git: rift_protocol::configuration::Duration::from_millis(100),
+                ..started.timeouts
             },
             validation_interval: rift_protocol::configuration::Duration::from_millis(1_000),
         };

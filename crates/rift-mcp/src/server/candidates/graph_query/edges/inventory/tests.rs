@@ -379,7 +379,9 @@ async fn a_second_capture_of_a_package_symbol_keeps_the_walk()
             ..Default::default()
         }
     };
-    let in_time = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(600));
+    let in_time = Some(RequestDeadline::starting(std::time::Duration::from_secs(
+        600,
+    )));
     for (second, reread_until, ended) in [
         (&other[0], in_time, AttemptEnd::Answered),
         (edited, in_time, AttemptEnd::DependencyMoved),

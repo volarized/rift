@@ -1225,11 +1225,12 @@ pub fn declare_history_ranges(schema: &mut Schema) {
     );
 }
 
-/// Timeouts for index readiness, the Git index lock and idle shutdown.
+/// Timeouts for the index, tools, the Git index lock and idle shutdown.
 pub(crate) fn declare_server_timeout_ranges(schema: &mut Schema) {
     use crate::configuration::{
         SERVER_IDLE_TIMEOUT_MS_MAX, SERVER_IDLE_TIMEOUT_MS_MIN, SERVER_READINESS_TIMEOUT_MS_MAX,
-        SERVER_READINESS_TIMEOUT_MS_MIN, SERVER_VERSION_CONTROL_TIMEOUT_MS_MAX, ServerTimeouts,
+        SERVER_READINESS_TIMEOUT_MS_MIN, SERVER_TOOL_TIMEOUT_MS_MAX,
+        SERVER_VERSION_CONTROL_TIMEOUT_MS_MAX, ServerTimeouts,
     };
     timeout_range(
         schema,
@@ -1249,6 +1250,17 @@ pub(crate) fn declare_server_timeout_ranges(schema: &mut Schema) {
         SERVER_IDLE_TIMEOUT_MS_MIN,
         SERVER_IDLE_TIMEOUT_MS_MAX,
     );
+    for key in [
+        property!(ServerTimeouts, symbols),
+        property!(ServerTimeouts, sources),
+        property!(ServerTimeouts, change),
+        property!(ServerTimeouts, edges),
+        property!(ServerTimeouts, flows),
+        property!(ServerTimeouts, map),
+        property!(ServerTimeouts, search),
+    ] {
+        timeout_range(schema, key, 1, SERVER_TOOL_TIMEOUT_MS_MAX);
+    }
 }
 
 /// Timeouts for global API requests.
@@ -2683,6 +2695,21 @@ mod tests {
             json!({ "min": "1ms", "max": "1h" }),
             "worker_queue_timeout must state its accepted range"
         );
+    }
+
+    #[test]
+    fn server_schema_states_the_tool_timeout_ranges() {
+        let schema = serde_json::to_value(schema_for!(crate::configuration::ServerConfiguration))
+            .expect("schema");
+        for tool in [
+            "symbols", "sources", "change", "edges", "flows", "map", "search",
+        ] {
+            assert_eq!(
+                schema["$defs"]["ServerTimeouts"]["properties"][tool][RIFT_RANGE],
+                json!({ "min": "1ms", "max": "1h" }),
+                "{tool}"
+            );
+        }
     }
 
     #[test]

@@ -1089,16 +1089,8 @@ fn check_graph_projection(
     cancellation: &rift_search::sparql::QueryCancellation,
     deadline: std::time::Instant,
 ) -> Result<(), RiftError> {
-    if cancellation.is_cancelled() {
+    if cancellation.is_cancelled() || std::time::Instant::now() >= deadline {
         return errors::search::query_cancelled().fail();
-    }
-    if std::time::Instant::now() >= deadline {
-        return errors::search::query_deadline_exceeded()
-            .timeout_ms(
-                u64::try_from(rift_search::sparql::EVALUATION_TIMEOUT.as_millis())
-                    .unwrap_or(u64::MAX),
-            )
-            .fail();
     }
     Ok(())
 }
