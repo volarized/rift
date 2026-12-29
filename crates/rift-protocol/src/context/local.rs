@@ -133,6 +133,16 @@ impl LocalContext {
         &self.inputs
     }
 
+    /// Whether applying this context leaves the address unchanged. A module is
+    /// selected separately and is never part of the local replay selectors.
+    #[must_use]
+    pub fn is_qualified(&self, source: &SourceAddress) -> bool {
+        source.namespace() != SourceNamespace::Local
+            || source
+                .selectors()
+                .eq(self.source.selectors().filter(|(key, _)| *key != "module"))
+    }
+
     /// Applies captured local replay selectors without changing ranges or nonlocal addresses.
     ///
     /// # Errors
@@ -141,7 +151,7 @@ impl LocalContext {
         &self,
         source: &SourceAddress,
     ) -> Result<SourceAddress, SelectionUnavailable> {
-        if source.namespace() != SourceNamespace::Local {
+        if self.is_qualified(source) {
             return Ok(source.clone());
         }
         self.accept_source(source)?;

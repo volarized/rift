@@ -6,7 +6,7 @@ use rift_core::SymbolRecord;
 use rift_protocol::identity::SymbolAddress;
 use rift_provider::NormalizedGraph;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, OnceLock},
 };
 
@@ -14,12 +14,16 @@ use std::{
 thread_local! {
     /// Records this thread projected into directories.
     pub(super) static PROJECTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Individual address lookups in the record directories.
+    pub(super) static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Record offsets by public address.
 #[derive(Debug, Default)]
 pub(super) struct Directory {
     offsets: BTreeMap<SymbolAddress, Vec<usize>>,
+    /// Addresses for which one record position does not give every declaration.
+    shared: BTreeSet<SymbolAddress>,
 }
 
 impl Directory {
@@ -31,11 +35,11 @@ impl Directory {
             let Some(owner) = record.identity() else {
                 continue;
             };
-            directory
-                .offsets
-                .entry(owner.clone())
-                .or_default()
-                .push(offset);
+            let positions = directory.offsets.entry(owner.clone()).or_default();
+            if positions.len() == 1 {
+                directory.shared.insert(owner.clone());
+            }
+            positions.push(offset);
         }
         directory
     }
@@ -106,12 +110,24 @@ impl CandidateReads {
         })
     }
 
+    /// The addresses with several records when one segment holds the graph.
+    /// With several segments an address can also have records in another segment.
+    pub(super) fn shared(&self, graph: &NormalizedGraph) -> Option<&BTreeSet<SymbolAddress>> {
+        let [records] = graph.record_segments() else {
+            return None;
+        };
+        let directory = self.directories(graph).first()?;
+        Some(&directory.get_or_init(|| Directory::of(records)).shared)
+    }
+
     /// Current positions of the records `address` names, in position order.
     pub(in crate::workspace) fn positions(
         &self,
         graph: &NormalizedGraph,
         address: &SymbolAddress,
     ) -> Vec<usize> {
+        #[cfg(test)]
+        LOOKUPS.set(LOOKUPS.get() + 1);
         let directories = graph
             .record_segments()
             .iter()

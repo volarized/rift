@@ -1076,6 +1076,43 @@ fn admitted_occurrence_fixture(
 }
 
 #[test]
+fn the_two_ranges_of_an_edge_share_the_encoding_of_its_target() -> TestResult {
+    use crate::read::{CandidateEdgeProjection, edges::ENCODINGS};
+    use rift_protocol::read::{TextRange, TraversalDirection};
+    let directory = tempfile::tempdir()?;
+    std::fs::write(directory.path().join("index.ts"), OCCURRENCE_BODY)?;
+    let service = build(directory.path())?;
+    let (_, _, context, expression, _) = admitted_occurrence_fixture(&service)?;
+    let mut callee = expression.clone();
+    let start = expression.source.range().ok_or("expression")?.start;
+    callee.source = expression.source.with_range(TextRange {
+        start,
+        end: start + 4,
+    })?;
+    let mut projection = CandidateEdgeProjection::new(Vec::new());
+    ENCODINGS.set(0);
+    projection
+        .add_records(
+            &expression.target.candidate,
+            vec![expression.clone(), callee],
+            &context,
+            TraversalDirection::In,
+            rift_protocol::mcp_edges::EdgesInclude::default(),
+        )
+        .map_err(|error| format!("{error:?}"))?;
+    let answer = projection.finish(&expression.target.candidate.binding);
+    assert_eq!(answer.edges.len(), 1);
+    assert_eq!(answer.edges[0].entries.len(), 1);
+    assert_eq!(
+        answer.edges[0].entries[0].range.as_ref(),
+        expression.source.range()
+    );
+    // Each range names its owner and entry. Both name the same portable target.
+    assert!(ENCODINGS.get() <= 5, "{}", ENCODINGS.get());
+    Ok(())
+}
+
+#[test]
 fn admitted_occurrences_read_original_records_through_selected_index_candidates() -> TestResult {
     let directory = tempfile::tempdir()?;
     std::fs::write(directory.path().join("index.ts"), OCCURRENCE_BODY)?;

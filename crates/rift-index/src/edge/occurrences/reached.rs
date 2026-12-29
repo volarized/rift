@@ -132,15 +132,17 @@ impl<'index> ReachedMembers<'index> {
     fn read(&mut self, wanted: Wanted) -> Result<(), SymbolUnavailableReason> {
         let Wanted { units, addresses } = wanted;
         self.read_addresses(addresses)?;
-        let mut declared = BTreeSet::new();
         let unread = units
             .into_iter()
             .filter(|unit| !self.units.contains(unit))
             .collect::<Vec<_>>();
-        for unit in &unread {
-            declared.extend(self.index.unit_addresses(self.language, unit));
+        if !unread.is_empty() {
+            let (addresses, declared) = self
+                .index
+                .unit_candidates(self.language, &unread, &self.addresses)
+                .map_err(|_| SymbolUnavailableReason::ReadFailed)?;
+            self.admit(addresses, declared)?;
         }
-        self.read_addresses(declared)?;
         // Only a file read whole is asked which declaration holds a place, and no later read
         // adds a declaration to it.
         for unit in unread {
@@ -158,16 +160,25 @@ impl<'index> ReachedMembers<'index> {
         if addresses.is_empty() {
             return Ok(());
         }
+        let declared = self
+            .index
+            .declared_candidates(self.language, addresses.clone())
+            .map_err(|_| SymbolUnavailableReason::ReadFailed)?;
+        self.admit(addresses, declared)
+    }
+
+    fn admit(
+        &mut self,
+        addresses: BTreeSet<SymbolAddress>,
+        declared: rift_provider::SymbolCandidateCatalog,
+    ) -> Result<(), SymbolUnavailableReason> {
         let modules = self
             .index
             .named_modules(&self.name, &addresses)
             .map_err(|_| SymbolUnavailableReason::ReadFailed)?
             .in_local_context(self.context)
             .map_err(|_| SymbolUnavailableReason::Selection)?;
-        let declared = self
-            .index
-            .declared_candidates(self.language, addresses.clone())
-            .map_err(|_| SymbolUnavailableReason::ReadFailed)?
+        let declared = declared
             .in_local_context(self.context)
             .map_err(|_| SymbolUnavailableReason::Selection)?;
         #[cfg(test)]
@@ -175,8 +186,8 @@ impl<'index> ReachedMembers<'index> {
             let (uses, read) = bound.get();
             bound.set((uses, read + declared.contributions().count()));
         });
-        self.members.admit(declared.contributions(), true)?;
-        self.members.admit(modules.contributions(), false)?;
+        self.members.admit(declared.into_contributions(), true)?;
+        self.members.admit(modules.into_contributions(), false)?;
         self.addresses.extend(addresses);
         Ok(())
     }

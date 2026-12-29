@@ -213,27 +213,68 @@ impl WorkspaceIndex {
         self.address_candidates(addresses)
     }
 
-    /// The addresses of the `language` symbols the file `unit` declares, in every layer.
-    pub(crate) fn unit_addresses(
+    /// Reads the declarations of the requested files in address order. A record
+    /// position suffices when it holds the whole address. A shared address needs
+    /// every record, including those in other files and layers.
+    pub(crate) fn unit_candidates(
         &self,
         language: ShippedLanguage,
-        unit: &rift_core::SourceUnitId,
-    ) -> BTreeSet<SymbolAddress> {
-        let mut addresses = BTreeSet::new();
+        units: &[rift_core::SourceUnitId],
+        read: &BTreeSet<SymbolAddress>,
+    ) -> Result<(BTreeSet<SymbolAddress>, SymbolCandidateCatalog), RiftError> {
+        let mut positions = BTreeMap::new();
         let mut layer = Some(self);
         while let Some(index) = layer {
             let graph = index.own_graph();
-            addresses.extend(
-                graph
-                    .file_record_positions(unit)
-                    .iter()
-                    .filter_map(|&position| graph.record_state(position)?.1)
-                    .filter(|address| binds_language(address, language))
-                    .cloned(),
-            );
+            for unit in units {
+                for &position in graph.file_record_positions(unit).iter() {
+                    if let Some((_, Some(owner))) = graph.record_state(position)
+                        && !read.contains(owner)
+                        && binds_language(owner, language)
+                    {
+                        positions.insert(owner, position);
+                    }
+                }
+            }
             layer = index.base().map(|base| base.index().as_ref());
         }
-        addresses
+        let graph = self.own_graph();
+        let shared = self
+            .base()
+            .is_none()
+            .then(|| self.candidate_reads.shared(graph))
+            .flatten();
+        let mut rows = Vec::with_capacity(positions.len());
+        let mut addresses = BTreeSet::new();
+        for (owner, position) in positions {
+            addresses.insert(owner.clone());
+            if shared.is_some_and(|shared| !shared.contains(owner)) {
+                let mut members = graph.record_contributions(position);
+                if let (Some(member), None) = (members.next(), members.next()) {
+                    // A single declaration supplies its own binding, identity and facts.
+                    if let Some(facts) = member.facts() {
+                        let identity = SymbolCandidateIdentity::new(
+                            owner.clone(),
+                            member.candidate_binding().cloned().unwrap_or_default(),
+                            member.key().reference().clone(),
+                        );
+                        rows.push(
+                            CandidateContribution::new(
+                                identity,
+                                owner.clone(),
+                                source_address(member)?,
+                                facts,
+                                member.origin(),
+                            )
+                            .with_language(source_language(member, facts, &self.files).clone()),
+                        );
+                    }
+                    continue;
+                }
+            }
+            self.append_address(owner, &mut rows)?;
+        }
+        Ok((addresses, SymbolCandidateCatalog::new(rows, false)))
     }
 
     /// The addresses of the records that hold the contribution `reference`, one per layer.
@@ -260,7 +301,7 @@ impl WorkspaceIndex {
         self.address_candidates(
             addresses
                 .into_iter()
-                .filter(|address| binds_language(address, language) && self.declares(address)),
+                .filter(|address| binds_language(address, language)),
         )
     }
 
@@ -273,18 +314,27 @@ impl WorkspaceIndex {
     ) -> Result<SymbolCandidateCatalog, RiftError> {
         let mut rows = Vec::new();
         for address in addresses {
-            let request = SymbolCandidatesParams {
-                fqdn: address,
-                revision: None,
-                source: None,
-                binding: None,
-                include: BTreeSet::new(),
-                max_results: rift_protocol::symbol_read::SYMBOL_MAX_RESULTS,
-                page: 1,
-            };
-            rows.extend(self.declared_contributions(&request)?.0);
+            self.append_address(&address, &mut rows)?;
         }
         Ok(SymbolCandidateCatalog::new(rows, false))
+    }
+
+    fn append_address(
+        &self,
+        address: &SymbolAddress,
+        rows: &mut Vec<CandidateContribution>,
+    ) -> Result<(), RiftError> {
+        let request = SymbolCandidatesParams {
+            fqdn: address.clone(),
+            revision: None,
+            source: None,
+            binding: None,
+            include: BTreeSet::new(),
+            max_results: rift_protocol::symbol_read::SYMBOL_MAX_RESULTS,
+            page: 1,
+        };
+        rows.extend(self.declared_contributions(&request)?.0);
+        Ok(())
     }
 
     /// Candidates of the file modules of `language` that own a static use and that no

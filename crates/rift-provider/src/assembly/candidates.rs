@@ -174,8 +174,23 @@ impl SymbolCandidateCatalog {
         mut self,
         context: &rift_protocol::context::LocalContext,
     ) -> Result<Self, rift_protocol::context::SelectionUnavailable> {
+        let mut files = BTreeMap::<String, SourceAddress>::new();
         for row in &mut self.contributions {
-            row.source.uri = context.qualify_source(&row.source.uri)?;
+            let source = &row.source.uri;
+            // Only an unqualified local path has no explicit selectors to check.
+            if let (Some(path), Some(range)) = (source.local_path(), source.range()) {
+                let file = if let Some(file) = files.get(path) {
+                    file
+                } else {
+                    let qualified = context.qualify_source(source)?;
+                    files.entry(path.to_owned()).or_insert(qualified)
+                };
+                row.source.uri = file
+                    .with_range(range.clone())
+                    .map_err(|_| rift_protocol::context::SelectionUnavailable::Unavailable)?;
+            } else {
+                row.source.uri = context.qualify_source(source)?;
+            }
         }
         Ok(self)
     }
@@ -189,6 +204,11 @@ impl SymbolCandidateCatalog {
     pub fn contributions(&self) -> impl Iterator<Item = &CandidateContribution> {
         self.contributions.iter()
     }
+    /// Takes the contributions in catalog order.
+    pub fn into_contributions(self) -> impl Iterator<Item = CandidateContribution> {
+        self.contributions.into_iter()
+    }
+
     /// Retains selected original members before candidate paging, under the symbol source bound.
     ///
     /// # Errors

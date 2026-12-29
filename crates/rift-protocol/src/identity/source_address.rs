@@ -170,6 +170,11 @@ impl std::hash::Hash for SourceAddress {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SPELLINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Formats the canonical spelling of an address from its parts.
 struct Spelling<'address>(&'address SourceAddress);
 
@@ -378,23 +383,38 @@ impl SourceAddress {
         self.range.as_ref()
     }
 
+    /// The canonical address without its byte range. A literal '#' in a value is escaped.
+    #[must_use]
+    pub fn unit_str(&self) -> &str {
+        self.text
+            .split_once('#')
+            .map_or(&self.text, |(unit, _)| unit)
+    }
+
     /// Selects the same file and state without a range.
     #[must_use]
     pub fn without_range(&self) -> Self {
         let mut address = self.clone();
-        address.range = None;
-        address.spelled()
+        if address.range.take().is_some() {
+            address.text = std::sync::Arc::from(self.unit_str());
+        }
+        address
     }
 
     /// Selects another half-open byte range in the same source state.
     ///
     /// # Errors
-    /// Refuses reversed ranges, fileless keys.
+    /// Refuses reversed ranges and fileless keys.
     pub fn with_range(&self, range: TextRange) -> Result<Self, RiftError> {
+        if range.start > range.end || matches!(self.target, SourceTarget::Key(_)) {
+            return Err(source_unit_address_error());
+        }
         let mut address = self.clone();
-        address.range = Some(range);
-        address.validate()?;
-        Ok(address.spelled())
+        if self.range() != Some(&range) {
+            address.text = format!("{}#{}-{}", self.unit_str(), range.start, range.end).into();
+            address.range = Some(range);
+        }
+        Ok(address)
     }
 
     /// Selects the same source with selector `key` set to `value`, in canonical order.
@@ -527,6 +547,8 @@ impl fmt::Display for SourceAddress {
 
 impl fmt::Display for Spelling<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(test)]
+        SPELLINGS.set(SPELLINGS.get() + 1);
         let address = self.0;
         write!(
             formatter,
@@ -884,6 +906,24 @@ mod tests {
                 .build()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn changing_an_occurrence_range_reuses_the_spelling_of_the_file() {
+        let file = SourceAddress::parse(
+            "rift://source?namespace=local&project=app&worktree=main&path=src/%23.rs",
+        )
+        .expect("file");
+        super::SPELLINGS.set(0);
+        let first = file
+            .with_range(TextRange { start: 3, end: 11 })
+            .expect("expression");
+        let second = first
+            .with_range(TextRange { start: 4, end: 7 })
+            .expect("callee");
+        assert_eq!(second.as_str(), format!("{}#4-7", file.as_str()));
+        assert_eq!(second.without_range(), file);
+        assert_eq!(super::SPELLINGS.get(), 0);
     }
 
     #[test]

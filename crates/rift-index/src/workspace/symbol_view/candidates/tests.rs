@@ -1014,6 +1014,55 @@ fn twelve_beside_a_left_out_file() -> (tempfile::TempDir, WorkspaceIndex) {
 }
 
 #[test]
+fn an_occurrence_read_looks_up_the_same_addresses_with_more_callers() {
+    use rift_protocol::{
+        context::{LocalContext, ResolverInputs},
+        read::TraversalDirection,
+    };
+    use std::fmt::Write as _;
+
+    let lookups = |callers| {
+        let mut body = "export function hub() {}\n".to_owned();
+        for index in 0..callers {
+            writeln!(body, "export function caller{index}() {{ hub(); }}").expect("caller");
+        }
+        let (_root, index) = indexed_files(&[("index.ts", &body)]);
+        let context = LocalContext::capture(
+            SourceAddress::parse(
+                "rift://source?namespace=local&project=local&worktree=local&path=index.ts",
+            )
+            .expect("source"),
+            ResolverInputs::default(),
+        )
+        .expect("context");
+        let request =
+            unselected(&SymbolAddress::parse("rift://symbol/typescript/index#hub").expect("hub"));
+        super::directory::LOOKUPS.set(0);
+        let publication = index
+            .occurrence_publication(
+                &context,
+                &request,
+                &[TraversalDirection::In],
+                &crate::ProviderClaims::default(),
+            )
+            .expect("publication");
+        let owners = publication
+            .records()
+            .iter()
+            .filter_map(|row| row.owner.as_ref().map(|owner| &owner.symbol))
+            .collect::<BTreeSet<_>>();
+        for index in 0..callers {
+            let caller =
+                SymbolAddress::parse(&format!("rift://symbol/typescript/index#caller{index}"))
+                    .expect("caller");
+            assert!(owners.contains(&caller), "{owners:?}");
+        }
+        super::directory::LOOKUPS.get()
+    };
+    assert_eq!(lookups(2), lookups(64));
+}
+
+#[test]
 fn occurrence_candidates_match_no_left_out_file_per_symbol() {
     let (_root, index) = twelve_beside_a_left_out_file();
     let before = COVERAGE_READS.with(std::cell::Cell::get);
