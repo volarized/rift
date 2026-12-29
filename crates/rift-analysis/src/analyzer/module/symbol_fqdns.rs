@@ -281,10 +281,32 @@ fn document_declarations_use_original_paths_and_qualified_names() {
     }
 }
 
+/// No import statement can name these files, so each is addressed by its path.
 #[test]
-fn python_invalid_module_paths_remain_unresolved() {
-    let found = prepared(&[("invalid-dir/main.py", "def beacon():\n    pass\n")], &[]);
-    assert!(found.anchors["invalid-dir/main.py"].is_empty());
+fn python_files_without_a_module_path_are_addressed_by_their_path() {
+    const BEACON: &str = "def beacon():\n    pass\n";
+    for (path, metadata, module) in [
+        ("scripts/run-tests.py", None, "scripts/run-tests.py"),
+        ("2to3.py", None, "2to3.py"),
+        ("scripts/my script.py", None, "scripts/my%20script.py"),
+        ("invalid-dir/main.py", None, "invalid-dir/main.py"),
+        ("invalid-dir/main.pyi", None, "invalid-dir/main.pyi"),
+        // The project starts here, so nothing names its root as a package.
+        (
+            "lib/__init__.py",
+            Some("lib/pyproject.toml"),
+            "lib/__init__.py",
+        ),
+    ] {
+        let metadata = metadata.map(|path| (path, "[project]\nname = 'lib'\n"));
+        let found = prepared(&[(path, BEACON)], metadata.as_slice());
+        let module = format!("rift://symbol/python/{module}");
+        assert_eq!(identity(&found, path, ".").as_str(), module);
+        assert_eq!(
+            identity(&found, path, "beacon").as_str(),
+            format!("{module}#beacon")
+        );
+    }
 }
 
 #[test]

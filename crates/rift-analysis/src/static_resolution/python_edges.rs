@@ -239,9 +239,16 @@ impl Scope {
     }
 }
 
+#[derive(Clone)]
 enum Value<'source> {
     Symbol(Target<'source>),
     Instance(Target<'source>),
+    /// An instance of `class` that `isinstance` checks found to be one of each class of
+    /// `checked` too. None of the classes is an ancestor of another.
+    Checked {
+        class: Target<'source>,
+        checked: Vec<Target<'source>>,
+    },
     // A member retains its declaration separately from its receiver value.
     Member {
         declaration: Target<'source>,
@@ -302,6 +309,10 @@ impl<'source> Index<'source> {
         mode: ReceiverJoin,
         work: &mut Work,
     ) -> Option<&'source StaticBinding> {
+        let named = |class: Target<'source>| {
+            let name = class.symbol.qualified_name.as_str();
+            (class.file.path.as_str(), name)
+        };
         let mut agreed = None;
         let mut selected: Option<&StaticBinding> = None;
         let mut count = 0_usize;
@@ -329,14 +340,14 @@ impl<'source> Index<'source> {
                 let value = self.binding_value(file, binding, work)?;
                 self.python_receiver(value, work)
             })?;
-            let Value::Instance(class) = value else {
-                return None;
+            let class = match value {
+                Value::Instance(class) => (named(class), Vec::new()),
+                Value::Checked { class, checked } => {
+                    (named(class), checked.into_iter().map(named).collect())
+                }
+                Value::Symbol(_) | Value::Member { .. } | Value::Module(_) => return None,
             };
-            let class = (
-                class.file.path.as_str(),
-                class.symbol.qualified_name.as_str(),
-            );
-            if agreed.is_some_and(|agreed| agreed != class) {
+            if agreed.as_ref().is_some_and(|agreed| *agreed != class) {
                 return None;
             }
             agreed = Some(class);
@@ -447,7 +458,7 @@ impl<'source> Index<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        work.python_lookup(|work| self.python_name(file, range, work))
+        self.python_name_value(file, range, work)
             .and_then(|value| self.value_target(value))
     }
 
@@ -501,10 +512,11 @@ impl<'source> Index<'source> {
         let mut names = file.text(range)?.splitn(2, '.').map(str::trim);
         let name = names.next()?;
         let value = match self.python_read(file, name, range.start, work) {
-            Read::Binding(binding) => self.binding_value(file, binding, work)?,
-            Read::Star(module) => self.export_value(module, name, work)?,
-            Read::Missing | Read::Blocked => return None,
+            Read::Binding(binding) => self.binding_value(file, binding, work),
+            Read::Star(module) => self.export_value(module, name, work),
+            Read::Missing | Read::Blocked => None,
         };
+        let value = self.python_checked_value(file, name, range.start, value, work)?;
         Some((value, names.next().unwrap_or("")))
     }
 
@@ -648,7 +660,7 @@ impl<'source> Index<'source> {
                 declaration: target,
                 ..
             } => Some(target),
-            Value::Instance(_) => None,
+            Value::Instance(_) | Value::Checked { .. } => None,
             Value::Module(name) => self
                 .files
                 .names(self.python.module_path(&name)?)?
@@ -662,9 +674,7 @@ impl<'source> Index<'source> {
         binding: &StaticBinding,
         work: &mut Work,
     ) -> Option<Value<'source>> {
-        if let StaticBindingKind::PythonAnnotation { annotation }
-        | StaticBindingKind::PythonGuard { annotation } = binding.kind
-        {
+        if let StaticBindingKind::PythonAnnotation { annotation } = binding.kind {
             return file.target_at(binding.name).map(Value::Symbol).or_else(|| {
                 self.python_annotation(file, annotation, work)
                     .map(Value::Instance)
@@ -796,6 +806,10 @@ impl<'source> Index<'source> {
         else {
             return None;
         };
+        // A later star import can replace the name, which each reader of the name weighs.
+        if file.python_star_follows(binding) {
+            return None;
+        }
         let module = written_module(file, file.text(module)?)?;
         let exported = file.text(export)?;
         let target = self.python.module_path(&module)?;
@@ -854,10 +868,26 @@ impl<'source> Index<'source> {
         let (path, imported) = self.python.follow(file.document.path.as_str(), name)?;
         file = self.files.names(path)?;
         name = imported;
-        let mut visited = BTreeSet::new();
+        let mut open = Vec::new();
         loop {
-            if !visited.insert((file.document.path.as_str(), name)) {
-                return None;
+            let at = (file.document.path.as_str(), name);
+            let is_back = names::is_open(&open, at);
+            if is_back {
+                let before = names::starred_behind(&mut open, at)?;
+                file = self.files.names(before.0)?;
+                name = before.1;
+            } else {
+                open.push(names::OpenName::new(at));
+            }
+            if !is_back
+                && let StarName::Module(module) = self.python_star_passed_on(file, name, work)
+            {
+                if !self.python_module_slot_available(file, name, work) {
+                    return None;
+                }
+                names::wait_for_star(&mut open);
+                file = self.python_export_file(module, name, work)?;
+                continue;
             }
             let identity = file.qualified_target(".")?.admitted_identity()?;
             let module = importable_namespace(&identity.path())?.join(".");
@@ -1006,7 +1036,7 @@ impl<'source> Index<'source> {
     }
 
     /// The binding of the scopes a read of `name` at `position` reaches, without the names
-    /// star imports bind.
+    /// star imports bind. An `isinstance` check binds nothing.
     fn python_scope_read(
         &self,
         file: &File<'source>,
@@ -1024,7 +1054,10 @@ impl<'source> Index<'source> {
             start: position,
             end,
         };
-        let bindings = &file.bindings_around(name, around).collect::<Vec<_>>();
+        let bindings = &file
+            .bindings_around(name, around)
+            .filter(|binding| !matches!(binding.kind, StaticBindingKind::PythonGuard { .. }))
+            .collect::<Vec<_>>();
         let selected = match file.python_scope(bindings, position, work) {
             ScopeLookup::Found(selected) => selected,
             ScopeLookup::Missing => return Binding::Missing,
@@ -1070,15 +1103,6 @@ impl<'source> Index<'source> {
                         }
                 })
         });
-        if deletion.is_some() {
-            // A guard can narrow a rebound value. It cannot give a deleted name a value.
-            let rebound = candidates
-                .clone()
-                .any(|binding| !matches!(binding.kind, StaticBindingKind::PythonGuard { .. }));
-            if !rebound {
-                return None;
-            }
-        }
         let selected = match self.python_binding_group(file, candidates.clone(), work) {
             Some(selected) => selected,
             None => self
@@ -1087,16 +1111,7 @@ impl<'source> Index<'source> {
                     self.python_guarded_receiver(file, name, scope, position, candidates, work)
                 })?,
         };
-        // A star import can bind the `isinstance` a guard reads.
-        let guard = matches!(selected.kind, StaticBindingKind::PythonGuard { .. });
-        (selected.available_from <= position
-            && file.python_guard_available(selected, position, work)
-            && (!guard
-                || matches!(
-                    self.python_star(file, PythonBuiltin::Isinstance.as_str(), position, work),
-                    StarName::None
-                )))
-        .then_some(selected)
+        (selected.available_from <= position).then_some(selected)
     }
 }
 
@@ -1423,15 +1438,12 @@ impl File<'_> {
     /// itself is of a plain name, so a write to a member of its value rebinds nothing. A
     /// binding that takes effect behind the read counts where [`Self::python_runs_before`]
     /// finds it can run first.
-    pub(super) fn python_guard_available(
+    fn python_guard_available(
         &self,
         selected: &StaticBinding,
         position: u64,
         work: &mut Work,
     ) -> bool {
-        if !matches!(selected.kind, StaticBindingKind::PythonGuard { .. }) {
-            return true;
-        }
         let shadowed = self
             .by_name
             .get(PythonBuiltin::Isinstance.as_str())
@@ -1463,6 +1475,8 @@ impl File<'_> {
                 continue;
             }
             let rebinds = match binding.kind {
+                // Another check leaves what the name holds.
+                StaticBindingKind::PythonGuard { .. } => false,
                 StaticBindingKind::PythonGlobal | StaticBindingKind::PythonNonlocal => {
                     self.python_same_variable(name, (binding.name, selected.name), work)
                 }
@@ -1488,7 +1502,21 @@ impl File<'_> {
             range: function.symbol.item_range,
             module: false,
         };
-        self.python_deletion_before(name, scope, position, work)
-            .is_none_or(|end| end < selected.name.start)
+        let Some(end) = self.python_deletion_before(name, scope, position, work) else {
+            return true;
+        };
+        // A check can narrow a new value after a deletion, but cannot bind the name.
+        self.by_name.get(name).into_iter().flatten().any(|binding| {
+            work.charge();
+            Scope::of(self, binding) == scope
+                && end <= binding.name.start
+                && binding.name.end <= selected.name.start
+                && match binding.kind {
+                    StaticBindingKind::PythonAnnotation { annotation } => {
+                        self.python_annotated_value(binding, annotation)
+                    }
+                    _ => true,
+                }
+        })
     }
 }

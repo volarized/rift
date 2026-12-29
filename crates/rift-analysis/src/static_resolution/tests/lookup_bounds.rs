@@ -450,3 +450,111 @@ fn python_values_asked_for_again_are_read_once() {
         assert!(calls(&result, "#K/go"), "{source}: {result:?}");
     }
 }
+
+/// A class whose method gives a value of the same class.
+const PYTHON_LINKED: &str = "class K:\n    def a(self) -> 'K':\n        return self\n\n    \
+                             def go(self):\n        pass\n\n    def end(self):\n        pass\n\n\n";
+
+/// A function that takes `k0` and gives each value a name of its own, each one `link` of the
+/// name before it.
+fn python_locals(links: usize, link: impl Fn(&str) -> String) -> String {
+    let mut source = format!("{PYTHON_LINKED}def run(k0: K):\n");
+    for at in 0..links {
+        writeln!(source, "    k{} = {}", at + 1, link(&format!("k{at}"))).expect("source");
+    }
+    writeln!(source, "    k{links}.go()").expect("source");
+    source
+}
+
+/// Every link of a chain keeps its class, however many come before it.
+#[test]
+fn python_receivers_are_known_to_the_end_of_a_long_chain() {
+    const LINKS: usize = 200;
+
+    let methods = python_locals(LINKS, |value| format!("{value}.a()"));
+    let names = python_locals(LINKS, str::to_owned);
+    let one_name = format!(
+        "{PYTHON_LINKED}def run(k: K):\n{}    k.go()\n",
+        "    k = k.a()\n".repeat(LINKS)
+    );
+    let one_expression = format!(
+        "{PYTHON_LINKED}def run(k: K):\n    k{}.go()\n",
+        ".a()".repeat(LINKS)
+    );
+    for (source, links) in [
+        (&methods, LINKS),
+        (&names, 0),
+        (&one_name, LINKS),
+        (&one_expression, LINKS),
+    ] {
+        let result = resolution("python", &[("main.py", source)], &[]);
+        assert_eq!(call_count(&result, "#K/a"), links, "{source}");
+        assert_eq!(call_count(&result, "#K/go"), 1, "{source}");
+    }
+    let joined = python_joins(LINKS, 2);
+    let result = resolution("python", &[("main.py", &joined)], &[]);
+    assert_eq!(call_count(&result, "#K/go"), 1);
+}
+
+/// A member written through the last name of a chain is replaced for its class, and for no
+/// other. A write whose receiver is not read yet does not count as a write of another class.
+#[test]
+fn python_member_writes_are_known_to_the_end_of_a_long_chain() {
+    const READ: &str = "\n\ndef other(k: K):\n    k.end()\n";
+
+    for links in [1, 200] {
+        let written = python_locals(links, |value| format!("{value}.a()"));
+        let written = format!("{written}    k{links}.end = None\n");
+        let replaced = format!("{written}{READ}");
+        let result = resolution("python", &[("main.py", &replaced)], &[]);
+        assert_eq!(call_count(&result, "#K/end"), 0, "{links}");
+        assert_eq!(call_count(&result, "#K/go"), 1, "{links}");
+        // The same chain of another class.
+        let kept = format!("{PYTHON_LINKED}{}{READ}", written.replace('K', "L"));
+        let result = resolution("python", &[("main.py", &kept)], &[]);
+        assert_eq!(call_count(&result, "#K/end"), 1, "{links}");
+        assert_eq!(call_count(&result, "#L/go"), 1, "{links}");
+    }
+}
+
+/// The stack holds a bounded part of a chain, and the work grows with its length alone.
+#[test]
+fn python_receivers_end_after_thousands_of_links() {
+    const LINKS: usize = 2_000;
+
+    let chain = |links| python_locals(links, |value| format!("{value}.a()"));
+    let result = resolution("python", &[("main.py", &chain(LINKS))], &[]);
+    assert_eq!(call_count(&result, "#K/a"), LINKS);
+    assert_eq!(call_count(&result, "#K/go"), 1);
+    // The last call alone reads the whole chain.
+    let (short, long) = (python_work(&chain(40)), python_work(&chain(400)));
+    assert!(long < short * 16, "{long} after {short}");
+    // All the calls of a pass share the names they read.
+    let source = chain(400);
+    let pass = RefCell::new(Work::new());
+    let together = most_work(
+        ("python", "main.py", &source),
+        ("pyproject.toml", "[project]\nname = \"app\"\n"),
+        &|index, file, call, _| {
+            let mut work = pass.borrow_mut();
+            index.edge_python_call(file, call, &mut work);
+            work.used
+        },
+    );
+    assert!(together < long * 16, "{together} after {long}");
+}
+
+/// Names that follow from each other in a circle end, and leave the reads behind them alone.
+#[test]
+fn python_names_that_depend_on_themselves_end() {
+    for links in [1, 5, 100] {
+        let mut source = format!("{PYTHON_LINKED}def run(k0: K, rows):\n    for row in rows:\n");
+        for at in 0..links {
+            writeln!(source, "        k{} = k{at}.a()", at + 1).expect("source");
+        }
+        writeln!(source, "        k0 = k{links}\n        k0.go()\n").expect("source");
+        source.push_str("\ndef other(k: K):\n    k.a().end()\n");
+        let result = resolution("python", &[("main.py", &source)], &[]);
+        assert_eq!(call_count(&result, "#K/end"), 1, "{links}");
+    }
+}

@@ -378,3 +378,53 @@ fn an_importer_follows_the_places_of_the_last_edit() {
     tree.edit(("app/__init__.py", Some(APP)));
     tree.warm(9, &gone, "the file is back");
 }
+
+/// The importers of a package read a module it star imports by the names they ask for.
+#[test]
+fn a_name_a_package_star_imports_follows_the_module_that_declares_it() {
+    const LISTED: &str = "__all__ = ['run', 'helper']\n\n\ndef run():\n    return 1\n\n\n\
+                          def helper():\n    return run()\n";
+    const UNLISTED: &str = "__all__ = ['run']\n\n\ndef run():\n    return 1\n\n\n\
+                            def helper():\n    return run()\n";
+    let tree = |module| {
+        [
+            ("app/__init__.py", "from .late import *\n"),
+            ("app/late.py", module),
+            (
+                "use.py",
+                "from app import helper\n\n\ndef use():\n    return helper()\n",
+            ),
+        ]
+    };
+    for (before, after) in [
+        (LATE, "def run():\n    return 1\n"),
+        (LATE, "from .other import *\n"),
+        (LISTED, UNLISTED),
+    ] {
+        assert_edits(
+            &tree(before),
+            &[("app/late.py", Some(after))],
+            Some("use.py"),
+        );
+    }
+    // The list decides whether the star import replaces the name imported before it.
+    let [_, late, user] = tree(LISTED);
+    let replaced = [
+        (
+            "app/__init__.py",
+            "from .old import helper\nfrom .late import *\n",
+        ),
+        ("app/old.py", LATE),
+        late,
+        user,
+    ];
+    let edit = ("app/late.py", Some(UNLISTED));
+    assert_edits(&replaced, &[edit], Some("use.py"));
+    let mut tree = Tree::of(&tree(LATE));
+    let first = tree.publish(1, None);
+    let more = "def run():\n    return 1\n\n\ndef helper():\n    return run()\n\n\n\
+                def more():\n    return helper()\n";
+    tree.edit(("app/late.py", Some(more)));
+    let edited = tree.warm(2, &first, "a name nobody asked for");
+    assert_eq!(counts(&edited).0, 1);
+}

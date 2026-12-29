@@ -21,7 +21,6 @@ pub(super) struct TypeGuards {
     comparison: u16,
     none: u16,
     parenthesized: u16,
-    returns: [u16; 2],
     /// The statements after which the rest of a block does not run.
     leaves: [u16; 4],
     names: [u16; 2],
@@ -54,10 +53,6 @@ impl TypeGuards {
             comparison: id(PythonNodeKind::ComparisonOperator),
             none: id(PythonNodeKind::None),
             parenthesized: id(PythonNodeKind::ParenthesizedExpression),
-            returns: [
-                id(PythonNodeKind::ReturnStatement),
-                id(PythonNodeKind::RaiseStatement),
-            ],
             leaves: [
                 id(PythonNodeKind::ReturnStatement),
                 id(PythonNodeKind::RaiseStatement),
@@ -324,7 +319,7 @@ impl TypeGuards {
         let call = condition.child_by_field_id(self.argument)?;
         let (name, annotation) = self.checked_class(call, source)?;
         let body = statement.child_by_field_id(self.consequence)?;
-        if !ends_with(body, &self.returns) {
+        if !ends_with(body, &self.leaves) {
             return None;
         }
         let scope = visited.parent()?.syntax_element();

@@ -326,6 +326,19 @@ fn key(target: Target<'_>) -> ClassKey<'_> {
     )
 }
 
+impl<'source> Value<'source> {
+    /// The classes the value is known to be an instance of.
+    fn classes(&self) -> Vec<Target<'source>> {
+        match self {
+            Self::Instance(class) => vec![*class],
+            Self::Checked { class, checked } => {
+                std::iter::once(class).chain(checked).copied().collect()
+            }
+            Self::Symbol(_) | Self::Member { .. } | Self::Module(_) => Vec::new(),
+        }
+    }
+}
+
 /// Where one binding of a name outside the selected sources leads.
 enum ExternalBinding<'index, 'source> {
     /// A module outside the selected sources.
@@ -391,6 +404,18 @@ impl<'source> Index<'source> {
         });
         self.python_orders.insert(address, &held);
         Some(held)
+    }
+
+    /// Whether `ancestor` is `class` or one of the classes it inherits.
+    pub(super) fn python_inherits(
+        &self,
+        class: Target<'source>,
+        ancestor: Target<'source>,
+    ) -> bool {
+        key(class) == key(ancestor)
+            || self
+                .python_class_order(class)
+                .is_some_and(|order| order.classes().any(|class| class == key(ancestor)))
     }
 
     /// The bases each class of `file` names. The last contribution of a class states them.
@@ -505,7 +530,7 @@ impl<'source> Index<'source> {
             }
             // A binding of an inner scope around the read hides the star imports.
             let inner = position.is_some_and(|position| {
-                file.by_name.get(name).into_iter().flatten().any(|binding| {
+                file.python_bindings(name).any(|binding| {
                     binding.scope.contains(position) && !file.python_module_binding(binding)
                 })
             });
@@ -523,19 +548,16 @@ impl<'source> Index<'source> {
                 StarName::Unknown => return false,
             }
             let bindings = match position {
-                Some(_) => file.by_name.get(name).cloned(),
+                Some(_) => file.python_bindings(name).collect(),
                 // Another file gets what the module holds, no local name of a function.
-                None => Some(file.python_held_bindings(name)).filter(|held| !held.is_empty()),
+                None => file.python_held_bindings(name),
             };
-            let Some(bindings) = bindings else {
+            if bindings.is_empty() {
                 // Python resolves a name no scope binds among the builtins.
                 if dotted || BUILTIN_CLASSES.binary_search(&name).is_err() {
                     return false;
                 }
                 continue;
-            };
-            if bindings.is_empty() {
-                return false;
             }
             for binding in bindings {
                 match self.python_external_binding(file, binding, work) {
@@ -643,6 +665,14 @@ impl<'source> Index<'source> {
         let instance = matches!(receiver, Value::Instance(_));
         let class = match receiver {
             Value::Symbol(class) | Value::Instance(class) => class,
+            // Python finds a member of the class before one of the classes checks added.
+            Value::Checked { class, checked } => {
+                let class = std::iter::once(class).chain(checked).find(|class| {
+                    self.python_own_member(*class, name, work).is_some()
+                        || self.python_base_member(*class, name, work).is_some()
+                })?;
+                return self.python_member_value(Value::Instance(class), name, work);
+            }
             Value::Member { .. } | Value::Module(_) => return None,
         };
         if class.symbol.kinds.contains(&SymbolKind::Module) {
@@ -814,15 +844,20 @@ impl<'source> Index<'source> {
             | Value::Member {
                 assigned: target, ..
             } => Some(target),
-            Value::Instance(_) | Value::Module(_) => None,
+            Value::Instance(_) | Value::Checked { .. } | Value::Module(_) => None,
         };
         let held = self.python_held_value(value, work)?;
-        if let Value::Instance(class) = held
-            && let Some(target) = target
+        let classes = held.classes();
+        if let Some(target) = target
             && self.python_assigned_member(target)
-            && work.python_comparison(|work| self.python_assigned_otherwise(target, class, work))
         {
-            return None;
+            for class in classes {
+                if work
+                    .python_comparison(|work| self.python_assigned_otherwise(target, class, work))
+                {
+                    return None;
+                }
+            }
         }
         Some(held)
     }
@@ -863,7 +898,18 @@ impl<'source> Index<'source> {
                 let other = work.python_lookup(|work| {
                     self.python_held_value(Value::Symbol(contribution), work)
                 });
-                matches!(other, Some(Value::Instance(other)) if key(other) != key(class))
+                match other {
+                    Some(Value::Instance(other)) => key(other) != key(class),
+                    Some(Value::Checked {
+                        class: other,
+                        checked,
+                    }) => std::iter::once(other)
+                        .chain(checked)
+                        .all(|other| key(other) != key(class)),
+                    Some(Value::Symbol(_) | Value::Member { .. } | Value::Module(_)) | None => {
+                        false
+                    }
+                }
             })
     }
 
@@ -881,7 +927,7 @@ impl<'source> Index<'source> {
                 return work.python_lookup(|_| Some(Value::Symbol(class)));
             }
             let target = match value {
-                Value::Instance(_) => return Some(value),
+                Value::Instance(_) | Value::Checked { .. } => return Some(value),
                 Value::Member { assigned, .. }
                     if assigned.symbol.kinds.contains(&SymbolKind::Constructible) =>
                 {
@@ -914,7 +960,7 @@ impl<'source> Index<'source> {
                     Value::Instance(self.python_call_result(callable, work)?)
                 }
                 StaticBindingKind::PythonAlias { value } => {
-                    work.python_lookup(|work| self.python_name(file, *value, work))?
+                    self.python_name_value(file, *value, work)?
                 }
                 StaticBindingKind::PythonElement { iterable, position } => {
                     Value::Instance(self.python_element(file, *iterable, *position, work)?)
@@ -953,7 +999,7 @@ impl<'source> Index<'source> {
                     return self.python_class_object_annotation(file, annotation, work);
                 }
                 StaticBindingKind::PythonAlias { value } => {
-                    work.python_lookup(|work| self.python_name(file, value, work))?
+                    self.python_name_value(file, value, work)?
                 }
                 _ => return None,
             };
@@ -965,7 +1011,10 @@ impl<'source> Index<'source> {
                 {
                     assigned
                 }
-                Value::Member { .. } | Value::Instance(_) | Value::Module(_) => return None,
+                Value::Member { .. }
+                | Value::Instance(_)
+                | Value::Checked { .. }
+                | Value::Module(_) => return None,
             };
         }
     }

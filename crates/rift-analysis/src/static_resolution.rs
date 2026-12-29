@@ -897,9 +897,13 @@ impl Work {
 
     fn python_lookup<T>(&mut self, lookup: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
         const DEPTH_MAX: u8 = 32;
+        if self.python_reads.waits() {
+            return None;
+        }
         if self.python_depth >= DEPTH_MAX
             || self.python_reads.run >= python_edges::lookups::LOOKUPS_MAX
         {
+            self.python_reads.refusals.cuts += 1;
             return None;
         }
         self.python_reads.run += 1;
@@ -909,7 +913,7 @@ impl Work {
         if self.python_depth == 0 {
             let is_cut = self.python_reads.run >= python_edges::lookups::LOOKUPS_MAX;
             // The next lookup does not depend on this one.
-            self.python_reads = python_edges::lookups::Reads::default();
+            self.python_reads.end();
             // A write of a member that was not read would count as no write of it, so a
             // lookup that used up its bound finds nothing.
             if is_cut {
@@ -929,7 +933,7 @@ impl Work {
     ) -> Option<T> {
         let expression = (file.as_ptr() as usize, range);
         if self.python_expressions.contains(&expression) {
-            self.python_reads.cycles += 1;
+            self.python_reads.refusals.cycles += 1;
             return None;
         }
         self.python_expressions.push(expression);
@@ -1205,6 +1209,8 @@ struct FileTables<'source> {
     python_expressions: EnclosingDefinitions<ByteRange>,
     /// The Python loop statements around a position.
     python_loops: EnclosingDefinitions<ByteRange>,
+    /// The star imports of a Python file, the last one first.
+    python_stars: Vec<&'source StaticBinding>,
     /// The bindings of each Python name in the scopes that declare it `global`.
     python_globals: Named<'source, Vec<&'source StaticBinding>>,
     /// Python annotation ranges by start, which can be evaluated after later statements.
@@ -1392,6 +1398,7 @@ impl<'source> FileTables<'source> {
             python_evaluated_outside: BTreeMap::new(),
             python_expressions: EnclosingDefinitions::new([]),
             python_loops: EnclosingDefinitions::new([]),
+            python_stars: Vec::new(),
             python_globals: Named::new(python),
             python_annotations: BTreeMap::new(),
             python_non_none: Named::new(python),
@@ -1675,6 +1682,7 @@ impl<'source> File<'source> {
             }
         }
         self.index_rust_runtime_aliases(runtime_aliases);
+        self.index_python_stars();
         if has_python_global {
             self.index_python_globals(work);
         }

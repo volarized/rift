@@ -5366,7 +5366,7 @@ fn rust_shadowed_value_and_conditional_module_do_not_reach_decoys() {
 }
 
 #[test]
-fn test_python_static_receiver_depth_declines_without_blocking_later_reads() {
+fn test_python_static_receivers_are_known_to_the_end_of_a_chain() {
     let deep = ".again()".repeat(40);
     let source = format!(
         "class Value:\n    count: int\n    def again(self) -> 'Value': return self\ndef deep(value: Value): return value{deep}.count\ndef short(value: Value): return value.again().count\n"
@@ -5380,14 +5380,19 @@ fn test_python_static_receiver_depth_declines_without_blocking_later_reads() {
                 && edge.edge_kind.is_none()
                 && target(edge) == "rift://symbol/python/main#Value/count"
         })
+        .map(|edge| {
+            edge.edge_from
+                .as_ref()
+                .map(rift_protocol::identity::SymbolAddress::as_str)
+        })
         .collect::<Vec<_>>();
-    assert_eq!(reads.len(), 1, "{result:?}");
     assert_eq!(
-        reads[0]
-            .edge_from
-            .as_ref()
-            .map(rift_protocol::identity::SymbolAddress::as_str),
-        Some("rift://symbol/python/main#short")
+        reads,
+        [
+            Some("rift://symbol/python/main#deep"),
+            Some("rift://symbol/python/main#short"),
+        ],
+        "{result:?}"
     );
 }
 

@@ -194,11 +194,11 @@ impl<'source> Index<'source> {
                 let callee = self.edge_python_call(file, call, work)?;
                 return self.python_call_result(callee, work).map(Value::Instance);
             }
-            let value = self.python_name(file, value, work)?;
+            let value = self.python_name_value(file, value, work)?;
             self.python_receiver(value, work)
         })?;
         match held {
-            Value::Instance(class) => Some(class),
+            Value::Instance(class) | Value::Checked { class, .. } => Some(class),
             Value::Symbol(_) | Value::Member { .. } | Value::Module(_) => None,
         }
     }
@@ -280,13 +280,13 @@ impl<'source> Index<'source> {
             }
             let text = file.text(value)?.trim();
             if text.contains('.') {
-                let declaration = match self.python_name(file, value, work)? {
+                let declaration = match self.python_name_value(file, value, work)? {
                     Value::Symbol(target)
                     | Value::Member {
                         declaration: target,
                         ..
                     } => target,
-                    Value::Instance(_) | Value::Module(_) => return None,
+                    Value::Instance(_) | Value::Checked { .. } | Value::Module(_) => return None,
                 };
                 return self.python_declared_type(declaration, work);
             }
@@ -453,7 +453,10 @@ impl<'source> Index<'source> {
             return known.clone();
         }
         let found = self.python_append_calls(file, list, work);
-        work.python_appends.insert(key, found.clone());
+        // A read that waits for a name has found nothing yet.
+        if !work.python_reads.waits() {
+            work.python_appends.insert(key, found.clone());
+        }
         found
     }
 

@@ -1089,6 +1089,8 @@ impl<'source> Index<'source> {
             // The name the star import binds is the starred module's own, as it reads once
             // that module has run.
             Read::Star(module) => {
+                // The imports of the module are read beside the name.
+                let module = self.files.get(module.document.path.as_str())?;
                 let read = module.python_star_read(head)?;
                 return work.python_lookup(|work| self.external_python(module, text, read, work));
             }
@@ -1365,7 +1367,6 @@ fn python_imports_module(
             && let StaticBindingKind::PythonModule { module: imported } = candidate.kind
             && let Some(imported) = file.text(imported)
             && imported.split('.').eq(module.iter().copied())
-            && file.python_guard_available(candidate, position, work)
         {
             return true;
         }
@@ -1426,7 +1427,7 @@ fn python_repeated_import(
         name,
         position,
         work,
-        |_| true,
+        |binding| !matches!(binding.kind, StaticBindingKind::PythonGuard { .. }),
         |binding, first| {
             if first {
                 bindings.clear();

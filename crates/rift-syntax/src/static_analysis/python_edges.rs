@@ -265,25 +265,43 @@ impl EdgePythonKinds {
         } else if id == self.unsupported
             && let Some(scope) = edge_enclosing(visited, &self.scopes)
         {
-            facts.unsupported_bindings.push(self.scope_range(scope)?);
-            if let Some(module) = visited
-                .parent()
-                .and_then(|parent| parent.syntax_element().child_by_field_id(self.module))
-            {
-                facts.bindings.push(self.scoped_binding(
-                    syntax_element,
-                    scope,
-                    self.scope_range(scope)?.start,
-                    StaticBindingKind::PythonImport {
-                        module: byte_range(module)?,
-                        export: None,
-                    },
-                )?);
-            }
+            self.edge_star_import(visited, scope, facts)?;
         }
         self.guards.record(visited, source, facts)?;
         self.edge_reference(visited, source, facts, names)?;
         self.edge_pattern_path(visited, facts)?;
+        Ok(())
+    }
+
+    /// Records what nothing tells the names of, and the module when it is a star import.
+    fn edge_star_import(
+        &self,
+        visited: Visited<'_, '_>,
+        scope: Node<'_>,
+        facts: &mut StaticFactsParts,
+    ) -> Result<(), RiftError> {
+        facts.unsupported_bindings.push(self.scope_range(scope)?);
+        let statement = visited.parent();
+        let Some(module) = statement
+            .and_then(|statement| statement.syntax_element().child_by_field_id(self.module))
+        else {
+            return Ok(());
+        };
+        // A star import in a branch may not run, so it counts from its own place on.
+        let around = statement.and_then(Visited::parent);
+        let around = around.map(Visited::syntax_element);
+        let star = visited.syntax_element();
+        let available = if around.is_some_and(|around| around.id() == scope.id()) {
+            self.scope_range(scope)?.start
+        } else {
+            byte_range(star)?.end
+        };
+        let kind = StaticBindingKind::PythonImport {
+            module: byte_range(module)?,
+            export: None,
+        };
+        let binding = self.scoped_binding(star, scope, available, kind)?;
+        facts.bindings.push(binding);
         Ok(())
     }
 

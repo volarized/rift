@@ -3364,10 +3364,10 @@ mod tests {
         // or its rebuild of the new files would stamp the store the second one reads.
         server.validation.cancellation.cancel();
         drop(server);
-        std::fs::create_dir(root.join("invalid-directory"))?;
+        // A declaration whose own header is unreadable keeps no identity.
         std::fs::write(
-            root.join("invalid-directory/unestablished.py"),
-            "def might_call(): pass\n",
+            root.join("unestablished.py"),
+            "def stray():\n    pass\n\n\ndef might_call(:\n    pass\n",
         )?;
         let partial = RiftMcp::build_settled(&root, limits).await?;
         let response = partial
