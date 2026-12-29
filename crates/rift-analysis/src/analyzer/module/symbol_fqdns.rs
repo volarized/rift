@@ -1,3 +1,5 @@
+mod jvm;
+
 use std::collections::BTreeMap;
 
 use rift_core::ProjectPath;

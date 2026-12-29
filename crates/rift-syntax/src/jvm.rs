@@ -27,6 +27,16 @@ pub enum JvmLanguage {
 }
 
 impl JvmLanguage {
+    /// Whether this Kotlin declaration belongs to its source file's private scope.
+    #[must_use]
+    pub fn file_private(self, symbol: &crate::SyntaxSymbol) -> bool {
+        self == Self::Kotlin
+            && !symbol
+                .kinds
+                .contains(&rift_protocol::read::SymbolKind::Member)
+            && symbol.visibility.as_deref() == Some(<&str>::from(grammar::Keyword::Private))
+    }
+
     /// The grammar that claims `extension`, without its leading dot.
     #[must_use]
     pub fn from_extension(extension: &str) -> Option<Self> {

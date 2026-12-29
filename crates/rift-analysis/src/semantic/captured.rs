@@ -103,7 +103,7 @@ impl AdmittedSources {
         &self,
         owner: &rift_protocol::identity::SymbolNamespace,
         file: &SelectedFile<'_>,
-    ) -> Option<Arc<BTreeMap<String, rift_protocol::identity::SymbolAddress>>> {
+    ) -> Option<Arc<DocumentPlacement>> {
         // An errorful document may need validation under the current syntax limits.
         if file.syntax.has_errors() || self.owner.as_ref() != Some(owner) {
             return None;
@@ -112,7 +112,7 @@ impl AdmittedSources {
         if !std::ptr::eq(held.facts.as_ptr(), file.syntax) {
             return None;
         }
-        held.placement.shared_identity_anchors().cloned()
+        Some(Arc::clone(&held.placement))
     }
 }
 
