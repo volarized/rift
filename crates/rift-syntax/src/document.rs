@@ -20,6 +20,7 @@ mod python_edit;
 mod python_names;
 mod retained_size;
 mod syntax_element_places;
+mod written_names;
 
 pub use edit_shift::{DeclarationEdit, EditShift, Mapped};
 pub use module_edit::ModuleEdit;

@@ -122,6 +122,7 @@ mod tests {
         EngineInventorySelection {
             calls: true,
             references: false,
+            reference_sites: rift_server::ReferenceSites::Uses,
             types: rift_search::sparql::TypeSelection::default(),
             enclosing: false,
             occurrences: None,

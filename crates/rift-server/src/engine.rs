@@ -1049,11 +1049,17 @@ impl EngineSlot {
                     .map(|(_, count)| format!(" after {count} attempts"))
             })
             .unwrap_or_default();
+        // The state after a change is `Starting` until the engine confirms the change.
+        let state = match state {
+            LspState::Ready => "is ready but did not answer in time",
+            LspState::Analyzing => "is still analyzing the project",
+            LspState::Starting => "has not reported yet that it is ready",
+            LspState::Stopped | LspState::Failed => "is not running",
+        };
         errors::server::read_unavailable()
             .operation("language engine read")
             .detail(format!(
-                "language engine {} is {state:?}{attempts}; the read readiness deadline elapsed; \
-                 resend the request once analysis finishes",
+                "language engine {} {state}{attempts}; the read readiness deadline elapsed",
                 self.name()
             ))
             .error()
@@ -2485,6 +2491,29 @@ done
         EnginePool::new(Path::new("/rift-test-root"), definitions, bindings)
     }
 
+    /// Past the deadline, the failure names what the engine was doing: one that is ready has
+    /// no analysis to wait for.
+    #[test]
+    fn a_spent_deadline_names_the_state_of_the_engine() {
+        let built = pool(vec![("ty", table("uvx"), &["python"])]);
+        let slot = built
+            .engine_by_key(&LspProcessKey::named("ty"))
+            .expect("slot");
+        for (state, said) in [
+            (LspState::Ready, "ty is ready but did not answer in time;"),
+            (LspState::Analyzing, "ty is still analyzing the project;"),
+            (
+                LspState::Starting,
+                "ty has not reported yet that it is ready;",
+            ),
+            (LspState::Failed, "ty is not running;"),
+        ] {
+            slot.report_state(state);
+            let text = slot.readiness_failure(None).detail();
+            assert!(text.contains(said), "{text}");
+        }
+    }
+
     #[test]
     fn engine_for_maps_identity_segments_and_answers_nothing_else() {
         let built = pool(vec![
@@ -3045,7 +3074,10 @@ done
         assert_eq!(Instant::now(), deadline);
         assert_eq!(failure.slug(), errors::server::read_unavailable::SLUG);
         let text = failure.to_string();
-        assert!(text.contains("language engine rust is Analyzing"), "{text}");
+        assert!(
+            text.contains("language engine rust is still analyzing the project"),
+            "{text}"
+        );
         drop(held);
         pool.shutdown().await;
     }
@@ -3095,7 +3127,10 @@ done
         assert!((deadline..=deadline + Duration::from_millis(1)).contains(&Instant::now()));
         assert_eq!(failure.slug(), errors::server::read_unavailable::SLUG);
         let text = failure.to_string();
-        assert!(text.contains("language engine rust is Analyzing"), "{text}");
+        assert!(
+            text.contains("language engine rust is still analyzing the project"),
+            "{text}"
+        );
         tokio::time::resume();
         pool.shutdown().await;
     }

@@ -8962,7 +8962,7 @@ done
     }
 
     #[tokio::test]
-    async fn a_graph_query_spending_its_whole_budget_keeps_the_deadline_error() -> TestResult {
+    async fn a_graph_query_no_worker_was_free_for_says_so() -> TestResult {
         use rift_protocol::query::{QueryLanguage, QueryParams};
 
         let directory = tempfile::tempdir()?;
@@ -8987,7 +8987,10 @@ done
         let Err(failure) = result else {
             return Err("an unavailable graph worker must exhaust the request deadline".into());
         };
-        assert!(format!("{failure:?}").contains("rift.search.query_deadline_exceeded"));
+        assert!(
+            format!("{failure:?}").contains("rift.server.read_capacity_timeout"),
+            "{failure:?}"
+        );
         let budget = Duration::from_secs(1);
         let elapsed = started.elapsed();
         // Tokio rounds a timer's deadline up to the next millisecond tick.
@@ -9194,7 +9197,7 @@ done
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn inventory_revalidation_past_the_deadline_fails_with_progress() -> TestResult {
+    async fn inventory_revalidation_past_the_deadline_names_the_unfinished_read() -> TestResult {
         use rift_protocol::query::{QueryParams, QueryReadResult};
 
         let engine = tempfile::tempdir()?;
@@ -9248,11 +9251,13 @@ done
         };
         let failure = failure.registered();
         assert_eq!(failure.slug(), errors::server::read_unavailable::SLUG);
-        let progress = server
-            .index_status()
-            .await
-            .progress_text(|count| count.to_string());
-        assert!(failure.detail().contains(&progress), "{failure}");
+        // The index has no work left, so no progress of it can be the reason.
+        assert!(
+            failure
+                .detail()
+                .contains("reading the edges did not finish within 3000ms"),
+            "{failure}"
+        );
         server.engine_pool().await.shutdown().await;
         Ok(())
     }

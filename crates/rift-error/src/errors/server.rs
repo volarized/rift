@@ -95,7 +95,7 @@ error_namespace! {
     }
 
     read_capacity_timeout {
-        message = "workspace read waited too long for blocking capacity during {operation}",
+        message = "{operation} was still waiting for a free worker after {timeout_ms} ms",
         action = "resend the same request after a short delay",
         fields = {
             operation: required(string),

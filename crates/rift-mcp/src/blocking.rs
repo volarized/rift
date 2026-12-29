@@ -4,7 +4,7 @@
 
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -88,6 +88,56 @@ tokio::task_local! {
     static REQUEST_ENDED: CancellationToken;
     /// Set while this task adds to an answer it has begun, see [`completing_answer`].
     static ANSWER_BEGUN: ();
+    /// The waits for a worker the answer of this task is in, see [`answered_by`].
+    static WORKER_WAITS: Arc<AtomicUsize>;
+}
+
+/// What an answer was doing when its time ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Late {
+    /// A read of it waited for a worker, and every worker was busy.
+    Queued,
+    /// Its reads were running.
+    Working,
+}
+
+/// Runs `answer` until `deadline`, and tells past it what the answer was doing. Within another
+/// such answer, both tell the same.
+pub(crate) async fn answered_by<Output>(
+    deadline: tokio::time::Instant,
+    answer: impl Future<Output = Output>,
+) -> Result<Output, Late> {
+    let waits = WORKER_WAITS.try_with(Arc::clone).unwrap_or_default();
+    let mut answer = std::pin::pin!(WORKER_WAITS.scope(Arc::clone(&waits), answer));
+    tokio::select! {
+        biased;
+        output = &mut answer => Ok(output),
+        () = tokio::time::sleep_until(deadline) => Err(match waits.load(Ordering::Relaxed) {
+            0 => Late::Working,
+            _ => Late::Queued,
+        }),
+    }
+}
+
+/// One wait for a worker, counted for [`answered_by`] until it ends or is dropped.
+struct WorkerWait(Option<Arc<AtomicUsize>>);
+
+impl WorkerWait {
+    fn begin() -> Self {
+        let waits = WORKER_WAITS.try_with(Arc::clone).ok();
+        if let Some(waits) = &waits {
+            waits.fetch_add(1, Ordering::Relaxed);
+        }
+        Self(waits)
+    }
+}
+
+impl Drop for WorkerWait {
+    fn drop(&mut self) {
+        if let Some(waits) = &self.0 {
+            waits.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Runs `answer`, the answer to one request whose client stops waiting when `ended` fires.
@@ -620,6 +670,7 @@ async fn permit_within(
     queue_timeout_ms: u64,
 ) -> Result<tokio::sync::OwnedSemaphorePermit, rift_tracing::Refusal<WorkerAdmission>> {
     let budget = Duration::from_millis(queue_timeout_ms);
+    let _waits = WorkerWait::begin();
     let turn = operations.acquire_owned();
     let waited = if completes_answer() {
         Ok(turn.await)
@@ -1346,6 +1397,36 @@ mod tests {
 
         release.send(())?;
         tokio::time::timeout(STEP_MAX, first).await???;
+        Ok(())
+    }
+
+    /// An answer that runs out of time tells whether a worker was missing: here the lane's one
+    /// worker is held, and once it is free the answer takes it and is held by its own work.
+    #[tokio::test]
+    async fn a_late_answer_tells_whether_it_waited_for_a_worker() -> TestResult {
+        let lane = WorkerLanes::isolated(1, 60_000).read;
+        let soon = || tokio::time::Instant::now() + Duration::from_millis(50);
+        let permit = Arc::clone(&lane.operations).acquire_owned().await?;
+        let queued = lane.run("queued read", || Ok(()));
+        // The outer answer ends with the inner one and tells the same.
+        let outer = super::answered_by(soon(), super::answered_by(soon(), queued)).await;
+        assert!(
+            matches!(
+                outer,
+                Err(super::Late::Queued) | Ok(Err(super::Late::Queued))
+            ),
+            "{outer:?}"
+        );
+        drop(permit);
+
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let working = lane.run("held read", move || {
+            let _ = held.recv();
+            Ok(())
+        });
+        let answer = super::answered_by(soon(), working).await;
+        assert_eq!(answer.err(), Some(super::Late::Working));
+        release.send(())?;
         Ok(())
     }
 

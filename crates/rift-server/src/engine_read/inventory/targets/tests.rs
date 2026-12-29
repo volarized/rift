@@ -9,6 +9,7 @@ fn selection() -> EngineInventorySelection {
     EngineInventorySelection {
         calls: false,
         references: true,
+        reference_sites: crate::ReferenceSites::Uses,
         enclosing: true,
         occurrences: None,
         types: rift_search::sparql::TypeSelection {

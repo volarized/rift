@@ -398,3 +398,535 @@ async fn a_second_capture_of_a_package_symbol_keeps_the_walk()
     }
     Ok(())
 }
+
+/// The addresses `query` binds to its one variable, and how many reads prepared questions for
+/// language servers.
+async fn prepared_addresses(
+    server: &RiftMcp,
+    query: String,
+) -> Result<(BTreeSet<String>, usize), Box<dyn std::error::Error + Send + Sync>> {
+    use rift_protocol::query::{QueryAnswer, QueryParams, QueryReadResult, RdfTerm};
+
+    let prepared = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let read = Box::pin(server.graph_query(QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
+        query: query.clone(),
+        ..Default::default()
+    }));
+    let result = ENGINE_PREPARATIONS
+        .scope(Arc::clone(&prepared), read)
+        .await
+        .map_err(|error| format!("{query}: {error:?}"))?
+        .0
+        .result;
+    let QueryReadResult::Results(result) = result else {
+        return Err(format!("{query}: {result:?}").into());
+    };
+    let QueryAnswer::Bindings { bindings, .. } = result.answer else {
+        return Err(format!("{query}: {:?}", result.answer).into());
+    };
+    let addresses = bindings
+        .into_iter()
+        .flat_map(std::collections::BTreeMap::into_values)
+        .filter_map(|term| match term {
+            RdfTerm::Iri { value } => Some(value),
+            _ => None,
+        })
+        .collect();
+    let prepared = prepared.load(std::sync::atomic::Ordering::Relaxed);
+    Ok((addresses, prepared))
+}
+
+/// Without a language server for a file of the project, a question for the edges of one
+/// address answers from the project's own edges alone.
+#[tokio::test]
+async fn edges_of_one_address_prepare_nothing_without_a_language_server()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // The second configuration names a server for a language the project has no file of.
+    for configuration in [
+        "[global]\nenabled=false\n",
+        "[global]\nenabled=false\n[languages.rust.lsp]\ncommand=['unlaunched-test-engine']\n",
+    ] {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        crate::server::hermetic_workspace(&root, configuration)?;
+        std::fs::write(
+            root.join("base.mjs"),
+            "export class Base {}\nexport function target() {}\n",
+        )?;
+        std::fs::write(
+            root.join("main.mjs"),
+            "import { Base, target } from './base.mjs';\nexport class Child extends Base {}\nexport function caller() { target(); }\n",
+        )?;
+        let server =
+            RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+        let published = Arc::clone(&server.published.read().await.current);
+        let address = |name| crate::server::declared_fqdn(&published.reads, name);
+        let (caller, target) = (address("caller")?, address("target")?);
+        let (child, base) = (address("Child")?, address("Base")?);
+        for (query, expected) in [
+            (
+                format!("SELECT ?o {{ <{}> :references ?o }}", caller.as_str()),
+                &target,
+            ),
+            (
+                format!("SELECT ?s {{ ?s :extends <{}> }}", base.as_str()),
+                &child,
+            ),
+        ] {
+            let (addresses, prepared) = prepared_addresses(&server, query.clone()).await?;
+            assert!(
+                addresses.contains(expected.as_str()),
+                "{query}: {addresses:?}"
+            );
+            assert_eq!(prepared, 0, "{query} under {configuration}");
+        }
+    }
+    Ok(())
+}
+
+/// The same question prepares its files where a language server serves them.
+#[cfg(unix)]
+#[tokio::test]
+async fn edges_of_one_address_ask_a_language_server_of_the_project()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use crate::server::candidates::graph_query::tests::dependency_inventory::recorded_rust_workspace;
+
+    let directory = tempfile::tempdir()?;
+    let cache = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    recorded_rust_workspace(&root, cache.path(), false)?;
+    let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+    let query = "SELECT ?o { <rift://symbol/rust/fixture#encode> :references ?o }".to_owned();
+    let (addresses, prepared) = prepared_addresses(&server, query).await?;
+    assert!(
+        addresses.contains("rift://symbol/rust/fixture#local"),
+        "{addresses:?}"
+    );
+    assert_eq!(prepared, 1);
+    server.engine_pool().await.shutdown().await;
+    Ok(())
+}
+
+/// A question refused while its preparation runs ends that preparation, and its worker place
+/// serves the next question.
+#[tokio::test]
+async fn a_dropped_preparation_gives_its_worker_place_back()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::time::{Duration, Instant};
+
+    use tokio_util::sync::CancellationToken;
+
+    /// The longest a preparation nobody ends is held.
+    const HELD_MAX: Duration = Duration::from_secs(20);
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    crate::server::hermetic_workspace(
+        &root,
+        "[global]\nenabled=false\n[languages.javascript.lsp]\ncommand=['unlaunched-test-engine']\n",
+    )?;
+    std::fs::write(
+        root.join("main.mjs"),
+        "export function target() {}\nexport function caller() { target(); }\n",
+    )?;
+    let mut server =
+        RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+    server.lanes = crate::blocking::WorkerLanes::isolated(1, 60_000);
+    let published = Arc::clone(&server.published.read().await.current);
+    let resolved = ResolvedWorkspace::current(published, HELD_MAX);
+    let engines = server.engine_pool_for(&resolved.published).await;
+    let input = resolved.published.reads.local_search_view_input()?;
+    let (seeds, _) = input.inventory_seeds()?;
+    let inventory = InventorySelection {
+        seeds: &seeds,
+        facts: rift_server::EngineInventorySelection {
+            calls: false,
+            references: true,
+            reference_sites: rift_server::ReferenceSites::Uses,
+            enclosing: true,
+            occurrences: None,
+            types: rift_search::sparql::TypeSelection::default(),
+            batch_inputs: 1,
+        },
+    };
+
+    let (sender, begun) = tokio::sync::oneshot::channel();
+    let sender = std::sync::Mutex::new(Some(sender));
+    let started: PreparationStarted = Arc::new(move |awaited: &CancellationToken| {
+        let sender = sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(sender) = sender {
+            let _ = sender.send(());
+        }
+        let late = Instant::now() + HELD_MAX;
+        while !awaited.is_cancelled() && Instant::now() < late {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let end = tokio::time::Instant::now() + HELD_MAX;
+    let read = Box::pin(server.read_engine_inventory(&resolved, &engines, &inventory, end));
+    // The question ends here: the read that lost the race is dropped.
+    tokio::select! {
+        ended = PREPARATION_STARTED.scope(started, read) => {
+            return Err(format!("the preparation is held: {ended:?}").into());
+        }
+        begun = begun => begun?,
+    }
+
+    let next = server.lanes.read.run("next question", || Ok(()));
+    tokio::time::timeout(HELD_MAX / 2, next).await??;
+    Ok(())
+}
+
+/// A read of edges past its deadline fails with what it was doing on a settled index, and with the
+/// progress of the index while that is being built.
+#[tokio::test]
+async fn a_late_read_of_edges_names_what_it_was_doing()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use crate::blocking::Late;
+    use rift_error::errors::server::{read_capacity_timeout, read_unavailable};
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    crate::server::hermetic_workspace(&root, "[global]\nenabled=false\n")?;
+    std::fs::write(root.join("main.mjs"), "export function caller() {}\n")?;
+    let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+    // The map waits for the text index, whose progress is the reason until it is written.
+    let output = crate::output::OutputPolicy::All;
+    server.read_map("rift://map", output).await?;
+    assert!(!server.index_status().await.indexing);
+
+    let spent = RequestDeadline::starting(std::time::Duration::ZERO);
+    for (late, slug, said) in [
+        (
+            Some(Late::Queued),
+            read_capacity_timeout::SLUG,
+            "waiting for a free worker",
+        ),
+        (
+            Some(Late::Working),
+            read_unavailable::SLUG,
+            "reading the edges did not finish",
+        ),
+        (
+            None,
+            read_unavailable::SLUG,
+            "reading the edges from the language server did not finish",
+        ),
+    ] {
+        let error = server.edges_failure(spent, late).await;
+        assert_eq!(error.slug(), slug, "{late:?}: {error}");
+        assert!(error.detail().contains(said), "{late:?}: {error}");
+    }
+
+    server.publish_preparing_fixture().await?;
+    assert!(server.index_status().await.indexing);
+    for late in [Some(Late::Queued), Some(Late::Working), None] {
+        let error = server.edges_failure(spent, late).await;
+        assert_eq!(error.slug(), read_unavailable::SLUG, "{late:?}: {error}");
+        assert!(
+            error.detail().contains("the index is still"),
+            "{late:?}: {error}"
+        );
+    }
+    Ok(())
+}
+
+/// The longest a read of the fixture language server may take.
+#[cfg(unix)]
+const SPELLED_READ_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A project of `files` in `root`, whose language server knows each name by its spelling. The
+/// server and `requests`, the list of the requests it gets, stand in `beside`.
+#[cfg(unix)]
+async fn spelled_workspace(
+    (root, beside): (&std::path::Path, &std::path::Path),
+    language: &str,
+    files: &[(&str, &str)],
+) -> Result<RiftMcp, Box<dyn std::error::Error + Send + Sync>> {
+    let script = beside.join("engine.py");
+    std::fs::write(&script, include_str!("../../tests/spelling_fixture.py"))?;
+    let requests = beside.join("requests");
+    let command = serde_json::to_string(&[
+        std::borrow::Cow::from("python3"),
+        script.to_string_lossy(),
+        root.to_string_lossy(),
+        requests.to_string_lossy(),
+    ])?;
+    let configuration =
+        format!("[global]\nenabled=false\n[languages.{language}.lsp]\ncommand={command}\n");
+    crate::server::hermetic_workspace(root, &configuration)?;
+    for (name, text) in files {
+        std::fs::write(root.join(name), text)?;
+    }
+    let limits = rift_index::WorkspaceIndexLimits::default();
+    Ok(RiftMcp::build_settled(root, limits).await?)
+}
+
+#[cfg(unix)]
+const SPELLED_MANIFEST: (&str, &str) = (
+    "Cargo.toml",
+    "[package]\nname='fixture'\nversion='0.1.0'\nedition='2024'\n[lib]\npath='lib.rs'\n",
+);
+
+/// A value, a field, a pattern, a macro and its argument, a format string, a renamed import, a
+/// name another file exports again, a method of a trait, a function named by a keyword, an
+/// `impl` header, a function in a function, two declarations of one address, and a use outside
+/// every declaration of a file.
+#[cfg(unix)]
+const SPELLED_RUST: [(&str, &str); 4] = [
+    SPELLED_MANIFEST,
+    (
+        "lib.rs",
+        r#"mod base;
+mod uses;
+use base::{Shape, helper, renamed_one as other};
+pub use base::helper as shown;
+macro_rules! check {
+    ($value:expr) => {
+        $value
+    };
+}
+pub const LIMIT: usize = 3;
+pub struct Holder {
+    pub amount: usize,
+}
+impl Holder {
+    pub fn default() -> usize {
+        1
+    }
+}
+pub struct Square;
+impl Shape for Square {
+    fn area(&self) -> usize {
+        LIMIT
+    }
+}
+pub fn caller(holder: &Holder) -> usize {
+    let Holder { amount } = holder;
+    let chosen = helper;
+    assert_eq!(holder.amount, *amount);
+    println!("{LIMIT}");
+    fn nested() -> usize {
+        helper()
+    }
+    chosen() + other() + nested() + check!(Holder::default() + LIMIT)
+}
+pub fn measure(shape: &dyn Shape) -> usize {
+    shape.area()
+}
+#[cfg(unix)]
+pub fn split() -> usize {
+    helper()
+}
+#[cfg(not(unix))]
+pub fn split() -> usize {
+    LIMIT
+}
+"#,
+    ),
+    (
+        "base.rs",
+        r"use crate::LIMIT;
+pub trait Shape {
+    fn area(&self) -> usize;
+}
+pub fn helper() -> usize {
+    LIMIT
+}
+pub fn renamed_one() -> usize {
+    1
+}
+",
+    ),
+    (
+        "uses.rs",
+        r"use crate::shown;
+pub fn through() -> usize {
+    shown()
+}
+",
+    ),
+];
+
+/// The name of a module, whose first line declares a constant.
+#[cfg(unix)]
+const SPELLED_PYTHON: [(&str, &str); 2] = [
+    (
+        "base.py",
+        "LIMIT = 1\n\n\ndef helper():\n    return LIMIT\n",
+    ),
+    (
+        "main.py",
+        "import base\n\n\ndef caller():\n    return base.helper()\n",
+    ),
+];
+
+/// A quoted key, a number as a key, a property, a renamed import and a type in a comment.
+#[cfg(unix)]
+const SPELLED_TYPESCRIPT: [(&str, &str); 2] = [
+    ("base.ts", "export function target() {}\n"),
+    (
+        "main.ts",
+        r"import { target as other } from './base';
+export interface Options {
+  'dry-run': boolean;
+  size: number;
+}
+export const STATUS = {
+  404: 'gone',
+};
+/** Reads {@link Options}. */
+export function read(options: Options) {
+  other();
+  STATUS[404];
+  return options['dry-run'] ? options.size : 0;
+}
+",
+    ),
+];
+
+/// The references read from the names written in one address are those the whole project
+/// gives it, wherever the name stands.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_names_in_a_declaration_give_the_references_of_the_whole_read()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use rift_server::ReferenceSites;
+
+    let rust = [
+        ("#caller", "amount"),
+        ("#caller", "default"),
+        ("#caller", "#LIMIT"),
+        ("#caller", "#helper"),
+        ("#caller", "#renamed_one"),
+        ("#split", "#helper"),
+        ("#split", "#LIMIT"),
+        ("#measure", "area"),
+        ("#through", "#helper"),
+        ("/base", "#LIMIT"),
+    ];
+    let typescript = [
+        ("#read", "dry-run"),
+        ("#read", "size"),
+        ("#read", "404"),
+        ("#read", "#target"),
+        ("#read", "#Options"),
+    ];
+    let python = [("#caller", "#helper"), ("#helper", "#LIMIT")];
+    for (language, files, expected) in [
+        ("rust", &SPELLED_RUST[..], &rust[..]),
+        ("python", &SPELLED_PYTHON[..], &python[..]),
+        ("typescript", &SPELLED_TYPESCRIPT[..], &typescript[..]),
+    ] {
+        let (directory, beside) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let root = directory.path().canonicalize()?;
+        let server = spelled_workspace((&root, beside.path()), language, files).await?;
+        let published = Arc::clone(&server.published.read().await.current);
+        let resolved = ResolvedWorkspace::current(published, std::time::Duration::ZERO);
+        let engines = server.engine_pool_for(&resolved.published).await;
+        let input = resolved.published.reads.local_search_view_input()?;
+        let (declared, _) = input.inventory_seeds()?;
+        let read = async |seeds: &[SymbolAddress], reference_sites| {
+            let facts = rift_server::EngineInventorySelection {
+                calls: false,
+                references: true,
+                reference_sites,
+                enclosing: true,
+                occurrences: None,
+                types: rift_search::sparql::TypeSelection::default(),
+                batch_inputs: 4,
+            };
+            let inventory = InventorySelection { seeds, facts };
+            let end = tokio::time::Instant::now() + SPELLED_READ_MAX;
+            Box::pin(server.read_engine_inventory(&resolved, &engines, &inventory, end)).await
+        };
+        let whole = read(&declared, ReferenceSites::Uses).await?;
+        for (from, to) in expected {
+            let named = |edge: &rift_protocol::index::StoredEdge| {
+                edge.from.as_str().ends_with(from) && edge.to.as_str().contains(to)
+            };
+            assert!(
+                whole.edge_facts.iter().any(named),
+                "{from} {to}: {whole:#?}"
+            );
+        }
+        let owners = whole.edge_facts.iter().map(|edge| edge.from.clone());
+        let addresses: BTreeSet<_> = declared.iter().cloned().chain(owners).collect();
+        for address in addresses {
+            let one = read(std::slice::from_ref(&address), ReferenceSites::Names).await?;
+            let rows = |read: &InventoryRead| -> BTreeSet<String> {
+                let edges = read.edge_facts.iter();
+                edges
+                    .filter(|edge| edge.from == address)
+                    .map(|edge| format!("{edge:?}"))
+                    .collect()
+            };
+            assert_eq!(rows(&one), rows(&whole), "{}", address.as_str());
+            assert!(!one.partial, "{:?}", one.warnings);
+        }
+        server.engine_pool().await.shutdown().await;
+    }
+    Ok(())
+}
+
+/// The edges of one function take as many questions to the language server in a larger
+/// project as in a small one.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_edges_of_one_function_ask_nothing_about_the_rest_of_the_project()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::fmt::Write as _;
+
+    use TraversalDirection::{In, Out};
+
+    let mut asked = Vec::new();
+    for count in [2, 40] {
+        let (directory, beside) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let root = directory.path().canonicalize()?;
+        let library = "mod others;\npub struct Held;\npub fn target() {}\n\
+                       pub fn caller(_: &Held) {\n    target();\n}\n";
+        let mut others = String::new();
+        for other in 0..count {
+            writeln!(others, "pub fn other_{other}(_: &crate::Held) {{}}")?;
+        }
+        let files = [
+            SPELLED_MANIFEST,
+            ("lib.rs", library),
+            ("others.rs", others.as_str()),
+        ];
+        let server = spelled_workspace((&root, beside.path()), "rust", &files).await?;
+        let published = Arc::clone(&server.published.read().await.current);
+        let caller = crate::server::declared_fqdn(&published.reads, "caller")?;
+        let resolved = ResolvedWorkspace::current(published, std::time::Duration::ZERO);
+        let mut targets = BTreeSet::new();
+        for (kind, direction) in [
+            (EdgeKind::References, Out),
+            (EdgeKind::Extends, In),
+            (EdgeKind::Implements, In),
+            (EdgeKind::HasType, In),
+        ] {
+            let end = tokio::time::Instant::now() + SPELLED_READ_MAX;
+            let at = (&caller, direction);
+            let read = server.inventory_for_kind(&resolved, kind, at, None, end);
+            let read = Box::pin(read).await?;
+            let edges = read.edges(&caller, kind, direction);
+            targets.extend(edges.map(|edge| edge.to.as_str().to_owned()));
+        }
+        for target in ["#target", "#Held"] {
+            let found = targets.iter().any(|one| one.ends_with(target));
+            assert!(found, "{target}: {targets:?}");
+        }
+        server.engine_pool().await.shutdown().await;
+        let requests = std::fs::read_to_string(beside.path().join("requests"))?;
+        let questions = requests
+            .lines()
+            .filter(|one| one.starts_with("textDocument/"));
+        asked.push(questions.count());
+    }
+    assert_eq!(asked[0], asked[1]);
+    Ok(())
+}

@@ -14,6 +14,17 @@ use super::{AcquiredAdjacency, RequestDeadline, ResolvedWorkspace, RiftMcp, cove
 mod cache;
 pub(crate) use cache::EngineInventoryCache;
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Counts the reads that prepare questions for language servers.
+    static ENGINE_PREPARATIONS: Arc<std::sync::atomic::AtomicUsize>;
+    /// Runs on the worker at the start of such a preparation, with the token that ends it.
+    static PREPARATION_STARTED: PreparationStarted;
+}
+
+#[cfg(test)]
+type PreparationStarted = Arc<dyn Fn(&tokio_util::sync::CancellationToken) + Send + Sync>;
+
 /// The declarations a whole-inventory read walks and the facts it reads for each.
 #[derive(Clone, Copy)]
 struct InventorySelection<'seeds> {
@@ -227,6 +238,7 @@ impl RiftMcp {
             facts: rift_server::EngineInventorySelection {
                 calls: required.adjacency.calls,
                 references,
+                reference_sites: rift_server::ReferenceSites::Uses,
                 enclosing,
                 occurrences: required.occurrences,
                 types: rift_search::sparql::TypeSelection {
@@ -320,17 +332,17 @@ impl RiftMcp {
         deadline: RequestDeadline,
     ) -> Result<Arc<InventoryRead>, RiftError> {
         let end = deadline.graph_walk_end(resolved.capture_elapsed);
-        let acquired = tokio::time::timeout_at(
+        let acquired = crate::blocking::answered_by(
             deadline.at(),
             Box::pin(self.engine_inventory(resolved, engines, inventory, end)),
         )
         .await;
         match acquired {
             Ok(Err(error)) if error.slug() == rift_error::errors::lsp::engine_analyzing::SLUG => {
-                Err(self.readiness_error(deadline).await)
+                Err(self.edges_failure(deadline, None).await)
             }
             Ok(result) => result,
-            Err(_elapsed) => Err(self.readiness_error(deadline).await),
+            Err(late) => Err(self.edges_failure(deadline, Some(late)).await),
         }
     }
 
@@ -346,9 +358,13 @@ impl RiftMcp {
         if let Some(read) = cache.get(inventory.facts, tokio::time::Instant::now()) {
             return Ok(read);
         }
-        let read = self
-            .read_engine_inventory(resolved, engines, inventory, end)
-            .await?;
+        // No language server could answer a question about any file.
+        let read = if resolved.published.reads.uses_edge_engines(engines) {
+            self.read_engine_inventory(resolved, engines, inventory, end)
+                .await?
+        } else {
+            InventoryRead::default()
+        };
         self.accept_unmoved_tree(resolved).await?;
         let read = Arc::new(read);
         cache.remember(inventory.facts, Arc::clone(&read), end);
@@ -362,26 +378,47 @@ impl RiftMcp {
         inventory: &InventorySelection<'_>,
         end: tokio::time::Instant,
     ) -> Result<InventoryRead, RiftError> {
+        #[cfg(test)]
+        let _ = ENGINE_PREPARATIONS
+            .try_with(|reads| reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        #[cfg(test)]
+        let started = PREPARATION_STARTED.try_with(Arc::clone).ok();
         let reads = Arc::clone(&resolved.published.reads);
         let seeds = inventory.seeds.to_vec();
         let capture = Arc::clone(&reads);
+        let asked = Arc::clone(engines);
         let selection = inventory.facts;
         // Each engine answer below is compared with the captured edges of its seeds.
         let compared = seeds.len() > 1 && reads.uses_edge_engines(engines);
+        let shared = Arc::clone(&reads);
+        let prepare = move || {
+            if compared {
+                // A failure is not held, and the read below reports it.
+                let _ = shared.edges();
+            }
+        };
         let (files, mut read, sources) = self
             .lanes
             .read
-            .run("engine inventory files", move || {
+            .run_prepared_while_awaited("engine inventory files", prepare, move |awaited| {
+                #[cfg(test)]
+                if let Some(started) = started {
+                    started(awaited);
+                }
+                if awaited.is_cancelled() {
+                    return rift_error::errors::server::read_cancelled().fail();
+                }
                 if compared {
                     capture.edges()?;
                 }
-                let sources = if selection.references {
+                let sources = if selection.reads_uses() {
                     rift_server::DocumentSources::of(&capture)
                 } else {
                     rift_server::DocumentSources::default()
                 };
+                let stopped = || awaited.is_cancelled();
                 Ok((
-                    capture.engine_inventory_files(&seeds, selection)?,
+                    capture.engine_inventory_files(&seeds, &asked, selection, &stopped)?,
                     InventoryRead::default(),
                     sources,
                 ))
@@ -422,9 +459,6 @@ impl RiftMcp {
         }))
         .buffer_unordered(workers);
         tokio::pin!(requests);
-        read.partial = false;
-        read.warnings
-            .retain(|warning| !matches!(warning, ReadWarning::EdgeCoverageMissing { .. }));
         let mut coverage = EngineCoverage {
             occurrences: inventory.facts.occurrences.is_some(),
             ..EngineCoverage::default()
@@ -541,11 +575,13 @@ impl RiftMcp {
         Ok(())
     }
 
+    /// Reads the edges of `kind` that leave `address` (`Out`), or that reach it (`In`). The
+    /// answer can hold edges of other addresses too.
     pub(super) async fn inventory_for_kind(
         &self,
         resolved: &ResolvedWorkspace,
         kind: EdgeKind,
-        seed: Option<&SymbolAddress>,
+        (address, direction): (&SymbolAddress, TraversalDirection),
         occurrences: Option<rift_search::sparql::OccurrenceSelection>,
         end: tokio::time::Instant,
     ) -> Result<Arc<InventoryRead>, RiftError> {
@@ -557,6 +593,7 @@ impl RiftMcp {
         let facts = rift_server::EngineInventorySelection {
             calls: kind == EdgeKind::Calls,
             references: kind == EdgeKind::References,
+            reference_sites: rift_server::ReferenceSites::Uses,
             enclosing: kind == EdgeKind::References,
             occurrences,
             types: rift_search::sparql::TypeSelection {
@@ -572,21 +609,42 @@ impl RiftMcp {
                 return Ok(read);
             }
         }
-        if let Some(seed) = seed {
-            let engines = self.engine_pool_for(&resolved.published).await;
-            let seeds = [seed.clone()];
-            return self
-                .read_engine_inventory(
-                    resolved,
-                    &engines,
-                    &InventorySelection {
-                        seeds: &seeds,
-                        facts,
-                    },
-                    end,
-                )
-                .await
-                .map(Arc::new);
+        let engines = self.engine_pool_for(&resolved.published).await;
+        if !engines.serves_a_language() {
+            return Ok(Arc::new(InventoryRead::default()));
+        }
+        let (capture, asked) = (Arc::clone(&resolved.published.reads), Arc::clone(&engines));
+        let seed = address.clone();
+        let scope = self
+            .lanes
+            .read
+            .run("engine inventory scope", move || {
+                capture.engine_inventory_scope(&seed, (kind, direction), &asked)
+            })
+            .await?;
+        match scope {
+            rift_server::EngineInventoryScope::Nothing => {
+                return Ok(Arc::new(InventoryRead::default()));
+            }
+            rift_server::EngineInventoryScope::Address => {
+                let seeds = [address.clone()];
+                let facts = rift_server::EngineInventorySelection {
+                    reference_sites: rift_server::ReferenceSites::Names,
+                    ..facts
+                };
+                let inventory = InventorySelection {
+                    seeds: &seeds,
+                    facts,
+                };
+                return self
+                    .read_engine_inventory(resolved, &engines, &inventory, end)
+                    .await
+                    .map(Arc::new);
+            }
+            rift_server::EngineInventoryScope::Project => {}
+        }
+        if !resolved.published.reads.uses_edge_engines(&engines) {
+            return Ok(Arc::new(InventoryRead::default()));
         }
         let capture = Arc::clone(&resolved.published.reads);
         let seeds = self
@@ -596,7 +654,6 @@ impl RiftMcp {
                 Ok(capture.local_search_view_input()?.inventory_seeds()?.0)
             })
             .await?;
-        let engines = self.engine_pool_for(&resolved.published).await;
         self.engine_inventory(
             resolved,
             &engines,

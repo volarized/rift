@@ -111,13 +111,22 @@ impl RiftMcp {
         end: tokio::time::Instant,
     ) -> Result<ProviderClaims, RiftError> {
         let claims = Box::pin(self.provider_claims(resolved, requests, directions, end));
-        tokio::time::timeout_at(end, claims)
+        let time = end.saturating_duration_since(tokio::time::Instant::now());
+        crate::blocking::answered_by(end, claims)
             .await
-            .unwrap_or_else(|_elapsed| {
-                Err(rift_error::errors::server::read_unavailable()
-                    .operation("engine references")
-                    .detail("the request readiness deadline elapsed")
-                    .error())
+            .unwrap_or_else(|late| {
+                Err(match late {
+                    crate::blocking::Late::Queued => super::super::late_failure(late, time),
+                    crate::blocking::Late::Working => {
+                        rift_error::errors::server::read_unavailable()
+                            .operation("engine references")
+                            .detail(
+                                "reading the edges from the language server took longer than \
+                                 the request may",
+                            )
+                            .error()
+                    }
+                })
             })
     }
 
@@ -246,7 +255,7 @@ impl RiftMcp {
                 Box::pin(self.inventory_for_kind(
                     resolved,
                     EdgeKind::References,
-                    None,
+                    (fqdn, direction),
                     Some(occurrences),
                     end,
                 ))
@@ -255,9 +264,9 @@ impl RiftMcp {
             }
         });
         for kind in INVENTORY_KINDS {
-            let seed = (direction == TraversalDirection::Out).then_some(fqdn);
+            let at = (fqdn, direction);
             answers.push(
-                Box::pin(self.inventory_for_kind(resolved, kind, seed, None, end))
+                Box::pin(self.inventory_for_kind(resolved, kind, at, None, end))
                     .await
                     .map(|inventory| inventory_rows(&inventory, kind, fqdn, direction)),
             );
