@@ -121,7 +121,7 @@ pub struct RustRename<'text> {
 }
 
 /// Each `X as Y` in the `use` items of `source`, or `None` where that takes more than
-/// [`READS_MAX`] reads of `source`: any type can then have another name.
+/// four reads of `source`: any type can then have another name.
 ///
 /// Read from the text alone, so what only looks like an item counts too: there can be a
 /// rename too many. One whose names a macro fills in is left out.
