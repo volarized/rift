@@ -1313,3 +1313,72 @@ async fn the_edges_to_one_type_ask_nothing_about_the_rest_of_the_project()
     assert_eq!(asked[0], asked[1]);
     Ok(())
 }
+
+/// The global index answers and holds no such package: the installed sources name the target.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_package_the_index_does_not_hold_is_named_from_its_installed_sources()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::routing::{get, post};
+    use serde_json::{Value, json};
+
+    use crate::server::candidates::graph_query::tests;
+
+    let mut stats = tests::graph_capabilities(&["cargo"], &[]);
+    stats["capabilities"]["supported_features"] =
+        json!(["search", "symbols", "declarations", "sources"]);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let positions = Arc::clone(&asked);
+    let index = axum::Router::new()
+        .route(
+            "/rift/v1/stats",
+            get(move || async move { tests::json_response(&stats) }),
+        )
+        .route(
+            "/rift/v1/sources",
+            post(move |bytes: axum::body::Bytes| async move {
+                let request: Value = serde_json::from_slice(&bytes).expect("declaration request");
+                let missing: Vec<_> = request["positions"]
+                    .as_array()
+                    .expect("positions")
+                    .iter()
+                    .map(|position| json!({"outcome": "missing", "position": position}))
+                    .collect();
+                positions.fetch_add(missing.len(), Ordering::Relaxed);
+                tests::json_response(&json!({ "results": missing }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let global = format!(
+        "endpoint='http://{}/rift'\nattempts=1",
+        listener.local_addr()?
+    );
+    let service = tokio::spawn(async move { axum::serve(listener, index).await });
+
+    let (directory, cache) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let root = directory.path().canonicalize()?;
+    tests::dependency_inventory::two_release_workspace(&root, cache.path(), &global)?;
+    let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+    let published = Arc::clone(&server.published.read().await.current);
+    let resolved = ResolvedWorkspace::current(published, std::time::Duration::ZERO);
+    let keep = SymbolAddress::parse("rift://symbol/rust/old#keep")?;
+    let end = tokio::time::Instant::now() + SPELLED_READ_MAX;
+    let at = (&keep, TraversalDirection::Out);
+    let read =
+        Box::pin(server.inventory_for_kind(&resolved, EdgeKind::HasType, at, None, end)).await?;
+    let types: BTreeSet<_> = read
+        .edges(&keep, EdgeKind::HasType, TraversalDirection::Out)
+        .map(|edge| edge.to.as_str())
+        .collect();
+    assert!(asked.load(Ordering::Relaxed) > 0, "the index was asked");
+    assert!(
+        types.contains("rift://symbol/rust/serde_json/value#Value"),
+        "{types:?}: {:?}",
+        read.warnings
+    );
+    server.engine_pool().await.shutdown().await;
+    service.abort();
+    Ok(())
+}

@@ -696,7 +696,11 @@ async fn a_package_source_over_the_file_bound_is_reported_by_its_publication() -
 /// A workspace whose members `old` and `new` each use `serde_json::Value` of their own release
 /// of the package, with an engine that finds each in the installed folder of its release.
 #[cfg(unix)]
-fn two_release_workspace(root: &Path, cache: &Path, global: &str) -> TestResult {
+pub(in crate::server::candidates::graph_query) fn two_release_workspace(
+    root: &Path,
+    cache: &Path,
+    global: &str,
+) -> TestResult {
     use std::fmt::Write as _;
 
     const RELEASES: [(&str, &str); 2] = [("old", "0.9.0"), ("new", "1.0.0")];
