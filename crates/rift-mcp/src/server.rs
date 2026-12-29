@@ -1646,15 +1646,8 @@ impl RiftMcp {
             Some(settings) => settings.current().timeouts,
             None => self.server_configuration().await.timeouts,
         };
-        let (tool, time) = match operation {
-            "symbols" => ("symbols", times.symbols),
-            "sources" => ("sources", times.sources),
-            "change" => ("change", times.change),
-            "edges" => ("edges", times.edges),
-            "flows" => ("flows", times.flows),
-            "map" => ("map", times.map),
-            "search" | "search_candidates" | "search_retrieval" => ("search", times.search),
-            _ => return Ok(answer.await),
+        let Some((tool, time)) = times.tool(operation) else {
+            return Ok(answer.await);
         };
         let budget = Duration::from_millis(times.index.milliseconds());
         let index = RequestDeadline {
@@ -2718,11 +2711,6 @@ impl RiftMcp {
     /// as the server takes values over.
     pub(crate) fn follow_server_settings(&self, settings: ServerSettings) {
         self.validation.feed_server_settings(settings);
-    }
-
-    /// The lanes the server's blocking work runs on.
-    pub(crate) fn worker_lanes(&self) -> WorkerLanes {
-        self.lanes.clone()
     }
 
     /// The `[server]` table from the currently published acceptance, or the
@@ -8742,14 +8730,13 @@ done
 
     /// Occupied permits do not change the configured worker count (issue #503).
     #[tokio::test]
-    async fn server_table_sizes_blocking_pool_and_queue_wait() -> TestResult {
+    async fn server_table_sizes_blocking_pool() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        let configured = "[server]\nnum_workers = 2\nworker_queue_timeout = \"1250ms\"\n";
+        let configured = "[server]\nnum_workers = 2\n";
         super::hermetic_workspace(directory.path(), configured)?;
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-        assert_eq!(server.lanes.read.queue_timeout_ms(), 1_250);
         // Work of the new server may hold the permits; how long is not the claim here.
         let held = tokio::time::timeout(
             Duration::from_secs(30),
@@ -8766,10 +8753,6 @@ done
     async fn missing_server_table_keeps_default_blocking_policy() -> TestResult {
         let (_directory, server) = fixture().await?;
         let default_table = rift_protocol::configuration::ServerConfiguration::default();
-        assert_eq!(
-            server.lanes.read.queue_timeout_ms(),
-            default_table.worker_queue_timeout.milliseconds()
-        );
         assert_eq!(
             server.lanes.read.rayon_pool.current_num_threads() as u64,
             default_table.num_workers
@@ -9915,7 +9898,6 @@ done
             r#"
 [server]
 num_workers = 1
-worker_queue_timeout = "500ms"
 [server.timeouts]
 index = "1s"
 symbols = "41ms"
@@ -9979,7 +9961,7 @@ map = "47ms"
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         super::hermetic_workspace(directory.path(), "[server]\ntimeouts.index = '1s'\n")?;
         let mut assembled = unsupervised_server(directory.path()).await?;
-        assembled.server.lanes = super::WorkerLanes::isolated(1, 2_000);
+        assembled.server.lanes = super::WorkerLanes::isolated(1);
         let permit = Arc::clone(&assembled.server.lanes.read.operations)
             .acquire_owned()
             .await?;
@@ -9998,7 +9980,7 @@ map = "47ms"
             return Err("an unavailable graph worker must exhaust the request deadline".into());
         };
         assert!(
-            format!("{failure:?}").contains("rift.server.read_capacity_timeout"),
+            format!("{failure:?}").contains("rift.server.read_unavailable"),
             "{failure:?}"
         );
         let budget = Duration::from_secs(1);
@@ -14120,7 +14102,7 @@ done
     #[tokio::test]
     async fn an_internal_search_ends_with_its_request_and_frees_its_permit() -> TestResult {
         let (directory, mut assembled) = unsupervised_fixture().await?;
-        assembled.server.lanes = super::WorkerLanes::isolated(1, 60_000);
+        assembled.server.lanes = super::WorkerLanes::isolated(1);
         let root = directory.path().to_path_buf();
         assembled
             .server
@@ -16215,7 +16197,7 @@ done
     async fn a_search_that_lists_its_hits_takes_no_place_of_a_graph_query() -> TestResult {
         let (_directory, mut assembled) = unsupervised_fixture().await?;
         search_after_population(&assembled.server, "beacon").await?;
-        assembled.server.lanes = super::WorkerLanes::isolated(2, 60_000);
+        assembled.server.lanes = super::WorkerLanes::isolated(2);
         let server = &assembled.server;
         let joined = "SELECT ?target { SERVICE :search { ?hit :query 'beacon'; :scope 'local'; \
              :target 'symbol'; :symbol ?symbol } ?symbol :calls ?target }";
@@ -16235,10 +16217,9 @@ done
 
         assert_eq!(query_rows(server, &files_holding("beacon")).await?, Some(1));
 
-        server.lanes.set_queue_timeout(Duration::from_millis(200));
-        let deadline = RequestDeadline::starting(Duration::from_secs(60));
+        let deadline = RequestDeadline::starting(Duration::from_millis(200));
         let refused = query_failure(server, joined, deadline).await?;
-        assert_eq!(refused.slug(), errors::server::read_capacity_timeout::SLUG);
+        assert_eq!(refused.slug(), errors::server::read_unavailable::SLUG);
         assert!(refused.to_string().contains("graph query"), "{refused}");
 
         release.send(())?;
@@ -16298,7 +16279,7 @@ done
         rift_history::fixture::commit_all(&root, "seed");
         let mut server = RiftMcp::build_settled(&root, WorkspaceIndexLimits::default()).await?;
         search_after_population(&server, "lantern").await?;
-        server.lanes = super::WorkerLanes::isolated(1, 30_000);
+        server.lanes = super::WorkerLanes::isolated(1);
         Ok((directory, server))
     }
 

@@ -1659,8 +1659,7 @@ mod tests {
         Ok(())
     }
 
-    /// Another reader takes the only worker again and again, each time for longer than the
-    /// queue timeout: the answer still has every edge and every place.
+    /// Another reader takes the only worker again and again: the answer still has every edge and every place.
     #[tokio::test]
     async fn an_answer_keeps_its_edges_while_the_workers_stay_busy() -> TestResult {
         let (_directory, mut server) = edge_server(
@@ -1677,7 +1676,7 @@ mod tests {
         assert!(outgoing.items.len() >= 2, "{outgoing:#?}");
         assert!(outgoing.items.iter().all(|edge| edge.path.is_some()));
 
-        server.lanes = WorkerLanes::isolated(1, 60_000);
+        server.lanes = WorkerLanes::isolated(1);
         let params: rift_protocol::mcp_symbol::SymbolsParams =
             serde_json::from_value(json!({"symbol": "rift://symbol/typescript/index#hub"}))?;
         let request = params.request(None)?;
@@ -1685,7 +1684,6 @@ mod tests {
             .under_one_deadline(Box::pin(async {
                 let Json(reads) = Box::pin(server.read_symbols(request.clone())).await?;
                 let mut result = rift_protocol::mcp_symbol::SymbolsResult::present(reads, &params);
-                server.lanes.set_queue_timeout(Duration::from_millis(50));
                 let workers = Arc::clone(&server.lanes.read.operations);
                 let mut held = Arc::clone(&workers).acquire_owned().await.ok();
                 let other = tokio::spawn(async move {
@@ -2944,7 +2942,7 @@ mod tests {
         assert!(whole.symbols[0].sources[0].edges.is_some(), "{whole:#?}");
         // The call gets `reads` reads of the one worker, and every later one fails.
         for reads in 0..32 {
-            server.lanes = WorkerLanes::isolated(1, 60_000);
+            server.lanes = WorkerLanes::isolated(1);
             let workers = Arc::clone(&server.lanes.read.operations);
             let mut held = Arc::clone(&workers).acquire_owned().await?;
             let asked = server.clone();
@@ -2980,7 +2978,7 @@ mod tests {
     #[tokio::test]
     async fn the_sources_after_the_first_are_read_at_once() -> TestResult {
         let (_directory, mut server) = edge_server(FAN).await?;
-        server.lanes = WorkerLanes::isolated(4, 60_000);
+        server.lanes = WorkerLanes::isolated(4);
         let names = ["hub", "a", "user", "b", "c"];
         let addresses = names.map(|name| format!("rift://symbol/typescript/index#{name}"));
         let params: rift_protocol::mcp_symbol::SymbolsParams =
@@ -3059,7 +3057,7 @@ mod tests {
         let refusals = async { tokio::join!(Box::pin(publications), Box::pin(pages), working) };
         let limit = Duration::from_secs(10);
         let (publications, pages, working) = tokio::time::timeout(limit, refusals).await?;
-        let queued = "edges was still waiting for a free worker after 100 ms";
+        let queued = "cannot complete edges now: detail waiting for a free worker did not finish within 100ms";
         let unfinished = "reading the edges did not finish within 100ms";
         for (refused, expected) in [
             (publications.err(), queued),
@@ -3990,7 +3988,7 @@ mod tests {
     #[tokio::test]
     async fn exact_symbol_waiting_for_capture_capacity_observes_cancellation() -> TestResult {
         let (_directory, mut server) = fixture().await?;
-        server.lanes = WorkerLanes::isolated(1, 60_000);
+        server.lanes = WorkerLanes::isolated(1);
         let pool = server.lanes.read.clone();
         let (started, admitted) = tokio::sync::oneshot::channel();
         let (release, held) = std::sync::mpsc::sync_channel(0);

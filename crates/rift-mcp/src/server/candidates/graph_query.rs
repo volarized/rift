@@ -1774,9 +1774,12 @@ pub(super) fn deadline_failure(budget: std::time::Duration) -> RiftError {
 /// The failure of a query that `late` held up until its `budget` ended.
 fn late_failure(late: Late, budget: std::time::Duration) -> RiftError {
     match late {
-        Late::Queued => errors::server::read_capacity_timeout()
+        Late::Queued => errors::server::read_unavailable()
             .operation("graph query")
-            .timeout_ms(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX))
+            .detail(format!(
+                "waiting for a free worker took {}ms",
+                budget.as_millis()
+            ))
             .error(),
         Late::Working => deadline_failure(budget),
     }

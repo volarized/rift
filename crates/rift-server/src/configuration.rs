@@ -30,7 +30,16 @@ pub(crate) const CONFIGURATION_PARENTS_MAX: usize =
 /// variable naming a key is malformed or names no key; or when a value breaks
 /// a documented bound.
 pub fn load_configuration(root: &Path) -> Result<WorkspaceConfiguration, RiftError> {
-    load(None, root)
+    load(None, root, &ConfigurationEnvironment::from_process())
+}
+
+/// Checks the file itself before starting a server. A refused variable is
+/// reported by the running server on the requests it affects.
+///
+/// # Errors
+/// As [`load_configuration`], without environment overrides.
+pub fn validate_configuration_file(root: &Path) -> Result<(), RiftError> {
+    load(None, root, &ConfigurationEnvironment::default()).map(drop)
 }
 
 /// Where a workspace sees one project it loads: the workspace root, and the
@@ -55,7 +64,11 @@ pub fn load_configuration_within(
     origin: ProjectOrigin<'_>,
     root: &Path,
 ) -> Result<WorkspaceConfiguration, RiftError> {
-    load(Some(origin), root)
+    load(
+        Some(origin),
+        root,
+        &ConfigurationEnvironment::from_process(),
+    )
 }
 
 /// Loads the project at `root`; a refusal names its file as `origin` sees it,
@@ -63,6 +76,7 @@ pub fn load_configuration_within(
 fn load(
     origin: Option<ProjectOrigin<'_>>,
     root: &Path,
+    environment: &ConfigurationEnvironment,
 ) -> Result<WorkspaceConfiguration, RiftError> {
     let normalized = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let root = normalized.as_path();
@@ -73,19 +87,28 @@ fn load(
         |origin| configuration_file_name(origin, root, &file),
     );
     let document = read_document(configuration_root, &named)?;
+    let located = |error: RiftError| {
+        if error.slug() != errors::core::configuration_malformed::SLUG {
+            return error;
+        }
+        let error = error.with(ErrorContext::with_flags(
+            "path",
+            file.display().to_string(),
+            false,
+            false,
+        ));
+        if let Some(raw) = &document
+            && let Some(revision) = committed_configuration(configuration_root, raw)
+        {
+            return error.with(ErrorContext::with_flags("revision", revision, false, false));
+        }
+        error
+    };
     if configuration_root == root {
-        return accept_root(
-            root,
-            &named,
-            document.as_deref(),
-            &ConfigurationEnvironment::from_process(),
-        );
+        return accept_root(root, &named, document.as_deref(), environment).map_err(located);
     }
-    let configuration = accept_workspace(
-        &named,
-        document.as_deref(),
-        &ConfigurationEnvironment::from_process(),
-    )?;
+    let configuration =
+        accept_workspace(&named, document.as_deref(), environment).map_err(located)?;
     let selected =
         std::fs::canonicalize(root).map_err(|error| profile_invalid("", &error.to_string()))?;
     let profiles = profile_roots(configuration_root, &configuration)?;
@@ -93,10 +116,18 @@ fn load(
         .into_iter()
         .find(|(_, path)| *path == selected)
         .and_then(|(name, _)| configuration.for_profile(&name))
-        .map_or_else(
-            || accept_workspace(&named, None, &ConfigurationEnvironment::from_process()),
-            Ok,
-        )
+        .map_or_else(|| accept_workspace(&named, None, environment), Ok)
+}
+
+/// A working copy edit must never be attributed to the commit it replaced.
+fn committed_configuration(root: &Path, raw: &str) -> Option<String> {
+    let repository = rift_history::Repository::open(root).ok()?;
+    let head = repository.resolve("HEAD").ok()?;
+    let file = repository
+        .tree_file(&head, WORKSPACE_CONFIGURATION_FILE)
+        .ok()??;
+    let bytes = repository.blob_bytes(&file, raw.len()).ok()?;
+    (bytes == raw.as_bytes()).then(|| head.commit_id())
 }
 
 /// Accepts `document` as the `rift.toml` of the project at `root` with every check
@@ -496,6 +527,49 @@ mod tests {
             Some(raw),
             &ConfigurationEnvironment::default(),
         )
+    }
+
+    #[test]
+    fn process_variables_belong_to_projects_that_define_the_process() {
+        let apply = |raw, variable| {
+            accept_workspace(
+                WORKSPACE_CONFIGURATION_FILE,
+                Some(raw),
+                &ConfigurationEnvironment::from_variables([(variable, "12s")]),
+            )
+        };
+        let variable = "RIFT_LSP_SHARED_TIMEOUTS_START";
+        let other = "[lsp.other]\ncommand = ['engine']";
+        assert!(apply(other, variable).is_ok());
+        let owner = "[lsp.shared]\ncommand = ['engine']";
+        assert!(apply(owner, "RIFT_LSP_SHARED_TIMEOUTS_UNKNOWN").is_err());
+        assert!(apply(owner, "RIFT_LSP_SHARED_ENGINE_TIMEOUTS_START").is_ok());
+        assert_eq!(
+            apply(owner, variable).expect("named").lsp["shared"]
+                .timeouts
+                .start
+                .milliseconds(),
+            12_000
+        );
+    }
+
+    #[test]
+    fn timeout_refusals_name_the_whole_process_setting() {
+        for path in ["languages.python.lsp", "lsp.shared"] {
+            for op in ["start", "request"] {
+                let key = format!("{path}.timeouts.{op}");
+                let error = accept(&format!(
+                    "[{path}]\ncommand = ['engine']\ntimeouts.{op} = '1ms'"
+                ))
+                .expect_err("short");
+                assert!(
+                    error
+                        .context()
+                        .any(|(name, value)| name == "field" && value == key),
+                    "{error}"
+                );
+            }
+        }
     }
 
     #[test]

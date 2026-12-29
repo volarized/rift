@@ -534,7 +534,7 @@ async fn a_dropped_preparation_gives_its_worker_place_back()
     )?;
     let mut server =
         RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
-    server.lanes = crate::blocking::WorkerLanes::isolated(1, 60_000);
+    server.lanes = crate::blocking::WorkerLanes::isolated(1);
     let published = Arc::clone(&server.published.read().await.current);
     let resolved = ResolvedWorkspace::current(published, HELD_MAX);
     let engines = server.engine_pool_for(&resolved.published).await;
@@ -589,7 +589,7 @@ async fn a_dropped_preparation_gives_its_worker_place_back()
 async fn a_late_read_of_edges_names_what_it_was_doing()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use crate::blocking::Late;
-    use rift_error::errors::server::{read_capacity_timeout, read_unavailable};
+    use rift_error::errors::server::read_unavailable;
 
     let directory = tempfile::tempdir()?;
     let root = directory.path().canonicalize()?;
@@ -605,7 +605,7 @@ async fn a_late_read_of_edges_names_what_it_was_doing()
     for (late, slug, said) in [
         (
             Some(Late::Queued),
-            read_capacity_timeout::SLUG,
+            read_unavailable::SLUG,
             "waiting for a free worker",
         ),
         (
@@ -1557,7 +1557,7 @@ async fn the_edges_of_the_project_are_assembled_by_one_question_at_a_time()
     let limits = rift_index::WorkspaceIndexLimits::default();
     for ends_early in [false, true] {
         let mut server = RiftMcp::build_settled(&root, limits).await?;
-        server.lanes = crate::blocking::WorkerLanes::isolated(1, 60_000);
+        server.lanes = crate::blocking::WorkerLanes::isolated(1);
         let reads = Arc::clone(&server.published.read().await.current.reads);
         assert!(!reads.holds_edges());
         let question = {

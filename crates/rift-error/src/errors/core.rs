@@ -336,6 +336,17 @@ error_namespace! {
         },
     }
 
+    configuration_shared_process {
+        message = "{language} uses the shared language server {process}",
+        action = "set {setting} instead of {variable}",
+        fields = {
+            language: required(string),
+            process: required(string),
+            setting: required(string),
+            variable: required(string),
+        },
+    }
+
     configuration_variable_malformed {
         message = "configuration variable value does not match its documented shape",
         action = "correct the reported configuration field, then retry",

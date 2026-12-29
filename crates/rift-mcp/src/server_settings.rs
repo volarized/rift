@@ -41,11 +41,6 @@ impl ServerSettings {
         Duration::from_millis(self.0.borrow().timeouts.index.milliseconds())
     }
 
-    /// The bound of one wait for a free worker.
-    pub(crate) fn worker_queue_timeout(&self) -> Duration {
-        Duration::from_millis(self.0.borrow().worker_queue_timeout.milliseconds())
-    }
-
     /// Takes over the values of `accepted` that need no restart, and answers whether one of
     /// them changed. A value that needs a restart keeps the one in force.
     pub(crate) fn take_over(&self, accepted: &ServerConfiguration) -> bool {
@@ -99,7 +94,6 @@ mod tests {
                 max: 12_100,
             }),
             workspaces: started.workspaces + 1,
-            worker_queue_timeout: rift_protocol::configuration::Duration::from_millis(1_250),
             timeouts: rift_protocol::configuration::ServerTimeouts {
                 idle: rift_protocol::configuration::Duration::from_millis(5_000),
                 index: rift_protocol::configuration::Duration::from_millis(2_000),

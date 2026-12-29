@@ -378,7 +378,13 @@ mod tests {
     fn test_the_running_server_takes_over_its_limits_and_timeouts() {
         for property in [
             "server.workspaces",
-            "server.worker_queue_timeout",
+            "server.timeouts.symbols",
+            "server.timeouts.sources",
+            "server.timeouts.change",
+            "server.timeouts.edges",
+            "server.timeouts.flows",
+            "server.timeouts.map",
+            "server.timeouts.search",
             "server.timeouts.idle",
             "server.timeouts.index",
             "server.validation_interval",

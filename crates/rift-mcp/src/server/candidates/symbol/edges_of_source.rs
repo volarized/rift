@@ -16,7 +16,6 @@ use rift_protocol::symbol_read::{SYMBOL_FQDNS_MAX, SYMBOL_MAX_RESULTS, SymbolCan
 
 use super::super::{RiftMcp, ToolFailure};
 use super::edge_answer::PlacedFirst;
-use crate::blocking::completing_answer;
 use crate::global::unnamed::LibraryNames;
 use crate::output::Json;
 use crate::server::RequestDeadline;
@@ -44,8 +43,7 @@ impl RiftMcp {
     /// Adds the nearest edges to each local source of `result`, when `params` includes them.
     /// They are those the index holds; `edges` also asks the language engine for its own.
     /// A local source in a language for which no edges are made keeps none: nothing is read for
-    /// it, and one line of the log names these languages. The reads wait for their workers as
-    /// [`completing_answer`] says.
+    /// it, and one line of the log names these languages.
     ///
     /// # Errors
     ///
@@ -107,7 +105,7 @@ impl RiftMcp {
                 .try_collect::<()>()
                 .await
         })));
-        let attached = completing_answer(edges).await;
+        let attached = edges.await;
         names.log_pending("symbols");
         attached
     }
@@ -412,8 +410,8 @@ impl RiftMcp {
     /// with their files and lines, read in one request; a symbol that has none maps to none.
     /// They are those of the state of the files that a read of `source` at `revision` answers
     /// from: a commit or the staged files that the address of `source` names itself count as
-    /// well. The files of a submodule are not looked up, and the server log says so. The read
-    /// waits for its workers as [`completing_answer`] says. No symbol has a place when analysis
+    /// well. The files of a submodule are not looked up, and the server log says so.
+    /// No symbol has a place when analysis
     /// published no usable declarations of them, and the server log says so.
     ///
     /// # Errors
@@ -461,7 +459,7 @@ impl RiftMcp {
                     .error(),
             )
         })?;
-        let read = completing_answer(Box::pin(self.read_held_symbols(lookup))).await;
+        let read = Box::pin(self.read_held_symbols(lookup)).await;
         let Json(reads) = match read {
             Ok(reads) => reads,
             Err(error) => {

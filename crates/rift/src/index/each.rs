@@ -65,6 +65,23 @@ pub(super) enum EntryResult<T> {
 #[serde(tag = "outcome", rename = "failed")]
 pub(super) struct Failed {
     pub(super) error: String,
+    #[serde(skip)]
+    configuration: Option<RiftError>,
+}
+
+impl Failed {
+    pub(super) fn from_error(error: RiftError) -> Self {
+        match crate::ConfigurationProblem::read(&error) {
+            Some(problem) => Self {
+                error: problem.location(),
+                configuration: Some(error),
+            },
+            None => Self {
+                error: error.to_string(),
+                configuration: None,
+            },
+        }
+    }
 }
 
 /// One index an operation visits: whom it belongs to, where it is, and how it is named.
@@ -155,9 +172,7 @@ pub(super) async fn for_each_target<T>(
         }
         let result = match act(&target.root).await {
             Ok(done) => EntryResult::Done(done),
-            Err(error) => EntryResult::Failed(Failed {
-                error: error.to_string(),
-            }),
+            Err(error) => EntryResult::Failed(Failed::from_error(error)),
         };
         entries.push(IndexEntry {
             project: target.project,
@@ -183,20 +198,43 @@ pub(super) fn incomplete<T>(
     operation: IndexOperation,
     entries: &[IndexEntry<T>],
 ) -> Option<RiftError> {
-    let failed: Vec<_> = entries
-        .iter()
-        .filter_map(|entry| match &entry.result {
-            EntryResult::Failed(Failed { error }) => Some(format!("{}: {error}", entry.label)),
-            EntryResult::Done(_) => None,
-        })
-        .collect();
-    (!failed.is_empty()).then(|| {
-        errors::cli::index_operation_incomplete()
+    let failures = entries.iter().filter_map(|entry| match &entry.result {
+        EntryResult::Failed(failure) => Some((entry.label.as_str(), failure)),
+        EntryResult::Done(_) => None,
+    });
+    summary(operation, entries.len(), failures)
+}
+
+/// Each failed index points to its file. The details travel once per file.
+pub(super) fn summary<'a>(
+    operation: IndexOperation,
+    total: usize,
+    failures: impl Iterator<Item = (&'a str, &'a Failed)>,
+) -> Option<RiftError> {
+    let mut details = Vec::new();
+    let mut files = std::collections::BTreeMap::new();
+    for (name, failure) in failures {
+        details.push(format!("{name}: {}", failure.error));
+        if let Some(error) = &failure.configuration {
+            files.entry(&failure.error).or_insert(error);
+        }
+    }
+    (!details.is_empty()).then(|| {
+        let mut error = errors::cli::index_operation_incomplete()
             .operation(operation.name())
-            .failed(u64::try_from(failed.len()).unwrap_or(u64::MAX))
-            .total(u64::try_from(entries.len()).unwrap_or(u64::MAX))
-            .detail(failed.join("; "))
-            .error()
+            .failed(u64::try_from(details.len()).unwrap_or(u64::MAX))
+            .total(u64::try_from(total).unwrap_or(u64::MAX))
+            .detail(details.join("; "))
+            .error();
+        for cause in files.into_values() {
+            error = error.with(rift_error::ErrorContext::with_flags(
+                "configuration",
+                rift_error::ErrorValue::cause(cause.clone()),
+                false,
+                false,
+            ));
+        }
+        error
     })
 }
 

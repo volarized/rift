@@ -331,6 +331,18 @@ pub async fn run_process() -> ExitCode {
     {
         output.start_line(&line);
     }
+    // Validate before a foreground server leaves the selected worktree and
+    // before server log records can follow the JSON refusal on stderr.
+    if matches!(
+        &cli.command,
+        Some(CliCommand::Server {
+            command: server::ServerCommand::Start { .. }
+        })
+    ) && let Err(error) = server::validate_start(Path::new("."))
+    {
+        report_error(&output, &path, &CliError::Server(error));
+        return ExitCode::FAILURE;
+    }
     let serves = cli.records_logs();
     let logs = serves.then(|| rift_mcp::logs_configuration(&logs_root(&cli, Path::new("."))));
     let mut tracing_builder = tracing_builder(serves, cli.stderr_audience(), logs.as_ref())
@@ -448,6 +460,10 @@ impl CliError {
     /// A pipe or a terminal without glyph support reads ASCII branches and `[error]`.
     fn lines(&self, style: OutputStyle) -> Vec<StatusLine> {
         let error = self.registered();
+        if let Some(problem) = ConfigurationProblem::read(error) {
+            return problem.lines(style);
+        }
+        let diagnostics = index_diagnostics(error);
         // A worktree the repository does not have is answered as the CLI reference shows: the
         // refusal and the list of worktrees, with no code and no hint.
         if error.slug() == rift_error::errors::cli::index_worktree_unknown::SLUG {
@@ -471,7 +487,14 @@ impl CliError {
             }
             .hanging_indent(if glyphs { 2 } else { 8 }),
         ];
-        let causes = rift_error::causes(self);
+        let causes = if diagnostics.is_empty() {
+            rift_error::causes(self)
+        } else {
+            for diagnostic in diagnostics {
+                lines.extend(diagnostic.lines(style));
+            }
+            Vec::new()
+        };
         for (index, cause) in causes.iter().enumerate() {
             let last = index + 1 == causes.len();
             let branch = match (glyphs, last) {
@@ -526,13 +549,23 @@ impl CliError {
 
     /// The failure as the one JSON document `--json` writes to stderr.
     fn document(&self, path: &str) -> ErrorDocument {
+        let configuration = ConfigurationProblem::read(self.registered());
+        let diagnostics = index_diagnostics(self.registered());
         ErrorDocument {
             command: path.to_owned(),
             error: ErrorFields {
                 code: self.code(),
                 slug: self.slug(),
-                message: self.to_string(),
-                causes: rift_error::causes(self),
+                message: configuration
+                    .as_ref()
+                    .map_or_else(|| self.to_string(), ConfigurationProblem::headline),
+                causes: if diagnostics.is_empty() {
+                    rift_error::causes(self)
+                } else {
+                    Vec::new()
+                },
+                configuration,
+                diagnostics,
             },
         }
     }
@@ -557,6 +590,157 @@ struct ErrorFields {
     message: String,
     /// Each cause below the failure, outermost first.
     causes: Vec<String>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    configuration: Option<ConfigurationProblem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    diagnostics: Vec<ConfigurationProblem>,
+}
+
+/// The configuration fields shared by a single refusal and an index summary.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+struct ConfigurationProblem {
+    path: String,
+    revision: Option<String>,
+    line: usize,
+    column: usize,
+    key: Option<String>,
+    accepted: Vec<String>,
+    problem: String,
+    hint: String,
+    #[serde(skip)]
+    excerpt: Vec<(usize, String)>,
+}
+
+impl ConfigurationProblem {
+    fn read(error: &rift_error::RiftError) -> Option<Self> {
+        use std::error::Error as _;
+        let source = error.source()?;
+        if error.slug() != rift_error::errors::core::configuration_malformed::SLUG {
+            if error.slug() == rift_error::errors::cli::index_operation_incomplete::SLUG {
+                return None;
+            }
+            return Self::read(source.downcast_ref()?);
+        }
+        let diagnostic = source.downcast_ref::<rift_core::acceptance::ConfigurationDiagnostic>()?;
+        let field = |key| {
+            error.fields().iter().find_map(|field| match field.value() {
+                rift_error::ErrorValue::Display(value) if field.key() == key => Some(value.clone()),
+                _ => None,
+            })
+        };
+        Some(Self {
+            path: field("path").or_else(|| field("file"))?,
+            revision: field("revision"),
+            line: diagnostic.line,
+            column: diagnostic.column,
+            key: field("key"),
+            accepted: field("accepted").map_or_else(Vec::new, |list| {
+                list.split(", ").map(str::to_owned).collect()
+            }),
+            problem: diagnostic.to_string(),
+            hint: error.visible_action(),
+            excerpt: diagnostic.lines.clone(),
+        })
+    }
+
+    fn location(&self) -> String {
+        let mut place = format!(
+            "{}:{}:{}",
+            rift_core::visible(&self.path),
+            self.line,
+            self.column
+        );
+        if let Some(revision) = &self.revision {
+            place.push_str(" at ");
+            place.push_str(revision);
+        }
+        place
+    }
+
+    fn headline(&self) -> String {
+        let key = self.key.as_deref().map_or_else(String::new, |name| {
+            format!("{} - ", rift_core::visible(name))
+        });
+        format!(
+            "{} - {key}{}",
+            self.location(),
+            rift_core::visible(&self.problem)
+        )
+    }
+
+    fn lines(&self, style: OutputStyle) -> Vec<StatusLine> {
+        use unicode_width::UnicodeWidthStr as _;
+        let color = style.terminal && style.color;
+        let glyph = if style.terminal && style.glyphs {
+            "×"
+        } else {
+            "[error]"
+        };
+        let headline = format!("{glyph} {}", self.headline());
+        let mut lines = vec![if color {
+            StatusLine::bare().styled(Role::Failure, headline)
+        } else {
+            StatusLine::bare().plain(headline)
+        }];
+        for (number, text) in &self.excerpt {
+            let prefix = format!("    {number} | ");
+            lines.push(StatusLine::bare().plain(format!("{prefix}{}", rift_core::visible(text))));
+            if *number == self.line {
+                let start = text
+                    .char_indices()
+                    .nth(self.column - 1)
+                    .map_or(text.len(), |(i, _)| i);
+                let key = self.key.as_deref().and_then(|path| path.rsplit('.').next());
+                let (at, width) = key
+                    .and_then(|key| {
+                        let before_value =
+                            text.split_once('=').map_or(text.as_str(), |(name, _)| name);
+                        before_value
+                            .rfind(key)
+                            .map(|offset| (offset, key.width().max(1)))
+                    })
+                    .unwrap_or((start, 1));
+                let padding = prefix.len() + rift_core::visible(&text[..at]).width();
+                lines.push(StatusLine::bare().plain(format!(
+                    "{}{}",
+                    " ".repeat(padding),
+                    "^".repeat(width)
+                )));
+            }
+        }
+        lines.push(StatusLine::bare().plain("    code: configuration_invalid"));
+        if style.verbosity == Verbosity::Verbose {
+            lines.push(StatusLine::bare().plain("    slug: rift.core.configuration_malformed"));
+            if !self.accepted.is_empty() {
+                lines.push(
+                    StatusLine::bare().plain(format!("    accepted: {}", self.accepted.join(", "))),
+                );
+            }
+        }
+        let hint = format!("hint: {}", self.hint);
+        lines.push(if color {
+            StatusLine::bare().plain("    ").styled(Role::Success, hint)
+        } else {
+            StatusLine::bare().plain(format!("    {hint}"))
+        });
+        lines
+            .into_iter()
+            .flat_map(|line| line.wrapped(style.width.filter(|_| style.terminal)))
+            .collect()
+    }
+}
+
+fn index_diagnostics(error: &rift_error::RiftError) -> Vec<ConfigurationProblem> {
+    error
+        .fields()
+        .iter()
+        .filter_map(|field| match field.value() {
+            rift_error::ErrorValue::Cause(cause) if field.key() == "configuration" => {
+                ConfigurationProblem::read(cause)
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// The help `rift` prints with no command, and the line that says where to start.
@@ -1518,27 +1702,36 @@ mod tests {
         assert_eq!(
             configuration_shape_error("[search.vector]\ndisabled = false\n").rendered(),
             concat!(
-                "[error] workspace configuration does not match its documented shape: accepted default_scope, journal_size_limit, lexical, pattern_compiled_size, pool_slots, query, ranking, text, timeouts, example {\"query\":{\"local_symbol_inventory\":true,\"page_limit\":\"4mb\",\"retained_views\":256,\"retained_size\":\"8gb\",\"resolutions\":64}}, key search.vector, location rift.toml:1:9\n",
-                "`-> not a documented key\n",
-                "\n",
+                "[error] rift.toml:1:9 - search.vector - not a documented key\n",
+                "    1 | [search.vector]\n",
+                "                ^^^^^^\n",
+                "    2 | disabled = false\n",
                 "    code: configuration_invalid\n",
-                "    hint: remove the unknown key or rename it to a documented key\n",
+                "    hint: remove the unknown key\n",
             )
         );
     }
 
     #[test]
     fn configuration_shape_unknown_key_rendered() {
+        let error = configuration_shape_error("[telemetry]\ndisableds = false\n# after\n");
         assert_eq!(
-            configuration_shape_error("[telemetry]\nmisspelled = false\n").rendered(),
+            error.rendered(),
             concat!(
-                "[error] workspace configuration does not match its documented shape: accepted disabled, example {\"disabled\":false}, key telemetry.misspelled, location rift.toml:2:1\n",
-                "`-> not a documented key\n",
-                "\n",
+                "[error] rift.toml:2:1 - telemetry.disableds - not a documented key\n",
+                "    1 | [telemetry]\n",
+                "    2 | disableds = false\n",
+                "        ^^^^^^^^^\n",
+                "    3 | # after\n",
                 "    code: configuration_invalid\n",
-                "    hint: remove the unknown key or rename it to a documented key\n",
+                "    hint: use disabled or remove the key\n",
             )
         );
+        let style = super::OutputStyle {
+            verbosity: super::Verbosity::Verbose,
+            ..super::OutputStyle::plain()
+        };
+        assert!(super::style::rendered(&error.lines(style), style).contains("accepted: disabled"));
     }
 
     #[test]
@@ -1546,9 +1739,10 @@ mod tests {
         assert_eq!(
             configuration_shape_error("[search]\npool_slots = false\n").rendered(),
             concat!(
-                "[error] workspace configuration does not match its documented shape: example 4, key search.pool_slots, location rift.toml:2:14\n",
-                "`-> wrong type: expected integer, found boolean\n",
-                "\n",
+                "[error] rift.toml:2:14 - search.pool_slots - wrong type: expected integer, found boolean\n",
+                "    1 | [search]\n",
+                "    2 | pool_slots = false\n",
+                "        ^^^^^^^^^^\n",
                 "    code: configuration_invalid\n",
                 "    hint: set the key to an accepted value, then retry\n",
             )
@@ -1571,22 +1765,13 @@ mod tests {
         assert_eq!(
             text,
             concat!(
-                "[error] workspace configuration does not match\n",
-                "        its documented shape: accepted\n",
-                "        default_scope, journal_size_limit,\n",
-                "        lexical, pattern_compiled_size,\n",
-                "        pool_slots, query, ranking, text,\n",
-                "        timeouts, example\n",
-                "        {\"query\":{\"local_symbol_inventory\":true,\n",
-                "        \"page_limit\":\"4mb\",\"retained_views\":256,\n",
-                "        \"retained_size\":\"8gb\",\"resolutions\":64}}\n",
-                "        , key search.vector, location\n",
-                "        rift.toml:1:9\n",
-                "`-> not a documented key\n",
-                "\n",
+                "[error] rift.toml:1:9 - search.vector - not a\n",
+                "documented key\n",
+                "    1 | [search.vector]\n",
+                "                ^^^^^^\n",
+                "    2 | disabled = false\n",
                 "    code: configuration_invalid\n",
-                "    hint: remove the unknown key or rename it to\n",
-                "    a documented key\n",
+                "    hint: remove the unknown key\n",
             )
         );
         assert!(text.lines().all(|line| line.width() <= 48));
@@ -1597,9 +1782,10 @@ mod tests {
         assert_eq!(
             configuration_shape_error("[search]\ndefault_scope = \"everything\"\n").rendered(),
             concat!(
-                "[error] workspace configuration does not match its documented shape: accepted all, global, local, example \"local\", key search.default_scope, location rift.toml:2:17\n",
-                "`-> invalid value: expected string\n",
-                "\n",
+                "[error] rift.toml:2:17 - search.default_scope - invalid value: expected string\n",
+                "    1 | [search]\n",
+                "    2 | default_scope = \"everything\"\n",
+                "        ^^^^^^^^^^^^^\n",
                 "    code: configuration_invalid\n",
                 "    hint: set the key to an accepted value, then retry\n",
             )
@@ -1611,9 +1797,9 @@ mod tests {
         assert_eq!(
             configuration_shape_error("[search\n").rendered(),
             concat!(
-                "[error] workspace configuration does not match its documented shape: location rift.toml:1:8\n",
-                "`-> unclosed table, expected `]`\n",
-                "\n",
+                "[error] rift.toml:1:8 - unclosed table, expected `]`\n",
+                "    1 | [search\n",
+                "               ^\n",
                 "    code: configuration_invalid\n",
                 "    hint: correct the TOML syntax, then retry\n",
             )
@@ -1625,14 +1811,54 @@ mod tests {
         let error = configuration_shape_error("[telemetry]\nmisspelled = false\n");
         let document =
             serde_json::to_value(error.document("index info")).expect("error serializes");
+        let fields = &document["error"];
         assert_eq!(
-            document["error"]["message"],
-            "workspace configuration does not match its documented shape: accepted disabled, example {\"disabled\":false}, key telemetry.misspelled, location rift.toml:2:1; remove the unknown key or rename it to a documented key"
+            fields["message"],
+            "rift.toml:2:1 - telemetry.misspelled - not a documented key"
         );
         assert_eq!(
-            document["error"]["causes"],
-            serde_json::json!(["not a documented key",])
+            fields["causes"],
+            serde_json::json!(["not a documented key"])
         );
+        assert_eq!(fields["path"], "rift.toml");
+        assert_eq!(fields["line"], 2);
+        assert_eq!(fields["column"], 1);
+        assert_eq!(fields["key"], "telemetry.misspelled");
+        assert_eq!(fields["accepted"], serde_json::json!(["disabled"]));
+    }
+
+    #[test]
+    fn committed_configuration_names_the_exact_file_and_revision()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let file = root.join("rift.toml");
+        git(&root, &["init", "-q"]);
+        std::fs::write(&file, "[server]\nnum_worker = 2\n")?;
+        git(&root, &["add", "rift.toml"]);
+        git(&root, &["commit", "-qm", "configuration"]);
+        let head = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["rev-parse", "HEAD"])
+            .output()?;
+        let revision = std::str::from_utf8(&head.stdout)?.trim();
+        let refusal =
+            || CliError::Index(rift_server::load_configuration(&root).expect_err("wrong key"));
+        let error = refusal();
+        let document = serde_json::to_value(error.document("index sync"))?;
+        assert_eq!(document["error"]["path"], file.to_string_lossy().as_ref());
+        assert_eq!(document["error"]["revision"], revision);
+        assert!(
+            error
+                .rendered()
+                .contains(&format!("{}:2:1 at {revision}", file.display()))
+        );
+        std::fs::write(file, "[server]\nnum_worker = 3\n")?;
+        assert_eq!(
+            serde_json::to_value(refusal().document("index sync"))?["error"]["revision"],
+            serde_json::Value::Null
+        );
+        Ok(())
     }
 
     #[test]
@@ -1650,20 +1876,13 @@ mod tests {
         assert_eq!(
             super::style::rendered(&error.lines(style), style),
             concat!(
-                "\x1b[1m\x1b[31m× workspace configuration does not match its\x1b[0m\n",
-                "  \x1b[1m\x1b[31mdocumented shape: accepted default_scope,\x1b[0m\n",
-                "  \x1b[1m\x1b[31mjournal_size_limit, lexical,\x1b[0m\n",
-                "  \x1b[1m\x1b[31mpattern_compiled_size, pool_slots, query,\x1b[0m\n",
-                "  \x1b[1m\x1b[31mranking, text, timeouts, example\x1b[0m\n",
-                "  \x1b[1m\x1b[31m{\"query\":{\"local_symbol_inventory\":true,\"page_\x1b[0m\n",
-                "  \x1b[1m\x1b[31mlimit\":\"4mb\",\"retained_views\":256,\"retained_si\x1b[0m\n",
-                "  \x1b[1m\x1b[31mze\":\"8gb\",\"resolutions\":64}}, key\x1b[0m\n",
-                "  \x1b[1m\x1b[31msearch.vector, location rift.toml:1:9\x1b[0m\n",
-                "╰─▶ not a documented key\n",
-                "\n",
+                "\x1b[1m\x1b[31m× rift.toml:1:9 - search.vector - not a\x1b[0m\n",
+                "\x1b[1m\x1b[31mdocumented key\x1b[0m\n",
+                "    1 | [search.vector]\n",
+                "                ^^^^^^\n",
+                "    2 | disabled = false\n",
                 "    code: configuration_invalid\n",
-                "    \x1b[32mhint: remove the unknown key or rename it to\x1b[0m\n",
-                "    \x1b[32ma documented key\x1b[0m\n",
+                "    \x1b[32mhint: remove the unknown key\x1b[0m\n",
             )
         );
     }

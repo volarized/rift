@@ -215,7 +215,6 @@ async fn serve_repository(
     let watched = WatchedConfiguration {
         root: registry.authority_root.clone(),
         settings: settings.clone(),
-        lanes: registry.lanes.clone(),
         moved: Arc::clone(&registry.configuration_moved),
         repository: Some(WatchedRepository {
             common_directory: registry.common_directory.clone(),
@@ -550,7 +549,10 @@ impl RepositoryWorkspaceRegistry {
     ) -> Result<(Selected, RepositoryRequestActivity), (StatusCode, &'static str)> {
         let workspace_root = self.requested_workspace_root(request)?;
         request.headers_mut().remove(WORKSPACE_ROOT_HEADER);
-        let workspace_root = self.normalize_workspace_root(workspace_root).await?;
+        let deadline = Instant::now() + self.settings.readiness_timeout();
+        let workspace_root = crate::blocking::OPERATION_END
+            .scope(deadline, self.normalize_workspace_root(workspace_root))
+            .await?;
         self.workspace_for(&workspace_root, select).await
     }
 
@@ -715,7 +717,11 @@ impl RepositoryWorkspaceRegistry {
                 operation = "repository.workspace",
                 workspace = named,
                 async {
-                    cell.get_or_try_init(|| self.build_read_workspace(root.clone()))
+                    crate::blocking::OPERATION_END
+                        .scope(
+                            deadline,
+                            cell.get_or_try_init(|| self.build_read_workspace(root.clone())),
+                        )
                         .await
                 }
             )
@@ -771,10 +777,6 @@ impl RepositoryWorkspaceRegistry {
     }
 
     /// Refuses a workspace outside the repository this process serves.
-    ///
-    /// The check is the request's admission: it waits for a read lane permit by `[server]
-    /// worker_queue_timeout`, so a first request is admitted while collection holds every
-    /// collection permit, and refused as a timed-out admission once that wait passes.
     async fn validate_membership(&self, root: PathBuf) -> Result<(), (StatusCode, &'static str)> {
         let common_directory = self
             .lanes
@@ -784,7 +786,7 @@ impl RepositoryWorkspaceRegistry {
             })
             .await
             .map_err(|error| {
-                if error.slug() == errors::server::read_capacity_timeout::SLUG {
+                if error.slug() == errors::server::read_unavailable::SLUG {
                     (
                         StatusCode::SERVICE_UNAVAILABLE,
                         "repository admission timed out",
@@ -812,7 +814,15 @@ impl RepositoryWorkspaceRegistry {
         root: &Path,
         admission: Admission,
     ) -> Result<Arc<OnceCell<RepositoryWorkspace>>, (StatusCode, &'static str)> {
-        self.validate_membership(root.to_path_buf()).await?;
+        let checking = self.validate_membership(root.to_path_buf());
+        match admission {
+            Admission::Read { deadline } => {
+                crate::blocking::OPERATION_END
+                    .scope(deadline, checking)
+                    .await?;
+            }
+            Admission::Background { .. } => checking.await?,
+        }
         self.workspace_cell(root, admission).await
     }
 
@@ -1066,7 +1076,7 @@ impl RepositoryWorkspaceRegistry {
         &self,
         root: PathBuf,
     ) -> Result<RepositoryWorkspace, (StatusCode, &'static str)> {
-        let timeout = self.settings.worker_queue_timeout();
+        let timeout = crate::storage::REFUSAL_CLOSE_BOUND;
         // The election claim runs under a read permit taken before the gate: the gate
         // orders the claim and the storage open of the workspaces built at once, never a
         // permit wait, and the server build after it starts no collection.
@@ -1804,7 +1814,6 @@ pub(crate) struct WatchedConfiguration {
     /// The folder whose `rift.toml` the server reads.
     root: PathBuf,
     settings: ServerSettings,
-    lanes: WorkerLanes,
     /// Fires when the folder's file watcher reports the file.
     moved: Arc<tokio::sync::Notify>,
     /// What a repository server does beyond taking values over; none for the server of a
@@ -1845,7 +1854,6 @@ impl WatchedConfiguration {
         Self {
             root: root.to_path_buf(),
             settings: settings.clone(),
-            lanes: server.worker_lanes(),
             moved,
             repository: None,
         }
@@ -1857,8 +1865,6 @@ impl WatchedConfiguration {
         if !self.settings.take_over(server) {
             return;
         }
-        self.lanes
-            .set_queue_timeout(self.settings.worker_queue_timeout());
         if let Some(repository) = &self.repository
             && self.settings.workspaces() > workspaces
         {
@@ -3879,9 +3885,13 @@ mod tests {
                 .ok_or("a repository server holds its registry")?,
         );
         let edited = "[server]\nworkspaces = 3\ntimeouts.idle = \"20m\"\n\
-                      timeouts.index = \"7s\"\nworker_queue_timeout = \"1250ms\"\n";
+                      timeouts.index = \"7s\"\ntimeouts.symbols = \"1250ms\"\n";
         let in_force = || {
             assert_eq!(registry.settings.workspaces(), 3);
+            assert_eq!(
+                registry.settings.current().timeouts.symbols.milliseconds(),
+                1_250
+            );
             assert_eq!(registry.settings.idle_timeout(), Duration::from_mins(20));
             assert_eq!(
                 registry.settings.readiness_timeout(),
@@ -3892,14 +3902,6 @@ mod tests {
         std::fs::write(&file, edited)?;
         settings_reach(&server, |now| now.workspaces == 3).await?;
         in_force();
-        let bound = Duration::from_millis(1_250);
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while Duration::from_millis(registry.lanes.collection.queue_timeout_ms()) != bound {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await?;
-
         let quiet = super::CONFIGURATION_WATCH_TICK * 4 + super::CONFIGURATION_SETTLE * 2;
         std::fs::write(&file, "[server\nworkspaces = 4\n")?;
         assert!(
@@ -7550,11 +7552,9 @@ mod tests {
                 .contains("rift_mcp::validation::rebuild_observed")
     }
 
-    /// A first request that waits for a read lane permit past `[server]
-    /// worker_queue_timeout` ends its wait `timeout` and is refused as a timed-out
-    /// admission.
+    /// A first request gives up its place when its admission time ends.
     #[tokio::test(start_paused = true)]
-    async fn an_admission_wait_past_the_worker_queue_timeout_ends_timed_out_and_is_refused()
+    async fn an_admission_wait_past_the_index_deadline_ends_timed_out_and_is_refused()
     -> Result<(), Box<dyn std::error::Error>> {
         let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
         let directory = tempfile::tempdir()?;
@@ -7565,11 +7565,17 @@ mod tests {
             .await?;
         let refusal = rift_tracing::traced!(component = "mcp", operation = "tools/call", async {
             registry
-                .validate_membership(directory.path().to_path_buf())
+                .admitted_cell(
+                    directory.path(),
+                    super::Admission::Read {
+                        deadline: super::Instant::now() + Duration::from_millis(25),
+                    },
+                )
                 .await
         })
         .await
-        .expect_err("the holder keeps every read permit past the queue timeout");
+        .err()
+        .ok_or("the holder keeps every read permit past the admission deadline")?;
         drop(holder);
         drop(recorder);
 

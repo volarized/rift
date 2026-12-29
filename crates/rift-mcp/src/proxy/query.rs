@@ -208,7 +208,7 @@ impl RiftProxy {
             .and_then(serde_json::Value::as_str)
             .is_some_and(ReadContext::search_lacks_worktree);
         let limits = GraphLimits::default();
-        let deadline = tokio::time::Instant::now() + self.forward_budget;
+        let deadline = tokio::time::Instant::now() + super::forward_budget(&self.server, "search");
         let root = Arc::clone(&self.root);
         let parsed = tokio::time::timeout_at(
             deadline,
@@ -233,7 +233,7 @@ impl RiftProxy {
         {
             super::one_checkout(self.context_start(context).await?).await?;
         }
-        let mut response = self.query_plan(request, query, limits, deadline).await?;
+        let mut response = self.query_plan(request, query, limits).await?;
         if let Ok(CallToolResponse::Complete(result)) = &mut response {
             QueryOutput::take_display(&mut result.meta);
         }
@@ -245,7 +245,6 @@ impl RiftProxy {
         request: &CallToolRequestParams,
         query: GraphQuery,
         limits: GraphLimits,
-        deadline: tokio::time::Instant,
     ) -> Result<Response, RiftError> {
         let parameters: rift_protocol::query::QueryToolParams =
             serde_json::from_value(request.arguments.clone().unwrap_or_default().into())
@@ -300,10 +299,7 @@ impl RiftProxy {
                 .capability(capability)
                 .fail();
         }
-        let evaluation = Box::pin(self.evaluate_retrieval(request, query, limits));
-        crate::blocking::answering_until(deadline, evaluation)
-            .await
-            .ok_or_else(|| query_failure("combined retrieval exceeded its request deadline"))?
+        Box::pin(self.evaluate_retrieval(request, query, limits)).await
     }
 
     /// Accepts the services of `query` whose context needs a worktree and names none when the
@@ -432,6 +428,8 @@ impl RiftProxy {
             Ok(selected) => selected,
             Err(response) => return Ok(*response),
         };
+        let budget = std::time::Duration::from_millis(self.server.timeouts.search.milliseconds());
+        let limits = limits.with_evaluation_deadline(std::time::Instant::now() + budget, budget);
         let revision = self
             .query_routes
             .combined_revision(selected.iter().map(|result| result.revision.as_ref()))?;
@@ -591,10 +589,17 @@ impl RiftProxy {
                 if request.pattern.is_some() && request.scope == SearchScope::All {
                     reader.combined_pattern(&request).await
                 } else {
-                    collect_retrieval(request.clone(), ProducerFailure::from, |request| {
-                        reader.query_producer(request)
-                    })
-                    .await
+                    let collection =
+                        collect_retrieval(request.clone(), ProducerFailure::from, |request| {
+                            reader.query_producer(request)
+                        });
+                    let backends = reader.candidate_backends(&request)?;
+                    if let [(_, backend)] = backends.as_slice() {
+                        backend.producer_answer(collection).await?
+                    } else {
+                        // Each ranked candidate request uses the wait of its own project.
+                        collection.await
+                    }
                 }
             };
             let producer = match route {
@@ -696,6 +701,14 @@ impl RiftProxy {
         Ok(Some(render(answer)))
     }
 
+    /// One project has one wait across its pages, starting when it is asked.
+    async fn producer_answer<T>(&self, answer: impl Future<Output = T>) -> Result<T, RiftError> {
+        let budget = super::forward_budget(&self.server, "search");
+        crate::blocking::answering_until(tokio::time::Instant::now() + budget, answer)
+            .await
+            .ok_or_else(|| errors::mcp::forward_unanswered().waited(budget).error())
+    }
+
     async fn combined_pattern(
         &self,
         request: &SearchParams,
@@ -717,10 +730,13 @@ impl RiftProxy {
                 dispatched.scope = SearchScope::Local;
                 dispatched.packages.clear();
             }
-            let collected = collect_retrieval(dispatched, ProducerFailure::from, |page| {
-                backend.direct_producer(page)
-            })
-            .await?;
+            let collected = backend
+                .producer_answer(collect_retrieval(
+                    dispatched,
+                    ProducerFailure::from,
+                    |page| backend.direct_producer(page),
+                ))
+                .await??;
             let (mut result, observed) = match collected {
                 Ok(result) => result,
                 Err(reason) => return Ok(Err(reason)),

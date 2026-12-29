@@ -1289,18 +1289,9 @@ pub(crate) fn declare_global_timeout_ranges(schema: &mut Schema) {
 /// enforces the bound at load and the schema carries it for readers.
 pub fn declare_server_ranges(schema: &mut Schema) {
     use crate::configuration::{
-        Duration, SERVER_QUEUE_TIMEOUT_MS_MAX, SERVER_VALIDATION_INTERVAL_MS_MAX,
-        SERVER_VALIDATION_INTERVAL_MS_MIN, ServerConfiguration,
+        Duration, SERVER_VALIDATION_INTERVAL_MS_MAX, SERVER_VALIDATION_INTERVAL_MS_MIN,
+        ServerConfiguration,
     };
-    annotate_property(
-        schema,
-        property!(ServerConfiguration, worker_queue_timeout),
-        RIFT_RANGE,
-        range(
-            &Duration::from_millis(1),
-            &Duration::from_millis(SERVER_QUEUE_TIMEOUT_MS_MAX),
-        ),
-    );
     annotate_property(
         schema,
         property!(ServerConfiguration, validation_interval),
@@ -2684,17 +2675,6 @@ mod tests {
                 "{name} must state its accepted range"
             );
         }
-    }
-
-    #[test]
-    fn server_configuration_schema_states_range_on_the_queue_timeout() {
-        let schema = serde_json::to_value(schema_for!(crate::configuration::ServerConfiguration))
-            .expect("schema");
-        assert_eq!(
-            schema["properties"]["worker_queue_timeout"][RIFT_RANGE],
-            json!({ "min": "1ms", "max": "1h" }),
-            "worker_queue_timeout must state its accepted range"
-        );
     }
 
     #[test]

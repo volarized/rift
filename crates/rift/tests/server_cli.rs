@@ -1510,6 +1510,48 @@ fn repository_with_linked_worktree() -> TestResult<(tempfile::TempDir, tempfile:
     Ok((directory, parent, linked))
 }
 
+#[test]
+fn server_start_checks_both_worktrees_before_reporting_a_listener() -> TestResult {
+    let (main, _parent, linked) = repository_with_linked_worktree()?;
+    let root = main.path();
+    let _cleanup = StopOnDrop::new(root);
+    let refuse = |folder: &Path, foreground: bool| -> TestResult {
+        let path = folder.join("rift.toml");
+        let saved = fs::read(&path).ok();
+        fs::write(&path, "[server]\nnum_worker = 2\n")?;
+        let mut arguments = vec!["server", "start", "--json"];
+        if foreground {
+            arguments.push("--foreground");
+        }
+        let answer = rift(&linked, &arguments)?;
+        match saved {
+            Some(original) => fs::write(&path, original)?,
+            None => fs::remove_file(&path)?,
+        }
+        assert!(!answer.status.success(), "{answer:?}");
+        let failure: serde_json::Value = serde_json::from_slice(&answer.stderr)?;
+        assert_eq!(
+            failure["error"]["path"],
+            folder
+                .canonicalize()?
+                .join("rift.toml")
+                .to_string_lossy()
+                .as_ref(),
+            "{failure}"
+        );
+        assert_eq!(failure["error"]["key"], "server.num_worker");
+        Ok(())
+    };
+    refuse(&linked, false)?;
+    refuse(root, false)?;
+    require_success(&rift(root, &["server", "start"])?, "valid main worktree")?;
+    for folder in [&linked, root] {
+        refuse(folder, false)?;
+        refuse(folder, true)?;
+    }
+    Ok(())
+}
+
 /// A server that replaces a restarting one ends again when a stop was asked before it held
 /// the election, and a server started on request clears that mark.
 #[test]

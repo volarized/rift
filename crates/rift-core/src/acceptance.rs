@@ -253,7 +253,12 @@ fn matched_overrides(
     let mut overrides = Vec::new();
     for (variable, value) in &environment.variables {
         let Some(key) = keys.iter().find(|key| variable_name(key) == *variable) else {
-            refuse_unknown(variable, tables, &keys)?;
+            if !named
+                .iter()
+                .any(|entry| entry.belongs_elsewhere(variable, document))
+            {
+                refuse_unknown(variable, tables, &keys)?;
+            }
             continue;
         };
         let Some(text) = value else {
@@ -262,6 +267,28 @@ fn matched_overrides(
                 .detail("the value is not UTF-8")
                 .fail();
         };
+        if let [section, language, process, times, operation] = key.path()
+            && section == "languages"
+            && process == "lsp"
+            && times == "timeouts"
+            && let Some(shared) = document
+                .get(section.as_str())
+                .and_then(|v| v.get(language.as_str()))
+                .and_then(|v| v.get(process.as_str()))
+                .and_then(toml::Value::as_str)
+        {
+            let name = shared.replace(':', "_").to_ascii_uppercase();
+            let setting = format!(
+                "RIFT_LSP_{name}_TIMEOUTS_{}",
+                operation.to_ascii_uppercase()
+            );
+            return errors::core::configuration_shared_process()
+                .language(language)
+                .process(shared)
+                .variable(variable)
+                .setting(setting)
+                .fail();
+        }
         let value = variable_value(variable, key, text, schema)?;
         overrides.push(Override {
             variable: variable.clone(),
@@ -270,6 +297,33 @@ fn matched_overrides(
         });
     }
     Ok(overrides)
+}
+
+impl NamedMembers<'_> {
+    /// An override follows the named process across the projects of this client.
+    /// Split at the section so that a process name can itself contain underscores.
+    fn belongs_elsewhere(&self, variable: &str, document: &toml::Table) -> bool {
+        let Self::Document { table, section } = *self else {
+            return false;
+        };
+        let prefix = format!("{ENVIRONMENT_PREFIX}_{}_", table.to_ascii_uppercase());
+        let Some(rest) = variable.strip_prefix(&prefix) else {
+            return false;
+        };
+        let marker = format!("_{}_", section.to_ascii_uppercase());
+        !document
+            .get(table)
+            .and_then(toml::Value::as_table)
+            .is_some_and(|members| {
+                members.keys().any(|name| {
+                    let name = name.replace(':', "_").to_ascii_uppercase();
+                    match rest.rsplit_once(&marker) {
+                        Some((owner, _)) => name == owner,
+                        None => rest.starts_with(&format!("{name}_")),
+                    }
+                })
+            })
+    }
 }
 
 /// The variable prefix of each of the model's tables, such as
@@ -438,12 +492,12 @@ fn malformed_document(
                         && matches!(found, TomlValueKind::Integer | TomlValueKind::Float))
             })
     });
-    let location = location_of(file, raw, span);
+    let position = position_of(raw, span.map_or(0, |span| span.start));
     let accepted = (!shape.accepted().is_empty()).then(|| shape.accepted().join(", "));
     let (problem, remedy) = match key.as_deref() {
         Some(_) if shape.followed() < steps.len() => (
             "not a documented key".to_owned(),
-            "remove the unknown key or rename it to a documented key".to_owned(),
+            unknown_key_hint(key.as_deref(), shape.accepted()),
         ),
         Some(_) => {
             let mut problem = if wrong_type.is_some() {
@@ -491,10 +545,10 @@ fn malformed_document(
         }
     });
     errors::core::configuration_malformed()
-        .diagnostic(ConfigurationDiagnostic(problem))
+        .diagnostic(ConfigurationDiagnostic::new(problem, raw, position))
         .remedy(remedy)
         .file(file)
-        .location(location)
+        .location(format!("{file}:{position}"))
         .maybe_key(key)
         .maybe_accepted(accepted)
         .maybe_example(example)
@@ -503,21 +557,69 @@ fn malformed_document(
 
 /// A syntax refusal has no addressed key or accepted values.
 fn malformed_toml(file: &str, raw: &str, error: &toml::de::Error) -> RiftError {
+    let position = position_of(raw, error.span().map_or(0, |span| span.start));
     errors::core::configuration_malformed()
-        .diagnostic(ConfigurationDiagnostic(error.message().to_owned()))
+        .diagnostic(ConfigurationDiagnostic::new(
+            error.message().to_owned(),
+            raw,
+            position,
+        ))
         .remedy("correct the TOML syntax, then retry")
         .file(file)
-        .location(location_of(file, raw, error.span()))
+        .location(format!("{file}:{position}"))
         .error()
 }
 
-/// The precise problem complements the fields displayed in the headline.
+/// Suggest a nearby spelling only when it takes at most two edits.
+fn unknown_key_hint(key: Option<&str>, accepted: &[String]) -> String {
+    if let Some(name) = key.and_then(|key| key.rsplit('.').next())
+        && let Some((_, closest)) = accepted
+            .iter()
+            .filter(|candidate| name.len().abs_diff(candidate.len()) <= 2)
+            .map(|candidate| (strsim::levenshtein(name, candidate), candidate))
+            .filter(|(distance, _)| *distance <= 2)
+            .min()
+    {
+        return format!("use {closest} or remove the key");
+    }
+    "remove the unknown key".to_owned()
+}
+
+/// The parser's refusal and the lines as read, even if the file has since changed.
 #[derive(Debug)]
-struct ConfigurationDiagnostic(String);
+pub struct ConfigurationDiagnostic {
+    problem: String,
+    /// One-based line of the refused key or value.
+    pub line: usize,
+    /// One-based character column.
+    pub column: usize,
+    /// The line and its immediate neighbors, each with its line number.
+    pub lines: Vec<(usize, String)>,
+}
+
+impl ConfigurationDiagnostic {
+    fn new(problem: String, raw: &str, position: Position) -> Self {
+        let Position { line, column } = position;
+        let lines = raw
+            .split('\n')
+            .enumerate()
+            .skip(line.saturating_sub(2))
+            .take(if line == 1 { 2 } else { 3 })
+            .filter(|(index, text)| *index < line || !text.is_empty())
+            .map(|(index, text)| (index + 1, text.trim_end_matches('\r').to_owned()))
+            .collect();
+        Self {
+            problem,
+            line,
+            column,
+            lines,
+        }
+    }
+}
 
 impl std::fmt::Display for ConfigurationDiagnostic {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(&self.problem)
     }
 }
 
@@ -539,18 +641,21 @@ fn variable_malformed(variable: &str, key: &DeclaredKey, schema: &Value) -> Rift
         .error()
 }
 
-/// Where a refusal stands: `file:line:column` at the span's start, or `file`
-/// alone when the refusal has no span.
-fn location_of(file: &str, raw: &str, span: Option<std::ops::Range<usize>>) -> String {
-    span.map_or_else(
-        || file.to_owned(),
-        |span| format!("{file}:{}", position_of(raw, span.start)),
-    )
+#[derive(Clone, Copy)]
+struct Position {
+    line: usize,
+    column: usize,
+}
+
+impl std::fmt::Display for Position {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}:{}", self.line, self.column)
+    }
 }
 
 /// Where one byte offset stands in the document as `line:column`, counting
 /// lines and columns from one, the way an editor does.
-fn position_of(raw: &str, offset: usize) -> String {
+fn position_of(raw: &str, offset: usize) -> Position {
     let mut line = 1;
     let mut consumed = 0;
     for text in lines_inclusive(raw) {
@@ -561,7 +666,7 @@ fn position_of(raw: &str, offset: usize) -> String {
         line += 1;
     }
     let column = raw[consumed..offset.min(raw.len())].chars().count() + 1;
-    format!("{line}:{column}")
+    Position { line, column }
 }
 
 #[cfg(test)]
@@ -965,10 +1070,10 @@ mod tests {
     #[test]
     fn test_a_position_counts_lines_and_columns_from_one() {
         let raw = "alpha\nbeta\ngamma\n";
-        assert_eq!(super::position_of(raw, 0), "1:1");
-        assert_eq!(super::position_of(raw, 6), "2:1");
-        assert_eq!(super::position_of(raw, 9), "2:4");
-        assert_eq!(super::position_of(raw, raw.len()), "4:1");
+        assert_eq!(super::position_of(raw, 0).to_string(), "1:1");
+        assert_eq!(super::position_of(raw, 6).to_string(), "2:1");
+        assert_eq!(super::position_of(raw, 9).to_string(), "2:4");
+        assert_eq!(super::position_of(raw, raw.len()).to_string(), "4:1");
     }
 
     /// Shipped language names as the server passes them.
@@ -1010,8 +1115,10 @@ mod tests {
         .expect_err("an inline timeout cannot change a shared process");
         assert_eq!(
             error.slug().as_str(),
-            "rift.core.configuration_variable_malformed"
+            "rift.core.configuration_shared_process"
         );
+        assert!(error.message().contains("python") && error.message().contains("shared"));
+        assert!(error.action().contains("RIFT_LSP_SHARED_TIMEOUTS_START"));
     }
 
     #[test]

@@ -966,11 +966,16 @@ fn test_config_rejects_invalid_endpoint_shapes() {
 
 #[test]
 fn test_protocol_configuration_converts_without_drift() {
-    let source = rift_protocol::configuration::GlobalConfiguration::default();
-    let converted = Config::try_from(&source);
+    let mut source = rift_protocol::configuration::GlobalConfiguration::default();
+    source.timeouts.connect = rift_protocol::configuration::Duration::from_millis(500);
+    source.timeouts.request = rift_protocol::configuration::Duration::from_millis(2_000);
     assert_eq!(
-        converted.expect("protocol configuration"),
-        Config::default()
+        Config::try_from(&source).expect("protocol configuration"),
+        Config {
+            connect_timeout: Duration::from_millis(500),
+            request_timeout: Duration::from_secs(2),
+            ..Config::default()
+        }
     );
 }
 

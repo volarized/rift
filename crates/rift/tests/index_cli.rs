@@ -507,6 +507,68 @@ async fn info_map_and_server_status_agree_on_worktree_counts() -> TestResult {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn served_sync_refuses_an_invalid_selected_worktree_before_writing() -> TestResult {
+    use rift_mcp::{BuildCheckout, TokenCheck, serve_repository_elected};
+    use rift_protocol::lock::{IndexSyncMode, IndexSyncRequest};
+    use std::time::Duration;
+    let (_directory, main, worktrees) = repository_with_worktrees()?;
+    let selected = &worktrees[0];
+    let home = tempfile::tempdir()?;
+    let serving = rift_mcp::repository::repository_serving(&main).ok_or("repository")?;
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let server = serve_repository_elected(
+        serving,
+        shutdown.clone(),
+        rift_index::WorkspaceIndexLimits::default(),
+        TokenCheck::Skipped,
+        BuildCheckout::Unversioned,
+    )
+    .await?;
+    let lock = rift_mcp::read_serving(&main).ok_or("server lock")?;
+    std::fs::write(selected.join("rift.toml"), "[server]\nnum_worker = 2\n")?;
+    let output = rift(selected, home.path(), &["index", "sync", "--json"])?;
+    assert!(!output.status.success(), "{output:?}");
+    let failure: serde_json::Value = serde_json::from_slice(&output.stderr)?;
+    assert_eq!(failure["error"]["key"], "server.num_worker", "{failure}");
+    assert_eq!(
+        failure["error"]["path"],
+        selected
+            .canonicalize()?
+            .join("rift.toml")
+            .to_string_lossy()
+            .as_ref()
+    );
+
+    let request = IndexSyncRequest {
+        mode: IndexSyncMode::Initial,
+        max_revisions: Some(1),
+    };
+    let mut job = rift_mcp::request_index_sync(&lock, selected, request)
+        .await
+        .map_err(|error| error.to_string())?;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !job.state.ended() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            job = rift_mcp::read_index_sync(&lock, selected, job.id)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        Ok::<_, String>(())
+    })
+    .await??;
+    assert_eq!(
+        job.failure.ok_or("sync must fail")?.slug,
+        "rift.core.configuration_malformed"
+    );
+    assert!(job.reached.is_empty());
+    shutdown.cancel();
+    let (guard, _, stopped) = server.stopped(Duration::from_secs(10)).await;
+    stopped?;
+    drop(guard);
+    Ok(())
+}
+
 /// A sync handed to a repository server that builds another worktree waits in its queue:
 /// the CLI in the third worktree prints the queued line with its place, then the result,
 /// and never refuses the sync.

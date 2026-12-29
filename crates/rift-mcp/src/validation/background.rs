@@ -1159,7 +1159,7 @@ mod tests {
                     failure: None,
                 })),
                 validation,
-                lanes: crate::blocking::WorkerLanes::isolated(1, 60_000),
+                lanes: crate::blocking::WorkerLanes::isolated(1),
                 population: None,
                 lexical: None,
             },
@@ -2033,7 +2033,7 @@ mod tests {
             limits,
             published,
             validation,
-            lanes: crate::blocking::WorkerLanes::isolated(1, 60_000),
+            lanes: crate::blocking::WorkerLanes::isolated(1),
             population: None,
             lexical: None,
         };
@@ -2151,7 +2151,7 @@ mod tests {
                 failure: None,
             })),
             validation,
-            lanes: crate::blocking::WorkerLanes::isolated(1, 60_000),
+            lanes: crate::blocking::WorkerLanes::isolated(1),
             population: None,
             lexical: None,
         };
@@ -2205,7 +2205,7 @@ mod tests {
                 failure: None,
             })),
             validation,
-            lanes: crate::blocking::WorkerLanes::isolated(1, 60_000),
+            lanes: crate::blocking::WorkerLanes::isolated(1),
             population: None,
             lexical: None,
         };
@@ -2503,7 +2503,7 @@ mod tests {
             limits,
             published: Arc::clone(&published),
             validation: Arc::clone(&validation),
-            lanes: crate::blocking::WorkerLanes::isolated(1, 60_000),
+            lanes: crate::blocking::WorkerLanes::isolated(1),
             population: None,
             lexical: None,
         };

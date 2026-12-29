@@ -4,7 +4,7 @@
 
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -25,32 +25,6 @@ pub(crate) const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// One admitted blocking operation's worker permit, recorded under its lane's lock.
 pub(crate) type WorkerPermit = rift_tracing::Held<tokio::sync::OwnedSemaphorePermit>;
-
-/// Why a worker permit wait ended without the permit: the semaphore closed, which records
-/// the wait `refused`, or the queue timeout passed, which records it `timeout`.
-enum WorkerAdmission {
-    Closed(tokio::sync::AcquireError),
-    TimedOut,
-}
-
-impl WorkerAdmission {
-    /// What the caller reads: a spent queue timeout names its `queue_timeout_ms`.
-    fn refusal(self, operation: &'static str, queue_timeout_ms: u64) -> RiftError {
-        match self {
-            Self::Closed(closed) => errors::server::read_task()
-                .operation(operation)
-                .detail(closed.to_string())
-                .error(),
-            Self::TimedOut => {
-                rift_tracing::publish_in_flight("worker_queue_timeout");
-                errors::server::read_capacity_timeout()
-                    .operation(operation)
-                    .timeout_ms(queue_timeout_ms)
-                    .error()
-            }
-        }
-    }
-}
 
 /// `worker_pool.permit.count`: each lane's worker permits, by `worker_pool.lane` = `read`
 /// or `collection` and `worker_pool.permit.state` = `available` or `used`, read when the
@@ -86,8 +60,8 @@ pub(crate) trait LaneKind: Send + Sync + 'static {
 tokio::task_local! {
     /// Fires when the client stops waiting for the request this task answers.
     static REQUEST_ENDED: CancellationToken;
-    /// Set while this task adds to an answer it has begun, see [`completing_answer`].
-    static ANSWER_BEGUN: ();
+    /// Deadline of a foreground operation outside a tool call.
+    pub(crate) static OPERATION_END: tokio::time::Instant;
     /// The waits for a worker the answer of this task is in, see [`answered_by`].
     static WORKER_WAITS: Arc<AtomicUsize>;
 }
@@ -148,18 +122,6 @@ pub(crate) async fn answering<Output>(
     answer: impl Future<Output = Output>,
 ) -> Output {
     REQUEST_ENDED.scope(ended, answer).await
-}
-
-/// Runs `reads`, which add to an answer that has begun and would lack what they find. Each of
-/// them waits for its worker until its turn, the tool deadline or cancellation by the
-/// client. The queue timeout bounds the admission of a request alone.
-pub(crate) async fn completing_answer<Output>(reads: impl Future<Output = Output>) -> Output {
-    ANSWER_BEGUN.scope((), reads).await
-}
-
-/// Whether this task adds to an answer it has begun, see [`completing_answer`].
-fn completes_answer() -> bool {
-    ANSWER_BEGUN.try_with(|()| ()).is_ok()
 }
 
 /// Longest wait for an answer that ran past its deadline to cancel what it forwarded.
@@ -240,9 +202,8 @@ pub(crate) type ValidationLane = Lane<Validation>;
 /// pool of as many threads, apart from every other lane's.
 pub(crate) struct Lane<Kind> {
     pub(crate) operations: Arc<Semaphore>,
-    /// The bound of one wait for a permit, shared by every lane: a running server takes
-    /// over another value.
-    queue_timeout_ms: Arc<AtomicU64>,
+    #[cfg(test)]
+    pub(crate) refuse_work: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) rayon_pool: Arc<ThreadPool>,
     /// The collection gate a wait for one of the lane's permits withholds turns from, and
     /// which counts the runs that answer a request: the read lane's, none on the collection
@@ -255,7 +216,8 @@ impl<Kind> Clone for Lane<Kind> {
     fn clone(&self) -> Self {
         Self {
             operations: Arc::clone(&self.operations),
-            queue_timeout_ms: Arc::clone(&self.queue_timeout_ms),
+            #[cfg(test)]
+            refuse_work: Arc::clone(&self.refuse_work),
             rayon_pool: Arc::clone(&self.rayon_pool),
             withholds: self.withholds.clone(),
             kind: PhantomData,
@@ -269,17 +231,12 @@ impl<Kind: LaneKind> std::fmt::Debug for Lane<Kind> {
             .debug_struct("Lane")
             .field("lane", &Kind::LABEL)
             .field("available", &self.operations.available_permits())
-            .field("queue_timeout_ms", &self.queue_timeout_ms())
             .finish_non_exhaustive()
     }
 }
 
 impl<Kind: LaneKind> Lane<Kind> {
-    fn new(
-        workers: usize,
-        queue_timeout_ms: Arc<AtomicU64>,
-        withholds: Option<CollectionGate>,
-    ) -> Result<Self, RiftError> {
+    fn new(workers: usize, withholds: Option<CollectionGate>) -> Result<Self, RiftError> {
         let rayon_pool = ThreadPoolBuilder::new()
             .num_threads(workers)
             .thread_name(|index| format!("{}-{index}", Kind::THREAD))
@@ -293,16 +250,12 @@ impl<Kind: LaneKind> Lane<Kind> {
             })?;
         Ok(Self {
             operations: Arc::new(Semaphore::new(workers)),
-            queue_timeout_ms,
+            #[cfg(test)]
+            refuse_work: Arc::default(),
             rayon_pool: Arc::new(rayon_pool),
             withholds,
             kind: PhantomData,
         })
-    }
-
-    /// The bound of one wait for a permit, in milliseconds.
-    pub(crate) fn queue_timeout_ms(&self) -> u64 {
-        self.queue_timeout_ms.load(Ordering::Relaxed)
     }
 
     /// Runs one blocking operation after queued, bounded acceptance.
@@ -364,23 +317,20 @@ impl<Kind: LaneKind> Lane<Kind> {
         .await
     }
 
-    /// Waits for one of the lane's permits for `operation`, by the queue timeout, or until
-    /// `cancellation`. A read that adds to a begun answer waits until its turn or the end of
-    /// its request instead of the queue timeout, see [`completing_answer`].
-    ///
-    /// The wait is recorded as the lane's lock, so a contended wait names that operation
-    /// and the operation of the same lane that holds the oldest permit, and a held permit
-    /// stays in the table of operations in flight until it drops. A wait that reaches the
-    /// queue timeout also publishes that table, which lists the operations holding every
-    /// permit. The `worker.queue` span covers the semaphore wait alone; both spans of a
-    /// blocking operation sit at debug, since an info filter would print two closing lines
-    /// per request and per build.
+    /// A request waits until its deadline or cancellation. Background work waits
+    /// until a worker becomes free or the server stops.
     async fn admitted(
         &self,
         operation: &'static str,
         cancellation: &CancellationToken,
     ) -> Result<WorkerPermit, RiftError> {
-        let queue_timeout_ms = self.queue_timeout_ms();
+        #[cfg(test)]
+        if self.refuse_work.load(Ordering::Relaxed) {
+            return errors::server::read_task()
+                .operation(operation)
+                .detail("worker refused the operation")
+                .fail();
+        }
         let queue = rift_tracing::debug_span!(
             "worker.queue",
             component = "worker",
@@ -389,26 +339,22 @@ impl<Kind: LaneKind> Lane<Kind> {
             lane = Kind::LABEL
         );
         queue.in_scope(|| {
-            rift_tracing::debug!(
-                work = operation,
-                queue_timeout_ms,
-                "worker admission started"
-            );
+            rift_tracing::debug!(work = operation, "worker admission started");
         });
         let operations = Arc::clone(&self.operations);
         // Held until the wait ends either way: meanwhile collection takes a turn only for an
         // edit and for a build somebody asked for.
         let _withheld = self.withholds.as_ref().map(CollectionGate::read_waiting);
         let waiting = rift_tracing::lock(Kind::LOCK)
-            .acquire_fallible(queue.instrument(permit_within(operations, queue_timeout_ms)));
+            .acquire_fallible(queue.instrument(permit(operations, operation)));
         let permit = tokio::select! {
             biased;
             () = cancellation.cancelled() => return errors::server::read_cancelled().fail(),
-            () = request_ended(), if completes_answer() => {
+            () = request_ended() => {
                 return errors::server::read_cancelled().fail();
             }
             waited = waiting => {
-                waited.map_err(|admission| admission.refusal(operation, queue_timeout_ms))?
+                waited?
             }
         };
         Ok(permit)
@@ -500,9 +446,7 @@ impl<Kind: LaneKind> Lane<Kind> {
         .await
     }
 
-    /// Waits for one of the lane's permits for `operation`, by the queue timeout, or until
-    /// `cancellation`. A caller that orders its work under a lock takes the permit first,
-    /// so the lock covers the work and never a permit wait.
+    /// Takes a permit before taking any lock the operation needs.
     pub(crate) async fn admit(
         &self,
         operation: &'static str,
@@ -517,7 +461,7 @@ impl<Kind: LaneKind> Lane<Kind> {
     }
 
     /// Waits for a permit an operation gave back, or one no request waits on, until
-    /// `cancellation`. The queue timeout bounds the admission of a request's work; an
+    /// `cancellation`. An
     /// operation admitted before keeps what it has done and waits its turn behind the
     /// permits' holders.
     async fn readmitted(
@@ -666,27 +610,34 @@ impl<Kind: LaneKind> WorkCapacity for LentPermit<Kind> {
     }
 }
 
-/// Waits for a permit of `operations`, `queue_timeout_ms` at most. A read that adds to a begun
-/// answer waits until its turn, see [`completing_answer`].
-async fn permit_within(
+/// Records the wait as part of the foreground operation that needs a worker.
+async fn permit(
     operations: Arc<Semaphore>,
-    queue_timeout_ms: u64,
-) -> Result<tokio::sync::OwnedSemaphorePermit, rift_tracing::Refusal<WorkerAdmission>> {
-    let budget = Duration::from_millis(queue_timeout_ms);
+    operation: &'static str,
+) -> Result<tokio::sync::OwnedSemaphorePermit, rift_tracing::Refusal<RiftError>> {
     let _waits = WorkerWait::begin();
     let turn = operations.acquire_owned();
-    let waited = if completes_answer() {
-        Ok(turn.await)
+    let acquired = if let Ok(end) = OPERATION_END.try_with(|end| *end) {
+        tokio::time::timeout_at(end, turn).await.map_err(|_| {
+            rift_tracing::publish_in_flight("operation_timeout");
+            rift_tracing::Refusal::Timeout(
+                errors::server::read_unavailable()
+                    .operation(operation)
+                    .detail("waiting for a free worker took the remaining time")
+                    .error(),
+            )
+        })?
     } else {
-        tokio::time::timeout(budget, turn).await
+        turn.await
     };
-    match waited {
-        Ok(Ok(permit)) => Ok(permit),
-        Ok(Err(closed)) => Err(rift_tracing::Refusal::Refused(WorkerAdmission::Closed(
-            closed,
-        ))),
-        Err(_) => Err(rift_tracing::Refusal::Timeout(WorkerAdmission::TimedOut)),
-    }
+    acquired.map_err(|closed| {
+        rift_tracing::Refusal::Refused(
+            errors::server::read_task()
+                .operation(operation)
+                .detail(closed.to_string())
+                .error(),
+        )
+    })
 }
 
 /// Runs `work` on a scoped thread with [`WORKER_STACK_BYTES`] of stack, whichever runtime the
@@ -727,7 +678,7 @@ const GRAPH_QUERY_PLACE: &str = "worker.graph_query";
 /// The process's worker lanes and the one content cache they share.
 ///
 /// The read and the collection lane each have `[server] num_workers` permits and their own
-/// pool of as many threads, and `[server] worker_queue_timeout` bounds a wait on either, so
+/// pool of as many threads, so
 /// collection holding every one of its permits leaves every read permit free. The validation
 /// lane has one permit and one thread: one workspace is checked at a time.
 #[derive(Clone)]
@@ -758,7 +709,7 @@ impl std::fmt::Debug for WorkerLanes {
 }
 
 impl WorkerLanes {
-    /// Sizes the lanes and their queue wait from one accepted `[server]` table. `main`
+    /// Sizes the lanes from one accepted `[server]` table. `main`
     /// names the main worktree the gate puts ahead of the others; with none, every
     /// workspace collects as the main one.
     pub(crate) fn for_configuration(
@@ -772,21 +723,15 @@ impl WorkerLanes {
             .max(1);
         Self::sized(
             workers,
-            server.worker_queue_timeout.milliseconds(),
             CollectionGate::new(main.map(std::path::Path::to_path_buf)),
         )
     }
 
-    fn sized(
-        workers: usize,
-        queue_timeout_ms: u64,
-        gate: CollectionGate,
-    ) -> Result<Self, RiftError> {
+    fn sized(workers: usize, gate: CollectionGate) -> Result<Self, RiftError> {
         let gate = gate.beside_with(workers);
-        let queue_timeout_ms = Arc::new(AtomicU64::new(queue_timeout_ms));
-        let read = ReadLane::new(workers, Arc::clone(&queue_timeout_ms), Some(gate.clone()))?;
-        let collection = CollectionLane::new(workers, Arc::clone(&queue_timeout_ms), None)?;
-        let validation = ValidationLane::new(1, queue_timeout_ms, None)?;
+        let read = ReadLane::new(workers, Some(gate.clone()))?;
+        let collection = CollectionLane::new(workers, None)?;
+        let validation = ValidationLane::new(1, None)?;
         Ok(Self {
             _permit_readings: permit_readings(&read, &collection, workers),
             read,
@@ -817,13 +762,10 @@ impl WorkerLanes {
         Output: Send + 'static,
     {
         let places = Arc::clone(&self.graph_queries);
-        let queue_timeout_ms = self.read.queue_timeout_ms();
-        // Boxed for `clippy::large_futures`, as in `Lane::admit`.
         let place = Box::pin(async move {
-            rift_tracing::lock(GRAPH_QUERY_PLACE)
-                .acquire_fallible(permit_within(places, queue_timeout_ms))
-                .await
-                .map_err(|admission| admission.refusal(operation, queue_timeout_ms))
+            let admission =
+                rift_tracing::lock(GRAPH_QUERY_PLACE).acquire_fallible(permit(places, operation));
+            crate::server::admit_for_request(admission).await
         });
         self.run_query(operation, place, work).await
     }
@@ -873,26 +815,14 @@ impl WorkerLanes {
         }
     }
 
-    /// Bounds the waits for a permit that start from now on, on every lane.
-    pub(crate) fn set_queue_timeout(&self, timeout: Duration) {
-        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
-        self.read
-            .queue_timeout_ms
-            .store(timeout_ms, Ordering::Relaxed);
-    }
-
     /// Creates isolated lanes for deterministic capacity tests.
     #[cfg(test)]
-    pub(crate) fn isolated(operations_max: usize, queue_timeout_ms: u64) -> Self {
+    pub(crate) fn isolated(operations_max: usize) -> Self {
         assert!(
             operations_max > 0,
             "blocking operation capacity must be positive: operations_max={operations_max}"
         );
-        assert!(
-            queue_timeout_ms > 0,
-            "blocking queue timeout must be positive: queue_timeout_ms={queue_timeout_ms}"
-        );
-        Self::sized(operations_max, queue_timeout_ms, CollectionGate::new(None))
+        Self::sized(operations_max, CollectionGate::new(None))
             .expect("test worker pools must build")
     }
 
@@ -958,7 +888,7 @@ mod tests {
     /// not.
     #[tokio::test]
     async fn the_gate_counts_the_runs_that_answer_a_request() -> TestResult {
-        let lanes = WorkerLanes::isolated(1, 60_000);
+        let lanes = WorkerLanes::isolated(1);
         let gate = lanes.gate.clone();
         let unawaited = lanes
             .read
@@ -979,7 +909,7 @@ mod tests {
     #[tokio::test]
     async fn pool_threads_have_the_stack_of_deep_lookups() -> TestResult {
         const LEVELS: usize = 700;
-        let lanes = WorkerLanes::isolated(1, 60_000);
+        let lanes = WorkerLanes::isolated(1);
         let read = lanes.read.run("deep read", || Ok(descend(LEVELS))).await?;
         let collection = lanes
             .collection
@@ -993,7 +923,7 @@ mod tests {
     #[tokio::test]
     async fn a_graph_query_has_the_stack_of_deep_lookups() -> TestResult {
         const LEVELS: usize = 700;
-        let lanes = WorkerLanes::isolated(1, 60_000);
+        let lanes = WorkerLanes::isolated(1);
         let query = lanes.run_graph_query("deep query", |_| Ok(descend(LEVELS)));
         assert_eq!(query.await?, LEVELS + 1);
         Ok(())
@@ -1003,7 +933,7 @@ mod tests {
     /// pool.
     #[tokio::test]
     async fn a_read_runs_while_collection_holds_every_permit() -> TestResult {
-        let lanes = WorkerLanes::isolated(2, 60_000);
+        let lanes = WorkerLanes::isolated(2);
         let held = Arc::clone(&lanes.collection.operations)
             .acquire_many_owned(2)
             .await?;
@@ -1027,7 +957,7 @@ mod tests {
     /// collection pool.
     #[tokio::test]
     async fn collection_runs_while_reads_hold_every_permit() -> TestResult {
-        let lanes = WorkerLanes::isolated(2, 60_000);
+        let lanes = WorkerLanes::isolated(2);
         let held = Arc::clone(&lanes.read.operations)
             .acquire_many_owned(2)
             .await?;
@@ -1047,9 +977,28 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn background_work_keeps_its_place_until_a_worker_is_free() -> TestResult {
+        let collection = WorkerLanes::isolated(1).collection;
+        let held = Arc::clone(&collection.operations).acquire_owned().await?;
+        let stop = tokio_util::sync::CancellationToken::new();
+        let waiting = collection.admit("background indexing", &stop);
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            _ = &mut waiting => return Err("the worker is busy".into()),
+            () = tokio::time::sleep(Duration::from_secs(31)) => {}
+        }
+        drop(held);
+        let turn = waiting.await?;
+        assert_eq!(collection.operations.available_permits(), 0);
+        drop(turn);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_lane_queues_until_capacity_returns() {
-        let executor = WorkerLanes::isolated(1, 60_000).read;
+        let executor = WorkerLanes::isolated(1).read;
         let (started_sender, started_receiver) = tokio::sync::oneshot::channel();
         let (release_sender, release_receiver) = std::sync::mpsc::sync_channel(0);
         let held_executor = executor.clone();
@@ -1137,7 +1086,7 @@ mod tests {
     /// its permit serves the next read.
     #[tokio::test]
     async fn a_dropped_caller_ends_its_read_and_frees_the_permit() -> TestResult {
-        let lane = WorkerLanes::isolated(1, 60_000).read;
+        let lane = WorkerLanes::isolated(1).read;
         let (started, ready) = tokio::sync::oneshot::channel();
         let (release, held) = std::sync::mpsc::channel();
         let (seen, saw) = tokio::sync::oneshot::channel();
@@ -1158,7 +1107,7 @@ mod tests {
     /// read ends with the request all the same.
     #[tokio::test]
     async fn an_ended_request_ends_its_read() -> TestResult {
-        let lane = WorkerLanes::isolated(1, 60_000).read;
+        let lane = WorkerLanes::isolated(1).read;
         let (started, ready) = tokio::sync::oneshot::channel();
         let (release, held) = std::sync::mpsc::channel();
         let (seen, saw) = tokio::sync::oneshot::channel();
@@ -1178,23 +1127,22 @@ mod tests {
         Ok(())
     }
 
-    /// The only read permit and the only place of a graph query stay taken for far longer than
-    /// the queue timeout: the reads that complete an answer run once each is free.
+    /// A read and a graph query wait for a free worker until the caller stops waiting.
     #[tokio::test(start_paused = true)]
-    async fn the_reads_that_complete_an_answer_wait_past_the_queue_timeout() -> TestResult {
+    async fn the_reads_that_complete_an_answer_wait_for_their_turn() -> TestResult {
         const TAKEN: Duration = Duration::from_secs(60);
-        let lanes = WorkerLanes::isolated(1, 25);
+        let lanes = WorkerLanes::isolated(1);
 
         let permit = Arc::clone(&lanes.read.operations).acquire_owned().await?;
         let step = lanes.read.run("edge step", || Ok(()));
-        let mut step = Box::pin(super::completing_answer(step));
+        let mut step = Box::pin(step);
         assert!(tokio::time::timeout(TAKEN, &mut step).await.is_err());
         drop(permit);
         step.await?;
 
         let place = Arc::clone(&lanes.graph_queries).acquire_owned().await?;
         let query = lanes.run_graph_query("edge query", |_| Ok(()));
-        let mut query = Box::pin(super::completing_answer(query));
+        let mut query = Box::pin(query);
         assert!(tokio::time::timeout(TAKEN, &mut query).await.is_err());
         drop(place);
         query.await?;
@@ -1206,10 +1154,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_ended_request_ends_the_wait_of_a_read_that_completes_its_answer() -> TestResult {
         const TAKEN: Duration = Duration::from_secs(60);
-        let lane = WorkerLanes::isolated(1, 25).read;
+        let lane = WorkerLanes::isolated(1).read;
         let _permit = Arc::clone(&lane.operations).acquire_owned().await?;
         let ended = tokio_util::sync::CancellationToken::new();
-        let step = super::completing_answer(lane.run("edge step", || Ok(())));
+        let step = lane.run("edge step", || Ok(()));
         let mut step = Box::pin(super::answering(ended.clone(), step));
         assert!(tokio::time::timeout(TAKEN, &mut step).await.is_err());
 
@@ -1244,7 +1192,7 @@ mod tests {
     /// short steps still run at once, and the third query starts once a place is free.
     #[tokio::test]
     async fn a_short_step_runs_while_graph_queries_fill_their_places() -> TestResult {
-        let lanes = WorkerLanes::isolated(3, 60_000);
+        let lanes = WorkerLanes::isolated(3);
         let mut queries = Vec::new();
         for _ in 0..3 {
             let (started, ready) = tokio::sync::oneshot::channel();
@@ -1289,7 +1237,7 @@ mod tests {
     /// place until the first one ends.
     #[tokio::test]
     async fn with_one_worker_a_short_step_runs_beside_the_only_graph_query() -> TestResult {
-        let lanes = WorkerLanes::isolated(1, 60_000);
+        let lanes = WorkerLanes::isolated(1);
         let (started, ready) = tokio::sync::oneshot::channel();
         let (release, held) = std::sync::mpsc::channel();
         let (seen, _) = tokio::sync::oneshot::channel();
@@ -1318,7 +1266,7 @@ mod tests {
     /// ends all the same, as the thread that waits can't take the query over.
     #[tokio::test]
     async fn a_step_with_parallel_parts_ends_while_a_graph_query_runs() -> TestResult {
-        let lanes = WorkerLanes::isolated(2, 60_000);
+        let lanes = WorkerLanes::isolated(2);
         let (split, both_threads) = tokio::sync::oneshot::channel();
         let (finish, finished) = std::sync::mpsc::channel::<()>();
         let step_lane = lanes.read.clone();
@@ -1359,7 +1307,7 @@ mod tests {
     /// query sees the end all the same, and its worker serves the next one.
     #[tokio::test]
     async fn a_graph_query_whose_request_ended_frees_its_worker() -> TestResult {
-        let lanes = WorkerLanes::isolated(1, 60_000);
+        let lanes = WorkerLanes::isolated(1);
         let (started, ready) = tokio::sync::oneshot::channel();
         let (release, held) = std::sync::mpsc::channel();
         let (seen, saw) = tokio::sync::oneshot::channel();
@@ -1384,19 +1332,19 @@ mod tests {
 
     /// A graph query waits for its place no longer than any read waits for a worker.
     #[tokio::test]
-    async fn a_graph_query_waits_for_its_place_within_the_queue_timeout() -> TestResult {
-        let lanes = WorkerLanes::isolated(1, 60_000);
+    async fn a_graph_query_waits_for_its_place_within_the_operation_time() -> TestResult {
+        let lanes = WorkerLanes::isolated(1);
         let (started, ready) = tokio::sync::oneshot::channel();
         let (release, held) = std::sync::mpsc::channel();
         let (seen, _) = tokio::sync::oneshot::channel();
         let first = tokio::spawn(held_query(lanes.clone(), started, held, seen));
         tokio::time::timeout(STEP_MAX, ready).await??;
 
-        lanes.set_queue_timeout(Duration::from_millis(1));
+        let end = tokio::time::Instant::now() + Duration::from_millis(1);
         let next = lanes.run_graph_query("next query", |_| Ok(()));
-        let refused = tokio::time::timeout(STEP_MAX, next).await?;
+        let refused = tokio::time::timeout(STEP_MAX, super::OPERATION_END.scope(end, next)).await?;
         let error = refused.expect_err("the first query holds the only place");
-        assert_eq!(error.slug(), errors::server::read_capacity_timeout::SLUG);
+        assert_eq!(error.slug(), errors::server::read_unavailable::SLUG);
 
         release.send(())?;
         tokio::time::timeout(STEP_MAX, first).await???;
@@ -1407,7 +1355,7 @@ mod tests {
     /// worker is held, and once it is free the answer takes it and is held by its own work.
     #[tokio::test]
     async fn a_late_answer_tells_whether_it_waited_for_a_worker() -> TestResult {
-        let lane = WorkerLanes::isolated(1, 60_000).read;
+        let lane = WorkerLanes::isolated(1).read;
         let soon = || tokio::time::Instant::now() + Duration::from_millis(50);
         let permit = Arc::clone(&lane.operations).acquire_owned().await?;
         let queued = lane.run("queued read", || Ok(()));
@@ -1436,7 +1384,7 @@ mod tests {
     /// A value two reads share is filled to its end when the caller that began it is dropped.
     #[tokio::test]
     async fn a_dropped_caller_leaves_the_value_it_fills_to_the_other_reads() -> TestResult {
-        let lane = WorkerLanes::isolated(2, 60_000).read;
+        let lane = WorkerLanes::isolated(2).read;
         let shared = Arc::new(std::sync::OnceLock::new());
         let (started, ready) = tokio::sync::oneshot::channel();
         let (release, held) = std::sync::mpsc::channel::<()>();
@@ -1468,7 +1416,7 @@ mod tests {
     /// have taken on the filling and held its own read until the end of it.
     #[tokio::test]
     async fn a_split_read_ends_while_another_read_prepares() -> TestResult {
-        let lane = WorkerLanes::isolated(2, 60_000).read;
+        let lane = WorkerLanes::isolated(2).read;
         let (split, parted) = tokio::sync::oneshot::channel();
         let (finish, unfinished) = std::sync::mpsc::channel::<()>();
         let capturing = lane.clone();
@@ -1514,7 +1462,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_serial_writer_keeps_its_permit_and_releases_both_projection_workers() -> TestResult {
-        let executor = WorkerLanes::isolated(2, 2_000).collection;
+        let executor = WorkerLanes::isolated(2).collection;
         let (started, ready) = tokio::sync::oneshot::channel();
         let (release, wait) = std::sync::mpsc::channel();
         let writer_executor = executor.clone();
@@ -1562,7 +1510,7 @@ mod tests {
     /// goes on.
     #[tokio::test]
     async fn a_lent_permit_is_taken_again_behind_its_new_holder() -> TestResult {
-        let lane = WorkerLanes::isolated(1, 60_000).collection;
+        let lane = WorkerLanes::isolated(1).collection;
         let (gave_back, given) = tokio::sync::oneshot::channel();
         let (go_on, wait) = std::sync::mpsc::channel::<()>();
         let finished = Arc::new(AtomicBool::new(false));
@@ -1620,7 +1568,7 @@ mod tests {
 
         let database = rift_index::WorkspaceContentCache::repository_database_path(&main)?
             .ok_or("the fixture is a Git repository")?;
-        let lane = WorkerLanes::isolated(WORKTREES, 60_000).collection;
+        let lane = WorkerLanes::isolated(WORKTREES).collection;
         let mut publications = Vec::new();
         for index in 0..WORKTREES {
             let linked = folder.join(format!("linked-{index}"));
@@ -1718,7 +1666,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_lane_rejects_pre_cancelled_work() {
-        let executor = WorkerLanes::isolated(1, 1_000).read;
+        let executor = WorkerLanes::isolated(1).read;
         let cancellation = tokio_util::sync::CancellationToken::new();
         cancellation.cancel();
         let started = Arc::new(AtomicBool::new(false));
@@ -1740,7 +1688,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_lane_cancels_work_waiting_for_capacity() {
-        let executor = WorkerLanes::isolated(1, 60_000).read;
+        let executor = WorkerLanes::isolated(1).read;
         let (started_sender, started_receiver) = tokio::sync::oneshot::channel();
         let (release_sender, release_receiver) = std::sync::mpsc::sync_channel(0);
         let held_executor = executor.clone();
@@ -1805,9 +1753,9 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_lane_queue_timeout_is_retryable_and_bounded() {
-        const QUEUE_TIMEOUT_MS: u64 = 25;
-        let executor = WorkerLanes::isolated(1, QUEUE_TIMEOUT_MS).collection;
+    async fn a_read_wait_is_bounded_by_its_operation() {
+        const OPERATION_MS: u64 = 25;
+        let executor = WorkerLanes::isolated(1).read;
         let (started_sender, started_receiver) = tokio::sync::oneshot::channel();
         let (release_sender, release_receiver) = std::sync::mpsc::sync_channel(0);
         let held_executor = executor.clone();
@@ -1831,28 +1779,28 @@ mod tests {
             queued_ready_sender
                 .send(())
                 .expect("timeout witness must still be listening");
-            queued_executor.run("queued operation", || Ok(())).await
+            super::OPERATION_END
+                .scope(
+                    tokio::time::Instant::now() + Duration::from_millis(OPERATION_MS),
+                    queued_executor.run("queued operation", || Ok(())),
+                )
+                .await
         });
         queued_ready_receiver
             .await
             .expect("timed operation must reach acceptance");
-        tokio::time::advance(Duration::from_millis(QUEUE_TIMEOUT_MS + 1)).await;
+        tokio::time::advance(Duration::from_millis(OPERATION_MS + 1)).await;
         let error = queued
             .await
             .expect("queued task must join")
             .expect_err("queue wait beyond timeout must fail");
-        assert_eq!(error.slug(), errors::server::read_capacity_timeout::SLUG);
+        assert_eq!(error.slug(), errors::server::read_unavailable::SLUG);
         assert!(
             error
                 .context()
                 .any(|(key, value)| key == "operation" && value == "queued operation")
         );
-        assert!(
-            error.context().any(|(key, value)| {
-                key == "timeout_ms" && value == QUEUE_TIMEOUT_MS.to_string()
-            })
-        );
-
+        assert!(error.to_string().contains("waiting for a free worker"));
         release_sender
             .send(())
             .expect("held blocking operation must accept release");
@@ -1865,14 +1813,14 @@ mod tests {
             .expect("timed-out waiter must leave capacity reusable");
     }
 
-    /// A read that waits past the queue timeout for the only read permit names itself and
+    /// A read that waits past its deadline for the only read permit names itself and
     /// the read holding the permit, and the timeout publishes the table of operations in
     /// flight with that holder in it.
     #[tokio::test(start_paused = true)]
-    async fn a_queue_timeout_names_the_operation_holding_the_read_permit() -> TestResult {
-        const QUEUE_TIMEOUT_MS: u64 = 25;
+    async fn a_late_operation_names_the_holder_of_the_read_permit() -> TestResult {
+        const OPERATION_MS: u64 = 25;
         let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
-        let executor = WorkerLanes::isolated(1, QUEUE_TIMEOUT_MS).read;
+        let executor = WorkerLanes::isolated(1).read;
         let (started_sender, started_receiver) = tokio::sync::oneshot::channel();
         let (release_sender, release_receiver) = std::sync::mpsc::sync_channel::<()>(0);
         let held_executor = executor.clone();
@@ -1898,15 +1846,20 @@ mod tests {
             operation = "search.read",
             async move {
                 let _ = queued_ready_sender.send(());
-                queued_executor.run("queued operation", || Ok(())).await
+                super::OPERATION_END
+                    .scope(
+                        tokio::time::Instant::now() + Duration::from_millis(OPERATION_MS),
+                        queued_executor.run("queued operation", || Ok(())),
+                    )
+                    .await
             }
         ));
         queued_ready_receiver.await?;
-        tokio::time::advance(Duration::from_millis(QUEUE_TIMEOUT_MS + 1)).await;
+        tokio::time::advance(Duration::from_millis(OPERATION_MS + 1)).await;
         let refusal = queued
             .await?
             .expect_err("the queue wait passed its timeout");
-        assert_eq!(refusal.slug(), errors::server::read_capacity_timeout::SLUG);
+        assert_eq!(refusal.slug(), errors::server::read_unavailable::SLUG);
         release_sender.send(())?;
         held.await??;
         drop(recorder);
@@ -1926,7 +1879,7 @@ mod tests {
             .find(|record| record.message() == "operations in flight")
             .ok_or("the timeout published the table")?;
         let table: serde_json::Value = serde_json::from_str(table.fields())?;
-        assert_eq!(table["reason"], "worker_queue_timeout", "{table}");
+        assert_eq!(table["reason"], "operation_timeout", "{table}");
         let listed: serde_json::Value =
             serde_json::from_str(table["operations"].as_str().ok_or("operations")?)?;
         assert!(
@@ -1945,7 +1898,7 @@ mod tests {
     #[tokio::test]
     async fn a_closed_lane_semaphore_ends_the_wait_refused_and_holds_nothing() -> TestResult {
         let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
-        let executor = WorkerLanes::isolated(1, 1_000).collection;
+        let executor = WorkerLanes::isolated(1).collection;
         executor.operations.close();
         let refusal =
             rift_tracing::traced!(component = "index", operation = "index.build", async {
@@ -1973,7 +1926,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_lane_preserves_work_error() {
-        let executor = WorkerLanes::isolated(1, 1_000).read;
+        let executor = WorkerLanes::isolated(1).read;
         let error = executor
             .run(
                 "refused operation",
@@ -2041,7 +1994,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_lane_classifies_worker_panic_as_join_failure() {
-        let executor = WorkerLanes::isolated(1, 1_000).read;
+        let executor = WorkerLanes::isolated(1).read;
         let error = executor
             .run(
                 "panicking operation",
@@ -2070,7 +2023,7 @@ mod tests {
     #[tokio::test]
     async fn a_collection_reads_the_permits_of_each_lane() -> TestResult {
         let (recorder, _drain) = rift_tracing::ScopedRecorder::builder().install()?;
-        let lanes = WorkerLanes::isolated(2, 1_000);
+        let lanes = WorkerLanes::isolated(2);
         let held = Arc::clone(&lanes.collection.operations)
             .acquire_owned()
             .await?;

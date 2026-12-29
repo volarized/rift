@@ -47,8 +47,6 @@ pub const SERVER_NUM_WORKERS_MAX: u64 = 64;
 pub const SERVER_WORKSPACES_MAX: u64 = 64;
 /// Default retained workspace limit for one repository process.
 pub const SERVER_WORKSPACES_DEFAULT: u64 = 16;
-/// Milliseconds one request may wait for a free worker, at most: one hour.
-pub const SERVER_QUEUE_TIMEOUT_MS_MAX: u64 = 3_600_000;
 /// Milliseconds the server serves after the last request completes before
 /// it stops, at least: one second.
 pub const SERVER_IDLE_TIMEOUT_MS_MIN: u64 = 1_000;
@@ -929,6 +927,23 @@ pub struct ServerTimeouts {
     pub search: Duration,
 }
 
+impl ServerTimeouts {
+    /// The public name and time of a tool, including the calls that produce a search result.
+    #[must_use]
+    pub fn tool(&self, operation: &str) -> Option<(&'static str, Duration)> {
+        Some(match operation {
+            "symbols" => ("symbols", self.symbols),
+            "sources" => ("sources", self.sources),
+            "change" => ("change", self.change),
+            "edges" => ("edges", self.edges),
+            "flows" => ("flows", self.flows),
+            "map" => ("map", self.map),
+            "search" | "search_candidates" | "search_retrieval" => ("search", self.search),
+            _ => return None,
+        })
+    }
+}
+
 impl Default for ServerTimeouts {
     fn default() -> Self {
         Self {
@@ -963,8 +978,6 @@ pub struct ServerConfiguration {
     /// Workspaces one repository process may retain, 1 to 64.
     #[schemars(range(min = 1, max = 64))]
     pub workspaces: u64,
-    /// Wall-clock bound one request waits for a free worker, 1ms to 1h.
-    pub worker_queue_timeout: Duration,
     /// Timeouts for the index, tools, the Git index lock and idle shutdown.
     pub timeouts: ServerTimeouts,
     /// Maximum span between background filesystem validations, 1s to 1h.
@@ -985,7 +998,6 @@ impl Default for ServerConfiguration {
         Self {
             num_workers: 4,
             workspaces: SERVER_WORKSPACES_DEFAULT,
-            worker_queue_timeout: Duration::from_millis(30_000),
             timeouts: ServerTimeouts::default(),
             validation_interval: Duration::from_millis(30_000),
             port: None,
@@ -1022,12 +1034,6 @@ impl ServerConfiguration {
                 self.workspaces,
                 1,
                 SERVER_WORKSPACES_MAX,
-            ),
-            (
-                "server.worker_queue_timeout",
-                self.worker_queue_timeout.milliseconds(),
-                1,
-                SERVER_QUEUE_TIMEOUT_MS_MAX,
             ),
             (
                 "server.timeouts.idle",
@@ -2346,12 +2352,19 @@ fn default_scope_evidence(scope: &SearchScope) -> Vec<(&'static str, String)> {
     ]
 }
 
-fn limit_evidence(
-    field: &'static str,
-    value: u64,
-    min: u64,
-    max: u64,
+fn search_weight_evidence(
+    history: f64,
+    identifier: f64,
+    lexical: f64,
 ) -> Vec<(&'static str, String)> {
+    vec![
+        ("history_weight", history.to_string()),
+        ("identifier_weight", identifier.to_string()),
+        ("lexical_weight", lexical.to_string()),
+    ]
+}
+
+fn limit_evidence(field: &str, value: u64, min: u64, max: u64) -> Vec<(&'static str, String)> {
     vec![
         ("field", field.to_owned()),
         ("value", value.to_string()),
@@ -2375,6 +2388,17 @@ pub enum ConfigurationViolation {
         name: String,
         /// The registration rule the entry breaks.
         detail: &'static str,
+    },
+    /// A language server timeout outside its range.
+    LspTimeoutOutOfRange {
+        /// Full path including the language or shared process.
+        field: String,
+        /// Configured time in milliseconds.
+        value: u64,
+        /// Minimum in milliseconds.
+        min: u64,
+        /// Maximum in milliseconds.
+        max: u64,
     },
     /// A numeric key sits outside its documented range.
     LimitOutOfRange {
@@ -2593,6 +2617,12 @@ impl ConfigurationViolation {
                 name,
                 detail,
             } => projects::registration_evidence(field, name, detail),
+            Self::LspTimeoutOutOfRange {
+                field,
+                value,
+                min,
+                max,
+            } => limit_evidence(field, *value, *min, *max),
             Self::LimitOutOfRange {
                 field,
                 value,
@@ -2616,11 +2646,7 @@ impl ConfigurationViolation {
                 identifier,
                 lexical,
                 history,
-            } => vec![
-                ("history_weight", history.to_string()),
-                ("identifier_weight", identifier.to_string()),
-                ("lexical_weight", lexical.to_string()),
-            ],
+            } => search_weight_evidence(*history, *identifier, *lexical),
             Self::SearchDefaultScopeInvalid { scope } => default_scope_evidence(scope),
 
             Self::CommandProgramEmpty { field } => vec![("field", (*field).to_owned())],
@@ -2926,7 +2952,7 @@ fn lsp_violation(
                     },
                 )
         })
-        .or_else(|| lsp_bounds_violation(lsp))
+        .or_else(|| lsp_bounds_violation(field, name, lsp))
         .or_else(|| lsp_retry_violation(&lsp.retry))
         .or_else(|| lsp_restart_violation(&lsp.restart))
 }
@@ -3009,20 +3035,41 @@ fn lsp_restart_violation(restart: &RestartPolicy) -> Option<ConfigurationViolati
     ])
 }
 
-fn lsp_bounds_violation(lsp: &LspConfiguration) -> Option<ConfigurationViolation> {
-    first_out_of_range([
+fn lsp_bounds_violation(
+    section: &str,
+    name: &str,
+    lsp: &LspConfiguration,
+) -> Option<ConfigurationViolation> {
+    for (operation, time, min, max) in [
         (
-            "lsp.timeouts.start",
-            lsp.timeouts.start.milliseconds(),
+            "start",
+            lsp.timeouts.start,
             LSP_STARTUP_TIMEOUT_MS_MIN,
             LSP_STARTUP_TIMEOUT_MS_MAX,
         ),
         (
-            "lsp.timeouts.request",
-            lsp.timeouts.request.milliseconds(),
+            "request",
+            lsp.timeouts.request,
             LSP_REQUEST_TIMEOUT_MS_MIN,
             LSP_REQUEST_TIMEOUT_MS_MAX,
         ),
+    ] {
+        let value = time.milliseconds();
+        if !(min..=max).contains(&value) {
+            let field = if section == "languages.lsp" {
+                format!("languages.{name}.lsp.timeouts.{operation}")
+            } else {
+                format!("lsp.{name}.timeouts.{operation}")
+            };
+            return Some(ConfigurationViolation::LspTimeoutOutOfRange {
+                field,
+                value,
+                min,
+                max,
+            });
+        }
+    }
+    first_out_of_range([
         (
             "lsp.settle_delay",
             lsp.settle_delay.milliseconds(),
@@ -3449,7 +3496,6 @@ mod tests {
     fn test_server_defaults_state_four_workers_and_thirty_seconds() {
         let table = ServerConfiguration::default();
         assert_eq!(table.num_workers, 4);
-        assert_eq!(table.worker_queue_timeout, Duration::from_millis(30_000));
         assert_eq!(table.timeouts.idle, Duration::from_millis(1_800_000));
         assert_eq!(table.timeouts.index, Duration::from_millis(10_000));
         assert_eq!(table.validation_interval, Duration::from_millis(30_000));
@@ -3878,21 +3924,6 @@ mod tests {
             );
         }
         configuration.server.num_workers = SERVER_NUM_WORKERS_MAX;
-        for timeout_ms in [0, SERVER_QUEUE_TIMEOUT_MS_MAX + 1] {
-            configuration.server.worker_queue_timeout = Duration::from_millis(timeout_ms);
-            assert!(
-                matches!(
-                    configuration.validate(),
-                    Err(ConfigurationViolation::LimitOutOfRange {
-                        field: "server.worker_queue_timeout",
-                        ..
-                    })
-                ),
-                "worker_queue_timeout {timeout_ms}ms must be refused"
-            );
-        }
-        configuration.server.worker_queue_timeout =
-            Duration::from_millis(SERVER_QUEUE_TIMEOUT_MS_MAX);
         for timeout_ms in [
             SERVER_IDLE_TIMEOUT_MS_MIN - 1,
             SERVER_IDLE_TIMEOUT_MS_MAX + 1,
@@ -5369,11 +5400,11 @@ mod tests {
         let cases: [(BreakBound, &'static str); 5] = [
             (
                 |lsp| lsp.timeouts.start = Duration::from_millis(LSP_STARTUP_TIMEOUT_MS_MIN - 1),
-                "lsp.timeouts.start",
+                "lsp.server.timeouts.start",
             ),
             (
                 |lsp| lsp.timeouts.request = Duration::from_millis(LSP_REQUEST_TIMEOUT_MS_MAX + 1),
-                "lsp.timeouts.request",
+                "lsp.server.timeouts.request",
             ),
             (
                 |lsp| lsp.output_limit = ByteSize::from_bytes(LSP_OUTPUT_BYTES_MIN - 1),
@@ -5395,10 +5426,8 @@ mod tests {
                 lsp: BTreeMap::from([("server".to_owned(), invalid)]),
                 ..WorkspaceConfiguration::default()
             };
-            assert!(matches!(
-                configuration.validate(),
-                Err(ConfigurationViolation::LimitOutOfRange { field: actual, .. }) if actual == field
-            ));
+            let refusal = configuration.validate().expect_err("outside the bound");
+            assert!(refusal.evidence().contains(&("field", field.to_owned())));
         }
     }
 

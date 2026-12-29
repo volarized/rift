@@ -1188,7 +1188,7 @@ type WorktreeResult<'a> = (
     &'a [(each::Target, usize, bool)],
     &'a [SyncedRepository],
     &'a [(PathBuf, Duration)],
-    Vec<String>,
+    Vec<(String, each::Failed)>,
 );
 
 /// The answer of a worktree sync: the report with the note of the limit, or, when a worktree
@@ -1217,16 +1217,17 @@ fn worktree_outcome(
         );
     }
     let outcome = IndexOutcome::SyncedWorktrees(report);
-    if failures.is_empty() {
-        return Ok(outcome);
+    if let Some(error) = each::summary(
+        IndexOperation::Sync,
+        plan.len(),
+        failures
+            .iter()
+            .map(|(name, failure)| (name.as_str(), failure)),
+    ) {
+        output.report(IndexOperation::Sync.command(), &outcome);
+        return Err(error);
     }
-    output.report(IndexOperation::Sync.command(), &outcome);
-    errors::cli::index_operation_incomplete()
-        .operation(IndexOperation::Sync.name())
-        .failed(u64::try_from(failures.len()).unwrap_or(u64::MAX))
-        .total(u64::try_from(plan.len()).unwrap_or(u64::MAX))
-        .detail(failures.join("; "))
-        .fail()
+    Ok(outcome)
 }
 
 /// Sorts the failure of one worktree's sync: the server's limit refusal is returned as it is,
@@ -1235,14 +1236,15 @@ fn worktree_outcome(
 fn typed_refusal(
     error: RiftError,
     name: &str,
-    failures: &mut Vec<String>,
+    failures: &mut Vec<(String, each::Failed)>,
     output: &Output,
 ) -> Option<RiftError> {
     if error.slug() == errors::cli::index_worktree_limit::SLUG {
         return Some(error);
     }
-    progress_line(output, &each::failed_line(name, &error.to_string()));
-    failures.push(format!("{name}: {error}"));
+    let failure = each::Failed::from_error(error);
+    progress_line(output, &each::failed_line(name, &failure.error));
+    failures.push((name.to_owned(), failure));
     None
 }
 
@@ -1830,6 +1832,9 @@ async fn served_sync(
     output: &Output,
 ) -> Result<SyncOutcome, RiftError> {
     let started = Instant::now();
+    let selected = root.to_path_buf();
+    super::update::run_blocking(move || rift_server::load_configuration(&selected).map(drop))
+        .await?;
     let mut status = rift_mcp::request_index_sync(lock, root, request)
         .await
         .map_err(|failure| refused_sync(format!("127.0.0.1:{}", lock.port), lock.pid, &failure))?;
@@ -2771,6 +2776,38 @@ mod tests {
     /// not the server that did not take it.
     /// The limit refusal of the server stops a worktree sync as the typed error it is; any
     /// other failure is noted for the incomplete-operation error.
+    #[test]
+    fn failed_indexes_share_one_configuration_diagnostic() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let root = tempfile::tempdir()?;
+        std::fs::write(root.path().join("rift.toml"), "[server]\nnum_worker = 2\n")?;
+        let failure = super::each::Failed::from_error(
+            rift_server::load_configuration(root.path()).expect_err("wrong key"),
+        );
+        let summary = super::each::summary(
+            super::IndexOperation::Sync,
+            2,
+            [("local", &failure), ("local:dev", &failure)].into_iter(),
+        )
+        .expect("failed indexes");
+        let error = crate::CliError::Index(summary);
+        let document = serde_json::to_value(error.document("index sync"))?;
+        let diagnostics = document["error"]["diagnostics"]
+            .as_array()
+            .expect("diagnostics");
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0]["key"], "server.num_worker");
+        let text = error.rendered();
+        assert_eq!(text.matches("num_worker = 2").count(), 1);
+        for label in ["local", "local:dev"] {
+            assert!(
+                text.contains(&format!("{label}: {}", failure.error)),
+                "{text}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_worktree_sync_returns_the_limit_refusal_typed() {
         let output = Output {

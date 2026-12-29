@@ -432,7 +432,7 @@ and a symbol in a file or folder that Rift cannot open names that, as in `symbol
 When a [language engine](/docs/developer/configuration#languages-and-lsp), such as
 rust-analyzer, is configured for the language, `edges` waits for it and adds the edges it finds.
 The call fails when the engine is not done within
-[`readiness_timeout`](/docs/developer/configuration#server), 10 seconds by default.
+[`server.timeouts.edges`](/docs/developer/configuration#timeouts), 10 seconds by default.
 [`symbols`](#tool-symbols) does not ask it.
 
 <ReadExample name="local-edges" />
@@ -454,7 +454,7 @@ and `core::mem::swap` gets a row for each. A use that both the index and a langu
 at the same place, with the same kind, is one row. Other uses can be two rows, also when they mean
 one symbol.
 
-One case waits up to `readiness_timeout`: only a language engine found the edge, it ends in a
+One case waits up to `server.timeouts.edges`: only a language engine found the edge, it ends in a
 package, and the installed files of that package do not name the symbol. Without the global index
 that edge would be missing.
 
@@ -589,10 +589,16 @@ As the agents edit the codebase, rift watches the project files and updates the 
 when they change, so the next read can use the new code.
 
 While the server builds its first index, a read waits for it for up to
-[`readiness_timeout`](/docs/developer/configuration#server), 10 seconds by default. If the index
+[`server.timeouts.index`](/docs/developer/configuration#timeouts), 10 seconds by default. If the index
 is still being built when that time ends, the read fails with the indexing progress, and the
 agent can send the same request again later. `sources` reads project files from disk, so it answers
 without waiting for the index.
+
+Once the index is ready, `symbols`, `sources` and `change` each have 1500ms by default.
+`edges`, `flows`, `map` and `search` each have 10s. If a tool runs out of time, the error
+names the tool, the time and the setting. To allow longer searches, run
+`rift config set server.timeouts.search 20s` in the project you want to change.
+Reconnect each MCP client after increasing a [timeout](/docs/developer/configuration#timeouts).
 
 `search` also reaches collected package and runtime facts. `symbols` selects declarations through
 their public address, `context` and optional `source`. Edits to project source update the local index.
@@ -609,7 +615,7 @@ reports `no_results_found`. A request that rift doesn't serve, such as one that 
 that is off, fails with an error that names the reason.
 
 When files change while a query runs, it answers from the changed files. When they keep changing
-until [`readiness_timeout`](/docs/developer/configuration#server) ends, the read fails with
+until [`server.timeouts.search`](/docs/developer/configuration#timeouts) ends, the read fails with
 `temporarily_unavailable`, and the agent can send the same request again.
 
 The proxy returns text by default. Start `rift mcp --output=all` for structured
