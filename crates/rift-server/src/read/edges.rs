@@ -219,7 +219,8 @@ impl ReadService {
     /// Reads every edge `publication` holds at once, without the line of an occurrence. The
     /// publication is the one [`Self::edge_publication`] gave for the same `request` and
     /// `directions`, or [`Self::undeclared_publication`] for the same `request`. The uses of an
-    /// address the project does not declare stand in one candidate without a source.
+    /// address the project does not declare stand in one candidate without a source. An address
+    /// without a candidate stays unexplained until [`Self::explain_missing_edges`].
     ///
     /// # Errors
     /// Returns revision and index failures. Selection, coverage and bounds are typed outcomes.
@@ -276,7 +277,6 @@ impl ReadService {
             .into_iter()
             .map(|(identity, adjacency)| adjacency.finish(identity.binding()))
             .collect::<Vec<_>>();
-        let (mut closest, mut library) = (Vec::new(), None);
         if pagination.total == 0 && !publication.records().is_empty() {
             pagination = Pagination::new(request.page, request.max_results, 1);
             if request.page == 1 {
@@ -287,19 +287,14 @@ impl ReadService {
                     Err(reason) => return unavailable(reason),
                 }
             }
-        } else if pagination.total == 0 {
-            library = self.unread_library(&request.fqdn)?;
-            if library.is_none() {
-                closest = self.closest_to_missing(&request.fqdn)?;
-            }
         }
         Ok(SymbolEdgesResult {
             fqdn: request.fqdn.clone(),
             candidates,
             pagination,
             next_cursor: None,
-            closest,
-            library,
+            closest: Vec::new(),
+            library: None,
         })
     }
 
@@ -337,6 +332,7 @@ impl ReadService {
     ) -> Result<SymbolEdgesResult, RiftError> {
         let mut read =
             self.every_placed_edge(publication, request, directions, include, context)?;
+        self.explain_missing_edges(std::slice::from_mut(&mut read))?;
         let mut selection = request.clone();
         selection.revision = Some(self.served_revision()?);
         let evidence = match self.index.occurrence_evidence() {

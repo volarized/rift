@@ -862,7 +862,10 @@ fn a_library_address_answers_the_edges_that_reach_it_from_the_project() -> TestR
         let own = service.edge_publication(&request, &directions, &context, &claims, &|| false)?;
         let uses = service.undeclared_publication(&request, &[], &context, &claims, &|| false)?;
         let read = uses.unwrap_or(own);
-        Ok(service.every_published_edge(&read, &request, &directions, include, &context)?)
+        let mut read =
+            service.every_published_edge(&read, &request, &directions, include, &context)?;
+        service.explain_missing_edges(std::slice::from_mut(&mut read))?;
+        Ok(read)
     };
     let used = "rift://symbol/rust/std/fs#read_to_string";
     let incoming = read(used, In)?;
@@ -3193,6 +3196,40 @@ fn missing_addresses_of_one_question_share_one_pass() -> TestResult {
     assert_eq!(CLOSEST_PASSES.get() - before, 1);
     service.place_sources(&mut together);
     assert_eq!(together, alone);
+    Ok(())
+}
+
+// The edges of many addresses the project does not hold name the same symbols and libraries as
+// `symbols` does, from one pass too.
+#[test]
+fn missing_addresses_of_one_edges_question_share_one_pass() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    rust_package(directory.path(), "pub mod config;\n\npub fn load() {}\n")?;
+    let service = build(directory.path())?;
+    let context = service.local_context()?;
+    let directions = [rift_protocol::read::TraversalDirection::In];
+    let include = rift_protocol::mcp_edges::EdgesInclude::default();
+    let claims = rift_index::ProviderClaims::default();
+    let (mut edges, mut expected) = (Vec::new(), Vec::new());
+    for address in [
+        "rift://symbol/rust/beacon/config#load_confg",
+        "rift://symbol/rust/core/result#Result",
+        "rift://symbol/rust/beacon/cli#parse_argument",
+        "rift://symbol/typescript/index#load",
+    ] {
+        let request: SymbolCandidatesParams =
+            serde_json::from_value(serde_json::json!({ "fqdn": address }))?;
+        let symbols = service.symbol_candidates(&request, &context)?;
+        expected.push((symbols.closest, symbols.library));
+        let held = service.edge_publication(&request, &directions, &context, &claims, &|| false)?;
+        let read = service.every_published_edge(&held, &request, &directions, include, &context)?;
+        edges.push(read);
+    }
+    let before = CLOSEST_PASSES.get();
+    service.explain_missing_edges(&mut edges)?;
+    assert_eq!(CLOSEST_PASSES.get() - before, 1);
+    let named = edges.into_iter().map(|read| (read.closest, read.library));
+    assert_eq!(named.collect::<Vec<_>>(), expected);
     Ok(())
 }
 

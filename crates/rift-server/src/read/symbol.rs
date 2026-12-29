@@ -123,19 +123,47 @@ impl ReadService {
         &self,
         answers: &mut [rift_protocol::symbol_read::SymbolCandidatesResult],
     ) -> Result<(), RiftError> {
+        let missing = answers.iter_mut();
+        let missing = missing.filter(|answer| answer.pagination.total == 0);
+        self.explain(missing.map(|answer| Unexplained {
+            fqdn: &answer.fqdn,
+            library: &mut answer.library,
+            closest: &mut answer.closest,
+        }))
+    }
+
+    /// Names, for each of `answers` without a candidate, its library, else the closest served
+    /// symbols, in one pass as [`Self::explain_missing`] does.
+    ///
+    /// # Errors
+    /// Returns the index read failure.
+    pub fn explain_missing_edges(
+        &self,
+        answers: &mut [rift_protocol::mcp_edges::SymbolEdgesResult],
+    ) -> Result<(), RiftError> {
+        let missing = answers.iter_mut();
+        let missing = missing.filter(|answer| answer.pagination.total == 0);
+        self.explain(missing.map(|answer| Unexplained {
+            fqdn: &answer.fqdn,
+            library: &mut answer.library,
+            closest: &mut answer.closest,
+        }))
+    }
+
+    fn explain<'answer>(
+        &self,
+        missing: impl Iterator<Item = Unexplained<'answer>>,
+    ) -> Result<(), RiftError> {
         let mut unknown = Vec::new();
-        for answer in answers
-            .iter_mut()
-            .filter(|answer| answer.pagination.total == 0)
-        {
-            answer.library = self.unread_library(&answer.fqdn)?;
+        for answer in missing {
+            *answer.library = self.unread_library(answer.fqdn)?;
             // An address the served tree holds was left out by the source or the binding of
             // the request, so it is no misspelling.
             if answer.library.is_none()
                 && self
                     .index
                     .symbol_view()?
-                    .established_identity(&answer.fqdn)
+                    .established_identity(answer.fqdn)
                     .is_none()
             {
                 unknown.push(answer);
@@ -155,7 +183,7 @@ impl ReadService {
             view.established_identities(),
         );
         for (answer, closest) in unknown.into_iter().zip(closest) {
-            answer.closest = closest.into_iter().cloned().collect();
+            *answer.closest = closest.into_iter().cloned().collect();
         }
         Ok(())
     }
@@ -243,27 +271,6 @@ impl ReadService {
                 }
             }
         }
-    }
-
-    /// The served symbols closest to `id` when the served tree has no symbol at `id`; empty
-    /// when it has one that the request's source or binding selection left out.
-    ///
-    /// # Errors
-    /// Returns the index read failure.
-    pub(super) fn closest_to_missing(
-        &self,
-        id: &SymbolAddress,
-    ) -> Result<Vec<SymbolAddress>, RiftError> {
-        let view = self.index.symbol_view()?;
-        if view.established_identity(id).is_some() {
-            return Ok(Vec::new());
-        }
-        Ok(
-            closest_symbols(id, ClosestScope::Language, view.established_identities())
-                .into_iter()
-                .cloned()
-                .collect(),
-        )
     }
 
     /// The standard library `id` belongs to when the served tree declares nothing in the
@@ -544,6 +551,13 @@ impl ReadService {
         }
         self.index.occurrence_read(publication, context, request)
     }
+}
+
+/// An answer without a candidate, and where it says why.
+struct Unexplained<'answer> {
+    fqdn: &'answer SymbolAddress,
+    library: &'answer mut Option<rift_protocol::symbol_read::SymbolLibrary>,
+    closest: &'answer mut Vec<SymbolAddress>,
 }
 
 fn symbol_read_error(

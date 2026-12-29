@@ -1055,6 +1055,7 @@ fn edge_pages(
             }
         });
     }
+    reads.explain_missing_edges(&mut symbols)?;
     Ok(EdgesResult {
         context: None,
         revision: served,
