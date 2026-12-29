@@ -18,6 +18,18 @@ impl<'source> Index<'source> {
         member: Option<&str>,
         work: &mut Work,
     ) -> Option<Target<'source>> {
+        self.javascript_checked_class(file, range, member, work)
+            .or_else(|| self.javascript_unchecked_class(file, range, member, work))
+    }
+
+    /// The class of the value at `range` without the `instanceof` checks around it.
+    pub(super) fn javascript_unchecked_class(
+        &self,
+        file: &File<'source>,
+        range: ByteRange,
+        member: Option<&str>,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
         work.javascript_lookup(|work| {
             if let Some(&value) = file.javascript_values().get(&range) {
                 return self.javascript_selected_class(file, value, member, work);
@@ -26,7 +38,7 @@ impl<'source> Index<'source> {
                 return self.javascript_call_result(file, range, work);
             }
             if file.members.contains_key(&range) {
-                return self.javascript_held_class(file, range, work);
+                return self.javascript_held_class(file, range, None, work);
             }
             let binding = file.javascript_binding_at(range).or_else(|| {
                 let name = file.text(range)?.trim();

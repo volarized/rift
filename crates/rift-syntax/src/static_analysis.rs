@@ -1103,7 +1103,8 @@ pub struct StaticFactsParts {
     /// Rust path calls and the range of their first argument, which selects the
     /// implementation of a `Trait::method(value, ..)` call.
     pub receiver_arguments: Vec<(ByteRange, ByteRange)>,
-    /// Python loop statements, whose bodies run again after their later statements.
+    /// Python, JavaScript and TypeScript loop statements, whose bodies run again after their
+    /// later statements.
     pub loops: Vec<ByteRange>,
     /// Python lambda, comprehension and generator expression scopes, whose bodies can run
     /// after later statements of the enclosing scope.
@@ -1130,7 +1131,7 @@ pub struct StaticFactsParts {
     pub python_keyword_arguments: Vec<(ByteRange, ByteRange)>,
     /// Python names checked for a non-`None` value and the bodies the checks admit.
     pub non_none_guards: Vec<(ByteRange, ByteRange)>,
-    /// Python `isinstance` checks of a plain name.
+    /// Python `isinstance` checks of a plain name, and `instanceof` checks of a name or member.
     pub class_checks: Vec<PythonClassCheck>,
     /// The values Python functions without a return annotation return, by the function name.
     pub python_returns: Vec<PythonReturn>,
@@ -1267,10 +1268,11 @@ pub struct PythonDeletion {
     pub block: ByteRange,
 }
 
-/// A Python `isinstance` check and a part of the source that runs only when it found the class.
+/// A Python `isinstance` or ECMAScript `instanceof` check and a part of the source that runs
+/// only when it found the class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PythonClassCheck {
-    /// The checked name.
+    /// The checked name, or the checked member in an ECMAScript file.
     pub name: ByteRange,
     /// The class it is checked for.
     pub annotation: ByteRange,
@@ -2092,7 +2094,7 @@ impl StaticFacts {
         &self.0.conditional_items
     }
 
-    /// Python loop statements.
+    /// Python, JavaScript and TypeScript loop statements.
     #[must_use]
     pub fn loops(&self) -> &[ByteRange] {
         &self.0.loops
@@ -2170,7 +2172,8 @@ impl StaticFacts {
         &self.0.non_none_guards
     }
 
-    /// Python `isinstance` checks of a plain name, one row for each part that relies on it.
+    /// Python `isinstance` checks of a plain name, and `instanceof` checks of a name or member,
+    /// one row for each part that relies on it.
     #[must_use]
     pub fn class_checks(&self) -> &[PythonClassCheck] {
         &self.0.class_checks
@@ -3954,5 +3957,46 @@ mod javascript_dynamic_import_tests {
                 "{extension}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod jsx_reference_tests {
+    use super::{ByteRange, ReferenceRole, StaticFacts};
+    use crate::{JavaScriptSyntaxProvider, SyntaxLimits, SyntaxProvider, SyntaxSource};
+
+    #[test]
+    fn jsx_component_names_are_read_once_and_restore_with_their_facts() {
+        let source = "function Item() { return null; } const ns = { Item };\n\
+            function render() { return <Item><ns.Item/><div/></Item>; }";
+        let path = rift_core::ProjectPath::new("main.jsx").expect("path");
+        let limits = SyntaxLimits::default();
+        let captured = JavaScriptSyntaxProvider::default()
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text: source,
+                    identity: None,
+                },
+                limits,
+            )
+            .expect("JSX source");
+        let facts = captured.facts().static_facts().expect("static facts");
+        let reads = |text: &str| {
+            let start = source.find(&format!("<{text}")).expect("opening tag") + 1;
+            let offset = |place: usize| u64::try_from(place).expect("offset");
+            let target = ByteRange {
+                start: offset(start),
+                end: offset(start + text.len()),
+            };
+            let named = facts.references().iter().filter(|reference| {
+                reference.role == ReferenceRole::Read && reference.target == target
+            });
+            named.count()
+        };
+        assert_eq!(["Item", "ns.Item", "div"].map(reads), [1, 1, 0]);
+        let restored = StaticFacts::from_parts(source, limits, facts.0.clone())
+            .expect("restored JSX references");
+        assert_eq!(&restored, facts);
     }
 }

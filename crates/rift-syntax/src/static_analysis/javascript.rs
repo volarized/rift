@@ -17,6 +17,7 @@ use crate::extract::{Visited, byte_range};
 use crate::{ByteRange, SyntaxLimits};
 use crate::{EcmaScriptKeyword, EcmaScriptNodeKind, EcmaScriptToken};
 
+mod class_checks;
 mod documentation;
 mod member_callbacks;
 
@@ -84,6 +85,8 @@ pub(super) struct Kinds {
     default_patterns: [u16; 2],
     pattern: Option<u16>,
     call: u16,
+    /// Opening tags only; the TypeScript grammar without JSX has none.
+    jsx_openings: Vec<u16>,
     member: u16,
     subscript: u16,
     parenthesized: u16,
@@ -95,9 +98,12 @@ pub(super) struct Kinds {
     /// The `var` keyword a loop head binds with.
     var_keyword: u16,
     for_in: u16,
+    /// Every loop statement.
+    loops: [u16; 4],
     loop_kind: u16,
     assignment: [u16; 2],
     update: u16,
+    binary: u16,
     function: [u16; 2],
     named_expression: [u16; 3],
     class: u16,
@@ -389,6 +395,36 @@ fn excluded_value_kinds(grammar: &tree_sitter::Language) -> Vec<u16> {
     .collect()
 }
 
+/// The `var` keyword, which the grammar holds without a name of its own.
+fn var_keyword_kind(grammar: &tree_sitter::Language) -> u16 {
+    let id = grammar.id_for_node_kind(EcmaScriptKeyword::Var.as_str(), false);
+    assert_ne!(id, 0, "shipped grammar must define keyword: kind=var");
+    id
+}
+
+fn jsx_opening_kinds(grammar: &tree_sitter::Language) -> Vec<u16> {
+    [
+        EcmaScriptNodeKind::JsxOpeningElement,
+        EcmaScriptNodeKind::JsxSelfClosingElement,
+    ]
+    .into_iter()
+    .filter_map(|kind| {
+        let id = grammar.id_for_node_kind(kind.as_str(), true);
+        (id != 0).then_some(id)
+    })
+    .collect()
+}
+
+fn loop_kinds(grammar: &tree_sitter::Language) -> [u16; 4] {
+    let id = |name: EcmaScriptNodeKind| kind(grammar, name.as_str());
+    [
+        id(EcmaScriptNodeKind::ForStatement),
+        id(EcmaScriptNodeKind::ForInStatement),
+        id(EcmaScriptNodeKind::WhileStatement),
+        id(EcmaScriptNodeKind::DoStatement),
+    ]
+}
+
 impl Kinds {
     fn resolve_edge(grammar: &tree_sitter::Language) -> Self {
         use EcmaScriptNodeKind as Kind;
@@ -435,6 +471,7 @@ impl Kinds {
             ],
             pattern: typescript.then(|| field("pattern")),
             call: id(Kind::CallExpression),
+            jsx_openings: jsx_opening_kinds(grammar),
             member: id(Kind::MemberExpression),
             subscript: id(Kind::SubscriptExpression),
             parenthesized: id(Kind::ParenthesizedExpression),
@@ -442,18 +479,16 @@ impl Kinds {
             string_literal: [id(Kind::String), id(Kind::StringFragment)],
             variable: id(Kind::VariableDeclarator),
             var: id(Kind::VariableDeclaration),
-            var_keyword: {
-                let id = grammar.id_for_node_kind(EcmaScriptKeyword::Var.as_str(), false);
-                assert_ne!(id, 0, "shipped grammar must define keyword: kind=var");
-                id
-            },
+            var_keyword: var_keyword_kind(grammar),
             for_in: id(Kind::ForInStatement),
+            loops: loop_kinds(grammar),
             loop_kind: field("kind"),
             assignment: [
                 id(Kind::AssignmentExpression),
                 id(Kind::AugmentedAssignmentExpression),
             ],
             update: id(Kind::UpdateExpression),
+            binary: id(Kind::BinaryExpression),
             function,
             named_expression,
             class: id(Kind::ClassDeclaration),
@@ -526,7 +561,11 @@ impl Kinds {
         self.record_type_signature(syntax_element, facts)?;
         self.record_return_type(syntax_element, source, facts)?;
         self.record_function(visited, source, facts)?;
-        if id == self.call {
+        self.record_loop(syntax_element, facts)?;
+        self.record_class_check(visited, facts)?;
+        if self.jsx_openings.contains(&id) {
+            self.record_jsx(syntax_element, source, facts)?;
+        } else if id == self.call {
             self.record_call(visited, source, facts)?;
         } else if id == self.new {
             if let Some(callee) = syntax_element.child_by_field_id(self.constructor) {
@@ -2158,6 +2197,41 @@ impl Kinds {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Records the component an opening tag names as a read and a call, like `Item({})`.
+    /// A name in lower case or with a hyphen is an element of the page, not a value.
+    fn record_jsx(
+        &self,
+        opening: Node<'_>,
+        source: &str,
+        facts: &mut StaticFactsParts,
+    ) -> Result<(), RiftError> {
+        let Some(name) = opening.child_by_field_id(self.name) else {
+            return Ok(());
+        };
+        if opening.has_error() || name.is_missing() || !self.receiver(name) {
+            return Ok(());
+        }
+        if name.kind_id() == self.identifier
+            && text(name, source).is_some_and(|name| {
+                name.starts_with(|c: char| c.is_ascii_lowercase()) || name.contains('-')
+            })
+        {
+            return Ok(());
+        }
+        let shape = if name.kind_id() == self.identifier {
+            // The walk records the read of a member name, and leaves out a name in a tag.
+            facts.references.push(StaticReference {
+                target: byte_range(name)?,
+                role: rift_core::ReferenceRole::Read,
+            });
+            StaticCallee::Direct
+        } else {
+            self.member(name)?
+        };
+        facts.calls.push(call(opening, name, shape)?);
         Ok(())
     }
 

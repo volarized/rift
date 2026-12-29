@@ -53,7 +53,7 @@ impl<'source> Index<'source> {
                     .name_range
                     .and_then(|name| source.facts.constructed_member(name))
             {
-                let class = self.javascript_constructed_class(source, owner, value, work)?;
+                let class = self.javascript_constructed_class(source, owner, value, None, work)?;
                 owner =
                     self.javascript_class_member(class, member, MemberMode::Instance, role, work)?;
                 continue;
@@ -557,10 +557,12 @@ impl<'source> Index<'source> {
     /// The class of the value that the member at `range` holds. A type written for the
     /// member decides it. Without one it is the class that the only write of the member
     /// constructs, and `const bus = this.bus; bus.go()` has the rules of `this.bus.go()`.
+    /// `checked` is the class of an `instanceof` check around it.
     pub(super) fn javascript_held_class(
         &self,
         file: &File<'source>,
         range: ByteRange,
+        checked: Option<Target<'source>>,
         work: &mut Work,
     ) -> Option<Target<'source>> {
         let member = (*file.members.get(&range)?)?;
@@ -596,17 +598,19 @@ impl<'source> Index<'source> {
         };
         let holder = self.files.of(target)?;
         let value = holder.facts.constructed_member(target.symbol.name_range?)?;
-        self.javascript_constructed_class(holder, target, value, work)
+        self.javascript_constructed_class(holder, target, value, checked, work)
     }
 
     /// The class whose members the field or `this` member `owner` has when the `new`
     /// expression `value` constructs what it holds. A type written for the field that names
-    /// no single declaration comes before the constructed class.
+    /// no single declaration comes before the constructed class. When it names no class of the
+    /// value, the class `checked` of an `instanceof` check counts if the value extends it.
     fn javascript_constructed_class(
         &self,
         file: &File<'source>,
         owner: Target<'source>,
         value: ByteRange,
+        checked: Option<Target<'source>>,
         work: &mut Work,
     ) -> Option<Target<'source>> {
         let class = self.javascript_call_result(file, value, work)?;
@@ -617,7 +621,10 @@ impl<'source> Index<'source> {
             WrittenClass::Named(named) => Some(named),
             // A type that is not understood does not show that the class is wrong.
             WrittenClass::Unclear => Some(class),
-            WrittenClass::Absent => None,
+            WrittenClass::Absent => checked.filter(|&checked| {
+                let (line, _) = self.javascript_class_line(class, work);
+                line.iter().any(|&base| is_same_type(base, checked))
+            }),
         }
     }
 
@@ -666,7 +673,7 @@ impl<'source> Index<'source> {
 
     /// `class` and every class or interface it extends, each before those it extends, and
     /// whether one of them extends something that is not understood, as `Omit<Bus, 'size'>`.
-    fn javascript_class_line(
+    pub(super) fn javascript_class_line(
         &self,
         class: Target<'source>,
         work: &mut Work,
@@ -1009,12 +1016,12 @@ fn names_members(base: Target<'_>) -> bool {
 }
 
 /// Whether both are one type: a class and an interface with its name are merged.
-fn is_same_type(left: Target<'_>, right: Target<'_>) -> bool {
+pub(super) fn is_same_type(left: Target<'_>, right: Target<'_>) -> bool {
     left.file.path == right.file.path && left.symbol.qualified_name == right.symbol.qualified_name
 }
 
 /// The place of `part` of the text at `whole` in the file.
-fn range_in(whole: ByteRange, part: &Range<usize>) -> Option<ByteRange> {
+pub(super) fn range_in(whole: ByteRange, part: &Range<usize>) -> Option<ByteRange> {
     Some(ByteRange {
         start: whole.start.checked_add(u64::try_from(part.start).ok()?)?,
         end: whole.start.checked_add(u64::try_from(part.end).ok()?)?,
@@ -1022,7 +1029,7 @@ fn range_in(whole: ByteRange, part: &Range<usize>) -> Option<ByteRange> {
 }
 
 /// The parts of a union or an intersection.
-enum TypeOperands {
+pub(super) enum TypeOperands {
     /// `any` or `unknown`: the value has no members.
     Open,
     /// A part is written in a form that is not read, such as `Holder['bus']`.
@@ -1034,13 +1041,12 @@ enum TypeOperands {
 
 /// Reads the union or intersection `text`: `Bus` and `Other` in
 /// `Bus | (Other<T> & { size: number }) | null`.
-fn type_operands(text: &str) -> TypeOperands {
+pub(super) fn type_operands(text: &str) -> TypeOperands {
     // A comment can stand anywhere in a type.
     if ["/*", "//"].iter().any(|comment| text.contains(comment)) {
         return TypeOperands::Unclear;
     }
-    let text = text.trim_end();
-    let text = text.strip_suffix(['=', ';']).unwrap_or(text);
+    let text = without_end(text);
     let mut names = Vec::new();
     let mut is_clear = true;
     let mut pending = vec![(0, text, false)];
@@ -1127,6 +1133,49 @@ fn type_parts(text: &str) -> TypeParts<'_> {
         *part = trimmed.trim_end();
     }
     TypeParts::Operands(parts)
+}
+
+/// What stands beside the names of declarations in a written type.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum TypeRest {
+    Nothing,
+    /// Values without the members of a class, as in `Bus | string`.
+    Values,
+    /// `null` or `undefined`, which count only in strict mode, or a type that names no
+    /// declaration, such as `{ size: number }`.
+    Unclear,
+}
+
+/// Reads what stands beside the names in the union `text`.
+pub(super) fn type_rest(text: &str) -> TypeRest {
+    let TypeParts::Operands(parts) = type_parts(without_end(text)) else {
+        return TypeRest::Unclear;
+    };
+    // A type can start with a `|` that joins nothing.
+    let parts = parts.iter().filter(|(_, part, _)| !part.is_empty());
+    let rests = parts.map(
+        |&(_, part, _)| match EcmaScriptPredefinedType::parse(part) {
+            None if is_string_literal(part) => TypeRest::Values,
+            None if type_name(part).is_some() => TypeRest::Nothing,
+            None
+            | Some(
+                EcmaScriptPredefinedType::Any
+                | EcmaScriptPredefinedType::Unknown
+                | EcmaScriptPredefinedType::Never
+                | EcmaScriptPredefinedType::Void
+                | EcmaScriptPredefinedType::Undefined
+                | EcmaScriptPredefinedType::Null,
+            ) => TypeRest::Unclear,
+            Some(_) => TypeRest::Values,
+        },
+    );
+    rests.max().unwrap_or(TypeRest::Unclear)
+}
+
+/// The written type `text` without the sign behind it.
+fn without_end(text: &str) -> &str {
+    let text = text.trim_end();
+    text.strip_suffix(['=', ';']).unwrap_or(text)
 }
 
 /// Whether `operand` is one string, as in `'none' | Bus`.
@@ -1392,28 +1441,38 @@ impl<'source> File<'source> {
             })
     }
 
+    /// The field that `owner` declares or that it writes through `this`. The declaration stands
+    /// apart from the write that gives its value.
+    pub(super) fn javascript_field(
+        &self,
+        owner: &'source rift_syntax::SyntaxSymbol,
+    ) -> Option<&'source rift_syntax::SyntaxSymbol> {
+        if owner.syntax_element_kind != Some(EcmaScriptNodeKind::AssignmentExpression.as_str()) {
+            return Some(owner);
+        }
+        let is_static = owner.kinds.contains(&SymbolKind::Static);
+        self.named(&owner.qualified_name).find(|field| {
+            field.kinds.contains(&SymbolKind::Static) == is_static
+                && field
+                    .name_range
+                    .is_some_and(|name| self.facts.valueless_field(name))
+        })
+    }
+
     /// The type written for the field that `owner` declares or that it writes through `this`,
     /// up to the value or the end of the field: `Bus | Other = ` in
     /// `bus?: Bus | Other = new Bus()`. `value` is the value of `owner`.
     fn javascript_field_type(
         &self,
-        owner: &rift_syntax::SyntaxSymbol,
+        owner: &'source rift_syntax::SyntaxSymbol,
         value: ByteRange,
     ) -> Option<ByteRange> {
-        let is_write =
-            owner.syntax_element_kind == Some(EcmaScriptNodeKind::AssignmentExpression.as_str());
-        let (name, end) = if is_write {
-            // The declaration of the field stands apart from the write that gives its value.
-            let is_static = owner.kinds.contains(&SymbolKind::Static);
-            let field = self.named(&owner.qualified_name).find(|field| {
-                field.kinds.contains(&SymbolKind::Static) == is_static
-                    && field
-                        .name_range
-                        .is_some_and(|name| self.facts.valueless_field(name))
-            })?;
-            (field.name_range?, field.item_range.end)
+        let field = self.javascript_field(owner)?;
+        let name = field.name_range?;
+        let end = if std::ptr::eq(field, owner) {
+            value.start
         } else {
-            (owner.name_range?, value.start)
+            field.item_range.end
         };
         let behind = self.text(ByteRange {
             start: name.end,

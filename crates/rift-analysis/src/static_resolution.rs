@@ -6,6 +6,7 @@ mod external;
 pub use external::standard_library_of;
 mod javascript;
 mod javascript_callbacks;
+mod javascript_class_checks;
 mod javascript_edges;
 pub(crate) use javascript_edges::commonjs_literal_require;
 mod javascript_exports;
@@ -1244,7 +1245,7 @@ struct FileTables<'source> {
     python_evaluated_outside: BTreeMap<(ByteRange, u64), u64>,
     /// The Python lambdas, comprehensions and generator expressions around a position.
     python_expressions: EnclosingDefinitions<ByteRange>,
-    /// The Python loop statements around a position.
+    /// The Python, JavaScript and TypeScript loop statements around a position.
     python_loops: EnclosingDefinitions<ByteRange>,
     /// The star imports of a Python file, the last one first.
     python_stars: Vec<&'source StaticBinding>,
@@ -1273,6 +1274,9 @@ struct FileTables<'source> {
     callbacks: javascript_callbacks::Callbacks<'source>,
     members: BTreeMap<ByteRange, Option<&'source rift_syntax::StaticMember>>,
     values: OnceLock<BTreeMap<ByteRange, &'source rift_syntax::StaticValue>>,
+    javascript_checks: OnceLock<javascript_class_checks::ClassChecks<'source>>,
+    /// The symbols by the name of their container, listed when a check compares two types.
+    javascript_members: OnceLock<BTreeMap<&'source str, Vec<&'source SyntaxSymbol>>>,
     export_writes: BTreeMap<javascript_exports::ExportSlot<'source>, Option<u64>>,
     commonjs_class_initializations:
         BTreeMap<&'source str, &'source rift_syntax::SyntaxExportBinding>,
@@ -1456,6 +1460,8 @@ impl<'source> FileTables<'source> {
             callbacks: javascript_callbacks::Callbacks::default(),
             members: BTreeMap::new(),
             values: OnceLock::new(),
+            javascript_checks: OnceLock::new(),
+            javascript_members: OnceLock::new(),
             export_writes: BTreeMap::new(),
             commonjs_class_initializations: BTreeMap::new(),
             module_value: javascript_exports::ModuleValues::default(),

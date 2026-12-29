@@ -798,6 +798,8 @@ use rift_syntax::DocumentPlacement;
 
 mod ecmascript_large_files;
 mod external_owners;
+mod javascript_class_checks;
+mod javascript_jsx;
 mod javascript_modules;
 mod javascript_packages;
 mod javascript_values;

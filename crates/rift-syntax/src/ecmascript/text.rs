@@ -121,6 +121,8 @@ text_enum! {
         Private => "private",
         Protected => "protected",
         As => "as",
+        Catch => "catch",
+        Instanceof => "instanceof",
     }
 }
 
@@ -161,6 +163,19 @@ text_enum! {
         Es2020 => "es2020",
         Es2022 => "es2022",
         EsNext => "esnext",
+    }
+}
+
+text_enum! {
+    /// The members that every value has from `Object`.
+    EcmaScriptObjectMember, ecmascript_object_members_round_trip {
+        ToString => "toString",
+        ToLocaleString => "toLocaleString",
+        ValueOf => "valueOf",
+        HasOwnProperty => "hasOwnProperty",
+        IsPrototypeOf => "isPrototypeOf",
+        PropertyIsEnumerable => "propertyIsEnumerable",
+        Constructor => "constructor",
     }
 }
 
@@ -215,9 +230,12 @@ text_enum! {
     EcmaScriptNodeKind, ecmascript_node_kinds_round_trip {
         Await => "await",
         AwaitExpression => "await_expression",
+        BreakStatement => "break_statement",
         CallSignature => "call_signature",
         ConstructSignature => "construct_signature",
         ConstructorType => "constructor_type",
+        ContinueStatement => "continue_statement",
+        DoStatement => "do_statement",
         ForStatement => "for_statement",
         Get => "get",
         ImportAlias => "import_alias",
@@ -302,6 +320,7 @@ text_enum! {
         NamespaceExport => "namespace_export",
         Decorator => "decorator",
         HtmlComment => "html_comment",
+        JsxOpeningElement => "jsx_opening_element",
         JsxElement => "jsx_element",
         JsxSelfClosingElement => "jsx_self_closing_element",
         Arguments => "arguments",
@@ -356,12 +375,14 @@ text_enum! {
         TemplateString => "template_string",
         TemplateInterpolation => "template_substitution",
         TernaryExpression => "ternary_expression",
+        ThrowStatement => "throw_statement",
         TypeAliasDeclaration => "type_alias_declaration",
         TypeIdentifier => "type_identifier",
         TypeParameter => "type_parameter",
         TypeParameters => "type_parameters",
         UnaryExpression => "unary_expression",
         VariableDeclarator => "variable_declarator",
+        WhileStatement => "while_statement",
     }
 }
 
@@ -426,5 +447,6 @@ text_enum! {
         QuestionMark => "?",
         Coalesce => "??",
         Or => "||",
+        Not => "!",
     }
 }

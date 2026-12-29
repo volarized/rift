@@ -768,6 +768,9 @@ impl<'source> Index<'source> {
             let member = (*member)?;
             let name = file.text(member.member?)?;
             if role != ReferenceRole::Type {
+                if let Some(target) = self.javascript_checked_member(file, member, role, work) {
+                    return Some(target);
+                }
                 let chain = file.javascript_member_chain(range, work)?;
                 if !chain.plain || file.javascript_holds_value(chain.root) {
                     return self.javascript_chained_member(file, &chain, role, work);
@@ -2168,9 +2171,9 @@ impl File<'_> {
 }
 
 /// The members read one after the other from one start, as in `start.first?.second`.
-struct MemberChain<'source> {
-    root: ByteRange,
-    names: Vec<&'source str>,
+pub(super) struct MemberChain<'source> {
+    pub(super) root: ByteRange,
+    pub(super) names: Vec<&'source str>,
     /// Whether the chain is written as names with dots between them and nothing else.
     plain: bool,
 }
@@ -2178,13 +2181,13 @@ struct MemberChain<'source> {
 impl<'source> File<'source> {
     /// Whether the expression at `range` gives a value of its own: a call, or a form that
     /// selects a value.
-    fn javascript_holds_value(&self, range: ByteRange) -> bool {
+    pub(super) fn javascript_holds_value(&self, range: ByteRange) -> bool {
         self.callbacks.is_call(range) || self.javascript_values().contains_key(&range)
     }
 
     /// The chain of the member expression at `range`; `None` when a key is computed.
     /// Parentheses and non-null assertions on the way keep the value they hold.
-    fn javascript_member_chain(
+    pub(super) fn javascript_member_chain(
         &self,
         range: ByteRange,
         work: &mut Work,
