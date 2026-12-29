@@ -647,9 +647,6 @@ struct EngineProject<'text> {
     package: &'text str,
     /// The file of the package that declares what the app uses: its path and text.
     declaring: (&'text str, &'text str),
-    /// Whether the installed file list names that file. Without it no installed source names
-    /// what the file declares.
-    is_listed: bool,
 }
 
 /// An app that reaches `greet` through a name only the language engine follows.
@@ -657,7 +654,6 @@ const FOLLOWED_CALL: EngineProject<'_> = EngineProject {
     app: "from greeting import core\n\n\ndef hello():\n    module = core\n    module.greet('a')\n",
     package: "",
     declaring: ("greeting/core.py", global_api::GREETING_SOURCE),
-    is_listed: true,
 };
 
 /// Serves `project` with the `[global]` table `global`, once its symbols are published.
@@ -669,12 +665,8 @@ async fn served_engine_project(
         "[source]\nexclude = ['.venv/**']\n[languages.python.lsp]\nembedded = 'ty'\n{global}"
     );
     let (declaring_path, declaring_text) = project.declaring;
-    let listed = if project.is_listed {
-        format!("{declaring_path},,\n")
-    } else {
-        String::new()
-    };
-    let record = format!("greeting/__init__.py,,\n{listed}greeting-1.0.0.dist-info/RECORD,,\n");
+    let record =
+        format!("greeting/__init__.py,,\n{declaring_path},,\ngreeting-1.0.0.dist-info/RECORD,,\n");
     let site = if cfg!(windows) {
         ".venv/Lib/site-packages"
     } else {
@@ -809,12 +801,15 @@ async fn the_engine_targets_of_many_symbols_wait_for_a_silent_global_api_once() 
 async fn an_engine_target_that_is_not_installed_waits_for_the_global_api() -> TestResult {
     let fixture =
         GlobalFixture::start_holding(SymbolFixture::Valid, Some(Hold::UntilRelease)).await?;
+    // RECORD admits the whole import folder. The engine can read this declaration,
+    // but its file lies beyond the size the installed source reader accepts.
+    let source = format!("{}# {}\n", global_api::GREETING_SOURCE, "x".repeat(1024));
     let project = EngineProject {
-        is_listed: false,
+        declaring: ("greeting/core.py", &source),
         ..FOLLOWED_CALL
     };
     let global = format!(
-        "{}connect_timeout = \"150ms\"\n",
+        "{}connect_timeout = \"150ms\"\n[providers.syntax]\nmax_file = \"1kb\"\n",
         patient_global(&fixture.endpoint)
     );
     let (_directory, client, server_task) = served_engine_project(&project, &global).await?;
@@ -845,7 +840,6 @@ async fn a_target_that_analysis_and_the_engine_found_is_one_row_in_every_state()
         app: "from greeting import Greeting\n\n\ndef hello(greeting: Greeting) -> Greeting:\n    return greeting\n",
         package: "from greeting.model import Greeting\n",
         declaring: ("greeting/model.py", global_api::GREETING_MODEL_SOURCE),
-        is_listed: true,
     };
     let slow = Hold::Capabilities(Duration::from_secs(3));
     let mut listed = Vec::new();
