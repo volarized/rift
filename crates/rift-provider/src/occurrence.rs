@@ -21,6 +21,7 @@ type CandidateRows<'a> = BTreeMap<&'a OccurrenceCandidate, OriginalRows<'a>>;
 
 #[cfg(test)]
 thread_local! {
+    static SITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ENCODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static QUALIFIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -308,24 +309,49 @@ impl OccurrencePublication {
             .map(|(identity, members)| (OccurrenceCandidate::from(*identity), members))
             .collect::<BTreeMap<_, _>>();
         let mut physical = BTreeMap::<_, Vec<_>>::new();
-        for row in &self.records {
-            if !applicable_row(row, context, request) {
-                continue;
-            }
+        // Keep only the gaps between selected rows. Each gap borrows a slice
+        // regardless of how many unrelated calls it contains.
+        let mut gaps = Vec::new();
+        let mut start = 0;
+        for (index, row) in self.records.iter().enumerate() {
             let endpoint = match request.direction {
                 TraversalDirection::In => Some(&row.target.candidate),
                 TraversalDirection::Out => row.owner.as_ref().map(|owner| &owner.candidate),
             };
-            let selected = endpoint.filter(|&key| {
+            let Some(candidate) = endpoint.filter(|&key| {
                 members
                     .get(key)
                     .is_some_and(|held| selected_row(row, held, request))
-            });
+            }) else {
+                continue;
+            };
+            if !applicable_row(row, context, request) {
+                continue;
+            }
+            if start < index {
+                gaps.push(&self.records[start..index]);
+            }
+            start = index + 1;
             physical
                 .entry((unit_key(&row.source, context)?, &row.key))
                 .or_default()
-                .push((row, selected));
+                .push((row, Some(candidate)));
         }
+
+        // A competing claim can precede the selected one. Only a selected
+        // site can admit it, and each row enters its site at most once.
+        if !physical.is_empty() {
+            for row in gaps.into_iter().flatten().chain(&self.records[start..]) {
+                if applicable_row(row, context, request)
+                    && let Some(claims) =
+                        physical.get_mut(&(unit_key(&row.source, context)?, &row.key))
+                {
+                    claims.push((row, None));
+                }
+            }
+        }
+        #[cfg(test)]
+        SITES.set(physical.len());
 
         for claims in physical.into_values() {
             // If every claim selects the same candidate, it already has every

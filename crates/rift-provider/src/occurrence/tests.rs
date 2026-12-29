@@ -139,6 +139,42 @@ fn distinct_sources_keep_encoded_order_without_encoding_whole_claims() {
 }
 
 #[test]
+fn an_outgoing_read_keeps_one_site_among_many_incoming_calls() {
+    let mut rows = Vec::new();
+    for index in 0..64 {
+        let mut incoming = row(EdgeProvider::Static);
+        let path = format!("src/caller{index}.ts");
+        incoming.source = source(&path, 10, 20);
+        let owner = incoming.owner.as_mut().expect("caller");
+        owner.source = source(&path, 0, 100);
+        owner.symbol = SymbolAddress::parse(&format!("rift://symbol/typescript/app#caller{index}"))
+            .expect("caller address");
+        owner.candidate.owner.clone_from(&owner.symbol);
+        owner.member = format!("caller{index}");
+        owner.candidate.member.clone_from(&owner.member);
+        rows.push(incoming);
+    }
+    let mut outgoing = row(EdgeProvider::Static);
+    outgoing.target.symbol =
+        SymbolAddress::parse("rift://symbol/typescript/app#work").expect("target");
+    outgoing
+        .target
+        .candidate
+        .owner
+        .clone_from(&outgoing.target.symbol);
+    "work".clone_into(&mut outgoing.target.candidate.member);
+    rows.insert(32, outgoing.clone());
+    let publication = publication(rows);
+    let incoming = read(&publication, &request(TraversalDirection::In));
+    assert_eq!(incoming.candidates[0].records.len(), 64);
+    assert_eq!(SITES.get(), 64);
+
+    let answer = read(&publication, &request(TraversalDirection::Out));
+    assert_eq!(answer.candidates[0].records, [outgoing]);
+    assert_eq!(SITES.get(), 1);
+}
+
+#[test]
 fn an_occurrence_read_reuses_qualified_sources() {
     let mut claim = row(EdgeProvider::Static);
     claim.target.source = Some(source("src/caller.ts", 0, 100));
@@ -454,11 +490,17 @@ fn candidate_selection_retains_competing_target_claims_for_the_same_use() {
     other.target.candidate.binding =
         SymbolBinding::new(BTreeMap::from([("module".to_owned(), "other".to_owned())]))
             .expect("other binding");
-    let publication = publication(vec![first, other.clone()]);
-    let result = read(&publication, &request(TraversalDirection::In));
-    assert_eq!(result.candidates[0].records.len(), 2);
-    assert!(result.candidates[0].records.contains(&other));
-    assert_eq!(result.candidates[0].portable.len(), 2);
+    for rows in [
+        vec![first.clone(), other.clone()],
+        vec![other.clone(), first],
+    ] {
+        ENCODED.set(0);
+        let result = read(&publication(rows), &request(TraversalDirection::In));
+        assert_eq!(result.candidates[0].records.len(), 2);
+        assert!(result.candidates[0].records.contains(&other));
+        assert_eq!(result.candidates[0].portable.len(), 2);
+        assert_eq!(ENCODED.get(), 2);
+    }
 }
 
 #[test]

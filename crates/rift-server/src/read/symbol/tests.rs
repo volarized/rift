@@ -1110,8 +1110,8 @@ fn the_two_ranges_of_an_edge_share_the_encoding_of_its_target() -> TestResult {
         answer.edges[0].entries[0].range.as_ref(),
         expression.source.range()
     );
-    // Each range names its owner and entry. Both name the same portable target.
-    assert!(ENCODINGS.get() <= 5, "{}", ENCODINGS.get());
+    // One shared owner, one shared target and one entry key per range.
+    assert_eq!(ENCODINGS.get(), 4);
     Ok(())
 }
 
