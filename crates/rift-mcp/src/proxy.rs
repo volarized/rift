@@ -1390,7 +1390,7 @@ async fn connect_upstream_for_owner(
     // on its own, and the poll adopts the winner once it finishes binding. A
     // spawn that cannot launch at all is reported, and the poll still gives
     // a concurrently started server its chance.
-    let mut spawns = StartSpawns::<StartupCapture>::default();
+    let mut spawns = StartSpawns::<StartupCapture>::behind_holder();
     let mut awaiting_release = replacement.is_asked();
     if !awaiting_release
         && !matches!(
@@ -1405,7 +1405,7 @@ async fn connect_upstream_for_owner(
     let mut probe_reads = None;
     let deadline = tokio::time::Instant::now() + START_WAIT_MAX;
     for _ in 0..START_POLL_ATTEMPT_COUNT {
-        let observation = observed_for_owner(root, owner).await?;
+        let observation = observed_for_owner(root, owner).await?.for_proxy();
         observation.report_change(&mut probe_reads);
         let presence = observation.presence;
         closing.rounds += 1;
@@ -1620,9 +1620,24 @@ async fn probed(root: &Path) -> ServerPresence {
 async fn observed(root: &Path) -> ElectionObservation {
     let root = root.to_path_buf();
     let fallback = ElectionObservation::unobservable(&root);
-    tokio::task::spawn_blocking(move || observe(&root))
-        .await
-        .unwrap_or(fallback)
+    tokio::task::spawn_blocking(move || {
+        let mut observation = observe(&root);
+        // After git init the folder server still holds the port until it restarts.
+        if !observation.presence.election_held() {
+            let folder = root.join(rift_core::constants::RIFT_STATE_DIRECTORY);
+            if serving_state_directory(&root) != folder
+                && matches!(
+                    crate::election::probe_state_directory(&folder),
+                    ServerPresence::Serving(_)
+                )
+            {
+                observation.presence = ServerPresence::Starting;
+            }
+        }
+        observation
+    })
+    .await
+    .unwrap_or(fallback)
 }
 
 /// [`probed`] over any probe, so a test can hold one probe open.

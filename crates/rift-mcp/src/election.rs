@@ -1103,6 +1103,12 @@ impl ElectionObservation {
         }
     }
 
+    /// The proxy writes the probe to the client's stderr. Keep the workspace path private.
+    pub(crate) fn for_proxy(mut self) -> Self {
+        self.document_path = PathBuf::from(SERVER_LOCK_FILE_NAME);
+        self
+    }
+
     /// Logs the reads that failed when they differ from the reads `reported`
     /// holds, so a poll of repeated probes logs each change once, not once
     /// per poll round. Reads that all succeeded log nothing.

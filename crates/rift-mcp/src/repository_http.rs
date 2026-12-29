@@ -6136,6 +6136,10 @@ mod tests {
         let _log = diagnostic_log()?;
         let directory = tempfile::tempdir()?;
         let main = committed_workspace(directory.path())?;
+        std::fs::write(
+            directory.path().join("Cargo.toml"),
+            "[package]\nname='fixture'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+        )?;
         for folder in 0..FOLDERS {
             let folder = main.join(format!("folder_{folder}"));
             std::fs::create_dir(&folder)?;

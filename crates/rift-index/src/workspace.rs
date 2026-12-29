@@ -22063,6 +22063,9 @@ mod tests {
     #[test]
     fn test_a_prepared_overlay_keeps_its_complete_capture_selection() {
         let (first, _parent, second) = main_and_linked_checkouts();
+        // A server creates its state directory before the first capture.
+        fs::create_dir_all(second.join(rift_core::constants::RIFT_STATE_DIRECTORY))
+            .expect("server state directory");
         let peer = Arc::new(indexed(first.path(), &TextFileInclusion::default()));
         // A page that sorts after the sources moves ahead of them when pages are read first.
         fs::write(second.join("z.md"), "# Guide\n").expect("page");
