@@ -11,7 +11,8 @@ use rift_ranking::{
 use rift_server::SearchCandidateInputs;
 use serde::{Deserialize, Serialize};
 
-pub(crate) const CANDIDATE_BYTES_MAX: usize = 16 * 1024 * 1024;
+/// Limit on one message between projects. Retained searches use `RetainedViewLimits`.
+pub(crate) const CANDIDATE_BYTES_MAX: usize = crate::transport::INBOUND_FRAME_BYTES_MAX;
 
 /// Encodes `hits`, the hits of `searched`, in at most `limit` bytes.
 ///
@@ -47,9 +48,9 @@ pub(crate) struct SavedCandidateBackend {
     pub(crate) view: CapturedView,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SearchCandidatePool {
+pub(crate) struct SearchCandidatePool<Inputs = SearchCandidateInputs> {
     pub(crate) namespace: Option<rift_protocol::identity::SymbolNamespace>,
     pub(crate) backend: String,
     pub(crate) root: String,
@@ -60,7 +61,7 @@ pub(crate) struct SearchCandidatePool {
     /// Covering publication evidence, retained even when the candidate orders are empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) publication: Option<rift_protocol::context::PublicationEvidence>,
-    pub(crate) inputs: SearchCandidateInputs,
+    pub(crate) inputs: Inputs,
 }
 
 /// Retains package input orders and their original captured selection.

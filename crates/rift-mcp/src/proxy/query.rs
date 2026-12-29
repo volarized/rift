@@ -141,7 +141,7 @@ impl QueryRoutes {
         true
     }
 
-    async fn work<T: Send + 'static>(
+    pub(super) async fn work<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> Result<T, RiftError> + Send + 'static,
     ) -> Result<T, RiftError> {
@@ -159,7 +159,7 @@ impl QueryRoutes {
 }
 
 #[derive(Debug)]
-enum ProducerFailure {
+pub(super) enum ProducerFailure {
     Internal(RiftError),
     Forwarded(Box<Response>),
 }
@@ -808,24 +808,23 @@ impl RiftProxy {
             && request.change.is_none()
             && request.revision.is_none()
             && request.target != SearchParamsTarget::Commit;
-        let response = if ranking {
-            let request = producer_request("search", &request)?;
-            self.captured_search(&request)
-                .await?
-                .ok_or_else(|| query_failure("the ranked producer has no response"))?
-        } else {
-            let selected = self.candidate_backends(&request)?;
-            let [(name, backend)] = selected.as_slice() else {
-                return self.direct_producer(request).await;
-            };
-            let mut dispatched = request;
-            if *name != "local" {
-                dispatched.scope = SearchScope::Local;
+        if ranking {
+            if request.traversal.is_some() {
+                return Err(query_failure("the ranked producer has no response").into());
             }
-            return backend.direct_producer(dispatched).await;
+            return self.captured_search(&request).await;
+        }
+        let selected = self.candidate_backends(&request)?;
+        let [(name, backend)] = selected.as_slice() else {
+            return self.direct_producer(request).await;
         };
-        producer_result(response)
+        let mut dispatched = request;
+        if *name != "local" {
+            dispatched.scope = SearchScope::Local;
+        }
+        backend.direct_producer(dispatched).await
     }
+
     async fn direct_producer(
         &self,
         request: SearchParams,
