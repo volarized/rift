@@ -204,6 +204,14 @@ impl EnginePool {
         self.engines.get(name).map(Arc::as_ref)
     }
 
+    /// The tree the embedded Python engine reads, when it serves `language`.
+    #[must_use]
+    pub fn embedded_root(&self, language: &Language) -> Option<&Path> {
+        let slot = self.engine_for(language)?;
+        let embedded = slot.configuration.embedded;
+        embedded.map(|_| slot.workspace_root.as_path())
+    }
+
     /// Whether an engine of this pool serves a language.
     #[must_use]
     pub fn serves_a_language(&self) -> bool {

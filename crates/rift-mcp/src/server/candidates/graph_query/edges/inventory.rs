@@ -332,6 +332,7 @@ impl RiftMcp {
             }
             return Ok(acquired);
         }
+        self.python_files(resolved).await?;
         let references = required.adjacency.references || required.occurrences.is_some();
         let enclosing = required.adjacency.references
             || required.occurrences.is_some_and(|usage| usage.enclosing);
@@ -486,8 +487,9 @@ impl RiftMcp {
     /// them, for which what it reads is kept.
     async fn installation(&self, resolved: &ResolvedWorkspace) -> Result<Installation, RiftError> {
         let read = || async {
+            let python_files = self.python_files(resolved).await?;
             let reads = Arc::clone(&resolved.published.reads);
-            let read = move || Ok(Installation::read(&reads));
+            let read = move || Ok(Installation::read(&reads, python_files));
             let installation = self.lanes.read.run("installed packages", read).await?;
             let cache = &resolved.published.engine_inventory;
             if let Some((bound, places)) = installation.exceeded()
@@ -1039,6 +1041,9 @@ impl RiftMcp {
         let engines = self.engine_pool_for(&resolved.published).await;
         if !engines.serves_a_language() {
             return Ok(Arc::new(InventoryRead::default()));
+        }
+        if engines.embedded_root(&address.language()).is_some() {
+            self.python_files(resolved).await?;
         }
         let (capture, asked) = (Arc::clone(&resolved.published.reads), Arc::clone(&engines));
         let seed = address.clone();

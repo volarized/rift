@@ -43,14 +43,18 @@ const TYPESCRIPT_EXTENSIONS: [&str; 4] = ["ts", "tsx", "mts", "cts"];
 
 /// The packages that were installed when a question first asked for them.
 ///
-/// Two readings are equal when each place has the same stat record. A reading that cannot be
-/// compared is equal to itself alone, so what is read under it serves its own question.
+/// Two readings are equal when each place has the same stat record and the embedded Python
+/// engine has met no changed file. A reading that cannot be compared is equal to itself alone,
+/// so what is read under it serves its own question.
 #[derive(Clone, Debug)]
 pub(crate) struct Installation(Arc<Reading>);
 
 #[derive(Debug, Default)]
 struct Reading {
     places: Places,
+    /// The state of the files the embedded Python engine reads, those of installed packages
+    /// among them.
+    python_files: Option<u64>,
     uncompared: Option<Uncompared>,
 }
 
@@ -69,19 +73,22 @@ impl PartialEq for Installation {
     fn eq(&self, other: &Self) -> bool {
         let is_same = Arc::ptr_eq(&self.0, &other.0);
         let is_compared = self.is_comparable() && other.is_comparable();
-        is_same || (is_compared && self.0.places.stats == other.0.places.stats)
+        let is_equal = self.0.python_files == other.0.python_files
+            && self.0.places.stats == other.0.places.stats;
+        is_same || (is_compared && is_equal)
     }
 }
 
 impl Eq for Installation {}
 
 impl Installation {
-    /// The packages installed for the project `reads` serves.
+    /// The packages installed for the project `reads` serves, with the state `python_files` of
+    /// the files the embedded Python engine reads.
     ///
     /// Blocks for one stat record for each place, one listing for each `node_modules` and each
     /// scope in it, one link for each linked package, and one listing for each folder of a
     /// package linked from outside every `node_modules`.
-    pub(super) fn read(reads: &ReadService) -> Self {
+    pub(super) fn read(reads: &ReadService, python_files: Option<u64>) -> Self {
         let index = reads.workspace_index();
         let root = index.root();
         let files = index.files().map(rift_index::IndexedFile::path);
@@ -110,7 +117,8 @@ impl Installation {
             let path = path.strip_prefix(root).ok().and_then(project_path);
             path.is_some_and(|path| index.file(&path).is_some() || index.text_file(&path).is_some())
         };
-        Self::of((folders, environments), &is_served, SystemTime::now())
+        let places = (folders, environments);
+        Self::of(places, python_files, &is_served, SystemTime::now())
     }
 
     fn of(
@@ -118,6 +126,7 @@ impl Installation {
             impl IntoIterator<Item = PathBuf>,
             impl IntoIterator<Item = PathBuf>,
         ),
+        python_files: Option<u64>,
         is_served: &dyn Fn(&Path) -> bool,
         now: SystemTime,
     ) -> Self {
@@ -126,7 +135,11 @@ impl Installation {
             Ok(()) => places.has_changed_since(now).then_some(Uncompared::Recent),
             Err(bound) => Some(bound),
         };
-        Self(Arc::new(Reading { places, uncompared }))
+        Self(Arc::new(Reading {
+            places,
+            python_files,
+            uncompared,
+        }))
     }
 
     /// Whether what is read under this installation can serve a later question.
@@ -309,7 +322,8 @@ mod tests {
         let later = SystemTime::now() + SETTLED_AFTER * 100;
         let is_served = |path: &Path| path.ends_with("source.ts");
         let environment = root.join("site-packages");
-        Installation::of(([root.to_path_buf()], [environment]), &is_served, later)
+        let places = ([root.to_path_buf()], [environment]);
+        Installation::of(places, None, &is_served, later)
     }
 
     /// Stamps `place` with an early time, so that its next change shows however coarse the
@@ -407,7 +421,10 @@ mod tests {
         let modules = directory.path().join(NODE_FOLDER);
         fs::create_dir(&modules)?;
         let changed = fs::metadata(&modules)?.modified()?;
-        let read = |now| Installation::of(([directory.path().to_path_buf()], []), &|_| false, now);
+        let read = |now| {
+            let places = ([directory.path().to_path_buf()], []);
+            Installation::of(places, None, &|_| false, now)
+        };
         let recent = read(changed + SETTLED_AFTER / 2);
         assert!(!recent.is_comparable());
         assert_eq!(recent.exceeded(), None);
@@ -423,7 +440,7 @@ mod tests {
         let root = directory.path().canonicalize()?;
         let read = |count: usize| {
             let folders = (0..count).map(|folder| root.join(folder.to_string()));
-            Installation::of((folders, []), &|_| false, SystemTime::now())
+            Installation::of((folders, []), None, &|_| false, SystemTime::now())
         };
         assert_eq!(read(COMPARED_MAX).exceeded(), None);
         let (bound, _) = read(COMPARED_MAX + 1).exceeded().unwrap_or_default();

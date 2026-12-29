@@ -731,6 +731,38 @@ async fn a_language_server_is_asked_again_only_after_an_installed_file_changed()
     Ok(())
 }
 
+/// An answer names the class a package leads to now, though it was kept before the package was
+/// changed in place, and though it leads to another file than the changed one.
+#[tokio::test]
+async fn an_answer_follows_an_installed_python_file_changed_in_place() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    installed_python_workspace(&root)?;
+    let site = if cfg!(windows) {
+        ".venv/Lib/site-packages"
+    } else {
+        ".venv/lib/python3.12/site-packages"
+    };
+    // An answer is kept once the last installation is long over.
+    for place in [".venv/pyvenv.cfg", site] {
+        stamp_early(&root.join(place))?;
+    }
+    let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+    let base = |module: &str| format!("rift://symbol/python/greeting/{module}#Base");
+    let first = targets(&server, "extends", "engine").await?;
+    assert!(first.contains(&base("core")), "{first:?}");
+
+    std::fs::write(
+        root.join(site).join("greeting/api.py"),
+        "from greeting.core import Client\n\nclass Base:\n    pass\n",
+    )?;
+    let last = targets(&server, "extends", "engine").await?;
+    assert!(last.contains(&base("api")), "{last:?}");
+    assert!(!last.contains(&base("core")), "{last:?}");
+    server.engine_pool().await.shutdown().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_package_source_over_the_file_bound_is_reported_by_its_publication() -> TestResult {
     let directory = tempfile::tempdir()?;

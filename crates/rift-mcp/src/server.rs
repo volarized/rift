@@ -390,6 +390,9 @@ struct ResolvedWorkspace {
     /// The packages that are installed, read once, by the first step of this request that can
     /// use an earlier answer of a language server.
     installation: Arc<tokio::sync::OnceCell<candidates::Installation>>,
+    /// The state of the files the embedded Python engine reads, taken in once, by the first
+    /// step of this request that asks a language server or can use an earlier answer of one.
+    python_files: Arc<tokio::sync::OnceCell<Option<u64>>>,
 }
 
 impl ResolvedWorkspace {
@@ -403,6 +406,7 @@ impl ResolvedWorkspace {
             current_tree_refusal: None,
             capture_elapsed,
             installation: Arc::default(),
+            python_files: Arc::default(),
         }
     }
 
@@ -439,6 +443,7 @@ impl ResolvedWorkspace {
                 current_tree_refusal: Some(refusal),
                 capture_elapsed,
                 installation: Arc::default(),
+                python_files: Arc::default(),
             });
         }
         let stale = moved.map(|moved| stale_index_warning(&published, captured, moved, reason));
@@ -449,6 +454,7 @@ impl ResolvedWorkspace {
             current_tree_refusal: None,
             capture_elapsed,
             installation: Arc::default(),
+            python_files: Arc::default(),
         })
     }
 }
@@ -3263,6 +3269,9 @@ impl RiftMcp {
         {
             return Ok(Some(EngineReferences::default()));
         }
+        self.python_files(resolved)
+            .await
+            .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
         let roots = self
             .callee_roots(&resolved.published, &engines, params)
             .await?;
@@ -6029,6 +6038,22 @@ impl RiftMcp {
             return self.engines.without_engines();
         }
         self.engines.pool_for(definitions, bindings).await
+    }
+
+    /// The state of the files the embedded Python engine reads, taken in once for a request,
+    /// and `None` when that engine serves no file.
+    async fn python_files(
+        &self,
+        resolved: &ResolvedWorkspace,
+    ) -> Result<Option<u64>, rift_error::RiftError> {
+        let take_in = || async {
+            let engines = self.engine_pool_for(&resolved.published).await;
+            let reads = Arc::clone(&resolved.published.reads);
+            let revision = move || Ok(reads.python_files_revision(&engines));
+            self.lanes.read.run("changed Python files", revision).await
+        };
+        let revision = resolved.python_files.get_or_try_init(take_in).await?;
+        Ok(*revision)
     }
 
     /// Returns the shared engine hold for transport shutdown paths.

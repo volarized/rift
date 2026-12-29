@@ -2,11 +2,17 @@
 //! configuration boundary, and none of the process's own state.
 
 use std::any::Any;
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::{OsStr, OsString};
 use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
+use ruff_db::file_revision::FileRevision;
 use ruff_db::system::walk_directory::WalkDirectoryBuilder;
 use ruff_db::system::{
-    DirectoryEntry, Metadata, OsSystem, Result, System, SystemPath, SystemPathBuf,
+    DirectoryEntry, FileType, Metadata, OsSystem, Result, System, SystemPath, SystemPathBuf,
     SystemVirtualPath, WhichError, WhichResult, WritableSystem,
 };
 use ruff_notebook::{Notebook, NotebookError};
@@ -34,6 +40,94 @@ const PROJECT_CONFIGURATION_FILES: [&str; 2] = ["pyproject.toml", "ty.toml"];
 #[derive(Debug, Clone)]
 pub(super) struct HermeticSystem {
     os: OsSystem,
+    seen: Arc<SeenFiles>,
+}
+
+/// The folder of a Python environment that holds its packages.
+const PACKAGES_FOLDER: &str = "site-packages";
+
+/// The folder Python writes compiled modules into.
+const BYTECODE_FOLDER: &str = "__pycache__";
+
+/// The extensions of the files that are Python modules.
+const MODULE_EXTENSIONS: [&str; 2] = ["py", "pyi"];
+
+/// The files and folders ty looked at, each as it stood the last time.
+#[derive(Debug)]
+pub(super) struct SeenFiles {
+    root: SystemPathBuf,
+    records: Mutex<HashMap<SystemPathBuf, Seen>>,
+    revision: AtomicU64,
+}
+
+#[derive(Debug)]
+struct Seen {
+    /// `None` where nothing stood.
+    stands: Option<(FileType, FileRevision)>,
+    /// What a folder of the project held for ty. Any program can put another file there,
+    /// which tells ty nothing.
+    modules: Option<BTreeSet<OsString>>,
+}
+
+impl SeenFiles {
+    fn new(root: &SystemPath) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            records: Mutex::default(),
+            revision: AtomicU64::new(next_revision()),
+        }
+    }
+
+    /// The number of the state ty has met, never zero. It changes once a file or folder stands
+    /// otherwise than the time before, and no other tree and no later database has the same one.
+    pub(super) fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Relaxed)
+    }
+
+    fn note(&self, path: SystemPathBuf, metadata: Option<&Metadata>) {
+        let stands = metadata.map(|metadata| (metadata.file_type(), metadata.revision()));
+        let mut records = super::lock_recovered(&self.records);
+        let earlier = records.get(&path);
+        if earlier.is_some_and(|earlier| earlier.stands == stands) {
+            return;
+        }
+        let is_folder = stands.is_some_and(|(kind, _)| kind.is_directory());
+        let is_own = path.starts_with(&self.root)
+            && path
+                .components()
+                .all(|part| part.as_str() != PACKAGES_FOLDER);
+        let modules = (is_folder && is_own).then(|| modules_in(&path));
+        let has_changed =
+            earlier.is_some_and(|earlier| modules.is_none() || earlier.modules != modules);
+        records.insert(path, Seen { stands, modules });
+        drop(records);
+        if has_changed {
+            self.revision.store(next_revision(), Ordering::Relaxed);
+        }
+    }
+}
+
+/// The names of the modules in `folder` and of the folders that can be packages.
+fn modules_in(folder: &SystemPath) -> BTreeSet<OsString> {
+    let entries = std::fs::read_dir(folder.as_std_path());
+    let entries = entries.into_iter().flatten().flatten();
+    let modules = entries.filter(|entry| {
+        let name = PathBuf::from(entry.file_name());
+        if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            let extension = name.extension().and_then(OsStr::to_str);
+            return extension.is_some_and(|extension| MODULE_EXTENSIONS.contains(&extension));
+        }
+        // Python imports nothing from a folder with such a name.
+        let name = name.to_str().unwrap_or_default();
+        !name.starts_with('.') && name != BYTECODE_FOLDER
+    });
+    modules.map(|entry| entry.file_name()).collect()
+}
+
+/// A number no state of a tree has had in this process.
+pub(super) fn next_revision() -> u64 {
+    static REVISIONS: AtomicU64 = AtomicU64::new(1);
+    REVISIONS.fetch_add(1, Ordering::Relaxed)
 }
 
 impl HermeticSystem {
@@ -42,7 +136,13 @@ impl HermeticSystem {
     pub(super) fn new(root: &SystemPath) -> Self {
         Self {
             os: OsSystem::new(root),
+            seen: Arc::new(SeenFiles::new(root)),
         }
+    }
+
+    /// The files and folders ty looks at through this system and its clones.
+    pub(super) fn seen(&self) -> Arc<SeenFiles> {
+        Arc::clone(&self.seen)
     }
 
     /// Whether `path` is a project configuration file in a directory above the root.
@@ -71,7 +171,10 @@ impl System for HermeticSystem {
         if self.is_configuration_above_the_root(path) {
             return Err(absent(path));
         }
-        self.os.path_metadata(path)
+        let metadata = self.os.path_metadata(path);
+        let path = SystemPath::absolute(path, self.os.current_directory());
+        self.seen.note(path, metadata.as_ref().ok());
+        metadata
     }
 
     fn canonicalize_path(&self, path: &SystemPath) -> Result<SystemPathBuf> {
@@ -197,6 +300,29 @@ mod tests {
         assert!(os.command_executor().is_some(), "the OS runs commands");
         assert!(hermetic.command_executor().is_none());
         assert_eq!(hermetic.user_config_directory(), None);
+    }
+
+    /// A folder of the project changed for ty once another module stands in it, and not once
+    /// any other file does.
+    #[test]
+    fn test_a_folder_of_the_project_changes_with_its_modules() {
+        let (_directory, root) = fixture();
+        let hermetic = HermeticSystem::new(&root);
+        let seen = hermetic.seen();
+        // Each step has a time of its own, however coarse the clock of the file system is.
+        let note = |step: u64| {
+            let metadata = Metadata::new(FileRevision::from(step), None, FileType::Directory);
+            seen.note(root.clone(), Some(&metadata));
+            seen.revision()
+        };
+        let first = note(0);
+        std::fs::write(root.join("notes.txt"), "").expect("another file");
+        assert_eq!(note(1), first);
+        std::fs::write(root.join("module.py"), "").expect("a module");
+        let second = note(2);
+        assert_ne!(second, first);
+        std::fs::create_dir(root.join("package")).expect("a package");
+        assert_ne!(note(3), second);
     }
 
     #[test]

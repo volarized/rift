@@ -1014,6 +1014,7 @@ impl<'request> AdjacencyWalk<'request> {
             return Ok(());
         }
         let engines = self.server.engine_pool_for(&self.resolved.published).await;
+        self.server.python_files(self.resolved).await?;
         let reads = Arc::clone(&self.resolved.published.reads);
         let capture = Arc::clone(&engines);
         let roots = self
