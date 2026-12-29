@@ -32,7 +32,7 @@ use super::super::{
     noting_moved_tree, refuse_moved_tree, tree_ended_attempt,
 };
 use edges::AcquiredAdjacency;
-pub(crate) use edges::EngineInventoryCache;
+pub(crate) use edges::{EngineInventoryCache, Installation};
 pub(crate) use installed::KeptAnalyses;
 
 /// Settings and presentation retained with one query execution.

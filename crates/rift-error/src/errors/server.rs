@@ -281,7 +281,7 @@ error_namespace! {
     }
 
     read_unavailable {
-        message = "workspace index is unavailable during {operation}",
+        message = "cannot complete {operation} now",
         action = "resend the same request after a short delay",
         fields = {
             detail: required(string),

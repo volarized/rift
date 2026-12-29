@@ -2873,12 +2873,15 @@ mod tests {
     /// left unwritten, and both stops end well inside the stop's deadline.
     #[tokio::test]
     async fn a_routing_log_drain_stops_after_its_workspace_consumer_flushed() {
-        let directory = tempfile::tempdir().expect("a temporary directory");
+        // A named in-memory database shares the writer's rows with a separate reader.
+        // The flush reserve measures the two joins without timing a disk sync.
+        let path = Path::new("file:routing-log?mode=memory&cache=shared");
         let store = Arc::new(
-            rift_tracing::LogStore::open(&directory.path().join("metrics"), None)
+            rift_tracing::LogStore::open(path, None)
                 .await
                 .expect("the metrics database opens"),
         );
+        let reads = store.reader().connect().expect("the reader opens");
         let (_recorder, drain) = rift_tracing::ScopedRecorder::builder()
             .install()
             .expect("the default filter parses");
@@ -2894,32 +2897,20 @@ mod tests {
         let started = tokio::time::Instant::now();
         let deadline = started + SERVER_STOP_DEADLINE;
         let consumer_unwritten = consumer.stop(deadline - SERVER_LOG_FLUSH_RESERVE).await;
-        let routing_unwritten = stop_log_drain(Some(routing), deadline).await;
-
         assert_eq!(consumer_unwritten, None, "the consumer joined");
+        assert_eq!(
+            reads.count().expect("the count reads"),
+            1,
+            "the consumer committed its record before the routing drain stopped"
+        );
+        let routing_unwritten = stop_log_drain(Some(routing), deadline).await;
         assert_eq!(routing_unwritten, None, "the routing drain joined");
         let elapsed = started.elapsed();
-        // XFAIL: https://github.com/volarized/rift/issues/582
-        // Linux arm64 recorded an 806 ms SQLite commit during the final flush.
-        if cfg!(all(target_os = "linux", target_arch = "aarch64"))
-            && elapsed >= SERVER_LOG_FLUSH_RESERVE
-            && elapsed < SERVER_STOP_DEADLINE
-        {
-            eprintln!(
-                "XFAIL https://github.com/volarized/rift/issues/582: both stops exceeded the flush reserve: {elapsed:?}"
-            );
-        } else {
-            assert!(
-                elapsed < SERVER_LOG_FLUSH_RESERVE,
-                "both stops ended inside the flush reserve: {elapsed:?}"
-            );
-        }
-        let stored = store
-            .reader()
-            .connect()
-            .and_then(|reads| reads.count())
-            .expect("the count reads");
-        assert_eq!(stored, 1, "the consumer's final flush wrote the record");
+        assert!(
+            elapsed < SERVER_LOG_FLUSH_RESERVE,
+            "both stops ended inside the flush reserve: {elapsed:?}"
+        );
+        assert_eq!(reads.count().expect("the count reads"), 1);
     }
 
     /// Every outcome variant, for the checks that walk them all.

@@ -652,6 +652,120 @@ async fn installed_files_are_analyzed_again_only_after_a_change() -> TestResult 
     Ok(())
 }
 
+/// Stamps the file or folder at `place` as last changed long ago.
+fn stamp_early(place: &std::path::Path) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(not(windows))]
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        /// The right to write the times of a file or folder, `FILE_WRITE_ATTRIBUTES`.
+        const WRITE_ATTRIBUTES: u32 = 0x100;
+        /// What opens a folder too, `FILE_FLAG_BACKUP_SEMANTICS`.
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        options.access_mode(WRITE_ATTRIBUTES);
+        options.custom_flags(BACKUP_SEMANTICS);
+    }
+    let early = std::time::Duration::from_secs(1_000_000_000);
+    let place = options.open(place)?;
+    place.set_modified(std::time::SystemTime::UNIX_EPOCH + early)
+}
+
+/// A question whose answer is not remembered as a whole, because it names installed
+/// declarations, leaves what the language server said for the next one.
+#[tokio::test]
+async fn a_language_server_is_asked_again_only_after_an_installed_file_changed() -> TestResult {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::super::edges::FILES_ASKED;
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    installed_python_workspace(&root)?;
+    let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+    let ask = async |text: &str| {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let answer = Box::pin(query(&server, text.to_owned()));
+        let result = FILES_ASKED.scope(Arc::clone(&asked), answer).await?;
+        let answer = serde_json::to_value(&result.answer)?;
+        TestResult::Ok((answer, asked.load(Ordering::Relaxed)))
+    };
+    let site = if cfg!(windows) {
+        ".venv/Lib/site-packages"
+    } else {
+        ".venv/lib/python3.12/site-packages"
+    };
+    // An answer is kept once the last installation is long over.
+    for place in [".venv/pyvenv.cfg", site] {
+        stamp_early(&root.join(place))?;
+    }
+    let core = root.join(site).join("greeting/core.py");
+    let base = "rift://symbol/python/greeting/core#Base";
+    // The second question is about a type of the project, so its answer leaves out the edge
+    // that leads to the installed file.
+    for (text, names_base) in [
+        (
+            "SELECT DISTINCT ?target { ?source :extends ?target } ORDER BY ?target",
+            true,
+        ),
+        (
+            "SELECT ?source { ?source :extends <rift://symbol/python/app#Child> }",
+            false,
+        ),
+    ] {
+        let (first, asked) = ask(text).await?;
+        assert_eq!(first.to_string().contains(base), names_base, "{first}");
+        assert!(asked > 0, "{text}");
+        assert_eq!(
+            ask(text).await?,
+            (first.clone(), 0),
+            "nothing changed: {text}"
+        );
+
+        let source = std::fs::read_to_string(&core)?;
+        std::fs::write(&core, format!("{source}\n\ndef added():\n    pass\n"))?;
+        let (last, asked) = ask(text).await?;
+        assert_eq!(last, first);
+        assert!(asked > 0, "an installed file changed: {text}");
+    }
+    server.engine_pool().await.shutdown().await;
+    Ok(())
+}
+
+/// An answer names the class a package leads to now, though it was kept before the package was
+/// changed in place, and though it leads to another file than the changed one.
+#[tokio::test]
+async fn an_answer_follows_an_installed_python_file_changed_in_place() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    installed_python_workspace(&root)?;
+    let site = if cfg!(windows) {
+        ".venv/Lib/site-packages"
+    } else {
+        ".venv/lib/python3.12/site-packages"
+    };
+    // An answer is kept once the last installation is long over.
+    for place in [".venv/pyvenv.cfg", site] {
+        stamp_early(&root.join(place))?;
+    }
+    let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+    let base = |module: &str| format!("rift://symbol/python/greeting/{module}#Base");
+    let first = targets(&server, "extends", "engine").await?;
+    assert!(first.contains(&base("core")), "{first:?}");
+
+    std::fs::write(
+        root.join(site).join("greeting/api.py"),
+        "from greeting.core import Client\n\nclass Base:\n    pass\n",
+    )?;
+    let last = targets(&server, "extends", "engine").await?;
+    assert!(last.contains(&base("api")), "{last:?}");
+    assert!(!last.contains(&base("core")), "{last:?}");
+    server.engine_pool().await.shutdown().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_package_source_over_the_file_bound_is_reported_by_its_publication() -> TestResult {
     let directory = tempfile::tempdir()?;
@@ -696,7 +810,11 @@ async fn a_package_source_over_the_file_bound_is_reported_by_its_publication() -
 /// A workspace whose members `old` and `new` each use `serde_json::Value` of their own release
 /// of the package, with an engine that finds each in the installed folder of its release.
 #[cfg(unix)]
-fn two_release_workspace(root: &Path, cache: &Path, global: &str) -> TestResult {
+pub(in crate::server::candidates::graph_query) fn two_release_workspace(
+    root: &Path,
+    cache: &Path,
+    global: &str,
+) -> TestResult {
     use std::fmt::Write as _;
 
     const RELEASES: [(&str, &str); 2] = [("old", "0.9.0"), ("new", "1.0.0")];

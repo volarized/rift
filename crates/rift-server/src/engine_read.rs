@@ -2162,7 +2162,7 @@ async fn references_on_engine(
 }
 
 /// Physical usages and provider coverage for one local declaration.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct GraphReferences {
     /// Captured physical usages.
     pub occurrences: Vec<QueryOccurrence>,

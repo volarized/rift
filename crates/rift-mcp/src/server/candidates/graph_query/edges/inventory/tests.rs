@@ -567,7 +567,7 @@ async fn a_dropped_preparation_gives_its_worker_place_back()
         }
     });
     let end = tokio::time::Instant::now() + HELD_MAX;
-    let read = Box::pin(server.read_engine_inventory(&resolved, &engines, &inventory, end));
+    let read = Box::pin(server.read_engine_inventory(&resolved, &engines, &inventory, None, end));
     // The question ends here: the read that lost the race is dropped.
     tokio::select! {
         ended = PREPARATION_STARTED.scope(started, read) => {
@@ -843,7 +843,7 @@ async fn the_names_in_a_declaration_give_the_references_of_the_whole_read()
             let seeds = InventorySeeds::Declarations(seeds);
             let inventory = InventorySelection { seeds, facts };
             let end = tokio::time::Instant::now() + SPELLED_READ_MAX;
-            Box::pin(server.read_engine_inventory(&resolved, &engines, &inventory, end)).await
+            Box::pin(server.read_engine_inventory(&resolved, &engines, &inventory, None, end)).await
         };
         let whole = read(&declared, ReferenceSites::Uses).await?;
         for (from, to) in expected {
@@ -1198,7 +1198,7 @@ async fn the_declarations_that_can_reach_a_type_give_the_edges_of_the_whole_read
             },
         };
         let end = tokio::time::Instant::now() + SPELLED_READ_MAX;
-        let whole = server.read_engine_inventory(&resolved, &engines, &inventory, end);
+        let whole = server.read_engine_inventory(&resolved, &engines, &inventory, None, end);
         let whole = Box::pin(whole).await?;
         for (from, to, kind) in expected {
             let named = |edge: &rift_protocol::index::StoredEdge| {
@@ -1265,6 +1265,156 @@ async fn a_second_question_about_a_type_asks_no_language_server_again()
     Ok(())
 }
 
+/// What the language server said is asked again once another package is installed, or a linked
+/// one is built again: a type can depend on an installed file that no answer names.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_language_server_is_asked_again_after_a_package_was_installed()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Each change is long over when the next question comes.
+    let settle = |place: &std::path::Path, step: u64| {
+        let over = std::time::Duration::from_secs(1_000_000_000 + step);
+        std::fs::File::open(place)?.set_modified(std::time::SystemTime::UNIX_EPOCH + over)
+    };
+    let typescript = ("typescript", &TYPED_TYPESCRIPT, "Shape");
+    let python = ("python", &TYPED_PYTHON, "Base");
+    let environment = ".venv/lib/python3.13/site-packages";
+    for ((language, files, name), folder, changes) in [
+        (typescript, "node_modules/@types", ["first", "second"]),
+        (typescript, "node_modules/linked", ["index.d.ts"; 2]),
+        (
+            python,
+            environment,
+            ["first-1.0.0.dist-info", "second-1.0.0.dist-info"],
+        ),
+    ] {
+        let (directory, beside) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let root = directory.path().canonicalize()?;
+        let installed = root.join(folder);
+        let is_linked = folder.ends_with("linked");
+        if is_linked {
+            let package = beside.path().join("package");
+            std::fs::create_dir(&package)?;
+            std::fs::create_dir(root.join("node_modules"))?;
+            std::os::unix::fs::symlink(package, &installed)?;
+        } else {
+            std::fs::create_dir_all(&installed)?;
+        }
+        for place in installed.ancestors().take_while(|place| *place != root) {
+            settle(place, 0)?;
+        }
+        if language == "python" {
+            let marker = root.join(".venv/pyvenv.cfg");
+            std::fs::write(&marker, "version = 3.13.0\n")?;
+            settle(&marker, 0)?;
+        }
+        let server = spelled_workspace((&root, beside.path()), language, files).await?;
+        let published = Arc::clone(&server.published.read().await.current);
+        let address = crate::server::declared_fqdn(&published.reads, name)?;
+        for (step, change) in (1..).zip(changes) {
+            let mut asked = Vec::new();
+            for _ in 0..2 {
+                let question = Arc::clone(&published);
+                let question = ResolvedWorkspace::current(question, std::time::Duration::ZERO);
+                let count = Arc::new(AtomicUsize::new(0));
+                let at = (&address, TraversalDirection::In);
+                let end = tokio::time::Instant::now() + SPELLED_READ_MAX;
+                let read = Box::pin(server.inventory_of_types(&question, at, end));
+                let read = FILES_ASKED.scope(Arc::clone(&count), read).await?;
+                assert!(!read.edge_facts.is_empty(), "{folder}");
+                asked.push(count.load(Ordering::Relaxed));
+            }
+            assert!(asked[0] > 0, "{folder}, before change {step}");
+            assert_eq!(asked[1], 0, "{folder}, before change {step}");
+            let changed = installed.join(change);
+            if is_linked {
+                std::fs::write(&changed, format!("export type Step = {step};\n"))?;
+            } else {
+                std::fs::create_dir(&changed)?;
+            }
+            settle(&changed, step)?;
+            settle(&installed, step)?;
+        }
+        server.engine_pool().await.shutdown().await;
+    }
+    Ok(())
+}
+
+/// A question that ends before the language server has answered about each file leaves what it
+/// learned to the next one, which asks about the other file alone and finds the same edges as
+/// a question with enough time.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_question_goes_on_where_the_one_before_was_cut_off()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let [base, main] = TYPED_TYPESCRIPT;
+    let last = "import { Shape } from './base';\nexport function last(): Shape {}\n";
+    let files = [base, main, ("z.ts", last)];
+    let mut answers = Vec::new();
+    for is_cut_off in [false, true] {
+        let (directory, beside) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let root = directory.path().canonicalize()?;
+        let server = spelled_workspace((&root, beside.path()), "typescript", &files).await?;
+        let published = Arc::clone(&server.published.read().await.current);
+        let shape = crate::server::declared_fqdn(&published.reads, "Shape")?;
+        let resolved = ResolvedWorkspace::current(published, std::time::Duration::ZERO);
+        let at = (&shape, TraversalDirection::In);
+        let begun = &resolved.published.engine_inventory.begun;
+        let start = tokio::time::Instant::now();
+        let refused = beside.path().join("requests.refused");
+        if is_cut_off {
+            std::fs::write(&refused, "z.ts")?;
+            while begun.files() < files.len() - 1 {
+                assert!(
+                    start.elapsed() < SPELLED_READ_MAX,
+                    "{} files",
+                    begun.files()
+                );
+                let end = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+                // The question ends without an answer about the last file.
+                let _ = Box::pin(server.inventory_of_types(&resolved, at, end)).await;
+            }
+            assert_eq!(begun.files(), files.len() - 1);
+            std::fs::write(&refused, "no such file")?;
+            // The refusal says that the same question goes on, once the text index is written.
+            let output = crate::output::OutputPolicy::All;
+            server.read_map("rift://map", output).await?;
+            let budget = start.elapsed();
+            let late = RequestDeadline {
+                at: start + budget,
+                budget,
+            };
+            let error = server.edges_failure(late, None).await;
+            assert!(error.detail().contains("goes on from there"), "{error}");
+        }
+        let asked = Arc::new(AtomicUsize::new(0));
+        let end = tokio::time::Instant::now() + SPELLED_READ_MAX;
+        let read = Box::pin(server.inventory_of_types(&resolved, at, end));
+        let read = FILES_ASKED.scope(Arc::clone(&asked), read).await?;
+        let mut edges: Vec<_> = read
+            .edge_facts
+            .iter()
+            .map(|edge| format!("{} {:?} {}", edge.from, edge.kinds, edge.to))
+            .collect();
+        edges.sort();
+        assert!(
+            edges.iter().any(|edge| edge.contains("#last ")),
+            "{edges:?}"
+        );
+        answers.push((edges, asked.load(Ordering::Relaxed)));
+        assert_eq!(begun.files(), 0, "the whole answer is remembered");
+        server.engine_pool().await.shutdown().await;
+    }
+    let (whole, resumed) = (&answers[0], &answers[1]);
+    assert_eq!(resumed.0, whole.0);
+    assert_eq!((whole.1, resumed.1), (files.len(), 1));
+    Ok(())
+}
+
 /// The edges to one type take as many questions to the language server in a larger project as
 /// in a small one, where the rest of the project does not name the type.
 #[cfg(unix)]
@@ -1311,5 +1461,137 @@ async fn the_edges_to_one_type_ask_nothing_about_the_rest_of_the_project()
         asked.push(questions.count());
     }
     assert_eq!(asked[0], asked[1]);
+    Ok(())
+}
+
+/// The global index answers and holds no such package: the installed sources name the target.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_package_the_index_does_not_hold_is_named_from_its_installed_sources()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::routing::{get, post};
+    use serde_json::{Value, json};
+
+    use crate::server::candidates::graph_query::tests;
+
+    let mut stats = tests::graph_capabilities(&["cargo"], &[]);
+    stats["capabilities"]["supported_features"] =
+        json!(["search", "symbols", "declarations", "sources"]);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let positions = Arc::clone(&asked);
+    let index = axum::Router::new()
+        .route(
+            "/rift/v1/stats",
+            get(move || async move { tests::json_response(&stats) }),
+        )
+        .route(
+            "/rift/v1/sources",
+            post(move |bytes: axum::body::Bytes| async move {
+                let request: Value = serde_json::from_slice(&bytes).expect("declaration request");
+                let missing: Vec<_> = request["positions"]
+                    .as_array()
+                    .expect("positions")
+                    .iter()
+                    .map(|position| json!({"outcome": "missing", "position": position}))
+                    .collect();
+                positions.fetch_add(missing.len(), Ordering::Relaxed);
+                tests::json_response(&json!({ "results": missing }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let global = format!(
+        "endpoint='http://{}/rift'\nattempts=1",
+        listener.local_addr()?
+    );
+    let service = tokio::spawn(async move { axum::serve(listener, index).await });
+
+    let (directory, cache) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let root = directory.path().canonicalize()?;
+    tests::dependency_inventory::two_release_workspace(&root, cache.path(), &global)?;
+    let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+    let published = Arc::clone(&server.published.read().await.current);
+    let resolved = ResolvedWorkspace::current(published, std::time::Duration::ZERO);
+    let keep = SymbolAddress::parse("rift://symbol/rust/old#keep")?;
+    let end = tokio::time::Instant::now() + SPELLED_READ_MAX;
+    let at = (&keep, TraversalDirection::Out);
+    let read =
+        Box::pin(server.inventory_for_kind(&resolved, EdgeKind::HasType, at, None, end)).await?;
+    let types: BTreeSet<_> = read
+        .edges(&keep, EdgeKind::HasType, TraversalDirection::Out)
+        .map(|edge| edge.to.as_str())
+        .collect();
+    assert!(asked.load(Ordering::Relaxed) > 0, "the index was asked");
+    assert!(
+        types.contains("rift://symbol/rust/serde_json/value#Value"),
+        "{types:?}: {:?}",
+        read.warnings
+    );
+    server.engine_pool().await.shutdown().await;
+    service.abort();
+    Ok(())
+}
+
+/// A question that needs the edges of the whole project while another one assembles them waits
+/// for that result and holds no place. An assembly whose question has ended keeps its turn.
+#[tokio::test]
+async fn the_edges_of_the_project_are_assembled_by_one_question_at_a_time()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::time::Duration;
+
+    const STEP_MAX: Duration = Duration::from_secs(60);
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    crate::server::hermetic_workspace(&root, "[global]\nenabled=false\n")?;
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='assembled'\nversion='0.1.0'\n[lib]\npath='lib.rs'\n",
+    )?;
+    std::fs::write(
+        root.join("lib.rs"),
+        "pub fn called() {}\npub fn caller() { called() }\n",
+    )?;
+    let limits = rift_index::WorkspaceIndexLimits::default();
+    for ends_early in [false, true] {
+        let mut server = RiftMcp::build_settled(&root, limits).await?;
+        server.lanes = crate::blocking::WorkerLanes::isolated(1, 60_000);
+        let reads = Arc::clone(&server.published.read().await.current.reads);
+        assert!(!reads.holds_edges());
+        let question = {
+            let (server, reads) = (server.clone(), Arc::clone(&reads));
+            async move { server.assembled_edges(&reads).await }
+        };
+        if ends_early {
+            // The thread of the lane is taken, so the assembly cannot end yet.
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            server.lanes.read.rayon_pool.spawn(move || {
+                let _ = held.recv_timeout(STEP_MAX);
+            });
+            let question = tokio::spawn(question);
+            tokio::time::timeout(STEP_MAX, async {
+                while !reads.holds_edges() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+            question.abort();
+            assert!(question.await.is_err(), "the question ended");
+            let turn = reads.edge_assembly();
+            assert!(turn.try_lock().is_err(), "its assembly goes on");
+            release.send(())?;
+            drop(tokio::time::timeout(STEP_MAX, turn.lock_owned()).await?);
+        } else {
+            let turn = reads.edge_assembly().lock_owned().await;
+            let mut question = tokio::spawn(question);
+            let early = tokio::time::timeout(Duration::from_millis(200), &mut question).await;
+            assert!(early.is_err(), "it waits for the running assembly");
+            assert_eq!(server.lanes.read.operations.available_permits(), 1);
+            reads.edges()?;
+            drop(turn);
+            tokio::time::timeout(STEP_MAX, question).await???;
+        }
+        server.validation.cancellation.cancel();
+    }
     Ok(())
 }

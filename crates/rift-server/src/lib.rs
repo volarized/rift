@@ -29,6 +29,7 @@ pub use configuration::{
     home_relative, load_configuration, load_configuration_document, load_configuration_within,
     local_source_root, profile_roots,
 };
+pub use dependency::project_site_packages;
 pub use engine::{EnginePool, EngineSlot, EngineWalkDeadline, LspProcessKey};
 pub use engine_read::{
     CallCorroboration, CallDestination, CallProvider, DocumentSources, EngineInventory,

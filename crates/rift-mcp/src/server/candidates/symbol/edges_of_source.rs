@@ -274,7 +274,8 @@ impl RiftMcp {
     ) -> Result<Json<EdgesResult>, ToolFailure> {
         let at_hand = super::reads_project_files(edges.revision.as_ref(), source);
         if !at_hand && deadline.is_spent() {
-            return Err(crate::server::deadline_failure("symbols"));
+            let step = "reading the edges";
+            return Err(crate::server::deadline_failure("symbols", step, deadline));
         }
         Box::pin(self.read_edges_cut(edges, held, super::EdgeCut::Every)).await
     }

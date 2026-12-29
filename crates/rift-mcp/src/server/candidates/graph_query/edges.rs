@@ -36,8 +36,10 @@ mod inventory;
 pub(in crate::server::candidates) mod joined;
 pub(in crate::server::candidates) mod targets;
 pub(super) use flows::{AcquiredFlows, FlowAcquisition};
-pub(crate) use inventory::EngineInventoryCache;
+#[cfg(test)]
+pub(super) use inventory::FILES_ASKED;
 use inventory::InventoryRead;
+pub(crate) use inventory::{EngineInventoryCache, Installation};
 use rift_protocol::symbol_read::SymbolUnavailableReason;
 
 struct RemoteRevision {
@@ -789,14 +791,15 @@ impl RiftMcp {
         if self.index_status().await.indexing {
             return self.readiness_error(deadline).await;
         }
-        let unfinished = |operation: &str, read: &str| {
-            errors::server::read_unavailable()
-                .operation(operation)
-                .detail(format!(
-                    "{read} did not finish within {}ms",
-                    deadline.waited().as_millis()
-                ))
-                .error()
+        let published = Arc::clone(&self.published.read().await.current);
+        let start = deadline.at().checked_sub(deadline.budget());
+        let kept = if start.is_some_and(|start| published.engine_inventory.goes_on_since(start)) {
+            "; what the language server has answered is kept, so the same request goes on from there"
+        } else {
+            ""
+        };
+        let unfinished = |operation: &str, step: &str| {
+            crate::server::unfinished_read(operation, step, kept, deadline)
         };
         let error = match late {
             Some(late @ Late::Queued) => super::late_failure(late, deadline.budget()),
@@ -1011,6 +1014,7 @@ impl<'request> AdjacencyWalk<'request> {
             return Ok(());
         }
         let engines = self.server.engine_pool_for(&self.resolved.published).await;
+        self.server.python_files(self.resolved).await?;
         let reads = Arc::clone(&self.resolved.published.reads);
         let capture = Arc::clone(&engines);
         let roots = self
@@ -1560,14 +1564,14 @@ impl<'request> AdjacencyWalk<'request> {
         }
         self.ensure_local().await?;
         let reads = &self.resolved.published.reads;
+        // The calls of every seed follow, so their captured edges are read together.
+        self.server.assembled_edges(reads).await?;
         let capture = Arc::clone(reads);
         let (seeds, coverage) = self
             .server
             .lanes
             .read
             .run("local reverse caller seeds", move || {
-                // The calls of every seed follow, so their captured edges are read together.
-                capture.edges()?;
                 capture.local_search_view_input()?.semantic_seeds()
             })
             .await?;

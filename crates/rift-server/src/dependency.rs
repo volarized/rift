@@ -65,6 +65,16 @@ pub(crate) struct FilesystemInputs<'cancel> {
     cancelled: &'cancel (dyn Fn() -> bool + Sync),
 }
 
+/// The `site-packages` folder of the `.venv` in `root`. Absent when none stands there.
+///
+/// Blocks for at most three listings.
+#[must_use]
+pub fn project_site_packages(root: &Path) -> Option<PathBuf> {
+    let mut inputs = FilesystemInputs::new(ResolutionPolicy::default());
+    let site_packages = rift_dependency::SitePackages::observe(root, &mut inputs)?;
+    Some(site_packages.directory().to_path_buf())
+}
+
 impl FilesystemInputs<'static> {
     /// Inputs running the version probes under `policy`, never cancelled.
     pub(crate) const fn new(policy: ResolutionPolicy) -> Self {

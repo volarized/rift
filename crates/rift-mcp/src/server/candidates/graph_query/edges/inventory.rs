@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use futures_util::{StreamExt, stream};
 use rift_error::RiftError;
@@ -11,14 +12,21 @@ use rift_protocol::read::{EdgeKind, ReadWarning, TraversalDirection};
 
 use super::{AcquiredAdjacency, RequestDeadline, ResolvedWorkspace, RiftMcp, coverage_failure};
 
+mod begun;
 mod cache;
+mod installation;
+use begun::Answers;
 pub(crate) use cache::EngineInventoryCache;
 use cache::{InventoryAsked, InventoryKey};
+pub(crate) use installation::Installation;
 
 #[cfg(test)]
 tokio::task_local! {
     /// Counts the reads that prepare questions for language servers.
     static ENGINE_PREPARATIONS: Arc<std::sync::atomic::AtomicUsize>;
+    /// Counts the files those reads ask language servers about.
+    pub(in crate::server::candidates::graph_query) static FILES_ASKED:
+        Arc<std::sync::atomic::AtomicUsize>;
     /// Runs on the worker at the start of such a preparation, with the token that ends it.
     static PREPARATION_STARTED: PreparationStarted;
 }
@@ -58,6 +66,12 @@ impl InventorySeeds<'_> {
         }
     }
 }
+
+/// The answers held for some files, and the files that are left.
+type KnownAnswers = (
+    Vec<Arc<begun::AnsweredFile>>,
+    Vec<rift_server::EngineInventoryFile>,
+);
 
 /// The questions about `seeds`, or with `incoming` those for the edges that reach the one seed.
 fn inventory_files(
@@ -105,6 +119,11 @@ pub(super) struct InventoryRead {
     pub(super) records: usize,
     missing: MissingKinds,
     reference_pairs: BTreeSet<(SymbolAddress, SymbolAddress)>,
+    /// Whether a declaration read for it leads to an installed file, also when that edge is
+    /// left out here. The edges then hold only as long as the installed files do.
+    leaves_project: bool,
+    /// Whether an edge led to an installed file when it was read.
+    leads_out: bool,
 }
 
 /// The kinds some selected declaration's captured or engine answer left incomplete.
@@ -148,6 +167,7 @@ impl InventoryRead {
     /// installed file stays only where such an edge needs it.
     fn into_edges_to(self, accepts: impl Fn(&SymbolAddress) -> bool) -> Self {
         let mut kept = Self {
+            leaves_project: self.leaves_project || self.leads_out,
             warnings: self.warnings,
             partial: self.partial,
             ..Self::default()
@@ -187,6 +207,7 @@ impl InventoryRead {
             self.admit_edge(edge.clone());
         }
         self.partial |= read.partial;
+        self.leaves_project |= read.leaves_project;
         self.extend_warnings(read.warnings.iter().cloned());
     }
 
@@ -311,6 +332,7 @@ impl RiftMcp {
             }
             return Ok(acquired);
         }
+        self.python_files(resolved).await?;
         let references = required.adjacency.references || required.occurrences.is_some();
         let enclosing = required.adjacency.references
             || required.occurrences.is_some_and(|usage| usage.enclosing);
@@ -461,6 +483,33 @@ impl RiftMcp {
         }
     }
 
+    /// The packages that were installed when the question behind `resolved` first asked for
+    /// them, for which what it reads is kept.
+    async fn installation(&self, resolved: &ResolvedWorkspace) -> Result<Installation, RiftError> {
+        let read = || async {
+            let python_files = self.python_files(resolved).await?;
+            let reads = Arc::clone(&resolved.published.reads);
+            let read = move || Ok(Installation::read(&reads, python_files));
+            let installation = self.lanes.read.run("installed packages", read).await?;
+            let cache = &resolved.published.engine_inventory;
+            if let Some((bound, places)) = installation.exceeded()
+                && !cache.has_logged_bound.swap(true, Ordering::Relaxed)
+            {
+                rift_tracing::warn!(
+                    component = "edges",
+                    project = %resolved.published.reads.workspace_index().root().display(),
+                    bound,
+                    places,
+                    "the project has too many places to compare for installed packages, so each \
+                     question asks the language server about every file again"
+                );
+            }
+            Ok::<_, RiftError>(installation)
+        };
+        let installation = resolved.installation.get_or_try_init(read).await?;
+        Ok(installation.clone())
+    }
+
     /// Reads file groups through engine batches and maps their locations on the worker pool.
     async fn engine_inventory(
         &self,
@@ -469,17 +518,21 @@ impl RiftMcp {
         inventory: &InventorySelection<'_>,
         end: tokio::time::Instant,
     ) -> Result<Arc<InventoryRead>, RiftError> {
+        let mut cache = resolved.published.engine_inventory.entries.lock().await;
         let key = InventoryKey {
             selection: inventory.facts,
             asked: inventory.seeds.asked(),
+            installation: self.installation(resolved).await?,
         };
-        let mut cache = resolved.published.engine_inventory.entries.lock().await;
         if let Some(read) = cache.get(key.clone(), tokio::time::Instant::now()) {
             return Ok(read);
         }
+        let begun = &resolved.published.engine_inventory.begun;
+        let answers = begun.answers(&key);
         // No language server could answer a question about any file.
         let read = if resolved.published.reads.uses_edge_engines(engines) {
-            self.read_engine_inventory(resolved, engines, inventory, end)
+            let from = (&key, answers.as_ref());
+            self.continued_inventory(resolved, engines, inventory, from, end)
                 .await?
         } else {
             InventoryRead::default()
@@ -491,7 +544,12 @@ impl RiftMcp {
             }
             _ => read,
         });
-        cache.remember(key, Arc::clone(&read), end);
+        if cache.remember(key.clone(), Arc::clone(&read), end) {
+            begun.release(&key);
+        } else if let Some(answers) = &answers {
+            // The next question reads the answers again, and need not ask for them.
+            begun.keep(&key, answers.take());
+        }
         Ok(read)
     }
 
@@ -510,6 +568,7 @@ impl RiftMcp {
         let key = InventoryKey {
             selection: facts,
             asked: seeds.asked(),
+            installation: self.installation(resolved).await?,
         };
         let held = &resolved.published.engine_inventory.incoming;
         let known = held
@@ -520,10 +579,16 @@ impl RiftMcp {
             return Ok(read);
         }
         let inventory = InventorySelection { seeds, facts };
+        let begun = &resolved.published.engine_inventory.begun;
+        let answers = begun.answers(&key);
+        let from = (&key, answers.as_ref());
         let read = self
-            .read_engine_inventory(resolved, engines, &inventory, end)
+            .continued_inventory(resolved, engines, &inventory, from, end)
             .await?;
         self.accept_unmoved_tree(resolved).await?;
+        if let Some(answers) = &answers {
+            begun.keep(&key, answers.take());
+        }
         let mut read = read.into_edges_to(|target| target == address);
         if inferring {
             let capture = Arc::clone(&resolved.published.reads);
@@ -548,8 +613,92 @@ impl RiftMcp {
             read.admit_edges_to(address, &shared);
         }
         let read = Arc::new(read);
-        held.lock().await.remember(key, Arc::clone(&read), end);
+        let is_kept = held
+            .lock()
+            .await
+            .remember(key.clone(), Arc::clone(&read), end);
+        if is_kept {
+            begun.release(&key);
+        }
         Ok(read)
+    }
+
+    /// [`Self::read_engine_inventory`] that goes on from the answers earlier questions about
+    /// `key` got.
+    ///
+    /// Once this one runs past `end` or fails, it keeps what it has learned, so that the next
+    /// question goes on from there. A caller that gets the read decides itself.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future after `end` loses the answers only while the files of the project
+    /// are still being compared.
+    async fn continued_inventory(
+        &self,
+        resolved: &ResolvedWorkspace,
+        engines: &Arc<rift_server::EnginePool>,
+        inventory: &InventorySelection<'_>,
+        (key, answers): (&InventoryKey, Option<&Answers>),
+        end: tokio::time::Instant,
+    ) -> Result<InventoryRead, RiftError> {
+        let mut reading =
+            Box::pin(self.read_engine_inventory(resolved, engines, inventory, answers, end));
+        let Some(answers) = answers else {
+            return reading.await;
+        };
+        let keeping = async {
+            let learned = answers.take();
+            if self.accept_unmoved_tree(resolved).await.is_ok() {
+                let begun = &resolved.published.engine_inventory.begun;
+                begun.keep(key, learned);
+            }
+        };
+        tokio::select! {
+            biased;
+            read = &mut reading => {
+                if read.is_err() {
+                    keeping.await;
+                }
+                read
+            }
+            () = tokio::time::sleep_until(end) => tokio::join!(reading, keeping).0,
+        }
+    }
+
+    /// Assembles the captured edges of the whole project, once for each state of the index.
+    ///
+    /// A question that comes while they are being assembled waits for them without a place of
+    /// the read lane. The assembly of a question that ended meanwhile goes on and keeps its
+    /// turn, because the next one uses the result.
+    pub(super) async fn assembled_edges(
+        &self,
+        reads: &Arc<rift_server::ReadService>,
+    ) -> Result<(), RiftError> {
+        if reads.holds_edges() {
+            return Ok(());
+        }
+        let turn = tokio::select! {
+            turn = reads.edge_assembly().lock_owned() => turn,
+            () = crate::blocking::request_ended() => {
+                return rift_error::errors::server::read_cancelled().fail();
+            }
+        };
+        if reads.holds_edges() {
+            return Ok(());
+        }
+        let (assembling, capture) = (Arc::clone(reads), Arc::clone(reads));
+        let prepare = move || {
+            // A failure is not held, and the read below reports it.
+            let _ = assembling.edges();
+        };
+        self.lanes
+            .read
+            .run_prepared_while_awaited("edge assembly", prepare, move |_| {
+                let assembled = capture.edges().map(|_| ());
+                drop(turn);
+                assembled
+            })
+            .await
     }
 
     async fn read_engine_inventory(
@@ -557,6 +706,7 @@ impl RiftMcp {
         resolved: &ResolvedWorkspace,
         engines: &Arc<rift_server::EnginePool>,
         inventory: &InventorySelection<'_>,
+        answers: Option<&Answers>,
         end: tokio::time::Instant,
     ) -> Result<InventoryRead, RiftError> {
         #[cfg(test)]
@@ -569,28 +719,20 @@ impl RiftMcp {
         let capture = Arc::clone(&reads);
         let asked = Arc::clone(engines);
         let selection = inventory.facts;
-        // Each engine answer below is compared with the captured edges of its seeds.
-        let compared = seeds.len() > 1 && reads.uses_edge_engines(engines);
-        let shared = Arc::clone(&reads);
-        let prepare = move || {
-            if compared {
-                // A failure is not held, and the read below reports it.
-                let _ = shared.edges();
-            }
-        };
-        let (files, mut read, sources) = self
+        if seeds.len() > 1 && reads.uses_edge_engines(engines) {
+            // Each engine answer below is compared with the captured edges of its seeds.
+            self.assembled_edges(&reads).await?;
+        }
+        let (files, sources) = self
             .lanes
             .read
-            .run_prepared_while_awaited("engine inventory files", prepare, move |awaited| {
+            .run_while_awaited("engine inventory files", move |awaited| {
                 #[cfg(test)]
                 if let Some(started) = started {
                     started(awaited);
                 }
                 if awaited.is_cancelled() {
                     return rift_error::errors::server::read_cancelled().fail();
-                }
-                if compared {
-                    capture.edges()?;
                 }
                 let sources = if selection.reads_uses() {
                     rift_server::DocumentSources::of(&capture)
@@ -599,7 +741,7 @@ impl RiftMcp {
                 };
                 let files =
                     inventory_files(&capture, (&seeds, incoming), &asked, selection, awaited)?;
-                Ok((files, InventoryRead::default(), sources))
+                Ok((files, sources))
             })
             .await?;
         let capture = Arc::clone(&reads);
@@ -611,40 +753,10 @@ impl RiftMcp {
                 Ok(rift_server::CalleeRoots::read(&capture, &engine_capture))
             })
             .await?;
-        let workers = selection.batch_inputs.max(1);
-        let requests = stream::iter(files.into_iter().map(|file| {
-            let capture = Arc::clone(&reads);
-            let confirmations = Arc::clone(&reads);
-            let roots = roots.clone();
-            let sources = sources.clone();
-            async move {
-                let cutoff = rift_server::EngineWalkDeadline::AdmitBefore(end);
-                let answer = file.read(engines, (selection, &sources), cutoff).await?;
-                let Some(answer) = answer else {
-                    return Ok(None);
-                };
-                let inventory = self
-                    .lanes
-                    .read
-                    .run("engine inventory locations", move || {
-                        answer.resolve(&capture, &roots)
-                    })
-                    .await?;
-                Ok(Some(
-                    inventory.confirm_calls(&confirmations, engines, end).await,
-                ))
-            }
-        }))
-        .buffer_unordered(workers);
-        tokio::pin!(requests);
-        let mut coverage = EngineCoverage {
-            occurrences: inventory.facts.occurrences.is_some(),
-            ..EngineCoverage::default()
-        };
-        while let Some(answer) = requests.next().await {
-            coverage.admit(&mut read, answer)?;
-        }
-        coverage.finish(&mut read);
+        let asked = (selection, &sources, &roots);
+        let mut read = self
+            .ask_files((&reads, engines), files, asked, answers, end)
+            .await?;
         self.name_inventory_targets(
             resolved,
             engines,
@@ -655,6 +767,106 @@ impl RiftMcp {
         )
         .await?;
         read.report_missing();
+        Ok(read)
+    }
+
+    /// Splits `files` into the answers that `answers` holds for some of them, and the files to
+    /// ask about. An answer that leads to an installed file changed since is not used.
+    async fn known_answers(
+        &self,
+        reads: &Arc<rift_server::ReadService>,
+        roots: &rift_server::CalleeRoots,
+        answers: Option<&Answers>,
+        files: Vec<rift_server::EngineInventoryFile>,
+    ) -> Result<KnownAnswers, RiftError> {
+        let Some(answers) = answers.filter(|answers| !answers.known.is_empty()) else {
+            return Ok((Vec::new(), files));
+        };
+        let (mut known, stats) = (answers.known.clone(), Arc::clone(&answers.stats));
+        let (reads, roots) = (Arc::clone(reads), roots.clone());
+        self.lanes
+            .read
+            .run("engine inventory known answers", move || {
+                let at = (&roots, reads.workspace_index().root());
+                known.retain(|_, answer| answer.is_current(&stats, at));
+                let (mut answered, mut left) = (Vec::new(), Vec::new());
+                for file in files {
+                    match known.remove(file.path()) {
+                        Some(answer) => answered.push(answer),
+                        None => left.push(file),
+                    }
+                }
+                Ok((answered, left))
+            })
+            .await
+    }
+
+    /// Asks the language servers about the `files` that `answers` does not hold yet, and notes
+    /// there what they answer.
+    async fn ask_files(
+        &self,
+        (reads, engines): (
+            &Arc<rift_server::ReadService>,
+            &Arc<rift_server::EnginePool>,
+        ),
+        files: Vec<rift_server::EngineInventoryFile>,
+        (selection, sources, roots): (
+            rift_server::EngineInventorySelection,
+            &rift_server::DocumentSources,
+            &rift_server::CalleeRoots,
+        ),
+        answers: Option<&Answers>,
+        end: tokio::time::Instant,
+    ) -> Result<InventoryRead, RiftError> {
+        let mut read = InventoryRead::default();
+        let mut coverage = EngineCoverage {
+            occurrences: selection.occurrences.is_some(),
+            ..EngineCoverage::default()
+        };
+        let (known, files) = self.known_answers(reads, roots, answers, files).await?;
+        for answer in known {
+            coverage.admit(&mut read, Ok(Some(answer.inventory.clone())))?;
+        }
+        #[cfg(test)]
+        let _ = FILES_ASKED
+            .try_with(|asked| asked.fetch_add(files.len(), std::sync::atomic::Ordering::Relaxed));
+        let workers = selection.batch_inputs.max(1);
+        let requests = stream::iter(files.into_iter().map(|file| {
+            let capture = Arc::clone(reads);
+            let confirmations = Arc::clone(reads);
+            let roots = roots.clone();
+            let sources = sources.clone();
+            let stats = answers.map(|answers| Arc::clone(&answers.stats));
+            async move {
+                let cutoff = rift_server::EngineWalkDeadline::AdmitBefore(end);
+                let answer = file.read(engines, (selection, &sources), cutoff).await?;
+                let Some(answer) = answer else {
+                    return Ok(None);
+                };
+                let (inventory, answered) = self
+                    .lanes
+                    .read
+                    .run("engine inventory locations", move || {
+                        let inventory = answer.resolve(&capture, &roots)?;
+                        let at = (&roots, capture.workspace_index().root());
+                        let answered = stats.and_then(|stats| stats.answered(&inventory, at));
+                        Ok((inventory, answered))
+                    })
+                    .await?;
+                if let (Some(answers), Some(answered)) = (answers, answered) {
+                    answers.push(file.path().clone(), answered);
+                }
+                Ok(Some(
+                    inventory.confirm_calls(&confirmations, engines, end).await,
+                ))
+            }
+        }))
+        .buffer_unordered(workers);
+        tokio::pin!(requests);
+        while let Some(answer) = requests.next().await {
+            coverage.admit(&mut read, answer)?;
+        }
+        coverage.finish(&mut read);
         Ok(read)
     }
 
@@ -695,6 +907,7 @@ impl RiftMcp {
         }
         read.charge(added);
         let packages = std::mem::take(&mut read.packages);
+        read.leads_out |= !packages.is_empty();
         let mut grouped = BTreeMap::<EdgeKind, Vec<rift_server::PackageEdge>>::new();
         for package in packages {
             grouped.entry(package.kind).or_default().push(package);
@@ -812,15 +1025,25 @@ impl RiftMcp {
             types,
             batch_inputs: usize::try_from(workers).unwrap_or(1),
         };
-        {
-            let mut cache = resolved.published.engine_inventory.entries.lock().await;
-            if let Some(read) = cache.get(facts, tokio::time::Instant::now()) {
+        let entries = &resolved.published.engine_inventory.entries;
+        let is_held = entries.lock().await.holds(facts);
+        if is_held {
+            let key = InventoryKey {
+                selection: facts,
+                asked: InventoryAsked::Project,
+                installation: self.installation(resolved).await?,
+            };
+            let known = entries.lock().await.get(key, tokio::time::Instant::now());
+            if let Some(read) = known {
                 return Ok(read);
             }
         }
         let engines = self.engine_pool_for(&resolved.published).await;
         if !engines.serves_a_language() {
             return Ok(Arc::new(InventoryRead::default()));
+        }
+        if engines.embedded_root(&address.language()).is_some() {
+            self.python_files(resolved).await?;
         }
         let (capture, asked) = (Arc::clone(&resolved.published.reads), Arc::clone(&engines));
         let seed = address.clone();
@@ -842,7 +1065,7 @@ impl RiftMcp {
                     },
                 };
                 return self
-                    .read_engine_inventory(resolved, &engines, &inventory, end)
+                    .read_engine_inventory(resolved, &engines, &inventory, None, end)
                     .await
                     .map(Arc::new);
             }

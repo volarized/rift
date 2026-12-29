@@ -74,10 +74,29 @@ use crate::validation::{
     read_published, run_index_supervisor, workspace_watcher,
 };
 
-fn deadline_failure(operation: &str) -> ToolFailure {
+/// What a request does while it waits for the global index.
+const GLOBAL_READ_STEP: &str = "reading the global index";
+
+/// The error of `operation` whose `step` was not done when `deadline` ended. `ending` ends the
+/// sentence.
+fn unfinished_read(
+    operation: &str,
+    step: &str,
+    ending: &str,
+    deadline: RequestDeadline,
+) -> RiftError {
     errors::server::read_unavailable()
         .operation(operation)
-        .detail("the request readiness deadline elapsed")
+        .detail(format!(
+            "{step} did not finish within {}ms{ending}",
+            deadline.waited().as_millis()
+        ))
+        .error()
+}
+
+/// [`unfinished_read`] as the failure of a tool call.
+fn deadline_failure(operation: &str, step: &str, deadline: RequestDeadline) -> ToolFailure {
+    unfinished_read(operation, step, "", deadline)
         .mcp()
         .tool_failure(wire::ErrorPhase::Read)
 }
@@ -368,18 +387,26 @@ struct ResolvedWorkspace {
     /// the same tree once more after its engine walk, and sizes the time it reserves
     /// for that check from this capture ([`RequestDeadline::walk_end`]).
     capture_elapsed: Duration,
+    /// The packages that are installed, read once, by the first step of this request that can
+    /// use an earlier answer of a language server.
+    installation: Arc<tokio::sync::OnceCell<candidates::Installation>>,
+    /// The state of the files the embedded Python engine reads, taken in once, by the first
+    /// step of this request that asks a language server or can use an earlier answer of one.
+    python_files: Arc<tokio::sync::OnceCell<Option<u64>>>,
 }
 
 impl ResolvedWorkspace {
     /// A publication that answers for the tree as it stands, resolved by a capture that
     /// took `capture_elapsed`.
-    const fn current(published: Arc<PublishedWorkspace>, capture_elapsed: Duration) -> Self {
+    fn current(published: Arc<PublishedWorkspace>, capture_elapsed: Duration) -> Self {
         Self {
             published,
             stale: None,
             context_pending: None,
             current_tree_refusal: None,
             capture_elapsed,
+            installation: Arc::default(),
+            python_files: Arc::default(),
         }
     }
 
@@ -415,6 +442,8 @@ impl ResolvedWorkspace {
                 context_pending: None,
                 current_tree_refusal: Some(refusal),
                 capture_elapsed,
+                installation: Arc::default(),
+                python_files: Arc::default(),
             });
         }
         let stale = moved.map(|moved| stale_index_warning(&published, captured, moved, reason));
@@ -424,6 +453,8 @@ impl ResolvedWorkspace {
             context_pending: None,
             current_tree_refusal: None,
             capture_elapsed,
+            installation: Arc::default(),
+            python_files: Arc::default(),
         })
     }
 }
@@ -3126,7 +3157,7 @@ impl RiftMcp {
         .await;
         if let crate::global::RouteState::Unavailable { class, .. } = route.state {
             if deadline.is_spent() {
-                return Err(deadline_failure("global read"));
+                return Err(deadline_failure("global read", GLOBAL_READ_STEP, deadline));
             }
             let detail = if class == rift_protocol::read::GlobalFailureClass::Timeout {
                 "a request to the global API passed its deadline without an answer"
@@ -3149,7 +3180,7 @@ impl RiftMcp {
             Err(error) => {
                 route.discard_remote(&error);
                 if deadline.is_spent() {
-                    return Err(deadline_failure("global read"));
+                    return Err(deadline_failure("global read", GLOBAL_READ_STEP, deadline));
                 }
                 Err(error.mcp().tool_failure(wire::ErrorPhase::Read))
             }
@@ -3238,6 +3269,9 @@ impl RiftMcp {
         {
             return Ok(Some(EngineReferences::default()));
         }
+        self.python_files(resolved)
+            .await
+            .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
         let roots = self
             .callee_roots(&resolved.published, &engines, params)
             .await?;
@@ -3362,7 +3396,10 @@ impl RiftMcp {
         let matches = Box::pin(self.engine_tree_matches(published));
         tokio::time::timeout_at(deadline.at(), matches)
             .await
-            .unwrap_or_else(|_elapsed| Err(deadline_failure(operation)))
+            .unwrap_or_else(|_elapsed| {
+                let step = "comparing the files of the project with the index";
+                Err(deadline_failure(operation, step, deadline))
+            })
     }
 
     /// Runs the search index for one request against `published` - the exact snapshot the
@@ -6001,6 +6038,22 @@ impl RiftMcp {
             return self.engines.without_engines();
         }
         self.engines.pool_for(definitions, bindings).await
+    }
+
+    /// The state of the files the embedded Python engine reads, taken in once for a request,
+    /// and `None` when that engine serves no file.
+    async fn python_files(
+        &self,
+        resolved: &ResolvedWorkspace,
+    ) -> Result<Option<u64>, rift_error::RiftError> {
+        let take_in = || async {
+            let engines = self.engine_pool_for(&resolved.published).await;
+            let reads = Arc::clone(&resolved.published.reads);
+            let revision = move || Ok(reads.python_files_revision(&engines));
+            self.lanes.read.run("changed Python files", revision).await
+        };
+        let revision = resolved.python_files.get_or_try_init(take_in).await?;
+        Ok(*revision)
     }
 
     /// Returns the shared engine hold for transport shutdown paths.

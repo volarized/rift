@@ -21,6 +21,8 @@ OVERLAY_GROUPS = (TestGroup.SERVER, *suites.OVERLAY_FILTERS)
 ANALYSIS_GROUPS = (TestGroup.ANALYSIS, *suites.ANALYSIS_FILTERS)
 MCP_GROUPS = (TestGroup.MCP, *suites.MCP_FILTERS)
 SHARING_GROUPS = {
+    "rift": JOB_GROUPS[TestJob.CLI],
+    "rift-index": JOB_GROUPS[TestJob.CLI],
     suites.MCP_PACKAGE: MCP_GROUPS,
     suites.OVERLAY_PACKAGE: OVERLAY_GROUPS,
     "rift-analysis": ANALYSIS_GROUPS,
@@ -226,6 +228,29 @@ class TestGroupTests(unittest.TestCase):
                     group
                     for group in MCP_GROUPS
                     if runs(group, suites.MCP_PACKAGE, test, kind)
+                ]
+                self.assertEqual(holders, [holder])
+
+    def test_cli_shares_the_serial_election_tests_across_runs(self) -> None:
+        self.assertEqual(
+            list(JOB_GROUPS[TestJob.CLI]), ["cli", "cli-proxy", "cli-server"]
+        )
+        for package, kind, test, holder in (
+            ("rift", "test", "mcp_proxy::a_test", "cli-proxy"),
+            ("rift", "test", "mcp_proxy::both_proxies_write_text", "cli"),
+            ("rift", "test", "index_cli::a_test", "cli"),
+            ("rift-index", "test", "workspace::a_test", "cli-proxy"),
+            ("rift", "test", "server_cli::a_test", "cli-server"),
+            ("rift", "test", "logs_cli::a_test", "cli-server"),
+            ("rift", "test", "end_to_end::a_test", "cli-server"),
+            ("rift-index", "lib", "workspace::tests::a_test", "cli-server"),
+            ("rift-index", "lib", "revision::tests::a_test", "cli"),
+        ):
+            with self.subTest(package=package, test=test):
+                holders = [
+                    group
+                    for group in JOB_GROUPS[TestJob.CLI]
+                    if runs(group, package, test, kind)
                 ]
                 self.assertEqual(holders, [holder])
 

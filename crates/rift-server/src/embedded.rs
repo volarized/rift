@@ -19,8 +19,10 @@
 //! carries a `pyproject.toml` or `ty.toml` marker, and a document open feeds the
 //! database the file's current on-disk state. The session hands indexed source
 //! that the server has already witnessed against disk, so the two views agree by
-//! the time an exchange runs. The Python environment comes from the tree alone:
-//! the one its ty configuration names, else its `.venv`, else none.
+//! the time an exchange runs. [`files_revision`] takes in the other files the
+//! database has read, such as those of installed packages. The Python environment
+//! comes from the tree alone: the one its ty configuration names, else its `.venv`,
+//! else none.
 
 mod edges;
 mod hermetic;
@@ -36,7 +38,7 @@ use rift_dependency::{PROJECT_ENVIRONMENT_DIRECTORY, PROJECT_ENVIRONMENT_MARKER,
 use rift_error::RiftError;
 use rift_lsp::{EngineLaunch, EngineSession, Framing, PositionEncoding};
 use ruff_db::Db as _;
-use ruff_db::files::{File, system_path_to_file, vendored_path_to_file};
+use ruff_db::files::{File, Files, system_path_to_file, vendored_path_to_file};
 use ruff_db::source::source_text;
 use ruff_db::system::{SystemPath, SystemPathBuf};
 use ruff_db::vendored::VendoredPathBuf;
@@ -49,7 +51,7 @@ use ty_project::watch::{ChangeEvent, ChangedKind, CreatedKind, DeletedKind};
 use ty_project::{Db as _, ProjectDatabase, ProjectMetadata, SemanticDb as _};
 
 use crate::dependency::{FilesystemInputs, ResolutionPolicy};
-use hermetic::HermeticSystem;
+use hermetic::{HermeticSystem, SeenFiles};
 
 /// Bytes the in-memory transport buffers per direction before a writer waits.
 const DUPLEX_BYTES: usize = 256 * 1024;
@@ -401,6 +403,7 @@ fn initialize_result() -> Value {
 /// One tree's database and the project environment it was built under.
 struct TreeDatabase {
     database: ProjectDatabase,
+    seen: Arc<SeenFiles>,
     environment: TreeEnvironment,
     runtime: Option<(rift_protocol::read::RuntimeIdentity, SystemPathBuf)>,
 }
@@ -596,6 +599,7 @@ impl TreeDatabase {
             AnswerRefusal::Invalid(format!("tree root is not UTF-8: {}", path.display()))
         })?;
         let system = HermeticSystem::new(&system_root);
+        let seen = system.seen();
         let mut metadata = ProjectMetadata::discover(&system_root, &system)
             .map_err(|error| AnswerRefusal::Invalid(format!("ty project discovery: {error}")))?
             .with_use_uv(ty_project::UseUv::Off);
@@ -607,6 +611,7 @@ impl TreeDatabase {
             .map_err(|error| AnswerRefusal::Invalid(format!("ty database: {error}")))?;
         Ok(Self {
             database,
+            seen,
             environment,
             runtime,
         })
@@ -669,6 +674,27 @@ impl TreeEnvironment {
             }),
             ..Options::default()
         })
+    }
+}
+
+/// Takes into the database of the tree at `root` every file it has read that changed on disk
+/// since, and returns the number of the state it then stands at. The number stays while no such
+/// file changes. It is zero while ty cannot read the tree.
+///
+/// ty follows the files of installed packages, which no document open names, through this
+/// alone. Blocks for one stat record for each file and folder ty has looked for, and for the
+/// answer the tree is giving.
+pub(crate) fn files_revision(root: &Path) -> u64 {
+    let revision = with_tree(root, |tree, _| {
+        Files::sync_all(&mut tree.database);
+        Ok(tree.seen.revision())
+    });
+    match revision {
+        Ok(revision) => revision,
+        // The next request builds the database anew.
+        Err(AnswerRefusal::Lost(_)) => hermetic::next_revision(),
+        // ty answers nothing for a tree that it cannot read.
+        Err(AnswerRefusal::Invalid(_) | AnswerRefusal::Moved(_)) => 0,
     }
 }
 
@@ -1464,6 +1490,44 @@ mod tests {
             !names_module(&after, "outside"),
             "the installed `outside` resolves: {after:?}"
         );
+    }
+
+    /// ty reads an installed file again once it changed in place, in the environment or in a
+    /// folder outside the tree that a `.pth` file of the environment names.
+    #[test]
+    fn test_an_installed_file_changed_in_place_is_read_again() {
+        let (_tree, root) = importing_tree();
+        let environment = root.join(PROJECT_ENVIRONMENT_DIRECTORY);
+        installed_environment(&environment, "inside");
+        let linked = tempfile::tempdir().expect("linked folder");
+        let linked = linked.path().canonicalize().expect("canonical folder");
+        std::fs::create_dir(linked.join("outside")).expect("linked package");
+        std::fs::write(linked.join("outside/__init__.py"), "").expect("linked module");
+        let site_packages = environment.join(SITE_PACKAGES);
+        let link = rift_core::without_verbatim_prefix(&linked)
+            .display()
+            .to_string();
+        std::fs::write(site_packages.join("linked.pth"), link).expect("path file");
+        let imports = "from inside import added\nfrom outside import added\n";
+        std::fs::write(root.join("app.py"), imports).expect("importing module");
+
+        for (module, folder) in [("inside", &site_packages), ("outside", &linked)] {
+            let before = engine_unresolved_imports(&root);
+            assert!(names_module(&before, module), "{before:?}");
+            let revision = files_revision(&root);
+            assert_eq!(files_revision(&root), revision, "nothing changed");
+
+            let file = folder.join(module).join("__init__.py");
+            std::fs::write(&file, "added = 1\n").expect("changed module");
+            let later = SystemTime::now() + std::time::Duration::from_secs(10);
+            let changed = std::fs::File::options().append(true).open(&file);
+            changed
+                .and_then(|changed| changed.set_modified(later))
+                .expect("a later time");
+            assert_ne!(files_revision(&root), revision, "`{module}` changed");
+            let after = engine_unresolved_imports(&root);
+            assert!(!names_module(&after, module), "{after:?}");
+        }
     }
 
     /// An ancestor's `ty.toml` never reaches the engine. ty's own discovery roots the

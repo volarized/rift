@@ -141,7 +141,9 @@ impl AdjacencyWalk<'_> {
             let (wait, walk_end) = (self.index_wait.clone(), self.index_end());
             let request = Box::pin(self.name_published_targets(callees, kind, lookup_details));
             match wait.answer(&client, "symbols", walk_end, request).await {
-                Some(Ok(named)) => return Ok(named),
+                Some(Ok(named)) => {
+                    return self.name_what_the_index_lacks(callees, named, kind).await;
+                }
                 Some(Err(error)) if is_index_failure(&error) => {
                     self.continue_without_index(&error);
                 }
@@ -170,14 +172,29 @@ impl AdjacencyWalk<'_> {
         self.index_wait = IndexWait::Whole;
         self.index_failed = false;
         self.use_installed = None;
-        let (places, unnamed): (Vec<_>, Vec<_>) = callees
-            .iter()
-            .enumerate()
-            .filter(|(place, _)| named[*place].is_none())
-            .map(|(place, callee)| (place, callee.clone()))
-            .unzip();
+        let (places, unnamed) = without_target(callees, &named);
         let found =
             Box::pin(self.name_package_targets_unreported(&unnamed, kind, lookup_details)).await?;
+        for (place, target) in places.into_iter().zip(found) {
+            named[place] = target;
+        }
+        Ok(named)
+    }
+
+    /// Names from their installed sources the `callees` that `named`, the answer of the global
+    /// index, holds no target of. The index knows the packages it collected, and the project
+    /// can use any other. This asks the index nothing.
+    async fn name_what_the_index_lacks(
+        &mut self,
+        callees: &[PackageCallee],
+        mut named: Vec<Option<NamedTarget>>,
+        kind: EdgeKind,
+    ) -> Result<Vec<Option<NamedTarget>>, RiftError> {
+        let (places, unnamed) = without_target(callees, &named);
+        if unnamed.is_empty() {
+            return Ok(named);
+        }
+        let found = self.capture_installed_targets(&unnamed, kind).await?;
         for (place, target) in places.into_iter().zip(found) {
             named[place] = target;
         }
@@ -452,6 +469,20 @@ impl AdjacencyWalk<'_> {
             detail: format!("{dropped} engine targets for {} could not be named within the accepted source, publication and read bounds, so this answer keeps the independently established edges", kind.as_ref()),
         });
     }
+}
+
+/// The `callees` that `named` holds no target of, after their places in it.
+fn without_target(
+    callees: &[PackageCallee],
+    named: &[Option<NamedTarget>],
+) -> (Vec<usize>, Vec<PackageCallee>) {
+    callees
+        .iter()
+        .zip(named)
+        .enumerate()
+        .filter(|(_, (_, target))| target.is_none())
+        .map(|(place, (callee, _))| (place, callee.clone()))
+        .unzip()
 }
 
 /// Whether a request to the global index ended in `error`, rather than a check of what it

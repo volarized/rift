@@ -159,6 +159,10 @@ impl RiftMcp {
         if requests.is_empty() {
             return Ok(claims);
         }
+        let mut languages = requests.iter().map(|request| request.fqdn.language());
+        if languages.any(|language| engines.embedded_root(&language).is_some()) {
+            self.python_files(resolved).await?;
+        }
         // Outside an answer that starts over there is nothing to note it in.
         let _ = crate::server::ANSWER_READS.try_with(|reads| {
             reads

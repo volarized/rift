@@ -564,6 +564,18 @@ impl ReadService {
             .any(|file| engines.engine_for(file.syntax().language()).is_some())
     }
 
+    /// Lets the embedded Python engine take in the files that changed since it read them, such
+    /// as those of installed packages, and returns the number of the state it then stands at.
+    /// `None` when that engine serves no captured file.
+    ///
+    /// Blocks for one stat record for each file and folder the engine has looked for.
+    #[must_use]
+    pub fn python_files_revision(&self, engines: &crate::EnginePool) -> Option<u64> {
+        let mut files = self.index.files();
+        let root = files.find_map(|file| engines.embedded_root(file.syntax().language()))?;
+        Some(crate::embedded::files_revision(root))
+    }
+
     /// The captured static uses of this snapshot as edges between symbols, in both
     /// directions, read from its occurrence records. The read goes over the whole project: a
     /// read of a few addresses asks [`Self::edges_at`].
@@ -591,6 +603,19 @@ impl ReadService {
             .collect();
         edges.retain_target_owners(&owners);
         Ok(self.captured_edges.whole.get_or_init(|| edges))
+    }
+
+    /// Whether [`Self::edges`] has them already and answers at once.
+    #[must_use]
+    pub fn holds_edges(&self) -> bool {
+        self.captured_edges.whole.get().is_some()
+    }
+
+    /// The turn to assemble [`Self::edges`]. The holder keeps it until it has them, so whoever
+    /// waits for the turn finds them held.
+    #[must_use]
+    pub fn edge_assembly(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.captured_edges.assembly)
     }
 
     /// How many static uses this snapshot captured.

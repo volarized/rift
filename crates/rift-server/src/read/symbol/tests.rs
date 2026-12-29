@@ -862,7 +862,10 @@ fn a_library_address_answers_the_edges_that_reach_it_from_the_project() -> TestR
         let own = service.edge_publication(&request, &directions, &context, &claims, &|| false)?;
         let uses = service.undeclared_publication(&request, &[], &context, &claims, &|| false)?;
         let read = uses.unwrap_or(own);
-        Ok(service.every_published_edge(&read, &request, &directions, include, &context)?)
+        let mut read =
+            service.every_published_edge(&read, &request, &directions, include, &context)?;
+        service.explain_missing_edges(std::slice::from_mut(&mut read), &|| false)?;
+        Ok(read)
     };
     let used = "rift://symbol/rust/std/fs#read_to_string";
     let incoming = read(used, In)?;
@@ -3196,6 +3199,66 @@ fn missing_addresses_of_one_question_share_one_pass() -> TestResult {
     Ok(())
 }
 
+// The edges of many addresses the project does not hold name the same symbols and libraries as
+// `symbols` does, from one pass too.
+#[test]
+fn missing_addresses_of_one_edges_question_share_one_pass() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    rust_package(directory.path(), "pub mod config;\n\npub fn load() {}\n")?;
+    let service = build(directory.path())?;
+    let context = service.local_context()?;
+    let directions = [rift_protocol::read::TraversalDirection::In];
+    let include = rift_protocol::mcp_edges::EdgesInclude::default();
+    let claims = rift_index::ProviderClaims::default();
+    let (mut edges, mut expected) = (Vec::new(), Vec::new());
+    for address in [
+        "rift://symbol/rust/beacon/config#load_confg",
+        "rift://symbol/rust/core/result#Result",
+        "rift://symbol/rust/beacon/cli#parse_argument",
+        "rift://symbol/typescript/index#load",
+    ] {
+        let request: SymbolCandidatesParams =
+            serde_json::from_value(serde_json::json!({ "fqdn": address }))?;
+        let symbols = service.symbol_candidates(&request, &context)?;
+        expected.push((symbols.closest, symbols.library));
+        let held = service.edge_publication(&request, &directions, &context, &claims, &|| false)?;
+        let read = service.every_published_edge(&held, &request, &directions, include, &context)?;
+        edges.push(read);
+    }
+    let before = CLOSEST_PASSES.get();
+    service.explain_missing_edges(&mut edges, &|| false)?;
+    assert_eq!(CLOSEST_PASSES.get() - before, 1);
+    let named = edges.into_iter().map(|read| (read.closest, read.library));
+    assert_eq!(named.collect::<Vec<_>>(), expected);
+    Ok(())
+}
+
+// Once nobody waits for the answer, the pass for closest names compares no further symbol.
+#[test]
+fn a_pass_for_closest_names_ends_when_nobody_waits_for_it() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    rust_package(directory.path(), "pub fn load() {}\n")?;
+    let service = build(directory.path())?;
+    let missing: SymbolEdgesResult = serde_json::from_value(serde_json::json!({
+        "fqdn": "rift://symbol/rust/beacon#laod",
+        "candidates": [],
+        "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 0},
+    }))?;
+    let explain = |cancelled: bool| {
+        let (mut read, before) = ([missing.clone()], NAMES_NORMALIZED.get());
+        let explained = service.explain_missing_edges(&mut read, &|| cancelled);
+        (explained, NAMES_NORMALIZED.get() - before)
+    };
+    let (explained, compared) = explain(false);
+    explained?;
+    assert!(compared > 0);
+    let (ended, compared) = explain(true);
+    let ended = ended.expect_err("a pass nobody waits for");
+    assert_eq!(ended.slug(), errors::server::read_cancelled::SLUG);
+    assert_eq!(compared, 0);
+    Ok(())
+}
+
 // A question whose addresses all exist, or name a library, needs no closest symbol.
 #[test]
 fn a_question_without_a_misspelled_address_looks_for_no_closest_symbol() -> TestResult {
@@ -3212,6 +3275,52 @@ fn a_question_without_a_misspelled_address_looks_for_no_closest_symbol() -> Test
         service.symbol_candidates(&request, &context)?;
     }
     assert_eq!(CLOSEST_PASSES.get() - before, 0);
+    Ok(())
+}
+
+// Many addresses normalize the names of each symbol of their languages once, and each gets the
+// symbols it gets alone.
+#[test]
+fn many_missing_addresses_normalize_each_name_once() -> TestResult {
+    let parsed = |addresses: &[&str]| {
+        let parsed = addresses.iter();
+        let parsed = parsed.map(|address| SymbolAddress::parse(address));
+        parsed.collect::<Result<Vec<_>, _>>()
+    };
+    let wanted = parsed(&[
+        "rift://symbol/rust/beacon/config#load_confg",
+        "rift://symbol/rust/beacon/config#Relay/opens",
+        "rift://symbol/rust/absent#parse",
+        "rift://symbol/typescript/index#loadCnfig",
+    ])?;
+    let names = parsed(&[
+        "rift://symbol/rust/beacon/cli#parse_argument",
+        "rift://symbol/rust/beacon/config#Relay",
+        "rift://symbol/rust/beacon/config#Relay/open",
+        "rift://symbol/rust/beacon/config#load_config",
+        "rift://symbol/typescript/index#loadConfig",
+        "rift://symbol/python/index#load_config",
+    ])?;
+    for scope in [ClosestScope::Language, ClosestScope::Module] {
+        let alone = wanted
+            .iter()
+            .map(|symbol| closest_symbols(symbol, scope, names.iter()))
+            .collect::<Vec<_>>();
+        assert_eq!(alone[0][0], &names[3]);
+        assert_eq!(alone[1][0], &names[2]);
+        // No symbol stands in the module of this address.
+        let elsewhere = (scope == ClosestScope::Language).then_some(&names[0]);
+        assert_eq!(alone[2].first().copied(), elsewhere);
+        assert_eq!(alone[3], [&names[4]]);
+        let before = NAMES_NORMALIZED.get();
+        assert_eq!(closest_to_each(&wanted, scope, names.iter()), alone);
+        // No address is of the last language, and none names the module of the first symbol.
+        let compared = match scope {
+            ClosestScope::Language => 5,
+            ClosestScope::Module => 4,
+        };
+        assert_eq!(NAMES_NORMALIZED.get() - before, compared);
+    }
     Ok(())
 }
 

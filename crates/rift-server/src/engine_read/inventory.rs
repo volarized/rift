@@ -266,7 +266,7 @@ pub struct EngineInventoryAnswer {
 }
 
 /// Calls and references mapped to canonical local declarations.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct EngineInventory {
     /// Outgoing calls for each declaration the engine prepared.
     pub calls: Vec<(SymbolAddress, GraphCalls)>,
@@ -323,6 +323,12 @@ impl EngineInventoryFile {
             names: Vec::new(),
             has_static_calls: file.syntax().static_facts().is_some(),
         })
+    }
+
+    /// Where the file stands in the project.
+    #[must_use]
+    pub const fn path(&self) -> &ProjectPath {
+        &self.target.file.path
     }
 
     /// Reads this file in one exchange, with bounded groups of requests in flight.

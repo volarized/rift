@@ -231,6 +231,7 @@ class TestGroup(StrEnum):
     `server` the rest. `analysis-edits` and `analysis-modules` run a part of the tests of
     two packages `analysis` holds, and `analysis` the rest. `mcp-worktrees` and
     `mcp-integration` run a part of the tests of the package `mcp` holds, and `mcp` the rest.
+    `cli-proxy` and `cli-server` share the two packages of `cli` with it.
     """
 
     MCP = "mcp"
@@ -240,6 +241,8 @@ class TestGroup(StrEnum):
     ANALYSIS_EDITS = "analysis-edits"
     ANALYSIS_MODULES = "analysis-modules"
     CLI = "cli"
+    CLI_PROXY = "cli-proxy"
+    CLI_SERVER = "cli-server"
     SERVER = "server"
     OVERLAY_RUST_ANGULAR = "overlay-rust-angular"
     OVERLAY_RUST_ANGULAR_CHECKOUTS = "overlay-rust-angular-checkouts"
@@ -323,9 +326,28 @@ MCP_FILTERS: dict[TestGroup, str] = {
     TestGroup.MCP_INTEGRATION: f"package(={MCP_PACKAGE}) and kind(test)",
 }
 
+# The election group runs server and proxy tests one at a time. Divide those tests
+# among three runs and give each run work for the other threads. The comparisons of
+# proxy output run with the rest of `cli`.
+CLI_INTEGRATION = "package(=rift) and kind(test)"
+PROXY_TESTS = "test(/^mcp_proxy::/) and not test(/^mcp_proxy::both_proxies_/)"
+SERVER_TESTS = "test(/^(server_cli|logs_cli|end_to_end)::/)"
+CLI_FILTERS: dict[TestGroup, str] = {
+    TestGroup.CLI_PROXY: (
+        f"({CLI_INTEGRATION} and {PROXY_TESTS}) or "
+        "(package(=rift-index) and kind(test))"
+    ),
+    TestGroup.CLI_SERVER: (
+        f"({CLI_INTEGRATION} and {SERVER_TESTS}) or "
+        "(package(=rift-index) and not kind(test) and test(/^workspace::/))"
+    ),
+}
+
 # The packages of each group that runs a part of their tests, and the filter of every
 # group that shares a package with another one.
 PART_PACKAGES: dict[TestGroup, tuple[str, ...]] = {
+    TestGroup.CLI_PROXY: ("rift", "rift-index"),
+    TestGroup.CLI_SERVER: ("rift", "rift-index"),
     TestGroup.MCP_WORKTREES: (MCP_PACKAGE,),
     TestGroup.MCP_INTEGRATION: (MCP_PACKAGE,),
     TestGroup.ANALYSIS_EDITS: ("rift-analysis", "rift-syntax"),
@@ -334,6 +356,8 @@ PART_PACKAGES: dict[TestGroup, tuple[str, ...]] = {
 SHARED_FILTERS: dict[TestGroup, str] = {
     TestGroup.MCP: f"not ({' or '.join(f'({tests})' for tests in MCP_FILTERS.values())})",
     **MCP_FILTERS,
+    TestGroup.CLI: f"not ({' or '.join(f'({tests})' for tests in CLI_FILTERS.values())})",
+    **CLI_FILTERS,
     TestGroup.ANALYSIS: f"not (({CAPTURED_TESTS}) or ({HELD_TREE_TESTS}))",
     **ANALYSIS_FILTERS,
     TestGroup.SERVER: f"not ({OVERLAY_TESTS})",
@@ -367,7 +391,7 @@ JOB_GROUPS: dict[TestJob, tuple[TestGroup, ...]] = {
         TestGroup.ANALYSIS_EDITS,
         TestGroup.ANALYSIS_MODULES,
     ),
-    TestJob.CLI: (TestGroup.CLI,),
+    TestJob.CLI: (TestGroup.CLI, TestGroup.CLI_PROXY, TestGroup.CLI_SERVER),
     TestJob.SERVER: (TestGroup.SERVER,),
     TestJob.OVERLAY_RUST_ANGULAR: (
         TestGroup.OVERLAY_RUST_ANGULAR,
@@ -391,7 +415,7 @@ def group_packages(group: TestGroup, workspace: Sequence[str]) -> list[str]:
 
     >>> workspace = ["rift", "rift-analysis", "rift-index", "rift-mcp", "rift-ranking", "rift-search", "rift-server", "rift-syntax", "xtask"]
     >>> [group_packages(group, workspace) for group in TestGroup]
-    [['rift-mcp'], ['rift-mcp'], ['rift-mcp'], ['rift-analysis', 'rift-syntax', 'rift-search', 'rift-ranking'], ['rift-analysis', 'rift-syntax'], ['rift-analysis'], ['rift', 'rift-index'], ['rift-server', 'xtask'], ['rift-server'], ['rift-server'], ['rift-server'], ['rift-server'], ['rift-server'], ['rift-server'], ['rift-server'], ['rift-server']]
+    [['rift-mcp'], ['rift-mcp'], ['rift-mcp'], ['rift-analysis', 'rift-syntax', 'rift-search', 'rift-ranking'], ['rift-analysis', 'rift-syntax'], ['rift-analysis'], ['rift', 'rift-index'], ['rift', 'rift-index'], ['rift', 'rift-index'], ['rift-server', 'xtask'], ['rift-server'], ['rift-server'], ['rift-server'], ['rift-server'], ['rift-server'], ['rift-server'], ['rift-server'], ['rift-server']]
     >>> group_packages(TestGroup.CLI, ["rift-mcp"])
     Traceback (most recent call last):
     ...
@@ -411,8 +435,8 @@ def group_packages(group: TestGroup, workspace: Sequence[str]) -> list[str]:
 def group_filter(group: TestGroup) -> list[str]:
     """The nextest arguments that select `group`'s tests among those of its packages.
 
-    >>> group_filter(TestGroup.CLI)
-    []
+    >>> group_filter(TestGroup.CLI_PROXY) == ["-E", CLI_FILTERS[TestGroup.CLI_PROXY]]
+    True
     >>> group_filter(TestGroup.SERVER) == ["-E", f"not ({OVERLAY_TESTS})"]
     True
     """

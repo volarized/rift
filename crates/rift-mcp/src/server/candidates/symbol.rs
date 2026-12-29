@@ -392,7 +392,8 @@ impl RiftMcp {
                     .map(Json);
             }
             let evidence = self.edge_evidence(resolved, &params, cut, deadline).await?;
-            self.evident_edges(held.insert(evidence), params, cut).await
+            self.evident_edges(held.insert(evidence), params, cut, deadline)
+                .await
         }))
         .await
     }
@@ -427,10 +428,10 @@ impl RiftMcp {
         let written = self.written_names(&requests);
         let index = reads.workspace_index_handle();
         let prepare = move || index.prepare_uses();
-        let (symbols, owners) = self
-            .lanes
-            .read
-            .run_prepared_while_awaited("edge publications", prepare, move |awaited| {
+        let publications = self.lanes.read.run_prepared_while_awaited(
+            "edge publications",
+            prepare,
+            move |awaited| {
                 let cancelled = || awaited.is_cancelled();
                 let revision = revision.as_ref();
                 let symbols = edge_publications(
@@ -443,8 +444,11 @@ impl RiftMcp {
                 )?;
                 let owners = reads.external_target_owners_of(other_ends(&symbols, &written));
                 Ok((symbols, owners))
-            })
-            .await
+            },
+        );
+        let (symbols, owners) = cut
+            .read_by(deadline, Box::pin(publications))
+            .await?
             .map_err(read_failure)?;
         let resolved = if owners.is_empty() || resolved.context_pending.is_some() {
             resolved
@@ -474,10 +478,10 @@ impl RiftMcp {
             symbols
         } else {
             let joined = standard.clone();
-            self.lanes
-                .read
-                .run("edge targets", move || join_targets(symbols, &joined))
-                .await
+            let lane = &self.lanes.read;
+            let targets = lane.run("edge targets", move || join_targets(symbols, &joined));
+            cut.read_by(deadline, Box::pin(targets))
+                .await?
                 .map_err(read_failure)?
         };
         Ok(EdgeEvidence {
@@ -507,22 +511,25 @@ impl RiftMcp {
         })
     }
 
-    /// Reads the edges `params` and `cut` name from `evidence`.
+    /// Reads the edges `params` and `cut` name from `evidence`, an answer of `edges` until
+    /// `deadline`.
     async fn evident_edges(
         &self,
         evidence: &EdgeEvidence,
         params: EdgesRequest,
         cut: EdgeCut,
+        deadline: crate::server::RequestDeadline,
     ) -> Result<Json<EdgesResult>, super::ToolFailure> {
         #[cfg(test)]
         let _ =
             PROJECTIONS.try_with(|read| read.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let symbols = Arc::clone(&evidence.symbols);
         let standard = evidence.standard.clone();
-        self.current_tree_read(&evidence.resolved, move |reads| {
-            edge_pages(reads, &params, &symbols, &standard, cut)
-        })
-        .await
+        let pages = self.awaited_tree_read(&evidence.resolved, move |reads, awaited| {
+            let cancelled = || awaited.is_cancelled();
+            edge_pages(reads, &params, &symbols, &standard, cut, &cancelled)
+        });
+        cut.read_by(deadline, Box::pin(pages)).await?
     }
 
     /// The engine claims and accepted outside targets a flows read walks.
@@ -728,7 +735,8 @@ async fn within_deadline<T>(
         .await
         .map_err(|error| {
             if deadline.is_spent() {
-                crate::server::deadline_failure(operation)
+                let step = crate::server::GLOBAL_READ_STEP;
+                crate::server::deadline_failure(operation, step, deadline)
             } else {
                 read_failure(error)
             }
@@ -927,6 +935,24 @@ enum EdgeCut {
     Every,
 }
 
+impl EdgeCut {
+    /// Waits for `read`, which computes a part of the edges. An answer of `edges` is refused at
+    /// `deadline`, also while `read` still runs. The read of `symbols` is part of an answer that
+    /// has begun, so it ends whenever it ends.
+    async fn read_by<T>(
+        self,
+        deadline: crate::server::RequestDeadline,
+        read: impl Future<Output = T>,
+    ) -> Result<T, super::ToolFailure> {
+        match self {
+            Self::Every => Ok(read.await),
+            Self::Answer => crate::blocking::answered_by(deadline.at(), read)
+                .await
+                .map_err(|late| edge_answer::late_answer(late, deadline)),
+        }
+    }
+}
+
 #[cfg(test)]
 tokio::task_local! {
     /// Counts the edge publications one request builds.
@@ -1023,21 +1049,27 @@ fn edge_read(
         (&ProviderClaims::default(), &WrittenNames::new()),
         &|| false,
     )?;
-    edge_pages(reads, params, &symbols, &StandardTargets::default(), cut)
+    let standard = StandardTargets::default();
+    edge_pages(reads, params, &symbols, &standard, cut, &|| false)
 }
 
-/// Every edge of each symbol of `params` that `held` has, as `cut` says.
+/// Every edge of each symbol of `params` that `held` has, as `cut` says. The read stops soon
+/// after `cancelled` holds.
 fn edge_pages(
     reads: &rift_server::ReadService,
     params: &EdgesRequest,
     held: &[SymbolPublication],
     standard: &StandardTargets,
     cut: EdgeCut,
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<EdgesResult, RiftError> {
     let (served, context) = (reads.served_revision()?, reads.local_context()?);
     let directions = params.directions();
     let mut symbols = Vec::with_capacity(params.fqdn.as_slice().len());
     for fqdn in &params.fqdn {
+        if cancelled() {
+            return rift_error::errors::server::read_cancelled().fail();
+        }
         let Some((request, publication)) = held.iter().find(|(held, _)| held.fqdn == *fqdn) else {
             return Err(SymbolUnavailableReason::Selection.read_error(
                 "edges",
@@ -1054,6 +1086,7 @@ fn edge_pages(
             }
         });
     }
+    reads.explain_missing_edges(&mut symbols, cancelled)?;
     Ok(EdgesResult {
         context: None,
         revision: served,
@@ -2928,6 +2961,58 @@ mod tests {
             .await?;
         for entry in &answer.symbols {
             assert!(entry.sources[0].edges.is_some(), "{entry:#?}");
+        }
+        Ok(())
+    }
+
+    /// `edges` is refused at its deadline and not when its running read ends, while the edges
+    /// of `symbols` are read to their end.
+    #[tokio::test]
+    async fn an_edges_answer_is_refused_at_its_deadline() -> TestResult {
+        let (_directory, server) =
+            edge_server("export function known() {}\nexport function caller() { known(); }\n")
+                .await?;
+        let params: EdgesRequest = serde_json::from_value(json!({
+            "fqdn": "rift://symbol/typescript/index#known",
+            "direction": "in",
+        }))?;
+        let resolved = server
+            .published_workspace(
+                crate::server::wire::ErrorPhase::Read,
+                server.request_deadline().await,
+                crate::server::StoreRead::Unread,
+            )
+            .await?;
+        let soon = || crate::server::RequestDeadline::starting(Duration::from_millis(100));
+        // Every worker is busy, so a read that is asked for waits.
+        let workers = u32::try_from(server.lanes.read.rayon_pool.current_num_threads())?;
+        let busy = || Arc::clone(&server.lanes.read.operations).acquire_many_owned(workers);
+
+        let held = busy().await?;
+        let read = server.edge_evidence(resolved.clone(), &params, EdgeCut::Every, soon());
+        let (evidence, ()) = tokio::join!(Box::pin(read), async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(held);
+        });
+        let evidence = evidence?;
+
+        let _held = busy().await?;
+        let answer = EdgeCut::Answer;
+        let publications = server.edge_evidence(resolved, &params, answer, soon());
+        let pages = server.evident_edges(&evidence, params.clone(), answer, soon());
+        let working = answer.read_by(soon(), std::future::pending::<()>());
+        let refusals = async { tokio::join!(Box::pin(publications), Box::pin(pages), working) };
+        let limit = Duration::from_secs(10);
+        let (publications, pages, working) = tokio::time::timeout(limit, refusals).await?;
+        let queued = "edges was still waiting for a free worker after 100 ms";
+        let unfinished = "reading the edges did not finish within 100ms";
+        for (refused, expected) in [
+            (publications.err(), queued),
+            (pages.err(), queued),
+            (working.err(), unfinished),
+        ] {
+            let refused = format!("{:?}", refused.ok_or("a refusal at the deadline")?);
+            assert!(refused.contains(expected), "{refused}");
         }
         Ok(())
     }
