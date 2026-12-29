@@ -257,6 +257,42 @@ fn agentic_usage_page_shows_the_recommendations_rift_prints() -> TestResult {
     Ok(())
 }
 
+/// A command for a registered project names its folder with `--path` before the property, and
+/// `rift config set` accepts it. Regression for
+/// <https://github.com/volarized/rift/issues/2125>.
+#[test]
+fn a_registered_project_command_takes_its_options_first() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let api = root.path().join("api");
+    std::fs::create_dir(&api)?;
+    std::fs::write(api.join("main.py"), "answer = 1\n")?;
+    std::fs::write(
+        root.path().join("rift.toml"),
+        "[projects]\napi = 'api'\n[source]\nexclude = ['api/**']\n",
+    )?;
+    // An empty search path: no installed server, so the embedded engine is recommended.
+    let output = command(root.path(), &["config", "recommend"])
+        .env("PATH", "")
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let printed = String::from_utf8(output.stdout)?;
+    let commands: Vec<_> = printed
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("rift config set "))
+        .collect();
+    assert_eq!(
+        commands,
+        ["rift config set --path api languages.python.lsp.embedded ty"],
+        "{printed}"
+    );
+    let words: Vec<_> = commands[0].split_whitespace().skip(1).collect();
+    let output = rift(root.path(), &words)?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(std::fs::read_to_string(api.join("rift.toml"))?.contains("embedded = \"ty\""));
+    Ok(())
+}
+
 /// Each finite command prints its action before either its report or a typed refusal.
 #[test]
 fn io_commands_print_their_start_line_first() -> TestResult {

@@ -120,6 +120,25 @@ test("answer component renders color spans and escapes code", () => {
   );
 });
 
+test("answer component puts each source line in one element, color spans inside", () => {
+  const source =
+    "sources (1/1):\n\n  calls | rift://symbol/rust/example_project#main | src/main.rs:1";
+  const html = renderToStaticMarkup(<TypingCode source={source} />);
+  const code = /<code[^>]*>(.*)<\/code>/s.exec(html)?.[1];
+  assert.equal(
+    code,
+    [
+      // A colored line.
+      '<span><span class="answer-header">sources (1/1):</span><span>\n</span></span>',
+      // A blank line.
+      "<span><span>\n</span></span>",
+      '<span><span>  </span><span class="answer-kind">calls</span><span> | </span>' +
+        '<span class="answer-address">rift://symbol/rust/example_project#main</span>' +
+        '<span> | </span><span class="answer-place">src/main.rs:1</span></span>',
+    ].join(""),
+  );
+});
+
 test("answer colors set the variables fumadocs code blocks color spans with", () => {
   const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
   const fumadocs = read("../../node_modules/fumadocs-ui/css/lib/shiki.css");

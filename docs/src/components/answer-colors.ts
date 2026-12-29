@@ -65,3 +65,22 @@ export function colorText(source: string): AnswerToken[] {
   if (end < source.length) tokens.push({ text: source.slice(end), start: end });
   return tokens;
 }
+
+/** The tokens of `colorText` grouped by source line; a line keeps its line break. */
+export function colorLines(source: string): AnswerToken[][] {
+  const lines: AnswerToken[][] = [];
+  let line: AnswerToken[] | undefined;
+  for (const token of colorText(source)) {
+    let { start } = token;
+    for (const text of token.text.split(/(?<=\n)/)) {
+      if (!line) {
+        line = [];
+        lines.push(line);
+      }
+      line.push({ ...token, text, start });
+      start += text.length;
+      if (text.endsWith("\n")) line = undefined;
+    }
+  }
+  return lines;
+}

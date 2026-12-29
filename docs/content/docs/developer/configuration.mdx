@@ -791,9 +791,11 @@ rift config recommend
 
 [`rift config recommend`](/docs/cli#rift-config-recommend) identifies Cargo, Bun, npm, and uv
 projects from their manifests and lockfiles. It prints the commands to run, ready to copy, one
-`rift config set <property> <value>` command per property. Rift quotes a word only when the shell
-needs it. When the server is missing and Rift knows its install command, that install command
-comes first, then the `rift config set` commands that select the server:
+`rift config set <property> <value>` command per property. When a property, value or folder needs
+shell quoting, such as a folder path with a space, Rift prints no command and prints
+`set in rift.toml:` lines to add by hand. When the server is missing and Rift knows its install
+command, that install command comes first, then the `rift config set` commands that select the
+server:
 
 ```sh
 rustup component add rust-analyzer
@@ -844,7 +846,12 @@ current directory, `..` included:
 
 ```sh
 rift config set --path apps/web languages.python.lsp.embedded ty
-rift config set --path '/path/to/registered project' languages.python.lsp.embedded ty
+```
+
+A registered folder whose path holds a space gets the line for its `rift.toml` instead:
+
+```text
+set in rift.toml: languages.python.lsp.embedded = 'ty' # in project folder "/path/to/registered project"
 ```
 
 On Windows, the recommended commands are written for PowerShell (5.1 and later).

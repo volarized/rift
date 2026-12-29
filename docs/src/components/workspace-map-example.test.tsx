@@ -23,3 +23,12 @@ test("the examples draw a scroll bar in a color that shows against their backgro
     /\.example-panel \.fd-scroll-container::-webkit-scrollbar-thumb \{\s*background: var\(--muted-foreground\);/,
   );
 });
+
+test("a browser without the WebKit scroll bar rules draws the standard one in that color", () => {
+  const global = readFileSync(new URL("../app/global.css", import.meta.url), "utf8");
+  // `scrollbar-color` overrides the WebKit rules where both apply, so it stands behind a query.
+  assert.match(
+    global,
+    /@supports not selector\(::-webkit-scrollbar\) \{\s*\.example-panel \.fd-scroll-container \{\s*scrollbar-color: var\(--muted-foreground\) transparent;/,
+  );
+});

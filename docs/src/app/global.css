@@ -161,6 +161,13 @@
   background: var(--muted-foreground);
 }
 
+/* For Firefox. Where `scrollbar-color` applies, the WebKit rules above do not. */
+@supports not selector(::-webkit-scrollbar) {
+  .example-panel .fd-scroll-container {
+    scrollbar-color: var(--muted-foreground) transparent;
+  }
+}
+
 /* Fumadocs uses its primary color for both text and fills. */
 :root,
 .dark {

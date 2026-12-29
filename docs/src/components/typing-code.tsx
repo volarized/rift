@@ -2,7 +2,7 @@
 
 import { animate, useReducedMotion } from "motion/react";
 import { createContext, useContext, useLayoutEffect, useState } from "react";
-import { colorText } from "./answer-colors";
+import { colorLines } from "./answer-colors";
 
 /** True once the reader has switched a tab or format: answers shown at page load do not type. */
 export const TypingAnimation = createContext(false);
@@ -38,9 +38,14 @@ export function TypingCode({ source }: { source: string }) {
     <>
       <span className="sr-only select-none">{source}</span>
       <code aria-hidden="true" className="answer-text">
-        {colorText(visible).map((token) => (
-          <span key={token.start} className={token.color && `answer-${token.color}`}>
-            {token.text}
+        {/* Fumadocs lays out each child of `code` as one row, so a child is one line. */}
+        {colorLines(visible).map((line) => (
+          <span key={line[0].start}>
+            {line.map((token) => (
+              <span key={token.start} className={token.color && `answer-${token.color}`}>
+                {token.text}
+              </span>
+            ))}
           </span>
         ))}
       </code>

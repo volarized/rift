@@ -9,11 +9,7 @@ const examples = { ...generated.queries, map: generated.map };
 function ExampleCode({ source, typing = false }: { source: string; typing?: boolean }) {
   return (
     <CodeBlock allowCopy={false} className="m-0 rounded-none border-0 bg-transparent">
-      {/* Pre lays out the children of `code` as a column, one per line. An answer keeps its own
-          line breaks, and its colored pieces stay inside their line. */}
-      <Pre className="px-4 *:block">
-        {typing ? <TypingCode source={source} /> : <code>{source}</code>}
-      </Pre>
+      <Pre className="px-4">{typing ? <TypingCode source={source} /> : <code>{source}</code>}</Pre>
     </CodeBlock>
   );
 }

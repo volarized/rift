@@ -4,21 +4,18 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { ReadExample } from "./read-example";
 import examples from "./workspace-examples.generated.json";
 
-test("a text answer is one block that keeps the recorded lines", () => {
+test("a text answer shows each recorded line in one element", () => {
   const html = renderToStaticMarkup(<ReadExample name="local-edges" />);
-  const [, pre, code] =
-    /<pre class="([^"]*)">.*?<code[^>]*class="answer-text">(.*?)<\/code>/s.exec(html) ?? [];
-  // `*:block` replaces the column that Fumadocs makes of the children of `code`.
-  assert.deepEqual(
-    pre.split(" ").filter((name) => /^\*:(?:block|flex|grid)$/.test(name)),
-    ["*:block"],
+  const code = /<code[^>]*class="answer-text">(.*?)<\/code>/s.exec(html)?.[1] ?? "";
+  // A line element closes after the span that holds its line break.
+  const lines = code.split(/(?<=\n<\/span><\/span>)/).map((line) =>
+    line
+      .replace(/<[^>]*>/g, "")
+      .replaceAll("&gt;", ">")
+      .replaceAll("&lt;", "<")
+      .replaceAll("&quot;", '"')
+      .replaceAll("&#x27;", "'")
+      .replaceAll("&amp;", "&"),
   );
-  const text = code
-    .replace(/<[^>]*>/g, "")
-    .replaceAll("&gt;", ">")
-    .replaceAll("&lt;", "<")
-    .replaceAll("&quot;", '"')
-    .replaceAll("&#x27;", "'")
-    .replaceAll("&amp;", "&");
-  assert.equal(text, examples.queries["local-edges"].text);
+  assert.deepEqual(lines, examples.queries["local-edges"].text.split(/(?<=\n)/));
 });
