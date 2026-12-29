@@ -567,7 +567,7 @@ async fn a_dropped_preparation_gives_its_worker_place_back()
         }
     });
     let end = tokio::time::Instant::now() + HELD_MAX;
-    let read = Box::pin(server.read_engine_inventory(&resolved, &engines, &inventory, end));
+    let read = Box::pin(server.read_engine_inventory(&resolved, &engines, &inventory, None, end));
     // The question ends here: the read that lost the race is dropped.
     tokio::select! {
         ended = PREPARATION_STARTED.scope(started, read) => {
@@ -843,7 +843,7 @@ async fn the_names_in_a_declaration_give_the_references_of_the_whole_read()
             let seeds = InventorySeeds::Declarations(seeds);
             let inventory = InventorySelection { seeds, facts };
             let end = tokio::time::Instant::now() + SPELLED_READ_MAX;
-            Box::pin(server.read_engine_inventory(&resolved, &engines, &inventory, end)).await
+            Box::pin(server.read_engine_inventory(&resolved, &engines, &inventory, None, end)).await
         };
         let whole = read(&declared, ReferenceSites::Uses).await?;
         for (from, to) in expected {
@@ -1198,7 +1198,7 @@ async fn the_declarations_that_can_reach_a_type_give_the_edges_of_the_whole_read
             },
         };
         let end = tokio::time::Instant::now() + SPELLED_READ_MAX;
-        let whole = server.read_engine_inventory(&resolved, &engines, &inventory, end);
+        let whole = server.read_engine_inventory(&resolved, &engines, &inventory, None, end);
         let whole = Box::pin(whole).await?;
         for (from, to, kind) in expected {
             let named = |edge: &rift_protocol::index::StoredEdge| {
@@ -1262,6 +1262,79 @@ async fn a_second_question_about_a_type_asks_no_language_server_again()
         assert_eq!(asked[0], asked[1], "{language}");
         server.engine_pool().await.shutdown().await;
     }
+    Ok(())
+}
+
+/// A question that ends before the language server has answered about each file leaves what it
+/// learned to the next one, which asks about the other file alone and finds the same edges as
+/// a question with enough time.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_question_goes_on_where_the_one_before_was_cut_off()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let [base, main] = TYPED_TYPESCRIPT;
+    let last = "import { Shape } from './base';\nexport function last(): Shape {}\n";
+    let files = [base, main, ("z.ts", last)];
+    let mut answers = Vec::new();
+    for is_cut_off in [false, true] {
+        let (directory, beside) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let root = directory.path().canonicalize()?;
+        let server = spelled_workspace((&root, beside.path()), "typescript", &files).await?;
+        let published = Arc::clone(&server.published.read().await.current);
+        let shape = crate::server::declared_fqdn(&published.reads, "Shape")?;
+        let resolved = ResolvedWorkspace::current(published, std::time::Duration::ZERO);
+        let at = (&shape, TraversalDirection::In);
+        let begun = &resolved.published.engine_inventory.begun;
+        let start = tokio::time::Instant::now();
+        let refused = beside.path().join("requests.refused");
+        if is_cut_off {
+            std::fs::write(&refused, "z.ts")?;
+            while begun.files() < files.len() - 1 {
+                assert!(
+                    start.elapsed() < SPELLED_READ_MAX,
+                    "{} files",
+                    begun.files()
+                );
+                let end = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+                // The question ends without an answer about the last file.
+                let _ = Box::pin(server.inventory_of_types(&resolved, at, end)).await;
+            }
+            assert_eq!(begun.files(), files.len() - 1);
+            std::fs::write(&refused, "no such file")?;
+            // The refusal says that the same question goes on, once the text index is written.
+            let output = crate::output::OutputPolicy::All;
+            server.read_map("rift://map", output).await?;
+            let budget = start.elapsed();
+            let late = RequestDeadline {
+                at: start + budget,
+                budget,
+            };
+            let error = server.edges_failure(late, None).await;
+            assert!(error.detail().contains("goes on from there"), "{error}");
+        }
+        let asked = Arc::new(AtomicUsize::new(0));
+        let end = tokio::time::Instant::now() + SPELLED_READ_MAX;
+        let read = Box::pin(server.inventory_of_types(&resolved, at, end));
+        let read = FILES_ASKED.scope(Arc::clone(&asked), read).await?;
+        let mut edges: Vec<_> = read
+            .edge_facts
+            .iter()
+            .map(|edge| format!("{} {:?} {}", edge.from, edge.kinds, edge.to))
+            .collect();
+        edges.sort();
+        assert!(
+            edges.iter().any(|edge| edge.contains("#last ")),
+            "{edges:?}"
+        );
+        answers.push((edges, asked.load(Ordering::Relaxed)));
+        assert_eq!(begun.files(), 0, "the whole answer is remembered");
+        server.engine_pool().await.shutdown().await;
+    }
+    let (whole, resumed) = (&answers[0], &answers[1]);
+    assert_eq!(resumed.0, whole.0);
+    assert_eq!((whole.1, resumed.1), (files.len(), 1));
     Ok(())
 }
 

@@ -37,6 +37,8 @@ pub(in crate::server::candidates) mod joined;
 pub(in crate::server::candidates) mod targets;
 pub(super) use flows::{AcquiredFlows, FlowAcquisition};
 pub(crate) use inventory::EngineInventoryCache;
+#[cfg(test)]
+pub(super) use inventory::FILES_ASKED;
 use inventory::InventoryRead;
 use rift_protocol::symbol_read::SymbolUnavailableReason;
 
@@ -789,11 +791,18 @@ impl RiftMcp {
         if self.index_status().await.indexing {
             return self.readiness_error(deadline).await;
         }
+        let published = Arc::clone(&self.published.read().await.current);
+        let start = deadline.at().checked_sub(deadline.budget());
+        let kept = if start.is_some_and(|start| published.engine_inventory.goes_on_since(start)) {
+            "; what the language server has answered is kept, so the same request goes on from there"
+        } else {
+            ""
+        };
         let unfinished = |operation: &str, read: &str| {
             errors::server::read_unavailable()
                 .operation(operation)
                 .detail(format!(
-                    "{read} did not finish within {}ms",
+                    "{read} did not finish within {}ms{kept}",
                     deadline.waited().as_millis()
                 ))
                 .error()

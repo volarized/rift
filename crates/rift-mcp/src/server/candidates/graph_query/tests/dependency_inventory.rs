@@ -652,6 +652,60 @@ async fn installed_files_are_analyzed_again_only_after_a_change() -> TestResult 
     Ok(())
 }
 
+/// A question whose answer is not remembered as a whole, because it names installed
+/// declarations, leaves what the language server said for the next one.
+#[tokio::test]
+async fn a_language_server_is_asked_again_only_after_an_installed_file_changed() -> TestResult {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::super::edges::FILES_ASKED;
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    installed_python_workspace(&root)?;
+    let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+    let ask = async |text: &str| {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let answer = Box::pin(query(&server, text.to_owned()));
+        let result = FILES_ASKED.scope(Arc::clone(&asked), answer).await?;
+        let answer = serde_json::to_value(&result.answer)?;
+        TestResult::Ok((answer, asked.load(Ordering::Relaxed)))
+    };
+    let site = if cfg!(windows) {
+        ".venv/Lib/site-packages"
+    } else {
+        ".venv/lib/python3.12/site-packages"
+    };
+    let core = root.join(site).join("greeting/core.py");
+    let base = "rift://symbol/python/greeting/core#Base";
+    // The second question is about a type of the project, so its answer leaves out the edge
+    // that leads to the installed file.
+    for (text, names_base) in [
+        ("SELECT DISTINCT ?target { ?source :extends ?target }", true),
+        (
+            "SELECT ?source { ?source :extends <rift://symbol/python/app#Child> }",
+            false,
+        ),
+    ] {
+        let (first, asked) = ask(text).await?;
+        assert_eq!(first.to_string().contains(base), names_base, "{first}");
+        assert!(asked > 0, "{text}");
+        assert_eq!(
+            ask(text).await?,
+            (first.clone(), 0),
+            "nothing changed: {text}"
+        );
+
+        let source = std::fs::read_to_string(&core)?;
+        std::fs::write(&core, format!("{source}\n\ndef added():\n    pass\n"))?;
+        let (last, asked) = ask(text).await?;
+        assert_eq!(last, first);
+        assert!(asked > 0, "an installed file changed: {text}");
+    }
+    server.engine_pool().await.shutdown().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_package_source_over_the_file_bound_is_reported_by_its_publication() -> TestResult {
     let directory = tempfile::tempdir()?;

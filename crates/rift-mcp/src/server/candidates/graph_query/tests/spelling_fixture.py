@@ -1,6 +1,7 @@
 """A language server that knows each name by its spelling, for tests that compare reads.
 
-Arguments: the project folder, and a file that gets the method of every request.
+Arguments: the project folder, and a file that gets the method of every request. The requests
+about a file whose address ends as `<that file>.refused` says are refused as too early.
 """
 import json
 import re
@@ -101,6 +102,12 @@ def hierarchy_item(name):
             'selectionRange': place['range']}
 
 
+def is_refused(params):
+    refused = Path(sys.argv[2] + '.refused')
+    address = (params or {}).get('textDocument', {}).get('uri', '')
+    return refused.exists() and address.endswith(refused.read_text())
+
+
 def send(message):
     payload = json.dumps({'jsonrpc': '2.0', **message}).encode()
     sys.stdout.buffer.write(f'Content-Length: {len(payload)}\r\n\r\n'.encode() + payload)
@@ -123,6 +130,10 @@ while True:
         continue
     with open(sys.argv[2], 'a') as requests:
         requests.write(f'{method}\n')
+    if is_refused(message.get('params')):
+        refusal = {'code': -32801, 'message': 'content modified'}
+        send({'id': message['id'], 'error': refusal})
+        continue
     result = None
     if method == 'initialize':
         result = {'capabilities': {'positionEncoding': 'utf-16', 'textDocumentSync': 1,

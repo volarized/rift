@@ -7,6 +7,7 @@ use rift_server::EngineInventorySelection;
 use tokio::time::Instant;
 
 use super::InventoryRead;
+use super::begun::BegunReads;
 use crate::server::candidates::graph_query::installed::InstalledRefusals;
 
 /// Most inventory records the cache retains across selections, each answer charged one more.
@@ -49,6 +50,8 @@ pub(crate) struct EngineInventoryCache {
     pub(super) entries: tokio::sync::Mutex<InventoryEntries>,
     /// The edges to single types. No read holds the lock while it asks.
     pub(super) incoming: tokio::sync::Mutex<InventoryEntries>,
+    /// What the reads learned that no question has read to their end.
+    pub(super) begun: BegunReads,
     /// Packages whose refused installed sources this publication has logged.
     pub(in crate::server::candidates::graph_query) refusals: Arc<InstalledRefusals>,
 }
@@ -60,8 +63,15 @@ impl EngineInventoryCache {
         Self {
             entries: tokio::sync::Mutex::default(),
             incoming: tokio::sync::Mutex::default(),
+            begun: BegunReads::default(),
             refusals: Arc::clone(&self.refusals),
         }
+    }
+
+    /// Whether a read that began at `start` or later left answers that the same question goes
+    /// on from.
+    pub(in crate::server::candidates::graph_query) fn goes_on_since(&self, start: Instant) -> bool {
+        self.begun.has_grown_since(start)
     }
 }
 
@@ -71,6 +81,7 @@ impl EngineInventoryCache {
     pub(crate) async fn clear(&self) {
         self.entries.lock().await.reads.clear();
         self.incoming.lock().await.reads.clear();
+        self.begun.clear();
     }
 }
 
@@ -101,17 +112,22 @@ impl InventoryEntries {
             .map(|held| Arc::clone(&held.read))
     }
 
+    /// Keeps `read` for the next question about `key`, and tells whether it stays as long as
+    /// the publication does.
     pub(super) fn remember(
         &mut self,
         key: impl Into<InventoryKey>,
         read: Arc<InventoryRead>,
         end: Instant,
-    ) {
+    ) -> bool {
         let key = key.into();
         // Installed bytes and engine positions belong to this request's capture.
         // Reread external targets on the next request rather than retain unverified files.
-        if !read.installed.is_empty() || !read.named_package_symbols.is_empty() {
-            return;
+        if read.leaves_project
+            || !read.installed.is_empty()
+            || !read.named_package_symbols.is_empty()
+        {
+            return false;
         }
         // Let the next read observe engine progress before this request's deadline.
         if read
@@ -119,11 +135,11 @@ impl InventoryEntries {
             .iter()
             .any(|warning| matches!(warning, ReadWarning::EngineAnalysisUnavailable { .. }))
         {
-            return;
+            return false;
         }
         let charged = read.records.saturating_add(1);
         if charged > RETAINED_RECORDS_MAX {
-            return;
+            return false;
         }
         self.reads.retain(|held| held.key != key);
         while !self.reads.is_empty()
@@ -147,6 +163,7 @@ impl InventoryEntries {
             read,
             expires: provisional.then_some(end),
         });
+        !provisional
     }
 }
 
