@@ -56,6 +56,9 @@ impl RiftProxy {
                 .ok_or_else(|| source_error("source project or profile is not served"))?,
             None => self,
         };
+        if let Some(project) = &selected.project {
+            project.accept_root().map_err(source_error)?;
+        }
         let Some(worktree) = address
             .selector("worktree")
             .filter(|value| *value != "local")
@@ -66,6 +69,18 @@ impl RiftProxy {
             let Some(root) = backend.source_root() else {
                 return false;
             };
+            let start = backend
+                .call_root()
+                .filter(|root| root.is_dir())
+                .or_else(|| {
+                    (!backend.root.is_dir())
+                        .then(|| backend.repository.as_ref()?.start().ok())
+                        .flatten()
+                });
+            let root = start
+                .as_deref()
+                .and_then(std::path::Path::to_str)
+                .unwrap_or(root);
             root == worktree
                 || (!std::path::Path::new(worktree).is_absolute()
                     && crate::context::worktree_folder(std::path::Path::new(root), worktree)
@@ -99,21 +114,54 @@ impl RiftProxy {
         mut request: ReadResourceRequestParams,
         address: SourceAddress,
     ) -> Result<ReadResourceResponse, ErrorData> {
-        let backend = self.source_backend(&address)?;
+        let proxy = self.clone();
+        let selected = address.clone();
+        let key = tokio::task::spawn_blocking(move || {
+            let backend = proxy.source_backend(&selected)?;
+            Ok::<_, ErrorData>(proxy.backends.iter().find_map(|(key, registered)| {
+                std::ptr::eq(registered, backend).then(|| key.clone())
+            }))
+        })
+        .await
+        .map_err(source_error)??;
+        let backend = match key {
+            Some(key) => self
+                .backends
+                .get(&key)
+                .ok_or_else(|| source_error("source project is not served"))?,
+            None => self,
+        };
         request.uri = source_address(&address, None)?.to_string();
+        let mut forwarded = ClientRequest::ReadResourceRequest(ReadResourceRequest::new(request));
+        if !backend.root.is_dir()
+            && let Some(worktree) = address.selector("worktree").filter(|name| *name != "local")
+        {
+            use rift_protocol::context::{ReadContext, Worktree};
+            let worktree = match worktree {
+                "." => Worktree::Main,
+                path if std::path::Path::new(path).is_absolute() => Worktree::Path(path.to_owned()),
+                name => Worktree::Name(name.to_owned()),
+            };
+            let context = ReadContext::default().with_worktree(worktree);
+            let start = backend
+                .context_start(&context)
+                .await
+                .map_err(source_error)?;
+            let (route, _) = super::context_route(&start, context)
+                .await
+                .map_err(source_error)?;
+            forwarded.extensions_mut().insert(route);
+        }
         let response = backend
-            .forward(
-                ClientRequest::ReadResourceRequest(ReadResourceRequest::new(request)),
-                |result| match result {
-                    ServerResult::ReadResourceResult(result) => {
-                        Some(ReadResourceResponse::Complete(result))
-                    }
-                    ServerResult::InputRequiredResult(result) => {
-                        Some(ReadResourceResponse::InputRequired(result))
-                    }
-                    _ => None,
-                },
-            )
+            .forward(forwarded, |result| match result {
+                ServerResult::ReadResourceResult(result) => {
+                    Some(ReadResourceResponse::Complete(result))
+                }
+                ServerResult::InputRequiredResult(result) => {
+                    Some(ReadResourceResponse::InputRequired(result))
+                }
+                _ => None,
+            })
             .await?;
         let ReadResourceResponse::Complete(mut result) = response else {
             return Ok(response);

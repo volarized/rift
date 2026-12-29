@@ -303,10 +303,16 @@ impl WorkspaceContentCache {
     /// Returns a history error if repository discovery fails.
     pub fn repository_database_path(root: &Path) -> Result<Option<PathBuf>, RiftError> {
         match rift_history::Repository::open(root) {
-            Ok(repository) => Ok(Some(RepositoryContent::path(repository.common_directory()))),
+            Ok(repository) => Ok(Some(Self::index_path_in(&repository))),
             Err(error) if error.slug() == errors::history::unversioned::SLUG => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// The shared index path when the caller already located the repository.
+    #[must_use]
+    pub fn index_path_in(repository: &rift_history::Repository) -> PathBuf {
+        RepositoryContent::path(repository.common_directory())
     }
 
     /// Compacts the saved provider facts and generations of the repository containing `root`.

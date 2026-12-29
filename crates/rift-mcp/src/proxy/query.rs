@@ -231,7 +231,7 @@ impl RiftProxy {
             && !query.reads_release_alone()
             && let Some(context) = &parameters.context
         {
-            super::one_checkout(self.context_start(context)?).await?;
+            super::one_checkout(self.context_start(context).await?).await?;
         }
         let mut response = self.query_plan(request, query, limits, deadline).await?;
         if let Ok(CallToolResponse::Complete(result)) = &mut response {
@@ -329,7 +329,7 @@ impl RiftProxy {
             if own.package().is_some() && reads_packages_alone(service, own) {
                 continue;
             }
-            super::one_checkout(self.context_start(own)?).await?;
+            super::one_checkout(self.context_start(own).await?).await?;
         }
         Ok(())
     }
@@ -364,7 +364,7 @@ impl RiftProxy {
                 continue;
             }
             // One checkout has two spellings, its Git name and its folder.
-            let start = self.context_start(context)?;
+            let start = self.context_start(context).await?;
             let called = context.clone().without_project();
             let called = super::context_route(&start, called).await?;
             let served = super::context_route(&start, own.clone().without_project()).await?;
@@ -527,7 +527,7 @@ impl RiftProxy {
             }
             _ => rift_protocol::context::ReadContext::default(),
         };
-        let root = self.context_start(&context)?;
+        let root = self.context_start(&context).await?;
         let project = context.project().map(str::to_owned);
         let context = context.without_project();
         self.query_routes

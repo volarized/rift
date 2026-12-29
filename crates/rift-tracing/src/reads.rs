@@ -28,6 +28,7 @@ const SELECT_RECORDS: &str = "SELECT id, recorded_at, level, target, component, 
 /// Opens read connections to one metrics database file.
 #[derive(Clone, Debug)]
 pub struct LogReader {
+    lease: Option<Arc<std::fs::File>>,
     path: Arc<Path>,
 }
 
@@ -38,7 +39,15 @@ impl LogReader {
     pub fn new(path: &Path) -> Self {
         Self {
             path: Arc::from(path),
+            lease: None,
         }
+    }
+
+    /// Keep a linked checkout's store leased while this reader or a connection exists.
+    #[must_use]
+    pub fn with_lease(mut self, lease: Option<Arc<std::fs::File>>) -> Self {
+        self.lease = lease;
+        self
     }
 
     /// The metrics database file this reader opens.
@@ -88,6 +97,7 @@ impl LogReader {
             connection,
             path: Arc::clone(&self.path),
             holds_records,
+            _lease: self.lease.clone(),
         })
     }
 }
@@ -98,6 +108,7 @@ pub struct LogReads {
     connection: Connection,
     path: Arc<Path>,
     holds_records: bool,
+    _lease: Option<Arc<std::fs::File>>,
 }
 
 /// Which end of the store one page reads from.

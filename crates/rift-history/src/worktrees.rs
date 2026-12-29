@@ -133,33 +133,18 @@ impl Repository {
     /// # Errors
     /// Returns a storage refusal when the worktrees cannot be listed.
     pub fn worktrees(&self) -> Result<Vec<GitWorktree>, RiftError> {
-        let mut worktrees = Vec::new();
-        if let Some(root) = self.main_worktree_root() {
-            worktrees.push(checkout(self.inner.main_repo(), None, root));
-        }
-        let linked = self
-            .inner
-            .worktrees()
-            .map_err(|error| storage("list worktrees", &error))?;
-        let mut named = Vec::new();
-        for proxy in linked {
-            let name = proxy
-                .id()
-                .map_err(|error| storage("read a worktree's name", &error))?
-                .to_str_lossy()
-                .into_owned();
-            let created = created(proxy.git_dir());
-            let Some(root) = live_root(&proxy) else {
-                continue;
-            };
-            let repository = proxy.into_repo_with_possibly_inaccessible_worktree();
-            let mut worktree = checkout(repository, Some(name), root);
-            worktree.created = created;
-            named.push(worktree);
-        }
-        named.sort_by(|left, right| left.name.cmp(&right.name));
-        worktrees.extend(named);
-        Ok(worktrees)
+        listed_worktrees(&self.inner)
+    }
+
+    /// Lists the live checkouts through their shared Git directory, even when the
+    /// checkout a connection started in has been removed.
+    ///
+    /// # Errors
+    /// Returns a storage refusal when the repository or its worktrees cannot be read.
+    pub fn worktrees_at(common_directory: &Path) -> Result<Vec<GitWorktree>, RiftError> {
+        let repository =
+            gix::open(common_directory).map_err(|error| storage("open the repository", &error))?;
+        listed_worktrees(&repository)
     }
 
     /// The index file of this checkout: what `git add` wrote, the staged files.
@@ -204,6 +189,36 @@ impl Repository {
             revision,
         })
     }
+}
+
+/// The live checkouts listed through their shared repository.
+fn listed_worktrees(repository: &gix::Repository) -> Result<Vec<GitWorktree>, RiftError> {
+    let mut worktrees = Vec::new();
+    if let Some(root) = main_worktree_root(repository) {
+        worktrees.push(checkout(repository.main_repo(), None, root));
+    }
+    let linked = repository
+        .worktrees()
+        .map_err(|error| storage("list worktrees", &error))?;
+    let mut named = Vec::new();
+    for proxy in linked {
+        let name = proxy
+            .id()
+            .map_err(|error| storage("read a worktree's name", &error))?
+            .to_str_lossy()
+            .into_owned();
+        let created = created(proxy.git_dir());
+        let Some(root) = live_root(&proxy) else {
+            continue;
+        };
+        let repository = proxy.into_repo_with_possibly_inaccessible_worktree();
+        let mut worktree = checkout(repository, Some(name), root);
+        worktree.created = created;
+        named.push(worktree);
+    }
+    named.sort_by(|left, right| left.name.cmp(&right.name));
+    worktrees.extend(named);
+    Ok(worktrees)
 }
 
 /// Whether the `.git` file in `root` names `administrative`, the entry this repository keeps

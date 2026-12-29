@@ -428,6 +428,120 @@ async fn a_source_from_an_answer_reads_back_in_the_worktree_it_names() -> TestRe
     workspace.stop().await
 }
 
+/// Adds a worktree of `main` at HEAD, and gives its folder and the name Git stores for it.
+fn add_named_worktree(main: &std::path::Path, name: &str) -> TestResult<(PathBuf, String)> {
+    let folder = main.join(".claude/worktrees").join(name);
+    git(
+        main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            folder.to_str().ok_or("worktree path")?,
+            "HEAD",
+        ],
+    );
+    let folder = folder.canonicalize()?;
+    let name = rift_history::Repository::open(&folder)?
+        .worktrees()?
+        .into_iter()
+        .find(|worktree| worktree.root() == folder)
+        .and_then(|worktree| worktree.name().map(str::to_owned))
+        .ok_or("stored worktree name")?;
+    Ok((folder, name))
+}
+
+#[tokio::test]
+async fn worktree_names_round_trip_through_every_tool_escapes() -> TestResult {
+    round_trip(0, &["space name", "%", "%25", "&"]).await
+}
+
+#[tokio::test]
+async fn worktree_names_round_trip_through_every_tool_separators() -> TestResult {
+    round_trip(4, &["#", "?", "=", "+"]).await
+}
+
+#[tokio::test]
+async fn worktree_names_round_trip_through_every_tool_unicode() -> TestResult {
+    round_trip(8, &["ü", "u\u{308}", "日本"]).await
+}
+
+/// Printed addresses and contexts read back unchanged in every tool (#2004).
+async fn round_trip(first: usize, names: &[&str]) -> TestResult {
+    use rift_protocol::context::{ReadContext, Worktree};
+
+    let workspace = Workspace::serve().await?;
+    for (index, &name) in (first..).zip(names) {
+        // Windows forbids question marks in folder names, so Git cannot create that checkout.
+        if cfg!(windows) && name == "?" {
+            continue;
+        }
+        let (folder, name) = add_named_worktree(&workspace.main, &format!("tree-{index}-{name}"))?;
+        write_library(&folder, "tree_only")?;
+        let context = ReadContext::default()
+            .with_worktree(Worktree::Name(name.clone()))
+            .value();
+        let first = workspace
+            .call("symbols", json!({"symbol": SELECTED, "context": context}))
+            .await?;
+        let copied = structured(&first)?["context"]["value"]
+            .as_str()
+            .ok_or("printed context")?;
+        assert_eq!(copied, context);
+        let source = live_addresses(&first, true)?
+            .into_iter()
+            .next()
+            .ok_or("printed source")?;
+        assert_eq!(source.selector("worktree"), Some(name.as_str()));
+        let source = source.as_str();
+        let helper = "rift://symbol/rust/example_project#helper";
+        for (tool, arguments) in [
+            ("sources", json!({"source": source, "context": copied})),
+            (
+                "symbols",
+                json!({"symbol": SELECTED, "source": source, "context": copied}),
+            ),
+            (
+                "edges",
+                json!({"symbol": SELECTED, "source": source, "direction": "out", "context": copied}),
+            ),
+            (
+                "flows",
+                json!({"from": source, "to": helper, "context": copied}),
+            ),
+            (
+                "search",
+                json!({"query": format!("SELECT ?unit {{ ?element a :SyntaxElement; :of <{SELECTED}>; :range [ :unit ?unit ] }}"), "context": copied}),
+            ),
+            ("change", json!({"from": "worktree=.", "to": copied})),
+        ] {
+            let answer = workspace.call(tool, arguments).await?;
+            if tool == "sources" {
+                assert!(text(&answer).contains("helper();"), "{name}: {answer:?}");
+            }
+            for address in live_addresses(&answer, !matches!(tool, "edges" | "flows"))? {
+                let selected = address.selector("worktree").ok_or("source worktree")?;
+                let read_context = if selected == "." {
+                    "worktree=."
+                } else {
+                    copied
+                };
+                assert!(selected == "." || selected == name, "{tool}: {address}");
+                workspace
+                    .call(
+                        "sources",
+                        json!({
+                            "source": address.as_str(), "context": read_context,
+                        }),
+                    )
+                    .await?;
+            }
+        }
+    }
+    workspace.stop().await
+}
+
 /// A client in a linked worktree compares the main one with it, and each address of the answer
 /// reads back under the context of its own side.
 #[tokio::test]
@@ -573,4 +687,92 @@ fn every_tool_context_description_matches_tools_list_mock() {
     for name in ["symbols", "edges", "flows", "search"] {
         assert!(described.contains(&name), "{described:?}");
     }
+}
+
+/// A connection started in a removed checkout still reads the main checkout and commits
+/// through the same repository server (#2035).
+#[tokio::test]
+async fn a_removed_client_checkout_keeps_other_contexts_readable() -> TestResult {
+    let workspace = Workspace::serve().await?;
+    let lock = crate::election::read_serving(&workspace.main).ok_or("serving repository")?;
+    let upstream =
+        crate::proxy::connect_recorded_for_root(&lock, Duration::from_secs(30), &workspace.agent)
+            .await?;
+    let identity = crate::identity::product_identity(BuildCheckout::Unversioned).await?;
+    let (client, connection) =
+        crate::proxy::proxied_client(&workspace.agent, identity, upstream, vec![]).await?;
+    git(
+        &workspace.main,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            workspace.agent.to_str().ok_or("worktree path")?,
+        ],
+    );
+    for (context, expected) in [
+        ("worktree=.", "main_only"),
+        ("revision=main", "baseline_only"),
+    ] {
+        let request = json!({"query": NAMES, "context": context});
+        let answer = call_through(&client, "search", request).await?;
+        assert!(names(&answer)?.contains(&expected), "{answer:?}");
+    }
+    let resource = client
+        .read_resource(rmcp::model::ReadResourceRequestParams::new(
+            "rift://source?namespace=local&worktree=.&path=src/lib.rs",
+        ))
+        .await?;
+    assert!(
+        resource.contents.iter().any(|content| matches!(content,
+            rmcp::model::ResourceContents::TextResourceContents { text, .. }
+                if text.contains("main_only")
+        )),
+        "{resource:?}"
+    );
+    let request = rmcp::model::CallToolRequestParams::new("search")
+        .with_arguments(serde_json::from_value(json!({"query": NAMES}))?);
+    let refused = client.call_tool(request).await?;
+    assert_eq!(refused.is_error, Some(true));
+    assert!(text(&refused).contains("agent-a"), "{refused:?}");
+    client.cancel().await?;
+    connection.await??;
+    workspace.stop().await
+}
+
+/// Missing saved projects do not prevent initialization or reads of the primary project
+/// on the same connection (#2033).
+#[tokio::test]
+async fn a_proxy_starts_and_reads_beside_a_missing_registered_folder() -> TestResult {
+    let workspace = Workspace::serve().await?;
+    fs::write(
+        workspace.main.join("rift.toml"),
+        "[dependencies]\nresolution = 'static'\n[global]\nenabled = false\n[projects]\nweb = '../web'\n",
+    )?;
+    let lock = crate::election::read_serving(&workspace.main).ok_or("serving repository")?;
+    let upstream =
+        crate::proxy::connect_recorded_for_root(&lock, Duration::from_secs(30), &workspace.main)
+            .await?;
+    let identity = crate::identity::product_identity(BuildCheckout::Unversioned).await?;
+    let (client, connection) =
+        crate::proxy::proxied_client(&workspace.main, identity, upstream, vec![]).await?;
+    let answer = call_through(
+        &client,
+        "search",
+        json!({"query": NAMES, "context": "worktree=."}),
+    )
+    .await?;
+    assert!(names(&answer)?.contains(&"main_only"), "{answer:?}");
+    let request = rmcp::model::CallToolRequestParams::new("search").with_arguments(
+        serde_json::from_value(json!({"query": NAMES, "context": "project=web"}))?,
+    );
+    let refused = client.call_tool(request).await?;
+    assert_eq!(refused.is_error, Some(true));
+    let text = text(&refused);
+    for detail in ["web", "../web", "rift.toml", "restore the folder"] {
+        assert!(text.contains(detail), "{text}");
+    }
+    client.cancel().await?;
+    connection.await??;
+    workspace.stop().await
 }

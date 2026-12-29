@@ -25,6 +25,14 @@ const WORKING_TREE_ROWS_MAX: usize = 512;
 /// Most path bytes the files of [`Repository::working_tree_rows`] have together.
 const WORKING_TREE_PATH_BYTES_MAX: usize = 64 * 1024;
 
+const OBJECT_FORMAT_OPERATION: &str = "index.object_format";
+
+/// Most repositories in an unread object format one process writes to its log.
+const OBJECT_FORMATS_LOGGED_MAX: usize = 256;
+
+static OBJECT_FORMATS_UNREAD: rift_tracing::Mentions =
+    rift_tracing::Mentions::new(OBJECT_FORMAT_OPERATION, OBJECT_FORMATS_LOGGED_MAX);
+
 /// The files where a working tree differs from its `HEAD` commit, each with its stat record,
 /// or `None` where no file is. Paths are relative to the working tree's root.
 pub type WorkingTreeRows = BTreeMap<String, Option<FileStat>>;
@@ -127,7 +135,8 @@ impl Repository {
     /// # Errors
     ///
     /// Returns [`RiftError`] when no repository versions `root`, or when
-    /// the filesystem cannot be read while discovering one.
+    /// the filesystem cannot be read while discovering one. A repository in an
+    /// object format this build does not read, such as SHA-256, versions nothing.
     pub fn open(root: &Path) -> Result<Self, RiftError> {
         let root = std::fs::canonicalize(root).map_err(|error| {
             errors::history::storage()
@@ -144,7 +153,24 @@ impl Repository {
                 )
                 .error()
         };
-        let mut inner = gix::discover(&root).map_err(|_| unversioned())?;
+        let mut inner = gix::discover(&root).map_err(|error| {
+            use gix::discover::upwards::Error;
+            match error.downcast_any_ref::<Error>() {
+                Some(
+                    Error::NoGitRepository { .. }
+                    | Error::NoGitRepositoryWithinCeiling { .. }
+                    | Error::NoGitRepositoryWithinFs { .. },
+                ) => unversioned(),
+                _ if names_unread_object_format(&error) => {
+                    log_unread_object_format(&root, &error);
+                    unversioned()
+                }
+                _ => errors::history::storage()
+                    .operation("discover repository")
+                    .detail(format!("{error:#}"))
+                    .error(),
+            }
+        })?;
         let unreadable = |error: gix::Error| {
             errors::history::storage()
                 .operation("configure index reads")
@@ -624,6 +650,31 @@ impl Repository {
             }
             is_second
         });
+    }
+}
+
+/// Whether `error` says that this build does not read the object format of a repository.
+///
+/// The library marks a later repository version as unsupported too, which Git refuses as
+/// well, so the configuration key decides.
+fn names_unread_object_format(error: &gix::Error) -> bool {
+    use gix::config::tree::{Extensions, Key as _};
+
+    let object_format: gix::error::MetadataValue = Extensions::OBJECT_FORMAT.logical_name().into();
+    error.is_unsupported() && error.metadata_merged().get("key") == Some(&object_format)
+}
+
+/// Names in the log, once, the folder `root` whose repository is not read.
+fn log_unread_object_format(root: &Path, error: &gix::Error) {
+    let root = root.display();
+    if OBJECT_FORMATS_UNREAD.first(&root.to_string()) {
+        rift_tracing::warn!(
+            component = "index",
+            operation = OBJECT_FORMAT_OPERATION,
+            root = %root,
+            reason = format!("{error:#}"),
+            "the repository's object format is not supported: its folder is served without Git"
+        );
     }
 }
 
@@ -1328,6 +1379,31 @@ mod tests {
                 .context()
                 .any(|(key, value)| key == "operation" && value == "compare commit trees")
         );
+    }
+
+    /// A folder whose repository uses an object format this build does not read counts as
+    /// unversioned, and the log names it once. A repository Git itself refuses stays an error.
+    #[test]
+    fn a_repository_in_an_unread_object_format_leaves_its_folder_unversioned() {
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+            .capture("warn")
+            .install()
+            .expect("capture records");
+        let directory = tempfile::tempdir().expect("temp dir");
+        git(directory.path(), &["init", "-q", "--object-format=sha256"]);
+        for _ in 0..2 {
+            let error = Repository::open(directory.path()).expect_err("no SHA-256 reads");
+            assert_eq!(error.slug(), errors::history::unversioned::SLUG, "{error}");
+        }
+        let records = drain.queued_records();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].operation(), OBJECT_FORMAT_OPERATION);
+        assert_eq!(records[0].level(), "warn");
+
+        let version = ["config", "core.repositoryFormatVersion", "2"];
+        git(directory.path(), &version);
+        let error = Repository::open(directory.path()).expect_err("no such repository version");
+        assert_eq!(error.slug(), errors::history::storage::SLUG, "{error}");
     }
 
     #[test]

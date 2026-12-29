@@ -25,7 +25,7 @@ check the [main documentation](/docs).
         memory -- "publish units<br/>Toasty over SQLite" --> index
       end
       server -- "compositions" --> providers
-      server -- "log records<br/>rusqlite" --> metrics[".rift/metrics<br/>server logs"]:::store
+      server -- "log records<br/>rusqlite" --> metrics["metrics database<br/>server logs"]:::store
   `}
 />
 
@@ -596,10 +596,16 @@ A competing process is refused before opening that workspace's databases until t
 released. Once a pass every second finds a linked worktree idle past `[server] idle_timeout`, or
 the root folder of a workspace gone, the process stops that workspace and releases its lease.
 
-On Windows `git worktree remove` fails for a worktree the process serves. SQLite opens the
-worktree's metrics database without `FILE_SHARE_DELETE`, and Windows deletes no file that such a
-handle holds. The watcher's directory handle and the lease file share deletion and do not hold
-the worktree. Once the process released the worktree as idle, or stopped, Git removes it.
+On Windows, SQLite opens databases without `FILE_SHARE_DELETE`. The server keeps each linked
+worktree's metrics database under `.rift/linked-logs` in the common Git directory so that Git can
+remove the checkout and its private Git directory while the server runs. `rift server logs` uses
+the same location. The watcher and workspace lease share deletion.
+
+Each linked worktree store on Windows uses Git's administrative name, a random checkout key from `rift-metrics-id`
+in the private Git directory, the project path encoded in lowercase hexadecimal, and the owner
+folder. Git removes the key with the checkout. At startup the server checks up to 512 entries
+for obsolete stores. It takes an exclusive lock before cleanup so that a reader or writer
+can finish using its store.
 
 A process stop keeps the size and page readings of each workspace's index and metrics databases
 until its final export, so the export reports each database as its close left it. A workspace
@@ -771,7 +777,7 @@ workspace:
 | File | Holds | Crate | Thread |
 | --- | --- | --- | --- |
 | `.rift/index` | lexical, trigram, and documentation tables | `rift-index` | `rift-db-index` |
-| `.rift/metrics` | `log_records` | `rift-tracing` | `rift-db-metrics` |
+| `.rift/metrics` (under `.rift/linked-logs` for linked worktrees on Windows) | `log_records` | `rift-tracing` | `rift-db-metrics` |
 
 In a Git repository, `.rift/index` sits in the common Git directory and serves every worktree. Its
 `repo_*` tables hold search rows in generations, beside the syntax facts and the
@@ -789,7 +795,7 @@ An elected server opens the metrics database first, then the index database, so 
 database's open lands as a record.
 
 When SQLite reports the metrics file as corrupt or not a database, the writer closes the
-failed connection and moves the file to `.rift/metrics.damaged`. Its `-wal` and `-shm` files
+failed connection and moves the file to `metrics.damaged` in the same folder. Its `-wal` and `-shm` files
 move beside it, replacing the previous copy. The writer creates a new database and records
 one warning with the original path, the kept path in `saved_path`, and the source error.
 
@@ -819,7 +825,7 @@ A process that meets the lock waits for it up to [`[search]`](/docs/developer/co
 <VersionBadge version="v0.0.62" />
 
 `LogStore::open` in `rift-tracing` spawns `rift-db-metrics`, which opens the one write connection
-to `.rift/metrics` and keeps it for its life. One thread owns the only write connection, so
+to the metrics database and keeps it for its life. One thread owns the only write connection, so
 writers in the process never compete for the file, and the metrics database has no write turn
 and no lock file.
 
@@ -1062,7 +1068,7 @@ the request.
 
 ## Server logs
 
-The server records diagnostics in the metrics database at `.rift/metrics`. `rift server logs`
+The server records diagnostics in the workspace metrics database. `rift server logs`
 prints them in the order the store writes them, with or without a running server. Each timestamp
 records when its event or span close was emitted. A record can reach the store after one with a
 later timestamp.
@@ -1327,7 +1333,7 @@ wal_checkpoint(NOOP)`, or `PRAGMA wal_checkpoint(TRUNCATE)` records that text as
 `db.operation.name`, the open's checkpoint among them, and each connection the worker closes at
 its stop records `close`. A
 transaction records `sqlite.transaction.duration` by `sqlite.transaction.result`,
-`commit` or `rollback`, and `sqlite.transaction.statement.count`. Each append to `.rift/metrics`
+`commit` or `rollback`, and `sqlite.transaction.statement.count`. Each append to the metrics database
 records `sqlite.queue.wait.duration`, `sqlite.write_lock.wait.duration`,
 `sqlite.transaction.duration`, `sqlite.commit.duration`, and
 `sqlite.transaction.statement.count` under `db.namespace` `metrics`, and its inserts and its trim
@@ -1420,7 +1426,7 @@ installed the subscriber: `tokio.runtime.worker.count`, `tokio.runtime.task.coun
 export interval while the global queue grows names a blocked runtime worker.
 
 The owners of a quantity read it the same way. Each open `.rift/index` and
-`.rift/metrics` database reports `sqlite.file.size` for the database file and its write-ahead
+metrics database reports `sqlite.file.size` for the database file and its write-ahead
 log, from file metadata, as the history store's filler does under `db.namespace` `history` while
 it holds the fill lock, `sqlite.queue.length`, the commands waiting for its worker, and
 `sqlite.page.count` by `sqlite.page.state`, `used` or `free`, from the page and freelist counts in

@@ -1,6 +1,6 @@
 //! Named project roots accepted once for one proxy connection.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use rift_error::{ErrorContext, RiftError, errors};
@@ -31,6 +31,7 @@ pub(super) struct Registrations {
     roots: BTreeMap<String, Registered>,
     /// Each registered project's folder as its registration writes it.
     written: BTreeMap<String, String>,
+    saved: BTreeSet<String>,
     primary: Option<PathBuf>,
     refused: BTreeMap<String, RiftError>,
 }
@@ -47,15 +48,22 @@ impl Registrations {
         let mut roots = BTreeMap::new();
         let mut written = BTreeMap::new();
         let mut names = BTreeMap::new();
+        let mut saved_names = BTreeSet::new();
         for (name, path) in merged.0 {
             let saved_path = saved.get(&name);
-            let resolved = resolve_beside(root, &primary, (&name, &path), home)?;
+            let resolved = registration_root(root, &name, &path, home)?;
+            if resolved == primary {
+                return Err(invalid(&name, "registration names the primary root"));
+            }
             if saved_path != Some(&path) {
                 let replaced =
                     saved_path.and_then(|saved| resolve_path(root, &name, saved, home).ok());
                 if let Some(detail) = served_twice(&primary, &resolved, replaced.as_deref()) {
                     return Err(invalid(&name, detail));
                 }
+            }
+            if saved_path == Some(&path) {
+                saved_names.insert(name.clone());
             }
             written.insert(name.clone(), path);
             let path = resolved;
@@ -73,6 +81,7 @@ impl Registrations {
         Ok(Self {
             roots,
             written,
+            saved: saved_names,
             primary: Some(primary),
             refused: BTreeMap::new(),
         })
@@ -129,6 +138,9 @@ impl Registrations {
             },
         ) in &self.roots
         {
+            if !project_root.is_dir() {
+                continue;
+            }
             let origin = rift_server::ProjectOrigin {
                 workspace: root,
                 written: self.written.get(project).map_or("", String::as_str),
@@ -192,12 +204,16 @@ impl Registrations {
             .map(|registered| registered.root.as_path())
     }
 
-    /// How this workspace names the registered project `name`'s files; `None` for a profile.
+    /// How this workspace names the registered project of `name`, including its profiles;
+    /// `None` for a profile of the primary project.
     pub(super) fn naming(&self, name: &str) -> Option<ProjectNaming> {
+        let project = self.roots.get(name)?.scope.project()?;
         Some(ProjectNaming {
+            name: project.to_owned(),
+            saved: self.saved.contains(project),
             workspace: self.primary.clone()?,
-            written: self.written.get(name)?.clone(),
-            root: self.roots.get(name)?.root.clone(),
+            written: self.written.get(project)?.clone(),
+            root: self.roots.get(project)?.root.clone(),
         })
     }
 
@@ -308,12 +324,49 @@ fn scope_text(name: &str) -> String {
 /// as this workspace does.
 #[derive(Debug)]
 pub(super) struct ProjectNaming {
+    name: String,
+    saved: bool,
     workspace: PathBuf,
     written: String,
     root: PathBuf,
 }
 
 impl ProjectNaming {
+    /// Checks that the registered folder still exists before resolving a context or
+    /// connecting to its server. Restoring it makes the next request readable again.
+    ///
+    /// # Errors
+    /// Returns a configuration refusal naming the project and its folder when it cannot
+    /// be read as a directory.
+    pub(super) fn accept_root(&self) -> Result<(), RiftError> {
+        let reason = match std::fs::metadata(&self.root) {
+            Ok(metadata) if metadata.is_dir() => return Ok(()),
+            Ok(_) => "is not a folder".to_owned(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                "does not exist".to_owned()
+            }
+            Err(error) => format!("could not be read: {error}"),
+        };
+        let written = rift_core::visible(&self.written);
+        let root = rift_core::without_verbatim_prefix(&self.root)
+            .display()
+            .to_string();
+        let root = rift_core::visible(&root);
+        let registration = if self.saved {
+            "rift.toml [projects]".to_owned()
+        } else {
+            format!("rift mcp --project {}={written}", self.name)
+        };
+        invalid(
+            &self.name,
+            &format!(
+                "the project {} registered by {registration} points to the folder `{written}` ({root}), which {reason}; restore the folder, or search one available project with its own scope",
+                self.name,
+            ),
+        )
+        .fail()
+    }
+
     /// The project's current configuration refusal with its file named as the workspace sees
     /// it, when it has the registered `identity` the project's server refused with; `None`
     /// when the configuration is accepted or refused otherwise.
@@ -416,6 +469,64 @@ fn resolve_path(
     path: &str,
     home: Option<&Path>,
 ) -> Result<PathBuf, RiftError> {
+    let resolved = expanded_path(root, name, path, home)?;
+    let canonical = resolved.canonicalize().map_err(|error| {
+        let detail = if error.kind() == std::io::ErrorKind::NotFound {
+            format!("the folder `{path}` does not exist")
+        } else {
+            format!("the folder `{path}` could not be resolved: {error}")
+        };
+        invalid(name, &detail)
+    })?;
+    if !canonical.is_dir() {
+        return Err(invalid(name, &format!("`{path}` is not a folder")));
+    }
+    Ok(canonical)
+}
+
+/// Keeps an unavailable registration addressable so other projects can be served.
+/// Existing ancestors supply the canonical spelling of a folder not checked out yet.
+fn registration_root(
+    root: &Path,
+    name: &str,
+    path: &str,
+    home: Option<&Path>,
+) -> Result<PathBuf, RiftError> {
+    let expanded = expanded_path(root, name, path, home)?;
+    match expanded.canonicalize() {
+        Ok(canonical) => Ok(canonical),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            expanded
+                .ancestors()
+                .find_map(|ancestor| {
+                    let canonical = ancestor.canonicalize().ok()?;
+                    Some(canonical.join(expanded.strip_prefix(ancestor).ok()?))
+                })
+                .ok_or_else(|| {
+                    invalid(
+                        name,
+                        &format!("the folder `{path}` could not be resolved: {error}"),
+                    )
+                })
+        }
+        Err(error) => Err(invalid(
+            name,
+            &format!("the folder `{path}` could not be resolved: {error}"),
+        )),
+    }
+}
+
+fn expanded_path(
+    root: &Path,
+    name: &str,
+    path: &str,
+    home: Option<&Path>,
+) -> Result<PathBuf, RiftError> {
     let resolved = if path == "~" {
         home.ok_or_else(|| invalid(name, "home directory is unavailable"))?
             .to_path_buf()
@@ -430,18 +541,7 @@ fn resolve_path(
             root.join(path)
         }
     };
-    let canonical = resolved.canonicalize().map_err(|error| {
-        let detail = if error.kind() == std::io::ErrorKind::NotFound {
-            format!("the folder `{path}` does not exist")
-        } else {
-            format!("the folder `{path}` could not be resolved: {error}")
-        };
-        invalid(name, &detail)
-    })?;
-    if !canonical.is_dir() {
-        return Err(invalid(name, &format!("`{path}` is not a folder")));
-    }
-    Ok(canonical)
+    Ok(resolved)
 }
 
 fn invalid(name: &str, detail: &str) -> RiftError {

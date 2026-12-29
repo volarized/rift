@@ -56,7 +56,7 @@ impl WorktreeRoute {
 
     /// The canonical root of the worktree this route reads.
     pub(crate) fn root(&self) -> Option<&Path> {
-        self.0.to_str().ok().map(Path::new)
+        std::str::from_utf8(self.0.as_bytes()).ok().map(Path::new)
     }
 
     /// The route `message` carries; `None` for a message that reads the worktree its
@@ -260,9 +260,7 @@ async fn decode_response(
     if status == reqwest::StatusCode::CONFLICT
         && let Some(refusal) = crate::http::WorkspaceRefusal::named_by(response.headers())
     {
-        return Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
-            refusal.remedy(),
-        )));
+        return workspace_refusal(refusal, message);
     }
     if status == reqwest::StatusCode::NOT_FOUND && session_attached {
         if matches!(
@@ -321,6 +319,31 @@ async fn decode_response(
             format!("HTTP {status}: invalid JSON-RPC response"),
         ))),
     }
+}
+
+/// A replacement answers a typed read refusal without discarding the connection.
+fn workspace_refusal(
+    refusal: crate::http::WorkspaceRefusal,
+    message: &ClientJsonRpcMessage,
+) -> Result<StreamableHttpPostResponse, StreamableHttpError<reqwest::Error>> {
+    if refusal == crate::http::WorkspaceRefusal::Changing
+        && let ClientJsonRpcMessage::Request(request) = message
+    {
+        use crate::failure::{McpErrorExt as _, WireFailure as _};
+        let error = errors::server::read_unavailable()
+            .operation("workspace replacement")
+            .detail(refusal.remedy())
+            .error()
+            .mcp()
+            .tool_error(rift_protocol::error::ErrorPhase::Read);
+        return Ok(StreamableHttpPostResponse::Json(
+            JsonRpcMessage::error(error, Some(request.id.clone())),
+            None,
+        ));
+    }
+    Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
+        refusal.remedy(),
+    )))
 }
 
 /// Matches rmcp's quoted and unquoted scope handling for authentication errors.

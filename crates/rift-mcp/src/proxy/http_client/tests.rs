@@ -636,3 +636,32 @@ async fn discover_and_list_tools_keep_result_type_from_pinned_http_service() -> 
     }
     Ok(())
 }
+
+/// Workspace replacement is a typed same-request refusal, not a configuration error or
+/// a transport failure that the proxy resends internally (#2036).
+#[tokio::test]
+async fn workspace_replacement_is_temporarily_unavailable() -> TestResult {
+    let served = fixture(
+        StatusCode::CONFLICT,
+        "",
+        &[(crate::http::WORKSPACE_REFUSAL_HEADER, "changing")],
+    )
+    .await?;
+    let answer = client()
+        .post_message(
+            Arc::clone(&served.uri),
+            request(),
+            None,
+            None,
+            HashMap::new(),
+        )
+        .await?;
+    let StreamableHttpPostResponse::Json(JsonRpcMessage::Error(error), _) = answer else {
+        return Err("workspace replacement must answer a typed error".into());
+    };
+    let data = error.error.data.ok_or("typed refusal")?;
+    assert_eq!(data["code"], "temporarily_unavailable");
+    assert_eq!(data["retry"], "same_request");
+    assert_eq!(served.received.lock().expect("requests").len(), 1);
+    Ok(())
+}

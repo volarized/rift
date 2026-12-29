@@ -748,7 +748,11 @@ impl RiftMcp {
         let root = self.root.clone();
         let mut address = serde_json::Value::String(uri.to_owned());
         let address = tokio::task::spawn_blocking(move || {
-            crate::context::address_folders(&root, &mut address);
+            crate::context::address_folders(
+                &mut crate::context::ListedCheckouts::default(),
+                &root,
+                &mut address,
+            );
             address
         })
         .await
@@ -760,44 +764,33 @@ impl RiftMcp {
     /// `request` that names none of them or an address of another than its context.
     async fn accepted_worktrees(
         &self,
-        request: &CallToolRequestParams,
+        request: &mut CallToolRequestParams,
     ) -> Result<(Option<crate::context::AddressWorktrees>, Option<RiftError>), ErrorData> {
-        let (root, request) = (self.root.clone(), request.clone());
-        tokio::task::spawn_blocking(move || {
-            let worktrees = crate::context::AddressWorktrees::of(&root);
+        let (root, mut call) = (self.root.clone(), request.clone());
+        let (worktrees, refused, arguments) = tokio::task::spawn_blocking(move || {
+            let mut listed = crate::context::ListedCheckouts::default();
+            let worktrees = listed.addresses(&root);
             let refused = worktrees.as_ref().and_then(|worktrees| {
-                context_missing(&request, Some(worktrees.context_required())).or_else(|| {
-                    let arguments = request.arguments.as_ref()?;
-                    crate::context::accept_addresses(&root, &request.name, arguments).err()
+                context_missing(&call, worktrees).or_else(|| {
+                    let arguments = call.arguments.as_ref()?;
+                    crate::context::accept_addresses(&mut listed, &root, &call.name, arguments)
+                        .err()
                 })
             });
-            (worktrees, refused)
+            // A read takes the folder of a worktree whose address an answer wrote by name.
+            if refused.is_none()
+                && let Some(arguments) = &mut call.arguments
+            {
+                for value in arguments.values_mut() {
+                    crate::context::address_folders(&mut listed, &root, value);
+                }
+            }
+            (worktrees, refused, call.arguments)
         })
         .await
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))
-    }
-
-    /// Takes every address in the arguments of `request` that names a worktree by `.` or
-    /// its name, as answers write it, to that worktree's folder, which a read takes.
-    async fn address_folders(&self, request: &mut CallToolRequestParams) -> Result<(), ErrorData> {
-        // An address handed over from another agent names its worktree as answers write it;
-        // the read takes that worktree's folder.
-        if let Some(arguments) = request.arguments.take() {
-            let mut arguments = serde_json::Value::Object(arguments);
-            if arguments.to_string().contains("worktree=") {
-                let root = self.root.clone();
-                arguments = tokio::task::spawn_blocking(move || {
-                    crate::context::address_folders(&root, &mut arguments);
-                    arguments
-                })
-                .await
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-            }
-            if let serde_json::Value::Object(arguments) = arguments {
-                request.arguments = Some(arguments);
-            }
-        }
-        Ok(())
+        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        request.arguments = arguments;
+        Ok((worktrees, refused))
     }
 }
 
@@ -5812,8 +5805,7 @@ impl ServerHandler for RiftMcp {
     ) -> Result<CallToolResponse, ErrorData> {
         // The answer writes each typed address of a live file with its worktree before its
         // text is rendered, so the text and the structured content print one address.
-        let (worktrees, refused) = self.accepted_worktrees(&request).await?;
-        self.address_folders(&mut request).await?;
+        let (worktrees, refused) = self.accepted_worktrees(&mut request).await?;
         let parameter_failure = ParameterFailure::default();
         let _ = context.extensions.insert(parameter_failure.clone());
         let measured =
@@ -6166,19 +6158,18 @@ pub(crate) fn instructions(root: &Path) -> String {
 }
 
 /// The refusal of `request` when it reads what each worktree has for itself and names no
-/// worktree in a repository with several checkouts, whose `refusal` lists them; `None` for
+/// worktree in a repository with several checkouts, listing them; `None` for
 /// any other call. A context that names a registered project is left to the tool.
 fn context_missing(
     request: &CallToolRequestParams,
-    refusal: Option<RiftError>,
+    worktrees: &crate::context::AddressWorktrees,
 ) -> Option<RiftError> {
     let unnamed =
         crate::schema::contexts_without_worktree(&request.name, request.arguments.as_ref());
-    refusal.filter(|_| {
-        unnamed
-            .iter()
-            .any(|unnamed| unnamed.required && unnamed.context.project().is_none())
-    })
+    unnamed
+        .iter()
+        .any(|unnamed| unnamed.required && unnamed.context.project().is_none())
+        .then(|| worktrees.context_required())
 }
 
 /// The engine pool held across requests, replaced when accepted LSP configuration changes.

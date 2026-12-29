@@ -202,14 +202,14 @@ worktree stays.
 
 [`rift index info --worktrees`](/docs/cli#rift-index-info), `rift://map` and
 `rift server status` show each worktree's indexing state. On Windows, background worktree
-indexing stays off; stop the server before removing a worktree it serves.
+indexing stays off. You can run `git worktree remove <path>` from the main checkout while the server runs.
 
 ## Logs
 
 <VersionBadge version="v0.0.22" />
 
 `logs` bounds what the server records about itself. Diagnostics admitted by `capture` enter a
-bounded queue and land in the metrics database at `.rift/metrics`. `rift server logs` reads
+bounded queue and land in the workspace metrics database. `rift server logs` reads
 those records directly, with or without a running server:
 
 ```toml

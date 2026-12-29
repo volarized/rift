@@ -32,6 +32,8 @@
 #[cfg(unix)]
 #[path = "mcp_proxy/dependency_query.rs"]
 mod dependency_query;
+#[path = "mcp_proxy/primary_root.rs"]
+mod primary_root;
 #[path = "mcp_proxy/project_folders.rs"]
 mod project_folders;
 #[path = "mcp_proxy/project_profiles.rs"]

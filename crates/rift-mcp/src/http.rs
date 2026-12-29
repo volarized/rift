@@ -80,6 +80,8 @@ pub(crate) const WORKSPACE_HELD_HEADER: &str = "x-rift-workspace-held";
 /// answers `409 Conflict`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceRefusal {
+    /// A removed or replaced workspace is releasing its retained service.
+    Changing,
     /// Another process holds the workspace's lease on `.rift/server.lock`: a command that
     /// works on its databases, or the server of the folder before it became part of the
     /// repository.
@@ -100,6 +102,7 @@ impl WorkspaceRefusal {
     /// The header value that names this refusal.
     const fn token(self) -> &'static str {
         match self {
+            Self::Changing => "changing",
             Self::Held => "held",
             Self::Outside => "outside",
             Self::Limit { .. } => "limit",
@@ -110,6 +113,7 @@ impl WorkspaceRefusal {
     pub(crate) fn named_by(headers: &reqwest::header::HeaderMap) -> Option<Self> {
         let count = |name: &str| headers.get(name)?.to_str().ok()?.parse::<usize>().ok();
         match headers.get(WORKSPACE_REFUSAL_HEADER)?.as_bytes() {
+            b"changing" => Some(Self::Changing),
             b"held" => Some(Self::Held),
             b"outside" => Some(Self::Outside),
             b"limit" => Some(Self::Limit {
@@ -124,6 +128,9 @@ impl WorkspaceRefusal {
     #[must_use]
     pub fn remedy(self) -> String {
         match self {
+            Self::Changing => "the workspace folder was removed or replaced; \
+                resend the same request after a short delay"
+                .to_owned(),
             Self::Held => {
                 "another process holds this worktree's index; a rift server started before \
                  this folder became part of the repository may still serve it and leaves \

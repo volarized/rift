@@ -485,6 +485,7 @@ impl RetainedLogBatch {
 /// releases its owner on its own.
 #[derive(Debug)]
 pub struct LogStore {
+    lease: Option<Arc<std::fs::File>>,
     path: Arc<Path>,
     sender: mpsc::Sender<Command>,
     closed: OnceLock<StoreClose>,
@@ -581,11 +582,19 @@ impl LogStore {
         });
         Ok(Self {
             path: database,
+            lease: None,
             sender,
             closed: OnceLock::new(),
             progress,
             readings,
         })
+    }
+
+    /// Share a linked checkout's store lease with readers opened through this handle.
+    #[must_use]
+    pub fn with_lease(mut self, lease: Option<Arc<std::fs::File>>) -> Self {
+        self.lease = lease;
+        self
     }
 
     /// Keeps the store's file, page, and queue readings registered after its writer stops.
@@ -603,7 +612,7 @@ impl LogStore {
     /// A reader of the same file, opening a connection of its own per read.
     #[must_use]
     pub fn reader(&self) -> LogReader {
-        LogReader::new(&self.path)
+        LogReader::new(&self.path).with_lease(self.lease.clone())
     }
 
     /// Appends one batch and trims the store back to `retention_records`.

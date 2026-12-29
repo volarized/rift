@@ -147,7 +147,7 @@ The server stops itself once no request remains active and the
 A served workspace keeps two databases under `.rift`:
 
 - the index database, `.rift/index`, holds the lexical index `search` ranks from
-- the metrics database, `.rift/metrics`, holds the server's own log records. Under repository
+- the workspace metrics database holds the server's own log records. Under repository
   serving, each workspace's metrics database holds the records that name that workspace, and a
   record that names none reaches stderr alone
 
