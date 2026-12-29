@@ -89,6 +89,34 @@ pub(super) enum IndexLayer {
     },
 }
 
+impl IndexLayer {
+    pub(super) fn reselect_documentation(
+        &self,
+        selection: &rift_protocol::documentation::DocumentationConfiguration,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Self, RiftError> {
+        match self {
+            Self::Whole => Ok(Self::Whole),
+            Self::Overlay {
+                base,
+                shadowed,
+                invalidated,
+                edges,
+                reads,
+            } => {
+                let index = base.index.reselect_documentation(selection, cancelled)?;
+                Ok(Self::Overlay {
+                    base: WorkspaceBase::new(base.generation, Arc::new(index)),
+                    shadowed: Arc::clone(shadowed),
+                    invalidated: Arc::clone(invalidated),
+                    edges: edges.clone(),
+                    reads: Arc::clone(reads),
+                })
+            }
+        }
+    }
+}
+
 /// The base side of one layered map.
 struct Under<Value> {
     base: Arc<WorkspaceIndex>,
@@ -141,6 +169,27 @@ impl<Value: fmt::Debug> fmt::Debug for LayeredMap<Value> {
 }
 
 impl<Value> LayeredMap<Value> {
+    /// Shares the same files with a base whose documentation selection changed.
+    pub(super) fn with_layer(&self, layer: &IndexLayer) -> Self
+    where
+        Value: Clone,
+    {
+        self.with_entries(layer, self.own.clone())
+    }
+
+    pub(super) fn with_entries(
+        &self,
+        layer: &IndexLayer,
+        entries: BTreeMap<ProjectPath, Value>,
+    ) -> Self {
+        match (&self.under, layer) {
+            (Some(under), IndexLayer::Overlay { base, shadowed, .. }) => {
+                Self::over(entries, &base.index, shadowed, under.field)
+            }
+            _ => entries.into(),
+        }
+    }
+
     /// Lays `own` over the base map `field` selects, less the `shadowed` paths.
     fn over(
         own: BTreeMap<ProjectPath, Value>,

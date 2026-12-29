@@ -876,6 +876,11 @@ impl HistoryRead {
 enum StoreRead {
     /// The published tree alone: it holds its symbols, edges and sources itself.
     Unread,
+    /// Code reads can use the current symbols while the documentation selection changes.
+    Code,
+    /// As [`Self::Code`], with the search rows or the text needed by a symbol search.
+    CodeRows,
+    CodeText,
     /// The search rows of the published tree.
     Rows,
     /// The file text of the published tree: its search rows, or the text the published tree
@@ -4280,10 +4285,12 @@ impl RiftMcp {
         params: &SearchParams,
         deadline: RequestDeadline,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
-        let read = if params.pattern.is_some() {
-            StoreRead::Text
-        } else {
-            StoreRead::Rows
+        let symbols = params.target == rift_protocol::read::SearchParamsTarget::Symbol;
+        let read = match (symbols, params.pattern.is_some()) {
+            (true, true) => StoreRead::CodeText,
+            (true, false) => StoreRead::CodeRows,
+            (false, true) => StoreRead::Text,
+            (false, false) => StoreRead::Rows,
         };
         let resolved = self
             .published_workspace(wire::ErrorPhase::Read, deadline, read)
@@ -4376,7 +4383,7 @@ impl RiftMcp {
         deadline: RequestDeadline,
         read: StoreRead,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
-        let shares = read == StoreRead::Unread;
+        let shares = matches!(read, StoreRead::Unread | StoreRead::Code);
         if shares
             && let Ok(Some(held)) = ANSWER_READS.try_with(|reads| reads.publication.get().cloned())
         {
@@ -4408,6 +4415,12 @@ impl RiftMcp {
         progress_of_read: &mut ReadProgress,
         read: StoreRead,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
+        let (read, code_only) = match read {
+            StoreRead::Code => (StoreRead::Unread, true),
+            StoreRead::CodeRows => (StoreRead::Rows, true),
+            StoreRead::CodeText => (StoreRead::Text, true),
+            read => (read, false),
+        };
         let progress = (read == StoreRead::History)
             .then(|| self.history.as_ref().map(|lane| lane.stored().progress()))
             .flatten();
@@ -4427,7 +4440,7 @@ impl RiftMcp {
                 let resolved = match self.unmoved_since(matched.as_ref()).await {
                     Some(resolved) => resolved,
                     None => {
-                        self.reconcile_workspace(phase, progress_of_read, read)
+                        self.reconcile_workspace(phase, progress_of_read, read, code_only)
                             .await?
                     }
                 };
@@ -4850,6 +4863,7 @@ impl RiftMcp {
         phase: wire::ErrorPhase,
         progress_of_read: &mut ReadProgress,
         read: StoreRead,
+        code_only: bool,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
         let mut wait = ReadWait::Capture;
         let mut previous: Option<PreviousCapture> = None;
@@ -4899,6 +4913,21 @@ impl RiftMcp {
             let (requested_epoch, named) = self
                 .request_rebuild(&current, captured, phase, attempts)
                 .await?;
+            if code_only
+                && !configuration_matches
+                && current.preparation.is_none()
+                && capture
+                    .tree
+                    .changes()
+                    .paths()
+                    .all(|path| path.as_str() == rift_core::constants::WORKSPACE_CONFIGURATION_FILE)
+                && !self.project_environment_moved(&current, phase).await?
+                && self
+                    .only_documentation_changed(&current, &capture.configuration, phase)
+                    .await?
+            {
+                return Ok(ResolvedWorkspace::current(current, capture.capture_elapsed));
+            }
             if named
                 && read == StoreRead::Unread
                 && current.preparation.is_none()
@@ -4930,6 +4959,26 @@ impl RiftMcp {
                 requested_epoch,
             });
         }
+    }
+
+    /// Check the entire accepted configuration against the file the request captured.
+    async fn only_documentation_changed(
+        &self,
+        current: &PublishedWorkspace,
+        captured: &ConfigurationFileState,
+        phase: wire::ErrorPhase,
+    ) -> Result<bool, ToolFailure> {
+        let root = self.root.clone();
+        let accepted = self
+            .lanes
+            .read
+            .run("documentation selection", move || {
+                Ok(crate::validation::ConfigurationState::accept(&root))
+            })
+            .await
+            .map_err(|error| error.mcp().tool_failure(phase))?;
+        Ok(accepted.file_state == *captured
+            && current.configuration.only_documentation_changed(&accepted))
     }
 
     /// The publication and the tree captured against it.
@@ -13128,6 +13177,77 @@ done
             "the read answers from a current publication: {:?}",
             fresh.warnings
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn code_reads_answer_while_documentation_selection_is_pending() -> TestResult {
+        let (directory, assembled) = unsupervised_fixture().await?;
+        let root = directory.path();
+        let server = &assembled.server;
+        let before = server.known_dependency_context().await;
+        assert_eq!(search_symbols(server, "beacon").await?.results.len(), 1);
+        super::hermetic_workspace(root, "[documentation]\nexclude = ['guide.md']\n")?;
+        let answer =
+            tokio::time::timeout(UNWAITED_READ_MAX, search_symbols(server, "beacon")).await??;
+        assert_eq!(answer.results.len(), 1);
+        let params = serde_json::from_value(json!({"query": "beacon", "target": "symbol"}))?;
+        assert_eq!(
+            server
+                .answered_search(Parameters(params))
+                .await?
+                .0
+                .results
+                .len(),
+            1
+        );
+        assert!(server.validation.observed_epoch() > before.epoch);
+        assert_eq!(current_publication(server).await.epoch, before.epoch);
+
+        let docs = serde_json::from_value(json!({"query": "beacon", "target": "documentation"}))?;
+        let mut waiting = Box::pin(server.answered_search(Parameters(docs)));
+        tokio::select! {
+            _ = &mut waiting => panic!("documentation read must wait"),
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+        let outcome = rebuild_workspace(
+            &assembled.context,
+            server.validation.take_pending(),
+            workspace_capture(),
+        )
+        .await?;
+        assert_eq!(outcome, RebuildOutcome::Published);
+        waiting.await?;
+        let after = current_publication(server).await;
+        assert_eq!(
+            after
+                .reads
+                .workspace_index()
+                .sources_shared_with(before.reads.workspace_index()),
+            1
+        );
+        assert!(Arc::ptr_eq(
+            before.reads.dependency_context(),
+            after.reads.dependency_context()
+        ));
+
+        super::hermetic_workspace(root, "[documentation]\nenabled = false\n")?;
+        fs::write(root.join("lib.rs"), "pub fn lantern() {}\n")?;
+        let mut changed = Box::pin(search_symbols(server, "lantern"));
+        waits_after(
+            changed.as_mut(),
+            || server.validation.observed_epoch() > after.epoch,
+            "a source edit must wait for current code",
+        )
+        .await;
+        let outcome = rebuild_workspace(
+            &assembled.context,
+            server.validation.take_pending(),
+            workspace_capture(),
+        )
+        .await?;
+        assert_eq!(outcome, RebuildOutcome::Published);
+        assert_eq!(changed.await?.results.len(), 1);
         Ok(())
     }
 

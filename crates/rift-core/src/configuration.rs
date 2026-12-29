@@ -247,6 +247,15 @@ impl TextFileInclusion {
         }
     }
 
+    /// Whether both policies read the same files and split them into the same chunks.
+    #[must_use]
+    pub fn same_text(&self, other: &Self) -> bool {
+        self.include == other.include
+            && self.chunk_bytes_max == other.chunk_bytes_max
+            && self.large_files == other.large_files
+            && self.excluded_lockfiles == other.excluded_lockfiles
+    }
+
     /// This policy collecting documentation under `documentation` instead of the defaults.
     #[must_use]
     pub fn with_documentation(mut self, documentation: DocumentationConfiguration) -> Self {

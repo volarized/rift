@@ -371,13 +371,14 @@ impl RiftMcp {
             .map_err(read_failure)?;
         }
         if let Some(files) = files {
-            // A query over the tree alone can share the commit index with symbols and edges.
-            // Searches inside a query need the documentation of the same snapshot.
+            // Only queries without retrieval can share the commit index with symbols and edges.
             let documentation = match read {
-                StoreRead::Unread => rift_index::SnapshotDocumentation::LeftOut,
-                StoreRead::Rows | StoreRead::Text | StoreRead::History => {
-                    rift_index::SnapshotDocumentation::Collected
-                }
+                StoreRead::Unread | StoreRead::Code => rift_index::SnapshotDocumentation::LeftOut,
+                StoreRead::Rows
+                | StoreRead::Text
+                | StoreRead::CodeRows
+                | StoreRead::CodeText
+                | StoreRead::History => rift_index::SnapshotDocumentation::Collected,
             };
             let reads = self
                 .source_state_snapshot(&resolved, files, documentation)

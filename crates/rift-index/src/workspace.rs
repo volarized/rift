@@ -2945,7 +2945,7 @@ impl WorkspaceIndexPreparation {
         self.root == previous.root
             && self.owner == previous.owner
             && self.limits == previous.limits
-            && self.text_inclusion == previous.text_inclusion
+            && self.text_inclusion.same_text(&previous.text_inclusion)
             && Arc::ptr_eq(&self.language, &previous.language)
             && self.composition.id() == previous.composition.id()
             && self.composition.steps() == previous.composition.steps()
@@ -4568,6 +4568,77 @@ impl WorkspaceIndex {
             split_line_files: OnceLock::new(),
             notebooks: notebooks.into(),
             warnings,
+            leftover: release::Leftover::default(),
+        })
+    }
+
+    /// Collects documentation from held files under a new selection. An overlay needs
+    /// the same selection on its base, including pages that have no entry in the overlay.
+    ///
+    /// # Errors
+    /// Returns the selection, collection or cancellation failure.
+    pub fn reselect_documentation(
+        &self,
+        selection: &rift_protocol::documentation::DocumentationConfiguration,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Self, RiftError> {
+        check_cancelled(cancelled)?;
+        let text_inclusion = self
+            .text_inclusion
+            .clone()
+            .with_documentation(selection.clone());
+        let files = self.files.own();
+        let (declarations, _) = accepted_declarations(
+            files,
+            &self.semantics,
+            &self.owner,
+            AttachmentSelection::DuringAdmission,
+            Some(&self.documentation_declarations),
+        );
+        let (documentation, notebooks) = crate::documentation::build(
+            files,
+            self.text_files.own(),
+            declarations.inputs(),
+            &documentation_selection(&text_inclusion)?,
+            checked_chunk_bytes_max(text_inclusion.chunk_bytes_max()),
+            reusable_documentation(Some(self)),
+            cancelled,
+        )?;
+        let layer = self.layer.reselect_documentation(selection, cancelled)?;
+        Ok(Self {
+            files: self.files.with_layer(&layer),
+            text_files: self.text_files.with_layer(&layer),
+            framework_sources: self.framework_sources.with_layer(&layer),
+            raw_syntax: self.raw_syntax.with_layer(&layer),
+            left_out: self.left_out.with_layer(&layer),
+            notebooks: self.notebooks.with_entries(&layer, notebooks),
+            layer,
+            root: self.root.clone(),
+            owner: self.owner.clone(),
+            build_path_requests: self.build_path_requests.clone(),
+            build_paths: self.build_paths.clone(),
+            composition: self.composition.clone(),
+            limits: self.limits,
+            language: Arc::clone(&self.language),
+            frameworks: Arc::clone(&self.frameworks),
+            lexical_projection_changes: self.lexical_projection_changes.clone(),
+            content_cache: self.content_cache.clone(),
+            text_inclusion,
+            revision: self.revision,
+            text_revision: self.text_revision,
+            lineage: self.lineage.clone(),
+            read_proof: self.read_proof.clone(),
+            semantics: Arc::clone(&self.semantics),
+            documentation: Arc::new(documentation),
+            documentation_declarations: declarations.into_filed(),
+            documentation_layer: OnceLock::new(),
+            symbol_declarations: self.symbol_declarations.clone(),
+            symbol_view: self.symbol_view.clone(),
+            left_out_reads: self.left_out_reads.clone(),
+            candidate_reads: Arc::clone(&self.candidate_reads),
+            canonical_examples: self.canonical_examples.clone(),
+            split_line_files: self.split_line_files.clone(),
+            warnings: self.warnings.clone(),
             leftover: release::Leftover::default(),
         })
     }

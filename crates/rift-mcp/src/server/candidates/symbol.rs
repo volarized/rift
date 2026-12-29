@@ -107,7 +107,13 @@ impl RiftMcp {
                     .published_workspace(
                         super::wire::ErrorPhase::Read,
                         deadline,
-                        crate::server::StoreRead::Unread,
+                        if params.include.contains(
+                            &rift_protocol::symbol_read::SymbolSourceInclude::Documentation,
+                        ) {
+                            crate::server::StoreRead::Unread
+                        } else {
+                            crate::server::StoreRead::Code
+                        },
                     )
                     .await?;
                 if let Some(held) = self
@@ -170,7 +176,7 @@ impl RiftMcp {
             .published_workspace(
                 super::wire::ErrorPhase::Read,
                 deadline,
-                crate::server::StoreRead::Unread,
+                crate::server::StoreRead::Code,
             )
             .await?;
         let resolved = self
@@ -376,7 +382,7 @@ impl RiftMcp {
                 .published_workspace(
                     super::wire::ErrorPhase::Read,
                     deadline,
-                    crate::server::StoreRead::Unread,
+                    crate::server::StoreRead::Code,
                 )
                 .await?;
             // As in a search: an outgoing edge can lead into a package the context places.
@@ -612,7 +618,7 @@ impl RiftMcp {
                     .published_workspace(
                         super::wire::ErrorPhase::Read,
                         deadline,
-                        crate::server::StoreRead::Unread,
+                        crate::server::StoreRead::Code,
                     )
                     .await?;
                 let resolved = self
@@ -662,7 +668,7 @@ impl RiftMcp {
                 .published_workspace(
                     super::wire::ErrorPhase::Read,
                     deadline,
-                    crate::server::StoreRead::Unread,
+                    crate::server::StoreRead::Code,
                 )
                 .await?;
             let resolved = self

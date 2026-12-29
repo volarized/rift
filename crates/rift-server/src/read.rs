@@ -979,6 +979,28 @@ impl ReadService {
         })
     }
 
+    /// Collects the selected documentation after applying any file edits.
+    ///
+    /// # Errors
+    /// Returns the edit or collection failure.
+    pub fn reselect_documentation(
+        &self,
+        changes: &PathChanges,
+        inclusion: &TextFileInclusion,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Self, RiftError> {
+        self.rebuilt_by(changes, &|| {
+            if changes.is_empty() {
+                self.index
+                    .reselect_documentation(inclusion.documentation(), cancelled)
+            } else {
+                self.index
+                    .edited_cancellable(changes, cancelled)?
+                    .reselect_documentation(inclusion.documentation(), cancelled)
+            }
+        })
+    }
+
     /// This snapshot under the `[dependencies]` table `dependencies`, before it is published:
     /// a rescan carries the table of the snapshot it was made from, and awaits a read of the
     /// dependency context in any case. The `[providers.history]` table stays the one the

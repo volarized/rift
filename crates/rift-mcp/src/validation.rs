@@ -706,6 +706,8 @@ impl PublishedWorkspace {
         limits: WorkspaceIndexLimits,
     ) -> Result<bool, RiftError> {
         Ok(!self.configuration.file_facts_differ(configuration)
+            && self.configuration.text_inclusion().documentation()
+                == configuration.text_inclusion().documentation()
             && configuration.index_limits(limits)? == self.reads.workspace_index().limits())
     }
 
@@ -1509,6 +1511,19 @@ impl ConfigurationState {
         )
     }
 
+    /// Whether the new file changes only the selection of documentation pages.
+    pub(crate) fn only_documentation_changed(&self, other: &Self) -> bool {
+        let (Ok(before), Ok(after)) = (&self.accepted, &other.accepted) else {
+            return false;
+        };
+        if before.documentation == after.documentation {
+            return false;
+        }
+        let mut updated = before.clone();
+        updated.documentation.clone_from(&after.documentation);
+        updated == *after
+    }
+
     /// Whether index-owned configuration differs from another acceptance.
     ///
     /// The `[dependencies]` table counts as index-owned: the read service reads its
@@ -1532,7 +1547,7 @@ impl ConfigurationState {
     /// The `[source]` table decides which files are read, and `[dependencies]` which packages
     /// the dependency context names. Neither changes what an included file holds.
     fn file_facts_differ(&self, other: &Self) -> bool {
-        self.text_inclusion() != other.text_inclusion()
+        !self.text_inclusion().same_text(&other.text_inclusion())
             || self.language_file_selections() != other.language_file_selections()
             || self.syntax_configuration() != other.syntax_configuration()
     }
@@ -4187,7 +4202,14 @@ fn named_changes(
         .chain(index.denied_paths())
         .cloned()
         .collect();
+    let documentation = previous
+        .configuration
+        .only_documentation_changed(configuration);
     if observed.len().saturating_mul(2) > index.file_count()
+        && !(documentation
+            && observed
+                .iter()
+                .all(|path| path.as_str() == WORKSPACE_CONFIGURATION_FILE))
         && indexed.changes().rewritten().next().is_none()
         && request.work.rewritten.is_empty()
     {
@@ -4210,9 +4232,10 @@ fn named_changes(
         }
     }
     let same_rules = policy.same_inclusion_rules(held_policy)
-        && !previous
-            .configuration
-            .index_configuration_differs(configuration);
+        && (documentation
+            || !previous
+                .configuration
+                .index_configuration_differs(configuration));
     let moved_policy = (!same_rules).then(|| Arc::new(policy));
     Ok(Some(NamedChanges {
         changes,
@@ -4514,7 +4537,11 @@ fn shared_workspace_candidate(
     epoch: u64,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<PublishedWorkspace, RiftError> {
+    let inclusion = configuration.text_inclusion();
+    let reselect =
+        previous.configuration.text_inclusion().documentation() != inclusion.documentation();
     if changes.is_empty()
+        && !reselect
         && moved_policy.is_none()
         && !previous.reads.project_environment_moved()
         && previous.holds_observed(root, observed_paths)
@@ -4536,6 +4563,10 @@ fn shared_workspace_candidate(
         previous.reads.under_rules(policy, dependencies)
     });
     let reads = match (ruled, next_base) {
+        (ruled, _) if reselect => ruled
+            .as_ref()
+            .unwrap_or(&previous.reads)
+            .reselect_documentation(changes, &inclusion, cancelled)?,
         // The rules moved and no file did: the index stands, under the new rules.
         (Some(ruled), laid) if changes.is_empty() => match laid {
             Some(laid) => ruled.relaid_as(laid, cancelled)?.unwrap_or(ruled),
