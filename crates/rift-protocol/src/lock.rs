@@ -60,9 +60,10 @@ pub struct ServerStatus {
     pub index: Option<ServerIndexStatus>,
     /// The server's work at the time of the request.
     pub tasks: ServerTasks,
-    /// The server's resident set in bytes, its `process.memory.usage` reading; absent where
-    /// the platform reports none.
+    /// Live heap bytes and resident bytes of the language server processes.
     pub memory_bytes: Option<u64>,
+    /// Memory budget in bytes from `server.limits.memory`.
+    pub memory_limit_bytes: u64,
     /// Workspaces a repository server holds now, one per worktree it keeps open; absent
     /// for a server that serves one workspace.
     pub held_workspaces: Option<u64>,
@@ -883,7 +884,7 @@ mod tests {
     #[test]
     fn lock_round_trip_preserves_accepted_server_settings() {
         let mut lock = valid_lock();
-        lock.server.num_workers = 2;
+        lock.server.limits.cpu = 2;
         let text = serde_json::to_string(&lock).expect("lock serializes");
 
         let restored: ServerLock = serde_json::from_str(&text).expect("lock parses");

@@ -9,8 +9,8 @@ use tokio::sync::watch;
 
 /// The `[server]` table a server runs with now, shared by everything that reads it.
 ///
-/// The process keeps `num_workers`, `port`, and `port_range` for its whole life: they size its
-/// worker pools and name its listener. Every other value is read where it is used, so
+/// The process keeps `limits`, `port`, and `port_range` for its whole life: they size its
+/// workers and name its listener. Every other value is read where it is used, so
 /// [`Self::take_over`] applies it to the running server.
 #[derive(Clone, Debug)]
 pub(crate) struct ServerSettings(Arc<watch::Sender<ServerConfiguration>>);
@@ -46,7 +46,7 @@ impl ServerSettings {
     pub(crate) fn take_over(&self, accepted: &ServerConfiguration) -> bool {
         self.0.send_if_modified(|current| {
             let next = ServerConfiguration {
-                num_workers: current.num_workers,
+                limits: current.limits,
                 port: current.port,
                 port_range: current.port_range,
                 ..accepted.clone()
@@ -87,7 +87,10 @@ mod tests {
         let started = ServerConfiguration::default();
         let settings = ServerSettings::new(started.clone());
         let edited = ServerConfiguration {
-            num_workers: started.num_workers + 1,
+            limits: rift_protocol::configuration::ServerLimits {
+                cpu: started.limits.cpu + 1,
+                ..started.limits
+            },
             port: Some(12_345),
             port_range: Some(PortRange {
                 min: 12_000,
@@ -108,7 +111,7 @@ mod tests {
         assert_eq!(
             settings.current(),
             ServerConfiguration {
-                num_workers: started.num_workers,
+                limits: started.limits,
                 port: started.port,
                 port_range: started.port_range,
                 ..edited.clone()

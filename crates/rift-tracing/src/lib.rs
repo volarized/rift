@@ -66,6 +66,7 @@ mod recorder;
 mod render;
 mod runtime;
 mod sampler;
+pub use sampler::{EngineProcess, install_heap_reader, server_memory_bytes};
 mod span;
 mod stderr;
 mod store;

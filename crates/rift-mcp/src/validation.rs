@@ -1668,6 +1668,19 @@ impl ConfigurationFileState {
 }
 
 impl IndexValidation {
+    pub(crate) fn release_answer(&self) -> bool {
+        self.local_views
+            .get()
+            .and_then(|views| views.get())
+            .is_some_and(rift_server::LocalSymbolViews::release_oldest)
+    }
+
+    pub(crate) async fn stop_idle_engines(&self) {
+        if let Some(engines) = self.engines.get() {
+            engines.shutdown_idle().await;
+        }
+    }
+
     /// Creates one bounded invalidation stream and its receiver.
     pub(crate) fn new(paths_max: usize) -> (Arc<Self>, mpsc::Receiver<()>) {
         Self::with_read_preparation(paths_max, true)
@@ -1794,8 +1807,13 @@ impl IndexValidation {
     fn bound_local_views(&self, published: &PublishedWorkspace) {
         if let Some(views) = self.local_views.get().and_then(|views| views.get()) {
             let limits = published.configuration.is_accepted().then(|| {
-                rift_server::RetainedViewLimits::from(
+                let limits = self.server_settings().map_or_else(
+                    || published.configuration.server_configuration().limits,
+                    |settings| settings.current().limits,
+                );
+                rift_server::RetainedViewLimits::for_server(
                     &published.configuration.search_configuration().query,
+                    limits.memory.bytes(),
                 )
             });
             views.accept_limits(limits);
@@ -4698,15 +4716,19 @@ async fn prepare_behind(
     let retired = Arc::downgrade(&published);
     drop(published);
     if !(whole.edits_prepared() && whole.uses_prepared() && whole.counts_prepared()) {
-        drop(tokio::task::spawn_blocking(move || prepare_tables(&whole)));
+        drop(tokio::task::spawn_blocking(move || {
+            whole.content_cache().on_workers(|| prepare_tables(&whole));
+        }));
     }
     if index.view_prepared() {
         return;
     }
     let _ = tokio::task::spawn_blocking(move || {
         rift_tracing::traced!(component = "index", operation = "index.prepare_view", {
-            index.prepare_view(&|| {
-                observed.load(Ordering::SeqCst) > epoch || retired.strong_count() == 0
+            index.content_cache().on_workers(|| {
+                index.prepare_view(&|| {
+                    observed.load(Ordering::SeqCst) > epoch || retired.strong_count() == 0
+                });
             });
         });
     })
@@ -7570,7 +7592,6 @@ impl CommitPreparer<'_> {
             );
         }
         let taken = current.reads.begin_preparation(commit)?;
-        let threads = self.lanes.read.rayon_pool.current_num_threads();
         let validation = Arc::downgrade(self.validation);
         let found = whole_index_beneath(&current);
         let work = crate::peers::Yielding {
@@ -7592,7 +7613,6 @@ impl CommitPreparer<'_> {
             let awaited = Arc::clone(&reads);
             let prepared = work
                 .run_awaited(
-                    threads,
                     move || awaited.is_comparison_waiting(),
                     move |gives_way| reads.prepare_commit(gives_way),
                 )
@@ -10302,7 +10322,7 @@ pub(crate) mod tests {
 
         fs::write(
             fixture.root().join("rift.toml"),
-            "[server]\nnum_workers = 2\n",
+            "[server]\nlimits.cpu = 2\n",
         )?;
         let (moved, other) = capture()?;
         assert_eq!(
@@ -13345,15 +13365,15 @@ pub(crate) mod tests {
         for root in [&project, &registered] {
             let mut previous = stable_candidate(root, 0)?;
             for (step, text, is_accepted) in [
-                ("added", Some("[server]\nnum_workers = 2\n"), true),
-                ("changed", Some("[server]\nnum_workers = 16\n"), true),
+                ("added", Some("[server]\nlimits.cpu = 2\n"), true),
+                ("changed", Some("[server]\nlimits.cpu = 16\n"), true),
                 (
                     "commented",
-                    Some("# harbor\n[server]\nnum_workers = 16\n"),
+                    Some("# harbor\n[server]\nlimits.cpu = 16\n"),
                     true,
                 ),
-                ("broken", Some("[server\nnum_workers = 16\n"), false),
-                ("repaired", Some("[server]\nnum_workers = 3\n"), true),
+                ("broken", Some("[server\nlimits.cpu = 16\n"), false),
+                ("repaired", Some("[server]\nlimits.cpu = 3\n"), true),
                 ("removed", None, true),
             ] {
                 let case = format!("{}: {step}", root.display());
@@ -13412,7 +13432,7 @@ pub(crate) mod tests {
         fs::write(root.join(path.as_str()), hidden)?;
         let mut previous = stable_candidate(root, 0)?;
         for workers in [2, 16] {
-            let text = format!("{hidden}[server]\nnum_workers = {workers}\n");
+            let text = format!("{hidden}[server]\nlimits.cpu = {workers}\n");
             fs::write(root.join(path.as_str()), text)?;
             let (published, change_set) = rebuilt_naming(root, &previous, &path)?;
             assert_eq!(changed_paths(&change_set), Some(Vec::new()), "{workers}");
@@ -13436,7 +13456,7 @@ pub(crate) mod tests {
         fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
         fs::write(root.join("gone.rs"), "pub fn gone() {}\n")?;
         let previous = stable_candidate(root, 0)?;
-        fs::write(root.join("rift.toml"), "[server]\nnum_workers = 2\n")?;
+        fs::write(root.join("rift.toml"), "[server]\nlimits.cpu = 2\n")?;
         fs::write(root.join("lib.rs"), "pub fn lantern() {}\n")?;
         fs::write(root.join("added.rs"), "pub fn added() {}\n")?;
         fs::remove_file(root.join("gone.rs"))?;
@@ -18340,7 +18360,7 @@ pub(crate) mod tests {
             );
         }
         for table in [
-            "[server]\nnum_workers = 2\n",
+            "[server]\nlimits.cpu = 2\n",
             "[dependencies]\nresolution = \"static\"\n",
             "[source]\nfiles = 1000\n",
             "[source]\nexclude = [\"generated/**\"]\n",

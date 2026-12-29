@@ -353,7 +353,8 @@ mod tests {
     #[test]
     fn test_pools_ports_and_logs_apply_at_server_start() {
         for property in [
-            "server.num_workers",
+            "server.limits.cpu",
+            "server.limits.memory",
             "server.port",
             "server.port_range",
             "server.port_range.min",

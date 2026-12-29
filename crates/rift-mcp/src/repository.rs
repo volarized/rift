@@ -19,13 +19,13 @@ use crate::validation::ConfigurationState;
 /// The properties of `rift.toml` a server reads once, when it starts, by their leading keys:
 /// a change to one of them in the main worktree restarts the server.
 ///
-/// `num_workers` sizes the worker pools, the port keys name the listener, and `[logs]`
+/// `cpu` sizes the worker pools, the port keys name the listener, and `[logs]`
 /// configures the process; the running server takes over the other `[server]` values. The
 /// search tier opens once with the workspace, with its index database pool, and the ranking
 /// shares and pattern bounds every request reads from it; the history provider opens once
 /// with the workspace.
 pub const SERVER_START_PROPERTIES: &[&[&str]] = &[
-    &["server", "num_workers"],
+    &["server", "limits"],
     &["server", "port"],
     &["server", "port_range"],
     &["logs"],
@@ -453,14 +453,14 @@ mod tests {
         let (_main, main_root) = repository_fixture();
         let linked_parent = tempfile::tempdir().expect("linked parent");
         let linked = add_linked_worktree(&main_root, linked_parent.path());
-        fs::write(main_root.join("rift.toml"), "[server]\nnum_workers = 3\n")
+        fs::write(main_root.join("rift.toml"), "[server]\nlimits.cpu = 3\n")
             .expect("main worktree settings");
-        fs::write(linked.join("rift.toml"), "[server]\nnum_workers = 5\n")
+        fs::write(linked.join("rift.toml"), "[server]\nlimits.cpu = 5\n")
             .expect("linked worktree settings");
 
         let selected = repository_serving(&linked).expect("linked selection");
 
-        assert_eq!(selected.server.num_workers, 3);
+        assert_eq!(selected.server.limits.cpu, 3);
     }
 
     #[test]
@@ -559,9 +559,9 @@ mod tests {
     #[test]
     fn a_hold_records_the_document_before_the_file_holds_it() {
         let (_main, main_root) = repository_fixture();
-        fs::write(main_root.join("rift.toml"), "[server]\nnum_workers = 3\n").expect("main file");
+        fs::write(main_root.join("rift.toml"), "[server]\nlimits.cpu = 3\n").expect("main file");
         fs::create_dir(main_root.join("web")).expect("project folder");
-        let document = "[server]\nnum_workers = 5\n";
+        let document = "[server]\nlimits.cpu = 5\n";
 
         hold_configuration(&main_root, std::process::id(), document).expect("hold written");
 
@@ -583,14 +583,14 @@ mod tests {
         hold_configuration(
             &main_root,
             std::process::id(),
-            "[server]\nnum_workers = 19\n",
+            "[server]\nlimits.cpu = 19\n",
         )
         .expect("first hold written");
         let previous = fs::read(&path).expect("first hold");
         let write = hold_configuration(
             &main_root,
             std::process::id(),
-            "[server]\nnum_workers = 20\n",
+            "[server]\nlimits.cpu = 20\n",
         )
         .expect("second hold written")
         .expect("repository hold");
@@ -647,7 +647,7 @@ mod tests {
         hold_configuration(
             &main_root,
             std::process::id(),
-            "[server]\nnum_workers = 19\n",
+            "[server]\nlimits.cpu = 19\n",
         )
         .expect("first hold written");
         let path = serving_state_directory(&main_root).join(CONFIGURATION_HOLD_FILE_NAME);
@@ -655,7 +655,7 @@ mod tests {
         let write = hold_configuration(
             &main_root,
             std::process::id(),
-            "[server]\nnum_workers = 20\n",
+            "[server]\nlimits.cpu = 20\n",
         )
         .expect("hold written")
         .expect("repository hold");
@@ -667,7 +667,7 @@ mod tests {
             let second = hold_configuration(
                 &main_root,
                 std::process::id(),
-                "[server]\nnum_workers = 21\n",
+                "[server]\nlimits.cpu = 21\n",
             )
             .expect("waiting writer publishes its hold")
             .expect("repository hold");

@@ -26,6 +26,9 @@ console.workspace = true
 fs4.workspace = true
 indicatif.workspace = true
 jiff.workspace = true
+mimalloc.workspace = true
+# This feature exposes the const constructor in stats_alloc 0.1.10.
+stats_alloc = { version = "=0.1.10", features = ["nightly"] }
 reqwest.workspace = true
 rmcp.workspace = true
 schemars.workspace = true
@@ -52,9 +55,6 @@ waitpid-any.workspace = true
 flate2.workspace = true
 nix.workspace = true
 tar.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
-mimalloc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

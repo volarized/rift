@@ -104,7 +104,7 @@ fn history_task(root: &Path, gate: Option<AnalysisGate>) -> TestResult<HistoryTa
         progress: Arc::new(FillProgress::default()),
         bounds: FillBounds::from_configuration(&history),
         activity: Arc::new(IdleTracker::new()),
-        builds: CollectionGate::new(None),
+        builds: crate::blocking::WorkerLanes::isolated(2).gate,
         warned_tags: HashSet::new(),
         warned_past_bound: 0,
         retry: super::RetryPause::default(),
@@ -197,21 +197,6 @@ fn a_batch_takes_its_first_commit_whatever_it_parsed_and_more_within_both_bounds
 }
 
 #[test]
-fn the_pause_after_a_parse_holds_the_cpu_share() {
-    let share = |cpu_share: f64| {
-        FillBounds::from_configuration(&HistoryConfiguration {
-            cpu_share,
-            ..HistoryConfiguration::default()
-        })
-    };
-    let spent = Duration::from_millis(100);
-    assert_eq!(share(0.25).pause_after(spent), Duration::from_millis(300));
-    assert_eq!(share(0.5).pause_after(spent), spent);
-    assert_eq!(share(1.0).pause_after(spent), Duration::ZERO);
-    assert_eq!(share(0.25).pause_after(Duration::ZERO), Duration::ZERO);
-}
-
-#[test]
 fn two_analyzers_and_two_strategies_key_distinct_history_scopes() -> TestResult {
     let everything = committed_workspace("")?;
     let selective = committed_workspace(
@@ -273,6 +258,7 @@ async fn a_served_sync_pass_holds_every_selected_revision_across_worktrees() -> 
         .await?
         .ok_or("a committed workspace opens its history store")?;
     let work = super::PassWork {
+        pool: crate::blocking::WorkerLanes::isolated(2).read.rayon_pool,
         store: Arc::clone(&task.store),
         open: opened.open,
         stop: CancellationToken::new(),
@@ -309,6 +295,7 @@ async fn a_pass_beside_another_filler_counts_the_held_revisions_within_its_bound
         .await?
         .ok_or("a committed workspace opens its history store")?;
     let work = super::PassWork {
+        pool: crate::blocking::WorkerLanes::isolated(2).read.rayon_pool,
         store: Arc::clone(&task.store),
         open: opened.open,
         stop: CancellationToken::new(),
@@ -767,9 +754,6 @@ async fn a_settled_wait_ends_at_its_bound_or_when_the_last_request_completes() {
 /// How long a test watches a fill that must not go on.
 const PAUSE_WATCH: Duration = Duration::from_millis(300);
 
-/// A CPU share under which the rest after a commit outlasts every test.
-const ENDLESS_REST_SHARE: f64 = 1e-9;
-
 /// A gate that counts the commits whose analysis starts.
 fn counting_gate() -> (Arc<std::sync::atomic::AtomicUsize>, AnalysisGate) {
     let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -798,6 +782,24 @@ fn rebuilding_gate(
         }
     });
     (rebuild, gate)
+}
+
+#[tokio::test]
+async fn memory_pressure_hands_back_the_fill_until_the_request_ends() -> TestResult {
+    let directory = committed_workspace("")?;
+    let (started, gate) = counting_gate();
+    let mut task = history_task(directory.path(), Some(gate))?;
+    task.builds = task.builds.with_memory(100);
+    let held_memory = task.builds.memory.admit(100, false).await?;
+    let request = task.builds.memory.admit(1, false).await?;
+    let cancellation = CancellationToken::new();
+    let filler = task.fill(None, &cancellation).await;
+    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 0);
+    drop(request);
+    drop(held_memory);
+    task.fill(filler, &cancellation).await;
+    assert_eq!(held(&task)?, 2);
+    Ok(())
 }
 
 #[tokio::test]
@@ -937,11 +939,10 @@ async fn a_read_that_waits_for_the_history_ends_the_pause() -> TestResult {
 
 /// The read is a request itself, so the server is not idle while it waits.
 #[tokio::test]
-async fn a_read_that_waits_for_the_history_takes_no_idle_wait_and_no_rest() -> TestResult {
+async fn a_read_that_waits_for_the_history_takes_no_idle_wait() -> TestResult {
     let directory = committed_workspace("")?;
     let mut task = history_task(directory.path(), None)?;
     task.bounds.idle_wait = 2 * FILL_WAIT_MAX;
-    task.bounds.cpu_share = ENDLESS_REST_SHARE;
     let activity = Arc::clone(&task.activity);
     let _request = activity.begin();
     let _read = task.writer.await_read();
@@ -978,27 +979,27 @@ async fn a_read_that_arrives_ends_the_idle_wait() -> TestResult {
     Ok(())
 }
 
-/// Without a read that waits for the history the fill rests after a commit.
+/// A read waiting for history ends a pause for an edit.
 #[tokio::test]
-async fn a_read_that_arrives_ends_the_rest_after_a_commit() -> TestResult {
+async fn a_read_that_arrives_ends_the_pause_for_an_edit() -> TestResult {
     let directory = committed_workspace("")?;
-    let (started, gate) = counting_gate();
-    let mut task = history_task(directory.path(), Some(gate))?;
-    task.bounds.cpu_share = ENDLESS_REST_SHARE;
+    let mut task = history_task(directory.path(), None)?;
+    let (rebuild, gate) = rebuilding_gate(&task.builds, 1);
+    task.gate = Some(gate);
     let writer = Arc::clone(&task.writer);
     let cancellation = CancellationToken::new();
     {
         let mut fill = std::pin::pin!(task.fill(None, &cancellation));
         tokio::select! {
-            _ = &mut fill => return Err("the fill must rest after the first commit".into()),
+            _ = &mut fill => return Err("the fill must pause after the first commit".into()),
             () = async {
-                while started.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                while rebuild.lock().expect("rebuild").is_none() {
                     tokio::time::sleep(FILL_POLL).await;
                 }
                 tokio::time::sleep(PAUSE_WATCH).await;
             } => {}
         }
-        assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(rebuild.lock().expect("rebuild").is_some());
         let _read = writer.await_read();
         tokio::time::timeout(FILL_WAIT_MAX, fill).await?;
     }
@@ -1740,7 +1741,17 @@ fn a_served_pass_goes_on_past_a_commit_it_cannot_analyze() -> TestResult {
     .ok_or("a committed workspace opens its history store")?;
     let mut filler = task.store.filler()?.ok_or("no other filler runs")?;
 
-    let selected = super::write_pass(&mut filler, &*opened.open, (None, false), &|| false)?;
+    let mut turn = tokio::runtime::Builder::new_current_thread()
+        .build()?
+        .block_on(rift_server::AnalysisTurn::acquire())
+        .ok_or("analysis turn")?;
+    let selected = super::write_pass(
+        &mut turn,
+        &mut filler,
+        &*opened.open,
+        (None, false),
+        &|| false,
+    )?;
 
     assert_eq!(selected, 3);
     let stored = filler.held()?;

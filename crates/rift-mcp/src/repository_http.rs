@@ -194,6 +194,7 @@ async fn serve_repository(
         restart: ServerRestart::default(),
     });
     registry.peers.open_through(&registry);
+    registry.lanes.memory.repository(&registry);
     registry.route_server_records();
     start_worktree_activity(&registry, &stop).await;
     start_background_indexing(&registry, indexing);
@@ -621,7 +622,7 @@ impl RepositoryWorkspaceRegistry {
     /// The process status, with the index status of the workspace `request` names when the
     /// process retains it. A status request admits no workspace.
     async fn status(&self, root: Option<PathBuf>, idle: &IdleTracker) -> Response {
-        let mut status = crate::http::server_status(idle);
+        let mut status = crate::http::server_status(idle, self.lanes.memory.limit());
         status.held_workspaces = u64::try_from(self.workspaces.lock().await.len()).ok();
         if let Some(root) = root {
             let cell = self.workspaces.lock().await.get(&root).cloned();
@@ -1638,6 +1639,45 @@ impl RepositoryWorkspaceRegistry {
         Ok(())
     }
 
+    /// Releases an idle linked workspace without giving up its stored place.
+    pub(crate) async fn release_for_memory(&self) -> bool {
+        let held = {
+            let places = self.workspaces.lock().await;
+            places
+                .iter()
+                .filter_map(|(root, cell)| {
+                    let workspace = cell.get()?;
+                    (root != &self.authority_root
+                        && !workspace.stop.is_cancelled()
+                        && workspace.activity.active_requests() == 0)
+                        .then(|| {
+                            (
+                                root.clone(),
+                                Some(Arc::clone(cell)),
+                                workspace.activity.last_read(),
+                            )
+                        })
+                })
+                .collect()
+        };
+        let Some((root, Some(cell))) = self
+            .oldest_to_leave(
+                held,
+                Admission::Read {
+                    deadline: Instant::now(),
+                },
+            )
+            .await
+        else {
+            return false;
+        };
+        let Ok(_pass) = self.release_gate.try_lock() else {
+            return false;
+        };
+        let indexed = self.has_stored_index(&root).await;
+        self.release_idle(&root, cell, indexed, false).await
+    }
+
     #[cfg(not(windows))]
     async fn release_background(&self, root: &Path, cell: WorkspaceCell, indexed: bool) {
         // Main supplies the base of linked worktrees and serves the first requests.
@@ -1645,19 +1685,29 @@ impl RepositoryWorkspaceRegistry {
             return;
         }
         let _pass = self.release_gate.lock().await;
+        self.release_idle(root, cell, indexed, true).await;
+    }
+
+    async fn release_idle(
+        &self,
+        root: &Path,
+        cell: WorkspaceCell,
+        indexed: bool,
+        unread: bool,
+    ) -> bool {
         let mut workspaces = self.workspaces.lock().await;
         let Some(workspace) = cell.get().filter(|_| {
             workspaces
                 .get(root)
                 .is_some_and(|current| Arc::ptr_eq(current, &cell))
         }) else {
-            return;
+            return false;
         };
         if workspace.stop.is_cancelled()
             || workspace.activity.active_requests() > 0
-            || workspace.activity.last_read().is_some()
+            || (unread && workspace.activity.last_read().is_some())
         {
-            return;
+            return false;
         }
         workspace
             .storing
@@ -1691,8 +1741,9 @@ impl RepositoryWorkspaceRegistry {
         }
         self.workspaces.lock().await.releasing.remove(root);
         let _dropped = tokio::task::spawn_blocking(move || drop(cell)).await;
-        rift_tracing::info!(component = "mcp", root = %root.display(), cause = "background",
+        rift_tracing::info!(component = "mcp", root = %root.display(), cause = if unread { "background" } else { "memory" },
             "workspace released");
+        true
     }
 
     #[cfg(not(windows))]
@@ -3732,7 +3783,7 @@ mod tests {
             problem
                 .accepted
                 .as_deref()
-                .is_some_and(|keys| keys.contains("num_workers"))
+                .is_some_and(|keys| keys.contains("limits"))
         );
         server.stop.cancel();
         let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
@@ -4043,14 +4094,14 @@ mod tests {
         let server = repository_server(&main).await?;
         let quiet = super::CONFIGURATION_WATCH_TICK * 4 + super::CONFIGURATION_SETTLE * 2;
 
-        std::fs::write(linked.join("rift.toml"), "[server]\nnum_workers = 3\n")?;
+        std::fs::write(linked.join("rift.toml"), "[server]\nlimits.cpu = 3\n")?;
         assert!(
             !stops_within(&server, quiet).await,
             "a linked worktree's rift.toml restarts nothing"
         );
         assert!(!server.restart().requested());
 
-        std::fs::write(main.join("rift.toml"), "[server]\nnum_workers = 3\n")?;
+        std::fs::write(main.join("rift.toml"), "[server]\nlimits.cpu = 3\n")?;
         assert!(
             stops_within(&server, Duration::from_secs(10)).await,
             "the main worktree's uncommitted edit stops the server"
@@ -4099,7 +4150,7 @@ mod tests {
     }
 
     /// The main worktree's `rift.toml` the holds of these tests hold.
-    const HELD: &str = "[server]\nnum_workers = 3\n";
+    const HELD: &str = "[server]\nlimits.cpu = 3\n";
 
     /// A main worktree edit that leaves every server-start property as it was, that leaves
     /// the file invalid, or that `rift config set --no-restart` held, restarts nothing; a
@@ -4127,7 +4178,7 @@ mod tests {
         // A live edit that follows before the watch reads the file keeps the hold.
         std::fs::write(
             main.join("rift.toml"),
-            "[server]\nnum_workers = 3\n\n[source]\nexclude = [\"vendor\"]\n",
+            "[server]\nlimits.cpu = 3\n\n[source]\nexclude = [\"vendor\"]\n",
         )?;
         assert!(
             !stops_within(&server, quiet).await,
@@ -4148,25 +4199,22 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let (_main_directory, _linked_parent, main, _linked) = main_and_linked_worktree()?;
         let file = main.join("rift.toml");
-        std::fs::write(
-            &file,
-            "[server]\nnum_workers = 3\ntimeouts.idle = \"20m\"\n",
-        )?;
+        std::fs::write(&file, "[server]\nlimits.cpu = 3\ntimeouts.idle = \"20m\"\n")?;
         let server = repository_server(&main).await?;
         let quiet = super::CONFIGURATION_WATCH_TICK * 4 + super::CONFIGURATION_SETTLE * 2;
 
         for (case, text) in [
             (
                 "a comment and another order of the keys",
-                "# fewer workers\n[server]\ntimeouts.idle = \"20m\"\nnum_workers = 3\n",
+                "# fewer workers\n[server]\ntimeouts.idle = \"20m\"\nlimits.cpu = 3\n",
             ),
             (
                 "an equal duration in another unit",
-                "[server]\ntimeouts.idle = \"1200s\"\nnum_workers = 3\n",
+                "[server]\ntimeouts.idle = \"1200s\"\nlimits.cpu = 3\n",
             ),
             (
                 "a value the running server takes over",
-                "[server]\ntimeouts.idle = \"25m\"\nnum_workers = 3\n",
+                "[server]\ntimeouts.idle = \"25m\"\nlimits.cpu = 3\n",
             ),
         ] {
             std::fs::write(&file, text)?;
@@ -4256,11 +4304,11 @@ mod tests {
 
         std::fs::write(
             root.join("rift.toml"),
-            "[server]\ntimeouts.idle = \"20m\"\nnum_workers = 3\n",
+            "[server]\ntimeouts.idle = \"20m\"\nlimits.cpu = 3\n",
         )?;
         settings_reach(&server, |now| now.timeouts.idle.milliseconds() == 1_200_000).await?;
         assert_ne!(
-            server.server_configuration().num_workers,
+            server.server_configuration().limits.cpu,
             3,
             "the worker pools keep their size"
         );
@@ -4301,7 +4349,7 @@ mod tests {
         let stop = CancellationToken::new();
         std::fs::write(&file, "")?;
         let emptied = crate::validation::configuration_file_state(root);
-        std::fs::write(&file, "[server]\nnum_workers = 3\n")?;
+        std::fs::write(&file, "[server]\nlimits.cpu = 3\n")?;
         let written = crate::validation::configuration_file_state(root);
 
         let started = tokio::time::Instant::now();
@@ -4347,7 +4395,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let save = async {
             tokio::time::sleep(super::CONFIGURATION_SETTLE * 5).await;
-            std::fs::write(&file, "[server]\nnum_workers = 3\n")
+            std::fs::write(&file, "[server]\nlimits.cpu = 3\n")
         };
         let (settled, saved) =
             tokio::join!(super::configuration_settled(root, missing, &stop), save);
@@ -4368,7 +4416,7 @@ mod tests {
             tokio::time::sleep(emptied).await;
             std::fs::write(&file, "")?;
             tokio::time::sleep(filled).await;
-            std::fs::write(&file, "[server]\nnum_workers = 4\n")
+            std::fs::write(&file, "[server]\nlimits.cpu = 4\n")
         };
         let (settled, saved) =
             tokio::join!(super::configuration_settled(root, missing, &stop), save);
@@ -4385,7 +4433,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let (_main_directory, _linked_parent, main, _linked) = main_and_linked_worktree()?;
         let file = main.join("rift.toml");
-        std::fs::write(&file, "[server]\nnum_workers = 3\nworkspaces = 3\n")?;
+        std::fs::write(&file, "[server]\nlimits.cpu = 3\nworkspaces = 3\n")?;
         let server = repository_server(&main).await?;
         let mut changes = server.settings.subscribe();
 
@@ -4394,7 +4442,7 @@ mod tests {
             !stops_within(&server, super::CONFIGURATION_SETTLE * 2).await,
             "the emptied file waits for its text"
         );
-        std::fs::write(&file, "[server]\nnum_workers = 3\nworkspaces = 5\n")?;
+        std::fs::write(&file, "[server]\nlimits.cpu = 3\nworkspaces = 5\n")?;
         tokio::time::timeout(Duration::from_secs(10), changes.changed()).await??;
         assert_eq!(
             changes.borrow().workspaces,
@@ -4457,7 +4505,7 @@ mod tests {
         }
 
         let server = repository_server(&main).await?;
-        assert_eq!(server.server_configuration().num_workers, 3);
+        assert_eq!(server.server_configuration().limits.cpu, 3);
         let quiet = super::CONFIGURATION_WATCH_TICK * 4 + super::CONFIGURATION_SETTLE * 2;
         assert!(
             !stops_within(&server, quiet).await,
@@ -4635,7 +4683,7 @@ mod tests {
             !stops_within(&server, quiet).await,
             "an edit back to the started values restarts nothing"
         );
-        std::fs::write(main.join("rift.toml"), "[server]\nnum_workers = 3\n")?;
+        std::fs::write(main.join("rift.toml"), "[server]\nlimits.cpu = 3\n")?;
         assert!(
             stops_within(&server, Duration::from_secs(10)).await,
             "an edit back to values held earlier restarts"
@@ -5464,10 +5512,16 @@ mod tests {
             eprintln!("{tool} answered in {elapsed:?}");
             assert!(elapsed < Duration::from_secs(1), "{tool}: {elapsed:?}");
             assert_eq!(actual, expected);
-            assert!(
-                cache.restored_files() > restored,
-                "{tool} reads saved facts"
-            );
+            // Sources can answer from disk while the stored publication reopens.
+            // Both the answer and restoration must finish in the first second.
+            tokio::time::timeout_at(started + Duration::from_secs(1), async {
+                while cache.restored_files() == restored {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .map_err(|_| format!("{tool} did not restore saved facts"))?;
+            assert!(cache.restored_files() > restored);
             assert!(registry.workspaces.lock().await.contains_key(&linked));
             if tool == "sources" {
                 std::fs::write(
@@ -6844,7 +6898,7 @@ mod tests {
             .repository_workspaces
             .as_ref()
             .ok_or("repository server must retain its workspace registry")?;
-        let slots = u32::try_from(server.server_configuration().num_workers)?;
+        let slots = u32::try_from(server.server_configuration().limits.cpu)?;
         let builds = registry
             .lanes
             .collection
@@ -8579,6 +8633,52 @@ mod tests {
         let held = registry.workspaces.lock().await;
         assert!(held.contains_key(&linked[0]), "the HEAD move keeps agent-a");
         assert!(!held.contains_key(&linked[1]), "codex-1 leaves");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pressure_keeps_main_and_active_worktrees_and_releases_the_oldest_idle_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, _parent, main, linked, mut registry) =
+            registry_of_linked(&["agent-a", "codex-1"])?;
+        registry.common_directory = super::discover_common_directory(&main).ok_or("repository")?;
+        let registry = Arc::new(registry);
+        for root in [&main, &linked[0], &linked[1]] {
+            let (_, activity) = registry.server_for(root).await?.ok_or("opened")?;
+            drop(activity);
+        }
+        let future = crate::index_management::unix_millis(std::time::SystemTime::now()) + 60_000;
+        store_activity(&main, &linked[0], future)?;
+        assert!(registry.release_for_memory().await);
+        {
+            let places = registry.workspaces.lock().await;
+            assert!(
+                places.contains_key(&linked[0]),
+                "recent activity keeps the first worktree"
+            );
+            assert!(
+                !places.contains_key(&linked[1]),
+                "the oldest idle worktree leaves first"
+            );
+        }
+        let (_, active) = registry.server_for(&linked[1]).await?.ok_or("active")?;
+        let budget = Arc::new(crate::memory::MemoryBudget::new(100));
+        budget.repository(&registry);
+        let held = budget.admit(80, false).await?;
+        let next = budget.admit(30, true).await?;
+        assert!(budget.pause_history());
+        assert!(!registry.release_for_memory().await);
+        {
+            let places = registry.workspaces.lock().await;
+            assert!(places.contains_key(&main));
+            assert!(places.contains_key(&linked[1]));
+            assert!(!places.contains_key(&linked[0]));
+        }
+        drop((held, next, active));
+        assert!(registry.release_for_memory().await);
+        registry
+            .shutdown(tokio::time::Instant::now() + STEP_MAX)
+            .await?;
         Ok(())
     }
 

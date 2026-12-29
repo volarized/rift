@@ -600,23 +600,27 @@ impl ReadService {
         if let Some(edges) = self.captured_edges.whole.get() {
             return Ok(edges);
         }
-        let records = self.occurrence_records()?.map_err(|reason| {
-            reason.read_error(
-                "edges",
-                &rift_protocol::symbol_read::SymbolReadErrorContext::new(
-                    "captured occurrence records",
-                ),
-            )
-        })?;
-        let mut edges = CapturedEdges::new(&records)?;
-        let owners = self
-            .index
-            .external_target_owners()
-            .into_iter()
-            .map(|(target, owner)| (target, owner.address_namespace()))
-            .collect();
-        edges.retain_target_owners(&owners);
-        Ok(self.captured_edges.whole.get_or_init(|| edges))
+        // A caller preparing this snapshot may be on a blocking thread. Assemble
+        // the project on the same workers as its index and graph queries.
+        self.index.content_cache().on_workers(|| {
+            let records = self.occurrence_records()?.map_err(|reason| {
+                reason.read_error(
+                    "edges",
+                    &rift_protocol::symbol_read::SymbolReadErrorContext::new(
+                        "captured occurrence records",
+                    ),
+                )
+            })?;
+            let mut edges = CapturedEdges::new(&records)?;
+            let owners = self
+                .index
+                .external_target_owners()
+                .into_iter()
+                .map(|(target, owner)| (target, owner.address_namespace()))
+                .collect();
+            edges.retain_target_owners(&owners);
+            Ok(self.captured_edges.whole.get_or_init(|| edges))
+        })
     }
 
     /// Whether [`Self::edges`] has them already and answers at once.

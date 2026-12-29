@@ -2166,7 +2166,6 @@ impl RiftMcp {
     }
 
     /// The process's collection gate.
-    #[cfg(test)]
     pub(crate) fn collection_gate(&self) -> &crate::collection_gate::CollectionGate {
         &self.lanes.gate
     }
@@ -2544,6 +2543,7 @@ impl RiftMcp {
         let (definitions, bindings) = startup_configuration.lsp_runtime_configuration();
         let engines = Arc::new(EngineHold::new(root.clone(), definitions, bindings));
         validation.feed_engines(Arc::clone(&engines));
+        lanes.memory.workspace(&validation);
         let streams = ListenStreams::new(CheckoutWatch::of(&root).await);
         let server = Self {
             root: root.clone(),
@@ -6695,6 +6695,11 @@ pub(crate) struct EngineHold {
 }
 
 impl EngineHold {
+    pub(crate) async fn shutdown_idle(&self) {
+        let pool = Arc::clone(&self.held());
+        pool.shutdown_idle().await;
+    }
+
     /// Builds the hold with a pool for startup LSP configuration.
     pub(crate) fn new(
         root: PathBuf,
@@ -7648,7 +7653,7 @@ done
             "{answer}"
         );
 
-        let invalid = "[server]\nnum_workers = 0\n";
+        let invalid = "[server]\nlimits.cpu = 0\n";
         fs::write(directory.path().join("rift.toml"), invalid)?;
         let result = assembled.server.sources(Parameters(request)).await;
         let Err(crate::output::ToolFailure::Registered(failure, _)) = result else {
@@ -8824,7 +8829,7 @@ done
     async fn server_table_sizes_blocking_pool() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        let configured = "[server]\nnum_workers = 2\n";
+        let configured = "[server]\nlimits.cpu = 2\n";
         super::hermetic_workspace(directory.path(), configured)?;
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
@@ -8846,7 +8851,7 @@ done
         let default_table = rift_protocol::configuration::ServerConfiguration::default();
         assert_eq!(
             server.lanes.read.rayon_pool.current_num_threads() as u64,
-            default_table.num_workers
+            default_table.limits.cpu
         );
         Ok(())
     }
@@ -8857,14 +8862,14 @@ done
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         fs::write(
             directory.path().join("rift.toml"),
-            "[server]\nnum_workers = 0\n",
+            "[server]\nlimits.cpu = 0\n",
         )?;
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
         let default_table = rift_protocol::configuration::ServerConfiguration::default();
         assert_eq!(
             server.lanes.read.rayon_pool.current_num_threads() as u64,
-            default_table.num_workers
+            default_table.limits.cpu
         );
         Ok(())
     }
@@ -9985,7 +9990,7 @@ done
         let directory = tempfile::tempdir()?;
         super::hermetic_workspace(
             directory.path(),
-            "[server]\nnum_workers=1\n[server.timeouts]\nindex='1s'\nsearch='100ms'\n",
+            "[server]\nlimits.cpu=1\n[server.timeouts]\nindex='1s'\nsearch='100ms'\n",
         )?;
         let assembled = unsupervised_server(directory.path()).await?;
         let server = &assembled.server;
@@ -10028,7 +10033,7 @@ done
         fs::write(directory.path().join("file"), vec![b'x'; 256 * 1024])?;
         super::hermetic_workspace(
             directory.path(),
-            "[server]\nnum_workers=1\n[server.timeouts]\nsources='100ms'\n",
+            "[server]\nlimits.cpu=1\n[server.timeouts]\nsources='100ms'\n",
         )?;
         let assembled = unsupervised_server(directory.path()).await?;
         let server = &assembled.server;
@@ -10076,7 +10081,7 @@ done
             directory.path(),
             r#"
 [server]
-num_workers = 1
+limits.cpu = 1
 [server.timeouts]
 index = "1s"
 symbols = "41ms"
@@ -15232,7 +15237,7 @@ done
     async fn stop_index_work(server: &RiftMcp) -> TestResult {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         server.index_supervisor().shutdown(deadline).await?;
-        let workers = u32::try_from(server.server_configuration().await.num_workers)?;
+        let workers = u32::try_from(server.server_configuration().await.limits.cpu)?;
         let reads = server.lanes.read.operations.acquire_many(workers);
         drop(tokio::time::timeout_at(deadline, reads).await??);
         let collection = server.lanes.collection.operations.acquire_many(workers);
@@ -16433,7 +16438,10 @@ done
             let first = first.lock().expect("no ask panics").take();
             if let Some((started, held)) = first {
                 let _ = started.send(());
-                let _ = held.recv();
+                while matches!(held.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                    rayon::yield_now();
+                    std::thread::yield_now();
+                }
             }
         };
         HeldSearch {

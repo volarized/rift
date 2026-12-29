@@ -318,9 +318,34 @@ const SERVED_EXIT_STATUS: i32 = 0;
 const FAILED_EXIT_STATUS: i32 = 1;
 
 /// Runs the `rift` process: parses the arguments, runs the command, and prints its
-/// outcome or its error. Must run inside a Tokio runtime.
-pub async fn run_process() -> ExitCode {
+/// outcome or its error.
+#[must_use]
+pub fn run_process() -> ExitCode {
     let (cli, path) = parse();
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    if cli.serves_foreground() {
+        let root = Path::new(".");
+        let limits = rift_mcp::repository::repository_serving(root).map_or_else(
+            || {
+                rift_server::load_configuration(root)
+                    .map(|configuration| configuration.server.limits)
+                    .unwrap_or_default()
+            },
+            |serving| serving.server.limits,
+        );
+        let cpu = usize::try_from(limits.cpu).unwrap_or(1);
+        builder.worker_threads(cpu).max_blocking_threads(cpu);
+    }
+    match builder.enable_all().build() {
+        Ok(runtime) => runtime.block_on(Box::pin(run_command(cli, path))),
+        Err(error) => {
+            eprintln!("rift: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_command(cli: Cli, path: String) -> ExitCode {
     let output = Output::of_process(cli.color, cli.format(), cli.verbosity());
     // The hook's stdout and stderr belong to Claude Code, which reads its answer alone.
     if let Some(line) = cli

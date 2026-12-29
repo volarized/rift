@@ -74,6 +74,7 @@ struct BuildPathRequests {
 #[derive(Debug, Clone)]
 pub struct WorkspaceContentCache {
     state: Arc<RwLock<ContentCacheState>>,
+    workers: Option<Arc<rayon::ThreadPool>>,
     pub(crate) object_bytes: Arc<Mutex<crate::source_bytes::ObjectBytes>>,
     held_trees: Arc<Mutex<HeldTrees>>,
     held_size: HeldSizeReading,
@@ -108,6 +109,7 @@ impl Default for WorkspaceContentCache {
             .map(Arc::new);
         Self {
             state: Arc::new(RwLock::new(ContentCacheState::default())),
+            workers: None,
             object_bytes: Arc::default(),
             held_trees: Arc::default(),
             held_size: HeldSizeReading::default(),
@@ -133,6 +135,21 @@ struct AttachedRepository {
 }
 
 impl WorkspaceContentCache {
+    /// Shares the server pool with work scheduled after publication.
+    #[must_use]
+    pub fn with_workers(mut self, workers: Arc<rayon::ThreadPool>) -> Self {
+        self.workers = Some(workers);
+        self
+    }
+
+    /// Runs on the attached server pool, or on the caller for standalone indexes.
+    pub fn on_workers<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
+        match &self.workers {
+            Some(pool) => pool.install(work),
+            None => work(),
+        }
+    }
+
     /// What the build manifest at `path` requests of the file system, parsed again only
     /// when `source` is another text than the one it was read from.
     pub(crate) fn build_path_request(

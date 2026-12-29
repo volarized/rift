@@ -24,6 +24,24 @@ const WILDCARD_OPENERS: [char; 4] = ['*', '?', '[', '{'];
 /// Every project and profile in this process shares one commit analysis.
 static ANALYSIS_TURN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
+/// Exclusive access to the process's commit analyzer. Wait for this before
+/// scheduling a pool job so a second worktree never blocks a worker needed by
+/// the first one's parallel comparison.
+pub struct AnalysisTurn {
+    _permit: tokio::sync::SemaphorePermit<'static>,
+}
+
+impl AnalysisTurn {
+    /// Waits without occupying a worker. Returns no turn if the queue closes.
+    pub async fn acquire() -> Option<Self> {
+        ANALYSIS_TURN
+            .acquire()
+            .await
+            .ok()
+            .map(|permit| Self { _permit: permit })
+    }
+}
+
 /// One commit a fill still owes the store: the commit, the commit it is
 /// compared with, whether history past it is out of the store's reach, and why its last
 /// analysis failed, when a fill tries it again.
@@ -292,6 +310,11 @@ pub struct HistoryAnalysis {
 }
 
 impl HistoryAnalysis {
+    /// Releases the Git object bytes kept between commit comparisons.
+    pub fn clear_objects(&self) {
+        self.cache.clear_objects();
+    }
+
     /// Opens the repository that versions `root` and compiles the policy one
     /// fill analyzes under: the `[source]` visibility, the language entries,
     /// the syntax bounds, and the `[providers.history]` strategy.
@@ -482,7 +505,7 @@ impl HistoryAnalysis {
         cancelled: &dyn Fn() -> bool,
         started: impl FnOnce(),
     ) -> Result<Option<AnalyzedCommit>, RiftError> {
-        let _turn = loop {
+        let permit = loop {
             if let Ok(turn) = ANALYSIS_TURN.try_acquire() {
                 break turn;
             }
@@ -492,6 +515,20 @@ impl HistoryAnalysis {
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
         started();
+        self.analyze_on_turn(&mut AnalysisTurn { _permit: permit }, pending, cancelled)
+    }
+
+    /// Analyzes one commit after the caller has reserved the analyzer.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error when the repository cannot be read.
+    pub fn analyze_on_turn(
+        &self,
+        _turn: &mut AnalysisTurn,
+        pending: &PendingCommit,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<AnalyzedCommit>, RiftError> {
         if cancelled() {
             return Ok(None);
         }

@@ -411,10 +411,10 @@ worktrees analyze the commits they share once. When that directory refuses write
 store could not open and walks git on each history read.
 
 A history task fills the store. The server spawns it at start, and it analyzes newest first, so
-recent history answers soon, writing bounded batches at the share of one core `cpu_share` sets.
+recent history answers soon, writing bounded batches within the shared [CPU and memory limits](/docs/developer/configuration#server).
 While a rebuild of an edited worktree runs or waits, the task pauses, at most 10 seconds for each
 commit, so it also finishes under edits that never stop. A read or a sync that waits for the
-history ends the pause. A read also ends the wait for an idle server and the rest after a commit.
+history ends the pause. A read also ends the wait for an idle server.
 A commit whose analysis fails does not stop the task: the store records the reason in place of the
 comparison, and a timeline passes over the commit. A failure that depends on the commit and the
 configured limits lasts. The task tries a commit that failed for any other reason again, after

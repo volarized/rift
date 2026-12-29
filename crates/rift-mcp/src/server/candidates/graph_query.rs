@@ -878,12 +878,7 @@ impl RiftMcp {
                     .await
             } else if let Some(required) = local_semantics {
                 Ok(Ok(self
-                    .acquire_semantic_inventory(
-                        resolved,
-                        required,
-                        query.constant_names(),
-                        deadline,
-                    )
+                    .acquire_semantic_inventory(resolved, required, query, deadline)
                     .await?))
             } else {
                 Ok(Ok(AcquiredAdjacency::default()))
@@ -1612,7 +1607,7 @@ impl QueryRetention<'_> {
             .min();
         let input = input.with_query(self.key.answer.clone(), bytes, expires);
         let mut response = None;
-        let limits = rift_server::RetainedViewLimits::from(self.configuration);
+        let limits = views.limits_for(self.configuration);
         views.capture_with(input, limits, |view| {
             let mut view = view.clone();
             if !constrain_provider_expiry(&mut view, self.provider_views())? {
@@ -1625,7 +1620,7 @@ impl QueryRetention<'_> {
             response = Some(query_page(Some(&view), answer, self.page_options(display))?);
             Ok(true)
         })?;
-        response.ok_or_else(retention_failure)
+        response.ok_or_else(|| errors::core::server_memory_limit().error())
     }
 
     fn page_options(&self, display: QueryDisplay) -> QueryPageOptions<'_> {

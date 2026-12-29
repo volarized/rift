@@ -900,7 +900,7 @@ impl WorkspaceSourcePolicy {
         );
         let selected = projected_walk(
             &self.root,
-            builder,
+            &builder,
             (self.limits.files_max, 0),
             &mut denied,
             cancelled,
@@ -3881,16 +3881,18 @@ impl WorkspaceIndex {
             languages,
             text_inclusion,
         )?);
-        Self::scanned(
-            (root, owner),
-            (limits, uses),
-            visibility,
-            language,
-            text_inclusion,
-            (None, None),
-            &cache,
-            cancelled,
-        )
+        cache.on_workers(|| {
+            Self::scanned(
+                (root, owner),
+                (limits, uses),
+                visibility,
+                language,
+                text_inclusion,
+                (None, None),
+                &cache,
+                cancelled,
+            )
+        })
     }
 
     /// Builds the next index from a whole scan of the tree under `visibility`, sharing every
@@ -3923,16 +3925,18 @@ impl WorkspaceIndex {
         visibility: &SourceVisibility,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
-        let mut rescanned = Self::scanned(
-            (self.root.clone(), self.owner.clone()),
-            (self.limits, StaticUses::Resolved),
-            visibility,
-            Arc::clone(&self.language),
-            &self.text_inclusion,
-            (Some(self), None),
-            &self.content_cache,
-            cancelled,
-        )?;
+        let mut rescanned = self.content_cache.on_workers(|| {
+            Self::scanned(
+                (self.root.clone(), self.owner.clone()),
+                (self.limits, StaticUses::Resolved),
+                visibility,
+                Arc::clone(&self.language),
+                &self.text_inclusion,
+                (Some(self), None),
+                &self.content_cache,
+                cancelled,
+            )
+        })?;
         if rescanned.indexes_text_of(self) {
             rescanned.text_revision = self.text_revision;
         }
@@ -4008,17 +4012,20 @@ impl WorkspaceIndex {
         if !self.accepts_base(base.index()) {
             return Ok(None);
         }
-        Self::scanned(
-            (self.root.clone(), self.owner.clone()),
-            (self.limits, StaticUses::Resolved),
-            visibility,
-            Arc::clone(&self.language),
-            &self.text_inclusion,
-            (Some(self), Some(base)),
-            &self.content_cache,
-            cancelled,
-        )
-        .map(Some)
+        self.content_cache
+            .on_workers(|| {
+                Self::scanned(
+                    (self.root.clone(), self.owner.clone()),
+                    (self.limits, StaticUses::Resolved),
+                    visibility,
+                    Arc::clone(&self.language),
+                    &self.text_inclusion,
+                    (Some(self), Some(base)),
+                    &self.content_cache,
+                    cancelled,
+                )
+            })
+            .map(Some)
     }
 
     /// Whether `base`, an index of another root, was derived under the inputs this index
@@ -5185,21 +5192,23 @@ impl WorkspaceIndex {
     /// An index that holds every file assembles its objects here too. The edits laid over it
     /// share them, so neither they nor a read that follows assemble one of them again.
     pub fn prepare_reads(&self) {
-        let _ = self
-            .symbol_declarations
-            .get_or_init(|| self.build_symbol_declarations().map(Arc::new));
-        rayon::join(
-            || {
-                if let Ok(view) = self.symbol_view()
-                    && self.base().is_none()
-                {
-                    view.objects().for_each(drop);
-                }
-            },
-            || {
-                let _ = self.documentation_layer();
-            },
-        );
+        self.content_cache.on_workers(|| {
+            let _ = self
+                .symbol_declarations
+                .get_or_init(|| self.build_symbol_declarations().map(Arc::new));
+            rayon::join(
+                || {
+                    if let Ok(view) = self.symbol_view()
+                        && self.base().is_none()
+                    {
+                        view.objects().for_each(drop);
+                    }
+                },
+                || {
+                    let _ = self.documentation_layer();
+                },
+            );
+        });
     }
 
     /// Builds the symbol view behind the publication of an edit, so the first query over it
@@ -5256,7 +5265,8 @@ impl WorkspaceIndex {
     /// over. Each layer holds its own, so every overlay of a base finds that of the base
     /// built.
     pub fn prepare_uses(&self) {
-        self.stated_uses().prepare_uses();
+        self.content_cache
+            .on_workers(|| self.stated_uses().prepare_uses());
         if let Some(base) = self.base() {
             base.index().prepare_uses();
         }
@@ -8480,7 +8490,7 @@ fn discover_counted(
     };
     let selected = selected_walk(
         root,
-        builder,
+        &builder,
         limits.files_max,
         0,
         &mut discovered.denied,
@@ -8536,7 +8546,7 @@ fn discover_forced(
     let held = discovered.source.len() + discovered.text.len() + discovered.lockfiles.len();
     let selected = selected_walk(
         root,
-        forced_walk(root, limits.directory_depth_max, reach, Arc::clone(matcher)),
+        &forced_walk(root, limits.directory_depth_max, reach, Arc::clone(matcher)),
         limits.files_max,
         held,
         &mut discovered.denied,
@@ -8750,7 +8760,7 @@ impl GitignoreChain {
         );
         let folders = projected_walk(
             root,
-            builder,
+            &builder,
             (limits.files_max, inputs.len()),
             &mut BTreeSet::new(),
             cancelled,

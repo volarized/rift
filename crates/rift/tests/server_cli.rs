@@ -1193,7 +1193,7 @@ fn config_set_during_the_first_index_build_finishes_within_the_stop_timeout() ->
         std::thread::sleep(POLL_INTERVAL);
     }
     let began = std::time::Instant::now();
-    let restarted = rift(root, &["config", "set", "server.num_workers", "5"])?;
+    let restarted = rift(root, &["config", "set", "server.limits.cpu", "5"])?;
     let took = began.elapsed();
     require_success(&restarted, "config restart during the first build")?;
     assert!(took < STOP_WAIT_MAX, "the config restart took {took:?}");
@@ -1202,8 +1202,8 @@ fn config_set_during_the_first_index_build_finishes_within_the_stop_timeout() ->
         second.pid, first.pid,
         "the config write replaces the process"
     );
-    assert_eq!(second.server.num_workers, 5, "{:?}", second.server);
-    assert_eq!(rift_server::load_configuration(root)?.server.num_workers, 5);
+    assert_eq!(second.server.limits.cpu, 5, "{:?}", second.server);
+    assert_eq!(rift_server::load_configuration(root)?.server.limits.cpu, 5);
 
     let text = stdout_of(&restarted);
     let lines: Vec<&str> = text.lines().collect();
@@ -1219,7 +1219,7 @@ fn config_set_during_the_first_index_build_finishes_within_the_stop_timeout() ->
     assert_eq!(
         lines[1],
         harness::status_text(
-            "⏳ Restarting the rift server, so that it uses server.num_workers = 5"
+            "⏳ Restarting the rift server, so that it uses server.limits.cpu = 5"
         ),
         "{text}"
     );
@@ -1604,7 +1604,7 @@ fn a_stop_right_after_a_startup_edit_leaves_no_server() -> TestResult {
 
     let file = root.join("rift.toml");
     let text = fs::read_to_string(&file)?;
-    fs::write(&file, format!("{text}num_workers = 3\n"))?;
+    fs::write(&file, format!("{text}limits.cpu = 3\n"))?;
     // The restart begins with the retired document: the stop below meets it.
     wait_for(START_POLL_ATTEMPT_COUNT, "the restart to begin", || {
         serving_document(root)
@@ -1689,6 +1689,14 @@ fn status_counts_the_held_and_indexed_worktrees() -> TestResult {
     assert!(line.contains("held of 16,"), "{line}");
     let json = rift(main, &["server", "status", "--json"])?;
     let document: serde_json::Value = serde_json::from_slice(&json.stdout)?;
+    assert!(text.contains("Memory: "), "{text}");
+    assert!(
+        document["memory_bytes"]
+            .as_u64()
+            .is_some_and(|used| used > 0),
+        "{document}"
+    );
+    assert_eq!(document["memory_limit_bytes"], 4_u64 << 30);
     assert_eq!(document["worktrees"]["total"], 2, "{document}");
     assert_eq!(document["worktrees"]["limit"], 16, "{document}");
     failure_window.passed();

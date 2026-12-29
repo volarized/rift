@@ -39,6 +39,8 @@ type PreparationStarted = Arc<dyn Fn(&tokio_util::sync::CancellationToken) + Sen
 enum InventorySeeds<'seeds> {
     /// These declarations.
     Declarations(&'seeds [SymbolAddress]),
+    /// Both ends of every call are selected by name.
+    Named(&'seeds [SymbolAddress]),
     /// These declarations, for the edges that end at one of `project`.
     Inferring {
         seeds: &'seeds [SymbolAddress],
@@ -53,7 +55,9 @@ impl InventorySeeds<'_> {
     /// The addresses, and whether the read asks for the edges that reach them.
     fn held(self) -> (Vec<SymbolAddress>, bool) {
         match self {
-            Self::Declarations(seeds) | Self::Inferring { seeds, .. } => (seeds.to_vec(), false),
+            Self::Declarations(seeds) | Self::Named(seeds) | Self::Inferring { seeds, .. } => {
+                (seeds.to_vec(), false)
+            }
             Self::Incoming(address) => (vec![address.clone()], true),
         }
     }
@@ -61,6 +65,7 @@ impl InventorySeeds<'_> {
     fn asked(self) -> InventoryAsked {
         match self {
             Self::Declarations(_) => InventoryAsked::Project,
+            Self::Named(seeds) => InventoryAsked::Named(seeds.to_vec()),
             Self::Inferring { .. } => InventoryAsked::Inferring,
             Self::Incoming(address) => InventoryAsked::Incoming(address.clone()),
         }
@@ -300,17 +305,17 @@ impl InventoryRead {
 impl RiftMcp {
     /// Acquires the calls, references and usages a whole-inventory query reads.
     ///
-    /// Published occurrence records supply static facts. Configured engines read every
-    /// established declaration in file groups under the shared request deadline. Without an
-    /// engine, a query that selects all its facts by constant `names` reads the captured facts
-    /// of the symbols that carry them and of the other ends of their edges, and no others.
+    /// Published occurrence records supply static facts. When both ends of each call
+    /// have fixed names, engines need only the declarations with those names. Other
+    /// engine queries read every declaration in file groups under the shared deadline.
     pub(in crate::server::candidates::graph_query) async fn acquire_semantic_inventory(
         &self,
         resolved: &ResolvedWorkspace,
         required: rift_search::sparql::SemanticInventory,
-        names: Option<&BTreeSet<String>>,
+        query: &rift_search::sparql::GraphQuery,
         deadline: RequestDeadline,
     ) -> Result<AcquiredAdjacency, RiftError> {
+        let names = query.constant_names();
         let reads = &resolved.published.reads;
         let mut acquired = AcquiredAdjacency::default();
         acquired.capture_edge_inventory(reads, required)?;
@@ -327,7 +332,7 @@ impl RiftMcp {
             || required.occurrences.is_some();
         if (!reads.uses_edge_engines(&engines) && !full_adjacency) || !resolved_adjacency {
             if let Some(names) = names {
-                self.acquire_named_facts(reads, names, &mut acquired)
+                self.acquire_named_facts(reads, names, &mut acquired, true)
                     .await?;
             }
             return Ok(acquired);
@@ -336,22 +341,37 @@ impl RiftMcp {
         let references = required.adjacency.references || required.occurrences.is_some();
         let enclosing = required.adjacency.references
             || required.occurrences.is_some_and(|usage| usage.enclosing);
-        let capture = Arc::clone(reads);
-        let (seeds, coverage) = self
-            .lanes
-            .read
-            .run("semantic inventory seeds", move || {
-                capture.local_search_view_input()?.inventory_seeds()
-            })
-            .await?;
-        acquired.partial |= coverage == rift_server::InventoryCoverage::Partial;
-        let workers = resolved
-            .published
-            .configuration
-            .server_configuration()
-            .num_workers;
+        // An incoming edge alone cannot be narrowed this way. A different caller
+        // might have no captured edge and be known only to a language server.
+        if required.adjacency.calls
+            && query.names_both_ends_of_calls()
+            && let Some(names) = names
+        {
+            self.acquire_named_facts(reads, names, &mut acquired, false)
+                .await?;
+        }
+        let seeds = if let Some(symbols) = &acquired.named_symbols {
+            acquired.partial |= !reads.workspace_index().symbol_view()?.objects_complete();
+            symbols.iter().cloned().collect()
+        } else {
+            let capture = Arc::clone(reads);
+            let (seeds, coverage) = self
+                .lanes
+                .read
+                .run("semantic inventory seeds", move || {
+                    capture.local_search_view_input()?.inventory_seeds()
+                })
+                .await?;
+            acquired.partial |= coverage == rift_server::InventoryCoverage::Partial;
+            seeds
+        };
+        let workers = self.lanes.read.rayon_pool.current_num_threads();
         let inventory = InventorySelection {
-            seeds: InventorySeeds::Declarations(&seeds),
+            seeds: if acquired.named_symbols.is_some() {
+                InventorySeeds::Named(&seeds)
+            } else {
+                InventorySeeds::Declarations(&seeds)
+            },
             facts: rift_server::EngineInventorySelection {
                 calls: required.adjacency.calls,
                 references,
@@ -363,7 +383,7 @@ impl RiftMcp {
                     extends: required.adjacency.heritage.extends,
                     implements: required.adjacency.heritage.implements,
                 },
-                batch_inputs: usize::try_from(workers).unwrap_or(1),
+                batch_inputs: workers,
             },
         };
         if resolved.stale.is_some() {
@@ -402,16 +422,20 @@ impl RiftMcp {
     ) -> Result<(), RiftError> {
         let reads = &resolved.published.reads;
         let capture = Arc::clone(reads);
+        let selected = acquired.captured_records.take();
         let (records, owners) = self
             .lanes
             .run_graph_query("captured occurrence inventory", move |cancellation| {
-                let records =
-                    super::captured_records(&capture, required, &|| cancellation.is_cancelled())?;
-                let owners = capture.external_target_owners_of(&records);
+                let records = match selected {
+                    Some(records) => records,
+                    None => Arc::new(super::captured_records(&capture, required, &|| {
+                        cancellation.is_cancelled()
+                    })?),
+                };
+                let owners = capture.external_target_owners_of(records.iter());
                 Ok((records, owners))
             })
             .await?;
-        let records = Arc::new(records);
         acquired.captured_records = Some(Arc::clone(&records));
         acquired.standard_targets = self
             .name_standard_targets(
@@ -439,6 +463,7 @@ impl RiftMcp {
         reads: &Arc<rift_server::ReadService>,
         names: &BTreeSet<String>,
         acquired: &mut AcquiredAdjacency,
+        include_other_ends: bool,
     ) -> Result<(), RiftError> {
         let capture = Arc::clone(reads);
         let names = names.clone();
@@ -449,7 +474,9 @@ impl RiftMcp {
             .await?;
         if let Some(facts) = facts {
             let mut symbols = facts.symbols;
-            symbols.extend(facts.ends);
+            if include_other_ends {
+                symbols.extend(facts.ends);
+            }
             acquired.named_symbols = Some(symbols);
             acquired.captured_records = Some(Arc::new(facts.records));
         }
@@ -719,7 +746,10 @@ impl RiftMcp {
         let capture = Arc::clone(&reads);
         let asked = Arc::clone(engines);
         let selection = inventory.facts;
-        if seeds.len() > 1 && reads.uses_edge_engines(engines) {
+        if seeds.len() > 1
+            && !matches!(inventory.seeds, InventorySeeds::Named(_))
+            && reads.uses_edge_engines(engines)
+        {
             // Each engine answer below is compared with the captured edges of its seeds.
             self.assembled_edges(&reads).await?;
         }
@@ -1011,11 +1041,7 @@ impl RiftMcp {
         occurrences: Option<rift_search::sparql::OccurrenceSelection>,
         end: tokio::time::Instant,
     ) -> Result<Arc<InventoryRead>, RiftError> {
-        let workers = resolved
-            .published
-            .configuration
-            .server_configuration()
-            .num_workers;
+        let workers = self.lanes.read.rayon_pool.current_num_threads();
         let facts = rift_server::EngineInventorySelection {
             calls: kind == EdgeKind::Calls,
             references: kind == EdgeKind::References,
@@ -1023,7 +1049,7 @@ impl RiftMcp {
             enclosing: kind == EdgeKind::References,
             occurrences,
             types,
-            batch_inputs: usize::try_from(workers).unwrap_or(1),
+            batch_inputs: workers,
         };
         let entries = &resolved.published.engine_inventory.entries;
         let is_held = entries.lock().await.holds(facts);

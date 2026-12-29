@@ -531,7 +531,10 @@ impl RiftMcp {
             .served_revision()
             .map_err(read_failure)?;
         let mut response = None;
-        let limits = rift_server::RetainedViewLimits::from(&configuration.query);
+        let limits = rift_server::RetainedViewLimits::for_server(
+            &configuration.query,
+            self.lanes.memory.limit(),
+        );
         refuse_late_search().map_err(read_failure)?;
         views
             .capture_with(material, limits, |view| {
@@ -552,7 +555,7 @@ impl RiftMcp {
             .map_err(read_failure)?;
         response
             .map(|response| SearchCandidateResult::Captured(Box::new(response)))
-            .ok_or_else(|| unavailable("retained read material exceeds the byte bound"))
+            .ok_or_else(|| read_failure(errors::core::server_memory_limit().error()))
     }
 
     async fn package_candidate_pool(

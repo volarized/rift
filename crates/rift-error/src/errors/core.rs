@@ -65,15 +65,6 @@ error_namespace! {
         },
     }
 
-    configuration_history_cpu_share_invalid {
-        message = "history CPU share is outside its accepted range",
-        action = "correct the reported configuration field, then retry",
-        fields = {
-            field: optional(string),
-            share: optional(string),
-        },
-    }
-
     configuration_history_release_pattern_invalid {
         message = "history release pattern is invalid",
         action = "correct the reported configuration field, then retry",
@@ -633,6 +624,12 @@ error_namespace! {
         fields = {
             identity: required(string),
         },
+    }
+
+    server_memory_limit {
+        message = "this request alone exceeds server.limits.memory",
+        action = "narrow the request or raise server.limits.memory in rift.toml",
+        fields = {},
     }
 
     symbol_fqdn_invalid {

@@ -1011,7 +1011,7 @@ fn authenticated_router(
                 let syncs = status_syncs.clone();
                 let idle = Arc::clone(&status_idle);
                 async move {
-                    let mut status = server_status(&idle);
+                    let mut status = server_status(&idle, server.collection_gate().memory.limit());
                     let mut index = server.index_status().await;
                     if let Some(sync) = syncs.running() {
                         index.indexing = true;
@@ -1176,10 +1176,13 @@ async fn stop_server(State(stop): State<CancellationToken>) -> StatusCode {
 }
 
 /// The server's work and memory, from its request tracker and its own instruments: both
-/// worker lanes' `worker_pool.permit.count` and the process's `process.memory.usage`,
-/// collected through the in-process readings the server installed. A status request is
+/// worker lanes' `worker_pool.permit.count` and the server's live memory use
+/// across its heap and language servers. A status request is
 /// never tracked, so it neither counts itself nor delays the idle deadline.
-pub(crate) fn server_status(idle: &IdleTracker) -> rift_protocol::lock::ServerStatus {
+pub(crate) fn server_status(
+    idle: &IdleTracker,
+    memory_limit_bytes: u64,
+) -> rift_protocol::lock::ServerStatus {
     let requests = idle.active_requests();
     let snapshot = rift_tracing::process_readings().map(|readings| readings.collect());
     let reading = |name: &str, labels: &[(&str, &str)]| {
@@ -1205,7 +1208,8 @@ pub(crate) fn server_status(idle: &IdleTracker) -> rift_protocol::lock::ServerSt
                 .saturating_add(used),
             idle: available,
         },
-        memory_bytes: reading("process.memory.usage", &[]),
+        memory_bytes: Some(rift_tracing::server_memory_bytes()),
+        memory_limit_bytes,
         held_workspaces: None,
     }
 }
@@ -2571,7 +2575,10 @@ mod tests {
             .route(
                 STATUS_PATH,
                 axum::routing::get(move || {
-                    std::future::ready(status_document(&server_status(&status_idle)))
+                    std::future::ready(status_document(&server_status(
+                        &status_idle,
+                        rift_protocol::configuration::SERVER_MEMORY_DEFAULT,
+                    )))
                 }),
             )
             .route(
@@ -2628,6 +2635,7 @@ mod tests {
                 idle: u64::MAX,
             },
             memory_bytes: Some(u64::MAX),
+            memory_limit_bytes: u64::MAX,
             held_workspaces: Some(u64::MAX),
         };
         let mut bytes = serde_json::to_vec(&status).expect("status");

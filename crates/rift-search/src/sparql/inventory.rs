@@ -179,6 +179,10 @@ impl GraphQuery {
     /// combines the solutions. `None` when some pattern reads more than that.
     #[must_use]
     pub fn constant_names(&self) -> Option<&BTreeSet<String>> {
+        self.named_selection().map(|selection| &selection.names)
+    }
+
+    fn named_selection(&self) -> Option<&NamedSelection> {
         let admission = self.admission();
         if admission.embedded_patterns > 0
             || admission.named_local
@@ -186,12 +190,28 @@ impl GraphQuery {
         {
             return None;
         }
-        admission.names.as_ref()
+        admission.selection.as_ref()
+    }
+
+    /// Whether the only relations are calls with a literal name on both ends.
+    /// Then no caller outside the selected names can supply an engine edge.
+    #[must_use]
+    pub fn names_both_ends_of_calls(&self) -> bool {
+        self.named_selection()
+            .is_some_and(|selection| selection.calls_only)
     }
 }
 
+/// Names sufficient to select the facts read by a pattern or query.
+#[derive(Clone, Debug)]
+pub(super) struct NamedSelection {
+    pub(super) names: BTreeSet<String>,
+    /// All relations are calls with literal names at both ends.
+    pub(super) calls_only: bool,
+}
+
 /// The constant names of one basic graph pattern, when they select every fact it reads.
-pub(super) fn constant_names(patterns: &[TriplePattern]) -> Option<BTreeSet<String>> {
+pub(super) fn constant_names(patterns: &[TriplePattern]) -> Option<NamedSelection> {
     let constant = |pattern: &TriplePattern| match &pattern.object {
         TermPattern::Literal(name) if property(pattern) == Some("name") => {
             Some(name.value().to_owned())
@@ -221,10 +241,18 @@ pub(super) fn constant_names(patterns: &[TriplePattern]) -> Option<BTreeSet<Stri
         Some(_) => relation(pattern) && (named(&pattern.subject) || named(&pattern.object)),
         None => class(pattern) == Some("Symbol") && reached(&pattern.subject),
     };
-    patterns
-        .iter()
-        .all(selected)
-        .then(|| patterns.iter().filter_map(constant).collect())
+    patterns.iter().all(selected).then(|| {
+        let calls_only = patterns.iter().all(|pattern| {
+            !relation(pattern)
+                || (property(pattern) == Some("calls")
+                    && named(&pattern.subject)
+                    && named(&pattern.object))
+        });
+        NamedSelection {
+            names: patterns.iter().filter_map(constant).collect(),
+            calls_only,
+        }
+    })
 }
 
 impl SemanticInventory {

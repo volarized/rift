@@ -40,7 +40,8 @@ pub use engine_read::{
 };
 pub use history::{FillCounts, FillProgress, StoredHistory};
 pub use history_fill::{
-    AnalyzedCommit, FillPlan, HistoryAnalysis, PendingCommit, UnversionedTag, release_version,
+    AnalysisTurn, AnalyzedCommit, FillPlan, HistoryAnalysis, PendingCommit, UnversionedTag,
+    release_version,
 };
 pub use read::{
     AddressEdges, AddressUses, AwaitedCommit, CandidateEdgeProjection, CapturedEdge, CapturedEdges,

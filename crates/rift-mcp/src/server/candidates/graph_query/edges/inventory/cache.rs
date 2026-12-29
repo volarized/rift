@@ -22,6 +22,8 @@ pub(super) enum InventoryAsked {
     /// Each declaration of the project.
     #[default]
     Project,
+    /// Just the declarations whose names can supply the calls.
+    Named(Vec<SymbolAddress>),
     /// Each declaration in a language that infers types, for the edges that end in the project.
     Inferring,
     /// What can have an edge to this type of the project.

@@ -496,6 +496,7 @@ impl std::ops::Deref for PulledDiagnostics {
 /// [`EngineSession::shutdown`] only wait on and kill a process that exists.
 pub struct EngineSession {
     child: Option<Child>,
+    _process: Option<rift_tracing::EngineProcess>,
     stdin: EngineWriter,
     stdout: EngineReader,
     stderr_drain: tokio::task::JoinHandle<CapturedStream>,
@@ -643,6 +644,10 @@ impl EngineSession {
     ) -> Result<Self, RiftError> {
         let root = TreeRoot::new(workspace_root)?;
         let mut session = Self {
+            _process: child
+                .as_ref()
+                .and_then(Child::id)
+                .map(rift_tracing::EngineProcess::register),
             child,
             stdin,
             stdout,

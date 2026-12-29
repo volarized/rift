@@ -885,11 +885,11 @@ lexical_weight = 0.6
     /// `Duration` are names only this repository holds.
     #[test]
     fn test_a_value_of_the_wrong_shape_names_its_key_and_a_value_it_takes() {
-        let error = accept("[server]\nnum_workers = \"four\"\n")
+        let error = accept("[server]\nlimits.cpu = \"four\"\n")
             .expect_err("a value of the wrong shape must refuse the file");
         let message = error.to_string();
         assert!(
-            message.contains("key server.num_workers"),
+            message.contains("key server.limits.cpu"),
             "the refusal names the key: {message}"
         );
         assert!(

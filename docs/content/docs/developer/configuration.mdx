@@ -32,7 +32,7 @@ The configuration allows you to describe settings read at different points:
 | Tables | When changes apply |
 | --- | --- |
 | `[server]` keys `workspaces`, `validation_interval` and all of `[server.timeouts]` | At once in the running server |
-| `[server]` keys `num_workers`, `port`, `port_range`; `[logs]`, `[providers.history]` | On server start; `rift config set` restarts a running server |
+| `[server]` keys `limits`, `port`, `port_range`; `[logs]`, `[providers.history]` | On server start; `rift config set` restarts a running server |
 | `[search]` keys `pool_slots`, `search.timeouts.database`, `journal_size_limit`, `pattern_compiled_size`; `[search.lexical]`, `[search.ranking]` | On server start; the index database and search tier keep these settings while running |
 | `[projects]`, and the names and `root` folders in `[profiles]` | When `rift mcp` starts; reconnect each agent's MCP client |
 | `[telemetry]` and user-scope settings | Before each request |
@@ -137,9 +137,6 @@ for a named process applies only to projects that define it.
 and index rebuilds:
 
 ```toml
-[server]
-num_workers = 4
-
 [server.timeouts]
 index = "10s"
 git = "3s"
@@ -153,20 +150,40 @@ map = "10s"
 search = "10s"
 ```
 
-- `num_workers` caps concurrent blocking operations and sizes the worker pool of each of two
-  lanes, 1 to 64: reads run on one lane and index collection on the other, so a read never waits
-  for a worker that collection holds. Graph queries run beside the read workers, one fewer at once
-  than there are read workers and at least one, so the short steps of other requests keep every
-  read worker while long queries run. A search that only lists its hits is such a short step too,
-  as long as there are at most 1,000 and no two describe the same symbol. With 1, one
-  graph query and one short step can run at the same time, builds run one at a time, and an edit
-  can wait while the whole index of another worktree is built
+The server shares these defaults across all its worktrees and projects.
+
+```toml
+[server.limits]
+cpu = 2
+memory = "4gb"
+```
+
+- `server.limits.cpu` accepts 1 to 64 CPUs and defaults to 2. File discovery, indexing,
+  graph queries and history analysis share this limit. Language servers run separately.
+- `server.limits.memory` accepts `512mb` to `1024gb` and defaults to `4gb` (4 GiB).
+  `rift server status` shows live allocations and language server memory together, and the limit.
+
+To change either value, run the corresponding command.
+
+```sh
+rift config set server.limits.cpu 4
+rift config set server.limits.memory 8gb
+```
+
+The environment variables are `RIFT_SERVER_LIMITS_CPU` and `RIFT_SERVER_LIMITS_MEMORY`.
+When memory runs low, Rift pauses history analysis and clears cached Git objects. It releases
+idle linked worktrees in order of oldest activity, stops idle language servers and runs large
+operations one at a time. Rift keeps the main worktree and any worktree starting, stopping or
+answering a request. A request that alone exceeds the limit names `server.limits.memory`.
+
+The other `[server]` keys control waits and the listening port.
+
 - `port` pins the exact loopback port, 1024 or above. When `port` is omitted, the server picks
   the first free port from `port_range`, which defaults to `{ min = 12000, max = 13000 }`.
   The two keys exclude each other.
 
 The worker pool exists before the first request, so the server sizes it once at startup.
-A change to `num_workers`, `port` or `port_range` applies through the restart described under
+A change to `limits`, `port` or `port_range` applies through the restart described under
 [Applying changes](#applying-changes). The running server applies the other keys of this table.
 
 <VersionBadge version="v0.0.47" />
@@ -1198,7 +1215,6 @@ max_revisions = 100
 strategy = "everything"
 batch_commits = 25
 batch_size = "1000000b"
-cpu_share = 0.25
 ```
 
 `enabled = false` turns the history provider off: the server refuses a revision-addressed read -
@@ -1222,15 +1238,14 @@ background, and the configuration allows you to describe:
   `v[1`, is refused
 - `batch_commits` - how many commits one store write holds, 1 to 10000
 - `batch_size` - how many parsed bytes one store write holds past its first commit, 1kb to 1gb
-- `cpu_share` - the share of one core the fill parses at, above 0.0 up to 1.0
 
 `selective` orders the releases by the version each tag name spells once the pattern's literal
 text up to its first digit or wildcard is stripped: `1.*` reads `1.80.0` whole, and `v0.0.*`
 strips the `v`. A matched tag whose rest is no semantic version, such as `0.10`, is left out, and
 the server records it under `rift server logs --component history`.
 
-A fill waits a bounded time for the server to run no request before each batch, then parses at
-`cpu_share`, pausing after each commit. While a read waits for the history, the fill does neither.
+A fill waits a bounded time for the server to run no request before each batch.
+A read waiting for history ends this wait.
 The server reads this table at startup;
 [Applying changes](#applying-changes) says when it restarts. The store keeps the revisions of each
 server build and strategy apart, so changing `strategy` or `releases` fills it again.
@@ -1319,25 +1334,22 @@ returns a typed error. The caller can reduce `max_results`.
 
 <VersionBadge version="v0.0.84" />
 
-The server retains query results internally for up to 15 minutes. Two `[search.query]` keys
-bound the retained views. The same bounds apply separately to proxy symbol read and combined
-query answer stores. The 16 MiB symbol response bound still applies:
+The server retains query results internally for up to 15 minutes. The view count and
+`server.limits.memory` bound the retained views. When you query several projects, the proxy also
+uses these bounds for saved symbol and query answers. Symbol responses still have a 16 MiB limit.
 
 ```toml
 [search.query]
 retained_views = 256
-retained_size = "8gb"
 ```
 
 - `retained_views` caps the views one server retains, 1 to 4096, default `256`.
-- `retained_size` caps the bytes of the encoded query results the retained views hold, 1mb to
-  64gb, default `8gb`.
 
 A new capture or publication that passes a bound releases the least recently used views first.
 An answer and each later page from its view count as a use. A later page with rows of a released
-view fails with `invalid_request` and asks for page 1 again. A new view whose own result exceeds
-`retained_size` is refused with `temporarily_unavailable`. A query over several projects fails
-with `invalid_request` when its answer has several pages and exceeds `retained_size`.
+view fails with `invalid_request` and asks for page 1 again. If one result alone exceeds
+`server.limits.memory`, the error names that setting. Narrow the query or raise the limit. A query over several projects fails
+with `invalid_request` when its answer has several pages and exceeds `server.limits.memory`.
 
 A symbol with several independent definitions makes a graph query evaluate once per combination of them.
 `resolutions` in `[search.query]` caps those evaluations, 1 to 4096, default `64`. A query

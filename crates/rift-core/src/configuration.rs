@@ -726,12 +726,6 @@ mod tests {
                 evidence: &[("min", "9001"), ("max", "9000")],
             },
             Case {
-                violation: ConfigurationViolation::HistoryCpuShareInvalid { share: 1.5 },
-                slug: "rift.core.configuration_history_cpu_share_invalid",
-                message: "history CPU share is outside its accepted range",
-                evidence: &[("field", "providers.history.cpu_share"), ("share", "1.5")],
-            },
-            Case {
                 violation: ConfigurationViolation::HistoryReleasesMissing,
                 slug: "rift.core.configuration_history_releases_missing",
                 message: "selective history strategy has no release pattern",

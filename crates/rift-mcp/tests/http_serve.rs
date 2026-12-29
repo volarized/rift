@@ -29,7 +29,7 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 const STOP_DEADLINE: Duration = Duration::from_secs(10);
 
 /// A server table whose worker count breaks its documented bound.
-const INVALID_CONFIGURATION: &str = "[server]\nnum_workers = 0\n";
+const INVALID_CONFIGURATION: &str = "[server]\nlimits.cpu = 0\n";
 
 /// A `[server]` table at the shortest accepted idle span.
 const SHORT_IDLE_CONFIGURATION: &str = r#"

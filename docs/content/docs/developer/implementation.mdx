@@ -196,27 +196,18 @@ unchecked. The server still mints its token and writes it into `.rift/server.jso
 
 <VersionBadge version="v0.0.47" />
 
-Filesystem and parser work of reads and builds runs on two lanes, each with its own named Rayon pool: reads and
-the control steps of a request on the read lane (`rift-read-N` threads), index collection and
-publication on the collection lane (`rift-index-N` threads). Each lane admits `num_workers`
-operations before a Tokio blocking task enters its pool, so collection that holds every
-collection worker leaves every read worker free. A graph query runs on a thread of its own,
-outside the pool and with a pool thread's stack: a step that waits in the pool for its
-parallel parts would otherwise take the query over and end after it. Graph queries hold no read
-permit: they have places of their own, one fewer than `num_workers` and at least one, and a query
-stops when its request ends or reaches its deadline. A query that only turns the hits of one
-search into rows runs under a read permit instead of in such a
-place while there are at most 1,000 hits and no two of one symbol: its patterns start at the hit, no
-two of them lead to the same variable, and at most one reads a field of several values, so its time
-grows with the hits. While a read waits for a worker, two
-sorts of builds start, one of each at a time: the rebuild of an edit, a commit or a moved folder
-included, and a build of a worktree that a request asked for. An edit that needs a whole new
-index, such as one of a table that decides what a file holds, starts then only when a request
-asked for its worktree. The background check of a whole workspace runs on one thread of its own
-(`rift-validate-0`), one workspace at a time. Cancellation is checked between files. The
-`[server] num_workers` setting sizes each worker pool. A read spends its tool time waiting
+The server sizes its Tokio runtime and one Rayon pool from `server.limits.cpu`.
+Reads, collection and validation queue separately. File discovery runs on the calling worker.
+Graph queries, parallel parsing, worktree preparation and commit analysis use the same pool.
+The server checks cancellation between files and while it compares Git trees.
+A read spends its tool time waiting
 for a worker and reading the answer. Indexing and validation can wait for a worker until
 the server stops. Closing storage after a refused workspace open has a fixed limit of 30s.
+
+The allocator counts live Rust heap bytes. The server adds the resident bytes of each
+language server and its descendants once. This count excludes allocator overhead and
+allocations outside the wrapper. The [server settings](/docs/developer/configuration#server)
+describe how the server releases memory.
 
 Freeing a large index can take longer than closing the listener. After the index supervisor
 stops, Tokio's blocking pool releases the retained index while the foreground process finishes
@@ -565,7 +556,7 @@ during this restart.
 
 The repository process reads its server settings from the main worktree, as the
 [`[server]` configuration](/docs/developer/configuration#server) describes. It watches that
-`rift.toml` and takes over an edited value while it runs. An edit of `num_workers`, `port`, or
+`rift.toml` and takes over an edited value while it runs. An edit of `limits`, `port`, or
 `port_range` restarts it, because these size its worker pools and name its listener.
 [Applying changes](/docs/developer/configuration#applying-changes) lists the settings outside
 `[server]` that restart it too.
@@ -1046,7 +1037,7 @@ Commit messages sit in an FTS5 table with external content over the commit rows,
 tokenizer the lexical store uses. Deleting a commit issues FTS5's `'delete'` command while the row
 still holds the message the entry was indexed from.
 
-The history task runs on the runtime's blocking threads, outside the `[server] num_workers` pool.
+The history task analyzes one commit at a time on the shared pool.
 Its spans time each wait for an idle server (`history.idle_wait`), each pause for the rebuild of
 an edited worktree and the requests that compare the tree after it (`history.build_wait`), each
 batch (`history.batch`, `history.analyze`, `history.write`), and each plan (`history.plan`).

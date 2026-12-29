@@ -18,7 +18,7 @@ lines; their outcome output keeps its existing format.
 
 <CliCommand path="config set" />
 
-Changes to `server.num_workers`, `server.port`, `server.port_range`, `[logs]` and
+Changes to `server.limits.cpu`, `server.limits.memory`, `server.port`, `server.port_range`, `[logs]` and
 `[providers.history]` restart the running server so that it reads the new value. The running
 server applies the other `[server]` keys, such as `server.workspaces`, without a restart.
 The search database, ranking and compiled pattern settings also require a restart; the
@@ -27,8 +27,16 @@ The restart stops reads in progress. Add `--no-restart` to write the file and re
 with `rift server restart`:
 
 ```sh
-rift config set --no-restart server.num_workers 8
+rift config set --no-restart server.limits.cpu 8
 ```
+
+To give the server up to 8 GiB of memory, run
+
+```sh
+rift config set server.limits.memory 8gb
+```
+
+Run `rift server status` to see how much memory the server uses and its limit.
 
 When the running server cannot be asked to keep its settings, `--no-restart` writes nothing
 and exits with code 1 and `config_hold_failed`.

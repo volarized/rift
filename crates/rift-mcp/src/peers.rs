@@ -789,7 +789,7 @@ pub(crate) struct Yielding {
 }
 
 impl Yielding {
-    /// Runs `work` on one thread of its own. Between two of its phases it waits while a
+    /// Runs `work` on the shared server pool. Between two of its phases it waits while a
     /// build or a read waits or runs, for reads as long as `reads` allows. It stops once the
     /// checkout does or its publication lies over another index. The thread belongs to no
     /// runtime, so a stopping server does not wait for the phase it is in.
@@ -799,14 +799,13 @@ impl Yielding {
         + Send
         + 'static,
     ) -> Result<Answer, rift_error::RiftError> {
-        self.run_awaited(1, || false, work).await
+        self.run_awaited(|| false, work).await
     }
 
-    /// As [`Self::run`] on a pool of `threads` threads, and gives way no longer while
+    /// As [`Self::run`] on the server pool, and gives way no longer while
     /// `is_awaited` answers that a request waits for the work itself.
     pub(crate) async fn run_awaited<Answer: Send + 'static>(
         self,
-        threads: usize,
         is_awaited: impl Fn() -> bool + Send + Sync + 'static,
         work: impl FnOnce(&(dyn Fn() -> bool + Sync)) -> Result<Answer, rift_error::RiftError>
         + Send
@@ -818,27 +817,20 @@ impl Yielding {
                 .detail(detail)
                 .error()
         };
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|_| "rift-fold".to_owned())
-            .stack_size(crate::blocking::WORKER_STACK_BYTES)
-            // Without a handler a panic in the pool ends the process. The dropped sender
-            // answers for it here.
-            .panic_handler(|_| {})
-            .build()
-            .map_err(|error| failed(error.to_string()))?;
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        pool.spawn(move || {
+        let pool = self
+            .gate
+            .pool()
+            .ok_or_else(|| failed("no worker pool".to_owned()))?;
+        crate::blocking::on_pool(&pool, move || {
             let gives_way = || {
                 let ends = || self.cancellation.is_cancelled() || is_awaited();
                 self.gate.blocking_give_way(&self.reads, &ends);
                 self.cancellation.is_cancelled() || !lies_over(&self.validation, &self.found)
             };
-            let _ = sender.send(work(&gives_way));
-        });
-        receiver
-            .await
-            .map_err(|_| failed("the fold ended without an answer".to_owned()))?
+            work(&gives_way)
+        })
+        .await
+        .map_err(|_| failed("the fold ended without an answer".to_owned()))?
     }
 }
 
@@ -1651,7 +1643,7 @@ mod tests {
         // The worktree holds its own `lib.rs` beside the edited file.
         for (context, own_files, settings) in [(&main, 1, [2, 16]), (&linked, 2, [3, 8])] {
             for workers in settings {
-                let text = format!("{committed}[server]\nnum_workers = {workers}\n");
+                let text = format!("{committed}[server]\nlimits.cpu = {workers}\n");
                 let before = held(context).await;
                 edit(context, path.as_str(), &text).await?;
                 let after = held(context).await;
@@ -2800,7 +2792,6 @@ mod tests {
             found: held(&main).await,
         };
         let work = tokio::spawn(work.run_awaited(
-            2,
             move || awaited.load(Ordering::SeqCst),
             |gives_way| Ok(gives_way()),
         ));

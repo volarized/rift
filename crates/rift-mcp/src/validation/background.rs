@@ -1295,11 +1295,9 @@ mod tests {
         let published = Arc::clone(&context.published);
         let validation = Arc::clone(&context.validation);
         let lane = context.lanes.validation.clone();
-        // The one thread of the lane waits here, and the check behind it.
-        let (release, held) = std::sync::mpsc::channel::<()>();
-        lane.rayon_pool.spawn(move || {
-            let _ = held.recv();
-        });
+        // A comparison keeps the admitted check paused on the only worker.
+        // The edit must use that worker before the comparison ends.
+        let release = context.lanes.gate.comparing();
         let asked = Arc::new(Mutex::new(Vec::new()));
         let captures = Arc::clone(&asked);
         let watcher = super::super::unwatched(root, &validation)?;

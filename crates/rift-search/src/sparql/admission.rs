@@ -48,7 +48,7 @@ pub(super) struct Admission {
     /// What kept `semantics` from being selected, as a refusal names it.
     pub(super) unserved: Option<String>,
     /// The constant names that select every fact the patterns read, while they do.
-    pub(super) names: Option<BTreeSet<String>>,
+    pub(super) selection: Option<super::inventory::NamedSelection>,
     pub(super) reification: EdgeReification,
     /// The predicates of the facts outside retrieval services that can take part in the answer,
     /// or `None` when every fact can. Whether the local graph has a fact at all is no part of it.
@@ -133,7 +133,10 @@ pub(super) fn admit(query: &mut Query, limits: &GraphLimits) -> Result<Admission
             ..Default::default()
         },
         semantics: (!describes).then(SemanticInventory::default),
-        names: Some(BTreeSet::new()),
+        selection: (!describes).then_some(super::inventory::NamedSelection {
+            names: BTreeSet::new(),
+            calls_only: true,
+        }),
         predicates: (!describes).then(BTreeSet::new),
         named_local,
         ..Admission::default()
@@ -387,7 +390,7 @@ fn admit_pattern<'a>(
             admission.history.supported = false;
             admission.include(|required, _| required.include_path(path));
             admission.read_predicates(path_predicates(path));
-            admission.names = None;
+            admission.selection = None;
         }
         QueryExpression::Bgp { patterns } if !pending.in_retrieval && !patterns.is_empty() => {
             admission.base.any = true;
@@ -411,9 +414,11 @@ fn admit_pattern<'a>(
             admission.include(|required, reifier| {
                 required.include_patterns(patterns, &pending.symbols, &mut reifier.required)
             });
-            admission.names = admission.names.take().and_then(|mut names| {
-                names.extend(super::inventory::constant_names(patterns)?);
-                Some(names)
+            admission.selection = admission.selection.take().and_then(|mut selection| {
+                let pattern = super::inventory::constant_names(patterns)?;
+                selection.names.extend(pattern.names);
+                selection.calls_only &= pattern.calls_only;
+                Some(selection)
             });
             admission.symbol_only &= super::requirements::symbol_patterns(patterns, &symbols)
                 .is_some_and(|selection| {

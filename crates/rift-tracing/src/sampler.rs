@@ -178,5 +178,116 @@ pub(crate) fn observe_process(reader: impl ProcessReader) -> bool {
     })
 }
 
+static HEAP: std::sync::OnceLock<fn() -> u64> = std::sync::OnceLock::new();
+static ENGINES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Registers the executable's live allocation counter.
+pub fn install_heap_reader(read: fn() -> u64) {
+    let _ = HEAP.set(read);
+}
+
+/// One live language server, registered until its session closes or is dropped.
+#[derive(Debug)]
+pub struct EngineProcess(u32);
+
+impl EngineProcess {
+    /// Tracks the process and its descendants.
+    #[must_use]
+    pub fn register(pid: u32) -> Self {
+        ENGINES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(pid);
+        Self(pid)
+    }
+}
+
+impl Drop for EngineProcess {
+    fn drop(&mut self) {
+        let mut engines = ENGINES.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(position) = engines.iter().position(|pid| *pid == self.0) {
+            engines.swap_remove(position);
+        }
+    }
+}
+
+fn tree_bytes(roots: &[u32], processes: impl Iterator<Item = (u32, Option<u32>, u64)>) -> u64 {
+    let mut children = std::collections::HashMap::<u32, Vec<u32>>::new();
+    let mut sizes = std::collections::HashMap::new();
+    for (pid, parent, bytes) in processes {
+        if let Some(parent) = parent {
+            children.entry(parent).or_default().push(pid);
+        }
+        sizes.insert(pid, bytes);
+    }
+    let mut pending = roots.to_vec();
+    let mut total = 0_u64;
+    while let Some(pid) = pending.pop() {
+        if let Some(bytes) = sizes.remove(&pid) {
+            total = total.saturating_add(bytes);
+            if let Some(descendants) = children.remove(&pid) {
+                pending.extend(descendants);
+            }
+        }
+    }
+    total
+}
+
+/// Live heap bytes plus the resident bytes of each language server process once.
+/// Reads the heap on every call. Process snapshots are shared for a quarter second.
+#[must_use]
+pub fn server_memory_bytes() -> u64 {
+    use std::time::{Duration, Instant};
+    type ProcessSample = (Instant, Vec<u32>, u64);
+    static LAST: Mutex<Option<ProcessSample>> = Mutex::new(None);
+    let heap = HEAP.get().map_or(0, |read| read());
+    let roots = ENGINES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if roots.is_empty() {
+        return heap;
+    }
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((at, previous, bytes)) = &*last
+        && previous == &roots
+        && at.elapsed() < Duration::from_millis(250)
+    {
+        return heap.saturating_add(*bytes);
+    }
+    let mut system = sysinfo::System::new();
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        true,
+        sysinfo::ProcessRefreshKind::nothing()
+            .with_memory()
+            .without_tasks(),
+    );
+    let bytes = tree_bytes(
+        &roots,
+        system.processes().iter().map(|(pid, process)| {
+            (
+                pid.as_u32(),
+                process.parent().map(sysinfo::Pid::as_u32),
+                process.memory(),
+            )
+        }),
+    );
+    *last = Some((Instant::now(), roots, bytes));
+    heap.saturating_add(bytes)
+}
+
+#[test]
+fn nested_language_servers_count_each_process_once() {
+    let processes = [
+        (1, None, 100),
+        (2, Some(1), 20),
+        (3, Some(2), 30),
+        (4, Some(3), 40),
+        (5, Some(1), 50),
+    ];
+    assert_eq!(tree_bytes(&[2, 2, 3, 5], processes.into_iter()), 140);
+}
+
 #[cfg(test)]
 mod tests;
