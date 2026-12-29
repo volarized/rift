@@ -204,9 +204,9 @@ A read spends its tool time waiting
 for a worker and reading the answer. Indexing and validation can wait for a worker until
 the server stops. Closing storage after a refused workspace open has a fixed limit of 30s.
 
-The allocator counts live Rust heap bytes. The server adds the resident bytes of each
-language server and its descendants once. This count excludes allocator overhead and
-allocations outside the wrapper. The [server settings](/docs/developer/configuration#server)
+The server samples its physical footprint on macOS, resident memory on Linux and
+private memory on Windows. It adds the resident bytes of each language server
+and its descendants once. The [server settings](/docs/developer/configuration#server)
 describe how the server releases memory.
 
 Freeing a large index can take longer than closing the listener. After the index supervisor

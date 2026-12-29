@@ -3638,7 +3638,13 @@ impl RiftMcp {
             PublicationAgreement::Unread
         };
         let remote_warnings = std::mem::take(&mut remote.candidates.warnings);
-        let mut answer = merge_search(&params, limit, local, remote.candidates)
+        let mut answer = self
+            .lanes
+            .read
+            .analyze("merge search hits", move || {
+                merge_search(&params, limit, local, remote.candidates)
+            })
+            .await
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
         answer.warnings.extend(remote_warnings);
         answer.warnings.extend(route.warnings());
@@ -3678,7 +3684,7 @@ impl RiftMcp {
             &configuration.registries,
         )
         .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
-        let local_matches = local.file_count();
+        let local_matches = (local.file_count(), local.hits(), limit);
         let requested = &params;
         let (route, remote) = self
             .global_read(

@@ -2779,7 +2779,7 @@ impl WorkspaceIndexPreparation {
 
     fn batch_end(&self, cursor: usize, length: usize, target: usize) -> usize {
         cursor
-            .saturating_add(SOURCE_BATCH_FILES)
+            .saturating_add(self.content_cache.batch_size(SOURCE_BATCH_FILES))
             .min(length)
             .min(cursor.saturating_add(target.saturating_sub(self.prepared())))
     }
@@ -3144,7 +3144,7 @@ impl IndexContents {
         content_cache: &WorkspaceContentCache,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), RiftError> {
-        for batch in sources.chunks(SOURCE_BATCH_FILES) {
+        for batch in sources.chunks(content_cache.batch_size(SOURCE_BATCH_FILES)) {
             self.hold_parsed_sources_progress(
                 root,
                 batch,
@@ -3242,7 +3242,7 @@ impl IndexContents {
         previous: (Option<&WorkspaceIndex>, &WorkspaceContentCache),
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), RiftError> {
-        for batch in texts.chunks(SOURCE_BATCH_FILES) {
+        for batch in texts.chunks(previous.1.batch_size(SOURCE_BATCH_FILES)) {
             self.hold_read_texts_progress(
                 root,
                 batch,
@@ -4725,7 +4725,7 @@ impl WorkspaceIndex {
             .indexed()
             .filter(|path| !folders.link_above(&self.root.join(path.as_str())))
             .collect();
-        for batch in paths.chunks(SOURCE_BATCH_FILES) {
+        for batch in paths.chunks(self.content_cache.batch_size(SOURCE_BATCH_FILES)) {
             let ahead = read.ahead(bytes_left(workspace_bytes, self.limits));
             let files = batch
                 .par_iter()
@@ -5783,9 +5783,12 @@ impl WorkspaceIndex {
             .count();
         files.grow(crate::WriteStep::Artifacts, written);
         let view = view.with_files(Arc::clone(files), crate::WriteStep::Rows);
-        let groups = work
-            .transaction
-            .runs(changes, |change| (0, source_bytes(change)));
+        let mut transaction = work.transaction;
+        let tight = self.content_cache.under_pressure();
+        if tight {
+            transaction.units_max = 1;
+        }
+        let groups = transaction.runs(changes, |change| (usize::from(tight), source_bytes(change)));
         let whole = groups.len() == 1;
         let wait = crate::repository_generation::BusyWait::new(cancelled);
         let mut staged = None;
@@ -5864,12 +5867,12 @@ impl WorkspaceIndex {
         {
             capacity.take()?;
         }
-        let (projections, records) = rift_tracing::traced!(
-            component = "index",
-            operation = "index.repository_projections",
-            paths = changes.len(),
-            {
-                let derive = || {
+        let derive_group = || {
+            let (projections, records) = rift_tracing::traced!(
+                component = "index",
+                operation = "index.repository_projections",
+                paths = changes.len(),
+                {
                     let (large, small) = changes
                         .iter()
                         .filter(|change| change.file.is_some())
@@ -5889,37 +5892,37 @@ impl WorkspaceIndex {
                         })
                         .collect::<Result<BTreeMap<_, _>, RiftError>>()?;
                     Ok::<_, RiftError>((encoded, records))
-                };
-                match work.pool {
-                    Some(pool) => {
-                        let parent = rift_tracing::Span::current();
-                        pool.install(|| parent.in_scope(derive))
-                    }
-                    None => derive(),
                 }
+            )?;
+            let artifacts = rift_tracing::traced!(
+                component = "index",
+                operation = "index.repository_replay_artifacts",
+                paths = changes.len(),
+                {
+                    // The passes of an overlay's files are those of its tree's resolution.
+                    let resolved = self.resolved_edges().unwrap_or(&self.semantics);
+                    paths()
+                        .filter_map(|path| {
+                            let artifact = resolved.static_replay_artifact(path);
+                            files.advance(crate::WriteStep::Artifacts, 1);
+                            Some((path.clone(), artifact?))
+                        })
+                        .collect::<BTreeMap<_, _>>()
+                }
+            );
+            Ok(DerivedRows {
+                projections,
+                records,
+                artifacts,
+            })
+        };
+        match work.pool {
+            Some(pool) => {
+                let parent = rift_tracing::Span::current();
+                pool.install(|| parent.in_scope(derive_group))
             }
-        )?;
-        let artifacts = rift_tracing::traced!(
-            component = "index",
-            operation = "index.repository_replay_artifacts",
-            paths = changes.len(),
-            {
-                // The passes of an overlay's files are those of its tree's resolution.
-                let resolved = self.resolved_edges().unwrap_or(&self.semantics);
-                paths()
-                    .filter_map(|path| {
-                        let artifact = resolved.static_replay_artifact(path);
-                        files.advance(crate::WriteStep::Artifacts, 1);
-                        Some((path.clone(), artifact?))
-                    })
-                    .collect::<BTreeMap<_, _>>()
-            }
-        );
-        Ok(DerivedRows {
-            projections,
-            records,
-            artifacts,
-        })
+            None => derive_group(),
+        }
     }
 
     /// Every path the shared repository index holds a file row for: source, text, and
@@ -9134,7 +9137,7 @@ impl WorkspaceIndex {
         let paths = policy.visible_paths_cancellable(cancelled)?;
         let mut file_keys = Vec::with_capacity(paths.len());
         let mut refused = BTreeMap::new();
-        for batch in paths.chunks(SOURCE_BATCH_FILES) {
+        for batch in paths.chunks(self.content_cache.batch_size(SOURCE_BATCH_FILES)) {
             check_cancelled(cancelled)?;
             let records = batch
                 .par_iter()
@@ -9667,7 +9670,7 @@ fn recorded_capture_visible_attempt(
             operation = "capture.visible_read",
             paths = paths.len(),
             {
-                for batch in paths.chunks(SOURCE_BATCH_FILES) {
+                for batch in paths.chunks(published.content_cache.batch_size(SOURCE_BATCH_FILES)) {
                     check_cancelled(cancelled)?;
                     let keyed: Vec<Result<Option<FileState>, RiftError>> = batch
                         .par_iter()

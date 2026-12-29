@@ -789,7 +789,7 @@ async fn memory_pressure_hands_back_the_fill_until_the_request_ends() -> TestRes
     let directory = committed_workspace("")?;
     let (started, gate) = counting_gate();
     let mut task = history_task(directory.path(), Some(gate))?;
-    task.builds = task.builds.with_memory(100);
+    task.builds.memory = Arc::new(crate::memory::MemoryBudget::new(100).with_usage(|| 0));
     let held_memory = task.builds.memory.admit(100, false).await?;
     let request = task.builds.memory.admit(1, false).await?;
     let cancellation = CancellationToken::new();

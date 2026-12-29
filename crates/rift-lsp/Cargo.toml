@@ -19,6 +19,7 @@ workspace = true
 globset.workspace = true
 lsp-types.workspace = true
 percent-encoding.workspace = true
+process-wrap.workspace = true
 rift-core.workspace = true
 rift-error.workspace = true
 rift-provider.workspace = true

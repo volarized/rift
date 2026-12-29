@@ -76,6 +76,7 @@ pub struct WorkspaceContentCache {
     state: Arc<RwLock<ContentCacheState>>,
     workers: Option<Arc<rayon::ThreadPool>>,
     pub(crate) memory_limit: Option<u64>,
+    pressure: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) object_bytes: Arc<Mutex<crate::source_bytes::ObjectBytes>>,
     held_trees: Arc<Mutex<HeldTrees>>,
     held_size: HeldSizeReading,
@@ -112,6 +113,7 @@ impl Default for WorkspaceContentCache {
             state: Arc::new(RwLock::new(ContentCacheState::default())),
             workers: None,
             memory_limit: None,
+            pressure: Arc::default(),
             object_bytes: Arc::default(),
             held_trees: Arc::default(),
             held_size: HeldSizeReading::default(),
@@ -139,10 +141,27 @@ struct AttachedRepository {
 impl WorkspaceContentCache {
     /// Shares the server pool with work scheduled after publication.
     #[must_use]
-    pub fn with_workers(mut self, workers: Arc<rayon::ThreadPool>, memory_limit: u64) -> Self {
+    pub fn with_workers(
+        mut self,
+        workers: Arc<rayon::ThreadPool>,
+        memory_limit: u64,
+        pressure: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        self.pressure = pressure;
         self.memory_limit = Some(memory_limit);
         self.workers = Some(workers);
         self
+    }
+
+    pub(crate) fn under_pressure(&self) -> bool {
+        self.pressure.load(Ordering::Acquire) > 0
+            || self
+                .memory_limit
+                .is_some_and(|limit| rift_tracing::server_memory_bytes() >= limit)
+    }
+
+    pub(crate) fn batch_size(&self, usual: usize) -> usize {
+        if self.under_pressure() { 1 } else { usual }
     }
 
     /// Runs on the attached server pool, or on the caller for standalone indexes.

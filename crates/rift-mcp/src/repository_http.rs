@@ -1640,7 +1640,16 @@ impl RepositoryWorkspaceRegistry {
     }
 
     /// Releases an idle linked workspace without giving up its stored place.
-    pub(crate) async fn release_for_memory(&self) -> bool {
+    pub(crate) async fn release_for_memory(self: &Arc<Self>) -> bool {
+        // Once selected, the release owns the stop and lease cleanup. A
+        // cancelled caller only drops its join handle.
+        let registry = Arc::clone(self);
+        tokio::spawn(async move { registry.release_one().await })
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn release_one(&self) -> bool {
         let held = {
             let places = self.workspaces.lock().await;
             places
@@ -5391,6 +5400,44 @@ mod tests {
     }
 
     #[cfg(not(windows))]
+    #[tokio::test]
+    async fn memory_release_finishes_after_the_request_leaves()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, _parent, main, linked) = main_and_edited_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        let registry = server.repository_workspaces.as_ref().ok_or("registry")?;
+        let cell = registry
+            .workspace_cell(&linked, asked())
+            .await
+            .map_err(|(_, message)| message)?;
+        let workspace = cell
+            .get_or_try_init(|| registry.build_workspace(linked.clone()))
+            .await
+            .map_err(|(_, message)| message)?;
+        let held = workspace.log_consumer.lock().await;
+        let releasing = Arc::clone(registry);
+        let read = tokio::spawn(async move { releasing.release_for_memory().await });
+        tokio::time::timeout(STEP_MAX, workspace.stop.cancelled()).await?;
+        read.abort();
+        let _ = read.await;
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while registry
+                .workspaces
+                .lock()
+                .await
+                .releasing
+                .contains_key(&linked)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        stop_server(server).await?;
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
     #[derive(Debug, PartialEq)]
     enum FirstAnswer {
         Symbols(Box<rift_protocol::mcp_symbol::SymbolsResult>),
@@ -8662,7 +8709,7 @@ mod tests {
             );
         }
         let (_, active) = registry.server_for(&linked[1]).await?.ok_or("active")?;
-        let budget = Arc::new(crate::memory::MemoryBudget::new(100));
+        let budget = Arc::new(crate::memory::MemoryBudget::new(100).with_usage(|| 0));
         budget.repository(&registry);
         let held = budget.admit(80, false).await?;
         let next = budget.admit(30, true).await?;

@@ -3059,7 +3059,7 @@ impl PendingWatcher {
         let permit = loop {
             match lanes
                 .collection
-                .admit("workspace watch", &validation.cancellation)
+                .admit_blocking("workspace watch", &validation.cancellation)
                 .await
             {
                 Ok(permit) => break permit,
@@ -5630,11 +5630,16 @@ type CountedPublication =
 
 /// Counts the symbols and edges of `reads` on the blocking pool, beside the write that
 /// commits them.
-fn count_published(target: IndexCountsTarget, reads: Arc<ReadService>) -> CountedPublication {
+fn count_published(
+    target: IndexCountsTarget,
+    reads: Arc<ReadService>,
+    lane: crate::blocking::CollectionLane,
+) -> CountedPublication {
     tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         target.wait_while_held();
-        let counts = crate::index_management::IndexCounts::capture(&reads);
+        let counts =
+            lane.blocking_analysis(|| crate::index_management::IndexCounts::capture(&reads));
         (target, counts)
     })
 }
@@ -5727,11 +5732,13 @@ impl<Store: LexicalStore> LexicalTask<Store> {
             phase = "start",
             "lexical commit committing"
         );
-        let counted = self
-            .queue
-            .counts_target
-            .get()
-            .map(|target| count_published(target.clone(), Arc::clone(&commit.published.reads)));
+        let counted = self.queue.counts_target.get().map(|target| {
+            count_published(
+                target.clone(),
+                Arc::clone(&commit.published.reads),
+                self.collection.clone(),
+            )
+        });
         let outcome = self.transaction(commit, whole_owed, repository_base).await;
         let next_base = outcome.is_ok().then_some(revision);
         // A refused commit already recorded its cause, which the store is now owed.
@@ -7156,11 +7163,9 @@ fn awaits_same_context(current: &PublishedWorkspace, pending: &PublishedWorkspac
 /// Reads the dependency context the complete publication `pending` awaits and publishes it
 /// as a second publication over the same index.
 ///
-/// The read runs on the runtime's blocking pool and holds no worker lane permit:
-/// that executor's permits bound requests and rebuilds together, so a version probe that
-/// hangs there would keep one of them from every rebuild. Here it holds one pool thread
-/// and nothing a rebuild waits for. No rebuild reads the context, so this task is the one
-/// owner of the version probes, for the first read and for every later one.
+/// The read runs on the runtime's blocking pool, outside the CPU pool shared by requests
+/// and rebuilds. A version probe waiting for a child must leave the CPU workers available.
+/// This task alone runs the version probes for the first read and every later one.
 ///
 /// The read holds the validation weakly: a server dropped without a stop drops its
 /// validation, whose drop cancels the read, and the read then publishes nothing.

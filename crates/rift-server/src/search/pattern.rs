@@ -251,17 +251,22 @@ fn text_span(span: &Range<u64>) -> Range<usize> {
     offset(span.start)..offset(span.end)
 }
 
-/// Project matches awaiting the package count. The ranges refer to the same
-/// published index and force-included files used during matching.
+/// Project hits awaiting pagination with package matches, before attaching source.
 pub struct PatternMatches {
     selected: Box<SelectedPaths>,
-    files: Vec<(ProjectPath, Vec<Range<usize>>)>,
+    results: Vec<SearchHit>,
     bounds: PatternBounds,
     file_count: u64,
 }
 
 impl PatternMatches {
-    /// The project file matches that count against the package search limit.
+    /// Hits used to select the page before reading package source.
+    #[must_use]
+    pub fn hits(&self) -> &[SearchHit] {
+        &self.results
+    }
+
+    /// The project matches that count against the package search limit.
     #[must_use]
     pub const fn file_count(&self) -> u64 {
         self.file_count
@@ -329,14 +334,13 @@ fn matches_in(
                 let mut matches = Vec::new();
                 let mut declared = BTreeSet::new();
                 for matched in candidate.matches(pattern) {
-                    if target == SearchParamsTarget::Symbol {
-                        if !candidate.first_declaration(&matched, &mut declared) {
-                            continue;
-                        }
-                    } else {
-                        let previous = count.fetch_add(1, Ordering::Relaxed);
-                        bounds.check_matches(previous as u64 + 1)?;
+                    if target == SearchParamsTarget::Symbol
+                        && !candidate.first_declaration(&matched, &mut declared)
+                    {
+                        continue;
                     }
+                    let previous = count.fetch_add(1, Ordering::Relaxed);
+                    bounds.check_matches(previous as u64 + 1)?;
                     matches.push(matched);
                 }
                 if !matches.is_empty() {
@@ -358,32 +362,32 @@ fn matches_in(
 /// match, in a project and in a package alike. A symbol declared in several files, a type
 /// and its `impl` blocks, answers once per declaration, and repeated matches of one
 /// declaration collapse.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct PatternDeclaration<'a> {
-    file: DeclarationFile<'a>,
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct PatternDeclaration {
+    file: DeclarationFile,
     start: u64,
     end: u64,
 }
 
 /// The file a declaration sits in: a project path, or the source unit of a package file.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum DeclarationFile<'a> {
-    Path(&'a str),
-    Unit(&'a str),
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum DeclarationFile {
+    Path(String),
+    Unit(String),
 }
 
-impl<'a> PatternDeclaration<'a> {
+impl PatternDeclaration {
     /// The declaration a symbol hit answers for, or `None` for another hit or a symbol hit
     /// that carries no file or no range.
     #[must_use]
-    pub fn of(hit: &'a SearchHit) -> Option<Self> {
+    pub fn of(hit: &SearchHit) -> Option<Self> {
         let SearchHitTarget::Symbol { .. } = &hit.hit else {
             return None;
         };
         let range = hit.range.as_ref()?;
         let file = match (&hit.path, &hit.unit) {
-            (Some(path), _) => DeclarationFile::Path(path.0.as_str()),
-            (None, Some(unit)) => DeclarationFile::Unit(unit.as_str()),
+            (Some(path), _) => DeclarationFile::Path(path.0.clone()),
+            (None, Some(unit)) => DeclarationFile::Unit(unit.to_string()),
             (None, None) => return None,
         };
         Some(Self {
@@ -562,18 +566,17 @@ impl ReadService {
         let bounds = store.pattern_bounds();
         let found = matches_in(&candidates, pattern, params.target, bounds, stopped)?;
         let mut file_count = 0;
-        let files = found
-            .into_iter()
-            .map(|(position, ranges)| {
-                if params.target != SearchParamsTarget::Symbol {
-                    file_count += ranges.len() as u64;
-                }
-                (candidates[position].path().clone(), ranges)
-            })
-            .collect();
+        let mut results = Vec::new();
+        for (position, ranges) in found {
+            if stopped() {
+                return errors::server::read_cancelled().fail();
+            }
+            file_count += ranges.len() as u64;
+            candidates[position].verified(&ranges, params.target, &mut results)?;
+        }
         Ok(PatternMatches {
             selected: Box::new(selected),
-            files,
+            results,
             bounds,
             file_count,
         })
@@ -595,7 +598,7 @@ impl ReadService {
         let limit = rows.limit(params)?;
         let PatternMatches {
             selected,
-            files,
+            mut results,
             mut bounds,
             ..
         } = matches;
@@ -612,12 +615,8 @@ impl ReadService {
                 .ok_or_else(|| errors::server::read_not_found().path(path.as_str()).error())?;
             Ok::<_, RiftError>(Candidate::whole(owner, file))
         };
-        let mut results = Vec::new();
-        for (path, found) in files {
-            if stopped() {
-                return errors::server::read_cancelled().fail();
-            }
-            candidate(&path)?.verified(&found, params.target, &mut results)?;
+        if stopped() {
+            return errors::server::read_cancelled().fail();
         }
         let mut warnings = self.warnings();
         warnings.extend(selected.warnings());

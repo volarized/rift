@@ -1,6 +1,6 @@
 //! One memory budget for all operations of the serving process.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use rift_error::{RiftError, errors};
@@ -9,11 +9,35 @@ use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 use crate::repository_http::RepositoryWorkspaceRegistry;
 use crate::validation::IndexValidation;
 
+/// Only growth since the previous observation can fulfill a reservation.
+/// Assign each byte to at most one running operation, oldest first.
+#[derive(Default)]
+struct Reservations {
+    last: u64,
+    next: u64,
+    pending: Vec<(u64, u64)>,
+}
+
+impl Reservations {
+    fn observe(&mut self, live: u64) -> u64 {
+        let mut growth = live.saturating_sub(self.last);
+        self.last = live;
+        let mut total = 0_u64;
+        for (_, remaining) in &mut self.pending {
+            let spent = growth.min(*remaining);
+            growth -= spent;
+            *remaining -= spent;
+            total = total.saturating_add(*remaining);
+        }
+        total
+    }
+}
+
 /// Registration is weak so releasing a workspace also releases its indexes.
 pub(crate) struct MemoryBudget {
     limit: u64,
-    reserved: AtomicU64,
-    pressure: AtomicUsize,
+    reserved: Mutex<Reservations>,
+    pub(crate) pressure: Arc<AtomicUsize>,
     large: Arc<RwLock<()>>,
     repository: OnceLock<Weak<RepositoryWorkspaceRegistry>>,
     history: Mutex<Vec<Weak<rift_server::HistoryAnalysis>>>,
@@ -41,14 +65,20 @@ impl MemoryBudget {
     pub(crate) fn new(limit: u64) -> Self {
         Self {
             limit,
-            reserved: AtomicU64::new(0),
-            pressure: AtomicUsize::new(0),
+            reserved: Mutex::default(),
+            pressure: Arc::default(),
             large: Arc::default(),
             repository: OnceLock::new(),
             history: Mutex::default(),
             workspaces: Mutex::default(),
             used: rift_tracing::server_memory_bytes,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_usage(mut self, used: fn() -> u64) -> Self {
+        self.used = used;
+        self
     }
 
     pub(crate) fn repository(&self, repository: &Arc<RepositoryWorkspaceRegistry>) {
@@ -72,10 +102,91 @@ impl MemoryBudget {
     }
 
     fn fits(&self) -> bool {
-        (self.used)().saturating_add(self.reserved.load(Ordering::Acquire)) <= self.limit
+        self.fits_with(0)
     }
 
-    /// Keep the reservation until the worker ends, even when its caller goes away.
+    fn reservations(&self) -> std::sync::MutexGuard<'_, Reservations> {
+        self.reserved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn fits_with(&self, bytes: u64) -> bool {
+        let mut held = self.reservations();
+        let used = (self.used)();
+        let pending = held.observe(used);
+        used.saturating_add(pending).saturating_add(bytes) <= self.limit
+    }
+
+    fn reserve(&self, bytes: u64, require_room: bool) -> Option<u64> {
+        let mut held = self.reservations();
+        let used = (self.used)();
+        let pending = held.observe(used);
+        if require_room && used.saturating_add(pending).saturating_add(bytes) > self.limit {
+            return None;
+        }
+        held.next += 1;
+        let id = held.next;
+        held.pending.push((id, bytes));
+        Some(id)
+    }
+
+    /// Check while cleanup runs. A release continues after this read can proceed.
+    async fn reclaim(&self, bytes: u64) {
+        if self.fits_with(bytes) {
+            return;
+        }
+        for analysis in live(&self.history) {
+            analysis.clear_objects();
+            rift_tracing::forget_memory_sample();
+            if self.fits_with(bytes) {
+                return;
+            }
+        }
+        if let Some(registry) = self.repository.get().and_then(Weak::upgrade) {
+            while !self.fits_with(bytes) {
+                let release = registry.release_for_memory();
+                tokio::pin!(release);
+                let released = loop {
+                    tokio::select! {
+                        done = &mut release => break done,
+                        () = tokio::time::sleep(std::time::Duration::from_millis(25)) => {
+                            if self.fits_with(bytes) { return; }
+                        }
+                    }
+                };
+                if !released {
+                    break;
+                }
+                rift_tracing::forget_memory_sample();
+            }
+        }
+        let workspaces = live(&self.workspaces);
+        for workspace in &workspaces {
+            while !self.fits_with(bytes) && workspace.release_answer() {
+                rift_tracing::forget_memory_sample();
+            }
+        }
+        for workspace in workspaces {
+            if self.fits_with(bytes) {
+                return;
+            }
+            workspace.stop_idle_engines().await;
+            rift_tracing::forget_memory_sample();
+        }
+    }
+
+    async fn shared(&self) -> OwnedRwLockReadGuard<()> {
+        if let Ok(guard) = Arc::clone(&self.large).try_read_owned() {
+            return guard;
+        }
+        let guard = Arc::clone(&self.large).read_owned().await;
+        rift_tracing::forget_memory_sample();
+        guard
+    }
+
+    /// Waiting operations reserve nothing. Register the outstanding part
+    /// only after taking a place and checking the current sample again.
     pub(crate) async fn admit(
         self: &Arc<Self>,
         bytes: u64,
@@ -86,59 +197,134 @@ impl MemoryBudget {
         }
         let mut reservation = Reservation {
             budget: Arc::clone(self),
-            bytes,
+            id: None,
             pressure: false,
             shared: None,
             exclusive: None,
         };
-        self.reserved.fetch_add(bytes, Ordering::AcqRel);
-        if !self.fits() {
-            reservation.pressure = true;
-            self.pressure.fetch_add(1, Ordering::AcqRel);
-            for analysis in live(&self.history) {
-                analysis.clear_objects();
-            }
-            if let Some(registry) = self.repository.get().and_then(Weak::upgrade) {
-                while !self.fits() && registry.release_for_memory().await {}
-            }
-            for workspace in live(&self.workspaces) {
-                while !self.fits() && workspace.release_answer() {}
-                if !self.fits() {
-                    workspace.stop_idle_engines().await;
+        if large {
+            reservation.shared = Some(self.shared().await);
+        }
+        reservation.id = self.reserve(bytes, true);
+        if reservation.id.is_some() {
+            return Ok(reservation);
+        }
+        reservation.pressure = true;
+        self.pressure.fetch_add(1, Ordering::AcqRel);
+        if large {
+            drop(reservation.shared.take());
+            self.reclaim(bytes).await;
+            if self.fits_with(bytes) {
+                let shared = self.shared().await;
+                reservation.id = self.reserve(bytes, true);
+                if reservation.id.is_some() {
+                    reservation.shared = Some(shared);
+                    reservation.end_pressure();
+                    return Ok(reservation);
                 }
             }
-        }
-        if large {
-            if self.fits() {
-                reservation.shared = Some(Arc::clone(&self.large).read_owned().await);
-            } else {
-                reservation.exclusive = Some(Arc::clone(&self.large).write_owned().await);
+            let turn = Arc::clone(&self.large).write_owned().await;
+            rift_tracing::forget_memory_sample();
+            reservation.id = self.reserve(bytes, true);
+            if reservation.id.is_some() {
+                reservation.shared = Some(turn.downgrade());
+                reservation.end_pressure();
+                return Ok(reservation);
             }
+            reservation.exclusive = Some(turn);
+        } else {
+            // A short read can itself release the last busy workspace.
+            reservation.id = self.reserve(bytes, false);
+            let budget = Arc::clone(self);
+            drop(tokio::spawn(async move {
+                if !budget.fits() {
+                    budget.reclaim(0).await;
+                }
+            }));
+            return Ok(reservation);
         }
+        reservation.id = self.reserve(bytes, false);
         Ok(reservation)
     }
 }
 
 pub(crate) struct Reservation {
     budget: Arc<MemoryBudget>,
-    bytes: u64,
+    id: Option<u64>,
     pressure: bool,
     shared: Option<OwnedRwLockReadGuard<()>>,
     exclusive: Option<OwnedRwLockWriteGuard<()>>,
 }
 
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        self.budget.reserved.fetch_sub(self.bytes, Ordering::AcqRel);
+impl Reservation {
+    fn end_pressure(&mut self) {
         if self.pressure {
+            self.pressure = false;
             self.budget.pressure.fetch_sub(1, Ordering::AcqRel);
         }
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            let mut held = self.budget.reservations();
+            held.observe((self.budget.used)());
+            held.pending.retain(|(active, _)| *active != id);
+        }
+        self.end_pressure();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    #[tokio::test]
+    async fn materialized_bytes_leave_the_reservation_once() -> Result<(), RiftError> {
+        static LIVE: AtomicU64 = AtomicU64::new(40);
+        let mut budget = MemoryBudget::new(100);
+        budget.used = || LIVE.load(Ordering::Acquire);
+        let budget = Arc::new(budget);
+        let first = budget.admit(40, true).await?;
+        LIVE.store(70, Ordering::Release);
+        let second = budget.admit(20, false).await?;
+        assert!(
+            budget.fits(),
+            "only ten bytes of the first forty are outstanding"
+        );
+        assert!(!budget.under_pressure());
+        LIVE.store(71, Ordering::Release);
+        assert!(budget.fits());
+        LIVE.store(101, Ordering::Release);
+        assert!(!budget.fits());
+        drop((first, second));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_waiter_checks_memory_again_after_the_writer_finishes() -> Result<(), RiftError> {
+        static LIVE: AtomicU64 = AtomicU64::new(95);
+        let mut budget = MemoryBudget::new(100);
+        budget.used = || LIVE.load(Ordering::Acquire);
+        let budget = Arc::new(budget);
+        let first = budget.admit(20, true).await?;
+        let next = budget.admit(20, true);
+        tokio::pin!(next);
+        tokio::select! {
+            biased;
+            _ = &mut next => panic!("second writer ran"),
+            () = tokio::task::yield_now() => {}
+        }
+        LIVE.store(10, Ordering::Release);
+        drop(first);
+        let next = next.await?;
+        assert!(!budget.under_pressure());
+        assert!(budget.large.try_read().is_ok());
+        drop(next);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn pressure_serializes_large_work_and_only_refuses_an_oversized_request()

@@ -60,7 +60,7 @@ pub struct ServerStatus {
     pub index: Option<ServerIndexStatus>,
     /// The server's work at the time of the request.
     pub tasks: ServerTasks,
-    /// Live heap bytes and resident bytes of the language server processes.
+    /// Sampled server footprint and resident memory of language server process trees.
     pub memory_bytes: Option<u64>,
     /// Memory budget in bytes from `server.limits.memory`.
     pub memory_limit_bytes: u64,

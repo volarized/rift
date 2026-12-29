@@ -215,6 +215,9 @@ pub(crate) type ValidationLane = Lane<Validation>;
 /// Separate admission queues feed the same CPU pool.
 pub(crate) struct Lane<Kind> {
     pub(crate) operations: Arc<Semaphore>,
+    // Kept while a writer lends its compute permit. A queued writer must
+    // never take the permit back from the thread it is queued behind.
+    blocking: Arc<Semaphore>,
     #[cfg(test)]
     pub(crate) refuse_work: Arc<std::sync::atomic::AtomicBool>,
     memory: Arc<crate::memory::MemoryBudget>,
@@ -230,6 +233,7 @@ impl<Kind> Clone for Lane<Kind> {
     fn clone(&self) -> Self {
         Self {
             operations: Arc::clone(&self.operations),
+            blocking: Arc::clone(&self.blocking),
             #[cfg(test)]
             refuse_work: Arc::clone(&self.refuse_work),
             memory: Arc::clone(&self.memory),
@@ -259,6 +263,7 @@ impl<Kind: LaneKind> Lane<Kind> {
     ) -> Self {
         Self {
             operations: Arc::new(Semaphore::new(workers)),
+            blocking: Arc::new(Semaphore::new(workers)),
             #[cfg(test)]
             refuse_work: Arc::default(),
             memory: Arc::clone(memory),
@@ -266,6 +271,21 @@ impl<Kind: LaneKind> Lane<Kind> {
             withholds,
             kind: PhantomData,
         }
+    }
+
+    /// A blocking caller waits outside the CPU pool while a worker computes.
+    pub(crate) fn blocking_analysis<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
+        let parent = rift_tracing::Span::current();
+        self.rayon_pool.install(move || parent.in_scope(work))
+    }
+
+    /// Hand analysis from an async request to the same workers as parallel jobs.
+    pub(crate) async fn analyze<T: Send + 'static>(
+        &self,
+        operation: &'static str,
+        work: impl FnOnce() -> Result<T, RiftError> + Send + 'static,
+    ) -> Result<T, RiftError> {
+        self.run_while_awaited(operation, move |_| work()).await
     }
 
     /// Runs one blocking operation after queued, bounded acceptance.
@@ -427,6 +447,25 @@ impl<Kind: LaneKind> Lane<Kind> {
         .await
     }
 
+    /// Queue for the blocking pool before taking any permit a running
+    /// publication needs to resume. Only its compute permit can be lent.
+    pub(crate) async fn admit_blocking(
+        &self,
+        operation: &'static str,
+        cancellation: &CancellationToken,
+    ) -> Result<(tokio::sync::OwnedSemaphorePermit, Admission), RiftError> {
+        let place = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return errors::server::read_cancelled().fail(),
+            () = request_ended() => return errors::server::read_cancelled().fail(),
+            place = wait_for_worker(Arc::clone(&self.blocking).acquire_owned(), operation) => place?.map_err(|error| {
+                errors::server::read_task().operation(operation).detail(error.to_string()).error()
+            })?,
+        };
+        let permit = Box::pin(self.admit(operation, cancellation)).await?;
+        Ok((place, permit))
+    }
+
     /// Admits one operation under one of the lane's permits. A serial database write runs
     /// on Tokio's blocking thread; its CPU batches can enter the lane's pool.
     pub(crate) async fn run_on_blocking_thread<Output>(
@@ -438,9 +477,12 @@ impl<Kind: LaneKind> Lane<Kind> {
     where
         Output: Send + 'static,
     {
-        let permit = self.admit(operation, &cancellation).await?;
-        self.run_admitted(permit, operation, cancellation, work)
-            .await
+        let (place, permit) = self.admit_blocking(operation, &cancellation).await?;
+        self.run_admitted(permit, operation, cancellation, move |token, pool| {
+            let _place = place;
+            work(token, pool)
+        })
+        .await
     }
 
     /// Admits one operation as [`Self::run_on_blocking_thread`] does and lends it its permit:
@@ -461,7 +503,7 @@ impl<Kind: LaneKind> Lane<Kind> {
     where
         Output: Send + 'static,
     {
-        let (permit, memory) = self.admit(operation, &cancellation).await?;
+        let (place, (permit, memory)) = self.admit_blocking(operation, &cancellation).await?;
         let lent = Arc::new(LentPermit {
             lane: self.clone(),
             operation,
@@ -471,7 +513,7 @@ impl<Kind: LaneKind> Lane<Kind> {
         });
         let capacity: Arc<dyn WorkCapacity> = Arc::clone(&lent) as Arc<dyn WorkCapacity>;
         self.run_guarded(
-            (lent, memory),
+            (place, lent, memory),
             operation,
             Execution::Blocking,
             cancellation,
@@ -826,8 +868,11 @@ impl WorkerLanes {
         let read = ReadLane::new(workers, Some(gate.clone()), &pool, &gate.memory);
         let collection = CollectionLane::new(workers, None, &pool, &gate.memory);
         let validation = ValidationLane::new(1, None, &pool, &gate.memory);
-        let content_cache =
-            rift_index::WorkspaceContentCache::default().with_workers(pool, gate.memory.limit());
+        let content_cache = rift_index::WorkspaceContentCache::default().with_workers(
+            pool,
+            gate.memory.limit(),
+            Arc::clone(&gate.memory.pressure),
+        );
         Ok(Self {
             memory: Arc::clone(&gate.memory),
             _permit_readings: permit_readings(&read, &collection, workers),
@@ -1682,6 +1727,62 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn staged_publications_progress_with_one_blocking_thread() -> TestResult {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let lane = WorkerLanes::isolated(1).collection;
+            let cancellation = tokio_util::sync::CancellationToken::new();
+            let cancel = cancellation.clone();
+            let first = lane.clone();
+            let (given, ready) = tokio::sync::oneshot::channel();
+            let (resume, next) = std::sync::mpsc::channel();
+            let running = tokio::spawn(async move {
+                first
+                    .run_lending("first publication", cancel, move |_, _, capacity| {
+                        capacity.give_back();
+                        let _ = given.send(());
+                        let _ = next.recv();
+                        capacity.take()
+                    })
+                    .await
+            });
+            ready.await?;
+            let second = lane.run_lending(
+                "second publication",
+                cancellation.clone(),
+                |_, _, capacity| {
+                    capacity.give_back();
+                    capacity.take()
+                },
+            );
+            tokio::pin!(second);
+            let result = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::select! {
+                    biased;
+                    result = &mut second => {
+                        resume.send(())?;
+                        result?;
+                    }
+                    () = tokio::task::yield_now() => {
+                        resume.send(())?;
+                        second.await?;
+                    }
+                }
+                running.await??;
+                Ok::<_, Box<dyn std::error::Error>>(())
+            })
+            .await;
+            cancellation.cancel();
+            result??;
+            Ok(())
+        })
+    }
+
     #[tokio::test]
     async fn a_publisher_can_retake_its_only_worker_under_memory_pressure() -> TestResult {
         let mut lane = WorkerLanes::isolated(1).collection;
@@ -2125,6 +2226,43 @@ mod tests {
             .await
             .expect_err("work refusal must survive the lane");
         assert_eq!(error.slug(), errors::server::read_unsupported::SLUG);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_tokio_and_parallel_analysis_share_cpu_places() -> TestResult {
+        use rayon::prelude::*;
+        use std::sync::atomic::AtomicUsize;
+        for cpu in [1, 2] {
+            let lanes = WorkerLanes::isolated(cpu);
+            let active = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let step = move || {
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                move || {
+                    peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(12));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    peak.load(Ordering::SeqCst)
+                }
+            };
+            let parallel = step();
+            let blocking = step();
+            let analysis = step();
+            let read = lanes.read.clone();
+            let worker = lanes.collection.clone();
+            let (a, b, c) = tokio::join!(
+                lanes.validation.run("parallel", move || Ok((0..8)
+                    .into_par_iter()
+                    .map(|_| parallel())
+                    .max()
+                    .expect("work"))),
+                tokio::task::spawn_blocking(move || worker.blocking_analysis(blocking)),
+                tokio::spawn(async move { read.analyze("answer", move || Ok(analysis())).await })
+            );
+            assert_eq!(a?.max(b?).max(c??), cpu);
+        }
+        Ok(())
     }
 
     #[tokio::test]

@@ -907,13 +907,149 @@ pub(crate) fn file_matches(hits: &[SearchHit]) -> u64 {
         .count() as u64
 }
 
+#[derive(Default)]
+struct PatternCollector {
+    matches: Vec<PackagePatternMatch>,
+    declared:
+        std::collections::BTreeSet<(rift_protocol::read::PackageIdentity, PatternDeclaration)>,
+    local_matches: u64,
+    bounds: rift_server::PatternBounds,
+}
+
+impl PatternCollector {
+    fn push(
+        &mut self,
+        params: &SearchParams,
+        mut matched: PackagePatternMatch,
+    ) -> Result<(), RiftError> {
+        if params.target == SearchParamsTarget::File
+            || matched
+                .declaration
+                .as_ref()
+                .and_then(PatternDeclaration::of)
+                .is_some_and(|key| !self.declared.insert((matched.package.clone(), key)))
+        {
+            matched.declaration = None;
+        }
+        if params.target == SearchParamsTarget::Symbol {
+            if matched.declaration.is_none() {
+                return Ok(());
+            }
+            matched.file.source = None;
+        }
+        self.bounds.check_matches(
+            self.local_matches
+                .saturating_add(self.matches.len() as u64 + 1),
+        )?;
+        self.matches.push(matched);
+        Ok(())
+    }
+
+    /// Keep a bounded cache of text until the final order is known. A cache miss
+    /// only needs another read if the hit is on the requested page.
+    fn cache_source(&mut self, index: usize) -> bool {
+        let matched = &mut self.matches[index];
+        let bytes = matched.file.source.as_ref().map_or(0, String::len)
+            + matched
+                .declaration
+                .as_ref()
+                .and_then(|hit| hit.source.as_ref())
+                .map_or(0, String::len);
+        if self.bounds.retain_source(bytes).is_ok() {
+            return true;
+        }
+        matched.file.source = None;
+        if let Some(hit) = &mut matched.declaration {
+            hit.source = None;
+        }
+        false
+    }
+
+    fn selected(
+        &self,
+        params: &SearchParams,
+        local: &[SearchHit],
+        limit: usize,
+    ) -> Vec<(usize, bool)> {
+        let mut hits = local.iter().map(|hit| (hit, None)).collect::<Vec<_>>();
+        for (index, matched) in self.matches.iter().enumerate() {
+            if let Some(hit) = &matched.declaration {
+                hits.push((hit, Some((index, true))));
+            }
+            if params.target != SearchParamsTarget::Symbol {
+                hits.push((&matched.file, Some((index, false))));
+            }
+        }
+        order_by_search_hit(&mut hits, params.order, |item| item.0);
+        page_window(hits, params.page, limit)
+            .0
+            .into_iter()
+            .filter_map(|(_, key)| key)
+            .collect()
+    }
+}
+
+/// Read only missing text for selected rows from the same immutable view.
+/// The final answer checks project and package source together.
+async fn fill_pattern_source(
+    client: &GlobalClient,
+    request: &PackagePatternRequest,
+    limit: i64,
+    view: &rift_protocol::symbol_read::CapturedView,
+    collector: &mut PatternCollector,
+    missing: &HashMap<usize, (u64, usize)>,
+    selected: Vec<(usize, bool)>,
+) -> Result<(), RiftError> {
+    let mut pages = std::collections::BTreeMap::new();
+    for (index, declaration) in selected {
+        if let Some(&(page, slot)) = missing.get(&index) {
+            pages
+                .entry(page)
+                .or_insert_with(Vec::new)
+                .push((slot, index, declaration));
+        }
+    }
+    let mut bounds = rift_server::PatternBounds::default();
+    for (number, rows) in pages {
+        let mut page = client
+            .search_package_patterns(request, limit, number)
+            .await?;
+        page.captured_view(Some(view))?;
+        for (slot, index, declaration) in rows {
+            let Some(item) = page.items.get_mut(slot) else {
+                return errors::server::read_invalid()
+                    .field("pattern")
+                    .violation("the package page changed")
+                    .fail();
+            };
+            let matched = &mut collector.matches[index];
+            let source = if declaration {
+                item.declaration.as_mut().and_then(|hit| hit.source.take())
+            } else {
+                item.source.take()
+            };
+            if let Some(text) = &source {
+                bounds.retain_source(text.len())?;
+            }
+            if declaration {
+                if let Some(hit) = &mut matched.declaration {
+                    hit.source = source;
+                }
+            } else {
+                matched.file.source = source;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Reads every page of package matches for an accepted `pattern` search.
 /// The request uses the advertised maximum result count.
 pub(crate) async fn package_patterns(
     client: &GlobalClient,
     params: &SearchParams,
     packages: &[WirePackageIdentity],
-    local_matches: u64,
+    (local_matches, local, page_limit): (u64, &[SearchHit], usize),
 ) -> Result<GlobalPatternMatches, RiftError> {
     let Some(pattern) = params.pattern.clone() else {
         return Ok(GlobalPatternMatches::default());
@@ -930,7 +1066,11 @@ pub(crate) async fn package_patterns(
     let limit =
         rift_cloud_client::PAGE_LIMIT_MAX.min(client.capabilities().await?.bounds.page_limit_max);
     let mut result = GlobalPatternMatches::default();
-    let mut bounds = rift_server::PatternBounds::default();
+    let mut collector = PatternCollector {
+        local_matches,
+        ..PatternCollector::default()
+    };
+    let mut missing = HashMap::new();
     let mut view = None;
     let mut number = 1;
     loop {
@@ -951,30 +1091,44 @@ pub(crate) async fn package_patterns(
         }
         if params.target != SearchParamsTarget::Symbol {
             // Each package item represents one file match, with its declaration if any.
-            bounds.check_matches(local_matches.saturating_add(page.pagination.total))?;
+            collector
+                .bounds
+                .check_matches(local_matches.saturating_add(page.pagination.total))?;
         }
         extend_page_warnings(&mut result.warnings, page.warnings);
-        for mut item in page.items {
+        for (slot, mut item) in page.items.into_iter().enumerate() {
             // Move the wire text into the result without copying it. Do not retain
             // source for a target the request did not select.
             let file = item.source.take();
             let symbol = item.declaration.as_mut().and_then(|hit| hit.source.take());
             let mut matched = PackagePatternMatch::try_from(&item)?;
-            if params.target != SearchParamsTarget::Symbol
-                && let Some(source) = file
-            {
-                bounds.retain_source(source.len())?;
-                matched.file.source = Some(source);
+            matched.file.source = file;
+            if let Some(hit) = &mut matched.declaration {
+                hit.source = symbol;
             }
-            if params.target != SearchParamsTarget::File
-                && let (Some(hit), Some(source)) = (&mut matched.declaration, symbol)
-            {
-                bounds.retain_source(source.len())?;
-                hit.source = Some(source);
+            let index = collector.matches.len();
+            collector.push(params, matched)?;
+            if index < collector.matches.len() && !collector.cache_source(index) {
+                missing.insert(index, (number, slot));
             }
-            result.matches.push(matched);
         }
         if number >= page.pagination.pages {
+            if !missing.is_empty()
+                && let Some(view) = &view
+            {
+                let selected = collector.selected(params, local, page_limit);
+                fill_pattern_source(
+                    client,
+                    &request,
+                    limit,
+                    view,
+                    &mut collector,
+                    &missing,
+                    selected,
+                )
+                .await?;
+            }
+            result.matches = collector.matches;
             return Ok(result);
         }
         number += 1;
@@ -1277,20 +1431,8 @@ pub(crate) fn merge_patterns(
     remote: GlobalPatternMatches,
 ) -> SearchResult {
     let mut hits = local.results;
-    let mut declared = std::collections::BTreeSet::new();
-    let answered = remote
-        .matches
-        .iter()
-        .map(|matched| {
-            params.target != SearchParamsTarget::File
-                && matched.declaration.as_ref().is_some_and(|declaration| {
-                    PatternDeclaration::of(declaration)
-                        .is_none_or(|key| declared.insert((&matched.package, key)))
-                })
-        })
-        .collect::<Vec<_>>();
-    for (matched, answered) in remote.matches.into_iter().zip(answered) {
-        if answered && let Some(declaration) = matched.declaration {
+    for matched in remote.matches {
+        if let Some(declaration) = matched.declaration {
             hits.push(declaration);
         }
         if params.target != SearchParamsTarget::Symbol {
@@ -2208,7 +2350,7 @@ mod tests {
         .expect("disabled client");
         let params = serde_json::from_value(serde_json::json!({"query": "compass"}))
             .expect("query search request");
-        let matches = super::package_patterns(&client, &params, &[], 0)
+        let matches = super::package_patterns(&client, &params, &[], (0, &[], 1))
             .await
             .expect("a search without a pattern does not call the remote client");
         assert_eq!(matches, super::GlobalPatternMatches::default());
@@ -3157,6 +3299,60 @@ mod tests {
         );
     }
 
+    fn repeated_declaration(source: bool) -> Result<usize, rift_error::RiftError> {
+        use serde_json::json;
+        let params = serde_json::from_value(json!({
+            "pattern": r"\w", "target": "symbol", "include": {"source":source}
+        }))
+        .expect("pattern request");
+        let unit = "rift://source?namespace=cargo&package=demo&path=src/lib.rs";
+        let package =
+            json!({"manager":"cargo", "registry":"crates.io","name":"demo","version":"1.0.0"});
+        let mut declaration: rift_protocol::read::SearchHit = serde_json::from_value(json!({
+            "hit":{"target":"symbol","symbol":{
+                "fqdn":"rift://symbol/rust/demo#run", "language":"rust","name":"run","kind":"function",
+                "origin":{"location":"dependency","package":package,"source_kind":"authored"}
+            }}, "matched_by":["content"],"range":{"start":0,"end":10240},"line":1,"unit":unit
+        })).expect("declaration");
+        declaration.source = source.then(|| "a".repeat(10240));
+        let mut collected = super::PatternCollector::default();
+        for start in 0..2000 {
+            collected.push(&params, rift_cloud_client::PackagePatternMatch {
+                package: serde_json::from_value(package.clone()).expect("package"),
+                file: serde_json::from_value(json!({
+                    "hit":{"target":"file","size":10240},"matched_by":["content"],"range":{"start":start,"end":start+1},"line":1,"unit":unit
+                })).expect("file"),
+                declaration: Some(declaration.clone())
+            })?;
+        }
+        Ok(collected.matches.len())
+    }
+
+    #[test]
+    fn package_matches_charge_one_declaration_once() -> Result<(), rift_error::RiftError> {
+        assert_eq!(repeated_declaration(true)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn package_matches_bound_retained_rows_without_source() -> Result<(), rift_error::RiftError> {
+        assert_eq!(repeated_declaration(false)?, 1);
+        Ok(())
+    }
+
+    fn collect_patterns(
+        params: &rift_protocol::read::SearchParams,
+        items: impl IntoIterator<Item = rift_cloud_client::PackagePatternMatch>,
+    ) -> Vec<rift_cloud_client::PackagePatternMatch> {
+        let mut collector = super::PatternCollector::default();
+        for item in items {
+            collector
+                .push(params, item)
+                .expect("within the match count");
+        }
+        collector.matches
+    }
+
     /// A package declaration holding two matches answers once, at its first, and `target`
     /// selects the file hits, the declaration hits, or both. The package matches follow the
     /// project's, the page warnings follow the project's warnings, and the merged set pages
@@ -3210,7 +3406,7 @@ mod tests {
             };
             let remote = super::GlobalPatternMatches {
                 publication: None,
-                matches: vec![matched(4), matched(14)],
+                matches: collect_patterns(&params, [matched(4), matched(14)]),
                 warnings: vec![ReadWarning::GlobalPageWarning {
                     warning_code: rift_protocol::read::GlobalPageWarningCode::PublicationChanged,
                     detail: None,
@@ -3298,13 +3494,16 @@ mod tests {
         };
         let remote = super::GlobalPatternMatches {
             publication: None,
-            matches: vec![
-                matched(facade, 28, &impl_block),
-                matched(facade, 40, &impl_block),
-                matched(task, 11, &task_struct),
-                matched(task, 24, &other),
-                matched(task, 30, &other),
-            ],
+            matches: collect_patterns(
+                &params,
+                [
+                    matched(facade, 28, &impl_block),
+                    matched(facade, 40, &impl_block),
+                    matched(task, 11, &task_struct),
+                    matched(task, 24, &other),
+                    matched(task, 30, &other),
+                ],
+            ),
             warnings: Vec::new(),
         };
         let limit = rift_server::search_page_limit(&params).expect("an accepted limit");
@@ -3371,7 +3570,7 @@ mod tests {
         };
         let remote = super::GlobalPatternMatches {
             publication: None,
-            matches: packages.iter().cloned().map(matched).collect(),
+            matches: collect_patterns(&params, packages.iter().cloned().map(matched)),
             warnings: Vec::new(),
         };
         let limit = rift_server::search_page_limit(&params).expect("an accepted limit");

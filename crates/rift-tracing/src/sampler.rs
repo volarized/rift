@@ -233,27 +233,93 @@ fn tree_bytes(roots: &[u32], processes: impl Iterator<Item = (u32, Option<u32>, 
     total
 }
 
-/// Live heap bytes plus the resident bytes of each language server process once.
-/// Reads the heap on every call. Process snapshots are shared for a quarter second.
+/// Live Rust allocations, used to measure how much reserved work has materialized.
+#[must_use]
+pub fn live_heap_bytes() -> u64 {
+    HEAP.get().map_or(0, |read| read())
+}
+
+#[cfg(target_os = "macos")]
+fn footprint() -> u64 {
+    use libproc::pid_rusage::{RUsageInfoV0, pidrusage};
+    i32::try_from(std::process::id())
+        .ok()
+        .and_then(|pid| pidrusage::<RUsageInfoV0>(pid).ok())
+        .map_or_else(live_heap_bytes, |usage| usage.ri_phys_footprint)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn footprint() -> u64 {
+    let mut system = sysinfo::System::new();
+    let pid = sysinfo::Pid::from_u32(std::process::id());
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[pid]),
+        true,
+        sysinfo::ProcessRefreshKind::nothing()
+            .with_memory()
+            .without_tasks(),
+    );
+    let Some(process) = system.process(pid) else {
+        return live_heap_bytes();
+    };
+    // sysinfo exposes PROCESS_MEMORY_COUNTERS_EX.PrivateUsage as virtual
+    // memory on Windows. On Linux virtual memory includes uncommitted space.
+    #[cfg(windows)]
+    {
+        process.virtual_memory()
+    }
+    #[cfg(not(windows))]
+    {
+        process.memory()
+    }
+}
+
+struct Sample {
+    at: std::time::Instant,
+    roots: Vec<u32>,
+    bytes: u64,
+    heap: u64,
+}
+
+static SAMPLE: Mutex<Option<Sample>> = Mutex::new(None);
+
+/// Discards a sample after releasing memory so the next decision sees the result.
+pub fn forget_memory_sample() {
+    *SAMPLE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+/// Process footprint plus the resident bytes of each language server process once.
+/// Status and admissions share the same sample for a quarter second.
 #[must_use]
 pub fn server_memory_bytes() -> u64 {
-    use std::time::{Duration, Instant};
-    type ProcessSample = (Instant, Vec<u32>, u64);
-    static LAST: Mutex<Option<ProcessSample>> = Mutex::new(None);
-    let heap = HEAP.get().map_or(0, |read| read());
-    let roots = ENGINES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    if roots.is_empty() {
-        return heap;
-    }
-    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((at, previous, bytes)) = &*last
-        && previous == &roots
-        && at.elapsed() < Duration::from_millis(250)
+    let mut sample = SAMPLE.lock().unwrap_or_else(PoisonError::into_inner);
+    let roots = ENGINES.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(last) = &*sample
+        && last.roots == *roots
+        && last.at.elapsed() < std::time::Duration::from_millis(250)
     {
-        return heap.saturating_add(*bytes);
+        // Include allocations made since the sample. Frees need another
+        // operating system sample because the allocator may keep the pages.
+        return last
+            .bytes
+            .saturating_add(live_heap_bytes().saturating_sub(last.heap));
+    }
+    let servers = roots.clone();
+    drop(roots);
+    let heap = live_heap_bytes();
+    let bytes = footprint().saturating_add(engine_bytes(&servers));
+    *sample = Some(Sample {
+        at: std::time::Instant::now(),
+        roots: servers,
+        bytes,
+        heap,
+    });
+    bytes
+}
+
+fn engine_bytes(roots: &[u32]) -> u64 {
+    if roots.is_empty() {
+        return 0;
     }
     let mut system = sysinfo::System::new();
     system.refresh_processes_specifics(
@@ -263,8 +329,8 @@ pub fn server_memory_bytes() -> u64 {
             .with_memory()
             .without_tasks(),
     );
-    let bytes = tree_bytes(
-        &roots,
+    tree_bytes(
+        roots,
         system.processes().iter().map(|(pid, process)| {
             (
                 pid.as_u32(),
@@ -272,9 +338,36 @@ pub fn server_memory_bytes() -> u64 {
                 process.memory(),
             )
         }),
+    )
+}
+
+#[test]
+fn server_budget_samples_the_process_even_without_an_allocator_hook() {
+    let touched = vec![37_u8; 16 * 1024 * 1024];
+    std::hint::black_box(&touched);
+    let sampled = server_memory_bytes();
+    #[cfg(target_os = "macos")]
+    let measured = libproc::pid_rusage::pidrusage::<libproc::pid_rusage::RUsageInfoV0>(
+        i32::try_from(std::process::id()).expect("pid"),
+    )
+    .expect("physical footprint")
+    .ri_phys_footprint;
+    #[cfg(not(target_os = "macos"))]
+    let measured = {
+        let reading = SystemProcessReader::current().read();
+        #[cfg(windows)]
+        let bytes = reading.virtual_bytes;
+        #[cfg(not(windows))]
+        let bytes = reading.resident_bytes;
+        bytes.expect("process sample")
+    };
+    assert!(sampled >= touched.len() as u64);
+    assert!(
+        sampled.abs_diff(measured) < 4 * 1024 * 1024,
+        "{sampled} vs {measured}"
     );
-    *last = Some((Instant::now(), roots, bytes));
-    heap.saturating_add(bytes)
+    assert_eq!(server_memory_bytes(), sampled);
+    drop(touched);
 }
 
 #[test]
