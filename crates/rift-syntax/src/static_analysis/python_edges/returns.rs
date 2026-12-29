@@ -52,10 +52,7 @@ impl ReturnKinds {
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
         // The call of an async function gives a coroutine.
-        let is_async = function
-            .child(0)
-            .is_some_and(|first| PythonNodeKind::Async.matches(first.kind()));
-        if is_async || function.has_error() {
+        if is_async(function) || function.has_error() {
             return Ok(());
         }
         let name = byte_range(name)?;
@@ -68,6 +65,38 @@ impl ReturnKinds {
         Ok(())
     }
 
+    /// Whether a call of `function` gives a coroutine. That of an async generator gives none.
+    pub(super) fn is_coroutine(&self, function: Node<'_>) -> bool {
+        let Some(body) = function
+            .child_by_field_id(self.body)
+            .filter(|_| is_async(function))
+        else {
+            return false;
+        };
+        let mut pending = vec![body];
+        // Each element is visited once, within the provider's syntax element bound.
+        while let Some(element) = pending.pop() {
+            if element.kind_id() == self.yielded {
+                return false;
+            }
+            self.run_with(element, |part| pending.push(part));
+        }
+        true
+    }
+
+    /// The parts of `element` that run when the function around it does: all of them, but not
+    /// the body of a definition.
+    fn run_with<'tree>(&self, element: Node<'tree>, mut each: impl FnMut(Node<'tree>)) {
+        let is_nested = self.nested.contains(&element.kind_id());
+        let body = element.child_by_field_id(self.body).filter(|_| is_nested);
+        let mut cursor = element.walk();
+        for part in element.named_children(&mut cursor) {
+            if body.is_none_or(|body| body.id() != part.id()) {
+                each(part);
+            }
+        }
+    }
+
     /// The values in the order they are written, without `None`. A `return` of any other
     /// expression leaves the result of the function unknown.
     fn returned<'tree>(&self, function: Node<'tree>, source: &str) -> Option<Vec<Node<'tree>>> {
@@ -75,21 +104,12 @@ impl ReturnKinds {
         let mut pending = vec![(function.child_by_field_id(self.body)?, None)];
         // Each element is visited once, within the provider's syntax element bound.
         while let Some((element, around)) = pending.pop() {
-            let kind = element.kind_id();
-            if kind == self.yielded {
+            if element.kind_id() == self.yielded {
                 return None;
             }
-            // The function runs what stands around the body of a definition inside it.
-            let nested = self.nested.contains(&kind);
-            let body = element.child_by_field_id(self.body).filter(|_| nested);
             let around = flow.add(&self.flow, (element, around), source);
             let first = pending.len();
-            let mut cursor = element.walk();
-            for child in element.named_children(&mut cursor) {
-                if body.is_none_or(|body| body.id() != child.id()) {
-                    pending.push((child, around));
-                }
-            }
+            self.run_with(element, |part| pending.push((part, around)));
             pending[first..].reverse();
         }
         let returns = flow.returns(|statement| {
@@ -114,6 +134,12 @@ impl ReturnKinds {
         }
         Some(value)
     }
+}
+
+/// Whether `async` starts the statement.
+pub(super) fn is_async(statement: Node<'_>) -> bool {
+    let first = statement.child(0);
+    first.is_some_and(|first| PythonNodeKind::Async.matches(first.kind()))
 }
 
 /// The first expression `element` holds.

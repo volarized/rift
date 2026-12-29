@@ -584,7 +584,14 @@ impl EdgePythonKinds {
         let Some(scope) = edge_enclosing(visited, scopes) else {
             return Ok(());
         };
-        let binding = self.scoped_binding(name, scope, range.end, StaticBindingKind::Shadow)?;
+        let entered = match name_use {
+            NameUse::Bound => self.operations.entered(visited, facts)?,
+            _ => None,
+        };
+        let kind = entered.map_or(StaticBindingKind::Shadow, |value| {
+            StaticBindingKind::PythonAlias { value }
+        });
+        let binding = self.scoped_binding(name, scope, range.end, kind)?;
         if name_use == NameUse::Bound {
             if scope.kind_id() == self.definitions[0]
                 && let Some(body) = crate::python::scoped_alias_body(visited)

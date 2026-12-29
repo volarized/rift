@@ -1427,7 +1427,7 @@ fn python_repeated_import(
         name,
         position,
         work,
-        |binding| !matches!(binding.kind, StaticBindingKind::PythonGuard { .. }),
+        |_| true,
         |binding, first| {
             if first {
                 bindings.clear();

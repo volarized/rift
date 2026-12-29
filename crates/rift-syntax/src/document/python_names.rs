@@ -13,6 +13,7 @@
 //! - a function or a class whose header differs, and a loop, a comprehension or a lambda that
 //!   came, went or has other ends, every name declared, bound or appended to inside it;
 //! - an `append`, the list; the call that makes a value, the names bound to that value;
+//! - a `with` that became `async` or is no longer, the names its items bind;
 //! - a returned value, the result of its function ([`PythonReturn::result_name`]);
 //! - a deletion, a check, a base and a generated initializer, the name they are about.
 //!
@@ -24,7 +25,7 @@
 use std::collections::BTreeSet;
 
 use super::edit_shift::{DeclarationEdit, EditShift};
-use super::python_edit::{Moves, Names, constructs, runs, text};
+use super::python_edit::{Moves, Names, constructs, entered, runs, text};
 use super::{ByteRange, SyntaxExportBinding, SyntaxFacts, SyntaxSymbol};
 use crate::{
     PythonKeyword, PythonName, PythonReturn, StaticBinding, StaticBindingKind, StaticCall,
@@ -112,6 +113,8 @@ struct Ranges {
     inside: Vec<ByteRange>,
     /// The calls that came, went or differ.
     calls: Vec<ByteRange>,
+    /// The `with` items that came, went or differ.
+    entered: BTreeSet<ByteRange>,
 }
 
 /// `ranges` in order, those that overlap as one.
@@ -152,10 +155,11 @@ impl Ranges {
         }
         for binding in side.facts.bindings() {
             // `Name = wrap(Name)` keeps the class of that name, so its arguments count.
-            let is_made = matches!(
-                binding.kind,
-                StaticBindingKind::PythonInstance { constructor } if holds(&calls, constructor)
-            );
+            let is_made = match binding.kind {
+                StaticBindingKind::PythonInstance { constructor } => holds(&calls, constructor),
+                StaticBindingKind::PythonAlias { value } => self.entered.contains(&value),
+                _ => false,
+            };
             if is_made || holds(&inside, binding.name) {
                 touched.add(side.text(binding.name));
             }
@@ -293,6 +297,20 @@ impl<'facts> Compared<'facts> {
         }
     }
 
+    fn entered(&mut self) {
+        let moves = self.moves;
+        let rows = apart(
+            self.sides().map(|side| entered(side.facts)),
+            |item| item.range,
+            |old, new| moves.entered(old, new),
+        );
+        for (ranges, rows) in self.ranges.iter_mut().zip(rows) {
+            ranges
+                .entered
+                .extend(rows.into_iter().map(|item| item.range));
+        }
+    }
+
     /// Deletions, checks, returned values and bases, each about one name.
     fn names(&mut self) {
         let (moves, sides) = (self.moves, self.sides());
@@ -403,6 +421,7 @@ impl<'facts> Compared<'facts> {
         self.symbols();
         self.bindings()?;
         self.calls();
+        self.entered();
         self.names();
         self.scopes();
         self.stated_lists()?;

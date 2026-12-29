@@ -2,8 +2,8 @@
 
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
-    ByteRange, PythonBuiltin, PythonKeyword, PythonModule, PythonPosition, PythonReturn,
-    StaticBinding, StaticBindingKind, StaticCall, StaticCallee,
+    ByteRange, PythonBuiltin, PythonKeyword, PythonModule, PythonName, PythonPosition,
+    PythonResult, PythonReturn, StaticBinding, StaticBindingKind, StaticCall, StaticCallee,
 };
 
 use super::super::replay::record_name;
@@ -17,8 +17,10 @@ use super::{Value, edge_python_binding, is_super};
 /// Type arguments a container takes and what iterating it produces.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Container {
-    /// One type argument, the element.
+    /// One type argument, the element, which an index finds.
     Sequence,
+    /// One type argument, the element, which only iteration finds.
+    Iterable,
     /// The first type argument is the element.
     Generator,
     /// Key and value type arguments; iteration produces keys.
@@ -30,8 +32,8 @@ enum Container {
 /// Containers of the `builtins` module.
 const BUILTIN_CONTAINERS: [(PythonBuiltin, Container); 5] = [
     (PythonBuiltin::List, Container::Sequence),
-    (PythonBuiltin::Set, Container::Sequence),
-    (PythonBuiltin::Frozenset, Container::Sequence),
+    (PythonBuiltin::Set, Container::Iterable),
+    (PythonBuiltin::Frozenset, Container::Iterable),
     (PythonBuiltin::Dict, Container::Mapping),
     (PythonBuiltin::Tuple, Container::Tuple),
 ];
@@ -42,15 +44,15 @@ type NamedContainer = (PythonKeyword, Container);
 /// Containers of `typing` and `typing_extensions`.
 const TYPING_CONTAINERS: [NamedContainer; 18] = [
     (PythonKeyword::TypingList, Container::Sequence),
-    (PythonKeyword::TypingSet, Container::Sequence),
-    (PythonKeyword::FrozenSet, Container::Sequence),
+    (PythonKeyword::TypingSet, Container::Iterable),
+    (PythonKeyword::FrozenSet, Container::Iterable),
     (PythonKeyword::Sequence, Container::Sequence),
     (PythonKeyword::MutableSequence, Container::Sequence),
-    (PythonKeyword::Iterable, Container::Sequence),
-    (PythonKeyword::Iterator, Container::Sequence),
-    (PythonKeyword::Collection, Container::Sequence),
-    (PythonKeyword::AbstractSet, Container::Sequence),
-    (PythonKeyword::MutableSet, Container::Sequence),
+    (PythonKeyword::Iterable, Container::Iterable),
+    (PythonKeyword::Iterator, Container::Iterable),
+    (PythonKeyword::Collection, Container::Iterable),
+    (PythonKeyword::AbstractSet, Container::Iterable),
+    (PythonKeyword::MutableSet, Container::Iterable),
     (PythonKeyword::TypingDeque, Container::Sequence),
     (PythonKeyword::Generator, Container::Generator),
     (PythonKeyword::TypingDict, Container::Mapping),
@@ -65,11 +67,11 @@ const TYPING_CONTAINERS: [NamedContainer; 18] = [
 const ABSTRACT_CONTAINERS: [NamedContainer; 10] = [
     (PythonKeyword::Sequence, Container::Sequence),
     (PythonKeyword::MutableSequence, Container::Sequence),
-    (PythonKeyword::Iterable, Container::Sequence),
-    (PythonKeyword::Iterator, Container::Sequence),
-    (PythonKeyword::Collection, Container::Sequence),
-    (PythonKeyword::TypingSet, Container::Sequence),
-    (PythonKeyword::MutableSet, Container::Sequence),
+    (PythonKeyword::Iterable, Container::Iterable),
+    (PythonKeyword::Iterator, Container::Iterable),
+    (PythonKeyword::Collection, Container::Iterable),
+    (PythonKeyword::TypingSet, Container::Iterable),
+    (PythonKeyword::MutableSet, Container::Iterable),
     (PythonKeyword::Generator, Container::Generator),
     (PythonKeyword::Mapping, Container::Mapping),
     (PythonKeyword::MutableMapping, Container::Mapping),
@@ -90,11 +92,11 @@ const LIBRARY_CONTAINERS: [(&[PythonModule], &[NamedContainer]); 3] = [
 ];
 
 /// A type that a source file states.
-enum Type<'index, 'source> {
+pub(super) enum Type<'index, 'source> {
     /// A type expression.
     Written(&'index File<'source>, ByteRange),
-    /// A tuple of two type expressions: one entry of a mapping.
-    Entry(&'index File<'source>, [ByteRange; 2]),
+    /// A tuple of values with these types, as far as they are stated.
+    Parts(Vec<Option<Self>>),
     /// Expressions whose values all have the type.
     Values(&'index File<'source>, Vec<ByteRange>),
     /// The same for an attribute, with what the method that assigns it is called on.
@@ -126,9 +128,10 @@ impl Arguments {
     /// The type argument that names each element, when one does.
     fn element(&self) -> Option<ByteRange> {
         match self.container {
-            Container::Sequence | Container::Generator | Container::Mapping => {
-                self.members.first().copied()
-            }
+            Container::Sequence
+            | Container::Iterable
+            | Container::Generator
+            | Container::Mapping => self.members.first().copied(),
             Container::Tuple => self.repeated.then(|| self.members.first().copied())?,
         }
     }
@@ -160,7 +163,7 @@ impl<'source> Index<'source> {
         self.python_type_class(&part, work)
     }
 
-    fn python_type_class(
+    pub(super) fn python_type_class(
         &self,
         stated: &Type<'_, 'source>,
         work: &mut Work,
@@ -170,7 +173,7 @@ impl<'source> Index<'source> {
             Type::Values(file, values) => self.python_values_class(file, values, work),
             Type::Assigned(file, values, called) => work
                 .python_written_first(*called, |work| self.python_values_class(file, values, work)),
-            Type::Entry(..) | Type::Container(_) => None,
+            Type::Parts(_) | Type::Container(_) => None,
         }
     }
 
@@ -222,8 +225,8 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Value<'source>> {
         if let Some(call) = call_at(file, value) {
-            let callable = self.edge_python_call(file, call, work)?;
-            let class = self.python_call_result(file, call.callee_range, callable, work)?;
+            let callable = self.edge_python_call(file, call, work);
+            let class = self.python_call_class(file, call.callee_range, callable, work)?;
             return Some(Value::Instance(class));
         }
         let value = self.python_name_value(file, value, work)?;
@@ -239,6 +242,18 @@ impl<'source> Index<'source> {
         function: Target<'source>,
         work: &mut Work,
     ) -> Option<Target<'source>> {
+        self.python_result_class(function, work, |work| {
+            self.python_called_receiver(caller, site, function, work)
+        })
+    }
+
+    /// The same for a call that `receiver` tells the receiver of.
+    fn python_result_class(
+        &self,
+        function: Target<'source>,
+        work: &mut Work,
+        receiver: impl FnOnce(&mut Work) -> Option<Receiver>,
+    ) -> Option<Target<'source>> {
         if work.python_written {
             return None;
         }
@@ -249,14 +264,86 @@ impl<'source> Index<'source> {
         if file.facts.python_returns_of(name).is_empty() {
             return None;
         }
-        let receiver = self.python_called_receiver(caller, site, function, work);
-        let around = std::mem::replace(&mut work.python_called, receiver);
+        let called = receiver(work);
+        let around = std::mem::replace(&mut work.python_called, called);
         let returned = self.python_step(file, Step::Returned(name), work);
         work.python_called = around;
         match returned? {
             Value::Instance(class) => Some(class),
             _ => None,
         }
+    }
+
+    /// The class of what `with` gives the name behind its `as` for an instance of `class`.
+    pub(super) fn python_entered_class(
+        &self,
+        class: Target<'source>,
+        is_async: bool,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let name = if is_async {
+            PythonName::AsyncEnter
+        } else {
+            PythonName::Enter
+        };
+        let method = self.python_member_value(Value::Instance(class), name.as_str(), work)?;
+        let method = self
+            .value_target(method)
+            .filter(|method| method.symbol.kinds.contains(&SymbolKind::Callable))?;
+        let file = self.files.declaring(method)?;
+        match file.python_values.get(&method.symbol.name_range?.end) {
+            Some(StaticBindingKind::PythonFunction {
+                annotation, result, ..
+            }) => {
+                let is_entered = match result {
+                    PythonResult::Value => !is_async,
+                    PythonResult::Coroutine => is_async,
+                    PythonResult::Unknown => true,
+                };
+                self.python_annotation(file, *annotation, work)
+                    .filter(|_| is_entered)
+            }
+            Some(_) => None,
+            // The values an `async` function returns are not captured.
+            None if is_async => None,
+            None => {
+                let declaring = file.qualified_target(method.symbol.container.as_deref()?)?;
+                self.python_result_class(method, work, |work| {
+                    self.python_method_receiver(method, declaring, Some(class), work)
+                })
+            }
+        }
+    }
+
+    /// The class of what a function under `contextlib.contextmanager` yields, when `call` calls
+    /// one.
+    pub(super) fn python_managed_class(
+        &self,
+        file: &File<'source>,
+        call: &StaticCall,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let callable = self.edge_python_call(file, call, work)?;
+        let file = self.files.declaring(callable)?;
+        let StaticBindingKind::PythonFunction {
+            annotation,
+            decorator: Some(decorator),
+            result: PythonResult::Value,
+        } = *file.python_values.get(&callable.symbol.name_range?.end)?
+        else {
+            return None;
+        };
+        let decorator = self.python_library_name(file, decorator, work)?;
+        let (module, name) = decorator.rsplit_once('.')?;
+        if !PythonModule::Contextlib.matches(module) || !PythonName::ContextManager.matches(name) {
+            return None;
+        }
+        let arguments = self.python_arguments(file, annotation, work)?;
+        let is_iterated = matches!(
+            arguments.container,
+            Container::Iterable | Container::Generator
+        );
+        self.python_annotation(file, arguments.element().filter(|_| is_iterated)?, work)
     }
 
     /// The one class of every value that the function named at `function` returns.
@@ -300,9 +387,7 @@ impl<'source> Index<'source> {
         site: ByteRange,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        let mut calls = caller.python_calls.get(&site.start)?.iter();
-        let call = calls.find(|call| call.callee_range == site)?;
-        let StaticCallee::Member { receiver, .. } = call.callee else {
+        let StaticCallee::Member { receiver, .. } = call_of(caller, site)?.callee else {
             return None;
         };
         let value = if is_super(caller.text(receiver)?) {
@@ -331,7 +416,7 @@ impl<'source> Index<'source> {
                 Type::Written(file, element)
             }
             Type::Container(element) => *element,
-            Type::Entry(..) | Type::Values(..) | Type::Assigned(..) => return None,
+            Type::Parts(_) | Type::Values(..) | Type::Assigned(..) => return None,
         };
         match position {
             Some(position) => self.python_part(iterated, position, work),
@@ -350,10 +435,8 @@ impl<'source> Index<'source> {
         let count = usize::try_from(position.count).ok()?;
         match unpacked {
             Type::Container(element) => Some(*element),
-            Type::Entry(file, members) if count == members.len() => {
-                Some(Type::Written(file, *members.get(index)?))
-            }
-            Type::Entry(..) => None,
+            Type::Parts(parts) if count == parts.len() => parts.into_iter().nth(index)?,
+            Type::Parts(_) => None,
             Type::Written(file, annotation) => {
                 let arguments = self.python_arguments(file, annotation, work)?;
                 let part = match arguments.element() {
@@ -377,7 +460,7 @@ impl<'source> Index<'source> {
     /// The type stated for the value of an expression: by the annotation of the called
     /// function, of the name or of the member, by the container its name is an element of, or
     /// by the values appended to its empty list.
-    fn python_value_type<'index>(
+    pub(super) fn python_value_type<'index>(
         &'index self,
         file: &'index File<'source>,
         value: ByteRange,
@@ -386,6 +469,9 @@ impl<'source> Index<'source> {
         work.python_expression(file.document.path.as_str(), value, |work| {
             if let Some(call) = call_at(file, value) {
                 return self.python_call_type(file, call, work);
+            }
+            if let Some(operation) = file.python_operation_at(value) {
+                return self.python_operation_type(file, operation, work);
             }
             let text = file.text(value)?.trim();
             if text.contains('.') {
@@ -420,29 +506,134 @@ impl<'source> Index<'source> {
         call: &StaticCall,
         work: &mut Work,
     ) -> Option<Type<'index, 'source>> {
-        if let StaticCallee::Member { receiver, member } = call.callee
-            && let Some(view) = self.python_mapping_view(file, receiver, member, work)
-        {
-            return Some(view);
+        let read = self.python_library_type(file, call, work);
+        if read.is_some() {
+            return read;
         }
         let callee = self.edge_python_call(file, call, work)?;
         self.python_returned_type(callee)
     }
 
-    /// The iterable of keys, values or entries a method of a declared mapping returns.
-    fn python_mapping_view<'index>(
+    /// The type of what a call gives that no file declares the callable of.
+    fn python_library_type<'index>(
         &'index self,
         file: &'index File<'source>,
-        receiver: ByteRange,
-        member: ByteRange,
+        call: &StaticCall,
         work: &mut Work,
     ) -> Option<Type<'index, 'source>> {
-        let view = PythonKeyword::parse(file.text(member)?)?;
-        if !matches!(
-            view,
-            PythonKeyword::Keys | PythonKeyword::Values | PythonKeyword::Items
-        ) {
+        self.python_mapping_read(file, call, work)
+            .or_else(|| self.python_paired_type(file, call, work))
+    }
+
+    /// The iterable a call of the builtin `enumerate` or `zip` gives: of a number beside an
+    /// element of the argument, or of one element of each argument.
+    fn python_paired_type<'index>(
+        &'index self,
+        file: &'index File<'source>,
+        call: &StaticCall,
+        work: &mut Work,
+    ) -> Option<Type<'index, 'source>> {
+        let name = file.text(call.callee_range)?;
+        let builtin = PythonBuiltin::parse(name)?;
+        if !matches!(builtin, PythonBuiltin::Enumerate | PythonBuiltin::Zip)
+            || !self.python_is_builtin(file, name, call.callee_range.start, work)
+        {
             return None;
+        }
+        let arguments = call_arguments(file, call, work)?;
+        // A starred argument stands for any number of them.
+        let is_starred = |argument: &ByteRange| {
+            file.text(*argument)
+                .is_none_or(|text| text.starts_with(PythonKeyword::Star.as_str()))
+        };
+        if arguments.iter().any(is_starred) {
+            return None;
+        }
+        let mut element = |argument| self.python_element_type(file, argument, None, work);
+        let parts = if builtin == PythonBuiltin::Enumerate {
+            vec![None, element(*arguments.first()?)]
+        } else {
+            arguments
+                .into_iter()
+                .filter(|argument| !is_strict_option(file, *argument))
+                .map(element)
+                .collect()
+        };
+        Some(Type::Container(Box::new(Type::Parts(parts))))
+    }
+
+    /// The class of what a call of `callable` at `callee` gives. No file declares the methods
+    /// of a mapping, so a call of one has no callable.
+    pub(super) fn python_call_class(
+        &self,
+        file: &File<'source>,
+        callee: ByteRange,
+        callable: Option<Target<'source>>,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        if let Some(callable) = callable {
+            return self.python_call_result(file, callee, callable, work);
+        }
+        let read = self.python_mapping_read(file, call_of(file, callee)?, work)?;
+        self.python_type_class(&read, work)
+    }
+
+    /// The type of what `container[index]` gives. A number finds an element of a sequence, and
+    /// a written one a part of a tuple.
+    pub(super) fn python_indexed_type<'index>(
+        &'index self,
+        file: &'index File<'source>,
+        container: ByteRange,
+        (index, is_number): (ByteRange, bool),
+        work: &mut Work,
+    ) -> Option<Type<'index, 'source>> {
+        let Type::Written(source, annotation) = self.python_value_type(file, container, work)?
+        else {
+            return None;
+        };
+        let arguments = self.python_arguments(source, annotation, work)?;
+        let element = match (arguments.container, arguments.element()) {
+            (Container::Mapping, _) => *arguments.members.get(1)?,
+            (Container::Sequence | Container::Tuple, Some(element)) if is_number => element,
+            (Container::Tuple, None) if is_number => {
+                // A starred member stands for any number of parts.
+                let is_starred = |member: &ByteRange| {
+                    let text = source.text(*member);
+                    text.is_none_or(|text| text.starts_with(PythonKeyword::Star.as_str()))
+                };
+                if arguments.members.iter().any(is_starred) {
+                    return None;
+                }
+                let index = file.text(index)?.parse::<usize>().ok()?;
+                *arguments.members.get(index)?
+            }
+            _ => return None,
+        };
+        Some(Type::Written(source, element))
+    }
+
+    /// What a method of a declared mapping returns: the iterable of its keys, values or
+    /// entries, or the value that `get` finds. A missing key gives `None`, which has no member.
+    fn python_mapping_read<'index>(
+        &'index self,
+        file: &'index File<'source>,
+        call: &StaticCall,
+        work: &mut Work,
+    ) -> Option<Type<'index, 'source>> {
+        let StaticCallee::Member { receiver, member } = call.callee else {
+            return None;
+        };
+        let read = PythonKeyword::parse(file.text(member)?)?;
+        match read {
+            PythonKeyword::Keys | PythonKeyword::Values | PythonKeyword::Items => {}
+            // A second argument is another value the call can give.
+            PythonKeyword::Get => {
+                let key = file.text(single_argument(file, call, work)?)?;
+                if key.starts_with(PythonKeyword::Star.as_str()) {
+                    return None;
+                }
+            }
+            _ => return None,
         }
         let Type::Written(source, annotation) = self.python_value_type(file, receiver, work)?
         else {
@@ -455,10 +646,15 @@ impl<'source> Index<'source> {
         let &[key, value] = arguments.members.as_slice() else {
             return None;
         };
-        let element = match view {
+        let element = match read {
+            PythonKeyword::Get => return Some(Type::Written(source, value)),
             PythonKeyword::Keys => Type::Written(source, key),
             PythonKeyword::Values => Type::Written(source, value),
-            _ => Type::Entry(source, [key, value]),
+            _ => Type::Parts(
+                [key, value]
+                    .map(|part| Some(Type::Written(source, part)))
+                    .into(),
+            ),
         };
         Some(Type::Container(Box::new(element)))
     }
@@ -467,9 +663,11 @@ impl<'source> Index<'source> {
     fn python_returned_type(&self, callable: Target<'source>) -> Option<Type<'_, 'source>> {
         let file = self.files.declaring(callable)?;
         match *file.python_values.get(&callable.symbol.name_range?.end)? {
-            StaticBindingKind::PythonFunction { annotation, .. } => {
-                Some(Type::Written(file, annotation))
-            }
+            StaticBindingKind::PythonFunction {
+                annotation,
+                result: PythonResult::Value | PythonResult::Unknown,
+                ..
+            } => Some(Type::Written(file, annotation)),
             _ => None,
         }
     }
@@ -503,8 +701,10 @@ impl<'source> Index<'source> {
             }
             StaticBindingKind::PythonAlias { value } => self.python_value_type(file, value, work),
             StaticBindingKind::PythonInstance { constructor } => {
-                let callable = self.edge_python_name(file, constructor, work)?;
-                self.python_returned_type(callable)
+                match self.edge_python_name(file, constructor, work) {
+                    Some(callable) => self.python_returned_type(callable),
+                    None => self.python_library_type(file, call_of(file, constructor)?, work),
+                }
             }
             StaticBindingKind::PythonElement { iterable, position } => {
                 self.python_element_type(file, iterable, position, work)
@@ -631,7 +831,7 @@ impl<'source> Index<'source> {
             let repeated =
                 container == Container::Tuple && matches!(members.as_slice(), [_, repeated] if PythonKeyword::Ellipsis.matches(repeated));
             let expected = match container {
-                Container::Sequence => members.len() == 1,
+                Container::Sequence | Container::Iterable => members.len() == 1,
                 Container::Mapping => members.len() == 2,
                 Container::Generator | Container::Tuple => !members.is_empty(),
             };
@@ -660,13 +860,9 @@ impl<'source> Index<'source> {
             .iter()
             .find(|(name, _)| name.matches(text))
         {
-            return (!file.by_name.contains_key(text)
-                && !file.blocked(head.start)
-                && matches!(
-                    self.python_star(file, text, head.start, work),
-                    StarName::None
-                ))
-            .then_some(*container);
+            return self
+                .python_is_builtin(file, text, head.start, work)
+                .then_some(*container);
         }
         let qualified = self.python_library_name(file, head, work)?;
         let (module, name) = qualified.rsplit_once('.')?;
@@ -678,6 +874,19 @@ impl<'source> Index<'source> {
             .flat_map(|(_, containers)| containers.iter())
             .find(|(container, _)| *container == name)
             .map(|(_, container)| *container)
+    }
+
+    /// Whether the builtin `name` is what its name reads at `position`.
+    fn python_is_builtin(
+        &self,
+        file: &File<'source>,
+        name: &str,
+        position: u64,
+        work: &mut Work,
+    ) -> bool {
+        !file.by_name.contains_key(name)
+            && !file.blocked(position)
+            && matches!(self.python_star(file, name, position, work), StarName::None)
     }
 }
 
@@ -703,7 +912,10 @@ fn tuple_parts(
 }
 
 /// The call written at exactly `range`.
-fn call_at<'source>(file: &File<'source>, range: ByteRange) -> Option<&'source StaticCall> {
+pub(super) fn call_at<'source>(
+    file: &File<'source>,
+    range: ByteRange,
+) -> Option<&'source StaticCall> {
     file.python_calls
         .get(&range.start)?
         .iter()
@@ -711,17 +923,44 @@ fn call_at<'source>(file: &File<'source>, range: ByteRange) -> Option<&'source S
         .find(|call| call.range == range)
 }
 
+/// The call of the expression written at exactly `callee`.
+pub(super) fn call_of<'source>(
+    file: &File<'source>,
+    callee: ByteRange,
+) -> Option<&'source StaticCall> {
+    file.python_calls
+        .get(&callee.start)?
+        .iter()
+        .copied()
+        .find(|call| call.callee_range == callee)
+}
+
 /// The one positional argument of a call.
 fn single_argument(file: &File<'_>, call: &StaticCall, work: &mut Work) -> Option<ByteRange> {
+    match call_arguments(file, call, work)?.as_slice() {
+        [argument] => Some(*argument),
+        _ => None,
+    }
+}
+
+/// Whether `argument` is the `strict=...` of a `zip` call, which gives no part.
+fn is_strict_option(file: &File<'_>, argument: ByteRange) -> bool {
+    let option = file.text(argument).and_then(|text| text.split_once('='));
+    option.is_some_and(|(name, value)| {
+        PythonKeyword::Strict.matches(name.trim()) && !value.starts_with('=')
+    })
+}
+
+/// The arguments of a call, as they are written.
+fn call_arguments(file: &File<'_>, call: &StaticCall, work: &mut Work) -> Option<Vec<ByteRange>> {
     let arguments = ByteRange {
         start: call.callee_range.end,
         end: call.range.end,
     };
     let written = file.text(arguments)?;
     let inner = written.trim().strip_prefix('(')?.strip_suffix(')')?;
-    let parts = top_level_parts(inner, ',', work);
-    let [value] = parts.as_slice() else {
-        return None;
-    };
-    slice_range(arguments, written, value)
+    top_level_parts(inner, ',', work)
+        .into_iter()
+        .map(|argument| slice_range(arguments, written, argument))
+        .collect()
 }

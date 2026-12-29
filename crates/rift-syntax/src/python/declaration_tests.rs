@@ -111,6 +111,7 @@ fn test_property_returns_keep_annotation_and_member_source() {
     let crate::StaticBindingKind::PythonFunction {
         annotation,
         decorator,
+        result: crate::PythonResult::Value,
     } = binding.kind
     else {
         panic!("return annotation: {binding:?}");

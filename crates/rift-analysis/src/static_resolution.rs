@@ -49,9 +49,9 @@ use rift_core::{
 use rift_protocol::read::SymbolKind;
 use rift_provider::{NormalizedGraph, NormalizedTarget};
 use rift_syntax::{
-    ByteRange, DocumentPlacement, PythonDeletion, RustSymbolKind, SYNTAX_PROVIDER_ID,
-    ShippedLanguage, StaticBinding, StaticBindingKind, StaticCall, StaticFacts, StaticParameter,
-    SyntaxFacts, SyntaxSymbol,
+    ByteRange, DocumentPlacement, PythonClassCheck, PythonDeletion, PythonOperation,
+    RustSymbolKind, SYNTAX_PROVIDER_ID, ShippedLanguage, StaticBinding, StaticBindingKind,
+    StaticCall, StaticFacts, StaticParameter, SyntaxFacts, SyntaxSymbol,
 };
 
 pub(crate) use captured_rows::{CapturedRows, ProjectSymbolOrdinals};
@@ -1245,6 +1245,8 @@ struct FileTables<'source> {
     python_loops: EnclosingDefinitions<ByteRange>,
     /// The star imports of a Python file, the last one first.
     python_stars: Vec<&'source StaticBinding>,
+    /// The Python `isinstance` checks that hold around a position.
+    python_class_checks: EnclosingDefinitions<&'source PythonClassCheck>,
     /// The bindings of each Python name in the scopes that declare it `global`.
     python_globals: Named<'source, Vec<&'source StaticBinding>>,
     /// Python annotation ranges by start, which can be evaluated after later statements.
@@ -1255,6 +1257,8 @@ struct FileTables<'source> {
     python_receivers: BTreeMap<ByteRange, Vec<&'source StaticBinding>>,
     /// The calls of a Python file by their first byte, the shortest first.
     python_calls: BTreeMap<u64, Vec<&'source StaticCall>>,
+    /// The operations of a Python file by their first byte, the shortest first.
+    python_operations: BTreeMap<u64, Vec<&'source PythonOperation>>,
     declared_types: BTreeMap<ByteRange, Option<ByteRange>>,
     /// Declaration name to the named element type its written array type states.
     element_types: BTreeMap<ByteRange, Option<ByteRange>>,
@@ -1433,11 +1437,13 @@ impl<'source> FileTables<'source> {
             python_expressions: EnclosingDefinitions::new([]),
             python_loops: EnclosingDefinitions::new([]),
             python_stars: Vec::new(),
+            python_class_checks: EnclosingDefinitions::new([]),
             python_globals: Named::new(python),
             python_annotations: BTreeMap::new(),
             python_non_none: Named::new(python),
             python_receivers: BTreeMap::new(),
             python_calls: BTreeMap::new(),
+            python_operations: BTreeMap::new(),
             declared_types: BTreeMap::new(),
             element_types: BTreeMap::new(),
             spread_values: BTreeMap::new(),
@@ -1661,6 +1667,12 @@ impl<'source> File<'source> {
             loops.push((range.start, range.end, range));
         }
         self.python_loops = EnclosingDefinitions::new(loops);
+        let mut checks = Vec::new();
+        for check in self.facts.class_checks() {
+            work.charge();
+            checks.push((check.holds.start, check.holds.end, check));
+        }
+        self.python_class_checks = EnclosingDefinitions::new(checks);
         Some(())
     }
 
@@ -1754,8 +1766,22 @@ impl<'source> File<'source> {
             for calls in self.python_calls.values_mut() {
                 calls.sort_by_key(|call| call.range.end);
             }
+            self.index_python_operations(work);
         }
         self.index_written_types(work)
+    }
+
+    fn index_python_operations(&mut self, work: &mut Work) {
+        for operation in self.facts.python_operations() {
+            work.charge();
+            self.python_operations
+                .entry(operation.range.start)
+                .or_default()
+                .push(operation);
+        }
+        for operations in self.python_operations.values_mut() {
+            operations.sort_by_key(|operation| operation.range.end);
+        }
     }
 
     /// The bindings that a `global` statement gives to the module.
@@ -1772,11 +1798,9 @@ impl<'source> File<'source> {
             }
             for &binding in bindings {
                 work.charge();
-                let bound = !matches!(
-                    binding.kind,
-                    StaticBindingKind::PythonGlobal | StaticBindingKind::PythonGuard { .. }
-                );
-                if bound && global.contains(&binding.scope) {
+                if binding.kind != StaticBindingKind::PythonGlobal
+                    && global.contains(&binding.scope)
+                {
                     let rows = &mut tables.python_globals.rows;
                     rows.entry(name).or_default().push(binding);
                 }

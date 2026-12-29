@@ -153,6 +153,7 @@ unmoved!(
     rift_core::ReferenceRole,
     RustPreludeMacros,
     crate::PythonPosition,
+    crate::PythonResult,
     crate::SyntaxExportKind,
 );
 
@@ -208,8 +209,10 @@ moved_rows! {
     }
     SyntaxExportBinding { kind, range, local, exported, source, container, type_only }
     HeritageEdge { from, target, kind }
-    PythonClassCheck { name, annotation, holds }
+    PythonBranch { statement, clause }
+    PythonClassCheck { name, annotation, condition, holds }
     PythonDeletion { name, function, block }
+    PythonOperation { range, kind }
     PythonReturn { function, value }
     StaticAssignedCall { target, call, block }
     StaticAssignedObject { target, object, block }
@@ -251,6 +254,13 @@ moved_kinds! {
         Conditional { attributes },
         Unknown,
     }
+    PythonOperationKind {
+        Same { operand },
+        Either { first, second },
+        Indexed { container, index, is_number },
+        Entered { context, is_async },
+        Await { call },
+    }
     StaticCallee {
         Direct,
         Qualified,
@@ -275,13 +285,12 @@ moved_kinds! {
         PythonAnnotation { annotation },
         PythonInstance { constructor },
         PythonAlias { value },
-        PythonNone,
+        PythonNone { branch },
         PythonElement { iterable, position },
         PythonUnpacked { value, position },
         PythonEmptyList,
         PythonMemberWrite { receiver },
-        PythonGuard { annotation },
-        PythonFunction { annotation, decorator },
+        PythonFunction { annotation, decorator, result },
         PythonModule { module },
         PythonGlobal,
         PythonNonlocal,

@@ -621,6 +621,93 @@ fn test_python_names_imported_back_from_a_package_keep_their_target() {
     }
 }
 
+/// Heads of a module that import `free`, and the declaration a call of it names.
+const FALLBACKS: [(&str, Option<&str>); 14] = [
+    (
+        "try:\n    from app.k import free\nexcept ImportError:\n    free = None\n",
+        Some("app/k#free"),
+    ),
+    (
+        "if flag:\n    from app.k import free\nelse:\n    free = None\n",
+        Some("app/k#free"),
+    ),
+    (
+        "if flag:\n    free = None\nelif other:\n    from app.k import free\nelse:\n    free = None\n",
+        Some("app/k#free"),
+    ),
+    // Both imports end at one declaration.
+    (
+        "try:\n    from app.k import free\nexcept ImportError:\n    from app.again import free\n",
+        Some("app/k#free"),
+    ),
+    (
+        "try:\n    from app.k import free\nexcept ImportError:\n    from app.other import free\n",
+        None,
+    ),
+    (
+        "try:\n    from app.k import free\nexcept ImportError:\n    from app.gone import free\n",
+        None,
+    ),
+    // The assignment runs behind the import.
+    ("from app.k import free\nfree = None\n", None),
+    ("from app.k import free\nif flag:\n    free = None\n", None),
+    (
+        "try:\n    from app.k import free\nfinally:\n    free = None\n",
+        None,
+    ),
+    (
+        "try:\n    from app.k import free\nexcept ImportError:\n    pass\nelse:\n    free = None\n",
+        None,
+    ),
+    (
+        "try:\n    from app.k import free\nexcept ImportError:\n    free = None\nfree = None\n",
+        None,
+    ),
+    // The other value is not `None`, or a function writes the name.
+    (
+        "try:\n    from app.k import free\nexcept ImportError:\n    free = other\n",
+        None,
+    ),
+    (
+        "try:\n    from app.k import free\nexcept ImportError:\n    free = lambda: None\n",
+        None,
+    ),
+    (
+        "try:\n    from app.k import free\nexcept ImportError:\n    free = None\n\
+         def late():\n    global free\n    free = other\n",
+        None,
+    ),
+];
+
+/// A `None` in a branch beside the import cannot be called, so a call is of the import.
+#[test]
+fn test_python_calls_of_a_name_imported_in_a_branch() {
+    let files = [
+        ("app/__init__.py", ""),
+        ("app/k.py", "def free(): pass\n"),
+        ("app/other.py", "def free(): pass\n"),
+        ("app/again.py", "from app.k import free\n"),
+    ];
+    for (head, expected) in FALLBACKS {
+        let expected = expected.map(|target| ("free()".to_owned(), target.to_owned()));
+        let expected = expected.into_iter().collect::<BTreeSet<_>>();
+        let own = format!("{head}def run():\n    free()\n");
+        assert_eq!(package_calls(&files, &own), expected, "{head}");
+        let mut files = files.to_vec();
+        files.push(("mid.py", head));
+        let read = "from mid import free\ndef run():\n    free()\n";
+        assert_eq!(package_calls(&files, read), expected, "{head}");
+    }
+    let module = "try:\n    import app.k as kk\nexcept ImportError:\n    kk = None\n\
+                  def run():\n    kk.free()\n";
+    let expected = [("kk.free()".to_owned(), "app/k#free".to_owned())];
+    assert_eq!(package_calls(&files, module), BTreeSet::from(expected));
+    // The `except` itself knows the name as `None`.
+    let inside = "try:\n    from app.k import free\nexcept ImportError:\n    free = None\n    \
+                  free()\n";
+    assert_eq!(package_calls(&files, inside), BTreeSet::new());
+}
+
 /// The read can start at the module that the package star imports. That module got the name
 /// from the package before the star import ran.
 #[test]

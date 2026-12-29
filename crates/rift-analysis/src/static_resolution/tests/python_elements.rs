@@ -179,7 +179,6 @@ fn test_python_element_types_refuse_mismatched_and_computed_parts() {
         "def use(values: list[Item] | set[Item]):\n    for value in values:\n        value.read()\n",
         "def use(values: list):\n    for value in values:\n        value.read()\n",
         "def use(values: list[tuple[str, Item]]):\n    for key, value in values:\n        value = Other()\n        value.read()\n",
-        "def use(values: list[Item]):\n    for index, value in enumerate(values):\n        value.read()\n",
         "def use(value: tuple[Item, Other]):\n    value.read()\n",
         "import local.abc as cabc\nclass Mapping: pass\ndef use(values: cabc.Mapping[str, Item]):\n    for value in values.values():\n        value.read()\n",
         "class Store:\n    def items(self): return []\ndef use(values: Store):\n    for key, value in values.items():\n        value.read()\n",
@@ -336,5 +335,161 @@ fn test_python_comprehension_iterables_read_the_enclosing_name() {
         "def use(groups: list[Other], value: list[Item]):\n    return [value.read() for group in groups for value in value]\n",
     ] {
         assert_eq!(readers(body), Vec::<String>::new(), "{body}");
+    }
+}
+
+/// An index gives one element of a sequence or a tuple, and the value of a mapping. A slice
+/// gives another container, and a set has no index.
+#[test]
+fn test_python_elements_taken_by_index_have_the_declared_class() {
+    for (annotation, value) in [
+        ("list[Item]", "values[0]"),
+        ("Sequence[Item]", "values[-1]"),
+        ("t.Optional[List[Item]]", "values[count + 1]"),
+        ("list[list[Item]]", "values[0][1]"),
+        ("tuple[Other, Item]", "values[1]"),
+        ("tuple[Item, ...]", "values[-1]"),
+        ("dict[str, Item]", "values['a']"),
+        ("dict[Other, Item]", "values[count]"),
+        ("dict[str, Item]", "values.get('a')"),
+        ("dict[str, list[Item]]", "values.get(count)[0]"),
+        ("t.Mapping[str, Item]", "(values.get(count))"),
+    ] {
+        for body in [
+            format!("{value}.read()"),
+            format!("one = {value}\n    one.read()"),
+        ] {
+            let observed = readers(&format!(
+                "def use(values: {annotation}, count):\n    {body}\n"
+            ));
+            assert_eq!(observed, ["use"], "{annotation}: {body}");
+        }
+    }
+    for (annotation, value) in [
+        ("list[Item]", "values[1:]"),
+        ("list[Item]", "values[count]"),
+        ("list[list[Item]]", "values[0]"),
+        ("set[Item]", "values[0]"),
+        ("t.Iterable[Item]", "values[0]"),
+        ("tuple[Item, Other]", "values[1]"),
+        ("tuple[Item, Other]", "values[-1]"),
+        ("tuple[Item, Item]", "values[2]"),
+        ("tuple[int, *tuple[str, ...], Item]", "values[2]"),
+        ("dict[Item, Other]", "values[count]"),
+        ("dict[str, Item]", "values.get('a', count)"),
+        ("dict[str, Item]", "values.get(*count)"),
+        ("dict[str, Item]", "values.pop('a')"),
+        ("Item", "values[0]"),
+    ] {
+        let observed = readers(&format!(
+            "def use(values: {annotation}, count):\n    one = {value}\n    one.read()\n"
+        ));
+        assert_eq!(observed, Vec::<String>::new(), "{annotation}: {value}");
+    }
+}
+
+#[test]
+fn test_python_elements_taken_by_index_are_iterated_and_unpacked() {
+    for body in [
+        "for one in groups[0]:\n        one.read()",
+        "for one in named.get('a'):\n        one.read()",
+        "found = named.get('a')\n    for one in found:\n        one.read()",
+        "one, two = groups[0]\n    one.read()",
+        "entries = named.items()\n    for key, ones in entries:\n        ones[0].read()",
+    ] {
+        let observed = readers(&format!(
+            "def use(groups: list[list[Item]], named: dict[str, list[Item]]):\n    {body}\n"
+        ));
+        assert_eq!(observed, ["use"], "{body}");
+    }
+}
+
+/// `enumerate` puts a number before each element, and `zip` one element of each argument
+/// beside the others.
+#[test]
+fn test_python_loops_over_enumerate_and_zip_have_the_element_classes() {
+    for (names, iterable) in [
+        ("index, value", "enumerate(items)"),
+        ("index, value", "enumerate(items, start=1)"),
+        ("index, value", "enumerate(named.values())"),
+        ("value, other", "zip(items, others)"),
+        ("other, value", "zip(others, items, strict=True)"),
+        ("one, two, value", "zip(count, others, items)"),
+    ] {
+        for body in [
+            format!("for {names} in {iterable}:\n        value.read()"),
+            format!("pairs = {iterable}\n    for {names} in pairs: value.read()"),
+            format!("return [value.read() for {names} in {iterable}]"),
+        ] {
+            let observed = readers(&format!(
+                "def use(items: list[Item], others: set[Other], named: dict[str, Item], count):\n    {body}\n"
+            ));
+            assert_eq!(observed, ["use"], "{body}");
+        }
+    }
+    for (names, iterable) in [
+        ("value, index", "enumerate(items)"),
+        ("value", "enumerate(items)"),
+        ("index, value", "enumerate(*items)"),
+        ("value, other", "zip(others, items)"),
+        ("value, other", "zip(items)"),
+        ("value, other", "zip(items, *others)"),
+        ("other, value", "pair(others, items)"),
+    ] {
+        let observed = readers(&format!(
+            "def use(items: list[Item], others: list[Other]):\n    for {names} in {iterable}:\n        value.read()\n"
+        ));
+        assert_eq!(observed, Vec::<String>::new(), "{names} in {iterable}");
+    }
+    let shadowed = "def zip(*all): ...\ndef use(items: list[Item]):\n    for value, other in zip(items, items):\n        value.read()\n";
+    assert_eq!(readers(shadowed), Vec::<String>::new());
+}
+
+/// A method that returns a type parameter of its class gives the argument that the annotation
+/// of its receiver writes in the place of that parameter.
+#[test]
+fn test_python_generic_classes_give_their_type_arguments() {
+    const CLASSES: &str = "from typing import Generic, TypeVar\nT = TypeVar('T')\nU = TypeVar('U')\n\
+        class Box(Generic[T]):\n    def get(self) -> T: ...\n    def all(self) -> list[T]: ...\n\
+        class Pair(Other, t.Generic[T, U]):\n    def get(self) -> 'U': ...\n\
+        class New[K, V: list[int]]:\n    def get(self) -> V: ...\n    \
+        def own[V](self, made: V) -> V: ...\n\
+        class Late(Box[Other], Generic[U]): ...\n\
+        class Many[*T, U]:\n    def get(self) -> U: ...\n\
+        class Based(Box[T]):\n    def find(self) -> T: ...\n\
+        class Holder:\n    box: Box[Item]\n";
+    for (annotation, value) in [
+        ("Box[Item]", "box.get()"),
+        ("t.Optional[Box['Item']]", "box.get()"),
+        ("Pair[Other, Item]", "box.get()"),
+        ("New[list[Other], Item]", "box.get()"),
+        ("Holder", "box.box.get()"),
+        ("list[Box[Item]]", "box[0].get()"),
+    ] {
+        for body in [
+            format!("{value}.read()"),
+            format!("one = {value}\n    one.read()"),
+        ] {
+            let observed = readers(&format!(
+                "{CLASSES}def use(box: {annotation}):\n    {body}\n"
+            ));
+            assert_eq!(observed, ["use"], "{annotation}: {body}");
+        }
+    }
+    for (annotation, value) in [
+        ("Box", "box.get()"),
+        ("Box[Other]", "box.get()"),
+        ("Box[Item]", "box.all()"),
+        ("Pair[Item, Other]", "box.get()"),
+        ("Pair[Item]", "box.get()"),
+        ("New[Other, Item]", "box.own(1)"),
+        ("Late[Item]", "box.get()"),
+        ("Many[Item, Item]", "box.get()"),
+        ("Based[Item]", "box.find()"),
+    ] {
+        let observed = readers(&format!(
+            "{CLASSES}def use(box: {annotation}):\n    {value}.read()\n"
+        ));
+        assert_eq!(observed, Vec::<String>::new(), "{annotation}: {value}");
     }
 }

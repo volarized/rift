@@ -11,7 +11,7 @@ use super::lookups::{Receiver, place};
 use super::star_imports::StarName;
 use super::{Value, edge_python_binding};
 use rift_syntax::{
-    ByteRange, PythonBuiltin, PythonKeyword, PythonModule, PythonName, StaticBinding,
+    ByteRange, PythonBuiltin, PythonKeyword, PythonModule, PythonName, PythonResult, StaticBinding,
     StaticBindingKind, SyntaxSymbol,
 };
 
@@ -1065,7 +1065,7 @@ impl<'source> Index<'source> {
     }
 
     /// What one assignment states for its name.
-    fn python_assigned_value(
+    pub(super) fn python_assigned_value(
         &self,
         file: &File<'source>,
         assigned: StaticBindingKind,
@@ -1079,8 +1079,8 @@ impl<'source> Index<'source> {
                 self.python_annotation(file, annotation, work)?
             }
             StaticBindingKind::PythonInstance { constructor } => {
-                let callable = self.edge_python_name(file, constructor, work)?;
-                self.python_call_result(file, constructor, callable, work)?
+                let callable = self.edge_python_name(file, constructor, work);
+                self.python_call_class(file, constructor, callable, work)?
             }
             StaticBindingKind::PythonAlias { value } => {
                 return self.python_name_value(file, value, work);
@@ -1195,6 +1195,7 @@ impl<'source> Index<'source> {
         let StaticBindingKind::PythonFunction {
             annotation,
             decorator: Some(decorator),
+            result: PythonResult::Value | PythonResult::Unknown,
         } = *file.python_values.get(&range.end)?
         else {
             return None;
@@ -1245,9 +1246,14 @@ impl<'source> Index<'source> {
         }
         let file = self.files.declaring(callable)?;
         match file.python_values.get(&callable.symbol.name_range?.end) {
-            Some(StaticBindingKind::PythonFunction { annotation, .. }) => {
-                self.python_annotation(file, *annotation, work)
-            }
+            Some(StaticBindingKind::PythonFunction {
+                annotation,
+                result: PythonResult::Value | PythonResult::Unknown,
+                ..
+            }) => self.python_annotation(file, *annotation, work).or_else(|| {
+                let argument = self.python_type_argument(caller, site, callable, work)?;
+                self.python_type_class(&argument, work)
+            }),
             Some(_) => None,
             None => self.python_returned_class(caller, site, callable, work),
         }

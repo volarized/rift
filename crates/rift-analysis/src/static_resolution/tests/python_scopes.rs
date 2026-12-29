@@ -268,6 +268,89 @@ fn test_python_checks_that_leave_a_block_give_the_name_its_class() {
     }
 }
 
+/// Every form that lets a read run only for the class.
+#[test]
+fn test_python_reads_behind_a_check_that_found_the_class() {
+    let checked = |body: &str| {
+        let source = format!("class A:\n    def m(self): pass\ndef f(value, rows):\n{body}");
+        called(&source)
+    };
+    for body in [
+        "    if isinstance(value, A):\n        value.m()\n",
+        "    if rows and isinstance(value, A) and rows:\n        value.m()\n",
+        "    if (value := rows) and isinstance(value, A):\n        value.m()\n",
+        "    if rows: pass\n    elif isinstance(value, A):\n        value.m()\n",
+        "    if not isinstance(value, A): pass\n    else:\n        value.m()\n",
+        "    if not isinstance(value, A): return\n    elif rows: value.m()\n",
+        "    if not isinstance(value, A):\n        value = rows\n        return\n    value.m()\n",
+        "    assert isinstance(value, A), rows\n    value.m()\n",
+        "    while isinstance(value, A):\n        value.m()\n        value = rows\n",
+        "    return isinstance(value, A) and value.m()\n",
+        "    return not isinstance(value, A) or value.m()\n",
+        "    return value.m() if isinstance(value, A) else rows\n",
+        "    if isinstance(value, A):\n        return [value.m() for row in rows]\n",
+        "    for value in rows:\n        if isinstance(value, A):\n            value.m()\n",
+    ] {
+        assert_eq!(checked(body), ["f -> A/m"], "{body}");
+    }
+    for body in [
+        "    if isinstance(value, A): pass\n    value.m()\n",
+        "    if isinstance(value, A) or rows:\n        value.m()\n",
+        "    if not isinstance(value, A):\n        value.m()\n",
+        "    if not (isinstance(value, A) and rows): pass\n    elif rows: pass\n    value.m()\n",
+        "    if isinstance(value, A):\n        value = rows\n        value.m()\n",
+        "    if isinstance(value, A) and (value := rows):\n        value.m()\n",
+        "    if not isinstance(value, A) or not (value := rows): return\n    value.m()\n",
+        "    return value.m() if isinstance(value, A) and (value := rows) else rows\n",
+        "    if isinstance(value, A):\n        for value in rows: value.m()\n",
+        "    return isinstance(value, A) and [value.m() for value in rows]\n",
+        "    if isinstance(value, (A, int)):\n        value.m()\n",
+        "    try:\n        assert isinstance(value, A)\n    except AssertionError: pass\n    value.m()\n",
+    ] {
+        assert_eq!(checked(body), Vec::<String>::new(), "{body}");
+    }
+}
+
+/// The body of a `case` with a class pattern runs only for an instance of the class.
+#[test]
+fn test_python_reads_in_a_case_of_a_class_pattern_have_the_class() {
+    let checked = |body: &str| {
+        let source = format!(
+            "class A:\n    def m(self): pass\nclass B(A): ...\ndef f(value, rows):\n    {body}\n"
+        );
+        called(&source)
+    };
+    for body in [
+        "match value:\n        case A(): value.m()",
+        "match value:\n        case int(): pass\n        case A(part=1): value.m()",
+        "match value:\n        case A() if value.m(): pass",
+        "match value:\n        case A() as one: value.m()",
+        "match value:\n        case A() as one: one.m()",
+        "match rows[0]:\n        case A() as one if rows: one.m()",
+        "match value:\n        case B() as value: value.m()",
+        "for value in rows:\n        match value:\n            case A(): value.m()",
+    ] {
+        assert_eq!(checked(body), ["f -> A/m"], "{body}");
+    }
+    for body in [
+        "match value:\n        case A(): pass\n    value.m()",
+        "match value:\n        case A(): pass\n        case _: value.m()",
+        "match value:\n        case A(), : value.m()",
+        "match value, rows:\n        case A(): value.m()",
+        "match value:\n        case [A()]: value.m()",
+        "match value:\n        case A() | int(): value.m()",
+        "match value:\n        case A(part=value): value.m()",
+        "match value:\n        case A() if (value := rows): value.m()",
+        "match value:\n        case A():\n            value = rows\n            value.m()",
+        "match value:\n        case [value]: pass\n        case A(): value.m()",
+        "match value:\n        case A(part=one): one.m()",
+        "match value:\n        case A() as one: pass\n    one.m()",
+        "match value.part:\n        case A(): value.m()",
+    ] {
+        assert_eq!(checked(body), Vec::<String>::new(), "{body}");
+    }
+}
+
 /// A checked name of a known class is of both classes. A type checker reads the more derived
 /// one, and of two that do not inherit each other the known one first.
 #[test]

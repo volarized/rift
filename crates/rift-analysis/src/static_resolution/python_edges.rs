@@ -4,9 +4,11 @@ mod aliases;
 mod annotations;
 mod classes;
 mod elements;
+mod generics;
 mod initializers;
 pub(super) mod lookups;
 mod names;
+mod operations;
 mod overloads;
 mod rebinding;
 mod receiver_guards;
@@ -23,8 +25,8 @@ use std::sync::Arc;
 
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
-    ByteRange, PythonBuiltin, PythonExtension, PythonKeyword, PythonName, StaticBinding,
-    StaticBindingKind, StaticCall, StaticCallee, SyntaxSymbol,
+    ByteRange, PythonBuiltin, PythonClassCheck, PythonExtension, PythonKeyword, PythonName,
+    StaticBinding, StaticBindingKind, StaticCall, StaticCallee, SyntaxSymbol,
 };
 
 pub(super) use self::star_imports::Read;
@@ -322,7 +324,7 @@ impl<'source> Index<'source> {
         for binding in candidates {
             work.charge();
             if matches!(mode, ReceiverJoin::NonNone)
-                && binding.kind == StaticBindingKind::PythonNone
+                && matches!(binding.kind, StaticBindingKind::PythonNone { .. })
             {
                 has_none = true;
                 continue;
@@ -503,9 +505,28 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<(Value<'source>, &'source str)> {
         work.charge();
-        if let Some(call) = file.python_longest_call(range) {
-            let target = self.edge_python_call(file, call, work)?;
-            let class = self.python_call_result(file, call.callee_range, target, work)?;
+        let call = file.python_longest_call(range);
+        if let Some(operation) = file
+            .python_longest_operation(range)
+            .filter(|operation| call.is_none_or(|call| call.range.end < operation.range.end))
+        {
+            let value = self.python_operation_value(file, operation, work)?;
+            if operation.range.end == range.end {
+                return Some((value, ""));
+            }
+            let rest = file.text(ByteRange {
+                start: operation.range.end,
+                end: range.end,
+            })?;
+            let rest = rest.trim();
+            if rest.is_empty() {
+                return Some((value, rest));
+            }
+            return Some((value, rest.strip_prefix('.')?));
+        }
+        if let Some(call) = call {
+            let callable = self.edge_python_call(file, call, work);
+            let class = self.python_call_class(file, call.callee_range, callable, work)?;
             let rest = file
                 .text(ByteRange {
                     start: call.range.end,
@@ -698,16 +719,16 @@ impl<'source> Index<'source> {
         if declared.is_some() {
             return declared;
         }
-        let element = match binding.kind {
-            StaticBindingKind::PythonElement { iterable, position } => {
-                self.python_element(file, iterable, position, work)?
+        // Not every target that holds one of several values has a declaration.
+        match binding.kind {
+            StaticBindingKind::PythonElement { .. }
+            | StaticBindingKind::PythonUnpacked { .. }
+            | StaticBindingKind::PythonInstance { .. }
+            | StaticBindingKind::PythonAlias { .. } => {
+                self.python_assigned_value(file, binding.kind, work)
             }
-            StaticBindingKind::PythonUnpacked { value, position } => {
-                self.python_unpacked(file, value, position, work)?
-            }
-            _ => return None,
-        };
-        Some(Value::Instance(element))
+            _ => None,
+        }
     }
 
     /// The value a binding declares or imports, without the container a name iterates or
@@ -721,7 +742,7 @@ impl<'source> Index<'source> {
         match binding.kind {
             StaticBindingKind::Local
             | StaticBindingKind::Shadow
-            | StaticBindingKind::PythonNone
+            | StaticBindingKind::PythonNone { .. }
             | StaticBindingKind::PythonEmptyList
             | StaticBindingKind::PythonInstance { .. }
             | StaticBindingKind::PythonAlias { .. }
@@ -855,9 +876,7 @@ impl<'source> Index<'source> {
         }
         for binding in implementation.by_name.get(name).into_iter().flatten() {
             work.charge();
-            if implementation.python_module_binding(binding)
-                && !matches!(binding.kind, StaticBindingKind::PythonGuard { .. })
-            {
+            if implementation.python_module_binding(binding) {
                 return Some(implementation);
             }
         }
@@ -902,7 +921,9 @@ impl<'source> Index<'source> {
             }
             let bindings = file.by_name.get(name).into_iter().flatten().copied();
             let root = bindings.filter(|binding| file.python_module_binding(binding));
-            let binding = self.python_binding_group(file, root, work)?;
+            let binding = self
+                .python_binding_group(file, root.clone(), work)
+                .or_else(|| self.python_agreed_import(file, root, None, work))?;
             let callable = file.target_at(binding.name).is_some_and(|target| {
                 target.symbol.kinds.contains(&SymbolKind::Callable)
                     || target.symbol.kinds.contains(&SymbolKind::Constructible)
@@ -1042,7 +1063,7 @@ impl<'source> Index<'source> {
     }
 
     /// The binding of the scopes a read of `name` at `position` reaches, without the names
-    /// star imports bind. An `isinstance` check binds nothing.
+    /// star imports bind.
     fn python_scope_read(
         &self,
         file: &File<'source>,
@@ -1060,10 +1081,7 @@ impl<'source> Index<'source> {
             start: position,
             end,
         };
-        let bindings = &file
-            .bindings_around(name, around)
-            .filter(|binding| !matches!(binding.kind, StaticBindingKind::PythonGuard { .. }))
-            .collect::<Vec<_>>();
+        let bindings = &file.bindings_around(name, around).collect::<Vec<_>>();
         let selected = match file.python_scope(bindings, position, work) {
             ScopeLookup::Found(selected) => selected,
             ScopeLookup::Missing => return Binding::Missing,
@@ -1109,13 +1127,15 @@ impl<'source> Index<'source> {
                         }
                 })
         });
+        let around = candidates.clone();
         let selected = match self.python_binding_group(file, candidates.clone(), work) {
             Some(selected) => selected,
             None => self
                 .python_receiver_join(file, scope, candidates.clone(), work)
                 .or_else(|| {
                     self.python_guarded_receiver(file, name, scope, position, candidates, work)
-                })?,
+                })
+                .or_else(|| self.python_agreed_import(file, around, Some(position), work))?,
         };
         (selected.available_from <= position).then_some(selected)
     }
@@ -1332,10 +1352,7 @@ impl File<'_> {
         work: &mut Work,
     ) -> bool {
         let mut scope = |around: ByteRange| {
-            let bindings = self
-                .bindings_around(name, around)
-                .filter(|binding| !matches!(binding.kind, StaticBindingKind::PythonGuard { .. }))
-                .collect::<Vec<_>>();
+            let bindings = self.bindings_around(name, around).collect::<Vec<_>>();
             self.python_scope(&bindings, around.start, work)
         };
         match (scope(first), scope(second)) {
@@ -1354,7 +1371,7 @@ impl File<'_> {
     /// read stands in a part of it that a check for the same class lets run.
     fn python_runs_before(
         &self,
-        selected: &StaticBinding,
+        selected: &PythonClassCheck,
         bound: u64,
         position: u64,
         work: &mut Work,
@@ -1406,23 +1423,26 @@ impl File<'_> {
     /// class of `selected`.
     fn python_checks_again(
         &self,
-        selected: &StaticBinding,
+        selected: &PythonClassCheck,
         range: ByteRange,
         position: u64,
         work: &mut Work,
     ) -> bool {
-        let StaticBindingKind::PythonGuard { annotation } = selected.kind else {
+        let Some(asked) = self.text(selected.name).zip(self.text(selected.annotation)) else {
             return false;
         };
-        let Some(asked) = self.text(selected.name).zip(self.text(annotation)) else {
-            return false;
-        };
-        self.facts.class_checks().iter().any(|check| {
+        self.python_checks_around(position).any(|check| {
             work.charge();
-            check.holds.contains(position)
-                && range.encloses(check.name)
+            range.encloses(check.name)
                 && self.text(check.name).zip(self.text(check.annotation)) == Some(asked)
         })
+    }
+
+    /// The checks that hold at `position`, of every name.
+    fn python_checks_around(&self, position: u64) -> impl Iterator<Item = &PythonClassCheck> {
+        let end = position.saturating_add(1);
+        let checks = self.python_class_checks.containing(position, end);
+        checks.into_iter().flatten().copied()
     }
 
     /// Whether the read at `position` stands in the value `binding` takes, or in the iterable
@@ -1442,11 +1462,12 @@ impl File<'_> {
     /// of the read does. A comprehension, a lambda, a class body or an inner function binds a
     /// variable of its own, unless it declares the name `global` or `nonlocal`. The check
     /// itself is of a plain name, so a write to a member of its value rebinds nothing. A
-    /// binding that takes effect behind the read counts where [`Self::python_runs_before`]
-    /// finds it can run first.
+    /// binding behind the check in its condition runs before the part that relies on it. One
+    /// that takes effect behind the read counts where [`Self::python_runs_before`] finds it
+    /// can run first.
     fn python_guard_available(
         &self,
-        selected: &StaticBinding,
+        selected: &PythonClassCheck,
         position: u64,
         work: &mut Work,
     ) -> bool {
@@ -1477,12 +1498,11 @@ impl File<'_> {
         for binding in self.by_name.get(name).into_iter().flatten() {
             work.charge();
             let bound = binding.name.start;
-            if bound < selected.available_from {
+            let is_tested = selected.name.end <= bound && bound < selected.condition.end;
+            if bound < selected.holds.start && !is_tested {
                 continue;
             }
             let rebinds = match binding.kind {
-                // Another check leaves what the name holds.
-                StaticBindingKind::PythonGuard { .. } => false,
                 StaticBindingKind::PythonGlobal | StaticBindingKind::PythonNonlocal => {
                     self.python_same_variable(name, (binding.name, selected.name), work)
                 }
@@ -1496,7 +1516,8 @@ impl File<'_> {
                         && !self.python_evaluated_outside(binding.scope, position)
                 }
             };
-            let is_before = bound < position && !self.python_read_first(binding, position);
+            let is_before =
+                is_tested || (bound < position && !self.python_read_first(binding, position));
             if rebinds && (is_before || self.python_runs_before(selected, bound, position, work)) {
                 return false;
             }

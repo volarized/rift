@@ -343,6 +343,23 @@ fn a_name_bound_behind_its_check_reaches_the_importers() {
     assert_edits(&tree, &[("shapes.py", Some(bound.leak()))], Some("use.py"));
 }
 
+/// A check in a body gives the member it is written to its class, or no longer does.
+#[test]
+fn a_check_around_a_written_member_reaches_the_importers() {
+    const SHAPES: &str = "class One:\n    def leaf(self):\n        return 1\n\n\n\
+                          class Shape:\n    def __init__(self, part):\n        \
+                          if part:\n            self.part = part\n";
+    const USES: &str = "from shapes import Shape\n\n\ndef use(shape: Shape):\n    \
+                        return shape.part.leaf()\n";
+    let tree = [("shapes.py", SHAPES), ("use.py", USES)];
+    let checked = SHAPES.replacen("if part:", "if isinstance(part, One):", 1);
+    assert_edits(
+        &tree,
+        &[("shapes.py", Some(checked.leak()))],
+        Some("use.py"),
+    );
+}
+
 /// Bodies of `early` whose changes no other file reads.
 const INSIDE: &[&str] = &[
     "    return 2\n",

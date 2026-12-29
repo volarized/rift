@@ -137,6 +137,189 @@ fn test_python_results_without_one_class_give_no_receiver() {
     }
 }
 
+/// The call of an `async` function gives a coroutine, which has no member of the class that
+/// `await` gives.
+#[test]
+fn test_python_coroutines_have_no_member_of_their_result() {
+    for body in [
+        "async def make() -> Item: ...\ndef use():\n    make().read()\n",
+        "async def make() -> Item: ...\nasync def use():\n    made = make()\n    made.read()\n",
+        "async def make() -> list[Item]: ...\ndef use():\n    for one in make(): one.read()\n",
+        "class Shop:\n    async def make(self) -> Item: ...\ndef use(shop: Shop):\n    shop.make().read()\n",
+        "class Shop:\n    @staticmethod\n    async def make() -> Item: ...\ndef use():\n    Shop.make().read()\n",
+        "class Shop:\n    @property\n    async def made(self) -> Item: ...\ndef use(shop: Shop):\n    shop.made.read()\n",
+        "async def make() -> Item:\n    async def inner():\n        yield 1\ndef use():\n    make().read()\n",
+    ] {
+        assert_eq!(readers(body), Vec::<String>::new(), "{body}");
+    }
+    for body in [
+        "@blocking\nasync def make() -> Item: ...\ndef use():\n    make().read()\n",
+        "import typing\nasync def make() -> typing.Iterator[Item]:\n    yield Item()\nasync def use():\n    async for one in make(): one.read()\n",
+    ] {
+        assert_eq!(readers(body), ["use"], "{body}");
+    }
+}
+
+/// `await` gives what the `async` function returns, and nothing for any other call.
+#[test]
+fn test_python_awaited_calls_have_the_class_of_the_result() {
+    const MAKERS: &str = "async def make() -> Item: ...\nasync def rows() -> list[Item]: ...\n\
+                          async def pair() -> tuple[Item, int]: ...\ndef plain() -> Item: ...\n\
+                          class Shop:\n    async def make(self) -> Item: ...\n\
+                          async def use(shop: Shop):\n";
+    for body in [
+        "    made = await make()\n    made.read()\n",
+        "    made = (await make())\n    made.read()\n",
+        "    made = await (make())\n    made.read()\n",
+        "    (await make()).read()\n",
+        "    ((await make())).read()\n",
+        "    made = await shop.make()\n    made.read()\n",
+        "    for row in await rows(): row.read()\n",
+        "    made = await rows()\n    for row in made: row.read()\n",
+        "    one, count = await pair()\n    one.read()\n",
+    ] {
+        assert_eq!(readers(&format!("{MAKERS}{body}")), ["use"], "{body}");
+    }
+    let attribute = "async def make() -> Item: ...\nclass Own:\n    async def fill(self):\n        \
+                     self.made = await make()\n    def use(self):\n        self.made.read()\n";
+    assert_eq!(readers(attribute), ["Own/use"]);
+    for body in [
+        "    made = await plain()\n    made.read()\n",
+        "    (await plain()).read()\n",
+        "    made = await rows()\n    made.read()\n",
+        "    made = await make\n    made.read()\n",
+        "    made = make()\n    made.read()\n",
+        "    made = await make() or plain\n    made.read()\n",
+    ] {
+        let observed = readers(&format!("{MAKERS}{body}"));
+        assert_eq!(observed, Vec::<String>::new(), "{body}");
+    }
+}
+
+/// A display gives each target the value written at its place, and `:=` gives its value to the
+/// name and to the expression around it.
+#[test]
+fn test_python_names_bound_beside_others_have_the_class_of_their_value() {
+    const CLASSES: &str = "class Other:\n    def read(self): ...\ndef make() -> Item: ...\n";
+    for body in [
+        "made, count = Item(), 1\n    made.read()",
+        "(count, made) = (1, Item())\n    made.read()",
+        "[made, count] = [Item(), 1]\n    made.read()",
+        "made, count = make(), 1\n    made.read()",
+        "first = Item()\n    made, count = first, 1\n    made.read()",
+        "if (made := Item()):\n        made.read()",
+        "if flag and (made := make()):\n        made.read()",
+        "while (made := make()):\n        made.read()",
+        "(made := Item()).read()",
+        "made = (other := Item())\n    made.read()",
+        "print(made := Item())\n    made.read()",
+    ] {
+        let observed = readers(&format!("{CLASSES}def use(flag):\n    {body}\n"));
+        assert_eq!(observed, ["use"], "{body}");
+    }
+    for body in [
+        "made, count = 1, Item()\n    made.read()",
+        "made, count = Item(), 1, 2\n    made.read()",
+        "made, count = *flag, Item()\n    count.read()",
+        "made, *rest = Item(), 1\n    made.read()",
+        "one, two = Item(), Other()\n    one, two = two, one\n    one.read()",
+        "if flag:\n        made, count = Item(), 1\n    else:\n        made = Other()\n    made.read()",
+        "made = Item()\n    if (made := flag): pass\n    made.read()",
+        "made.read()\n    made, count = Item(), 1",
+        "print(made.read(), made := Item())",
+    ] {
+        let observed = readers(&format!("{CLASSES}def use(flag):\n    {body}\n"));
+        assert_eq!(observed, Vec::<String>::new(), "{body}");
+    }
+    let module = "made, count = Item(), 1\ndef use():\n    made.read()\n";
+    assert_eq!(readers(module), ["use"]);
+}
+
+/// A conditional expression has a class when both sides have it. `None` has no member, so a
+/// side that is `None` leaves the other one.
+#[test]
+fn test_python_conditional_values_have_the_class_of_both_sides() {
+    const CLASSES: &str = "class Other:\n    def read(self): ...\nclass Late(Item): ...\n\
+                           def make() -> Item: ...\nmade = Item()\n";
+    for value in [
+        "Item() if flag else Item()",
+        "Item() if flag else make()",
+        "made if flag else Item()",
+        "Item() if flag else None",
+        "None if flag else (make())",
+        "Item() if flag else make() if made else None",
+        "flag if isinstance(flag, Item) else None",
+    ] {
+        for body in [
+            format!("one = {value}\n    one.read()"),
+            format!("({value}).read()"),
+        ] {
+            let observed = readers(&format!("{CLASSES}def use(flag):\n    {body}\n"));
+            assert_eq!(observed, ["use"], "{body}");
+        }
+    }
+    for value in [
+        "Item() if flag else Other()",
+        "Item() if flag else Late()",
+        "Item() if flag else flag",
+        "Item() if flag else 1",
+        "None if flag else None",
+        "flag if Item() else flag",
+        "Item if flag else Item",
+    ] {
+        let observed = readers(&format!(
+            "{CLASSES}def use(flag):\n    one = {value}\n    one.read()\n"
+        ));
+        assert_eq!(observed, Vec::<String>::new(), "{value}");
+    }
+}
+
+/// `with` gives its name what the context gives when it is entered, which can be another
+/// object than the context.
+#[test]
+fn test_python_with_gives_a_name_what_entering_returns() {
+    const CONTEXTS: &str = "import contextlib\nfrom contextlib import contextmanager\n\
+                            from typing import Generator, Iterator\n\
+                            def tagged(function): return function\n\
+                            class Opens:\n    def __enter__(self) -> Item: ...\n\
+                            class Gives:\n    def __enter__(self): return self\n\
+                            class Both(Item, Gives): ...\n\
+                            class Late:\n    async def __aenter__(self) -> Item: ...\n\
+                            class Unread(Item):\n    def __enter__(self) -> int: ...\n\
+                            @contextmanager\ndef managed() -> Iterator[Item]: ...\n\
+                            @contextlib.contextmanager\ndef made() -> Generator[Item, None, None]: ...\n\
+                            @tagged\ndef other() -> Iterator[Item]: ...\n";
+    for body in [
+        "with Opens() as one: one.read()",
+        "with Opens() as one:\n        pass\n    one.read()",
+        "with open(flag) as other, Opens() as one: one.read()",
+        "opened = Opens()\n    with opened as one: one.read()",
+        "with (Opens() if flag else None) as one: one.read()",
+        "with Both() as one: one.read()",
+        "with managed() as one: one.read()",
+        "with made() as one: one.read()",
+        "async with Late() as one: one.read()",
+    ] {
+        let observed = readers(&format!("{CONTEXTS}async def use(flag):\n    {body}\n"));
+        assert_eq!(observed, ["use"], "{body}");
+    }
+    for body in [
+        "with Item() as one: one.read()",
+        "with Unread() as one: one.read()",
+        "with Gives() as one: one.read()",
+        "with Late() as one: one.read()",
+        "async with Opens() as one: one.read()",
+        "with Opens() as (one, two): one.read()",
+        "with other() as one: one.read()",
+        "async with managed() as one: one.read()",
+        "with flag as one: one.read()",
+        "with Opens() as one:\n        one = flag\n        one.read()",
+    ] {
+        let observed = readers(&format!("{CONTEXTS}async def use(flag):\n    {body}\n"));
+        assert_eq!(observed, Vec::<String>::new(), "{body}");
+    }
+}
+
 #[test]
 fn test_python_results_have_the_class_every_return_agrees_on() {
     let observed = readers(

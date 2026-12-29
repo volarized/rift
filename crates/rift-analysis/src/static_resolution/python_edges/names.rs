@@ -15,7 +15,7 @@ use crate::analyzer::module::python::is_scoped_alias;
 
 /// What one read or written name names.
 #[derive(Clone)]
-enum Name<'source> {
+pub(super) enum Name<'source> {
     /// A name without a declaration that another scope can read: a local, a parameter, a
     /// comprehension name, a builtin.
     Local,
@@ -508,10 +508,7 @@ impl<'source> Index<'source> {
         let Some(name) = file.text(range) else {
             return Name::Refused;
         };
-        let bindings = file
-            .bindings_around(name, range)
-            .filter(|binding| !matches!(binding.kind, StaticBindingKind::PythonGuard { .. }))
-            .collect::<Vec<_>>();
+        let bindings = file.bindings_around(name, range).collect::<Vec<_>>();
         let selected = match file.python_scope(&bindings, range.start, work) {
             ScopeLookup::Found(selected) => selected,
             ScopeLookup::Missing => return self.python_module_name(file, name, range.start, work),
@@ -614,7 +611,7 @@ impl<'source> Index<'source> {
         self.python_one_declaration(file, &reached, work)
     }
 
-    fn python_one_declaration(
+    pub(super) fn python_one_declaration(
         &self,
         file: &File<'source>,
         bindings: &[&'source StaticBinding],
@@ -814,7 +811,7 @@ impl<'source> Index<'source> {
     }
 }
 
-fn imports(binding: &StaticBinding) -> bool {
+pub(super) fn imports(binding: &StaticBinding) -> bool {
     matches!(
         binding.kind,
         StaticBindingKind::PythonImport { .. } | StaticBindingKind::PythonModule { .. }
@@ -822,10 +819,7 @@ fn imports(binding: &StaticBinding) -> bool {
 }
 
 fn physical_local_binding(binding: &StaticBinding) -> bool {
-    !matches!(
-        binding.kind,
-        StaticBindingKind::PythonGuard { .. } | StaticBindingKind::PythonMemberWrite { .. }
-    )
+    !matches!(binding.kind, StaticBindingKind::PythonMemberWrite { .. })
 }
 
 /// Whether a binding of a function scope declares or imports what it names.
@@ -1078,13 +1072,12 @@ impl<'source> File<'source> {
             })
     }
 
-    /// Every binding of a name. An `isinstance` check of the name binds nothing.
+    /// Every binding of a name.
     pub(super) fn python_bindings(
         &self,
         name: &str,
     ) -> impl Iterator<Item = &'source StaticBinding> {
-        let bindings = self.by_name.get(name).into_iter().flatten().copied();
-        bindings.filter(|binding| !matches!(binding.kind, StaticBindingKind::PythonGuard { .. }))
+        self.by_name.get(name).into_iter().flatten().copied()
     }
 
     /// The only binding of a name.

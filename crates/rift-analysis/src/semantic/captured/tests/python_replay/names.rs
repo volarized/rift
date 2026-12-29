@@ -471,6 +471,148 @@ fn an_edit_of_a_returned_value_runs_the_readers_of_the_result_only() {
     assert_ne!(used_by(&edited, "reads.py"), leaf);
 }
 
+/// The `yield` in a body tells whether a call of an `async` function can be iterated.
+#[test]
+fn an_edit_that_makes_a_coroutine_reaches_the_readers_of_the_result() {
+    const APP: &str = "from typing import Iterator\nfrom .base import Leaf\n\n\n\
+                       async def make() -> Iterator[Leaf]:\n    yield Leaf()\n";
+    let tree = [
+        ("app/__init__.py", APP),
+        ("app/base.py", BASES),
+        (
+            "use.py",
+            "from app import make\n\n\nasync def run():\n    async for one in make():\n        \
+             one.leaf()\n",
+        ),
+    ];
+    let other = APP.replacen("yield Leaf()", "return Leaf()", 1);
+    assert_edits(
+        &tree,
+        &[("app/__init__.py", Some(other.leak()))],
+        Some("use.py"),
+    );
+}
+
+/// `with` and `async with` enter a context by other methods, though the item is the same.
+#[test]
+fn an_edit_that_makes_a_with_async_reaches_the_files_that_read_its_name() {
+    const APP: &str = "from .base import Base, Leaf\n\n\nclass Opens:\n    \
+                       def __enter__(self) -> Leaf: ...\n    \
+                       async def __aenter__(self) -> Base: ...\n\n\nclass Shape:\n    \
+                       async def open(self):\n        with Opens() as part:\n            \
+                       self.part = part\n";
+    let tree = [
+        ("app/__init__.py", APP),
+        ("app/base.py", BASES),
+        (
+            "use.py",
+            "from app import Shape\n\n\ndef run(shape: Shape):\n    shape.part.leaf()\n",
+        ),
+    ];
+    let other = APP.replacen("with Opens", "async with Opens", 1);
+    assert_edits(
+        &tree,
+        &[("app/__init__.py", Some(other.leak()))],
+        Some("use.py"),
+    );
+}
+
+/// What `with` gives follows the method that enters the context, also when it states no type.
+#[test]
+fn an_edit_of_what_a_context_gives_reaches_the_files_that_enter_it() {
+    const APP: &str = "from .base import Base, Leaf\n\n\nclass Opens:\n    \
+                       def __enter__(self):\n        return Leaf()\n";
+    let tree = [
+        ("app/__init__.py", APP),
+        ("app/base.py", BASES),
+        (
+            "use.py",
+            "from app import Opens\n\n\ndef run():\n    with Opens() as made:\n        \
+             made.leaf()\n",
+        ),
+    ];
+    for (old, new) in [("return Leaf()", "return Base()"), ("__enter__", "enter")] {
+        let other = APP.replacen(old, new, 1);
+        assert_edits(
+            &tree,
+            &[("app/__init__.py", Some(other.leak()))],
+            Some("use.py"),
+        );
+    }
+}
+
+/// What a method of a generic class gives follows the type parameters the class states.
+#[test]
+fn an_edit_of_the_type_parameters_reaches_the_files_that_give_arguments() {
+    const APP: &str = "from .base import Base, Leaf\n\n\nclass Pair[T, U]:\n    \
+                       def get(self) -> T:\n        return self.one\n";
+    let tree = [
+        ("app/__init__.py", APP),
+        ("app/base.py", BASES),
+        (
+            "use.py",
+            "from app import Base, Leaf, Pair\n\n\ndef run(pair: Pair[Leaf, Base]):\n    \
+             pair.get().leaf()\n",
+        ),
+    ];
+    for (old, new) in [("[T, U]", "[U, T]"), ("-> T", "-> U")] {
+        let other = APP.replacen(old, new, 1);
+        assert_edits(
+            &tree,
+            &[("app/__init__.py", Some(other.leak()))],
+            Some("use.py"),
+        );
+    }
+}
+
+/// The class of an element follows the annotation of its container in another file.
+#[test]
+fn an_edit_of_a_container_type_reaches_the_files_that_index_it() {
+    const APP: &str = "from .base import Base, Leaf\n\n\nclass Holder:\n    \
+                       rows: list[Base]\n    named: dict[str, Leaf]\n";
+    let tree = [
+        ("app/__init__.py", APP),
+        ("app/base.py", BASES),
+        (
+            "use.py",
+            "from app import Holder\n\n\ndef run(holder: Holder):\n    \
+             holder.rows[0].area()\n    holder.named.get(\"a\").leaf()\n",
+        ),
+    ];
+    for (old, new) in [("list[Base]", "set[Base]"), ("str, Leaf", "str, Base")] {
+        let other = APP.replacen(old, new, 1);
+        assert_edits(
+            &tree,
+            &[("app/__init__.py", Some(other.leak()))],
+            Some("use.py"),
+        );
+    }
+}
+
+/// Only the call of an `async` function can be awaited.
+#[test]
+fn an_edit_that_makes_a_coroutine_reaches_the_files_that_await_it() {
+    const APP: &str = "from .base import Base, Leaf\n\n\nasync def make() -> Leaf:\n    \
+                       return Leaf()\n";
+    let tree = [
+        ("app/__init__.py", APP),
+        ("app/base.py", BASES),
+        (
+            "use.py",
+            "from app import make\n\n\nasync def run():\n    made = await make()\n    \
+             made.leaf()\n    return (await make()).leaf()\n",
+        ),
+    ];
+    for (old, new) in [("async def", "def"), ("-> Leaf", "-> Base")] {
+        let other = APP.replacen(old, new, 1);
+        assert_edits(
+            &tree,
+            &[("app/__init__.py", Some(other.leak()))],
+            Some("use.py"),
+        );
+    }
+}
+
 /// A result follows the last function of a chain through several files, and the class a
 /// method is called on.
 #[test]
