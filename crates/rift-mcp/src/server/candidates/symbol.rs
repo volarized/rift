@@ -3073,22 +3073,25 @@ mod tests {
     /// A symbol of a library the project calls has its callers, with their place and in pages.
     #[tokio::test]
     async fn the_edges_of_a_library_symbol_are_its_uses_in_the_project() -> TestResult {
-        for (file, module, body) in [
+        for (file, module, dependency, body) in [
             (
                 "app.py",
                 "rift://symbol/python/app",
+                None,
                 "import json\ndef first(text):\n    return json.dumps(text)\n\
                  def second(text):\n    return json.dumps(text)\n",
             ),
             (
                 "index.ts",
                 "rift://symbol/typescript/index",
+                Some("lodash"),
                 "import { chunk } from 'lodash';\nexport function first() { return chunk([]); }\n\n\
                  export function second() { return chunk([]); }\n",
             ),
         ] {
             let off = "[global]\nenabled = false\n";
-            let (_directory, server) = edge_server_of(file, off, body).await?;
+            let (_directory, server) =
+                edge_server_with_dependency(file, off, body, dependency).await?;
             let called = called_by(&server, &format!("{module}#first")).await?;
             for (page, name, line) in [(1, "first", 2), (2, "second", 4)] {
                 let params = json!({
