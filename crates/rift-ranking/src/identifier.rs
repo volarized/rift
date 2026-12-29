@@ -136,72 +136,103 @@ pub fn identifier_match(
     IdentifierMatcher::new(candidate).matches(name, qualified_name)
 }
 
+/// The names of one declaration, normalized once for every candidate they are compared with.
+#[derive(Debug)]
+pub struct DeclarationNames<'a> {
+    name: &'a str,
+    qualified_name: &'a str,
+    normalized_name: String,
+    normalized_qualified_name: String,
+    /// The [`byte_set`] of the normalized qualified name.
+    bytes: u64,
+}
+
+impl<'a> DeclarationNames<'a> {
+    /// Borrows the original spellings and retains their Unicode lowercase comparison.
+    #[must_use]
+    pub fn new(name: &'a str, qualified_name: &'a str) -> Self {
+        let normalized_qualified_name = qualified_name.to_lowercase();
+        Self {
+            name,
+            qualified_name,
+            normalized_name: name.to_lowercase(),
+            bytes: byte_set(&normalized_qualified_name),
+            normalized_qualified_name,
+        }
+    }
+}
+
+/// The bytes of `text`, those with the same remainder by 64 as one bit. A text holds another
+/// one only if its set holds every bit of the other set.
+fn byte_set(text: &str) -> u64 {
+    text.bytes()
+        .fold(0, |set, byte| set | (1_u64 << (byte % 64)))
+}
+
 /// Matches one original candidate across declarations, normalizing the candidate once.
 #[derive(Debug)]
 pub struct IdentifierMatcher<'a> {
     original: &'a str,
     normalized: String,
+    /// The [`byte_set`] of the normalized candidate.
+    bytes: u64,
 }
 
 impl<'a> IdentifierMatcher<'a> {
     /// Borrows the original spelling and retains its Unicode lowercase comparison.
     #[must_use]
     pub fn new(candidate: &'a str) -> Self {
+        let normalized = candidate.to_lowercase();
         Self {
             original: candidate,
-            normalized: candidate.to_lowercase(),
+            bytes: byte_set(&normalized),
+            normalized,
         }
     }
 
     /// Matches declaration names with original spelling before normalized fallback.
     #[must_use]
     pub fn matches(&self, name: &str, qualified_name: &str) -> Option<IdentifierMatch> {
-        if self.original == qualified_name {
-            return Some(IdentifierMatch {
-                spelling: IdentifierSpelling::Original,
-                class: IdentifierMatchClass::QualifiedExact,
-            });
-        }
-        let qualified_name = qualified_name.to_lowercase();
-        if self.original == name {
-            let class = if self.normalized == qualified_name {
+        self.matches_names(&DeclarationNames::new(name, qualified_name))
+    }
+
+    /// Matches as [`Self::matches`] does, for names that many candidates are compared with.
+    #[must_use]
+    pub fn matches_names(&self, names: &DeclarationNames<'_>) -> Option<IdentifierMatch> {
+        let class = if self.original == names.qualified_name {
+            IdentifierMatchClass::QualifiedExact
+        } else if self.original == names.name {
+            if self.normalized == names.normalized_qualified_name {
                 IdentifierMatchClass::QualifiedExact
             } else {
                 IdentifierMatchClass::NameExact
-            };
-            return Some(IdentifierMatch {
-                spelling: IdentifierSpelling::Original,
-                class,
-            });
-        }
-        let name = name.to_lowercase();
-        normalized_match_class(&self.normalized, &name, &qualified_name).map(|class| {
-            IdentifierMatch {
-                spelling: IdentifierSpelling::Normalized,
-                class,
             }
+        } else {
+            return self.normalized_class(names).map(IdentifierMatch::from);
+        };
+        Some(IdentifierMatch {
+            spelling: IdentifierSpelling::Original,
+            class,
         })
     }
-}
 
-/// Classifies names whose comparison spelling is already lowercase.
-fn normalized_match_class(
-    candidate: &str,
-    name: &str,
-    qualified_name: &str,
-) -> Option<IdentifierMatchClass> {
-    if qualified_name == candidate {
-        return Some(IdentifierMatchClass::QualifiedExact);
+    /// Classifies the lowercase spellings.
+    fn normalized_class(&self, names: &DeclarationNames<'_>) -> Option<IdentifierMatchClass> {
+        let candidate = self.normalized.as_str();
+        if names.normalized_qualified_name == candidate {
+            return Some(IdentifierMatchClass::QualifiedExact);
+        }
+        if names.normalized_name == candidate {
+            return Some(IdentifierMatchClass::NameExact);
+        }
+        if names.normalized_name.starts_with(candidate) {
+            return Some(IdentifierMatchClass::NamePrefix);
+        }
+        // Most names lack a byte of the candidate, which costs less to see than a text search.
+        let possible = self.bytes & !names.bytes == 0;
+        (possible && names.normalized_qualified_name.contains(candidate))
+            .then_some(IdentifierMatchClass::Substring)
     }
-    if name == candidate {
-        return Some(IdentifierMatchClass::NameExact);
-    }
-    if name.starts_with(candidate) {
-        return Some(IdentifierMatchClass::NamePrefix);
-    }
-    qualified_name
-        .contains(candidate)
-        .then_some(IdentifierMatchClass::Substring)
 }
 
 /// One identifier a caller's query carried, and where it sat.
@@ -485,8 +516,9 @@ impl Placement {
 #[cfg(test)]
 mod tests {
     use super::{
-        IdentifierMatchClass, IdentifierMatcher, IdentifierRanking, identifier_candidates,
-        identifier_match, identifier_terms, match_class, split_identifier_words,
+        DeclarationNames, IdentifierMatchClass, IdentifierMatcher, IdentifierRanking,
+        identifier_candidates, identifier_match, identifier_terms, match_class,
+        split_identifier_words,
     };
     use crate::document::{DocumentIdentity, SearchableField};
 
@@ -775,6 +807,38 @@ mod tests {
             );
         }
         assert_eq!(identifier.matches("Other", "index::Other"), None);
+    }
+
+    /// Names that are normalized once compare with every candidate as names given alone do, and
+    /// a candidate is found anywhere in the qualified name, in any script.
+    #[test]
+    fn test_names_normalized_once_match_every_candidate_alike() {
+        let qualified = "wärme::Relay::openPort_9";
+        let names = DeclarationNames::new("openPort_9", qualified);
+        for (candidate, class) in [
+            (qualified, Some(IdentifierMatchClass::QualifiedExact)),
+            ("openport_9", Some(IdentifierMatchClass::NameExact)),
+            ("OPEN", Some(IdentifierMatchClass::NamePrefix)),
+            ("ÄRME::relay", Some(IdentifierMatchClass::Substring)),
+            ("_9", Some(IdentifierMatchClass::Substring)),
+            ("", Some(IdentifierMatchClass::NamePrefix)),
+            // Each byte of it stands in the name, but not in this order.
+            ("tropnepo", None),
+            ("openPort_8", None),
+        ] {
+            let matcher = IdentifierMatcher::new(candidate);
+            let class_found = matcher.matches_names(&names);
+            assert_eq!(
+                class_found.map(super::IdentifierMatch::class),
+                class,
+                "{candidate}"
+            );
+            assert_eq!(
+                class_found,
+                matcher.matches("openPort_9", qualified),
+                "{candidate}"
+            );
+        }
     }
 
     #[test]

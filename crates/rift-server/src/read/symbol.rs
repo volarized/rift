@@ -18,6 +18,8 @@ const SYMBOL_PREVIEW_LINES: usize = 100;
 thread_local! {
     /// How often this thread passed over the served symbols for closest names.
     static CLOSEST_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How often this thread normalized the names of a served symbol for them.
+    static NAMES_NORMALIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether the project tree a service serves holds one owner-qualified symbol.
@@ -593,6 +595,8 @@ pub(super) fn closest_symbols<'symbols>(
 }
 
 /// What [`closest_symbols`] gives for each address of `wanted`, from one pass over `symbols`.
+/// The names of a symbol are normalized once and its trigrams looked up once, however many
+/// addresses they are compared with.
 fn closest_to_each<'symbols>(
     wanted: &[SymbolAddress],
     scope: ClosestScope,
@@ -601,45 +605,69 @@ fn closest_to_each<'symbols>(
     #[cfg(test)]
     CLOSEST_PASSES.set(CLOSEST_PASSES.get() + 1);
     let paths = wanted.iter().map(SymbolAddress::path).collect::<Vec<_>>();
-    let mut searches = wanted
-        .iter()
-        .zip(&paths)
-        .map(|(symbol, path)| ClosestSearch::new(symbol.language(), path))
-        .collect::<Vec<_>>();
+    let mut searches = paths.iter().map(ClosestSearch::new).collect::<Vec<_>>();
+    // The positions of the searches in each language, and of those whose name has a trigram.
+    let mut languages = Vec::<(rift_protocol::read::Language, Vec<usize>)>::new();
+    let mut sharing = std::collections::HashMap::<String, Vec<usize>>::new();
+    for (position, (symbol, path)) in wanted.iter().zip(&paths).enumerate() {
+        let language = symbol.language();
+        match languages.iter_mut().find(|(each, _)| *each == language) {
+            Some((_, positions)) => positions.push(position),
+            None => languages.push((language, vec![position])),
+        }
+        for trigram in rift_ranking::trigram_set(last_component(path)) {
+            sharing.entry(trigram).or_default().push(position);
+        }
+    }
+    let mut shared = vec![0; searches.len()];
     for id in symbols {
         let language = id.language();
-        if searches.iter().all(|search| search.language != language) {
+        let Some((_, positions)) = languages.iter().find(|(each, _)| *each == language) else {
+            continue;
+        };
+        let path = id.path();
+        let in_scope = |search: &ClosestSearch<'_, '_>| {
+            scope == ClosestScope::Language || path.module() == search.module
+        };
+        if !positions.iter().any(|&at| in_scope(&searches[at])) {
             continue;
         }
-        let path = id.path();
         let name = last_component(&path);
-        let mut compared = None;
-        for search in searches
-            .iter_mut()
-            .filter(|search| search.language == language)
-        {
-            let same_module = path.module() == search.module;
-            if scope == ClosestScope::Module && !same_module {
+        let qualified_name = path.as_components().join("::");
+        let names = declaration_names(name, &qualified_name);
+        shared.fill(0);
+        for trigram in rift_ranking::trigram_set(name) {
+            for &position in sharing.get(&trigram).into_iter().flatten() {
+                shared[position] += 1;
+            }
+        }
+        for &position in positions {
+            if !in_scope(&searches[position]) {
                 continue;
             }
-            let (qualified_name, trigrams) = compared.get_or_insert_with(|| {
-                (
-                    path.as_components().join("::"),
-                    rift_ranking::trigram_set(name),
-                )
-            });
+            let search = &mut searches[position];
+            let same_module = path.module() == search.module;
             let class = search
                 .matcher
-                .matches(name, qualified_name)
+                .matches_names(&names)
                 .map(|found| std::cmp::Reverse(found.class()));
-            let shared = trigrams.intersection(&search.trigrams).count();
-            search.offer(id, (same_module, class, shared));
+            search.offer(id, (same_module, class, shared[position]));
         }
     }
     searches
         .into_iter()
         .map(|search| search.closest.into_iter().map(|(_, id)| id).collect())
         .collect()
+}
+
+/// The names of one served symbol, normalized for the comparison with every wanted address.
+fn declaration_names<'name>(
+    name: &'name str,
+    qualified_name: &'name str,
+) -> rift_ranking::DeclarationNames<'name> {
+    #[cfg(test)]
+    NAMES_NORMALIZED.set(NAMES_NORMALIZED.get() + 1);
+    rift_ranking::DeclarationNames::new(name, qualified_name)
 }
 
 /// How close a served symbol comes to a wanted address: whether it is in the same module, how
@@ -652,24 +680,16 @@ type ClosestRank = (
 
 /// One wanted address, and the closest symbols a pass has met so far, nearest first.
 struct ClosestSearch<'wanted, 'symbols> {
-    language: rift_protocol::read::Language,
     module: &'wanted [String],
     matcher: rift_ranking::IdentifierMatcher<'wanted>,
-    trigrams: std::collections::BTreeSet<String>,
     closest: Vec<(ClosestRank, &'symbols SymbolAddress)>,
 }
 
 impl<'wanted, 'symbols> ClosestSearch<'wanted, 'symbols> {
-    fn new(
-        language: rift_protocol::read::Language,
-        path: &'wanted rift_protocol::identity::SymbolPath,
-    ) -> Self {
-        let name = last_component(path);
+    fn new(path: &'wanted rift_protocol::identity::SymbolPath) -> Self {
         Self {
-            language,
             module: path.module(),
-            matcher: rift_ranking::IdentifierMatcher::new(name),
-            trigrams: rift_ranking::trigram_set(name),
+            matcher: rift_ranking::IdentifierMatcher::new(last_component(path)),
             closest: Vec::with_capacity(SYMBOL_CLOSEST_MAX),
         }
     }

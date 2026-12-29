@@ -3252,6 +3252,52 @@ fn a_question_without_a_misspelled_address_looks_for_no_closest_symbol() -> Test
     Ok(())
 }
 
+// Many addresses normalize the names of each symbol of their languages once, and each gets the
+// symbols it gets alone.
+#[test]
+fn many_missing_addresses_normalize_each_name_once() -> TestResult {
+    let parsed = |addresses: &[&str]| {
+        let parsed = addresses.iter();
+        let parsed = parsed.map(|address| SymbolAddress::parse(address));
+        parsed.collect::<Result<Vec<_>, _>>()
+    };
+    let wanted = parsed(&[
+        "rift://symbol/rust/beacon/config#load_confg",
+        "rift://symbol/rust/beacon/config#Relay/opens",
+        "rift://symbol/rust/absent#parse",
+        "rift://symbol/typescript/index#loadCnfig",
+    ])?;
+    let names = parsed(&[
+        "rift://symbol/rust/beacon/cli#parse_argument",
+        "rift://symbol/rust/beacon/config#Relay",
+        "rift://symbol/rust/beacon/config#Relay/open",
+        "rift://symbol/rust/beacon/config#load_config",
+        "rift://symbol/typescript/index#loadConfig",
+        "rift://symbol/python/index#load_config",
+    ])?;
+    for scope in [ClosestScope::Language, ClosestScope::Module] {
+        let alone = wanted
+            .iter()
+            .map(|symbol| closest_symbols(symbol, scope, names.iter()))
+            .collect::<Vec<_>>();
+        assert_eq!(alone[0][0], &names[3]);
+        assert_eq!(alone[1][0], &names[2]);
+        // No symbol stands in the module of this address.
+        let elsewhere = (scope == ClosestScope::Language).then_some(&names[0]);
+        assert_eq!(alone[2].first().copied(), elsewhere);
+        assert_eq!(alone[3], [&names[4]]);
+        let before = NAMES_NORMALIZED.get();
+        assert_eq!(closest_to_each(&wanted, scope, names.iter()), alone);
+        // No address is of the last language, and none names the module of the first symbol.
+        let compared = match scope {
+            ClosestScope::Language => 5,
+            ClosestScope::Module => 4,
+        };
+        assert_eq!(NAMES_NORMALIZED.get() - before, compared);
+    }
+    Ok(())
+}
+
 #[test]
 fn closest_names_keep_the_same_language_and_module() {
     let requested = SymbolAddress::parse("rift://symbol/rust/example_project/config#load_confg")
