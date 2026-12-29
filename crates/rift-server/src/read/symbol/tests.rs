@@ -3199,9 +3199,14 @@ fn unreadable(service: &ReadService, address: &str) -> TestResult<Option<String>
     assert!(place.is_none() || read.closest.is_empty(), "{read:?}");
 
     let claims = rift_index::ProviderClaims::default();
-    let held = service.edge_publication(&request, &[In], &context, &claims, &|| false)?;
-    let include = EdgesInclude::default();
-    let edges = service.every_published_edge(&held, &request, &[In], include, &context)?;
+    let edges = service.symbol_edges_in_context(
+        &request,
+        &[In],
+        EdgesInclude::default(),
+        None,
+        &context,
+        &claims,
+    )?;
     assert_eq!(edges.unreadable, read.unreadable);
     assert_eq!(edges.closest, read.closest);
 
