@@ -210,6 +210,7 @@ moved_rows! {
     HeritageEdge { from, target, kind }
     PythonClassCheck { name, annotation, holds }
     PythonDeletion { name, function, block }
+    PythonReturn { function, value }
     StaticAssignedCall { target, call, block }
     StaticAssignedObject { target, object, block }
     StaticBinding { name, scope, available_from, kind }

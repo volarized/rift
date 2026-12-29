@@ -496,6 +496,49 @@ fn python_receivers_are_known_to_the_end_of_a_long_chain() {
     assert_eq!(call_count(&result, "#K/go"), 1);
 }
 
+/// Functions that each return what the next one returns, the last one a new object.
+fn python_forwards(links: usize) -> String {
+    let mut source = LEAF.to_owned();
+    for at in 0..links {
+        writeln!(source, "def f{at}():\n    return f{}()\n\n", at + 1).expect("source");
+    }
+    writeln!(source, "def f{links}():\n    return K()\n\n").expect("source");
+    source.push_str("def run():\n    f0().go()\n");
+    source
+}
+
+/// Neither a chain of functions nor one of methods needs a written return type.
+#[test]
+fn python_returned_classes_are_known_to_the_end_of_a_long_chain() {
+    const LINKS: usize = 200;
+
+    let result = resolution("python", &[("main.py", &python_forwards(LINKS))], &[]);
+    assert_eq!(call_count(&result, "#K/go"), 1);
+    let (short, long) = (
+        python_work(&python_forwards(40)),
+        python_work(&python_forwards(400)),
+    );
+    assert!(long < short * 16, "{long} after {short}");
+
+    let below = |source: String| {
+        let source = source.replacen(" -> 'K'", "", 1);
+        // Each link is called on a class below the one that declares the method.
+        let source = source.replacen("def run(k", "class L(K):\n    pass\n\n\ndef run(k", 1);
+        source.replacen("K):\n    k", "L):\n    k", 1)
+    };
+    let names = below(python_locals(LINKS, |value| format!("{value}.a()")));
+    let one_expression = below(format!(
+        "{PYTHON_LINKED}def run(k: K):\n    k{}.go()\n",
+        ".a()".repeat(LINKS)
+    ));
+    for source in [names, one_expression] {
+        assert!(source.contains("L):\n    k"), "{source}");
+        let result = resolution("python", &[("main.py", &source)], &[]);
+        assert_eq!(call_count(&result, "#K/a"), LINKS, "{source}");
+        assert_eq!(call_count(&result, "#K/go"), 1, "{source}");
+    }
+}
+
 /// A member written through the last name of a chain is replaced for its class, and for no
 /// other. A write whose receiver is not read yet does not count as a write of another class.
 #[test]

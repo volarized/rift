@@ -7,6 +7,7 @@ use rift_protocol::read::SymbolKind;
 
 use super::super::replay::python::{Base, ClassBases};
 use super::super::{Binding, File, Index, Target, Work};
+use super::lookups::{Receiver, place};
 use super::star_imports::StarName;
 use super::{Value, edge_python_binding};
 use rift_syntax::{
@@ -694,6 +695,7 @@ impl<'source> Index<'source> {
                 return Some(Value::Member {
                     declaration,
                     assigned,
+                    class: None,
                 });
             }
             return member.map(Value::Symbol);
@@ -704,13 +706,16 @@ impl<'source> Index<'source> {
         if !self.python_member_slot_available(class, instance, name, declaration, work) {
             return None;
         }
-        match member.filter(|own| key(*own) != key(declaration)) {
-            Some(assigned) => Some(Value::Member {
+        let of = (instance && assigned).then_some(class);
+        let assigned = member.filter(|own| of.is_some() || key(*own) != key(declaration));
+        Some(match assigned {
+            Some(assigned) => Value::Member {
                 declaration,
                 assigned,
-            }),
-            None => Some(Value::Symbol(declaration)),
-        }
+                class: of,
+            },
+            None => Value::Symbol(declaration),
+        })
     }
 
     fn python_assigned_member(&self, target: Target<'source>) -> bool {
@@ -790,11 +795,25 @@ impl<'source> Index<'source> {
         name: &str,
         work: &mut Work,
     ) -> Option<Target<'source>> {
+        self.python_member_behind(class, class, name, work)
+    }
+
+    /// The member that the class body of the nearest class behind `behind` declares, in the
+    /// order of `class`.
+    pub(super) fn python_member_behind(
+        &self,
+        class: Target<'source>,
+        behind: Target<'source>,
+        name: &str,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
         if !self.python.names_member(name) {
             return None;
         }
         let order = self.python_class_order(class)?;
-        for ancestor in order.classes().skip(1) {
+        let mut ancestors = order.classes();
+        ancestors.find(|ancestor| *ancestor == key(behind))?;
+        for ancestor in ancestors {
             work.charge();
             if ancestor.blocks_member(name) {
                 return None;
@@ -839,34 +858,97 @@ impl<'source> Index<'source> {
         value: Value<'source>,
         work: &mut Work,
     ) -> Option<Value<'source>> {
-        let target = match value {
-            Value::Symbol(target)
-            | Value::Member {
-                assigned: target, ..
-            } => Some(target),
-            Value::Instance(_) | Value::Checked { .. } | Value::Module(_) => None,
+        let Some((target, class)) = self.python_attribute(&value) else {
+            return self.python_held_value(value, work);
         };
-        let held = self.python_held_value(value, work)?;
-        let classes = held.classes();
-        if let Some(target) = target
-            && self.python_assigned_member(target)
-        {
-            for class in classes {
-                if work
-                    .python_comparison(|work| self.python_assigned_otherwise(target, class, work))
-                {
-                    return None;
-                }
-            }
+        let called = self.python_attribute_receiver(target, class, work);
+        work.python_written_first(called, |work| {
+            let held = self.python_held_value(value.clone(), work)?;
+            let differs = held.classes().into_iter().any(|held| {
+                work.python_comparison(|work| {
+                    self.python_assigned_otherwise((target, class), held, work)
+                })
+            });
+            (!differs).then_some(held)
+        })
+    }
+
+    /// The attribute that `value` is, when a method assigns it, and the class of the instance
+    /// it is read from.
+    fn python_attribute(
+        &self,
+        value: &Value<'source>,
+    ) -> Option<(Target<'source>, Option<Target<'source>>)> {
+        let (target, class) = match value {
+            Value::Symbol(target) => (*target, None),
+            Value::Member {
+                assigned, class, ..
+            } => (*assigned, *class),
+            Value::Instance(_) | Value::Checked { .. } | Value::Module(_) => return None,
+        };
+        self.python_assigned_member(target)
+            .then_some((target, class))
+    }
+
+    /// What the method that assigns `attribute` is called on for an instance of `class`.
+    pub(super) fn python_attribute_receiver(
+        &self,
+        attribute: Target<'source>,
+        class: Option<Target<'source>>,
+        work: &mut Work,
+    ) -> Option<Receiver> {
+        if work.python_written || !self.python_assigned_member(attribute) {
+            return None;
         }
-        Some(held)
+        let file = self.files.declaring(attribute)?;
+        let name = attribute.symbol.name_range?;
+        let container = attribute.symbol.container.as_deref()?;
+        let symbol = file
+            .callables_containing(name.start, name.end)
+            .into_iter()
+            .flatten()
+            .find(|method| method.container.as_deref() == Some(container))
+            .or_else(|| file.callable_at(name.start, name.end))?;
+        let method = Target {
+            file: file.document,
+            symbol,
+        };
+        self.python_method_receiver(method, file.qualified_target(container)?, class, work)
+    }
+
+    /// What `method`, which `declaring` declares, is called on for an instance of `class`.
+    /// `None` for an instance of `declaring`, unless the method can read a receiver of a
+    /// method around that class.
+    pub(super) fn python_method_receiver(
+        &self,
+        method: Target<'source>,
+        declaring: Target<'source>,
+        class: Option<Target<'source>>,
+        work: &mut Work,
+    ) -> Option<Receiver> {
+        let range = declaring.symbol.item_range;
+        let around = self
+            .files
+            .declaring(method)?
+            .callables_containing(range.start, range.end)
+            .into_iter()
+            .flatten()
+            .last();
+        if around.is_none() && class.is_some_and(|class| place(class) == place(declaring)) {
+            return None;
+        }
+        let within = around.map_or(method, |symbol| Target {
+            file: method.file,
+            symbol,
+        });
+        Some(work.python_reads.receiver(method, within, class))
     }
 
     /// Whether another assignment of an attribute without a written type holds an instance of
-    /// a class other than `class`.
+    /// a class other than `class`, for an instance of the class `of`.
     fn python_assigned_otherwise(
         &self,
-        target: Target<'source>,
+        (target, of): (Target<'source>, Option<Target<'source>>),
         class: Target<'source>,
         work: &mut Work,
     ) -> bool {
@@ -895,9 +977,12 @@ impl<'source> Index<'source> {
                     file: file.document,
                     symbol,
                 };
+                let called = self.python_attribute_receiver(contribution, of, work);
+                let around = std::mem::replace(&mut work.python_called, called);
                 let other = work.python_lookup(|work| {
                     self.python_held_value(Value::Symbol(contribution), work)
                 });
+                work.python_called = around;
                 match other {
                     Some(Value::Instance(other)) => key(other) != key(class),
                     Some(Value::Checked {
@@ -913,11 +998,21 @@ impl<'source> Index<'source> {
             })
     }
 
-    fn python_held_value(
+    /// The class or instance a value leads to through its assignments.
+    fn python_held_value(&self, value: Value<'source>, work: &mut Work) -> Option<Value<'source>> {
+        let around = work.python_called;
+        let held = self.python_followed_value(value, work);
+        work.python_called = around;
+        held
+    }
+
+    fn python_followed_value(
         &self,
         mut value: Value<'source>,
         work: &mut Work,
     ) -> Option<Value<'source>> {
+        // Whether the written types behind the value have been read on their own.
+        let mut is_stated = work.python_written || self.python_attribute(&value).is_some();
         let mut visited = BTreeSet::new();
         loop {
             work.charge();
@@ -939,6 +1034,22 @@ impl<'source> Index<'source> {
                 } => target,
                 Value::Module(_) => return self.value_target(value).map(Value::Symbol),
             };
+            // An attribute an alias leads to is assigned by a method of its own.
+            if !visited.is_empty()
+                && !work.python_written
+                && let Some((attribute, class)) = self.python_attribute(&value)
+            {
+                if !is_stated {
+                    is_stated = true;
+                    let stated = work.python_written_only(|work| {
+                        self.python_followed_value(value.clone(), work)
+                    });
+                    if stated.is_some() || work.python_reads.waits() {
+                        return stated;
+                    }
+                }
+                work.python_called = self.python_attribute_receiver(attribute, class, work);
+            }
             if !visited.insert(key(target)) {
                 return None;
             }
@@ -948,29 +1059,41 @@ impl<'source> Index<'source> {
                 return Some(Value::Symbol(target));
             }
             let file = self.files.declaring(target)?;
-            value = match file.python_values.get(&target.symbol.name_range?.end)? {
-                StaticBindingKind::PythonAnnotation { annotation } => {
-                    match self.python_class_object_annotation(file, *annotation, work) {
-                        Some(class) => return Some(Value::Symbol(class)),
-                        None => Value::Instance(self.python_annotation(file, *annotation, work)?),
-                    }
-                }
-                StaticBindingKind::PythonInstance { constructor } => {
-                    let callable = self.edge_python_name(file, *constructor, work)?;
-                    Value::Instance(self.python_call_result(callable, work)?)
-                }
-                StaticBindingKind::PythonAlias { value } => {
-                    self.python_name_value(file, *value, work)?
-                }
-                StaticBindingKind::PythonElement { iterable, position } => {
-                    Value::Instance(self.python_element(file, *iterable, *position, work)?)
-                }
-                StaticBindingKind::PythonUnpacked { value, position } => {
-                    Value::Instance(self.python_unpacked(file, *value, *position, work)?)
-                }
-                _ => return None,
-            };
+            let assigned = *file.python_values.get(&target.symbol.name_range?.end)?;
+            value = self.python_assigned_value(file, assigned, work)?;
         }
+    }
+
+    /// What one assignment states for its name.
+    fn python_assigned_value(
+        &self,
+        file: &File<'source>,
+        assigned: StaticBindingKind,
+        work: &mut Work,
+    ) -> Option<Value<'source>> {
+        let class = match assigned {
+            StaticBindingKind::PythonAnnotation { annotation } => {
+                if let Some(class) = self.python_class_object_annotation(file, annotation, work) {
+                    return Some(Value::Symbol(class));
+                }
+                self.python_annotation(file, annotation, work)?
+            }
+            StaticBindingKind::PythonInstance { constructor } => {
+                let callable = self.edge_python_name(file, constructor, work)?;
+                self.python_call_result(file, constructor, callable, work)?
+            }
+            StaticBindingKind::PythonAlias { value } => {
+                return self.python_name_value(file, value, work);
+            }
+            StaticBindingKind::PythonElement { iterable, position } => {
+                self.python_element(file, iterable, position, work)?
+            }
+            StaticBindingKind::PythonUnpacked { value, position } => {
+                self.python_unpacked(file, value, position, work)?
+            }
+            _ => return None,
+        };
+        Some(Value::Instance(class))
     }
 
     /// The class object a value holds through unchanged aliases.
@@ -1105,8 +1228,11 @@ impl<'source> Index<'source> {
         Some((file, annotation))
     }
 
+    /// The class of what `callable` gives when the expression at `site` calls it.
     pub(super) fn python_call_result(
         &self,
+        caller: &File<'source>,
+        site: ByteRange,
         callable: Target<'source>,
         work: &mut Work,
     ) -> Option<Target<'source>> {
@@ -1118,12 +1244,13 @@ impl<'source> Index<'source> {
             return self.python_held_class(callable, work);
         }
         let file = self.files.declaring(callable)?;
-        let StaticBindingKind::PythonFunction { annotation, .. } =
-            file.python_values.get(&callable.symbol.name_range?.end)?
-        else {
-            return None;
-        };
-        self.python_annotation(file, *annotation, work)
+        match file.python_values.get(&callable.symbol.name_range?.end) {
+            Some(StaticBindingKind::PythonFunction { annotation, .. }) => {
+                self.python_annotation(file, *annotation, work)
+            }
+            Some(_) => None,
+            None => self.python_returned_class(caller, site, callable, work),
+        }
     }
 
     pub(super) fn python_own_member(

@@ -1002,6 +1002,8 @@ pub struct StaticFactsParts {
     pub non_none_guards: Vec<(ByteRange, ByteRange)>,
     /// Python `isinstance` checks of a plain name.
     pub class_checks: Vec<PythonClassCheck>,
+    /// The values Python functions without a return annotation return, by the function name.
+    pub python_returns: Vec<PythonReturn>,
     /// Rust calls with a closure argument and the range of every argument in order, which
     /// relate the closure's parameters to the callee's declared parameters.
     pub closure_calls: Vec<(ByteRange, Vec<ByteRange>)>,
@@ -1086,6 +1088,7 @@ crate::extract::row_lists! {
         python_keyword_arguments,
         non_none_guards,
         class_checks,
+        python_returns,
         closure_calls,
     } values {
         javascript_module_syntax,
@@ -1139,6 +1142,25 @@ pub struct PythonClassCheck {
     pub annotation: ByteRange,
     /// The part that runs only when the name held the class.
     pub holds: ByteRange,
+}
+
+/// One value a Python function without a return annotation returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PythonReturn {
+    /// The name of the function.
+    pub function: ByteRange,
+    /// The returned expression.
+    pub value: ByteRange,
+}
+
+impl PythonReturn {
+    /// What stands for the result of a function among the names another file asks for. No
+    /// declaration has such a name, so an edit of a body reaches the readers of the result
+    /// and leaves those of the function.
+    #[must_use]
+    pub fn result_name(function: &str) -> String {
+        format!("{function}()")
+    }
 }
 
 impl StaticFacts {
@@ -1946,6 +1968,23 @@ impl StaticFacts {
         &self.0.class_checks
     }
 
+    /// The values that Python functions without a return annotation return, in the order the
+    /// functions are written and then in the order of the values. A function that has another
+    /// result than one of its values, or a value no lookup can read, has none here.
+    #[must_use]
+    pub fn python_returns(&self) -> &[PythonReturn] {
+        &self.0.python_returns
+    }
+
+    /// The rows of [`Self::python_returns`] for the function named at `function`.
+    #[must_use]
+    pub fn python_returns_of(&self, function: ByteRange) -> &[PythonReturn] {
+        let rows = &self.0.python_returns;
+        let first = rows.partition_point(|row| row.function.start < function.start);
+        let end = rows.partition_point(|row| row.function.start <= function.start);
+        &rows[first..end]
+    }
+
     fn retained_call_bytes(&self) -> usize {
         vector_capacity(&self.0.calls).saturating_add(
             self.1
@@ -2062,6 +2101,7 @@ impl StaticFacts {
             vector_capacity(&self.0.python_keyword_arguments),
             vector_capacity(&self.0.non_none_guards),
             vector_capacity(&self.0.class_checks),
+            vector_capacity(&self.0.python_returns),
             vector_capacity(&self.0.commonjs_writes),
             vector_capacity(&self.0.skippable),
             vector_capacity(&self.0.closure_calls),
@@ -2150,6 +2190,7 @@ impl StaticFacts {
             self.python_keyword_arguments().len(),
             self.non_none_guards().len(),
             self.class_checks().len(),
+            self.python_returns().len(),
             self.commonjs_writes().len(),
             self.skippable().len(),
             self.closure_calls().len(),
@@ -2619,6 +2660,14 @@ impl StaticFacts {
                     && valid(check.holds)
                     && check.name.end <= check.annotation.start
             })
+            && self.python_returns().iter().all(|returned| {
+                valid(returned.function)
+                    && valid(returned.value)
+                    && returned.function.end <= returned.value.start
+            })
+            && self
+                .python_returns()
+                .is_sorted_by_key(|returned| (returned.function.start, returned.value.start))
     }
 }
 

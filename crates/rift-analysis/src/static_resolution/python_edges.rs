@@ -253,6 +253,8 @@ enum Value<'source> {
     Member {
         declaration: Target<'source>,
         assigned: Target<'source>,
+        /// The class of the instance, for an attribute that a method assigns.
+        class: Option<Target<'source>>,
     },
     Module(String),
 }
@@ -445,8 +447,11 @@ impl<'source> Index<'source> {
                     return None;
                 }
                 let class = file.target_at(class_name)?;
+                // The search starts behind the class in the order of the object's own class,
+                // which can put another one between the class and its bases.
+                let own = self.python_own_receiver(class, caller, work)?;
                 // `super()` reads class slots; an attribute of the instance is none of them.
-                return self.python_declared_base_member(class, file.text(member)?, work);
+                return self.python_member_behind(own, class, file.text(member)?, work);
             }
         }
         None
@@ -500,7 +505,7 @@ impl<'source> Index<'source> {
         work.charge();
         if let Some(call) = file.python_longest_call(range) {
             let target = self.edge_python_call(file, call, work)?;
-            let class = self.python_call_result(target, work)?;
+            let class = self.python_call_result(file, call.callee_range, target, work)?;
             let rest = file
                 .text(ByteRange {
                     start: call.range.end,
@@ -728,6 +733,7 @@ impl<'source> Index<'source> {
             StaticBindingKind::PythonReceiver { class_name } => {
                 let class = file.target_at(class_name)?;
                 let method = file.enclosing_callable(binding.name)?;
+                let class = self.python_own_receiver(class, method, work)?;
                 Some(if method.symbol.kinds.contains(&SymbolKind::Static) {
                     Value::Symbol(class)
                 } else {

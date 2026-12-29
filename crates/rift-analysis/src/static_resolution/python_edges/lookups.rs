@@ -4,13 +4,14 @@
 //! assignment of a name bound more than once, on each write of a member. These can lead to
 //! the same names again, so every level would multiply the work of the one below it.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ProjectPath;
 use rift_syntax::{ByteRange, StaticBinding};
 
 use super::super::kept_target::KeptTarget;
-use super::super::{File, Index, Work};
+use super::super::{File, Index, Target, Work};
 use super::Value;
 
 /// How many nested lookups one lookup runs in all. Each value appended to a list and each
@@ -20,8 +21,8 @@ pub(in crate::static_resolution) const LOOKUPS_MAX: usize = 1 << 18;
 /// What a nested lookup asks about its file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Asked {
-    /// What a written name holds.
-    Name(ByteRange),
+    /// What a lookup can wait for.
+    Step(Step),
     /// The class of the value an expression has.
     Class(ByteRange),
     /// What the receiver of a write holds.
@@ -34,20 +35,90 @@ impl Asked {
     pub(super) fn binding(binding: &StaticBinding) -> Self {
         Self::Binding(std::ptr::from_ref(binding) as usize)
     }
+
+    const fn range(self) -> Option<ByteRange> {
+        match self {
+            Self::Step(Step::Name(range) | Step::Called(range) | Step::Returned(range))
+            | Self::Class(range)
+            | Self::Receiver(range) => Some(range),
+            Self::Binding(_) => None,
+        }
+    }
 }
 
-/// How deep in one lookup a name is still read where it is asked for. Below that it is read
-/// on its own, and the names that wait for it are read again once it is known. So a chain of
-/// names, each one following from the one before it, takes no more stack the longer it gets.
-const NAMES_DEPTH_MAX: u8 = 16;
+/// One link of the chains that can get long, each one following from the one before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Step {
+    /// What a written name holds.
+    Name(ByteRange),
+    /// What the receiver of a call holds.
+    Called(ByteRange),
+    /// The class of what a function without a return annotation returns, by its name.
+    Returned(ByteRange),
+}
 
-/// What is asked, by the address of the file's path, and whether the assignments of an
-/// attribute are being compared, which ends some of the lookups below.
-type Question = (usize, Asked, bool);
+/// How deep in one lookup a step is still read where it is asked for. Below that it is read
+/// on its own, and the steps that wait for it are read again once it is known. So a chain of
+/// them takes no more stack the longer it gets.
+const STEPS_DEPTH_MAX: u8 = 16;
+
+/// A file by the address of its path, and a declaration in it by its range.
+pub(super) type Place = (usize, ByteRange);
+
+pub(super) fn place(target: Target<'_>) -> Place {
+    let path = target.file.path.as_str().as_ptr() as usize;
+    (path, target.symbol.item_range)
+}
+
+/// The object a method is called on, where its class is not the one that declares the method.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::static_resolution) struct Receiver {
+    method: Place,
+    /// The method, or the outermost function around its class, whose names it can read.
+    within: Place,
+    /// `None` when the call does not tell it.
+    class: Option<Place>,
+}
+
+impl Receiver {
+    /// Whether `target` is the method or stands where it can read the names of the method.
+    pub(super) fn is_around(self, target: Target<'_>) -> bool {
+        let (path, range) = place(target);
+        self.holds(path, range)
+    }
+
+    fn holds(self, path: usize, range: ByteRange) -> bool {
+        self.within.0 == path && self.within.1.encloses(range)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Question {
+    /// The address of the file's path.
+    path: usize,
+    asked: Asked,
+    /// Whether the assignments of an attribute are being compared, which ends some of the
+    /// lookups below.
+    comparing: bool,
+    /// What the method around the question is called on.
+    receiver: Option<Receiver>,
+    /// Whether only written types count.
+    written: bool,
+}
 
 fn question(file: &File<'_>, asked: Asked, work: &Work) -> Question {
     let path = file.document.path.as_str().as_ptr() as usize;
-    (path, asked, work.python_comparing)
+    let holds = |receiver: &Receiver| {
+        let range = asked.range();
+        range.is_none_or(|range| receiver.holds(path, range))
+    };
+    Question {
+        path,
+        asked,
+        comparing: work.python_comparing,
+        receiver: work.python_called.filter(holds),
+        written: work.python_written,
+    }
 }
 
 /// How often lookups ended without an answer because of the place they were asked from. What
@@ -60,46 +131,71 @@ pub(in crate::static_resolution) struct Refusals {
     pub(in crate::static_resolution) cuts: usize,
 }
 
-/// A name that has to be read on its own.
+/// A step that has to be read on its own.
 #[derive(Debug)]
 struct Awaited {
     path: ProjectPath,
-    range: ByteRange,
+    step: Step,
     question: Question,
 }
 
 /// What the lookups of one file pass have found.
 #[derive(Debug, Default)]
 pub(in crate::static_resolution) struct Reads {
-    /// The names that hold wherever the pass asks for them.
-    names: BTreeMap<Question, Option<KeptValue>>,
+    /// The steps that hold wherever the pass asks for them.
+    steps: BTreeMap<Question, Option<KeptValue>>,
+    /// The classes that methods are called on.
+    classes: BTreeMap<Place, KeptTarget>,
     /// The nested lookups of the outermost lookup so far.
     pub(in crate::static_resolution) run: usize,
     pub(in crate::static_resolution) refusals: Refusals,
     /// The other answers below the outermost lookup. One above a cut has the depth it was
     /// asked at, and holds there alone.
     answers: BTreeMap<(Question, Option<u8>), Option<KeptValue>>,
-    /// The outermost name and the ones it waits for, each before the one it waits for.
+    /// The outermost step and the ones it waits for, each before the one it waits for.
     open: BTreeSet<Question>,
-    /// The awaited names above a refusal, which hold until the outermost name is read.
+    /// The awaited steps above a refusal, which hold until the outermost step is read.
     awaited_answers: BTreeMap<Question, (Option<KeptValue>, Refusals)>,
-    /// The name every lookup up to the outermost name waits for.
+    /// The step every lookup up to the outermost step waits for.
     awaited: Option<Awaited>,
 }
 
 impl Reads {
-    /// Whether the lookup that runs has to end, since it waits for a name.
+    /// Whether the lookup that runs has to end, since it waits for a step.
     pub(in crate::static_resolution) const fn waits(&self) -> bool {
         self.awaited.is_some()
     }
 
     /// Forgets what holds inside the outermost lookup only, which has ended.
     pub(in crate::static_resolution) fn end(&mut self) {
-        let names = std::mem::take(&mut self.names);
+        let steps = std::mem::take(&mut self.steps);
+        let classes = std::mem::take(&mut self.classes);
         *self = Self {
-            names,
+            steps,
+            classes,
             ..Self::default()
         };
+    }
+
+    /// `method` called on an instance of `class`, or on what the call does not tell.
+    pub(super) fn receiver(
+        &mut self,
+        method: Target<'_>,
+        within: Target<'_>,
+        class: Option<Target<'_>>,
+    ) -> Receiver {
+        let class = class.and_then(|class| {
+            let at = place(class);
+            if let Entry::Vacant(entry) = self.classes.entry(at) {
+                entry.insert(class.kept()?);
+            }
+            Some(at)
+        });
+        Receiver {
+            method: place(method),
+            within: place(within),
+            class,
+        }
     }
 
     /// The answer to `question` at `depth`, when there is one. The inner `None` is an answer:
@@ -107,7 +203,7 @@ impl Reads {
     #[allow(clippy::option_option)]
     fn known(&mut self, question: Question, depth: u8) -> Option<Option<KeptValue>> {
         let clean = self
-            .names
+            .steps
             .get(&question)
             .or_else(|| self.answers.get(&(question, None)));
         if let Some(known) = clean {
@@ -130,22 +226,22 @@ impl Reads {
         }
         if self.refusals.cuts != before.cuts {
             self.answers.insert((question, Some(depth)), answer);
-        } else if let (_, Asked::Name(_), _) = question {
-            self.names.insert(question, answer);
+        } else if let Asked::Step(_) = question.asked {
+            self.steps.insert(question, answer);
         } else {
             self.answers.insert((question, None), answer);
         }
     }
 
-    /// Keeps the answer of an awaited name, whatever was refused below it: without one, the
-    /// names that wait for it would ask for it again.
+    /// Keeps the answer of an awaited step, whatever was refused below it: without one, the
+    /// steps that wait for it would ask for it again.
     fn keep_awaited(&mut self, question: Question, before: Refusals, answer: Option<KeptValue>) {
         let refused = Refusals {
             cycles: self.refusals.cycles - before.cycles,
             cuts: self.refusals.cuts - before.cuts,
         };
         if refused == Refusals::default() {
-            self.names.insert(question, answer);
+            self.steps.insert(question, answer);
         } else {
             self.awaited_answers.insert(question, (answer, refused));
         }
@@ -164,6 +260,7 @@ enum KeptValue {
     Member {
         declaration: KeptTarget,
         assigned: KeptTarget,
+        class: Option<KeptTarget>,
     },
     Module(String),
 }
@@ -183,9 +280,14 @@ impl Value<'_> {
             Self::Member {
                 declaration,
                 assigned,
+                class,
             } => KeptValue::Member {
                 declaration: declaration.kept()?,
                 assigned: assigned.kept()?,
+                class: match class {
+                    Some(class) => Some(class.kept()?),
+                    None => None,
+                },
             },
             Self::Module(name) => KeptValue::Module(name.clone()),
         })
@@ -195,7 +297,7 @@ impl Value<'_> {
 impl<'source> Index<'source> {
     /// Runs one nested lookup, or repeats what it found before.
     ///
-    /// Inside a name, none also stands for a lookup that waits for another name
+    /// Inside a step, none also stands for a lookup that waits for another step
     /// ([`Reads::waits`]).
     pub(super) fn python_once(
         &self,
@@ -235,59 +337,107 @@ impl<'source> Index<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<Value<'source>> {
-        let asked = Asked::Name(range);
+        self.python_step(file, Step::Name(range), work)
+    }
+
+    /// The class of the instance that `method`, which `class` declares, is running for.
+    pub(super) fn python_own_receiver(
+        &self,
+        class: Target<'source>,
+        method: Target<'source>,
+        work: &Work,
+    ) -> Option<Target<'source>> {
+        match work.python_called {
+            Some(receiver) if receiver.method == place(method) => {
+                self.kept_target(work.python_reads.classes.get(&receiver.class?)?)
+            }
+            // The call of a method does not tell what a method around its class is called on.
+            Some(receiver) if receiver.is_around(method) => None,
+            _ => Some(class),
+        }
+    }
+
+    pub(super) fn python_step(
+        &self,
+        file: &File<'source>,
+        step: Step,
+        work: &mut Work,
+    ) -> Option<Value<'source>> {
+        let asked = Asked::Step(step);
         self.python_once(file, asked, work, |work| {
             let question = question(file, asked, work);
             let reads = &mut work.python_reads;
             if reads.open.is_empty() {
-                return self.python_outermost_name(file, range, work);
+                return self.python_outermost_step(file, step, work);
             }
-            // A name that waits already depends on itself. It is read in place, down to the
+            // A step that waits already depends on itself. It is read in place, down to the
             // bound of the lookup.
-            if work.python_depth > NAMES_DEPTH_MAX && !reads.open.contains(&question) {
+            if work.python_depth > STEPS_DEPTH_MAX && !reads.open.contains(&question) {
                 reads.awaited = Some(Awaited {
                     path: file.document.path.clone(),
-                    range,
+                    step,
                     question,
                 });
                 return None;
             }
-            self.python_name(file, range, work)
+            self.python_read_step(file, step, work)
         })
     }
 
-    /// Reads a name inside no other one, and before it each name that a read stopped for.
-    fn python_outermost_name(
+    fn python_read_step(
         &self,
         file: &File<'source>,
-        range: ByteRange,
+        step: Step,
         work: &mut Work,
     ) -> Option<Value<'source>> {
-        let name = question(file, Asked::Name(range), work);
-        work.python_reads.open.insert(name);
-        let mut found = self.python_name(file, range, work);
+        match step {
+            Step::Name(range) => self.python_name(file, range, work),
+            Step::Called(receiver) => self.python_expression_value(file, receiver, work),
+            Step::Returned(function) => {
+                let class = self.python_returned(file, function, work)?;
+                Some(Value::Instance(class))
+            }
+        }
+    }
+
+    /// Reads a step inside no other one, and before it each step that a read stopped for.
+    fn python_outermost_step(
+        &self,
+        file: &File<'source>,
+        step: Step,
+        work: &mut Work,
+    ) -> Option<Value<'source>> {
+        let outermost = question(file, Asked::Step(step), work);
+        work.python_reads.open.insert(outermost);
+        let mut found = self.python_read_step(file, step, work);
         while let Some(awaited) = work.python_reads.awaited.take() {
-            self.python_awaited_names(awaited, work);
-            found = self.python_name(file, range, work);
+            self.python_awaited_steps(awaited, work);
+            found = self.python_read_step(file, step, work);
         }
         work.python_reads.open.clear();
         work.python_reads.awaited_answers.clear();
         found
     }
 
-    /// Reads `awaited`, and before it each name it waits for in turn. No name is awaited
+    /// Reads `awaited`, and before it each step it waits for in turn. No step is awaited
     /// while it is open, and each gets an answer, so this ends.
-    fn python_awaited_names(&self, awaited: Awaited, work: &mut Work) {
-        let comparing = work.python_comparing;
+    fn python_awaited_steps(&self, awaited: Awaited, work: &mut Work) {
+        let around = (
+            work.python_comparing,
+            work.python_called,
+            work.python_written,
+        );
         work.python_reads.open.insert(awaited.question);
         let mut open = vec![awaited];
         while let Some(next) = open.last() {
             let before = work.python_reads.refusals;
-            (_, _, work.python_comparing) = next.question;
+            work.python_comparing = next.question.comparing;
+            work.python_called = next.question.receiver;
+            work.python_written = next.question.written;
             let found = self
                 .files
                 .names(next.path.as_str())
-                .and_then(|file| self.python_name(file, next.range, work));
+                .and_then(|file| self.python_read_step(file, next.step, work));
             if let Some(awaited) = work.python_reads.awaited.take() {
                 work.python_reads.open.insert(awaited.question);
                 open.push(awaited);
@@ -299,7 +449,11 @@ impl<'source> Index<'source> {
             reads.open.remove(&next.question);
             open.pop();
         }
-        work.python_comparing = comparing;
+        (
+            work.python_comparing,
+            work.python_called,
+            work.python_written,
+        ) = around;
     }
 
     fn kept_value(&self, kept: &KeptValue) -> Option<Value<'source>> {
@@ -316,9 +470,14 @@ impl<'source> Index<'source> {
             KeptValue::Member {
                 declaration,
                 assigned,
+                class,
             } => Value::Member {
                 declaration: self.kept_target(declaration)?,
                 assigned: self.kept_target(assigned)?,
+                class: match class {
+                    Some(class) => Some(self.kept_target(class)?),
+                    None => None,
+                },
             },
             KeptValue::Module(name) => Value::Module(name.clone()),
         })

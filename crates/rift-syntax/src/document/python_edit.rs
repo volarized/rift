@@ -8,14 +8,15 @@
 //! The rows the Python steps read of another file are, on [`SyntaxFacts`]: `symbols()`,
 //! `export_bindings()` and `has_errors()`; on [`StaticFacts`]: `bindings()`, `calls()`,
 //! `heritage_edges()`, `python_initializers()`, `python_deletions()`, `non_none_guards()`,
-//! `class_checks()`, `loops()`, `expression_scopes()`, `evaluated_outside()` and
-//! `unsupported_bindings()`. The rows left out here (references, keyword arguments, the lists
-//! of local reads) are read by the passes over their own file alone, which run again after
-//! every edit.
+//! `class_checks()`, `python_returns()`, `loops()`, `expression_scopes()`,
+//! `evaluated_outside()` and `unsupported_bindings()`. The rows left out here (references,
+//! keyword arguments, the lists of local reads) are read by the passes over their own file
+//! alone, which run again after every edit.
 //!
 //! Every row outside the edited body has to stand as before. Of those inside, the rows that
 //! can answer another file have to: member writes and attribute targets, `global` and
-//! `nonlocal`, classes and functions, and every name one of these leads to ([`Names`]).
+//! `nonlocal`, classes and functions, the values a function without a return annotation
+//! returns, and every name one of these leads to ([`Names`]).
 
 use std::collections::BTreeSet;
 
@@ -25,8 +26,9 @@ use rift_protocol::read::SymbolKind;
 use super::edit_shift::EditShift;
 use super::{ByteRange, PythonOverload, SyntaxExportBinding, SyntaxFacts, SyntaxSymbol};
 use crate::{
-    HeritageEdge, PythonBuiltin, PythonClassCheck, PythonDeletion, PythonKeyword, StaticBinding,
-    StaticBindingKind, StaticCall, StaticCallee, StaticFacts, StaticPythonInitializer,
+    HeritageEdge, PythonBuiltin, PythonClassCheck, PythonDeletion, PythonKeyword, PythonReturn,
+    StaticBinding, StaticBindingKind, StaticCall, StaticCallee, StaticFacts,
+    StaticPythonInitializer,
 };
 
 /// An edit inside one Python function body that no other file reads.
@@ -193,8 +195,9 @@ const ROUNDS_MAX: usize = 16;
 
 /// The names whose rows in the edited body can answer another file: those the module binds
 /// or a function declares `global` or `nonlocal`, those a member write, an attribute target
-/// or a class in the body names, and those their values name in turn. A builtin the
-/// resolution asks for is one as well, because any binding of it in the file hides it.
+/// or a class in the body names, those a returned value names, and those their values name in
+/// turn. A builtin the resolution asks for is one as well, because any binding of it in the
+/// file hides it.
 #[derive(Default)]
 pub(super) struct Names(pub(super) BTreeSet<String>);
 
@@ -250,6 +253,12 @@ struct Side<'facts> {
     functions: BTreeSet<&'facts str>,
     /// The names a class in the body has.
     classes: BTreeSet<&'facts str>,
+    /// Where the functions in the body that a function declares are named. Another file gets
+    /// the result of one only through a value that names it.
+    locals: BTreeSet<u64>,
+    /// Where the function of the body is named, when another file gets no class from its
+    /// result: it is such a one and no value names it, or it returns a name without a class.
+    unread: Option<u64>,
     /// The names bound to an empty list outside the body, whose elements are what the file
     /// appends anywhere in their scope.
     lists: BTreeSet<&'facts str>,
@@ -265,6 +274,7 @@ struct Rows<'facts> {
     deletions: Vec<&'facts PythonDeletion>,
     guards: Vec<(ByteRange, ByteRange)>,
     class_checks: Vec<PythonClassCheck>,
+    returns: Vec<&'facts PythonReturn>,
     loops: Vec<ByteRange>,
     expressions: Vec<ByteRange>,
     evaluated_outside: Vec<(ByteRange, ByteRange)>,
@@ -294,6 +304,15 @@ impl<'facts> Side<'facts> {
             .filter(|symbol| symbol.item_range == function.item_range || is_inside(symbol))
             .map(|symbol| symbol.qualified_name.as_str())
             .filter(|path| !class_paths.contains(path))
+            .collect::<BTreeSet<_>>();
+        let locals = symbols
+            .iter()
+            .filter(|symbol| runs(symbol) && is_inside(symbol))
+            .filter(|symbol| {
+                let container = symbol.container.as_deref();
+                container.is_some_and(|container| functions.contains(container))
+            })
+            .filter_map(|symbol| Some(symbol.name_range?.start))
             .collect();
         let lists = rows
             .bindings()
@@ -314,7 +333,12 @@ impl<'facts> Side<'facts> {
                 Some((text(source, receiver).filter(|_| is_append)?, call))
             })
             .collect();
-        Some(Self {
+        let is_local = function.container.as_deref().is_some_and(|container| {
+            let mut around = symbols.iter().filter(|symbol| runs(symbol));
+            !class_paths.contains(container)
+                && around.any(|symbol| symbol.qualified_name == container)
+        });
+        let mut side = Self {
             source,
             symbols,
             facts: rows,
@@ -326,9 +350,15 @@ impl<'facts> Side<'facts> {
                 .filter(|class| is_inside(class))
                 .map(|class| class.name.as_str())
                 .collect(),
+            locals,
+            unread: None,
             lists,
             appends,
-        })
+        };
+        if (is_local && !side.reads(function)) || side.returns_no_class(function) {
+            side.unread = function.name_range.map(|name| name.start);
+        }
+        Some(side)
     }
 
     fn text(&self, range: ByteRange) -> Option<&'facts str> {
@@ -362,9 +392,80 @@ impl<'facts> Side<'facts> {
         }
     }
 
+    /// Whether another file can ask for the result `returned` is part of.
+    fn gives(&self, returned: &PythonReturn, names: &Names) -> bool {
+        let function = returned.function;
+        self.unread != Some(function.start)
+            && (!self.locals.contains(&function.start)
+                || self.text(function).is_none_or(|name| names.hold(name)))
+    }
+
+    /// Whether a value in the file names `function`, which another function declares, or a
+    /// statement gives that name to a scope around it.
+    fn reads(&self, function: &SyntaxSymbol) -> bool {
+        let mut names = Names::default();
+        for binding in self.facts.bindings() {
+            if matches!(
+                binding.kind,
+                StaticBindingKind::PythonGlobal | StaticBindingKind::PythonNonlocal
+            ) {
+                names.add(self.text(binding.name));
+            }
+            let read = evidence(binding.kind, |range| {
+                names.add(self.text(range));
+                Some(range)
+            });
+            if read.is_none() {
+                return true;
+            }
+        }
+        let values = self.facts.python_returns().iter();
+        let values = values.map(|returned| returned.value);
+        for value in values.chain(self.appends.iter().map(|(_, call)| call.range)) {
+            names.add(self.text(value));
+        }
+        names.0.contains(&function.name)
+    }
+
+    /// Whether `function` returns a name of its own that holds no object of a known class,
+    /// however often it is bound. The result has no class then, whatever else is returned.
+    fn returns_no_class(&self, function: &SyntaxSymbol) -> bool {
+        let named = function.name_range.map(|name| name.start);
+        let returns = self.facts.python_returns().iter();
+        let returned = returns
+            .filter(|returned| Some(returned.function.start) == named)
+            .filter_map(|returned| self.text(returned.value))
+            .collect::<BTreeSet<_>>();
+        if returned.is_empty() {
+            return false;
+        }
+        let mut plain = BTreeSet::new();
+        let mut held = BTreeSet::new();
+        for binding in self.facts.bindings() {
+            let is_own = binding.scope == function.item_range;
+            if !is_own && !self.body.encloses(binding.name) {
+                continue;
+            }
+            let Some(name) = self.text(binding.name) else {
+                continue;
+            };
+            if binding.kind != StaticBindingKind::Shadow {
+                held.insert(name);
+            } else if is_own && returned.contains(name) {
+                plain.insert(name);
+            }
+        }
+        plain.difference(&held).next().is_some()
+    }
+
     /// Adds the names that the values of the names so far lead to. A value mostly names what
     /// stands before it, so the last binding comes first.
     fn follow(&self, names: &mut Names) -> Option<()> {
+        for returned in self.facts.python_returns() {
+            if self.body.encloses(returned.value) && self.gives(returned, names) {
+                names.add(self.text(returned.value));
+            }
+        }
         for binding in self.facts.bindings().iter().rev() {
             if self.body.encloses(binding.name) && self.answers(binding, names) {
                 evidence(binding.kind, |range| {
@@ -457,8 +558,28 @@ impl<'facts> Side<'facts> {
                 values.push(call.range);
             }
         }
+        let returns = self.facts.python_returns().iter();
+        let returns = returns.filter(|returned| self.gives(returned, names));
+        let returns = returns.collect::<Vec<_>>();
+        for returned in &returns {
+            if self.body.encloses(returned.value) {
+                points.insert(returned.value.start);
+                values.push(returned.value);
+            }
+        }
         let calls = self.facts.calls().iter();
-        let calls = calls.filter(|call| values.iter().any(|value| value.encloses(call.range)));
+        // The furthest end of the values that start up to each one.
+        values.sort_unstable_by_key(|value| value.start);
+        let mut end = 0;
+        for value in &mut values {
+            end = end.max(value.end);
+            value.end = end;
+        }
+        let calls = calls.filter(|call| {
+            let before = values.partition_point(|value| value.start <= call.range.start);
+            let last = before.checked_sub(1).and_then(|last| values.get(last));
+            last.is_some_and(|value| call.range.end <= value.end)
+        });
         let around = |range: ByteRange| {
             !self.body.encloses(range) || points.range(range.start..range.end).next().is_some()
         };
@@ -484,6 +605,7 @@ impl<'facts> Side<'facts> {
             class_checks: class_checks
                 .filter(|check| keeps_name(check.name))
                 .collect(),
+            returns,
             loops: ranges(self.facts.loops()),
             expressions: ranges(self.facts.expression_scopes()),
             evaluated_outside: evaluated_outside
@@ -526,6 +648,10 @@ impl Moves {
         self.same(old.name, new.name)
             && self.same(old.annotation, new.annotation)
             && self.placed(old.holds, new.holds)
+    }
+
+    pub(super) fn returned(self, old: &PythonReturn, new: &PythonReturn) -> bool {
+        self.same(old.function, new.function) && self.same(old.value, new.value)
     }
 
     pub(super) fn heritage(self, old: &HeritageEdge, new: &HeritageEdge) -> bool {
@@ -656,6 +782,9 @@ impl Moves {
             })
             && pairs(&old.class_checks, &new.class_checks, |old, new| {
                 self.class_check(old, new)
+            })
+            && pairs(&old.returns, &new.returns, |old, new| {
+                self.returned(old, new)
             })
             && ranges(&old.loops, &new.loops)
             && ranges(&old.expressions, &new.expressions)
@@ -812,8 +941,7 @@ pub(super) mod tests {
         for (written, edited) in [
             ("    total = count\n", "    total = count\n    more = 2\n"),
             ("    total = count\n", "    after()\n    total = count\n"),
-            ("    total = count\n", "    total = count + 1\n"),
-            ("    return total\n", "    return count\n"),
+            ("    return make(1)\n", "    more = 2\n    return make(1)\n"),
             ("    return total\n", "    return total\n    after()\n"),
             (
                 "    total = count\n",
@@ -825,7 +953,7 @@ pub(super) mod tests {
             ),
             (
                 "    total = count\n",
-                "    for total in count:\n        after()\n",
+                "    for one in count:\n        after()\n    total = count\n",
             ),
         ] {
             assert_eq!(both_ways(written, edited), [true, true], "{edited}");
@@ -870,6 +998,22 @@ pub(super) mod tests {
             ),
             ("    total = count\n", "    os = 1\n    total = count\n"),
             ("    total = count\n", "    len = 1\n    total = count\n"),
+            // What a function returns, by its value and by the name the value reads.
+            ("    return total\n", "    return count\n"),
+            ("    return total\n", "    yield 1\n    return total\n"),
+            (
+                "    return total\n",
+                "    if count:\n        return 1\n    return total\n",
+            ),
+            (
+                "    return total\n",
+                "    try:\n        return total\n    finally:\n        return\n",
+            ),
+            ("    total = count\n", "    total = count + 1\n"),
+            (
+                "    total = count\n",
+                "    for total in count:\n        after()\n",
+            ),
             // What a list of the module holds.
             (
                 "    total = count\n",
@@ -905,7 +1049,7 @@ pub(super) mod tests {
                       self.part = part\n            return 1\n\n    return Inner()\n";
         let member = source.replacen("self.part = part", "self.other = part", 1);
         assert_eq!(edit(source, &member), None);
-        let below = source.replacen("return Inner()", "return Inner", 1);
+        let below = source.replacen("    return Inner()", "    done = 1\n    return Inner()", 1);
         assert!(edit(source, &below).is_some());
     }
 
@@ -981,6 +1125,55 @@ pub(super) mod tests {
         ] {
             assert_eq!(edit(source, &other), None, "{other}");
             assert_eq!(edit(&other, source), None, "{other}");
+        }
+    }
+
+    /// Another file gets the result of an inner function when the outer one returns it.
+    #[test]
+    fn the_result_of_an_inner_function_is_held_where_a_value_names_it() {
+        let unread = "def make():\n    def inner():\n        return One()\n\n    \
+                      inner()\n    return 1\n";
+        let read = unread.replacen("return 1\n", "return inner()\n", 1);
+        for (source, is_body_edit) in [(unread, true), (&*read, false)] {
+            let other = source.replacen("return One()", "return Two()", 1);
+            assert_eq!(edit(source, &other).is_some(), is_body_edit, "{source}");
+            assert_eq!(edit(&other, source).is_some(), is_body_edit, "{source}");
+        }
+    }
+
+    /// A result without a class gives another file nothing, by whatever name it is returned.
+    #[test]
+    fn a_returned_name_without_a_class_is_read_by_the_body_alone() {
+        let made = "    if one:\n        return One()\n";
+        for (written, edited, is_body_edit) in [
+            ("    return 1\n", "    done = 1\n    return done\n", true),
+            (
+                "    done = 1\n    return done\n",
+                "    other = one + 1\n    return other\n",
+                true,
+            ),
+            (
+                "    return 1\n",
+                "    done = One()\n    return done\n",
+                false,
+            ),
+            ("    return 1\n", "    return one\n", true),
+            ("    return ONE\n", "    return TWO\n", false),
+            (
+                made,
+                &format!("{made}    done = 1\n    return done\n"),
+                false,
+            ),
+            (
+                "    done = 1\n    return done\n",
+                "    done = 1\n    if isinstance(done, One):\n        return done\n",
+                false,
+            ),
+        ] {
+            let [before, after] = [written, edited]
+                .map(|body| format!("from one import One\n\n\ndef make(one):\n{body}"));
+            assert_eq!(edit(&before, &after).is_some(), is_body_edit, "{edited}");
+            assert_eq!(edit(&after, &before).is_some(), is_body_edit, "{edited}");
         }
     }
 

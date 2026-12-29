@@ -5932,18 +5932,14 @@ fn test_python_static_module_chains_and_decorated_calls_keep_their_owners() {
 
 #[test]
 fn test_python_static_constructor_bindings_follow_named_members_only() {
-    let source = "class Value:\n    def run(self): pass\nclass Owner:\n    def __init__(self): self.value = Value()\n    def run(self): self.value.run()\ndef factory(): return Value()\ndef root():\n    value.run()\n    value = Value()\n    value.run()\n    unknown = factory()\n    unknown.run()\n    first, second = Value()\n    first.run()\n    second.run()\n";
+    let source = "class Value:\n    def run(self): pass\nclass Owner:\n    def __init__(self): self.value = Value()\n    def run(self): self.value.run()\ndef factory(): return Value()\ndef root():\n    value.run()\n    value = Value()\n    value.run()\n    made = factory()\n    made.run()\n    first, second = Value()\n    first.run()\n    second.run()\n";
     let result = resolution("python", &[("main.py", source)], &[]);
     let methods = calls(&result, "main.py")
         .filter(|call| target_path_ends_with(call, &["run"]))
         .map(target)
         .collect::<Vec<_>>();
     assert_eq!(
-        methods,
-        [
-            "rift://symbol/python/main#Value/run",
-            "rift://symbol/python/main#Value/run"
-        ],
+        methods, ["rift://symbol/python/main#Value/run"; 3],
         "{result:?}"
     );
 }

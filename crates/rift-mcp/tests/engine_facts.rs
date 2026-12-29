@@ -316,8 +316,7 @@ fn assert_more(counts: &[(&'static str, usize, usize)], kinds: &[&str]) {
 
 /// The embedded Python engine types the element of a list literal and the receiver a list
 /// method returns, so two calls of `area` join the static calls; every static call stays.
-/// Unannotated `make` and `registry` return values stay untyped for the engine too, so
-/// `total` and `lookup` gain no call of `area`.
+/// Static resolution also follows the class returned by `make` to the call in `total`.
 #[tokio::test]
 async fn python_embedded_engine_adds_facts_to_the_static_answer() -> TestResult {
     let static_facts = served_facts(PYTHON_FILES, None, PYTHON_OWNER).await?;
@@ -326,8 +325,8 @@ async fn python_embedded_engine_adds_facts_to_the_static_answer() -> TestResult 
     assert_eq!(
         counts,
         [
-            ("calls", 9, 14),
-            ("references", 22, 30),
+            ("calls", 10, 15),
+            ("references", 23, 31),
             ("hasType", 10, 10),
             ("extends", 2, 2),
             ("implements", 0, 0),
@@ -344,6 +343,15 @@ async fn python_embedded_engine_adds_facts_to_the_static_answer() -> TestResult 
         assert_eq!(engine.providers("calls", from, to), ["engine"]);
         assert_eq!(engine.providers("references", from, to), ["engine"]);
     }
+    assert_eq!(
+        engine.providers("calls", "main#total", "shapes#Square/area"),
+        ["static"]
+    );
+    assert!(
+        static_facts
+            .pairs("references")
+            .contains(&("main#total".to_owned(), "shapes#Square/area".to_owned()))
+    );
     assert_eq!(
         engine.providers("calls", "main#each", "shapes#Square"),
         ["engine", "static"],

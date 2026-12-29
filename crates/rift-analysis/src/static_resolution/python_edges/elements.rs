@@ -2,16 +2,17 @@
 
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
-    ByteRange, PythonBuiltin, PythonKeyword, PythonModule, PythonPosition, StaticBinding,
-    StaticBindingKind, StaticCall, StaticCallee,
+    ByteRange, PythonBuiltin, PythonKeyword, PythonModule, PythonPosition, PythonReturn,
+    StaticBinding, StaticBindingKind, StaticCall, StaticCallee,
 };
 
+use super::super::replay::record_name;
 use super::super::{File, Index, PythonAppends, Target, Work};
 use super::annotations::{annotation_text, slice_range, top_level_parts};
 use super::classes::TYPING_MODULES;
-use super::lookups::Asked;
+use super::lookups::{Asked, Receiver, Step};
 use super::star_imports::StarName;
-use super::{Value, edge_python_binding};
+use super::{Value, edge_python_binding, is_super};
 
 /// Type arguments a container takes and what iterating it produces.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -96,8 +97,21 @@ enum Type<'index, 'source> {
     Entry(&'index File<'source>, [ByteRange; 2]),
     /// Expressions whose values all have the type.
     Values(&'index File<'source>, Vec<ByteRange>),
+    /// The same for an attribute, with what the method that assigns it is called on.
+    Assigned(&'index File<'source>, Vec<ByteRange>, Option<Receiver>),
     /// A container whose elements have the type.
     Container(Box<Self>),
+}
+
+impl Type<'_, '_> {
+    /// The type of an attribute that the method `called` assigns. A list with other uses than
+    /// its own loops states no elements, so no attribute holds a container of values.
+    fn called_on(self, called: Option<Receiver>) -> Self {
+        match self {
+            Self::Values(file, values) => Self::Assigned(file, values, called),
+            stated => stated,
+        }
+    }
 }
 
 /// The type arguments of a container annotation.
@@ -154,6 +168,8 @@ impl<'source> Index<'source> {
         match stated {
             Type::Written(file, range) => self.python_annotation(file, *range, work),
             Type::Values(file, values) => self.python_values_class(file, values, work),
+            Type::Assigned(file, values, called) => work
+                .python_written_first(*called, |work| self.python_values_class(file, values, work)),
             Type::Entry(..) | Type::Container(_) => None,
         }
     }
@@ -190,16 +206,115 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         let held = self.python_once(file, Asked::Class(value), work, |work| {
-            if let Some(call) = call_at(file, value) {
-                let callee = self.edge_python_call(file, call, work)?;
-                return self.python_call_result(callee, work).map(Value::Instance);
-            }
-            let value = self.python_name_value(file, value, work)?;
-            self.python_receiver(value, work)
+            self.python_expression_value(file, value, work)
         })?;
         match held {
             Value::Instance(class) | Value::Checked { class, .. } => Some(class),
             Value::Symbol(_) | Value::Member { .. } | Value::Module(_) => None,
+        }
+    }
+
+    /// The class or instance that a call or a written name gives.
+    pub(super) fn python_expression_value(
+        &self,
+        file: &File<'source>,
+        value: ByteRange,
+        work: &mut Work,
+    ) -> Option<Value<'source>> {
+        if let Some(call) = call_at(file, value) {
+            let callable = self.edge_python_call(file, call, work)?;
+            let class = self.python_call_result(file, call.callee_range, callable, work)?;
+            return Some(Value::Instance(class));
+        }
+        let value = self.python_name_value(file, value, work)?;
+        self.python_receiver(value, work)
+    }
+
+    /// The one class of what `function`, which has no return annotation, returns when the
+    /// expression at `site` calls it.
+    pub(super) fn python_returned_class(
+        &self,
+        caller: &File<'source>,
+        site: ByteRange,
+        function: Target<'source>,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        if work.python_written {
+            return None;
+        }
+        let result = PythonReturn::result_name(&function.symbol.qualified_name);
+        record_name(function.file.path.as_str(), &result);
+        let file = self.files.declaring(function)?;
+        let name = function.symbol.name_range?;
+        if file.facts.python_returns_of(name).is_empty() {
+            return None;
+        }
+        let receiver = self.python_called_receiver(caller, site, function, work);
+        let around = std::mem::replace(&mut work.python_called, receiver);
+        let returned = self.python_step(file, Step::Returned(name), work);
+        work.python_called = around;
+        match returned? {
+            Value::Instance(class) => Some(class),
+            _ => None,
+        }
+    }
+
+    /// The one class of every value that the function named at `function` returns.
+    pub(super) fn python_returned(
+        &self,
+        file: &File<'source>,
+        function: ByteRange,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let returns = file.facts.python_returns_of(function).iter();
+        let values = returns.map(|returned| returned.value).collect::<Vec<_>>();
+        self.python_values_class(file, &values, work)
+    }
+
+    /// What `function` is called on at `site`. A class below the one that declares it can
+    /// have members in place of those the function reads.
+    fn python_called_receiver(
+        &self,
+        caller: &File<'source>,
+        site: ByteRange,
+        function: Target<'source>,
+        work: &mut Work,
+    ) -> Option<Receiver> {
+        let container = function.symbol.container.as_deref();
+        let declaring = container
+            .and_then(|name| self.files.declaring(function)?.qualified_target(name))
+            .filter(|class| class.symbol.kinds.contains(&SymbolKind::Constructible));
+        let Some(declaring) = declaring else {
+            // A function inside a method reads the receiver of that method.
+            return work
+                .python_called
+                .filter(|called| called.is_around(function));
+        };
+        let class = self.python_called_class(caller, site, work);
+        self.python_method_receiver(function, declaring, class, work)
+    }
+
+    fn python_called_class(
+        &self,
+        caller: &File<'source>,
+        site: ByteRange,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let mut calls = caller.python_calls.get(&site.start)?.iter();
+        let call = calls.find(|call| call.callee_range == site)?;
+        let StaticCallee::Member { receiver, .. } = call.callee else {
+            return None;
+        };
+        let value = if is_super(caller.text(receiver)?) {
+            let method = caller.enclosing_callable(site)?;
+            let receivers = caller.python_receivers.get(&method.symbol.item_range)?;
+            self.declared_value(caller, receivers.first()?, work)?
+        } else {
+            self.python_step(caller, Step::Called(receiver), work)?
+        };
+        match value {
+            Value::Instance(class) => Some(class),
+            _ => None,
         }
     }
 
@@ -216,7 +331,7 @@ impl<'source> Index<'source> {
                 Type::Written(file, element)
             }
             Type::Container(element) => *element,
-            Type::Entry(..) | Type::Values(..) => return None,
+            Type::Entry(..) | Type::Values(..) | Type::Assigned(..) => return None,
         };
         match position {
             Some(position) => self.python_part(iterated, position, work),
@@ -249,18 +364,12 @@ impl<'source> Index<'source> {
                 Some(Type::Written(file, part))
             }
             Type::Values(file, values) => {
-                let mut parts = Vec::new();
-                for value in values {
-                    work.charge();
-                    let written = file.text(value)?;
-                    let tuple = written.strip_prefix('(')?.strip_suffix(')')?;
-                    let members = top_level_parts(tuple, ',', work);
-                    if members.len() != count {
-                        return None;
-                    }
-                    parts.push(slice_range(value, written, members.get(index)?)?);
-                }
+                let parts = tuple_parts(file, &values, (index, count), work)?;
                 Some(Type::Values(file, parts))
+            }
+            Type::Assigned(file, values, called) => {
+                let parts = tuple_parts(file, &values, (index, count), work)?;
+                Some(Type::Assigned(file, parts, called))
             }
         }
     }
@@ -280,15 +389,18 @@ impl<'source> Index<'source> {
             }
             let text = file.text(value)?.trim();
             if text.contains('.') {
-                let declaration = match self.python_name_value(file, value, work)? {
-                    Value::Symbol(target)
-                    | Value::Member {
-                        declaration: target,
-                        ..
-                    } => target,
+                let (declaration, class) = match self.python_name_value(file, value, work)? {
+                    Value::Symbol(target) => (target, None),
+                    Value::Member {
+                        declaration, class, ..
+                    } => (declaration, class),
                     Value::Instance(_) | Value::Checked { .. } | Value::Module(_) => return None,
                 };
-                return self.python_declared_type(declaration, work);
+                let called = self.python_attribute_receiver(declaration, class, work);
+                let stated = work.python_written_first(called, |work| {
+                    self.python_declared_type(declaration, work)
+                })?;
+                return Some(stated.called_on(called));
             }
             let binding = edge_python_binding(self, file, text, value.start, work)?;
             if let StaticBindingKind::PythonEmptyList = binding.kind {
@@ -567,6 +679,27 @@ impl<'source> Index<'source> {
             .find(|(container, _)| *container == name)
             .map(|(_, container)| *container)
     }
+}
+
+/// The part at `index` of every value, when each one is written as a tuple of `count` parts.
+fn tuple_parts(
+    file: &File<'_>,
+    values: &[ByteRange],
+    (index, count): (usize, usize),
+    work: &mut Work,
+) -> Option<Vec<ByteRange>> {
+    let mut parts = Vec::with_capacity(values.len());
+    for &value in values {
+        work.charge();
+        let written = file.text(value)?;
+        let tuple = written.strip_prefix('(')?.strip_suffix(')')?;
+        let members = top_level_parts(tuple, ',', work);
+        if members.len() != count {
+            return None;
+        }
+        parts.push(slice_range(value, written, members.get(index)?)?);
+    }
+    Some(parts)
 }
 
 /// The call written at exactly `range`.

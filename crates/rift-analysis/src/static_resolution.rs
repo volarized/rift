@@ -862,6 +862,10 @@ struct Work {
     python_appends: BTreeMap<(usize, ByteRange), Option<PythonAppends>>,
     /// Whether the assignments of one Python attribute are being compared.
     python_comparing: bool,
+    /// What the Python method whose values are being read is called on.
+    python_called: Option<python_edges::lookups::Receiver>,
+    /// Whether a function without a return annotation gives no class.
+    python_written: bool,
     python_reads: python_edges::lookups::Reads,
     javascript_depth: u8,
     javascript_reads: javascript_lookups::Reads,
@@ -876,6 +880,8 @@ impl Work {
             python_expressions: Vec::new(),
             python_appends: BTreeMap::new(),
             python_comparing: false,
+            python_called: None,
+            python_written: false,
             python_reads: python_edges::lookups::Reads::default(),
             javascript_depth: 0,
             javascript_reads: javascript_lookups::Reads::default(),
@@ -952,6 +958,34 @@ impl Work {
         let result = compare(self);
         self.python_comparing = false;
         result
+    }
+
+    /// Reads a value that a Python method states: by written types alone, with the receiver of
+    /// the class that declares the method, or else with what functions return and with the
+    /// receiver `called`. So a class below that replaces a method without a written type
+    /// decides, and what a written type tells stays.
+    fn python_written_first<T>(
+        &mut self,
+        called: Option<python_edges::lookups::Receiver>,
+        lookup: impl Fn(&mut Self) -> Option<T>,
+    ) -> Option<T> {
+        let stated = self.python_written_only(&lookup);
+        if stated.is_some() || self.python_written || self.python_reads.waits() {
+            return stated;
+        }
+        let around = std::mem::replace(&mut self.python_called, called);
+        let found = lookup(self);
+        self.python_called = around;
+        found
+    }
+
+    /// Reads a value by written types alone.
+    fn python_written_only<T>(&mut self, lookup: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        let around = (self.python_called, self.python_written);
+        (self.python_called, self.python_written) = (None, true);
+        let stated = lookup(self);
+        (self.python_called, self.python_written) = around;
+        stated
     }
 
     fn charge(&mut self) {

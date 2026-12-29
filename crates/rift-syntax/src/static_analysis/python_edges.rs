@@ -4,6 +4,8 @@ mod guards;
 mod initializers;
 mod lists;
 mod names;
+mod return_flow;
+mod returns;
 
 pub(super) use names::{NameRows, Names};
 
@@ -68,6 +70,7 @@ pub(super) struct EdgePythonKinds {
     left: u16,
     right: u16,
     guards: guards::TypeGuards,
+    returns: returns::ReturnKinds,
     names: names::NameKinds,
     alternative: u16,
     return_type: u16,
@@ -156,6 +159,7 @@ pub(super) fn edge_python_kinds() -> &'static EdgePythonKinds {
             left: field("left"),
             right: field("right"),
             guards: guards::TypeGuards::new(&grammar),
+            returns: returns::ReturnKinds::new(&grammar),
             names: names::NameKinds::new(&grammar),
             alternative: field("alternative"),
             return_type: field("return_type"),
@@ -224,7 +228,7 @@ impl EdgePythonKinds {
                 names.class(byte_range(syntax_element)?);
                 self.edge_initializer(visited, source, facts)?;
             }
-            self.edge_definition(visited, facts)?;
+            self.edge_definition(visited, source, facts)?;
         } else if self.imports.contains(&id) {
             self.edge_import(visited, facts)?;
         } else if self.parameters.contains(&id) {
@@ -492,6 +496,7 @@ impl EdgePythonKinds {
     fn edge_definition(
         &self,
         visited: Visited<'_, '_>,
+        source: &str,
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
         let syntax_element = visited.syntax_element();
@@ -499,6 +504,16 @@ impl EdgePythonKinds {
         let scope = edge_enclosing(visited, &self.scopes);
         if let Some((name, scope)) = name.zip(scope) {
             let annotation = syntax_element.child_by_field_id(self.return_type);
+            let is_decorated = visited
+                .parent()
+                .is_some_and(|parent| parent.syntax_element().kind_id() == self.decorated);
+            // A decorator can put anything in place of the function.
+            if annotation.is_none()
+                && !is_decorated
+                && syntax_element.kind_id() == self.definitions[0]
+            {
+                self.returns.record(syntax_element, name, source, facts)?;
+            }
             let kind = match annotation {
                 Some(annotation) if syntax_element.kind_id() == self.definitions[0] => {
                     StaticBindingKind::PythonFunction {

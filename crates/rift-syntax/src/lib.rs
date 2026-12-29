@@ -78,11 +78,11 @@ pub use spelling::{
     rust_macro_calls, rust_renames, rust_words,
 };
 pub use static_analysis::{
-    HeritageEdge, PythonClassCheck, PythonDeletion, PythonPosition, RustPreludeMacros,
-    StaticAssignedCall, StaticAssignedObject, StaticBinding, StaticBindingKind, StaticBodyMember,
-    StaticCall, StaticCallLookup, StaticCallMatch, StaticCallee, StaticCommonJsExport,
-    StaticConditionalItem, StaticDeclaredReturn, StaticFacts, StaticFactsParts,
-    StaticFunctionContext, StaticInherentImpl, StaticMember, StaticMemberAlias,
+    HeritageEdge, PythonClassCheck, PythonDeletion, PythonPosition, PythonReturn,
+    RustPreludeMacros, StaticAssignedCall, StaticAssignedObject, StaticBinding, StaticBindingKind,
+    StaticBodyMember, StaticCall, StaticCallLookup, StaticCallMatch, StaticCallee,
+    StaticCommonJsExport, StaticConditionalItem, StaticDeclaredReturn, StaticFacts,
+    StaticFactsParts, StaticFunctionContext, StaticInherentImpl, StaticMember, StaticMemberAlias,
     StaticMemberCallback, StaticMemberCopy, StaticParameter, StaticPythonInitializer,
     StaticPythonInitializerField, StaticReexport, StaticReference, StaticRustFieldSite,
     StaticRustGenericReference, StaticRustMacroBarrier, StaticRustMacroCall,
