@@ -1333,6 +1333,32 @@ fn package_ambient_requires_metadata_and_local_declarations_keep_their_owner() {
     }
 }
 
+/// What a project's own module adds to the global scope stands below that module.
+#[test]
+fn names_a_local_module_adds_to_the_global_scope_have_addresses() {
+    use rift_protocol::identity::SymbolNamespace;
+    let source = "export {};\ndeclare global { interface Window { held: string } }\n";
+    for owner in [
+        SymbolNamespace::Local,
+        SymbolNamespace::NamedLocal {
+            name: "node".to_owned(),
+        },
+    ] {
+        let (found, _) = ambient_prepared(&owner, None, source);
+        let anchors = &found.anchors["buffer.d.ts"];
+        for (name, address) in [
+            ("global.Window", "#global/Window"),
+            ("global.Window.held", "#global/Window/held"),
+        ] {
+            let found = anchors.get(name).map(SymbolAddress::as_str);
+            assert!(
+                found.is_some_and(|found| found.ends_with(address)),
+                "{owner:?}: {found:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn package_ambient_global_unquoted_and_outside_remain_unknown() {
     let metadata = include_str!("../../../../tests/fixtures/types-node-package.json");

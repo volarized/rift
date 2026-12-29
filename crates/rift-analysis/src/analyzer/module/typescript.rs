@@ -2785,15 +2785,7 @@ fn declaration_anchors_in(
     let syntax = file.syntax;
     let source = file.source;
     let module = module.map(|name| SymbolPath::module_specifier(name, Vec::new()));
-    let mut paths = BTreeMap::<String, SymbolPath>::new();
-    if let Some(module) = &module {
-        // An export assignment whose name a module-scope declaration takes is declared
-        // under `exports`, the module's own object.
-        paths.insert(
-            EXPORTS_NAME.to_owned(),
-            module.clone().child(EXPORTS_NAME.to_owned()),
-        );
-    }
+    let mut paths = module_scope_paths(input, syntax, module.as_ref());
     let mut anchors = BTreeMap::new();
     let conflicts = assignment_name_conflicts(syntax, source);
     let assignments = syntax
@@ -2882,6 +2874,33 @@ fn declaration_anchors_in(
         anchors.insert(".".to_owned(), identity);
     }
     anchors
+}
+
+/// The paths a module has before its declarations are read, by the qualified name that a
+/// declaration below them states as its container.
+fn module_scope_paths(
+    input: &ModulePlacementInput<'_>,
+    syntax: &SyntaxFacts,
+    module: Option<&SymbolPath>,
+) -> BTreeMap<String, SymbolPath> {
+    let mut paths = BTreeMap::<String, SymbolPath>::new();
+    if let Some(module) = module {
+        // An export assignment whose name a module-scope declaration takes is declared
+        // under `exports`, the module's own object.
+        paths.insert(
+            EXPORTS_NAME.to_owned(),
+            module.clone().child(EXPORTS_NAME.to_owned()),
+        );
+        // In a project's own files, what `declare global` adds stands below the module that
+        // writes it. Several modules can add to one interface, each at its own address.
+        if input.namespace().is_local()
+            && ShippedLanguage::of(syntax.language()).is_some_and(ShippedLanguage::is_typescript)
+        {
+            let global = rift_syntax::EcmaScriptWellKnownName::Global.as_str();
+            paths.insert(global.to_owned(), module.clone().child(global.to_owned()));
+        }
+    }
+    paths
 }
 
 fn assignment_name_conflicts<'source>(

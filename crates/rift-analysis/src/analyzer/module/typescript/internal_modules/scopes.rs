@@ -1992,7 +1992,8 @@ fn returned_literal_owners<'source>(
     facts: &StaticFacts,
 ) -> BTreeMap<ByteRange, Option<&'source str>> {
     let mut owners = BTreeMap::new();
-    let bodies = facts.returned_objects().iter().copied().chain(
+    let returned = facts.returned_values().iter();
+    let bodies = returned.map(|&(name, value)| (name, value.object())).chain(
         facts
             .returned_branch_objects()
             .iter()

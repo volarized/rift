@@ -48,6 +48,17 @@ enum Inserted {
     JoinsEnd,
 }
 
+/// An edit inside one function body of an ECMAScript file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EcmaScriptBodyEdit {
+    /// How positions of the old source map into the new one.
+    pub shift: EditShift,
+    /// The qualified names of the functions that give another result: instances of other
+    /// classes, or a value where there was none. It concerns the files that read a member of
+    /// such a result.
+    pub results: BTreeSet<Box<str>>,
+}
+
 /// Where an old range lands in the new source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mapped {
@@ -795,8 +806,8 @@ impl SyntaxFacts {
 }
 
 impl SyntaxFacts {
-    /// The shift from `old_source` to `new_source` when an ECMAScript file differs by an edit
-    /// inside one function body that no other file reads: every declaration, export, written
+    /// The edit from `old_source` to `new_source` when an ECMAScript file differs inside one
+    /// function body, and other files read nothing of it but the results it lists: every declaration, export, written
     /// type, returned literal and member write is there again at the place the edit moves it
     /// to. Such an edit moves the declarations behind it and changes nothing else for the
     /// files that import this one. `None` is a miss: the caller treats the file as changed.
@@ -814,7 +825,7 @@ impl SyntaxFacts {
         old_source: &str,
         new: &Self,
         new_source: &str,
-    ) -> Option<EditShift> {
+    ) -> Option<EcmaScriptBodyEdit> {
         let language = ShippedLanguage::of(&self.language);
         if !language.is_some_and(ShippedLanguage::is_ecmascript)
             || new.language != self.language
@@ -832,20 +843,21 @@ impl SyntaxFacts {
             .last()
             .and_then(|shift| shift.of_statements(old_source));
         shifts.extend(whole.filter(|whole| !shifts.contains(whole)));
-        shifts.into_iter().find(|&shift| {
-            let sources = (old_source, new_source);
-            self.agrees_outside_body(new, shift, sources) == Some(true)
+        shifts.into_iter().find_map(|shift| {
+            let results = self.results_beside_body(new, shift, (old_source, new_source))?;
+            Some(EcmaScriptBodyEdit { shift, results })
         })
     }
 
-    /// Whether `new` states what other files read of these facts at the places `shift` moves
-    /// it to; `None` when no function body holds the change.
-    fn agrees_outside_body(
+    /// The functions whose results differ, when `new` states all else that other files read
+    /// of these facts at the places `shift` moves it to; `None` when it does not, or when no
+    /// function body holds the change.
+    fn results_beside_body(
         &self,
         new: &Self,
         shift: EditShift,
         (old_source, new_source): (&str, &str),
-    ) -> Option<bool> {
+    ) -> Option<BTreeSet<Box<str>>> {
         let (facts, now) = self.static_facts.as_ref().zip(new.static_facts.as_ref())?;
         let bodies = self
             .symbols
@@ -874,14 +886,28 @@ impl SyntaxFacts {
             .filter_map(|symbol| symbol.body_range)
             .collect::<BTreeSet<_>>();
         let receivers = facts.written_receivers(old_source);
+        let agrees = exports
+            && edit.rows_beside(
+                (&self.symbols, &new.symbols),
+                |locals, symbol| locals.holds(symbol.item_range),
+                |edit, old, new| declares_alike(edit, old, new, (old_source, &receivers)),
+            )
+            && facts.agrees_outside_body(now, edit, &classes);
+        if !agrees {
+            return None;
+        }
+        let changed = facts.changed_results(now, edit);
+        if changed.is_empty() {
+            return Some(BTreeSet::new());
+        }
+        let functions = self.symbols.iter().filter(|symbol| {
+            let name = symbol.name_range;
+            name.is_some_and(|name| changed.contains(&name))
+        });
         Some(
-            exports
-                && edit.rows_beside(
-                    (&self.symbols, &new.symbols),
-                    |locals, symbol| locals.holds(symbol.item_range),
-                    |edit, old, new| declares_alike(edit, old, new, (old_source, &receivers)),
-                )
-                && facts.agrees_outside_body(now, edit, &classes),
+            functions
+                .map(|symbol| symbol.qualified_name.as_str().into())
+                .collect(),
         )
     }
 
@@ -1731,16 +1757,57 @@ mod tests {
         const more = kept;\n  return kept.size;\n}\nexport const arrow = (name: string) => {\n  name;\n};\n\
         export class Store {\n  size = 0;\n  read() {\n    return this.size;\n  }\n}\n\
         export const api = {\n  get() { return first; },\n  set: arrow,\n};\n\
-        export function made() {\n  return { one: 1 };\n}\ninterface Kind { size: number }\n";
+        export function made() {\n  return { one: 1 };\n}\n\
+        export function build() {\n  return new Store();\n}\ninterface Kind { size: number }\n";
 
-    /// Whether replacing the first `old` in `source` is an edit inside a body that no other
-    /// file reads.
-    fn edits_a_body(path: &str, source: &str, (old, new): (&str, &str)) -> bool {
+    /// The results that change when an edit inside a body replaces the first `old` in
+    /// `source`; `None` when other files read more of the edit.
+    fn changed_results(path: &str, source: &str, (old, new): (&str, &str)) -> Option<Vec<String>> {
         let after = source.replacen(old, new, 1);
         assert_ne!(after, source, "{old}");
         let found =
-            facts_at(path, source).ecmascript_body_edit(source, &facts_at(path, &after), &after);
-        found.is_some()
+            facts_at(path, source).ecmascript_body_edit(source, &facts_at(path, &after), &after)?;
+        Some(found.results.iter().map(ToString::to_string).collect())
+    }
+
+    /// Whether replacing the first `old` in `source` is an edit inside a body that no other
+    /// file reads.
+    fn edits_a_body(path: &str, source: &str, edit: (&str, &str)) -> bool {
+        changed_results(path, source, edit).is_some_and(|results| results.is_empty())
+    }
+
+    /// An edited `return` changes the result of its function where it gives another class, or
+    /// a value where there was none.
+    #[test]
+    fn an_edited_return_changes_the_result_of_its_function() {
+        for (body, edit, is_changed) in [
+            ("return new One();", ("One", "Two"), true),
+            ("return new One();", ("new One()", "other"), true),
+            ("return new One();", ("new One()", "null"), true),
+            ("return null;", ("null", "other"), true),
+            ("return new One();", ("One()", "One(1)"), false),
+            ("return one;", ("one", "two"), false),
+            ("if (a) return null; return one;", ("null", "two"), false),
+            (
+                "if (a) return null; return new One();",
+                ("null", "two"),
+                true,
+            ),
+            // The edit gives the class name another meaning.
+            (
+                "return new One(1);",
+                ("return new One(1)", "const One = Two; return new One(2)"),
+                true,
+            ),
+        ] {
+            let source = format!(
+                "export function make() {{ {body} }}\nexport function stay() {{ return new One(); }}\n"
+            );
+            let changed = is_changed.then(|| "make".to_owned());
+            let changed = changed.into_iter().collect::<Vec<_>>();
+            let found = changed_results("src/shared.js", &source, edit);
+            assert_eq!(found, Some(changed), "{body}: {edit:?}");
+        }
     }
 
     #[test]
@@ -1754,6 +1821,7 @@ mod tests {
             ("  name;", "  run(name);"),
             ("return this.size;", "return this.size + 1;"),
             ("return first;", "return made;"),
+            ("return new Store();", "run();\n  return new Store();"),
             // A local name that comes, goes or gets another one.
             ("return kept.size", "const other = 1;\n  return kept.size"),
             (
@@ -1796,6 +1864,10 @@ mod tests {
             (
                 "return kept.size",
                 "const Symbol = run;\n  return kept.size",
+            ),
+            (
+                "return new Store();",
+                "if (run()) return 1;\n  return new Store();",
             ),
             ("{ one: 1 }", "{ one: 2 }"),
             ("{ one: 1 }", "{ one: 1, two: 2 }"),

@@ -788,6 +788,46 @@ pub enum StaticFunctionContext {
     Returned(ByteRange),
 }
 
+/// What one `return` of an ECMAScript function gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum StaticReturn {
+    /// No value that has members: `return;`, `return null` or `return undefined`.
+    Nothing,
+    /// This object literal.
+    Object(ByteRange),
+    /// An instance of the class written here, from a function that states no result type.
+    Instance(ByteRange),
+    /// Any other value.
+    Other,
+}
+
+impl StaticReturn {
+    /// The object literal that is returned.
+    #[must_use]
+    pub const fn object(self) -> Option<ByteRange> {
+        match self {
+            Self::Object(object) => Some(object),
+            Self::Nothing | Self::Instance(_) | Self::Other => None,
+        }
+    }
+
+    /// The class of the instance that is returned, as written.
+    pub(crate) const fn instance(self) -> Option<ByteRange> {
+        match self {
+            Self::Instance(class) => Some(class),
+            Self::Nothing | Self::Object(_) | Self::Other => None,
+        }
+    }
+
+    /// The part of the source that the value names.
+    pub(crate) const fn range(self) -> Option<ByteRange> {
+        match self {
+            Self::Object(range) | Self::Instance(range) => Some(range),
+            Self::Nothing | Self::Other => None,
+        }
+    }
+}
+
 /// An unannotated function parameter in an object literal assigned to a typed member.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticMemberCallback {
@@ -947,9 +987,9 @@ pub struct StaticFactsParts {
     pub body_members: Vec<StaticBodyMember>,
     /// Object branches of unions in wrapped aliases and callable return types.
     pub typescript_union_branches: Vec<StaticTypeUnionBranch>,
-    /// What each `return` of a function returns, by the name of the declaration the
-    /// function belongs to: the object literal it returns, or none for any other value.
-    pub returned_objects: Vec<(ByteRange, Option<ByteRange>)>,
+    /// What each `return` of a function gives, by the name of the declaration the function
+    /// belongs to.
+    pub returned_values: Vec<(ByteRange, StaticReturn)>,
     /// Returned JavaScript objects with only written bare named properties.
     pub plain_return_objects: Vec<ByteRange>,
     /// Named function and literal body for each written object branch of a conditional return.
@@ -1088,7 +1128,7 @@ crate::extract::row_lists! {
         object_members,
         body_members,
         typescript_union_branches,
-        returned_objects,
+        returned_values,
         plain_return_objects,
         returned_branch_objects,
         spread_values,
@@ -1654,10 +1694,10 @@ impl StaticFacts {
         &self.0.typescript_union_branches
     }
 
-    /// What each `return` of a function returns: the object literal, or none.
+    /// What each `return` of a function gives, by the name of the function's declaration.
     #[must_use]
-    pub fn returned_objects(&self) -> &[(ByteRange, Option<ByteRange>)] {
-        &self.0.returned_objects
+    pub fn returned_values(&self) -> &[(ByteRange, StaticReturn)] {
+        &self.0.returned_values
     }
 
     /// Returned JavaScript literals whose properties are all directly named.
@@ -2179,7 +2219,7 @@ impl StaticFacts {
             vector_capacity(&self.0.object_members),
             vector_capacity(&self.0.body_members),
             vector_capacity(&self.0.typescript_union_branches),
-            vector_capacity(&self.0.returned_objects),
+            vector_capacity(&self.0.returned_values),
             vector_capacity(&self.0.plain_return_objects),
             vector_capacity(&self.0.returned_branch_objects),
             vector_capacity(&self.0.spread_values),
@@ -2269,7 +2309,7 @@ impl StaticFacts {
             self.object_members().len(),
             self.body_members().len(),
             self.typescript_union_branches().len(),
-            self.returned_objects().len(),
+            self.returned_values().len(),
             self.plain_return_objects().len(),
             self.returned_branch_objects().len(),
             self.spread_values().len(),
@@ -2547,9 +2587,9 @@ impl StaticFacts {
                     && contains(row.union, row.branch)
             })
             && self
-                .returned_objects()
+                .returned_values()
                 .iter()
-                .all(|(owner, object)| valid(*owner) && object.is_none_or(valid))
+                .all(|(owner, value)| valid(*owner) && value.range().is_none_or(valid))
             && self.plain_return_objects().iter().copied().all(valid)
             && self
                 .returned_branch_objects()

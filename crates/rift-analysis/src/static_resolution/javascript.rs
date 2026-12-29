@@ -14,6 +14,7 @@ use rift_syntax::{
 };
 use rift_syntax::{EcmaScriptExtension, EcmaScriptKeyword, EcmaScriptNodeKind};
 
+use super::javascript_lookups::Site;
 use super::javascript_scopes::Scopes;
 use super::javascript_workspaces::{PackageManifests, PackagePlace, WorkspacePackages};
 use super::manifest_files::ManifestFiles;
@@ -510,6 +511,14 @@ impl<'source> PackageModes<'source> {
         self.context.typescript.package_lookup(from)
     }
 
+    /// Whether a relative path of `from` names a folder with types before a JavaScript file.
+    /// TypeScript looks for types in the file and the folder before any JavaScript with
+    /// node10 alone. Where the options do not say, the default of version 6 holds, which
+    /// takes a file of any kind first.
+    pub(super) fn takes_typed_folders_first(&self, from: &str) -> bool {
+        self.package_lookup(from) == PackageLookup::Folders
+    }
+
     /// The paths TypeScript tries for a specifier of `from` before any package.
     pub(super) fn mapped(&self, from: &str, specifier: &str) -> MappedPaths {
         let directory = directory_of(from);
@@ -657,7 +666,7 @@ pub(super) fn typescript_commonjs(path: &str) -> bool {
 
 /// Whether `new` can construct the target: in JavaScript every function written with the
 /// `function` keyword is a constructor; an arrow function, a method and a generator are not.
-fn javascript_constructor_function(target: Target<'_>) -> bool {
+pub(super) fn javascript_constructor_function(target: Target<'_>) -> bool {
     javascript_source(target.file.path.as_str())
         && EcmaScriptSymbolKind::Function.matches(target.symbol.kind)
         && matches!(
@@ -745,12 +754,10 @@ impl<'source> Index<'source> {
         role: rift_core::ReferenceRole,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        self.javascript_nested(file, (range, Some(role)), work, |work| {
-            self.read_javascript_target(file, range, role, work)
-        })
+        self.javascript_answer(file, Site::Name(range, role), work)
     }
 
-    fn read_javascript_target(
+    pub(super) fn read_javascript_target(
         &self,
         file: &File<'source>,
         range: rift_syntax::ByteRange,
@@ -804,7 +811,8 @@ impl<'source> Index<'source> {
         }
         // A receiver with a declared type keeps it when the binding is assigned again: the
         // call is refused only for a callee named by the binding itself. So does a
-        // TypeScript binding typed by the spread its initializer ends in.
+        // TypeScript binding typed by its initializer: by the spread that ends it, a class it
+        // constructs, a call or another name.
         let binding = js_binding_for_use(
             file,
             &self.javascript,
@@ -832,8 +840,14 @@ impl<'source> Index<'source> {
                         .copied()
                         .flatten()
                         .is_some()
-                        || (file.spread_values.contains_key(&binding.name)
-                            && !javascript_source(file.document.path.as_str()))
+                        || (!javascript_source(file.document.path.as_str())
+                            && (file.spread_values.contains_key(&binding.name)
+                                || file.callbacks.takes_call_result(binding.name)
+                                || matches!(
+                                    binding.kind,
+                                    StaticBindingKind::JavaScriptInstance { .. }
+                                )
+                                || self.javascript_copied_name(file, binding, work).is_some()))
                 })
         });
         match binding {
@@ -848,12 +862,10 @@ impl<'source> Index<'source> {
         call: &StaticCall,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        self.javascript_nested(file, (call.range, None), work, |work| {
-            self.read_javascript_call(file, call, work)
-        })
+        self.javascript_answer(file, Site::Call(*call), work)
     }
 
-    fn read_javascript_call(
+    pub(super) fn read_javascript_call(
         &self,
         file: &File<'source>,
         call: &StaticCall,
@@ -1547,6 +1559,9 @@ impl<'source> Index<'source> {
                         .or_else(|| {
                             self.javascript_returned_member(file, binding, member, role, work)
                         })
+                        .or_else(|| {
+                            self.javascript_copied_member(file, binding, member, role, work)
+                        })
                 }),
             StaticBindingKind::JavaScriptRequire {
                 module,
@@ -1563,6 +1578,69 @@ impl<'source> Index<'source> {
             }
             _ => None,
         }
+    }
+
+    /// The member of the value that the variable `binding` takes from another name, as in
+    /// `const next = first`, read where the first name of the chain gives its value.
+    fn javascript_copied_member(
+        &self,
+        file: &File<'source>,
+        binding: &StaticBinding,
+        member: &'source str,
+        role: rift_core::ReferenceRole,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let first = member.split('.').next()?.trim();
+        let mut binding = binding;
+        let mut origin = None;
+        // A name met twice copies itself, which gives no value.
+        let mut visited = BTreeSet::new();
+        while let Some((name, source)) = self.javascript_copied_name(file, binding, work) {
+            if !visited.insert(binding.name) || file.javascript_member_written(binding, first) {
+                return None;
+            }
+            origin = Some(name);
+            let Some(source) = source else {
+                break;
+            };
+            binding = source;
+        }
+        let origin = origin?;
+        self.javascript_named_member(file, file.text(origin)?, member, origin.start, role, work)
+    }
+
+    /// The name a variable is initialized with, and its binding, or none for `this`. A
+    /// JavaScript variable that is written again holds no known value; a TypeScript one keeps
+    /// the type of its initializer.
+    fn javascript_copied_name(
+        &self,
+        file: &File<'source>,
+        binding: &StaticBinding,
+        work: &mut Work,
+    ) -> Option<(ByteRange, Option<&'source StaticBinding>)> {
+        if binding.kind != StaticBindingKind::Local
+            || javascript_source(file.document.path.as_str())
+                && file.javascript_binding_reassigned(binding)
+        {
+            return None;
+        }
+        let value = Self::javascript_alias_initializer(file.target_at(binding.name)?)?;
+        if !file.takes_type_of(binding.name, value) {
+            return None;
+        }
+        let name = file.text(value)?;
+        if EcmaScriptKeyword::This.matches(name) {
+            return Some((value, None));
+        }
+        let source = js_binding(
+            file,
+            &self.javascript,
+            name,
+            value.start,
+            ReferenceRole::Read,
+            work,
+        )?;
+        Some((value, Some(source)))
     }
 
     /// The declared type of the name an object literal initializer spreads last, when that
@@ -1756,7 +1834,17 @@ impl<'source> Index<'source> {
             modes: &self.javascript,
             names: None,
         };
-        match resolver.resolve(file, file.text(module)?, name, ModuleMode::Esm, role, work)? {
+        let specifier = file.text(module)?;
+        let Some(export) = resolver.resolve(file, specifier, name, ModuleMode::Esm, role, work)
+        else {
+            // A class and a namespace of one name are no single export. A qualified type reads
+            // the namespace.
+            let namespace = (role == rift_core::ReferenceRole::Type)
+                .then(|| self.typescript_imported_namespace(file, specifier, name, work))
+                .flatten()?;
+            return self.javascript_object_member(namespace, member, role, work);
+        };
+        match export {
             super::javascript_exports::ResolvedExport::Module(imported) => {
                 let imported = self.files.place(imported.path.as_str())?;
                 self.javascript_export_value(
@@ -1824,8 +1912,18 @@ impl<'source> Index<'source> {
         self.javascript_export_value(export, role, work)
     }
 
-    pub(super) fn edge_javascript_module(&self, path: &str) -> Option<&File<'source>> {
-        super::javascript_exports::module_file(&self.files, &self.javascript, path, false)
+    /// The module `from` names by a written path.
+    pub(super) fn edge_javascript_module(
+        &self,
+        from: &File<'source>,
+        path: &str,
+    ) -> Option<&File<'source>> {
+        use super::javascript_exports::{module_file, typed_module};
+        ShippedLanguage::of(from.document.facts.language())
+            .is_some_and(ShippedLanguage::is_typescript)
+            .then(|| typed_module(&self.files, &self.javascript, from, path))
+            .flatten()
+            .or_else(|| module_file(&self.files, &self.javascript, path, false))
     }
 
     fn javascript_export(
@@ -1997,6 +2095,13 @@ impl File<'_> {
 }
 
 impl File<'_> {
+    /// Whether an assignment gives the member `member` of the object `binding` holds another
+    /// value. A write through another variable of the same name counts too.
+    fn javascript_member_written(&self, binding: &StaticBinding, member: &str) -> bool {
+        self.text(binding.name)
+            .is_none_or(|name| self.assignments.members.contains(&(name, member)))
+    }
+
     /// Whether an assignment inside the scope of `binding` writes its name again. A
     /// write to an inner binding of the same name counts too: the check only refuses.
     pub(super) fn javascript_binding_reassigned(&self, binding: &StaticBinding) -> bool {

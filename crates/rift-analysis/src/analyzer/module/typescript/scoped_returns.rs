@@ -151,7 +151,8 @@ fn checked_returns<'source>(
 /// Matches each authored function name with its single complete returned literal.
 pub(super) fn checked_returned_bodies(facts: &StaticFacts) -> BTreeMap<ByteRange, ByteRange> {
     let mut bodies = BTreeMap::new();
-    for &(name, returned) in facts.returned_objects() {
+    for &(name, value) in facts.returned_values() {
+        let returned = value.object();
         bodies
             .entry(name)
             .and_modify(|prior| *prior = None)

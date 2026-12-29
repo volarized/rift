@@ -1269,7 +1269,58 @@ fn path_file<'index, 'source>(
                 && !from.facts.has_javascript_module_syntax()
                 && modes.mode(from_path, work) == ModuleMode::CommonJs
         });
+
+    if ShippedLanguage::of(from.document.facts.language())
+        .is_some_and(ShippedLanguage::is_typescript)
+        && let Some(typed) = typed_module(files, modes, from, path)
+    {
+        return Some(typed);
+    }
     module_file_with_runtime_observations(files, modes, path, false, commonjs)
+}
+
+/// The source or declaration file TypeScript takes for a path written in `from` before the
+/// JavaScript file of that name: beside the file, or as the index of a folder whose manifest
+/// names no entry.
+pub(super) fn typed_module<'index, 'source>(
+    files: &'index dyn ExportFiles<'source>,
+    modes: &PackageModes<'source>,
+    from: &File<'source>,
+    path: &str,
+) -> Option<&'index File<'source>> {
+    let folder = path.strip_suffix('/').unwrap_or(path);
+    if folder == path {
+        if let Some(exact) = typed_file(files, path) {
+            return Some(exact);
+        }
+        let (stem, sources, declarations) =
+            declared_extensions(path, Spelling::Relative).unwrap_or((path, SOURCES, DECLARATIONS));
+        let beside = first_declared(files, &[stem.to_owned()], sources, declarations);
+        let has_file =
+            |extensions| !matches!(one_file(files, stem, extensions), Candidate::Missing);
+        if beside.is_some() || has_file(sources) {
+            return beside;
+        }
+        // Any other file of the name stands before a folder of it, except where TypeScript
+        // looks for types alone first.
+        if (files.get(path).is_some() || has_file(MODULES))
+            && !modes.takes_typed_folders_first(from.document.path.as_str())
+        {
+            return None;
+        }
+    }
+    let names_entry = modes.folder(folder).is_some_and(|manifest| {
+        !manifest.known || manifest.types.is_some() || manifest.main.is_some()
+    });
+    if names_entry {
+        return None;
+    }
+    first_declared(
+        files,
+        &[folder_path(folder, "index")?],
+        SOURCES,
+        DECLARATIONS,
+    )
 }
 
 /// The ES module a package specifier names, by the manifests of the project: the package of
@@ -1689,8 +1740,8 @@ pub(super) fn module_file_with_runtime_observations<'index, 'source>(
     }
     let direct = one_file(files, stem, MODULES);
     let candidate = match direct {
-        // Node and TypeScript load the file before the folder of that name. Only with
-        // `moduleResolution: node10` TypeScript takes `x/index.ts` before `x.js`.
+        // Node and TypeScript load the file before the folder of that name. Where TypeScript
+        // takes `x/index.ts` before `x.js`, `typed_module` has found it already.
         Candidate::File(_) => direct,
         Candidate::Open => return None,
         // `./x.js` never names a folder by its manifest.

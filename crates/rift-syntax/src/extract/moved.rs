@@ -312,6 +312,16 @@ impl Moved for ScopeRange {
     }
 }
 
+impl Moved for crate::StaticReturn {
+    fn moved(self, place: Place) -> Option<Self> {
+        Some(match self {
+            Self::Object(object) => Self::Object(object.moved(place)?),
+            Self::Instance(class) => Self::Instance(class.moved(place)?),
+            Self::Nothing | Self::Other => self,
+        })
+    }
+}
+
 impl Moved for StaticFunctionContext {
     fn moved(self, place: Place) -> Option<Self> {
         Some(match self {

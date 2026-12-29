@@ -6,13 +6,13 @@
 //! apart from the calls around a write of a member.
 //! Every other row has to be there again, at the place the edit moves it to.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ReferenceRole;
 
 use super::{
     StaticBinding, StaticBindingKind, StaticFacts, StaticFactsParts, StaticFunctionContext,
-    StaticParameter, StaticReference,
+    StaticParameter, StaticReference, StaticReturn,
 };
 use crate::{ByteRange, EcmaScriptKeyword, EcmaScriptToken, EcmaScriptWellKnownName, EditShift};
 
@@ -285,6 +285,19 @@ impl<'source> BodyShift<'source> {
             && self.same(old.name, new.name)
     }
 
+    /// Whether both give the same literal or none. What else they give is compared for each
+    /// function ([`StaticFacts::changed_results`]).
+    fn returned_value(self, old: StaticReturn, new: StaticReturn) -> bool {
+        self.same_optional(old.object(), new.object())
+    }
+
+    /// Whether a class name in an edited `return` can stand for a local name of the edit.
+    fn can_rebind(self, values: &[StaticReturn]) -> bool {
+        let writes_locals = !self.gone.places.is_empty() || !self.came.places.is_empty();
+        let mut classes = values.iter().filter_map(|value| value.instance());
+        writes_locals && classes.any(|class| self.kept(class).is_none())
+    }
+
     fn context(self, old: StaticFunctionContext, new: StaticFunctionContext) -> bool {
         match (old, new) {
             (StaticFunctionContext::Initializer(old), StaticFunctionContext::Initializer(new)) => {
@@ -359,7 +372,64 @@ fn named_types(
     types.map(|row| (row, bound.contains(&row.0))).collect()
 }
 
+/// What another file reads of the `return`s of a function besides their literals.
+#[derive(PartialEq, Eq)]
+struct GivenResult<'source> {
+    /// The classes of its instances as written; none when a `return` gives another value.
+    classes: Option<BTreeSet<&'source str>>,
+    /// Whether a `return` gives a value that is no literal.
+    gives_value: bool,
+}
+
 impl StaticFacts {
+    /// The names of the functions whose `return`s give other files another result in `new`:
+    /// instances of other classes, or a value where there was none.
+    pub(crate) fn changed_results(&self, new: &Self, edit: BodyShift<'_>) -> Vec<ByteRange> {
+        let (before, now) = (self.returns_by_function(), new.returns_by_function());
+        let changed = before.iter().filter(|(function, values)| {
+            let place = edit.place(**function);
+            let Some((place, now)) = place.and_then(|place| Some((place, now.get(&place)?))) else {
+                return false;
+            };
+            edit.can_rebind(values)
+                || self.given_result(**function, values, edit.old)
+                    != new.given_result(place, now, edit.new)
+        });
+        changed.map(|(function, _)| *function).collect()
+    }
+
+    fn returns_by_function(&self) -> BTreeMap<ByteRange, Vec<StaticReturn>> {
+        let mut returns = BTreeMap::<_, Vec<_>>::new();
+        for &(function, value) in self.returned_values() {
+            returns.entry(function).or_default().push(value);
+        }
+        returns
+    }
+
+    fn given_result<'source>(
+        &self,
+        function: ByteRange,
+        values: &[StaticReturn],
+        source: &'source str,
+    ) -> GivenResult<'source> {
+        let is_other =
+            |value: &StaticReturn| matches!(value, StaticReturn::Object(_) | StaticReturn::Other);
+        let classes = values.iter().filter_map(|value| value.instance());
+        let classes = classes
+            .map(|class| text(source, class))
+            .collect::<Option<BTreeSet<_>>>();
+        let given = values
+            .iter()
+            .filter(|value| matches!(value, StaticReturn::Instance(_) | StaticReturn::Other));
+        // Each conditional return with two literals has one value and two branches.
+        let branches = self.returned_branch_objects().iter();
+        let conditional = branches.filter(|(owner, _)| *owner == function).count() / 2;
+        GivenResult {
+            classes: classes.filter(|classes| !classes.is_empty() && !values.iter().any(is_other)),
+            gives_value: given.count() > conditional,
+        }
+    }
+
     /// Whether `new` holds the rows of these facts that the resolution of another file
     /// reads, each at the place `edit` moves it to. `classes` are the class bodies of the
     /// file, whose members no spread replaces.
@@ -418,7 +488,7 @@ impl StaticFacts {
             object_members,
             body_members,
             typescript_union_branches,
-            returned_objects,
+            returned_values,
             plain_return_objects,
             returned_branch_objects,
             spread_values,
@@ -599,11 +669,11 @@ impl StaticFacts {
                 )
                 && edit.all_placed(static_blocks, &now.static_blocks)
                 && edit.rows_beside(
-                    (returned_objects, &now.returned_objects),
+                    (returned_values, &now.returned_values),
                     |locals, row| {
-                        locals.holds(row.0) && row.1.is_none_or(|object| locals.holds(object))
+                        locals.holds(row.0) && row.1.range().is_none_or(|value| locals.holds(value))
                     },
-                    |edit, old, new| edit.same(old.0, new.0) && edit.same_optional(old.1, new.1),
+                    |edit, old, new| edit.same(old.0, new.0) && edit.returned_value(old.1, new.1),
                 )
                 && edit.rows_beside(
                     (plain_return_objects, &now.plain_return_objects),

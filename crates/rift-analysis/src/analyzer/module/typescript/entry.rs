@@ -490,23 +490,25 @@ impl<'input> PackageFiles<'input> {
                 observed.get(&ObservationPath(path.clone())),
                 Some(Some(ArchiveMemberKind::Link))
             )
-        }) || self.presence(&format!("{path}/{PACKAGE_MANIFEST}")) == Presence::File
-        {
+        }) {
             return None;
         }
-        // Node `Module._findPath` / `tryPackage` probes a source file before an index.
-        // Keep the existing requirement that only one captured source names this target.
-        let mut candidates = [
-            format!("{path}{}", EcmaScriptExtension::Js.as_str()),
-            format!("{path}/index{}", EcmaScriptExtension::Js.as_str()),
-        ]
-        .into_iter()
-        .filter(|candidate| self.presence(candidate) == Presence::File);
-        let target = candidates.next()?;
-        candidates
-            .next()
-            .is_none()
-            .then(|| ProjectPath::new(target).ok())
+        // Node `Module._findPath` tries the extensions of a file before the folder of its name,
+        // and `tryPackage` reads the manifest of a folder before its index.
+        for extension in RUNTIME_EXTENSIONS {
+            let file = format!("{path}{}", extension.as_str());
+            if self.presence(&file) == Presence::File {
+                return (extension == EcmaScriptExtension::Js)
+                    .then(|| ProjectPath::new(file).ok())
+                    .flatten();
+            }
+        }
+        if self.presence(&format!("{path}/{PACKAGE_MANIFEST}")) == Presence::File {
+            return None;
+        }
+        let index = format!("{path}/index{}", EcmaScriptExtension::Js.as_str());
+        (self.presence(&index) == Presence::File)
+            .then(|| ProjectPath::new(index).ok())
             .flatten()
     }
 

@@ -437,6 +437,13 @@ pub(super) fn record_export(path: &str, name: &str) {
     reads(|reads| reads.of_module(path, |path| Question::Export(path, name.into())));
 }
 
+/// Records that the step reads what the function `name` of the ECMAScript file at `path`
+/// returns besides literals. An edited `return` runs it again when that is another class, or
+/// a value where there was none.
+pub(super) fn record_result(path: &str, name: &str) {
+    reads(|reads| reads.of_module(path, |path| Question::Result(path, name.into())));
+}
+
 /// Records that the step reads whether the statements of the JavaScript file at `path` make it
 /// a module. An edit of a function body, or one known by the names it reaches, keeps that.
 pub(super) fn record_module_form(path: &str) {
@@ -1136,6 +1143,7 @@ impl Entry {
                 | Question::Bindings(_)
                 | Question::Any(_)
                 | Question::Export(..)
+                | Question::Result(..)
                 | Question::Module(..)
                 | Question::Unit(_)
                 | Question::Unplaced(_) => {}
@@ -4862,6 +4870,7 @@ impl StaticReplay {
         let asked = questions.iter().filter(|question| match &***question {
             Question::Part(path)
             | Question::Export(path, _)
+            | Question::Result(path, _)
             | Question::Module(path, _)
             | Question::Declaration(path, ..)
             | Question::Bindings(path) => !whole.contains(path),

@@ -434,3 +434,43 @@ fn a_large_javascript_file_follows_a_type_that_one_comment_names() {
     })];
     assert_follows("javascript", &documented(), &edits);
 }
+
+/// Another class behind a `return` concerns the file that reads a member of the result. The
+/// files that only call the function, or read another one of the module, keep their rows.
+#[test]
+fn an_edited_return_runs_only_the_readers_of_its_result_again() {
+    const MADE: &str = "export class One { go() {} }\nexport class Two { go() {} }\n\
+        export function make() { return new One(); }\n\
+        export function other() { return new One(); }\n";
+    let before = parse_sources(&[
+        ("made.ts", MADE),
+        (
+            "reads.ts",
+            "import { make } from './made';\n\
+             export function reads() { make().go(); }\n",
+        ),
+        (
+            "calls.ts",
+            "import { make } from './made';\nexport function calls() { make(); }\n",
+        ),
+        (
+            "beside.ts",
+            "import { other } from './made';\n\
+             export function beside() { other().go(); }\n",
+        ),
+    ]);
+    let edited = MADE.replacen("new One()", "new Two()", 1);
+    let mut after = before.clone();
+    after[0] = parse_sources(&[("made.ts", edited.as_str())]).remove(0);
+    let (graph, first) = publish("typescript", &before, None);
+    let held = first.replay.as_deref().expect("a retained replay");
+    let (_, mut next) = publish("typescript", &after, Some((&graph, held)));
+    let replay = next.replay.take().expect("a retained replay");
+    let kept = ["reads.ts", "calls.ts", "beside.ts"].map(|path| {
+        assert!(held.holds_primary(path), "{path}");
+        replay.holds_same_primary(held, path)
+    });
+    assert_eq!(kept, [false, true, true]);
+    let apart = resolve_apart("typescript", &after);
+    assert_eq!(format!("{next:?}"), format!("{apart:?}"));
+}

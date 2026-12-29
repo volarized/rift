@@ -583,3 +583,198 @@ fn javascript_jsdoc_typedef_templates_bind_inside_their_own_comment() {
         );
     }
 }
+
+/// What a function without a name in an object literal declares is no member of the literal,
+/// though it has the same qualified name.
+#[test]
+fn object_members_are_told_from_the_names_of_a_function_inside_the_literal() {
+    let use_site = "import { api } from './api.mjs';\nexport function run() { api.one(); }\n";
+    for (literal, expected) in [
+        (
+            "{ one() {}, ...wrap(() => { const one = 1; return {}; }) }",
+            true,
+        ),
+        (
+            "{ one() {}, ...wrap(() => { return { one() {} }; }) }",
+            true,
+        ),
+        // Only the function inside gives the name, twice.
+        (
+            "{ ...wrap(() => { const one = 1; return { one() {} }; }) }",
+            false,
+        ),
+        (
+            "{ one() {}, one() {}, ...wrap(() => { const one = 1; return {}; }) }",
+            false,
+        ),
+    ] {
+        let api = format!("export const api = {literal};\n");
+        let result = resolution(
+            "javascript",
+            &[("api.mjs", &api), ("use.mjs", use_site)],
+            &[],
+        );
+        let found = written(&result, "use.mjs", use_site);
+        let target = expected.then_some("rift://symbol/javascript/api#api/one");
+        assert_eq!(
+            call_target(&found, "api.one()").as_deref(),
+            target,
+            "{literal}: {found:?}"
+        );
+    }
+}
+
+/// An object that a function only passes on is not what `new` on the function gives.
+#[test]
+fn constructed_functions_have_the_methods_of_the_literal_they_return() {
+    for (body, expected) in [
+        ("return { go() {} };", true),
+        ("return (ready ? { go() {} } : { stay() {} });", true),
+        ("this.go = function () {};", true),
+        ("let made; made = { go() {} }; return made;", true),
+        ("return Object.freeze({ go() {} });", true),
+        ("Object.assign(this, { go() {} });", true),
+        (
+            "const mix = (from) => Object.assign(this, from); mix({ go() {} });",
+            true,
+        ),
+        ("later({ go() {} });", false),
+        ("if (ready) return; later({ go() {} },);", false),
+        ("Object.assign(this, later({ go() {} }));", true),
+        ("const x = later({ go() {} }); return { ...x };", true),
+        ("return { ...wrap({ go() {} }) };", true),
+        ("return { stay: () => ({ go() {} }) };", false),
+    ] {
+        let source = format!(
+            "function f() {{ {body} }}\n\
+             export function run() {{ const made = new f(); made.go(); }}\n"
+        );
+        let result = resolution("javascript", &[("main.mjs", &source)], &[]);
+        let found = written(&result, "main.mjs", &source);
+        assert_eq!(
+            call_target(&found, "made.go()").is_some(),
+            expected,
+            "{body}: {found:?}"
+        );
+    }
+}
+
+const CHAINED: &str = "class K {\n  a(): K { return this; }\n  go(): void {}\n}\n\
+     class L { go(): void {} }\n";
+
+/// The calls written as `text`, with their targets.
+fn chained_calls(body: &str, text: &str) -> Vec<String> {
+    let source = format!("{CHAINED}{body}\n");
+    let result = resolution("typescript", &[("main.ts", &source)], &[]);
+    let found = written(&result, "main.ts", &source);
+    found
+        .into_iter()
+        .filter(|(written, role, _)| *written == text && *role == ReferenceRole::Call)
+        .map(|(_, _, target)| target)
+        .collect()
+}
+
+#[test]
+fn a_copied_variable_has_the_members_of_the_value_it_copies() {
+    const GO: &str = "rift://symbol/typescript/main#K/go";
+    for body in [
+        "function run() { const a0 = new K(); const a1 = a0; a1.go(); }",
+        "function run(k: K) { const a0 = k; const a1 = a0; a1.go(); }",
+        "function run(k: K) { const a0 = k.a(); const a1 = a0; a1.go(); }",
+        "function run(k: K) { let a1 = k; a1.go(); }",
+        "const a0 = new K(); function run() { const a1 = a0; a1.go(); }",
+        // A name written again keeps the type of its initializer.
+        "function run(k: K) { let a1 = k; a1 = a1.a(); a1.go(); }",
+        "function run() { let a1 = new K(); a1 = a1.a(); a1.go(); }",
+        "function run(k: K) { let a1 = k.a(); a1 = a1.a(); a1.go(); }",
+    ] {
+        assert_eq!(chained_calls(body, "a1.go()"), [GO], "{body}");
+    }
+    for body in [
+        // The copy, or what it copies, gets another method.
+        "function run(k: K) { const a1 = k; a1.go = () => {}; a1.go(); }",
+        "function run(k: K) { const a0 = k; const a1 = a0; a0.go = () => {}; a1.go(); }",
+        // The name it copies is another one there.
+        "function run(k: K) { { const k = other(); const a1 = k; a1.go(); } }",
+        "function run(k: K) { const a1 = k || other(); a1.go(); }",
+        "function run() { const a1 = a1; a1.go(); }",
+        // The written type decides, also one that names no declaration.
+        "function run(k: K) { const a1: any = k; a1.go(); }",
+        "function run(k: K) { const a1: { go(): void } = k; a1.go(); }",
+        "function run(k: K) { const a1: K | L = k; a1.go(); }",
+        "function run(k: K) { const a1: any = k.a(); a1.go(); }",
+    ] {
+        assert_eq!(
+            chained_calls(body, "a1.go()"),
+            Vec::<String>::new(),
+            "{body}"
+        );
+    }
+    let bound = "class M { go(): void {} run() { const self = this; later(() => self.go()); } }";
+    assert_eq!(
+        chained_calls(bound, "self.go()"),
+        ["rift://symbol/typescript/main#M/go"]
+    );
+}
+
+/// A JavaScript variable has no written type, so one that is written again can hold anything.
+#[test]
+fn a_javascript_copy_that_is_written_again_has_no_members() {
+    for (body, expected) in [
+        ("const a1 = a0;", true),
+        ("let a1 = a0;", true),
+        ("let a1 = a0; a1 = other();", false),
+    ] {
+        let source = format!(
+            "class K {{ go() {{}} }}\nfunction run() {{ const a0 = new K(); {body} a1.go(); }}\n"
+        );
+        let result = resolution("javascript", &[("main.mjs", &source)], &[]);
+        let found = written(&result, "main.mjs", &source);
+        assert_eq!(
+            call_target(&found, "a1.go()").is_some(),
+            expected,
+            "{body}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn a_call_gives_the_class_that_every_return_constructs() {
+    for (method, expected) in [
+        ("b() { return new L(); }", true),
+        ("b() { if (ready) return new L(); return new L(); }", true),
+        ("b() { return (new L()); }", true),
+        ("b() { return later(() => 1), new L(); }", false),
+        ("b() { if (ready) return new K(); return new L(); }", false),
+        ("b() { if (ready) return; return new L(); }", true),
+        ("b() { if (ready) return null; return new L(); }", true),
+        ("b() { if (ready) return ready; return new L(); }", false),
+        ("async b() { return new L(); }", false),
+        ("*b() { return new L(); }", false),
+        ("b(): Other { return new L(); }", false),
+        ("b(): L[] { return new L(); }", false),
+        ("b(n: number): Other; b() { return new L(); }", false),
+    ] {
+        let body = format!(
+            "class N {{ {method} }}\n\
+             function run() {{ const n = new N(); const a1 = n.b(); a1.go(); n.b().go(); }}"
+        );
+        for call in ["a1.go()", "n.b().go()"] {
+            let found = chained_calls(&body, call);
+            let target = expected.then_some("rift://symbol/typescript/main#L/go");
+            assert_eq!(found.first().map(String::as_str), target, "{call}: {body}");
+        }
+    }
+    for function in [
+        "function make() { return new L(); }",
+        "const make = () => new L();",
+        "const make = function () { return new L(); };",
+    ] {
+        let body = format!("{function}\nfunction run() {{ make().go(); }}");
+        assert_eq!(
+            chained_calls(&body, "make().go()"),
+            ["rift://symbol/typescript/main#L/go"],
+            "{body}"
+        );
+    }
+}

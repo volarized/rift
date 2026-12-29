@@ -1,7 +1,9 @@
 //! Resolves explicit ECMAScript receivers and statically named base members.
 
 use rift_syntax::EcmaScriptKeyword;
+use rift_syntax::EcmaScriptToken;
 use rift_syntax::EcmaScriptWellKnownName;
+use rift_syntax::{ByteRange, StaticCallee, StaticReturn};
 use rift_syntax::{EcmaScriptNodeKind, EcmaScriptSymbolKind};
 use std::collections::BTreeSet;
 
@@ -9,6 +11,7 @@ use rift_core::ReferenceRole;
 use rift_protocol::read::{EdgeKind, SymbolKind};
 
 use super::javascript::MemberMode;
+use super::replay::{record_result, record_tree};
 use super::{File, Index, Target, Work};
 
 impl<'source> Index<'source> {
@@ -78,26 +81,8 @@ impl<'source> Index<'source> {
                     self.javascript_class_member(owner, member, MemberMode::Static, role, work)?;
                 continue;
             }
-            let namespace = matches!(
-                EcmaScriptSymbolKind::parse(owner.symbol.kind),
-                Some(
-                    EcmaScriptSymbolKind::Namespace
-                        | EcmaScriptSymbolKind::Enum
-                        | EcmaScriptSymbolKind::Object
-                )
-            );
-            let object_value = matches!(
-                EcmaScriptSymbolKind::parse(owner.symbol.kind),
-                Some(
-                    EcmaScriptSymbolKind::Variable
-                        | EcmaScriptSymbolKind::Property
-                        | EcmaScriptSymbolKind::Object
-                )
-            ) && owner
-                .symbol
-                .body_range
-                .and_then(|range| file.text(range))
-                .is_some_and(|value| value.starts_with('{'));
+            let namespace = javascript_is_namespace(owner.symbol);
+            let object_value = file.javascript_holds_object(owner.symbol);
             if !namespace && !object_value {
                 if role == ReferenceRole::Type || !self.javascript_stable_class_value(owner) {
                     return None;
@@ -106,7 +91,11 @@ impl<'source> Index<'source> {
                     self.javascript_class_member(owner, member, MemberMode::Static, role, work)?;
                 continue;
             }
-            let target = declared?;
+            let target = declared.or_else(|| {
+                object_value
+                    .then(|| file.javascript_repeated_member(owner.symbol, member, work))
+                    .flatten()
+            })?;
             if object_value
                 && (is_local_name(target.symbol)
                     || !owner.symbol.body_range?.encloses(target.symbol.item_range)
@@ -445,7 +434,7 @@ impl<'source> Index<'source> {
             let target = file
                 .javascript_declared_member(
                     &format!("{}.{}", class.symbol.qualified_name, member),
-                    class.symbol.range,
+                    class.symbol,
                     mode,
                     role,
                     work,
@@ -817,6 +806,18 @@ fn is_local_name(symbol: &rift_syntax::SyntaxSymbol) -> bool {
     ) && symbol.syntax_element_kind != Some(EcmaScriptNodeKind::AssignmentExpression.as_str())
 }
 
+/// Whether `symbol` holds the declarations written inside it as its members.
+fn javascript_is_namespace(symbol: &rift_syntax::SyntaxSymbol) -> bool {
+    matches!(
+        EcmaScriptSymbolKind::parse(symbol.kind),
+        Some(
+            EcmaScriptSymbolKind::Namespace
+                | EcmaScriptSymbolKind::Enum
+                | EcmaScriptSymbolKind::Object
+        )
+    )
+}
+
 impl<'source> File<'source> {
     /// Whether the member that `write` assigns inside the object literal at `object` belongs
     /// to something else: to a function, a class, or a variable that never holds the literal.
@@ -1025,10 +1026,163 @@ impl<'source> File<'source> {
             })
     }
 
+    /// Whether the variable `name` has the type of its value: no type is written for it, not
+    /// even one that names no declaration, as in `const next: any = first`.
+    pub(super) fn takes_type_of(&self, name: ByteRange, value: ByteRange) -> bool {
+        let between = ByteRange {
+            start: name.end,
+            end: value.start,
+        };
+        self.text(between)
+            .is_some_and(|text| EcmaScriptToken::Equals.matches(text.trim()))
+    }
+
+    /// Whether the value written for `symbol` is an object literal.
+    fn javascript_holds_object(&self, symbol: &rift_syntax::SyntaxSymbol) -> bool {
+        matches!(
+            EcmaScriptSymbolKind::parse(symbol.kind),
+            Some(
+                EcmaScriptSymbolKind::Variable
+                    | EcmaScriptSymbolKind::Property
+                    | EcmaScriptSymbolKind::Object
+            )
+        ) && symbol
+            .body_range
+            .and_then(|range| self.text(range))
+            .is_some_and(|value| value.starts_with('{'))
+    }
+
+    /// The member `member` of the object literal that `owner` holds, when several declarations
+    /// have its qualified name: a function without a name in the literal gives its own names
+    /// and the members of its literals the same one.
+    fn javascript_repeated_member(
+        &self,
+        owner: &rift_syntax::SyntaxSymbol,
+        member: &str,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        self.named(&format!("{}.{member}", owner.qualified_name))
+            .nth(1)?;
+        let value = owner.body_range?;
+        // `{ .. } as const` is a value that starts with its literal.
+        let literal = self
+            .facts
+            .object_members()
+            .iter()
+            .map(|&(_, object)| object)
+            .filter(|object| object.start == value.start && value.encloses(*object))
+            .max_by_key(|object| object.end)
+            .unwrap_or(value);
+        Index::javascript_literal_member(self, literal, member, work)
+    }
+
+    /// Whether `new` on the function `owner` can give an object with the member `symbol` of a
+    /// literal written in it. It does when the function returns the literal. It cannot when
+    /// the member stands in another member of a returned literal, or when the literal only
+    /// goes to a statement that sees nothing else of the function: `later({ go() {} });`. Any other literal can
+    /// become part of the object, as in `return Object.freeze({ .. })` or `mix(this, { .. })`.
+    fn javascript_constructs_member(
+        &self,
+        owner: &rift_syntax::SyntaxSymbol,
+        symbol: &rift_syntax::SyntaxSymbol,
+        work: &mut Work,
+    ) -> bool {
+        let Some(name) = owner.name_range else {
+            return false;
+        };
+        record_result(self.document.path.as_str(), &owner.qualified_name);
+        let values = self.callbacks.returned_values(name);
+        let branches = || {
+            let branches = self.facts.returned_branch_objects().iter();
+            branches
+                .filter(|(function, _)| *function == name)
+                .map(|&(_, object)| object)
+        };
+        let returned = values
+            .iter()
+            .filter_map(|value| value.object())
+            .chain(branches())
+            .find(|object| object.encloses(symbol.item_range));
+        if let Some(object) = returned {
+            // What stands in the value of another member is not a member itself. A literal in
+            // a spread, as in `{ ...wrap({ go() {} }) }`, can give the object its members.
+            let mut entries = self.facts.object_members().iter();
+            return !entries.any(|&(entry, holder)| {
+                holder == object && entry != symbol.item_range && entry.encloses(symbol.item_range)
+            });
+        }
+        // Each conditional return with two literals has one value and two branches.
+        let conditional = branches().count() / 2;
+        let others = values
+            .iter()
+            .filter(|value| matches!(value, StaticReturn::Instance(_) | StaticReturn::Other))
+            .count();
+        others > conditional || !self.goes_to_a_call_alone(owner, symbol.item_range, work)
+    }
+
+    /// Whether the literal with the member at `member` is the only argument of a call that is
+    /// a statement of its own, by a name that `function` does not declare itself.
+    fn goes_to_a_call_alone(
+        &self,
+        function: &rift_syntax::SyntaxSymbol,
+        member: ByteRange,
+        work: &mut Work,
+    ) -> bool {
+        // An edit of the body can change the text, the calls and the local names read here.
+        record_tree(self.document.path.as_str());
+        let mut rows = self.facts.body_members().iter();
+        let Some(row) = rows.find(|row| row.member == member) else {
+            return false;
+        };
+        let between = |start, end| self.text(ByteRange { start, end }).map(str::trim);
+        let is_alone = between(row.holder.start, row.body.start) == Some("(")
+            && between(row.body.end, row.holder.end)
+                .is_some_and(|end| end.trim_start_matches(',').trim_start() == ")");
+        if !is_alone {
+            return false;
+        }
+        let mut calls = self.facts.calls().iter();
+        let call = calls.find(|call| {
+            work.charge();
+            call.range.end == row.holder.end && call.callee_range.end <= row.holder.start
+        });
+        let Some(call) = call.filter(|call| call.callee == StaticCallee::Direct) else {
+            return false;
+        };
+        let Some(callee) = self.text(call.callee_range) else {
+            return false;
+        };
+        if !self.is_statement(function.range, call.range) {
+            return false;
+        }
+        match self.binding(callee, call.range.start, |_| true, work) {
+            super::Binding::Found(binding) => !function.range.encloses(binding.name),
+            super::Binding::Missing => true,
+            super::Binding::Blocked => false,
+        }
+    }
+
+    /// Whether `range` in the function at `function` is a whole statement by the signs around
+    /// it. A line that ends without one can go on, and so counts as none.
+    fn is_statement(&self, function: ByteRange, range: ByteRange) -> bool {
+        let before = self.text(ByteRange {
+            start: function.start,
+            end: range.start,
+        });
+        let behind = self.text(ByteRange {
+            start: range.end,
+            end: function.end,
+        });
+        before.is_some_and(|text| {
+            let text = text.trim_end();
+            text.ends_with([';', '}']) || text.ends_with('{') && !text.ends_with("${")
+        }) && behind.is_some_and(|text| text.trim_start().starts_with([';', '}']))
+    }
+
     fn javascript_declared_member(
         &self,
         name: &str,
-        class_range: rift_syntax::ByteRange,
+        class: &rift_syntax::SyntaxSymbol,
         mode: MemberMode,
         role: ReferenceRole,
         work: &mut Work,
@@ -1037,9 +1191,46 @@ impl<'source> File<'source> {
         // A member assigned through `this` is another contribution of a declared member (D38); it
         // stands for the member only when nothing declares it.
         let mut assigned: Option<Target<'source>> = None;
-        for symbol in self.named(name) {
+        let is_function = matches!(
+            EcmaScriptSymbolKind::parse(class.kind),
+            Some(EcmaScriptSymbolKind::Function | EcmaScriptSymbolKind::Method)
+        );
+        // A literal in a local initializer has the local name between the
+        // constructor and the member, even when the result spreads that value.
+        let mut nested = Vec::new();
+        if is_function {
+            let member = name.rsplit('.').next();
+            let start = ByteRange {
+                start: class.range.start,
+                end: class.range.start,
+            };
+            let end = ByteRange {
+                start: class.range.end,
+                end: class.range.end,
+            };
+            for symbol in self.symbols_in_range(start..end) {
+                work.charge();
+                if symbol.qualified_name != name
+                    && Some(symbol.name.as_str()) == member
+                    && self
+                        .facts
+                        .object_members()
+                        .iter()
+                        .any(|&(entry, _)| entry == symbol.item_range)
+                    && self
+                        .callable_at(
+                            symbol.item_range.start.saturating_sub(1),
+                            symbol.item_range.end,
+                        )
+                        .is_some_and(|parent| std::ptr::eq(parent, class))
+                {
+                    nested.push(symbol);
+                }
+            }
+        }
+        for symbol in self.named(name).chain(nested) {
             work.charge();
-            if !class_range.encloses(symbol.range)
+            if !class.range.encloses(symbol.range)
                 || symbol.kinds.contains(&SymbolKind::Static) != (mode == MemberMode::Static)
             {
                 continue;
@@ -1052,7 +1243,9 @@ impl<'source> File<'source> {
                 });
                 continue;
             }
-            if is_local_name(symbol) {
+            if is_local_name(symbol)
+                || (is_function && !self.javascript_constructs_member(class, symbol, work))
+            {
                 continue;
             }
             if let Some(previous) = found {

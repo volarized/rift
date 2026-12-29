@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use rift_core::ReferenceRole;
 use rift_provider::NormalizedTarget;
 use rift_syntax::{
-    ByteRange, StaticBinding, StaticBindingKind, StaticCall, StaticCallee, SyntaxElement, registry,
+    ByteRange, StaticBinding, StaticBindingKind, StaticCall, StaticCallee, StaticReturn,
+    SyntaxElement, registry,
 };
 
 use super::super::javascript::js_binding;
@@ -421,7 +422,7 @@ impl<'source> Index<'source> {
             {
                 return None;
             }
-            let [None] = objects else {
+            let [StaticReturn::Other] = objects else {
                 return None;
             };
             self.checked_lexical_binding(file, call.callee_range, work)?;

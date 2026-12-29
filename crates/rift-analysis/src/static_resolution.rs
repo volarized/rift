@@ -889,7 +889,9 @@ impl Work {
         }
     }
 
-    /// Runs one nested callback parameter lookup, refusing past a fixed nesting depth.
+    /// Runs one lookup of a value or a type below a question of
+    /// [`Index::javascript_answer`], refusing past a fixed nesting depth. Each question starts
+    /// again from none, so the depth bounds what one question follows without another one.
     fn javascript_lookup<T>(&mut self, lookup: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
         const DEPTH_MAX: u8 = 16;
         if self.javascript_depth >= DEPTH_MAX {

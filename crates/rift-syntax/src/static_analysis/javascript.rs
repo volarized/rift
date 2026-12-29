@@ -10,12 +10,12 @@ use tree_sitter::Node;
 use super::{
     StaticAssignedCall, StaticAssignedObject, StaticBinding, StaticBindingKind, StaticBodyMember,
     StaticCallee, StaticDeclaredReturn, StaticFactsParts, StaticFunctionContext, StaticMember,
-    StaticMemberCopy, StaticParameter, StaticReexport, StaticReference, binding, call, enclosing,
-    field, identifier, kind,
+    StaticMemberCopy, StaticParameter, StaticReexport, StaticReference, StaticReturn, binding,
+    call, enclosing, field, identifier, kind,
 };
 use crate::extract::{Visited, byte_range};
 use crate::{ByteRange, SyntaxLimits};
-use crate::{EcmaScriptKeyword, EcmaScriptNodeKind};
+use crate::{EcmaScriptKeyword, EcmaScriptNodeKind, EcmaScriptToken};
 
 mod documentation;
 mod member_callbacks;
@@ -508,7 +508,7 @@ impl Kinds {
         self.record_object_member(visited, facts)?;
         self.record_body_member(visited, facts)?;
         self.record_type_union_branch(syntax_element, facts)?;
-        self.record_returned_object(visited, facts)?;
+        self.record_returned_value(visited, facts)?;
         self.record_spread_value(syntax_element, facts)?;
         self.record_constructed_member(visited, facts)?;
         self.record_module_statement(visited, source, facts)?;
@@ -673,9 +673,9 @@ impl Kinds {
     }
 
     /// Records what a `return` returns, or what an arrow function's expression body is:
-    /// the object literal, or none for any other value. Keyed by the name of the
-    /// declaration the function belongs to.
-    fn record_returned_object(
+    /// an object literal, an instance of a written class, or any other value. Keyed by the name
+    /// of the declaration the function belongs to.
+    fn record_returned_value(
         &self,
         visited: Visited<'_, '_>,
         facts: &mut StaticFactsParts,
@@ -734,10 +734,10 @@ impl Kinds {
         let owner = byte_range(owner)?;
         let value = self.written_return_value(value);
         let literal = value.filter(|node| node.kind_id() == self.object_literal[0]);
-        let object = literal.map(byte_range).transpose()?;
-        facts.returned_objects.push((owner, object));
+        let returned = self.returned_value(value, function_element)?;
+        facts.returned_values.push((owner, returned));
         if self.type_shapes.is_none()
-            && let Some((literal, range)) = literal.zip(object)
+            && let Some((literal, range)) = literal.zip(returned.object())
             && self.plain_return_object(literal)
         {
             facts.plain_return_objects.push(range);
@@ -761,6 +761,51 @@ impl Kinds {
             }
         }
         Ok(())
+    }
+
+    fn returned_value(
+        &self,
+        value: Option<Node<'_>>,
+        function: Node<'_>,
+    ) -> Result<StaticReturn, RiftError> {
+        let Some(value) = value else {
+            return Ok(StaticReturn::Nothing);
+        };
+        if EcmaScriptKeyword::Null.matches(value.kind())
+            || EcmaScriptWellKnownName::Undefined.matches(value.kind())
+        {
+            return Ok(StaticReturn::Nothing);
+        }
+        if value.kind_id() == self.object_literal[0] {
+            return Ok(StaticReturn::Object(byte_range(value)?));
+        }
+        let class = Some(value)
+            .filter(|value| value.kind_id() == self.new && !self.states_its_result(function))
+            .and_then(|value| value.child_by_field_id(self.constructor))
+            .filter(|constructor| self.receiver(*constructor));
+        class.map_or(Ok(StaticReturn::Other), |class| {
+            Ok(StaticReturn::Instance(byte_range(class)?))
+        })
+    }
+
+    /// Whether something else than its `return` values decides what a call of the function
+    /// gives: a written result type, `async`, a generator, or an accessor, whose value is
+    /// read and not called.
+    fn states_its_result(&self, function: Node<'_>) -> bool {
+        let is_annotated = self
+            .type_shapes
+            .as_ref()
+            .is_some_and(|shapes| function.child_by_field_id(shapes.return_type).is_some());
+        let mut cursor = function.walk();
+        is_annotated
+            || function.children(&mut cursor).any(|child| {
+                [
+                    EcmaScriptKeyword::Async.as_str(),
+                    EcmaScriptKeyword::Get.as_str(),
+                    EcmaScriptToken::Star.as_str(),
+                ]
+                .contains(&child.kind())
+            })
     }
 
     fn written_return_value<'tree>(&self, mut value: Option<Node<'tree>>) -> Option<Node<'tree>> {

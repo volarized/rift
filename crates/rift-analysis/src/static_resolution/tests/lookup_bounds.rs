@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 
 use rift_core::ReferenceRole;
 
+use super::rust_passes_ahead::with_workers;
 use super::{resolution, resolution_by, target};
 use crate::static_resolution::{File, Index, StaticResolution, Work, resolve_by};
 
@@ -117,6 +118,146 @@ fn ecmascript_chains_take_work_in_proportion_to_their_length() {
         let (short, long) = (javascript_work(&chain(10)), javascript_work(&chain(40)));
         // Every class also reads the heritage of its file, which grows with the chain.
         assert!(long < short * 64, "shape {shape}: {long} after {short}");
+    }
+}
+
+/// A class whose method gives a value of the same class, and a function that chains `links`
+/// calls of it: each through a name of its own, or all in one expression.
+fn ecmascript_links(language: &str, links: usize) -> [String; 2] {
+    let class = if language == "typescript" {
+        "class K { a(): K { return this; } go(): void {} }"
+    } else {
+        "class K { a() { return new K(); } go() {} }"
+    };
+    let start = format!("{class}\nexport function run() {{\n  const a0 = new K();\n");
+    let mut names = start.clone();
+    for link in 0..links {
+        writeln!(names, "  const a{} = a{link}.a();", link + 1).expect("source");
+    }
+    writeln!(names, "  a{links}.go();\n}}").expect("source");
+    let calls = ".a()".repeat(links);
+    let expression = format!("{start}  a0{calls}.go();\n}}\n");
+    [names, expression]
+}
+
+/// Every link of a chain keeps its edge, however many come before it.
+#[test]
+fn ecmascript_values_are_known_to_the_end_of_a_long_chain() {
+    const LINKS: usize = 200;
+    for (language, path) in [
+        ("typescript", "src/index.ts"),
+        ("javascript", "src/index.js"),
+    ] {
+        for source in ecmascript_links(language, LINKS) {
+            let result = resolution(language, &[(path, &source)], &[PACKAGE]);
+            assert_eq!(call_count(&result, "#K/a"), LINKS, "{source}");
+            assert_eq!(call_count(&result, "#K/go"), 1, "{source}");
+        }
+    }
+}
+
+/// The stack holds a bounded part of a chain, and each question is read about twice for all
+/// the calls of a pass.
+#[test]
+fn ecmascript_values_end_after_thousands_of_links() {
+    let [source, _] = ecmascript_links("typescript", 5_000);
+    let result = resolution("typescript", &[("src/index.ts", &source)], &[PACKAGE]);
+    assert_eq!(call_count(&result, "#K/a"), 5_000);
+    assert_eq!(call_count(&result, "#K/go"), 1);
+
+    let read = |links: usize| {
+        let [source, _] = ecmascript_links("typescript", links);
+        let pass = RefCell::new(Work::new());
+        most_work(
+            ("typescript", "src/index.ts", &source),
+            PACKAGE,
+            &|index, file, call, _| {
+                let mut work = pass.borrow_mut();
+                index.javascript_call(file, call, &mut work);
+                work.javascript_reads.read
+            },
+        )
+    };
+    let (short, long) = (read(100), read(1_000));
+    assert!(long < short * 20, "{long} after {short}");
+}
+
+/// Chains, circles, and chains that lead into circles.
+const TANGLED: &str = "class A extends B.X { go() { super.go(); } }\n\
+    class B extends A.Y { go() {} static X = class { go() {} } }\n\
+    class K { a() { return new K(); } go() {} }\n\
+    class P { q = new P.r(); static r = class extends P.r {} ; go() {} }\n\
+    function one() { return two(); }\nfunction two() { return one(); }\n\
+    function made() { return new K(); }\n\
+    export function run() {\n  const x = one(); x.go();\n  const y = two(); y.go();\n  \
+    A.go(); B.go(); new A().go(); new B().go(); new P().go(); new P().q.go();\n  \
+    const a = made(); a.a().a().go(); a.go();\n  const v = w.a(); const w = v.a(); v.go(); w.go();\n}\n";
+
+/// Several workers that share the calls of a file give the rows of one.
+#[test]
+fn ecmascript_chains_give_the_same_rows_with_any_number_of_workers() {
+    let [names, _] = ecmascript_links("javascript", 1_500);
+    let source = format!("{TANGLED}{}", beside(&names));
+    let rows = |workers| {
+        let (mut result, capture) = with_workers(workers, || {
+            let result = resolution("javascript", &[("src/index.js", &source)], &[PACKAGE]);
+            (result, crate::test_capture::static_key(&source))
+        });
+        assert_eq!(call_count(&result, "#L/a"), 1_500);
+        // Each pool captures the same source anew. Compare its rows by project path.
+        for mut row in std::mem::take(&mut result.occurrences).iter().cloned() {
+            assert_eq!(row.source_identity, capture);
+            row.source_identity =
+                crate::test_capture::static_key(row.binding.unit().key().as_str());
+            result.occurrences.push(row);
+        }
+        format!("{result:?}")
+    };
+    assert_eq!(rows(1), rows(4));
+}
+
+/// The same chain with a class and a function of its own.
+fn beside(source: &str) -> String {
+    source.replace('K', "L").replace(" run(", " other(")
+}
+
+/// No answer depends on the sites asked before it: each call has the target it has on its own,
+/// in any order.
+#[test]
+fn ecmascript_answers_do_not_depend_on_the_order_of_the_sites() {
+    let [names, expression] = ecmascript_links("javascript", 60);
+    let both = format!("{TANGLED}{}", beside(&names));
+    for source in [TANGLED, &names, &expression, &both] {
+        let documents = [("src/index.js", source)];
+        let is_compared = Cell::new(false);
+        resolution_by(
+            "javascript",
+            &documents,
+            &[PACKAGE],
+            &|graph, documents, input| {
+                resolve_by(graph, (documents, &[]), input, |index, _, _| {
+                    let file = index.files.get("src/index.js").expect("the file");
+                    let calls = file.facts.calls();
+                    let answer = |at: usize, work: &mut Work| {
+                        let target = index.javascript_call(file, &calls[at], work)?;
+                        Some(target.symbol.item_range)
+                    };
+                    let alone = (0..calls.len())
+                        .map(|at| answer(at, &mut Work::new()))
+                        .collect::<Vec<_>>();
+                    // Forward, backward, and in steps that jump through the file.
+                    for step in [1, calls.len() - 1, 7, 11] {
+                        let mut work = Work::new();
+                        for turn in 0..calls.len() * 2 {
+                            let at = turn * step % calls.len();
+                            assert_eq!(answer(at, &mut work), alone[at], "{step} {at}: {source}");
+                        }
+                    }
+                    is_compared.set(alone.iter().any(Option::is_some));
+                })
+            },
+        );
+        assert!(is_compared.get(), "{source}");
     }
 }
 

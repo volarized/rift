@@ -673,6 +673,44 @@ fn a_local_name_of_a_function_is_no_member_of_it() {
     }
 }
 
+/// A call has the class that every `return` of the function constructs, so an edit of a
+/// `return` reaches the files that call it.
+#[test]
+fn an_edited_return_reaches_the_callers_of_its_function() {
+    const MADE: &str = "export class One { go() {} }\nexport class Two { go() {} }\n\
+        export function make() { return new One(); }\n";
+    const USE: &str = "import { make } from './made';\n\
+        export function use() { const held = make(); held.go(); make().go(); }\n";
+    let tree = [("src/made.ts", MADE), ("src/use.ts", USE)];
+    for (new, reaches) in [
+        ("return new Two();", true),
+        ("if (use) return 1; return new One();", true),
+        ("return other();", true),
+        ("other(); return new One();", false),
+    ] {
+        let edited = &*MADE.replace("return new One();", new).leak();
+        let reader = reaches.then_some("src/use.ts");
+        assert_edit(&tree, ("src/made.ts", Some(edited)), reader);
+    }
+}
+
+/// An edit of a function reaches the files that read a member of what `new` gives, also
+/// where it changes a call that a literal goes to.
+#[test]
+fn an_edited_body_reaches_what_is_constructed() {
+    const LIB: &str = "export function f() { later({ go() {} }); }\n";
+    const USE: &str = "import { f } from './lib';\nexport function use() { new f().go(); }\n";
+    let tree = [("src/lib.js", LIB), ("src/use.js", USE)];
+    for new in [
+        "later(this, { go() {} });",
+        "const later = (from) => Object.assign(this, from); later({ go() {} });",
+        "return { go() {} };",
+    ] {
+        let edited = &*LIB.replace("later({ go() {} });", new).leak();
+        assert_edit(&tree, ("src/lib.js", Some(edited)), Some("src/use.js"));
+    }
+}
+
 /// A literal has the members written in it, and none of what stands in their values: a local
 /// name of a function there, or a member of another literal.
 #[test]
