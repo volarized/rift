@@ -13,6 +13,27 @@ use rift_protocol::read::{ReadWarning, ResultOrder, SourceAddress};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
+/// As [`super::local_change`], for a caller that waits for the whole answer.
+fn local_change(
+    root: &Path,
+    params: &ChangeSelection,
+    current: &ReadService,
+    limits: WorkspaceIndexLimits,
+) -> Result<ChangeResult, RiftError> {
+    super::local_change(root, params, current.into(), limits, &|| false)
+}
+
+/// As [`super::search_change`], for a caller that waits for the whole answer.
+fn search_change(
+    root: &Path,
+    params: (&SearchParams, SearchRows),
+    selection: &ChangeSelection,
+    current: &ReadService,
+    limits: WorkspaceIndexLimits,
+) -> Result<SearchResult, RiftError> {
+    super::search_change(root, params, selection, current.into(), limits, &|| false)
+}
+
 /// One comparison over a fixture whose base revision carries the tag
 /// `baseline`: `files` is written and committed on top of it, and whatever
 /// `removed` names is deleted first.
@@ -655,6 +676,61 @@ fn change_against_the_working_tree_removes_no_file_of_a_closed_folder() -> TestR
         "src/pkg cannot be read: permission denied, so its files are absent from the index; \
          give the server permission to read the folder, and they are read without a restart"
     );
+    Ok(())
+}
+
+/// A saved file closed to the server is not removed: its declarations are not known. The answer
+/// names it, and so does the log, in the served checkout and in another worktree, for a file
+/// the commit holds and for one it does not.
+#[cfg(unix)]
+#[test]
+fn a_closed_file_is_named_and_none_of_its_declarations_is_removed() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let checkouts = LinkedWorktree::of(&[("first", COMMITTED)])?;
+    let added = [("pkg/fresh.py", Some("def fresh():\n    return 1\n"))];
+    checkouts.edit(&added)?;
+    let main = checkouts.whole_main()?;
+    let linked = checkouts.whole()?.index().root().to_path_buf();
+    for closed in ["pkg/lamp.py", "pkg/fresh.py"] {
+        let file = linked.join(closed);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000))?;
+        let own = checkouts.whole()?;
+        let worktree = linked.to_str().ok_or("checkout")?;
+        for (service, to) in [(&own, json!({})), (&main, json!({"worktree": worktree}))] {
+            let params: SearchParams = serde_json::from_value(
+                json!({"change": {"from": {"revision": "HEAD"}, "to": to}}),
+            )?;
+            let selection = params.change.clone().ok_or("a comparison")?;
+            let (root, limits) = (service.index().root(), service.workspace_limits());
+            let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+            let answer = local_change(root, &selection, service, limits)?;
+            assert!(
+                answer
+                    .changes
+                    .iter()
+                    .all(|change| change.kind == ChangeKind::Added),
+                "{closed}: {answer:?}"
+            );
+            let records = drain.queued_records();
+            assert!(
+                records.iter().any(|record| record.level() == "warn"
+                    && record.operation() == "change.compare"
+                    && record.fields().contains(closed)),
+                "{closed}: {records:?}"
+            );
+            let hits = search_change(
+                root,
+                (&params, SearchRows::Page),
+                &selection,
+                service,
+                limits,
+            )?;
+            let named = serde_json::to_string(&hits.warnings)?;
+            assert!(named.contains(closed), "{closed}: {named}");
+        }
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644))?;
+    }
     Ok(())
 }
 
@@ -2509,9 +2585,9 @@ fn selected_side<'a>(
     current: &'a ReadService,
     limits: WorkspaceIndexLimits,
 ) -> Result<Side<'a>, RiftError> {
-    let selected = SelectedSide::resolve(root, selector, current, limits)?;
+    let selected = SelectedSide::resolve(root, selector, current.into(), limits)?;
     let paths = selected.identities.keys().cloned().collect();
-    selected.read(current, limits, &paths, false)
+    selected.read(current.into(), limits, &paths, false, &|| false)
 }
 
 #[test]
@@ -3202,7 +3278,7 @@ fn an_implementation_below_an_edited_module_is_no_change() -> TestResult {
 /// The layouts of a package whose edited module lies below a crate root that is no library:
 /// the manifest beside the package, the files no edit touches, the edited module, and the
 /// module path an index of the whole tree gives it.
-const TARGET_MODULES: [(&str, TreeFiles<'static>, &str, Option<&str>); 8] = [
+const TARGET_MODULES: [(&str, TreeFiles<'static>, &str, Option<&str>); 9] = [
     (
         "",
         &[("src/main.rs", "mod step;\nfn main() {}\n")],
@@ -3258,6 +3334,17 @@ const TARGET_MODULES: [(&str, TreeFiles<'static>, &str, Option<&str>); 8] = [
         &[("tests/it.rs", "mod helper;\n")],
         "tests/helper.rs",
         None,
+    ),
+    // The modules of such a module lie in the folder named after it, where no root looks.
+    (
+        "",
+        &[
+            ("tests/it.rs", "mod helper;\n"),
+            ("tests/helper.rs", "mod x;\n"),
+            ("tests/helper/x.rs", "mod y;\n"),
+        ],
+        "tests/helper/x/y.rs",
+        Some("it/helper/x/y"),
     ),
 ];
 
@@ -3440,6 +3527,199 @@ fn another_worktree_compares_a_file_whose_folder_is_named_like_a_pattern() -> Te
         function_changes(&answer),
         [row("fresh", "added", None, Some("app/[id]/a.py"))]
     );
+    Ok(())
+}
+
+/// Each change of `answer` without the checkout its sides are read from.
+fn placed_changes(answer: &ChangeResult) -> TestResult<Vec<Value>> {
+    let side = |identity: &ChangeIdentity| -> TestResult<Value> {
+        let range = identity
+            .source
+            .range()
+            .map(|range| (range.start, range.end));
+        Ok(json!({
+            "path": changed_path(&serde_json::to_value(identity)?),
+            "range": range,
+            "line": identity.line,
+            "fqdn": identity.fqdn,
+            "binding": identity.binding,
+        }))
+    };
+    let sides = |change: &ContributionChange| -> TestResult<Value> {
+        let before = change.before.as_ref().map(side).transpose()?;
+        let after = change.after.as_ref().map(side).transpose()?;
+        Ok(json!({"kind": change.kind, "before": before, "after": after}))
+    };
+    let mut placed = answer
+        .changes
+        .iter()
+        .map(sides)
+        .collect::<Result<Vec<_>, _>>()?;
+    placed.sort_by_key(Value::to_string);
+    Ok(placed)
+}
+
+const TYPESCRIPT: &[(&str, &str)] = &[
+    (
+        "web/tsconfig.json",
+        "{\"compilerOptions\": {\"baseUrl\": \".\"}}\n",
+    ),
+    (
+        "web/base.ts",
+        "export class Base {\n  size(): number {\n    return 1;\n  }\n}\n",
+    ),
+    (
+        "web/lamp.ts",
+        "import { Base } from './base';\nexport class Lamp extends Base {}\n",
+    ),
+];
+
+const TYPESCRIPT_EDITS: &[Edit] = &[
+    (
+        "web/base.ts",
+        Some("export class Base {\n  size(): number {\n    return 2;\n  }\n  depth() {}\n}\n"),
+    ),
+    (
+        "web/lamp.ts",
+        Some(
+            "import { Base } from './base';\nexport class Lamp extends Base {\n  size() {\n    return 3;\n  }\n}\n",
+        ),
+    ),
+];
+
+/// The saved files of another worktree are read for their declarations, and no use between
+/// them is resolved. The changes are the ones that worktree tells of itself, whose index
+/// resolved every use.
+#[test]
+fn another_worktree_is_read_without_its_uses() -> TestResult {
+    let resolves = "analysis.static_resolution";
+    let mut trees = Vec::new();
+    for (tree, edits) in TREES {
+        trees.push((*tree, LinkedWorktree::new(edits)?, edits.is_empty()));
+    }
+    let typescript = LinkedWorktree::of(&[("first", TYPESCRIPT)])?;
+    typescript.edit(TYPESCRIPT_EDITS)?;
+    trees.push(("TypeScript classes", typescript, false));
+
+    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+        .capture("rift_analysis=info,rift_index=info,rift_server=info")
+        .install()?;
+    let mut operations = || {
+        let records = drain.queued_records();
+        let named = records.iter().map(|record| record.operation().to_owned());
+        named.collect::<Vec<_>>()
+    };
+    for (tree, checkouts, unchanged) in &trees {
+        let main = checkouts.whole_main()?;
+        operations();
+        let own = checkouts.whole()?;
+        assert!(operations().iter().any(|name| name == resolves), "{tree}");
+        let worktree = own.index().root().to_str().ok_or("checkout")?;
+        let limits = main.workspace_limits();
+        let (saved, head) = (json!({}), json!({"revision": "HEAD"}));
+        let other = json!({"worktree": worktree});
+        for (from, to, own_from, own_to) in [
+            (&saved, &other, &head, &saved),
+            (&other, &saved, &saved, &head),
+        ] {
+            let selection = serde_json::from_value(json!({"from": own_from, "to": own_to}))?;
+            let expected = local_change(own.index().root(), &selection, &own, limits)?;
+            assert_eq!(expected.changes.is_empty(), *unchanged, "{tree}");
+            let selection = serde_json::from_value(json!({"from": from, "to": to}))?;
+            operations();
+            let answer = local_change(main.index().root(), &selection, &main, limits)?;
+            let read = operations();
+            assert!(
+                !read.iter().any(|name| name == resolves),
+                "{tree}: {read:?}"
+            );
+            if !unchanged {
+                assert!(read.iter().any(|name| name == "index.discover"), "{tree}");
+            }
+            assert_eq!(
+                placed_changes(&answer)?,
+                placed_changes(&expected)?,
+                "{tree}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `reads` beside the configuration its checkout has now.
+fn captured(reads: ReadService) -> TestResult<ComparedCheckout> {
+    let configuration = crate::load_configuration(reads.index().root())?;
+    let reads = std::sync::Arc::new(reads);
+    Ok(ComparedCheckout {
+        reads,
+        configuration,
+    })
+}
+
+/// The saved files of a checkout are compared under the configuration they were captured with,
+/// whatever its `rift.toml` says by then.
+#[test]
+fn captured_files_are_compared_under_their_own_configuration() -> TestResult {
+    let checkouts = LinkedWorktree::of(&[("first", COMMITTED)])?;
+    checkouts.edit(&[("pkg/lamp.py", None)])?;
+    let main = captured(checkouts.whole_main()?)?;
+    let others = [captured(checkouts.whole()?)?];
+    let (root, linked) = (main.reads.index().root(), others[0].reads.index().root());
+    let worktree = linked.to_str().ok_or("checkout")?;
+    let selection = serde_json::from_value(json!({"to": {"worktree": worktree}}))?;
+    let limits = main.reads.workspace_limits();
+    let compare = || {
+        let reads = ComparedReads::beside(&main, &others);
+        super::local_change(root, &selection, reads, limits, &|| false)
+    };
+    let expected = placed_changes(&compare()?)?;
+    assert!(!expected.is_empty());
+    for later in ["[source]\nexclude = ['pkg/**']\n", "no configuration"] {
+        for checkout in [root, linked] {
+            fs::write(checkout.join("rift.toml"), later)?;
+        }
+        assert_eq!(placed_changes(&compare()?)?, expected, "{later}");
+    }
+    Ok(())
+}
+
+/// The saved files of another worktree come from the state that worktree publishes, when it
+/// is at hand: no file of it is read, and the changes are the ones it tells of itself.
+#[test]
+fn another_worktree_answers_from_its_published_state() -> TestResult {
+    for (tree, edits) in TREES {
+        let checkouts = LinkedWorktree::new(edits)?;
+        let main = checkouts.whole_main()?;
+        let limits = main.workspace_limits();
+        let main = captured(main)?;
+        let others = [captured(checkouts.whole()?)?];
+        let own = &others[0].reads;
+        let worktree = own.index().root().to_str().ok_or("checkout")?;
+        let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}, "to": {}}))?;
+        let expected = local_change(own.index().root(), &selection, own, limits)?;
+
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+            .capture("rift_index=info")
+            .install()?;
+        let selection = serde_json::from_value(json!({"to": {"worktree": worktree}}))?;
+        let answer = super::local_change(
+            main.reads.index().root(),
+            &selection,
+            ComparedReads::beside(&main, &others),
+            limits,
+            &|| false,
+        )?;
+        let records = drain.queued_records();
+        let discovered = records
+            .iter()
+            .filter(|record| record.operation() == "index.discover");
+        assert_eq!(discovered.count(), 0, "{tree}");
+        assert_eq!(
+            placed_changes(&answer)?,
+            placed_changes(&expected)?,
+            "{tree}"
+        );
+    }
     Ok(())
 }
 
@@ -3762,12 +4042,95 @@ fn a_commit_in_memory_compares_as_a_built_one_does() -> TestResult {
     Ok(())
 }
 
+/// A comparison ends at its next look once nobody waits for it, whichever way its sides are
+/// read, and leaves nothing behind that a later one would read.
+#[test]
+fn a_comparison_ends_when_nobody_waits_for_it() -> TestResult {
+    let checkouts = LinkedWorktree::of(&[("first", COMMITTED), ("second", COMMITTED_NEXT)])?;
+    let main = checkouts.whole_main()?;
+    checkouts.edit_main(CRATE_ROOT_EDIT)?;
+    checkouts.edit(&[("pkg/lamp.py", Some("def lamp():\n    return 3\n"))])?;
+    let edited = checkouts.edited_main(&main)?;
+    let linked = checkouts.whole()?;
+    let worktree = linked.index().root().to_str().ok_or("checkout")?;
+    let (root, limits) = (edited.index().root(), edited.workspace_limits());
+    for (from, sides) in [
+        (json!({"revision": "HEAD~1"}), "a commit built"),
+        (json!({"worktree": worktree}), "another worktree"),
+        (json!({"revision": "HEAD"}), "a commit in memory"),
+    ] {
+        let params: SearchParams =
+            serde_json::from_value(json!({"change": {"from": from, "to": {}}}))?;
+        let selection = params.change.clone().ok_or("a comparison")?;
+        let rows = (&params, SearchRows::Page);
+        let reads = ComparedReads::from(&edited);
+        let changes = super::local_change(root, &selection, reads, limits, &|| true);
+        let hits = super::search_change(root, rows, &selection, reads, limits, &|| true);
+        for answer in [changes.map(drop), hits.map(drop)] {
+            let refused = answer.expect_err("nobody waits").slug();
+            let ends = [
+                errors::server::read_cancelled::SLUG,
+                errors::index::workspace_cancelled::SLUG,
+            ];
+            assert!(ends.contains(&refused), "{sides}: {refused}");
+        }
+        assert_eq!(edited.commits_in_memory(), 0, "{sides}");
+        let answer = local_change(root, &selection, &edited, limits)?;
+        assert!(!answer.changes.is_empty(), "{sides}");
+    }
+    Ok(())
+}
+
+/// A comparison whose sides are read already ends too: at each declaration it reads, and at
+/// each one it compares.
+#[test]
+fn a_comparison_ends_while_it_compares_declarations() -> TestResult {
+    const DECLARATIONS: usize = 20;
+    let text = |value: usize| {
+        let one = |name| format!("pub fn beacon_{name}() -> usize {{\n    {value}\n}}\n");
+        (0..DECLARATIONS).map(one).collect::<String>()
+    };
+    let (before, after) = (text(1), text(2));
+    let fixture = Fixture::revisions(&[("src/lib.rs", &before)], &[("src/lib.rs", &after)], &[])?;
+    let root = fixture.directory.path();
+    let current = published(root)?;
+    let selection = serde_json::from_value(
+        json!({"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}),
+    )?;
+    let limits = current.workspace_limits();
+    let compared = Comparison::open(root, &selection, (&current).into(), limits, &|| false)?;
+    let looks = std::cell::Cell::new(0);
+    let answer = |looks_max: usize| {
+        looks.set(0);
+        let cancelled = || looks.replace(looks.get() + 1) >= looks_max;
+        compared
+            .changes(&cancelled)
+            .map(|(_, _, changes, _)| changes.len())
+    };
+    assert_eq!(answer(usize::MAX)?, DECLARATIONS);
+    let looks_all = looks.get();
+    // Both sides are read, and every pair is compared.
+    assert!(looks_all >= 3 * DECLARATIONS, "{looks_all}");
+    for looks_max in 0..looks_all {
+        let refused = answer(looks_max).expect_err("nobody waits").slug();
+        assert_eq!(refused, errors::server::read_cancelled::SLUG);
+        assert_eq!(looks.get(), looks_max + 1, "it ends at that look");
+    }
+    Ok(())
+}
+
 /// The files whose declarations a comparison of `HEAD` with the saved files of `service`
 /// reads under `limits`.
 fn compared_files(service: &ReadService, limits: WorkspaceIndexLimits) -> TestResult<Vec<String>> {
     let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}, "to": {}}))?;
-    let compared = Comparison::open(service.index().root(), &selection, service, limits)?;
-    let (before, after, _, _) = compared.changes()?;
+    let compared = Comparison::open(
+        service.index().root(),
+        &selection,
+        service.into(),
+        limits,
+        &|| false,
+    )?;
+    let (before, after, _, _) = compared.changes(&|| false)?;
     let mut files = before
         .iter()
         .chain(&after)
@@ -4168,6 +4531,52 @@ fn a_commit_is_prepared_under_the_rules_of_the_last_comparison() -> TestResult {
     };
     rebased.prepare_commit(&ends_under_other_rules)?;
     assert!(!rebased.owes_commit(&checked_out(&rebased)?));
+    Ok(())
+}
+
+/// The rules a comparison read a commit under stay in force while those of the checkout are
+/// recorded again unchanged, and end once those change.
+#[test]
+fn the_rules_of_a_comparison_stay_until_those_of_the_checkout_change() -> TestResult {
+    let checkouts = LinkedWorktree::of(&[("first", COMMITTED), ("second", COMMITTED_NEXT)])?;
+    let main = checkouts.whole_main()?;
+    let head = checked_out(&main)?;
+    let visible =
+        |path: &str| SourceVisibility::default().with_force_include(vec![path.to_owned()]);
+    let follow = |visibility: SourceVisibility| {
+        main.expect_first_comparison(
+            visibility,
+            TextFileInclusion::default(),
+            LanguageFileSelections::default(),
+        );
+    };
+    let compared = || {
+        main.expect_comparisons(CommitRules {
+            limits: main.workspace_limits(),
+            visibility: visible("src/excluded.rs"),
+            inclusion: TextFileInclusion::default(),
+            languages: LanguageFileSelections::default(),
+        });
+    };
+    follow(SourceVisibility::default());
+    compared();
+    follow(SourceVisibility::default());
+    main.prepare_commit(&|| false)?;
+    compared();
+    assert!(
+        main.holds_commit(&head),
+        "read under the rules compared last"
+    );
+
+    follow(visible("src/other.rs"));
+    assert!(main.owes_commit(&head));
+    main.prepare_commit(&|| false)?;
+    assert!(main.holds_commit(&head));
+    compared();
+    assert!(
+        main.owes_commit(&head),
+        "read under the rules of the checkout"
+    );
     Ok(())
 }
 

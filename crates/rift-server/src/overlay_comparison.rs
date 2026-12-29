@@ -2059,8 +2059,9 @@ fn answers(service: &ReadService, flow: (&str, &str)) -> TestResult<Answers> {
     let change = local_change(
         service.index().root(),
         &selection,
-        service,
+        service.into(),
         service.workspace_limits(),
+        &|| false,
     )?;
     let change = match serde_json::to_value(change)? {
         Value::Object(members) => members

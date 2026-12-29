@@ -1471,11 +1471,18 @@ pub(crate) struct IndexContents {
     raw_syntax: BTreeMap<ProjectPath, FrameworkFileFacts>,
     left_out: BTreeMap<ProjectPath, LeftOutFileState>,
     warnings: Vec<WorkspaceIndexWarning>,
-    /// Whether these contents are a part of the sources a preparation is still reading.
-    /// Their publication leaves the static pass to the one that holds every source.
+    /// Whether these contents are a part of the sources a preparation is still reading, or
+    /// files whose declarations alone are read. Their publication leaves the static pass out.
     partial: bool,
     /// The files of the tree that these contents hold none of.
     shared: SharedFiles,
+}
+
+/// Whether a scan resolves the static uses of the files it holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StaticUses {
+    Resolved,
+    LeftOut,
 }
 
 /// What a whole scan derives: the built contents, the framework context they were built
@@ -3765,6 +3772,33 @@ impl WorkspaceIndex {
         )
     }
 
+    /// Scans visible regular files for their declarations alone, with shared content and
+    /// syntax facts from `cache`. Every declaration has the address and the facts it has in an
+    /// index of the same files that resolves their uses; this one holds no use of any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] when the root, bounds, file contents, or cancellation prevents
+    /// the scan from completing.
+    pub fn build_declarations(
+        root: &Path,
+        limits: WorkspaceIndexLimits,
+        visibility: &SourceVisibility,
+        text_inclusion: &TextFileInclusion,
+        languages: &LanguageFileSelections,
+        (cache, cancelled): (&WorkspaceContentCache, &(dyn Fn() -> bool + Sync)),
+    ) -> Result<Self, RiftError> {
+        Self::built(
+            (root, SymbolNamespace::Local),
+            (limits, StaticUses::LeftOut),
+            visibility,
+            text_inclusion,
+            languages,
+            Some(cache),
+            cancelled,
+        )
+    }
+
     /// Scans captured sources under a fixed local owner.
     ///
     /// # Errors
@@ -3772,6 +3806,26 @@ impl WorkspaceIndex {
     pub fn build_with_owner(
         (root, owner): (&Path, SymbolNamespace),
         limits: WorkspaceIndexLimits,
+        visibility: &SourceVisibility,
+        text_inclusion: &TextFileInclusion,
+        languages: &LanguageFileSelections,
+        cache: Option<&WorkspaceContentCache>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Self, RiftError> {
+        Self::built(
+            (root, owner),
+            (limits, StaticUses::Resolved),
+            visibility,
+            text_inclusion,
+            languages,
+            cache,
+            cancelled,
+        )
+    }
+
+    fn built(
+        (root, owner): (&Path, SymbolNamespace),
+        (limits, uses): (WorkspaceIndexLimits, StaticUses),
         visibility: &SourceVisibility,
         text_inclusion: &TextFileInclusion,
         languages: &LanguageFileSelections,
@@ -3788,7 +3842,7 @@ impl WorkspaceIndex {
         )?);
         Self::scanned(
             (root, owner),
-            limits,
+            (limits, uses),
             visibility,
             language,
             text_inclusion,
@@ -3830,7 +3884,7 @@ impl WorkspaceIndex {
     ) -> Result<Self, RiftError> {
         let mut rescanned = Self::scanned(
             (self.root.clone(), self.owner.clone()),
-            self.limits,
+            (self.limits, StaticUses::Resolved),
             visibility,
             Arc::clone(&self.language),
             &self.text_inclusion,
@@ -3915,7 +3969,7 @@ impl WorkspaceIndex {
         }
         Self::scanned(
             (self.root.clone(), self.owner.clone()),
-            self.limits,
+            (self.limits, StaticUses::Resolved),
             visibility,
             Arc::clone(&self.language),
             &self.text_inclusion,
@@ -3946,7 +4000,7 @@ impl WorkspaceIndex {
     )]
     fn scanned(
         (root, owner): (PathBuf, SymbolNamespace),
-        limits: WorkspaceIndexLimits,
+        (limits, uses): (WorkspaceIndexLimits, StaticUses),
         visibility: &SourceVisibility,
         language: Arc<WorkspaceLanguagePolicy>,
         text_inclusion: &TextFileInclusion,
@@ -3995,7 +4049,7 @@ impl WorkspaceIndex {
         ) = Self::scan_contents(
             (&root, &owner),
             &classified,
-            limits,
+            (limits, uses),
             &language,
             (previous, reusable),
             (content_cache, &lineage, &read),
@@ -4015,6 +4069,7 @@ impl WorkspaceIndex {
             &documentation_selection(text_inclusion)?,
             checked_chunk_bytes_max(text_inclusion.chunk_bytes_max()),
             reusable_documentation(reusable),
+            cancelled,
         )?;
         let documentation_declarations = declarations.into_filed();
         let lexical_projection_changes = previous.map_or_else(Vec::new, |prior| {
@@ -4061,20 +4116,21 @@ impl WorkspaceIndex {
     fn scan_contents(
         (root, owner): (&Path, &SymbolNamespace),
         classified: &DiscoveredPaths,
-        limits: WorkspaceIndexLimits,
+        (limits, uses): (WorkspaceIndexLimits, StaticUses),
         language: &WorkspaceLanguagePolicy,
         (previous, reusable): (Option<&Self>, Option<&Self>),
         (content_cache, lineage, read): (&WorkspaceContentCache, &IndexLineage, &BuildRead),
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<ScannedContents, RiftError> {
         rift_tracing::traced!(component = "index", operation = "index.parse", {
-            let contents = IndexContents::held_scan(
+            let mut contents = IndexContents::held_scan(
                 root,
                 classified,
                 (limits, read),
                 (previous, content_cache),
                 cancelled,
             )?;
+            contents.set_partial(uses == StaticUses::LeftOut);
             let revision = lineage.next()?;
             contents
                 .build_with_frameworks(
@@ -4300,7 +4356,7 @@ impl WorkspaceIndex {
         );
         check_cancelled(cancelled)?;
         let (documentation, notebooks) =
-            self.rebuild_documentation(&files, &text_files, &declarations)?;
+            self.rebuild_documentation(&files, &text_files, &declarations, cancelled)?;
         let documentation_declarations = declarations.into_filed();
         check_cancelled(cancelled)?;
         let lexical_projection_changes = self.projection_changes(&files, &raw_syntax, &frameworks);
@@ -4534,6 +4590,7 @@ impl WorkspaceIndex {
         files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
         text: &BTreeMap<ProjectPath, Arc<TextSourceFile>>,
         declarations: &AcceptedDeclarations<'_>,
+        cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(Arc<DocumentationCollection>, NotebookFiles), RiftError> {
         use crate::documentation::WorkspaceDocumentationInputs;
         let selection = documentation_selection(&self.text_inclusion)?;
@@ -4574,6 +4631,7 @@ impl WorkspaceIndex {
             &selection,
             checked_chunk_bytes_max(self.text_inclusion.chunk_bytes_max()),
             Some((&self.documentation, self.notebooks.own())),
+            cancelled,
         )?;
         Ok((Arc::new(documentation), notebooks))
     }
@@ -4911,6 +4969,7 @@ impl WorkspaceIndex {
                 &selection,
                 chunk_bytes_max,
                 reusable_documentation(previous),
+                cancelled,
             )?,
             SnapshotDocumentation::LeftOut => crate::documentation::build(
                 &BTreeMap::new(),
@@ -4919,6 +4978,7 @@ impl WorkspaceIndex {
                 &selection,
                 chunk_bytes_max,
                 None,
+                cancelled,
             )?,
         };
         let documentation_declarations = declarations.into_filed();
@@ -8458,7 +8518,7 @@ fn served_class(
     Ok(class.filter(|_| is_served(root, path)))
 }
 
-fn check_cancelled(cancelled: &(dyn Fn() -> bool + Sync)) -> Result<(), RiftError> {
+pub(crate) fn check_cancelled(cancelled: &(dyn Fn() -> bool + Sync)) -> Result<(), RiftError> {
     if cancelled() {
         errors::index::workspace_cancelled().fail()
     } else {

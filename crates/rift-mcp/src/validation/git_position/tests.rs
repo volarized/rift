@@ -11,6 +11,7 @@ use futures_util::FutureExt as _;
 use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
 use notify::{Event, EventKind};
 use rift_core::ProjectPath;
+use rift_error::errors;
 use rift_history::fixture::{commit_all, git, init};
 use rift_index::{ChangeSet, WorkspaceIndexLimits};
 
@@ -19,10 +20,11 @@ use super::super::tests::{
     stable_candidate, with_read_context,
 };
 use super::super::{
-    CaptureWorkspace, CapturedRebuild, IndexSupervisorContext, IndexValidation, PublishedWorkspace,
-    RebuildOutcome, RebuildRequest, WatchRoots, WorkspaceCandidate, build_workspace_candidate,
-    capture_rebuild_with, prepare_commit_behind, prepare_initial_workspace, rebuild_workspace,
-    report_watch_outcome, run_index_supervisor_with, unwatched, workspace_capture,
+    CaptureWorkspace, CapturedRebuild, EndedPreparation, IndexSupervisorContext, IndexValidation,
+    PublishedWorkspace, RebuildOutcome, RebuildRequest, WatchRoots, WorkspaceCandidate,
+    build_workspace_candidate, capture_rebuild_with, prepare_commit_behind,
+    prepare_initial_workspace, rebuild_workspace, report_watch_outcome, run_index_supervisor_with,
+    unwatched, whole_index_beneath, workspace_capture,
 };
 use super::{compare_commits, head_commit};
 
@@ -794,6 +796,12 @@ async fn the_supervisor_prepares_head_for_the_next_comparison() -> TestResult {
     })
     .await?;
     let reads = Arc::clone(&published.read().await.current.reads);
+    // The start prepares `HEAD` too, and is to read it before the first commit moves it.
+    let start = head(&root)?;
+    until("the commit of the start is prepared", async || {
+        reads.holds_commit(&start)
+    })
+    .await?;
     compare_with_head(&root, &reads)?;
 
     // `other.rs` stays edited, so each preparation has a file to read.
@@ -880,5 +888,42 @@ async fn a_commit_prepared_before_its_event_asks_for_no_turn() -> TestResult {
         !context.validation.locked_git().owed,
         "no turn is asked for"
     );
+    Ok(())
+}
+
+/// The turn for a commit is refused while another commit is prepared. That preparation asks
+/// for the turn again when it ends, also when it failed.
+#[tokio::test]
+async fn a_preparation_that_ends_asks_for_the_commit_made_meanwhile() -> TestResult {
+    let directory = pinned_workspace()?;
+    let root = fs::canonicalize(directory.path())?;
+    init(&root);
+    fs::write(root.join("lib.rs"), "pub fn before() {}\n")?;
+    commit_all(&root, "add the source");
+    fs::write(root.join("lib.rs"), "pub fn after() {}\n")?;
+    let (context, _invalidations) = initial_preparation_context(&root)?;
+    prepare_initial_workspace(&context).await?;
+    let current = current(&context).await;
+    compare_with_head(&root, &current.reads)?;
+    let first = head(&root)?;
+    git(&root, &["commit", "-q", "--allow-empty", "-m", "second"]);
+    for failed in [false, true] {
+        context.validation.observe_git_control()?;
+        compare_commits(&context).await?;
+        assert_eq!(context.validation.compared_commit(), Some(head(&root)?));
+        let ended = EndedPreparation {
+            reads: Arc::clone(&current.reads),
+            commit: first.clone(),
+            compared: Some(first.clone()),
+            validation: Arc::downgrade(&context.validation),
+            found: whole_index_beneath(&current),
+        };
+        ended.settle(if failed {
+            errors::server::read_cancelled().fail()
+        } else {
+            Ok(())
+        });
+        assert!(context.validation.locked_git().owed, "failed: {failed}");
+    }
     Ok(())
 }

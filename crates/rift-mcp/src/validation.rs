@@ -136,9 +136,14 @@ impl PendingWork {
         !self.whole_workspace && !self.paths.is_empty()
     }
 
-    /// Whether files are named, with or beside the whole workspace.
-    fn names_files(&self) -> bool {
-        self.names_files_alone() || !self.files.is_empty()
+    /// The first `limit` files named, with or beside the whole workspace.
+    fn named_files(&self, limit: usize) -> Vec<ProjectPath> {
+        let files = if self.names_files_alone() {
+            &self.paths
+        } else {
+            &self.files
+        };
+        files.iter().take(limit).cloned().collect()
     }
 
     /// Takes the files named beside the whole work, which stays owed.
@@ -1123,6 +1128,18 @@ impl ReadAsks {
     }
 }
 
+/// How long reads wait for the files a Git command writes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum GitWrites {
+    /// The index holds no part of a checkout, so no read waits.
+    #[default]
+    Over,
+    /// Reads wait until this time, also when the rebuild of the files takes longer.
+    Until(Instant),
+    /// Reads wait until the supervisor finds the command at its end.
+    Checkout,
+}
+
 /// Filesystem observation and supervisor ownership shared with handlers.
 #[derive(Debug)]
 pub(crate) struct IndexValidation {
@@ -1137,6 +1154,11 @@ pub(crate) struct IndexValidation {
     /// or at publication, or the observed epoch a publication landed behind. A publication at or
     /// beyond this epoch makes the recorded movement obsolete.
     superseded_epoch: AtomicU64,
+    /// Whether a question about this worktree arrived, once one did.
+    questioned: AtomicBool,
+    /// How long reads wait for the files a Git command writes while it holds its index lock;
+    /// see [`Self::git_ended`].
+    git_writes: SyncMutex<GitWrites>,
     /// The pending rebuild a read already waited out before it answered stale.
     stale_fallback: SyncMutex<Option<StaleFallback>>,
     read_asks: SyncMutex<ReadAsks>,
@@ -1419,6 +1441,14 @@ impl ConfigurationState {
             .map(|limits| limits.with_large_files(large_files))
     }
 
+    /// Whether a comparison with a commit is answered: `rift.toml` is valid and
+    /// `[providers.history]` enabled.
+    fn compares_commits(&self) -> bool {
+        self.accepted
+            .as_ref()
+            .is_ok_and(|configuration| configuration.providers.history.enabled)
+    }
+
     /// The `[source]` policy from the last acceptance, or the default policy
     /// while `rift.toml` is invalid.
     pub(crate) fn source_visibility(&self) -> SourceVisibility {
@@ -1610,6 +1640,8 @@ impl IndexValidation {
                 changed: Arc::new(Notify::new()),
                 read_capture: Notify::new(),
                 superseded_epoch: AtomicU64::new(0),
+                questioned: AtomicBool::new(false),
+                git_writes: SyncMutex::default(),
                 stale_fallback: SyncMutex::new(None),
                 read_asks: SyncMutex::default(),
                 publication_lane: SyncMutex::new(PendingWork::default()),
@@ -1989,6 +2021,81 @@ impl IndexValidation {
             previous: None,
             cancellation: self.cancellation.clone(),
             observation: Some(Arc::downgrade(self)),
+        }
+    }
+
+    /// Notes a question about this worktree. The first one wakes the supervisor, which then
+    /// prepares the commit of the worktree for the first comparison.
+    pub(crate) fn note_question(&self) {
+        if !self.questioned.swap(true, Ordering::AcqRel) {
+            // A supervisor that stopped prepares nothing.
+            let _ = self.observe_git_control();
+        }
+    }
+
+    /// Whether somebody asked about this worktree since it is served.
+    fn is_questioned(&self) -> bool {
+        self.questioned.load(Ordering::Acquire)
+    }
+
+    /// Records how long reads wait for the files a Git command writes.
+    pub(crate) fn note_git_writes(&self, writes: GitWrites) {
+        let mut held = self.locked_git_writes();
+        let earlier = std::mem::replace(&mut *held, writes);
+        drop(held);
+        if earlier != writes && earlier != GitWrites::Over {
+            self.changed.notify_waiters();
+        }
+    }
+
+    fn locked_git_writes(&self) -> std::sync::MutexGuard<'_, GitWrites> {
+        self.git_writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// What reads wait for now, and none when they do not wait.
+    pub(crate) fn git_writes(&self) -> Option<GitWrites> {
+        let writes = *self.locked_git_writes();
+        let is_held = match writes {
+            GitWrites::Over => false,
+            GitWrites::Until(end) => Instant::now() < end,
+            GitWrites::Checkout => true,
+        };
+        (is_held && self.supervisor_running.load(Ordering::Acquire)).then_some(writes)
+    }
+
+    /// Waits until the index holds no part of what a running Git command writes, and answers
+    /// whether it waited. The supervisor ends the wait when the lock is gone or filled, or when
+    /// no more files of a checkout come under it. A wait for files that need not be of a
+    /// checkout ends at its time, whatever the supervisor does then.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping this future ends the wait; it changes no state.
+    pub(crate) async fn git_ended(&self) -> bool {
+        let mut waited = false;
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let Some(writes) = self.git_writes() else {
+                return waited;
+            };
+            if !waited {
+                rift_tracing::debug!(
+                    component = "index",
+                    operation = "index.lock",
+                    "a read waits for the files a Git command writes"
+                );
+            }
+            waited = true;
+            if let GitWrites::Until(end) = writes {
+                // The next look tells which of the two ended the wait.
+                let _ = tokio::time::timeout_at(end, changed).await;
+            } else {
+                changed.await;
+            }
         }
     }
 
@@ -7328,71 +7435,134 @@ async fn hand_to_population(context: &IndexSupervisorContext, outcome: RebuildOu
     }
 }
 
-/// Reads the commit `HEAD` names over the index in memory behind the publication, for the next
-/// comparison with it, once a comparison read a commit of this checkout. That is owed after
-/// `HEAD` moved and after the checkout took a new base, and asks no Git command otherwise.
-///
-/// The work gives way to builds and reads until a comparison waits for it, and ends once the
-/// checkout lies over another base. It runs on as many threads as the read lane has, so that
-/// comparison waits no longer than its own build would take. Answers its task, or none where
-/// nothing is owed or a preparation is under way: that one asks again for a commit made
-/// meanwhile.
+/// Prepares the commit `HEAD` names for the next comparison with it, after `HEAD` moved and
+/// after the checkout took a new base. It asks no Git command: `HEAD` is the commit compared
+/// last. See [`CommitPreparer::begin`].
 pub(crate) async fn prepare_commit_behind(
     context: &IndexSupervisorContext,
 ) -> Option<JoinHandle<()>> {
-    let (current, _) = read_published(&context.published).await.snapshot();
     let commit = context.validation.compared_commit()?;
-    if current.preparation.is_some() {
-        return None;
-    }
-    let preparation = current.reads.begin_preparation(&commit)?;
-    let threads = context.lanes.read.rayon_pool.current_num_threads();
-    let cancellation = context.validation.cancellation.clone();
-    let validation = Arc::downgrade(&context.validation);
-    let found = whole_index_beneath(&current);
-    let work = crate::peers::Yielding {
-        gate: context.lanes.gate.clone(),
-        reads: ReadsWait::new(READS_WAIT_MAX),
-        cancellation: cancellation.clone(),
-        validation: std::sync::Weak::clone(&validation),
-        found: Arc::clone(&found),
+    let preparer = CommitPreparer {
+        root: &context.root,
+        published: &context.published,
+        validation: &context.validation,
+        lanes: &context.lanes,
+        peers: context.peers.as_ref(),
     };
-    let reads = Arc::clone(&current.reads);
-    let awaited = Arc::clone(&reads);
-    let prepared_reads = Arc::clone(&reads);
-    Some(tokio::spawn(async move {
-        let prepared = work
-            .run_awaited(
-                threads,
-                move || awaited.is_comparison_waiting(),
-                move |gives_way| reads.prepare_commit(gives_way),
-            )
-            .await;
-        drop(preparation);
-        match prepared {
-            Ok(()) => {
-                // `HEAD` can have moved meanwhile: the supervisor's next turn prepares it. The
-                // same commit is not asked for again, for its preparation found another `HEAD`.
-                if let Some(validation) = validation.upgrade()
-                    && let Some(newest) = validation.compared_commit()
-                    && newest != commit
-                    && prepared_reads.owes_commit(&newest)
-                {
-                    let _ = validation.observe_git_control();
-                }
+    preparer.begin(&commit).await
+}
+
+/// The parts of a served checkout that the preparation of its commit works on.
+pub(crate) struct CommitPreparer<'checkout> {
+    pub(crate) root: &'checkout Path,
+    pub(crate) published: &'checkout Arc<RwLock<IndexState>>,
+    pub(crate) validation: &'checkout Arc<IndexValidation>,
+    pub(crate) lanes: &'checkout WorkerLanes,
+    pub(crate) peers: Option<&'checkout crate::peers::PeerIndexes>,
+}
+
+impl CommitPreparer<'_> {
+    /// Reads `commit`, the one `HEAD` names, over the index in memory behind the publication:
+    /// in the main checkout from its first publication on, and in a linked worktree from its
+    /// first question on.
+    ///
+    /// The work gives way to builds and reads until a comparison waits for it, also for the
+    /// build of a save it compares the commit with, and ends once the checkout lies over
+    /// another base. It runs on as many threads as the read lane has, so that comparison waits
+    /// no longer than its own build would take. Answers its task, or none where nothing is owed
+    /// or a preparation is under way: that one asks again for a commit made meanwhile.
+    pub(crate) async fn begin(&self, commit: &str) -> Option<JoinHandle<()>> {
+        let (current, _) = read_published(self.published).await.snapshot();
+        if current.preparation.is_some() {
+            return None;
+        }
+        let is_main = self.peers.is_none_or(|peers| peers.is_main(self.root));
+        let is_expected = is_main || self.validation.is_questioned();
+        if is_expected && current.configuration.compares_commits() {
+            current.reads.expect_first_comparison(
+                current.configuration.source_visibility(),
+                current.configuration.text_inclusion(),
+                current.configuration.language_file_selections(),
+            );
+        }
+        let taken = current.reads.begin_preparation(commit)?;
+        let threads = self.lanes.read.rayon_pool.current_num_threads();
+        let validation = Arc::downgrade(self.validation);
+        let found = whole_index_beneath(&current);
+        let work = crate::peers::Yielding {
+            gate: self.lanes.gate.clone(),
+            reads: ReadsWait::new(READS_WAIT_MAX),
+            cancellation: self.validation.cancellation.clone(),
+            validation: Weak::clone(&validation),
+            found: Arc::clone(&found),
+        };
+        let ended = EndedPreparation {
+            reads: Arc::clone(&current.reads),
+            commit: commit.to_owned(),
+            compared: self.validation.compared_commit(),
+            validation,
+            found,
+        };
+        Some(tokio::spawn(async move {
+            let reads = Arc::clone(&ended.reads);
+            let awaited = Arc::clone(&reads);
+            let prepared = work
+                .run_awaited(
+                    threads,
+                    move || awaited.is_comparison_waiting(),
+                    move |gives_way| reads.prepare_commit(gives_way),
+                )
+                .await;
+            drop(taken);
+            ended.settle(prepared);
+        }))
+    }
+}
+
+/// What the end of a preparation is judged by.
+struct EndedPreparation {
+    reads: Arc<ReadService>,
+    /// The commit that was owed.
+    commit: String,
+    /// The commit compared last when the preparation began.
+    compared: Option<String>,
+    validation: Weak<IndexValidation>,
+    /// The whole index it was read over.
+    found: Arc<rift_index::WorkspaceIndex>,
+}
+
+impl EndedPreparation {
+    /// Asks for the commit `HEAD` moved to meanwhile, and records a failure.
+    fn settle(&self, prepared: Result<(), RiftError>) {
+        let Some(validation) = self.validation.upgrade() else {
+            return;
+        };
+        if let Err(error) = prepared {
+            if validation.cancellation.is_cancelled()
+                || !crate::peers::lies_over(&self.validation, &self.found)
+            {
+                return;
             }
-            Err(_)
-                if cancellation.is_cancelled() || !crate::peers::lies_over(&validation, &found) => {
-            }
-            // The next publication asks again; a comparison before it reads the commit itself.
-            Err(error) => rift_tracing::warn!(
+            self.reads.note_failed_preparation(&self.commit);
+            rift_tracing::warn!(
                 component = "index",
                 operation = "index.prepare_commit",
                 error = %error,
                 "the commit HEAD names could not be prepared for the next comparison"
-            ),
+            );
         }
-    }))
+        // The supervisor's next turn prepares it. The same commit is not asked for again, for
+        // its preparation found another `HEAD` or failed.
+        let newest = validation.compared_commit();
+        if newest != self.compared
+            && let Some(newest) = newest
+            && newest != self.commit
+            && self.reads.owes_commit(&newest)
+        {
+            // A supervisor that stopped prepares nothing.
+            let _ = validation.observe_git_control();
+        }
+    }
 }
 
 /// The supervisor's work: background preparation, the initial publication, then one
@@ -7408,6 +7578,7 @@ async fn supervise(
         return;
     };
     prepare_supervised(&context).await;
+    drop(prepare_commit_behind(&context).await);
     // A closed receiver means the watcher task ended, which needs no start.
     let _ = prepared.send(());
     // Whether the last turn rebuilt named files while Git held its index lock. What waits for
@@ -7427,6 +7598,7 @@ async fn supervise(
         let trigger = if std::mem::take(&mut lock_held) {
             background.trigger_now()
         } else {
+            validation.note_git_writes(GitWrites::Over);
             let next = tokio::select! {
                 biased;
                 next = background.next(&mut invalidations, &validation.cancellation) => next,
@@ -7447,7 +7619,11 @@ async fn supervise(
             return;
         }
         validation.report_watch_failures();
-        let named = || validation.locked_pending().names_files();
+        let named = || {
+            validation
+                .locked_pending()
+                .named_files(background::CHECKOUT_FILES_MAX)
+        };
         match version_control.wait_or_named(&context, named).await {
             Ok(background::LockWait::Passed) => {}
             Ok(background::LockWait::Named) => lock_held = true,
@@ -7466,8 +7642,9 @@ async fn supervise(
         if !lock_held && compare_commits_owed(&context).await {
             return;
         }
+        // Before the rebuild: a comparison right after a commit and a save waits for both.
+        drop(prepare_commit_behind(&context).await);
         if owes_no_rebuild(&context).await {
-            drop(prepare_commit_behind(&context).await);
             continue;
         }
         let request = if lock_held {
@@ -9045,7 +9222,8 @@ pub(crate) mod tests {
     ) -> TestResult {
         let selection =
             serde_json::from_value(serde_json::json!({"from": {"revision": "HEAD"}, "to": {}}))?;
-        let answer = rift_server::local_change(root, &selection, reads, reads.workspace_limits())?;
+        let limits = reads.workspace_limits();
+        let answer = rift_server::local_change(root, &selection, reads.into(), limits, &|| false)?;
         assert!(!answer.changes.is_empty(), "the files differ from HEAD");
         Ok(())
     }

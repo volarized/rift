@@ -509,9 +509,33 @@ observation of the whole workspace, the supervisor waits for `index.lock` to dis
 `[server] version_control_timeout`. A rebuild of named files does not wait: it reads them as they
 are on the disk, takes every file named so far, and leaves the comparison owed until the lock is
 gone. An observation of the whole workspace, such as a new directory, stays owed the same way
-while the files named beside it are published. The first observed lock fixes the deadline, so repeated events
-cannot renew the wait. An expired lock is named in the log and passed until its absence is observed.
-Shutdown cancels the wait.
+while the files named beside it are published. The timeout starts when the lock is first seen, and
+again when Git writes files of the checkout under it. A lock under which Git wrote no file for that
+long is taken for one left by a command that died: a warning names it once as left over, and it no
+longer counts until another lock file, known by its stat record, takes its place. Shutdown cancels
+the wait.
+
+A publication made under the lock can hold a part of what the Git command writes, so reads wait, and
+are refused when their time ends before the command does. The size of the lock file and the files
+named in one batch tell the cases apart:
+
+- Git keeps `index.lock` empty while it writes files, and writes the new index into it after the last
+  one. This was checked with Git 2.54 for `switch`, `reset --hard`, `merge`, `rebase`, `stash`,
+  `restore`, `apply --index`, `am`, sparse checkouts and linked worktrees, with and without a split
+  index and `index.threads`. No read waits under a lock that is not empty, as it is during the
+  `pre-commit` hook of `git commit --all`.
+- Two or more files written since an empty lock was made are a checkout: reads wait until the lock is
+  gone or filled, or until no such batch came for `version_control_timeout`.
+- Any other file is a save. Under one lock, saves hold reads for at most 1s in total and do not start
+  the timeout again. This time ends by the clock, also when the rebuild of the file takes longer.
+- Under a lock that no longer counts, a checkout holds reads until none of its batches came for 1s.
+  Files that are saved together look the same there, so a rebuild that takes longer holds reads for
+  no more than `version_control_timeout` after such a batch.
+
+A lock file does not say whether its process lives. When a Git command pauses in the middle of a
+checkout for longer than `version_control_timeout`, or writes its files one by one with long pauses,
+as a slow `smudge` filter does, an answer can hold files of both states. The next files Git writes
+are indexed as they come, so the answers are right again once the command ends.
 
 Until the first complete publication, the budget starts again whenever it runs out and Git wrote
 files since the last look, so a worktree is not indexed while `git worktree add` still writes it.

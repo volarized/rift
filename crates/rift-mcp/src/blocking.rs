@@ -336,6 +336,27 @@ impl<Kind: LaneKind> Lane<Kind> {
             .await
     }
 
+    /// As [`Self::run_while_awaited`], for work that ends at `end` too, the deadline of its
+    /// request: `work` is told through its token, and the caller is refused.
+    pub(crate) async fn run_until<Output>(
+        &self,
+        end: tokio::time::Instant,
+        operation: &'static str,
+        work: impl FnOnce(&CancellationToken) -> Result<Output, RiftError> + Send + 'static,
+    ) -> Result<Output, RiftError>
+    where
+        Output: Send + 'static,
+    {
+        tokio::time::timeout_at(end, self.run_while_awaited(operation, work))
+            .await
+            .unwrap_or_else(|_elapsed| {
+                errors::server::read_unavailable()
+                    .operation(operation)
+                    .detail("it ran past `[server] readiness_timeout`")
+                    .fail()
+            })
+    }
+
     /// As [`Self::run_while_awaited`], with `prepare` ahead of `work`: it fills the values
     /// `work` shares with other callers, and can take long the first time.
     ///
@@ -969,6 +990,36 @@ mod tests {
         let gate = lanes.gate.clone();
         let answering = lanes.read.run("short step", move || Ok(gate.reads_run()));
         assert!(answering.await?);
+        Ok(())
+    }
+
+    /// Work that runs past the deadline of its request is refused then, and told to end.
+    #[tokio::test]
+    async fn work_ends_with_the_time_of_its_request() -> TestResult {
+        let lanes = WorkerLanes::isolated(1, 60_000);
+        let (told, was_told) = std::sync::mpsc::channel();
+        let end = tokio::time::Instant::now() + Duration::from_millis(20);
+        let work = lanes
+            .read
+            .run_until(end, "long comparison", move |awaited| {
+                let begun = std::time::Instant::now();
+                while !awaited.is_cancelled() && begun.elapsed() < STEP_MAX {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                told.send(awaited.is_cancelled()).map_err(|error| {
+                    errors::server::read_task()
+                        .operation("long comparison")
+                        .detail(error.to_string())
+                        .error()
+                })
+            });
+        let refusal = work.await.expect_err("the work outlasts its time");
+        assert_eq!(refusal.slug(), errors::server::read_unavailable::SLUG);
+        assert!(
+            refusal.to_string().contains("readiness_timeout"),
+            "{refusal}"
+        );
+        assert!(was_told.recv_timeout(STEP_MAX)?, "the worker is free again");
         Ok(())
     }
 

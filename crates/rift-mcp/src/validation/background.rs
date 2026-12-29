@@ -22,13 +22,23 @@ use tokio_util::sync::CancellationToken;
 
 use crate::collection_gate::CollectionGate;
 
-use super::checkout::{CheckoutLook, is_written};
-use super::{INDEX_DEBOUNCE, IndexSupervisorContext, PublishedWorkspace, configuration_file_state};
+use super::checkout::{CheckoutLook, written_sight};
+use super::{
+    GitWrites, INDEX_DEBOUNCE, IndexSupervisorContext, PublishedWorkspace, configuration_file_state,
+};
 
 /// How long one check pauses for rebuilds of edited working trees and for requests that
 /// compare a tree, over all its pauses. Past it the check runs beside them, so a change no
 /// event named is found under edits and reads that never stop.
 const CHECK_PAUSE_MAX: Duration = Duration::from_secs(10);
+
+/// How long saved files keep reads waiting under one Git index lock, all of them together,
+/// when they do not look like a checkout Git writes. Under a lock that no longer counts it is
+/// how long such a checkout pauses at most.
+const READS_HELD_MAX: Duration = Duration::from_secs(1);
+
+/// Most named files one look reads to tell a checkout Git writes from a saved file.
+pub(super) const CHECKOUT_FILES_MAX: usize = 64;
 
 /// The reason the supervisor next checks its pending work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -588,8 +598,28 @@ pub(super) enum LockWait {
     Cancelled,
 }
 
-/// One lock's first observed appearance determines its entire wait budget.
-/// An expired lock stays expired until its absence is observed.
+/// What one look at the Git index lock found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LockSight {
+    Absent,
+    /// Git holds the checkout, by the lock file with this stat record. `None` while a new
+    /// worktree is held by another file.
+    Held(Option<rift_core::FileStat>),
+}
+
+/// The wait budget of one lock starts when the lock is first seen, and again whenever Git wrote
+/// files of the checkout under it: a budget that ends found a quiet checkout. An expired lock
+/// is taken for the one a Git command that died left, and no longer counts. Another lock file,
+/// known by its stat record, has a budget of its own.
+///
+/// Files are the ones of a checkout Git writes when two or more were written since the lock
+/// was made. Git keeps the lock empty until the last of them is written, and then writes the
+/// new index into it. While such files come the index can hold a part of them, so reads wait
+/// for the end of the budget or of the lock. Under an expired lock they wait until none came
+/// for [`READS_HELD_MAX`], and for a rebuild that takes longer no more than the timeout: files
+/// saved together look the same. A single saved file holds reads for [`READS_HELD_MAX`] by the
+/// clock, over all saves under one lock, and renews no budget. Under a lock that is not empty
+/// no read waits.
 ///
 /// Before the first complete publication the budget starts again as long as Git writes files
 /// of the checkout: a first build over half a checkout answers for half of its files. A lock
@@ -598,9 +628,17 @@ pub(super) struct VersionControlHold {
     lock: Option<PathBuf>,
     timeout: Duration,
     deadline: Option<Instant>,
+    /// The lock file the deadline belongs to.
+    seen: Option<rift_core::FileStat>,
     /// What the last look at the checkout found, before the first complete publication.
     look: Option<CheckoutLook>,
-    expiration_reported: bool,
+    /// Whether the budget of this lock was spent.
+    expired: bool,
+    /// When the files written under this lock no longer keep reads waiting, and what holds
+    /// the reads until then.
+    held: Option<(Instant, GitWrites)>,
+    /// Until when they wait for files that do not look like a checkout, from the first on.
+    saves_until: Option<Instant>,
 }
 
 impl VersionControlHold {
@@ -609,8 +647,11 @@ impl VersionControlHold {
             lock,
             timeout: Duration::from_millis(configuration.version_control_timeout.milliseconds()),
             deadline: None,
+            seen: None,
             look: None,
-            expiration_reported: false,
+            expired: false,
+            held: None,
+            saves_until: None,
         }
     }
 
@@ -619,10 +660,19 @@ impl VersionControlHold {
         self.timeout = Duration::from_millis(configuration.version_control_timeout.milliseconds());
     }
 
-    fn decision(&mut self, present: bool, now: Instant) -> HoldDecision {
-        if !present {
+    fn decision(&mut self, sight: LockSight, now: Instant) -> HoldDecision {
+        let stat = match sight {
+            LockSight::Absent => None,
+            LockSight::Held(stat) => stat,
+        };
+        if sight == LockSight::Absent || stat != self.seen {
             self.deadline = None;
-            self.expiration_reported = false;
+            self.expired = false;
+            self.held = None;
+            self.saves_until = None;
+        }
+        self.seen = stat;
+        if sight == LockSight::Absent {
             return HoldDecision::Proceed;
         }
         let deadline = *self.deadline.get_or_insert(now + self.timeout);
@@ -631,6 +681,87 @@ impl VersionControlHold {
         } else {
             HoldDecision::WaitUntil(deadline)
         }
+    }
+
+    /// Takes in files named under the lock, where `is_checkout` tells whether Git writes them.
+    /// Answers whether they are rebuilt alone, while the rest of the turn waits for the lock.
+    fn note_files(&mut self, is_checkout: bool, now: Instant) -> bool {
+        if is_checkout {
+            let budget = now + self.timeout;
+            let (end, writes) = if self.expired {
+                let quiet = now + READS_HELD_MAX;
+                (budget.min(quiet), GitWrites::Until(budget))
+            } else {
+                (budget, GitWrites::Checkout)
+            };
+            self.deadline = Some(end);
+            self.held = Some((end, writes));
+            return true;
+        }
+        let Some(deadline) = self.deadline.filter(|deadline| now < *deadline) else {
+            return false;
+        };
+        let is_free = self.git_writes(now) == GitWrites::Over;
+        if is_free && !self.expired && self.empty_lock().is_some() {
+            let end = *self.saves_until.get_or_insert(now + READS_HELD_MAX);
+            let end = end.min(deadline);
+            self.held = Some((end, GitWrites::Until(end)));
+        }
+        true
+    }
+
+    /// The lock seen last while Git can still write files under it.
+    fn empty_lock(&self) -> Option<rift_core::FileStat> {
+        self.seen.filter(|lock| lock.length == 0)
+    }
+
+    /// How long reads wait, as the files named so far tell.
+    fn git_writes(&self, now: Instant) -> GitWrites {
+        self.held
+            .filter(|(end, _)| now < *end)
+            .map_or(GitWrites::Over, |(_, writes)| writes)
+    }
+
+    /// Takes in the `files` named under the lock, notes whether reads wait, and answers whether
+    /// these files are rebuilt alone.
+    async fn are_rebuilt_alone(
+        &mut self,
+        context: &IndexSupervisorContext,
+        files: Vec<ProjectPath>,
+    ) -> Result<bool, RiftError> {
+        let mut are_alone = false;
+        if !files.is_empty() {
+            let is_checkout = self.is_checkout(context, files).await?;
+            are_alone = self.note_files(is_checkout, Instant::now());
+        }
+        let writes = self.git_writes(Instant::now());
+        context.validation.note_git_writes(writes);
+        Ok(are_alone)
+    }
+
+    /// Whether Git writes a checkout, as far as the named `files` tell.
+    async fn is_checkout(
+        &self,
+        context: &IndexSupervisorContext,
+        files: Vec<ProjectPath>,
+    ) -> Result<bool, RiftError> {
+        let Some(lock) = self.empty_lock() else {
+            return Ok(false);
+        };
+        let root = context.root.clone();
+        let (current, _) = super::read_published(&context.published).await.snapshot();
+        context
+            .lanes
+            .collection
+            .run_with_cancellation(
+                "Git checkout files",
+                context.validation.cancellation.clone(),
+                move |_| {
+                    let is_indexed = |path: &ProjectPath| current.file_record(path).is_some();
+                    Ok(are_of_a_checkout((&root, &lock), &files, is_indexed))
+                },
+            )
+            .await
     }
 
     /// `decision` before the first complete publication, or a new budget: from the first look,
@@ -685,20 +816,20 @@ impl VersionControlHold {
         &mut self,
         context: &IndexSupervisorContext,
     ) -> Result<bool, RiftError> {
-        let end = self.wait_or_named(context, || false).await?;
+        let end = self.wait_or_named(context, Vec::new).await?;
         Ok(end != LockWait::Cancelled)
     }
 
-    /// Waits as [`Self::wait`] does, and ends the wait at once while `named` answers `true`.
+    /// Waits as [`Self::wait`] does, and ends the wait at once while `named` answers files.
     ///
     /// A file is on the disk as its event names it, whatever Git still holds, so its rebuild
-    /// needs no wait. The lock keeps the deadline of its first sighting over every such
-    /// turn, so edits that follow one another delay the comparison no further than it. Before
-    /// the first complete publication no file is rebuilt alone, so `named` ends no wait.
+    /// needs no wait. Whether reads wait is noted before this returns, so before the rebuild
+    /// publishes what a Git command wrote so far. Before the first complete publication no file
+    /// is rebuilt alone, so `named` ends no wait.
     pub(super) async fn wait_or_named(
         &mut self,
         context: &IndexSupervisorContext,
-        named: impl Fn() -> bool + Send,
+        named: impl Fn() -> Vec<ProjectPath> + Send,
     ) -> Result<LockWait, RiftError> {
         let Some(lock) = self.lock.clone() else {
             return Ok(LockWait::Passed);
@@ -709,36 +840,24 @@ impl VersionControlHold {
         // A deadline left by an earlier wait is that lock's sighting, still unresolved.
         let mut sighted = self.deadline.map(|_| Instant::now());
         loop {
-            let wait_deadline = self.deadline.filter(|deadline| *deadline > Instant::now());
-            let present = lock_held(context, lock.clone(), first);
-            let present = tokio::select! {
-                biased;
-                () = context.validation.cancellation.cancelled() => {
-                    report_wait(&lock, sighted, "cancelled");
-                    return Ok(LockWait::Cancelled);
-                },
-                () = async {
-                    if let Some(deadline) = wait_deadline {
-                        tokio::time::sleep_until(deadline).await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {
-                    if !first {
-                        self.report_expiration(&lock);
-                        report_wait(&lock, sighted, "timeout");
-                        return Ok(LockWait::Passed);
-                    }
-                    true
-                },
-                result = present => result?,
+            let Some(sight) = self.sight(context, &lock, first).await? else {
+                report_wait(&lock, sighted, "cancelled");
+                return Ok(LockWait::Cancelled);
             };
-            if present && sighted.is_none() {
+            if sight != LockSight::Absent && sighted.is_none() {
                 sighted = Some(Instant::now());
             }
-            let mut decision = self.decision(present, Instant::now());
+            let mut decision = self.decision(sight, Instant::now());
             if first {
                 decision = self.while_written(context, decision).await?;
+            }
+            let files = match decision {
+                HoldDecision::Proceed => Vec::new(),
+                HoldDecision::WaitUntil(_) | HoldDecision::Expired => named(),
+            };
+            let files = if first { Vec::new() } else { files };
+            if self.are_rebuilt_alone(context, files).await? {
+                return Ok(LockWait::Named);
             }
             match decision {
                 HoldDecision::Proceed => {
@@ -746,52 +865,105 @@ impl VersionControlHold {
                     return Ok(LockWait::Passed);
                 }
                 HoldDecision::Expired => {
-                    self.report_expiration(&lock);
+                    self.expire(&lock);
                     report_wait(&lock, sighted, "timeout");
                     return Ok(LockWait::Passed);
                 }
-                HoldDecision::WaitUntil(_) if named() && !first => return Ok(LockWait::Named),
                 HoldDecision::WaitUntil(deadline) => {
-                    tokio::select! {
-                        biased;
-                        () = context.validation.cancellation.cancelled() => {
-                            report_wait(&lock, sighted, "cancelled");
-                            return Ok(LockWait::Cancelled);
-                        },
-                        () = tokio::time::sleep_until(deadline.min(Instant::now() + INDEX_DEBOUNCE)) => {},
+                    if !self.pause(context, deadline).await {
+                        report_wait(&lock, sighted, "cancelled");
+                        return Ok(LockWait::Cancelled);
                     }
                 }
             }
         }
     }
 
-    fn report_expiration(&mut self, lock: &std::path::Path) {
-        if !self.expiration_reported {
-            rift_tracing::warn!(component = "index", operation = "index.lock", path = %lock.display(), "Git index lock wait expired");
-            self.expiration_reported = true;
+    /// What one look finds at `lock`, and none once the wait is cancelled. A look that takes
+    /// longer than the budget of the lock finds it held.
+    async fn sight(
+        &self,
+        context: &IndexSupervisorContext,
+        lock: &Path,
+        first: bool,
+    ) -> Result<Option<LockSight>, RiftError> {
+        let budget = self.deadline.filter(|deadline| *deadline > Instant::now());
+        let spent = async {
+            match budget {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            () = context.validation.cancellation.cancelled() => Ok(None),
+            () = spent => Ok(Some(LockSight::Held(self.seen))),
+            sight = lock_sight(context, lock.to_path_buf(), first) => sight.map(Some),
+        }
+    }
+
+    /// Pauses before the next look at the lock: until `deadline` or the end of the time reads
+    /// are held for, and not for long. Answers false once the wait is cancelled.
+    async fn pause(&self, context: &IndexSupervisorContext, deadline: Instant) -> bool {
+        let now = Instant::now();
+        let held = self.held.map(|(end, _)| end).filter(|end| now < *end);
+        let next = held.unwrap_or(deadline).min(deadline);
+        let next = next.min(now + INDEX_DEBOUNCE);
+        tokio::select! {
+            biased;
+            () = context.validation.cancellation.cancelled() => false,
+            () = tokio::time::sleep_until(next) => true,
+        }
+    }
+
+    /// The budget of the lock is spent. The log names the lock once, for whoever can remove it.
+    fn expire(&mut self, lock: &std::path::Path) {
+        if !self.expired {
+            rift_tracing::warn!(component = "index", operation = "index.lock", path = %lock.display(), waited_ms = self.timeout.as_millis(), "the Git index lock looks left over: no Git command wrote files under it for the whole wait");
+            self.expired = true;
         }
     }
 }
 
-/// Whether the Git index lock at `lock` is held, read on a worker.
+/// Whether two or more of `files` below `root` were written since the empty lock file with the
+/// stat record `lock` was made. A file that is gone counts when `is_indexed` knows it: one that
+/// is not is what an editor wrote beside the file it saved.
+fn are_of_a_checkout(
+    (root, lock): (&Path, &rift_core::FileStat),
+    files: &[ProjectPath],
+    is_indexed: impl Fn(&ProjectPath) -> bool,
+) -> bool {
+    let is_written = |path: &&ProjectPath| match std::fs::symlink_metadata(root.join(path.as_str()))
+    {
+        Ok(metadata) => metadata.modified().ok() >= lock.modified,
+        Err(_) => is_indexed(path),
+    };
+    let mut written = files.iter().take(CHECKOUT_FILES_MAX).filter(is_written);
+    written.nth(1).is_some()
+}
+
+/// Whether the Git index lock at `lock` is held, and which file it is, read on a worker.
 ///
 /// Before the `first` complete publication `git worktree add` holds it from its start, and
 /// the read waits for a worker however long the builds of other worktrees hold them: a
 /// refusal would end the supervisor.
-async fn lock_held(
+async fn lock_sight(
     context: &IndexSupervisorContext,
     lock: PathBuf,
     first: bool,
-) -> Result<bool, RiftError> {
+) -> Result<LockSight, RiftError> {
     const OPERATION: &str = "Git index lock validation";
     let cancellation = context.validation.cancellation.clone();
     let lane = &context.lanes.collection;
     if first {
-        lane.run_unawaited(OPERATION, cancellation, move |_| is_written(&lock))
+        lane.run_unawaited(OPERATION, cancellation, move |_| written_sight(&lock))
             .await
     } else {
-        lane.run_with_cancellation(OPERATION, cancellation, move |_| lock_is_present(&lock))
-            .await
+        lane.run_with_cancellation(OPERATION, cancellation, move |_| {
+            let stat = lock_stat(&lock)?;
+            Ok(stat.map_or(LockSight::Absent, |stat| LockSight::Held(Some(stat))))
+        })
+        .await
     }
 }
 
@@ -814,16 +986,16 @@ fn report_wait(lock: &std::path::Path, sighted: Option<Instant>, outcome: &'stat
 /// Most entries [`listed_in_directory`] reads from the lock's directory.
 const LOCK_DIRECTORY_ENTRIES_MAX: usize = 4096;
 
-/// Whether the Git index lock at `lock` is present.
-pub(super) fn lock_is_present(lock: &Path) -> Result<bool, RiftError> {
+/// The stat record of the Git index lock at `lock`, or `None` when it is absent.
+pub(super) fn lock_stat(lock: &Path) -> Result<Option<rift_core::FileStat>, RiftError> {
     lock_presence(
         lock,
-        |path| std::fs::symlink_metadata(path).map(|_| ()),
+        |path| std::fs::symlink_metadata(path).map(|metadata| rift_core::FileStat::of(&metadata)),
         listed_in_directory,
     )
 }
 
-/// Whether the Git index lock at `path` is present: `metadata` reads it, and after an
+/// What `metadata` reads of the Git index lock at `path`, or `None` when it is absent: and after an
 /// access-denied answer `listed` decides once, from whether its name is still in its
 /// directory.
 ///
@@ -836,11 +1008,11 @@ pub(super) fn lock_is_present(lock: &Path) -> Result<bool, RiftError> {
 /// leaves the directory at that close: an access-denied answer whose name is no longer
 /// listed is an absent lock. An access-denied answer whose name is still listed, a
 /// listing that fails, and every other failure are an unavailable read.
-fn lock_presence(
+fn lock_presence<Found>(
     path: &Path,
-    metadata: impl FnOnce(&Path) -> std::io::Result<()>,
+    metadata: impl FnOnce(&Path) -> std::io::Result<Found>,
     listed: impl FnOnce(&Path) -> std::io::Result<bool>,
-) -> Result<bool, RiftError> {
+) -> Result<Option<Found>, RiftError> {
     let unavailable = |error: &std::io::Error| {
         errors::server::read_unavailable()
             .operation("Git index lock validation")
@@ -848,10 +1020,10 @@ fn lock_presence(
             .fail()
     };
     match metadata(path) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(found) => Ok(Some(found)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => match listed(path) {
-            Ok(false) => Ok(false),
+            Ok(false) => Ok(None),
             Ok(true) | Err(_) => unavailable(&error),
         },
         Err(error) => unavailable(&error),
@@ -897,7 +1069,7 @@ mod tests {
             listings += 1;
             Ok(false)
         });
-        assert_eq!(present.ok(), Some(false));
+        assert_eq!(present.ok(), Some(None));
         assert_eq!(listings, 1);
     }
 
@@ -914,18 +1086,21 @@ mod tests {
     }
 
     #[test]
-    fn a_read_lock_is_present_and_a_missing_one_absent_without_a_listing() {
+    fn a_read_lock_stat_and_a_missing_one_absent_without_a_listing() {
         let path = Path::new("/repository/.git/index.lock");
         let unlisted = |_: &Path| -> std::io::Result<bool> { panic!("no listing") };
-        assert_eq!(lock_presence(path, |_| Ok(()), unlisted).ok(), Some(true));
+        assert_eq!(
+            lock_presence(path, |_| Ok(()), unlisted).ok(),
+            Some(Some(()))
+        );
         assert_eq!(
             lock_presence(
                 path,
-                |_| Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+                |_| Err::<(), _>(std::io::Error::from(std::io::ErrorKind::NotFound)),
                 unlisted
             )
             .ok(),
-            Some(false)
+            Some(None)
         );
     }
 
@@ -1449,22 +1624,241 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn held_lock_defers_and_retained_lock_expires_without_renewal() {
+    async fn held_lock_defers_and_retained_lock_no_longer_counts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let lock = directory.path().join("index.lock");
+        let sight = || lock_stat(&lock).map(LockSight::Held);
+        std::fs::write(&lock, "")?;
         let mut hold = VersionControlHold::new(None, &ServerConfiguration::default());
         let now = Instant::now();
         assert_eq!(
-            hold.decision(true, now),
+            hold.decision(sight()?, now),
             HoldDecision::WaitUntil(now + Duration::from_secs(3))
         );
-        tokio::time::advance(Duration::from_secs(3)).await;
-        assert_eq!(hold.decision(true, Instant::now()), HoldDecision::Expired);
-        tokio::time::advance(Duration::from_secs(30)).await;
-        assert_eq!(hold.decision(true, Instant::now()), HoldDecision::Expired);
-        assert_eq!(hold.decision(false, Instant::now()), HoldDecision::Proceed);
+        for seconds in [3, 30] {
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            assert_eq!(
+                hold.decision(sight()?, Instant::now()),
+                HoldDecision::Expired,
+                "after {seconds} more seconds"
+            );
+        }
+        // Another Git command took the lock, and nobody looked in between.
+        std::fs::remove_file(&lock)?;
+        std::fs::write(&lock, "another lock")?;
         assert!(matches!(
-            hold.decision(true, Instant::now()),
+            hold.decision(sight()?, Instant::now()),
             HoldDecision::WaitUntil(_)
         ));
+        assert_eq!(
+            hold.decision(LockSight::Absent, Instant::now()),
+            HoldDecision::Proceed
+        );
+        assert!(matches!(
+            hold.decision(sight()?, Instant::now()),
+            HoldDecision::WaitUntil(_)
+        ));
+        Ok(())
+    }
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    /// A hold that sees a lock file of `length` bytes from `now` on.
+    fn hold_under(length: u64, now: Instant) -> TestResult<VersionControlHold> {
+        let directory = tempfile::tempdir()?;
+        let lock = directory.path().join("index.lock");
+        std::fs::File::create(&lock)?.set_len(length)?;
+        let mut hold = VersionControlHold::new(None, &ServerConfiguration::default());
+        let decision = hold.decision(LockSight::Held(lock_stat(&lock)?), now);
+        assert_eq!(decision, HoldDecision::WaitUntil(now + hold.timeout));
+        Ok(hold)
+    }
+
+    /// Files of a checkout hold reads until none came for the whole budget.
+    #[test]
+    fn a_checkout_under_an_empty_lock_renews_its_budget() -> TestResult {
+        let mut now = Instant::now();
+        let mut hold = hold_under(0, now)?;
+        let sight = LockSight::Held(hold.seen);
+        for _batch in 0..3 {
+            now += hold.timeout.saturating_sub(Duration::from_millis(1));
+            assert!(hold.note_files(true, now));
+            let end = now + hold.timeout;
+            assert_eq!(hold.decision(sight, now), HoldDecision::WaitUntil(end));
+            let last = end - Duration::from_millis(1);
+            assert_eq!(hold.git_writes(last), GitWrites::Checkout);
+            assert_eq!(hold.git_writes(end), GitWrites::Over);
+        }
+        assert_eq!(hold.decision(LockSight::Absent, now), HoldDecision::Proceed);
+        assert_eq!(hold.git_writes(now), GitWrites::Over, "the command ended");
+        Ok(())
+    }
+
+    /// Saved files hold reads for one second under one lock, however many are saved, and renew
+    /// no budget.
+    #[test]
+    fn saves_under_an_empty_lock_hold_reads_once() -> TestResult {
+        let start = Instant::now();
+        let mut hold = hold_under(0, start)?;
+        let sight = LockSight::Held(hold.seen);
+        let end = start + READS_HELD_MAX;
+        for part in [0, 5, 9, 11, 19] {
+            let now = start + READS_HELD_MAX * part / 10;
+            assert!(hold.note_files(false, now), "the file is rebuilt at once");
+            let expected = if now < end {
+                GitWrites::Until(end)
+            } else {
+                GitWrites::Over
+            };
+            assert_eq!(hold.git_writes(now), expected, "{part}");
+            assert_eq!(hold.git_writes(end), GitWrites::Over, "{part}");
+            let budget = start + hold.timeout;
+            assert_eq!(hold.decision(sight, now), HoldDecision::WaitUntil(budget));
+        }
+        Ok(())
+    }
+
+    /// The hold of a saved file ends by the clock. The supervisor, which notes the end of every
+    /// other one, can still be rebuilding the file then.
+    #[tokio::test(start_paused = true)]
+    async fn the_hold_of_a_saved_file_ends_before_its_rebuild_does() -> TestResult {
+        let directory = pinned_workspace()?;
+        let (context, _invalidations) = stable_context(directory.path())?;
+        let validation = &context.validation;
+        let start = Instant::now();
+        let mut hold = hold_under(0, start)?;
+        assert!(hold.note_files(false, start));
+        validation.note_git_writes(hold.git_writes(start));
+        assert!(validation.git_writes().is_some());
+
+        // Nobody notes the end.
+        let ended = tokio::time::timeout(READS_HELD_MAX * 10, validation.git_ended());
+        assert!(ended.await?, "the read waited");
+        assert_eq!(validation.git_writes(), None);
+        Ok(())
+    }
+
+    /// A lock nobody releases is named once as left over, however often it is met. The next
+    /// lock file is another one.
+    #[tokio::test]
+    async fn a_lock_that_looks_left_over_is_named_once() -> TestResult {
+        let directory = pinned_workspace()?;
+        let (context, _invalidations) = stable_context(directory.path())?;
+        let lock = directory.path().join("index.lock");
+        let mut hold = VersionControlHold::new(Some(lock.clone()), &ServerConfiguration::default());
+        hold.timeout = Duration::from_millis(1);
+        let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+        for text in ["", "another lock"] {
+            std::fs::write(&lock, text)?;
+            for _turn in 0..3 {
+                assert!(hold.wait(&context).await?, "the turn runs beside the lock");
+            }
+        }
+        drop(recorder);
+
+        let records = drain.queued_records();
+        let named = records
+            .iter()
+            .filter(|record| record.message().contains("looks left over"))
+            .collect::<Vec<_>>();
+        assert_eq!(named.len(), 2, "{records:?}");
+        for record in named {
+            assert_eq!(record.level(), "warn");
+            let fields: serde_json::Value = serde_json::from_str(record.fields())?;
+            assert_eq!(fields["path"], lock.display().to_string());
+        }
+        Ok(())
+    }
+
+    /// Under a lock that no longer counts a save waits for nothing. A checkout that goes on
+    /// holds reads again, until none of its files came for one second. Files saved together look
+    /// like one, so no read waits longer than the timeout for their rebuild.
+    #[test]
+    fn a_checkout_that_goes_on_under_an_expired_lock_holds_reads() -> TestResult {
+        let mut now = Instant::now();
+        let mut hold = hold_under(0, now)?;
+        let sight = LockSight::Held(hold.seen);
+        now += hold.timeout;
+        assert_eq!(hold.decision(sight, now), HoldDecision::Expired);
+        hold.expire(Path::new("index.lock"));
+        assert!(!hold.note_files(false, now), "the whole turn runs");
+        assert_eq!(hold.git_writes(now), GitWrites::Over);
+
+        for _batch in 0..3 {
+            let budget = GitWrites::Until(now + hold.timeout);
+            assert!(hold.note_files(true, now));
+            let end = now + READS_HELD_MAX;
+            assert_eq!(hold.decision(sight, now), HoldDecision::WaitUntil(end));
+            now = end - Duration::from_millis(1);
+            assert!(hold.note_files(false, now), "the checkout is not over");
+            assert_eq!(hold.git_writes(now), budget);
+            assert_eq!(
+                hold.git_writes(end),
+                GitWrites::Over,
+                "a save renews nothing"
+            );
+        }
+        now += Duration::from_millis(1);
+        assert_eq!(hold.decision(sight, now), HoldDecision::Expired);
+        Ok(())
+    }
+
+    /// Two files written since the lock was made are a checkout. A file written before it is
+    /// not of it, and neither is what an editor removed beside the one file it saved.
+    #[test]
+    fn files_written_since_the_lock_was_made_are_a_checkout() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let lock = root.join("index.lock");
+        std::fs::write(&lock, "")?;
+        let lock = lock_stat(&lock)?.ok_or("the lock")?;
+        let before = lock.modified.ok_or("a time")? - Duration::from_secs(1);
+        for name in ["one.rs", "two.rs", "early.rs"] {
+            std::fs::write(root.join(name), "pub fn part() {}\n")?;
+        }
+        let early = std::fs::File::options()
+            .write(true)
+            .open(root.join("early.rs"))?;
+        early.set_modified(before)?;
+        for (names, expected) in [
+            (["one.rs", "two.rs"], true),
+            (["one.rs", "early.rs"], false),
+            (["one.rs", "removed.rs"], true),
+            (["one.rs", "one.rs.tmp"], false),
+        ] {
+            let files = names.map(ProjectPath::new);
+            let files = files.into_iter().collect::<Result<Vec<_>, _>>()?;
+            let is_indexed = |path: &ProjectPath| path.as_str() == "removed.rs";
+            let answer = are_of_a_checkout((root, &lock), &files, is_indexed);
+            assert_eq!(answer, expected, "{names:?}");
+        }
+        Ok(())
+    }
+
+    /// Two files written under the lock are rebuilt at once either way. Reads wait while the
+    /// lock is empty; a lock with the new index in it is of a command past its last file.
+    #[tokio::test]
+    async fn a_filled_lock_holds_no_read() -> TestResult {
+        for (text, is_held) in [("", true), ("the new index", false)] {
+            let directory = pinned_workspace()?;
+            let root = directory.path();
+            let (context, _invalidations) = stable_context(root)?;
+            let lock = root.join("index.lock");
+            std::fs::write(&lock, text)?;
+            let names = ["one.rs", "two.rs"].map(ProjectPath::new);
+            let files = names.into_iter().collect::<Result<Vec<_>, _>>()?;
+            for file in &files {
+                std::fs::write(root.join(file.as_str()), "pub fn part() {}\n")?;
+            }
+            let mut hold = VersionControlHold::new(Some(lock), &ServerConfiguration::default());
+            hold.timeout = Duration::from_secs(60);
+            let end = hold.wait_or_named(&context, || files.clone()).await?;
+            assert_eq!(end, LockWait::Named, "{text}");
+            let writes = is_held.then_some(GitWrites::Checkout);
+            assert_eq!(context.validation.git_writes(), writes, "{text}");
+        }
+        Ok(())
     }
 
     /// Git writes one file after each look of a wait whose budget is one millisecond. The
@@ -1490,12 +1884,13 @@ mod tests {
         let mut hold = VersionControlHold::new(Some(lock.clone()), &ServerConfiguration::default());
         hold.timeout = Duration::from_millis(1);
         let written = std::sync::atomic::AtomicUsize::new(0);
+        let part = ProjectPath::new("part0.rs")?;
         let write_next = || {
             let next = written.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if let Some(file) = files.get(next) {
                 std::fs::write(file, "pub fn part() {}\n").expect("Git writes the next part");
             }
-            true
+            vec![part.clone()]
         };
 
         let end = hold.wait_or_named(&context, write_next).await?;

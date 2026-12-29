@@ -47,7 +47,7 @@ pub use canonical::{
 pub use captured::{CapturedEdge, CapturedEdges};
 pub(crate) use committed::CommitRules;
 use committed::CommitTrees;
-pub use committed::{CommitPreparation, ComparisonInProgress};
+pub use committed::{AwaitedCommit, CommitPreparation, ComparisonInProgress};
 pub use edges::{CandidateEdgeProjection, page_candidate_edges};
 pub use holders::DependencyHolders;
 pub use named::NamedFacts;

@@ -161,9 +161,13 @@ workspaces = 16
   indexing of edits, and an edited file never waits for it. An unchanged check without a recorded
   failure queues no rebuild.
 - `version_control_timeout` bounds the wait for the worktree's Git `index.lock`, 1ms to 30s.
-  An edited file is indexed without that wait. The first index of a worktree waits past the bound
+  An edited file is indexed without that wait. A question asked while Git writes several files of the
+  worktree is answered once the lock is gone, or once Git wrote no file for that time. A single file
+  saved beside the lock delays an answer by at most 1s. The first index of a worktree waits past the bound
   for as long as Git writes files of the worktree.
-  A lock retained past the bound is passed and named in the log. The server leaves the lock in place.
+  A lock retained past the bound is passed, and the log names it once as one that looks left over. The
+  server leaves the lock in place. Files saved together beside such a lock delay an answer by at most
+  this bound.
 - `workspaces` caps the worktrees one repository's server retains, 1 to 64, with a default of 16.
   The main worktree counts toward the limit and stays indexed. The server indexes the newest
   linked worktrees in the background, one at a time. When every place is

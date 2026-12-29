@@ -67,11 +67,11 @@ use crate::resource;
 use crate::server_settings::ServerSettings;
 use crate::storage::WorkspaceStorage;
 use crate::validation::{
-    ConfigurationFileState, ConfigurationState, INDEX_CAPTURE_ATTEMPTS_MAX, IndexState,
-    IndexSupervisor, IndexSupervisorContext, IndexValidation, LexicalCommitReport,
-    LexicalCommitState, LexicalLane, LexicalWrite, PendingWatcher, PopulationLane,
-    PublishedWorkspace, WatchWorkspace, capture_prepared_workspace, configuration_file_state,
-    read_published, run_index_supervisor, workspace_watcher,
+    CommitPreparer, ConfigurationFileState, ConfigurationState, INDEX_CAPTURE_ATTEMPTS_MAX,
+    INDEX_DEBOUNCE, IndexState, IndexSupervisor, IndexSupervisorContext, IndexValidation,
+    LexicalCommitReport, LexicalCommitState, LexicalLane, LexicalWrite, PendingWatcher,
+    PopulationLane, PublishedWorkspace, WatchWorkspace, capture_prepared_workspace,
+    configuration_file_state, read_published, run_index_supervisor, workspace_watcher,
 };
 
 /// What a request does while it waits for the global index.
@@ -915,6 +915,11 @@ impl RiftMcp {
         }
     }
 
+    /// The reads of the current publication.
+    pub(crate) async fn published_reads(&self) -> Arc<rift_server::ReadService> {
+        Arc::clone(&self.published.read().await.current.reads)
+    }
+
     /// The index of the current publication.
     pub(crate) async fn published_index(&self) -> Arc<rift_index::WorkspaceIndex> {
         self.published
@@ -1057,6 +1062,19 @@ impl RiftMcp {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Arc::new(capture), delay));
     }
+}
+
+/// The other checkouts one comparison reads the live files of.
+#[derive(Default)]
+pub(crate) struct OtherCheckouts {
+    checkouts: Vec<rift_server::ComparedCheckout>,
+    /// Keep the servers of `checkouts` from being released until the comparison ends.
+    activities: Vec<crate::repository_http::RepositoryRequestActivity>,
+}
+
+/// Whether `error` says that files moved while a capture read them.
+fn files_moved(error: &RiftError) -> bool {
+    error.slug() == errors::index::workspace_changed_during_capture::SLUG
 }
 
 /// What a request-time capture found moved against the publication a read is served
@@ -1851,10 +1869,20 @@ impl RiftMcp {
     /// of the index often follows. `initialize`, the listings, and any other tool call that
     /// reads no index do not, so they start no collection.
     pub(crate) async fn supervise(&self) {
+        self.note_question();
         if self.deferred_supervisor.held().is_none() {
             return;
         }
         self.start_supervisor(true).await;
+    }
+
+    /// Asks for the preparation of the commit of a linked worktree with the first question about
+    /// it. The main checkout prepares its own unasked.
+    fn note_question(&self) {
+        let peers = self.peers.as_ref();
+        if peers.is_some_and(|peers| !peers.is_main(&self.root)) {
+            self.validation.note_question();
+        }
     }
 
     /// Starts the supervisor with no read behind it, so its whole build registers at the
@@ -2501,10 +2529,12 @@ impl RiftMcp {
             .await
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
         let deadline = self.request_deadline().await;
+        let awaited = self.await_compared_commit(&params).await;
+        let others = self.compared_checkouts(&params, deadline).await?;
         let resolved = self
             .published_for_revisions(wire::ErrorPhase::Read, deadline, StoreRead::Unread)
             .await?;
-        resolved
+        let configuration = resolved
             .published
             .configuration
             .accepted_for_tool(wire::ErrorPhase::Read)?;
@@ -2519,14 +2549,29 @@ impl RiftMcp {
                 .fail();
         }
         let RevisionRead { root, .. } = self.revision_read(&resolved.published)?;
-        let current = Arc::clone(&resolved.published.reads);
-        let limits = current.workspace_limits();
-        let comparing = current.comparing().await;
+        let current = rift_server::ComparedCheckout {
+            reads: Arc::clone(&resolved.published.reads),
+            configuration,
+        };
+        let limits = current.reads.workspace_limits();
+        let comparing = match &awaited {
+            Some(_) => {
+                let comparing = current.reads.comparing();
+                tokio::time::timeout_at(deadline.at(), comparing).await.ok()
+            }
+            None => None,
+        };
+        let OtherCheckouts {
+            checkouts,
+            activities,
+        } = others;
         self.lanes
             .read
-            .run("contribution comparison", move || {
-                let _comparing = comparing;
-                rift_server::local_change(&root, &params, &current, limits)
+            .run_until(deadline.at(), "contribution comparison", move |awaited| {
+                let _held = (comparing, activities);
+                let ended = || awaited.is_cancelled();
+                let reads = rift_server::ComparedReads::beside(&current, &checkouts);
+                rift_server::local_change(&root, &params, reads, limits, &ended)
             })
             .await
             .map(|mut answer| {
@@ -2767,8 +2812,7 @@ impl RiftMcp {
                 .map(|answer| (answer, PublicationAgreement::Unread));
         }
         if let Some(change) = params.change.clone() {
-            return self
-                .change_search((params, rows), change)
+            return Box::pin(self.change_search((params, rows), change))
                 .await
                 .map(|answer| (answer, PublicationAgreement::Unread));
         }
@@ -2837,6 +2881,127 @@ impl RiftMcp {
         }
     }
 
+    /// Counts `change` among the comparisons that wait for the commit `HEAD` names, when a side
+    /// names it, and begins its preparation: the event of a commit made right before can still
+    /// be on its way. The count is held from before the wait for the publication, so the commit
+    /// is read beside the build of a save made after it.
+    async fn await_compared_commit(
+        &self,
+        change: &rift_protocol::change::ChangeSelection,
+    ) -> Option<rift_server::AwaitedCommit> {
+        if change.from.revision.is_none() && change.to.revision.is_none() {
+            return None;
+        }
+        let (current, _) = read_published(&self.published).await.snapshot();
+        let (reads, named) = (Arc::clone(&current.reads), change.clone());
+        let head = self
+            .lanes
+            .read
+            .run("compared commit discovery", move || {
+                Ok(reads.compared_head(&named))
+            })
+            .await
+            .ok()
+            .flatten()?;
+        let awaited = current.reads.await_commit();
+        self.note_question();
+        let preparer = CommitPreparer {
+            root: &self.root,
+            published: &self.published,
+            validation: &self.validation,
+            lanes: &self.lanes,
+            peers: self.peers.as_ref(),
+        };
+        drop(preparer.begin(&head).await);
+        Some(awaited)
+    }
+
+    /// The published state of each other checkout whose live files `change` compares, read as a
+    /// question that names that checkout is: it is opened and indexed when nobody asked about
+    /// it yet, and the wait for it ends at `deadline`. Empty when this server serves alone.
+    async fn compared_checkouts(
+        &self,
+        change: &rift_protocol::change::ChangeSelection,
+        deadline: RequestDeadline,
+    ) -> Result<OtherCheckouts, ToolFailure> {
+        let failed = |error: RiftError| error.mcp().tool_failure(wire::ErrorPhase::Read);
+        let named = [&change.from, &change.to]
+            .into_iter()
+            .filter(|side| side.worktree.is_some() && side.revision.is_none() && !side.cached)
+            .filter(|side| side.profile.is_none() && side.submodule.is_none())
+            .cloned()
+            .collect::<Vec<_>>();
+        let Some(peers) = self.peers.as_ref().filter(|_| !named.is_empty()) else {
+            return Ok(OtherCheckouts::default());
+        };
+        let root = self.root.clone();
+        let roots = self
+            .lanes
+            .read
+            .run("compared worktree discovery", move || {
+                let mut roots = std::collections::BTreeSet::new();
+                for side in &named {
+                    roots.insert(rift_server::local_source_root(&root, side)?.0);
+                }
+                roots.remove(&root);
+                Ok(roots)
+            })
+            .await
+            .map_err(failed)?;
+        let mut others = OtherCheckouts::default();
+        for root in roots {
+            let opened = tokio::time::timeout_at(deadline.at(), peers.opened(root.clone()))
+                .await
+                .unwrap_or_else(|_elapsed| {
+                    errors::server::read_unavailable()
+                        .operation("worktree opening")
+                        .detail(format!(
+                            "the worktree {} is still being opened after {}ms; resend the request \
+                             once it is",
+                            root.display(),
+                            deadline.waited().as_millis()
+                        ))
+                        .fail()
+                })
+                .map_err(failed)?;
+            let Some((server, activity)) = opened else {
+                continue;
+            };
+            let resolved = Box::pin(server.published_for_revisions(
+                wire::ErrorPhase::Read,
+                deadline,
+                StoreRead::Unread,
+            ))
+            .await?;
+            if let Some(refusal) = &resolved.current_tree_refusal {
+                return refusal
+                    .as_ref()
+                    .mcp()
+                    .tool_failure(wire::ErrorPhase::Read)
+                    .fail();
+            }
+            others.activities.push(activity);
+            others.checkouts.push(rift_server::ComparedCheckout {
+                reads: Arc::clone(&resolved.published.reads),
+                configuration: resolved
+                    .published
+                    .configuration
+                    .accepted_for_tool(wire::ErrorPhase::Read)?,
+            });
+        }
+        Ok(others)
+    }
+
+    /// The checkouts a comparison of `change` holds while it runs.
+    #[cfg(test)]
+    pub(crate) async fn held_checkouts(
+        &self,
+        change: &rift_protocol::change::ChangeSelection,
+    ) -> Result<OtherCheckouts, ToolFailure> {
+        let deadline = self.request_deadline().await;
+        self.compared_checkouts(change, deadline).await
+    }
+
     /// Compares the committed revision `change` names against another revision or the
     /// working tree, and answers the declarations the two sides hold differently.
     ///
@@ -2852,6 +3017,8 @@ impl RiftMcp {
         change: rift_protocol::change::ChangeSelection,
     ) -> Result<Json<SearchResult>, ToolFailure> {
         let deadline = self.request_deadline().await;
+        let awaited = self.await_compared_commit(&change).await;
+        let others = self.compared_checkouts(&change, deadline).await?;
         let resolved = self
             .published_for_revisions(
                 wire::ErrorPhase::Read,
@@ -2877,14 +3044,32 @@ impl RiftMcp {
         } else {
             None
         };
-        let current = Arc::clone(&resolved.published.reads);
-        let comparing = current.comparing().await;
+        let current = rift_server::ComparedCheckout {
+            reads: Arc::clone(&resolved.published.reads),
+            configuration: resolved
+                .published
+                .configuration
+                .accepted_for_tool(wire::ErrorPhase::Read)?,
+        };
+        let comparing = match &awaited {
+            Some(_) => {
+                let comparing = current.reads.comparing();
+                tokio::time::timeout_at(deadline.at(), comparing).await.ok()
+            }
+            None => None,
+        };
+        let OtherCheckouts {
+            checkouts,
+            activities,
+        } = others;
         let mut answer = self
             .lanes
             .read
-            .run("revision comparison read", move || {
-                let _comparing = comparing;
-                rift_server::search_change(&root, (&params, rows), &change, &current, limits)
+            .run_until(deadline.at(), "revision comparison read", move |awaited| {
+                let _held = (comparing, activities);
+                let (params, ended) = ((&params, rows), || awaited.is_cancelled());
+                let reads = rift_server::ComparedReads::beside(&current, &checkouts);
+                rift_server::search_change(&root, params, &change, reads, limits, &ended)
             })
             .await
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
@@ -3373,9 +3558,13 @@ impl RiftMcp {
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))
     }
 
-    /// [`Self::engine_tree_matches`], with the error of a comparison that failed.
+    /// [`Self::engine_tree_matches`], with the error of a comparison that failed. A tree whose
+    /// files move under the comparison does not match.
     async fn tree_matches(&self, published: &Arc<PublishedWorkspace>) -> Result<bool, RiftError> {
         let captured = self.compare_tree(published).await;
+        if captured.as_ref().is_err_and(files_moved) {
+            return Ok(false);
+        }
         let captured = captured.inspect_err(|_error| {
             // Outside a query there is nothing to note it in.
             let _ = TREE_NOTES.try_with(|notes| notes.failed.store(true, Ordering::Relaxed));
@@ -4456,6 +4645,12 @@ impl RiftMcp {
     /// records that go with them.
     async fn readiness_stall(&self, timeout: Duration) -> String {
         let waited_ms = timeout.as_millis();
+        if self.validation.git_writes().is_some() {
+            return format!(
+                "a Git command still writes files of this worktree after {waited_ms}ms; resend \
+                 the request once it ends"
+            );
+        }
         let status = self.index_status().await;
         let progress = status.progress_text(|count| count.to_string());
         if status.indexing {
@@ -4816,6 +5011,11 @@ impl RiftMcp {
     /// against that one. A rebuild that was superseded published nothing new, and the wait goes
     /// on until the deadline of the request.
     ///
+    /// Files that move under a capture, as they do while Git changes branches, say nothing yet:
+    /// the read captures again after a pause, until that deadline. A publication made while a
+    /// Git command still writes can hold files of both its states, so the read waits for the
+    /// end of the command first.
+    ///
     /// # Errors
     ///
     /// Returns the failure of the capture or of that rebuild, and `read_unavailable` when
@@ -4841,11 +5041,29 @@ impl RiftMcp {
             let Some((current, rebuild_failure)) = reconciled.await? else {
                 return Ok(None);
             };
+            // After the publication was read: one with a part of the files was noted before.
+            if self.validation.git_ended().await {
+                wait = ReadWait::Capture;
+                continue;
+            }
             let superseded_seen = self.validation.superseded_epoch();
             let captured = self
                 .reconciliation_capture(&current, phase, attempts, superseded_seen)
-                .await?;
-            if let Some(capture) = captured {
+                .await;
+            if let Err(ToolFailure::Registered(failure, _)) = &captured
+                && files_moved(failure.registered())
+            {
+                rift_tracing::debug!(
+                    component = "index",
+                    operation = "index.reconcile",
+                    error = %failure.registered(),
+                    "request capture waits for files that move"
+                );
+                tokio::time::sleep(INDEX_DEBOUNCE).await;
+                wait = ReadWait::Capture;
+                continue;
+            }
+            if let Some(capture) = captured? {
                 return Ok(Some((current, rebuild_failure, capture)));
             }
             if let Some(failure) = rebuild_failure {
@@ -4890,14 +5108,15 @@ impl RiftMcp {
     ///
     /// A capture that fails says nothing about which files moved, so it asks for the whole
     /// workspace, unless a read's ask for it is still owed, before the read refuses with the
-    /// capture's own failure. So does one that finds a moved build path, `None`.
+    /// capture's own failure. So does one that finds a moved build path, `None`. Files that
+    /// moved under the capture ask for nothing: the next capture names them.
     async fn capture_read(
         &self,
         current: &Arc<PublishedWorkspace>,
         phase: wire::ErrorPhase,
     ) -> Result<Option<(TreeCapture, ConfigurationFileState)>, ToolFailure> {
         let captured = self.compare_tree(current).await.map_err(|error| {
-            if error.slug() != errors::server::read_cancelled::SLUG {
+            if error.slug() != errors::server::read_cancelled::SLUG && !files_moved(&error) {
                 let _ = self.validation.ask_after_failed_capture(current.epoch);
             }
             error.mcp().tool_failure(phase)
@@ -10663,6 +10882,194 @@ done
         Ok(())
     }
 
+    /// The comparison of a request whose client has gone ends, and frees its read worker.
+    #[tokio::test]
+    async fn a_comparison_ends_with_its_request() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = fs::canonicalize(directory.path())?;
+        super::hermetic_workspace(&root, "")?;
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        rift_history::fixture::init(&root);
+        rift_history::fixture::commit_all(&root, "one function");
+        let assembled = unsupervised_server(&root).await?;
+        let server = &assembled.server;
+        for has_gone in [false, true] {
+            let ended = tokio_util::sync::CancellationToken::new();
+            if has_gone {
+                ended.cancel();
+            }
+            let request = serde_json::from_value(json!({"from": "revision=HEAD"}))?;
+            let compared = Box::pin(server.change(Parameters(request)));
+            let answer = crate::blocking::answering(ended.clone(), compared).await;
+            assert_eq!(answer.is_err(), has_gone);
+
+            let request = json!({"change": {"from": {"revision": "HEAD"}, "to": {}}});
+            let request: SearchParams = serde_json::from_value(request)?;
+            let change = request.change.clone().ok_or("a comparison")?;
+            let params = (request, super::SearchRows::Page);
+            let compared = Box::pin(server.change_search(params, change));
+            let answer = crate::blocking::answering(ended, compared).await;
+            assert_eq!(answer.is_err(), has_gone);
+        }
+        Ok(())
+    }
+
+    /// A comparison that names a commit waits for it from its start, also while the build of
+    /// a save holds back its publication. One of saved files alone waits for no commit.
+    #[tokio::test]
+    async fn a_comparison_awaits_its_commit_while_a_save_is_built() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = fs::canonicalize(directory.path())?;
+        super::hermetic_workspace(&root, "[server]\nreadiness_timeout = '1s'\n")?;
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        rift_history::fixture::init(&root);
+        rift_history::fixture::commit_all(&root, "one function");
+        let assembled = unsupervised_server(&root).await?;
+        let server = &assembled.server;
+        let reads = Arc::clone(&server.published.read().await.current.reads);
+        // Nothing rebuilds here, so each comparison waits for this save until its deadline.
+        fs::write(root.join("lib.rs"), "pub fn lantern() {}\n")?;
+
+        for (revision, awaits) in [(json!({"revision": "HEAD"}), true), (json!({}), false)] {
+            for searches in [false, true] {
+                let from = revision.clone();
+                let compared = async {
+                    let refused = if searches {
+                        let params: SearchParams =
+                            serde_json::from_value(json!({"change": {"from": from, "to": {}}}))?;
+                        let change = params.change.clone().ok_or("a comparison")?;
+                        let params = (params, super::SearchRows::Page);
+                        Box::pin(server.change_search(params, change))
+                            .await
+                            .is_err()
+                    } else {
+                        let mut request = json!({});
+                        if awaits {
+                            request["from"] = json!("revision=HEAD");
+                        }
+                        let request = Parameters(serde_json::from_value(request)?);
+                        Box::pin(server.change(request)).await.is_err()
+                    };
+                    assert!(refused, "the save is never published");
+                    TestResult::Ok(())
+                };
+                tokio::pin!(compared);
+                let mut awaited = false;
+                loop {
+                    tokio::select! {
+                        biased;
+                        ended = &mut compared => {
+                            ended?;
+                            break;
+                        }
+                        () = tokio::time::sleep(Duration::from_millis(5)) => {
+                            awaited |= reads.is_comparison_waiting();
+                        }
+                    }
+                }
+                assert_eq!(awaited, awaits, "searches: {searches}");
+                assert!(!reads.is_comparison_waiting(), "the comparison ended");
+            }
+        }
+        Ok(())
+    }
+
+    /// A comparison that names a commit made right before it begins the preparation of that
+    /// commit itself, beside the build of the save it waits for. Nothing reports the commit
+    /// here, and the save is never built, so no other work can read the commit.
+    #[tokio::test]
+    async fn a_comparison_prepares_a_commit_no_event_reported() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = fs::canonicalize(directory.path())?;
+        super::hermetic_workspace(&root, "[server]\nreadiness_timeout = '1s'\n")?;
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        rift_history::fixture::init(&root);
+        rift_history::fixture::commit_all(&root, "one function");
+        let assembled = unsupervised_server(&root).await?;
+        let server = &assembled.server;
+        let reads = server.published_reads().await;
+
+        for searches in [false, true] {
+            fs::write(
+                root.join("lib.rs"),
+                format!("pub fn lantern_{searches}() {{}}\n"),
+            )?;
+            rift_history::fixture::commit_all(&root, "another function");
+            fs::write(root.join("lib.rs"), "pub fn saved() {}\n")?;
+            let head = rift_history::Repository::open(&root)?
+                .resolve("HEAD")?
+                .commit_id();
+            assert!(!reads.holds_commit(&head));
+            let refused = if searches {
+                let params: SearchParams = serde_json::from_value(
+                    json!({"change": {"from": {"revision": "HEAD"}, "to": {}}}),
+                )?;
+                let change = params.change.clone().ok_or("a comparison")?;
+                let params = (params, super::SearchRows::Page);
+                Box::pin(server.change_search(params, change))
+                    .await
+                    .is_err()
+            } else {
+                let request = serde_json::from_value(json!({"from": "revision=HEAD"}))?;
+                Box::pin(server.change(Parameters(request))).await.is_err()
+            };
+            assert!(refused, "the save is never published");
+            let prepared = async {
+                while !reads.holds_commit(&head) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(RECONCILED_READ_MAX, prepared).await?;
+        }
+        Ok(())
+    }
+
+    /// A comparison that does not name the commit under preparation answers beside it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_comparison_without_the_prepared_commit_does_not_wait_for_it() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = fs::canonicalize(directory.path())?;
+        super::hermetic_workspace(&root, "")?;
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        rift_history::fixture::init(&root);
+        rift_history::fixture::commit_all(&root, "one function");
+        let earlier = rift_history::Repository::open(&root)?
+            .resolve("HEAD")?
+            .commit_id();
+        fs::write(root.join("lib.rs"), "pub fn lantern() {}\n")?;
+        rift_history::fixture::commit_all(&root, "another function");
+        let assembled = unsupervised_server(&root).await?;
+        let server = &assembled.server;
+
+        let reads = server.published_reads().await;
+        let (begins, begun) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        let preparing = std::thread::spawn(move || {
+            reads.prepare_commit(&|| {
+                let _ = begins.send(());
+                // Ends when the test drops its sender.
+                let _ = released.lock().map(|released| released.recv());
+                true
+            })
+        });
+        begun.recv_timeout(RECONCILED_READ_MAX)?;
+
+        for from in [json!({"cached": true}), json!({"revision": earlier})] {
+            let params: SearchParams =
+                serde_json::from_value(json!({"change": {"from": from, "to": {}}}))?;
+            let change = params.change.clone().ok_or("a comparison")?;
+            let params = (params, super::SearchRows::Page);
+            let compared = Box::pin(server.change_search(params, change));
+            let _ = tokio::time::timeout(RECONCILED_READ_MAX, compared).await??;
+        }
+        assert!(!preparing.is_finished(), "the preparation is still held");
+        drop(release);
+        let ended = preparing.join().map_err(|_| "the preparation panicked")?;
+        assert!(ended.is_err(), "the preparation was cancelled");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_capture_movement_names_the_recorded_files_and_the_configuration_file() -> TestResult
     {
@@ -11475,6 +11882,175 @@ done
             refusal.message.contains("injected capture failure"),
             "{refusal:?}"
         );
+        Ok(())
+    }
+
+    /// Fails as a capture does whose file `lib.rs` moved while it was read.
+    fn moving_files<Answer>() -> Result<Answer, super::RiftError> {
+        errors::index::workspace_changed_during_capture()
+            .path("lib.rs")
+            .fail()
+    }
+
+    /// Files that move under more captures than one attempt makes hold a read back, and it
+    /// answers once they are quiet. Nobody is asked for the whole workspace.
+    #[tokio::test]
+    async fn a_read_waits_while_files_move_under_its_captures() -> TestResult {
+        const MOVING_CAPTURES: usize = 2 * super::INDEX_CAPTURE_ATTEMPTS_MAX + 1;
+        let (directory, server) = fixture().await?;
+        let root = fs::canonicalize(directory.path())?;
+        let captures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&captures);
+        let observed = server.validation.observed_epoch();
+        server.force_capture(move |current| {
+            if counted.fetch_add(1, Ordering::SeqCst) < MOVING_CAPTURES {
+                return moving_files();
+            }
+            captured_tree(&root, current)
+        });
+        let answer = tokio::time::timeout(RECONCILED_READ_MAX, run_search(&server, "beacon"));
+        assert!(!answer.await??.results.is_empty());
+        assert!(captures.load(Ordering::SeqCst) > MOVING_CAPTURES);
+        assert_eq!(server.validation.observed_epoch(), observed);
+        Ok(())
+    }
+
+    /// Files that never come to rest end a read at its own deadline, with the progress of the
+    /// index, and not before.
+    #[tokio::test]
+    async fn a_read_over_files_that_never_rest_ends_at_its_deadline() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = fs::canonicalize(directory.path())?;
+        super::hermetic_workspace(&root, "[server]\nreadiness_timeout = '1s'\n")?;
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        let assembled = unsupervised_server(&root).await?;
+        let captures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&captures);
+        assembled.server.force_capture(move |_current| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            moving_files()
+        });
+        let refusal = run_search(&assembled.server, "beacon")
+            .await
+            .expect_err("no capture succeeds");
+        assert!(captures.load(Ordering::SeqCst) > super::INDEX_CAPTURE_ATTEMPTS_MAX);
+        assert!(refusal.message.contains("1000ms"), "{refusal:?}");
+        Ok(())
+    }
+
+    /// The comparison after a query finds files that move: the tree is another one by then,
+    /// and the query starts over instead of failing.
+    #[tokio::test]
+    async fn a_tree_that_moves_under_its_comparison_does_not_match() -> TestResult {
+        let (_directory, server) = fixture().await?;
+        let current = Arc::clone(&server.published.read().await.current);
+        assert!(server.tree_matches(&current).await?);
+        server.force_capture(|_current| moving_files());
+        assert!(!server.tree_matches(&current).await?);
+        Ok(())
+    }
+
+    /// A Git command that still writes files leaves a read waiting: it answers from the files
+    /// of one state, once the command removed its index lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_read_waits_for_the_end_of_a_git_command_that_writes_files() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = fs::canonicalize(directory.path())?;
+        let configuration =
+            "[server]\nversion_control_timeout = '30s'\nreadiness_timeout = '60s'\n";
+        super::hermetic_workspace(&root, configuration)?;
+        let write = |file: &str, branch: &str| {
+            let text = format!("pub fn branch_{branch}_{file}() {{}}\n");
+            fs::write(root.join(format!("{file}.rs")), text)
+        };
+        for file in ["one", "two", "three"] {
+            write(file, "old")?;
+        }
+        rift_history::fixture::init(&root);
+        rift_history::fixture::commit_all(&root, "the old branch");
+        let assembled = unsupervised_server(&root).await?;
+        let UnsupervisedServer {
+            server,
+            context,
+            _invalidations: invalidations,
+        } = assembled;
+        let validation = Arc::clone(&context.validation);
+        let watcher = unwatched(&root, &validation)?;
+        let supervisor = tokio::spawn(crate::validation::run_index_supervisor_with(
+            watcher,
+            invalidations,
+            context,
+            build_workspace_candidate,
+        ));
+        assert!(!run_search(&server, "branch_old").await?.results.is_empty());
+
+        let lock = root.join(".git/index.lock");
+        fs::write(&lock, "")?;
+        write("one", "new")?;
+        write("two", "new")?;
+        let named = [
+            CoreProjectPath::new("one.rs")?,
+            CoreProjectPath::new("two.rs")?,
+        ];
+        let named = validation.observe_paths(named)?;
+        // The index takes the first files while the command goes on.
+        let rebuilt = async {
+            while server.published.read().await.current.epoch < named {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(RECONCILED_READ_MAX, rebuilt).await?;
+        let read = run_search(&server, "branch");
+        tokio::pin!(read);
+        let (recorder, drain) = rift_tracing::ScopedRecorder::builder()
+            .capture("rift_mcp=debug")
+            .install()?;
+        let drain = std::cell::RefCell::new(drain);
+        let is_waiting = || {
+            let records = drain.borrow_mut().queued_records();
+            let mut messages = records.iter().map(|record| record.message().to_owned());
+            messages.any(|message| message == "a read waits for the files a Git command writes")
+        };
+        waits_after(read.as_mut(), is_waiting, "the command still writes").await;
+        drop(recorder);
+
+        write("three", "new")?;
+        validation.observe_paths([CoreProjectPath::new("three.rs")?])?;
+        fs::remove_file(&lock)?;
+        validation.observe_git_control()?;
+        let answer = tokio::time::timeout(RECONCILED_READ_MAX, read).await??;
+        let answer = serde_json::to_string(&answer.results)?;
+        for file in ["one", "two", "three"] {
+            assert!(answer.contains(&format!("branch_new_{file}")), "{answer}");
+            assert!(!answer.contains(&format!("branch_old_{file}")), "{answer}");
+        }
+        validation.cancellation.cancel();
+        supervisor.await?;
+        Ok(())
+    }
+
+    /// A read whose time ends while a Git command writes is refused with that reason: an
+    /// answer could hold files of two states.
+    #[tokio::test]
+    async fn a_read_is_refused_while_a_git_command_writes_past_its_deadline() -> TestResult {
+        use crate::validation::GitWrites;
+
+        let directory = tempfile::tempdir()?;
+        let root = fs::canonicalize(directory.path())?;
+        super::hermetic_workspace(&root, "[server]\nreadiness_timeout = '1s'\n")?;
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        let assembled = unsupervised_server(&root).await?;
+        let server = &assembled.server;
+        server.validation.note_git_writes(GitWrites::Checkout);
+        let refusal = run_search(server, "beacon")
+            .await
+            .expect_err("the command goes on");
+        assert!(
+            refusal.message.contains("a Git command still writes"),
+            "{refusal:?}"
+        );
+        server.validation.note_git_writes(GitWrites::Over);
+        assert!(!run_search(server, "beacon").await?.results.is_empty());
         Ok(())
     }
 
