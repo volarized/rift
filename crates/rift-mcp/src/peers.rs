@@ -201,6 +201,12 @@ impl PeerIndexes {
         );
     }
 
+    /// Indexed places in the repository, including those whose workspace is closed.
+    pub(crate) async fn indexed_places(&self) -> Option<BTreeSet<PathBuf>> {
+        let registry = self.registry.get()?.upgrade()?;
+        Some(registry.indexed_places().await)
+    }
+
     /// Worktrees whose complete index this serving process holds now.
     pub(crate) async fn indexed_roots(&self) -> std::collections::BTreeSet<PathBuf> {
         let mut indexed = std::collections::BTreeSet::new();

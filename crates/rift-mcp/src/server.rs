@@ -6066,6 +6066,7 @@ fn map_worktree_rows(
     worktrees: Vec<rift_history::GitWorktree>,
     stored: Vec<crate::index_management::WorktreeEntry>,
     indexed: &std::collections::BTreeSet<PathBuf>,
+    places: Option<&std::collections::BTreeSet<PathBuf>>,
 ) -> Vec<rift_protocol::map::MapWorktree> {
     let mut worktrees = worktrees
         .into_iter()
@@ -6076,6 +6077,13 @@ fn map_worktree_rows(
         .filter_map(|entry| {
             let worktree = worktrees.remove(&entry.root)?;
             let state = map_worktree_state(&entry.state, indexed.contains(&entry.root));
+            let state = if state == rift_protocol::map::MapWorktreeState::Indexed
+                && places.is_some_and(|places| !places.contains(&entry.root))
+            {
+                rift_protocol::map::MapWorktreeState::NotIndexed
+            } else {
+                state
+            };
             Some(rift_protocol::map::MapWorktree {
                 context: rift_protocol::context::ReadContext::default()
                     .with_worktree(
@@ -6160,7 +6168,11 @@ impl RiftMcp {
                 .filter(|_| current.preparation.is_none())
                 .collect(),
         };
-        map.worktrees = map_worktree_rows(worktrees, stored, &indexed);
+        let places = match &self.peers {
+            Some(peers) => peers.indexed_places().await,
+            None => None,
+        };
+        map.worktrees = map_worktree_rows(worktrees, stored, &indexed, places.as_ref());
         if !map.worktrees.is_empty() {
             let server = match self.validation.server_settings() {
                 Some(settings) => settings.current(),

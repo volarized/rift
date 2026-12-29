@@ -702,6 +702,31 @@ impl RiftMcp {
         BackgroundProgress::Preparing { percent }
     }
 
+    /// Stores the rows and provider facts before the workspace can close.
+    #[cfg(not(windows))]
+    pub(crate) async fn save_background_index(&self) -> Result<(), RiftError> {
+        let revision = self
+            .published
+            .read()
+            .await
+            .current
+            .reads
+            .tree_revision()
+            .to_owned();
+        let operation = "store background index";
+        tokio::time::timeout(
+            Duration::from_secs(120),
+            lexical_write(&self.lexical, &revision, operation),
+        )
+        .await
+        .map_err(|_| unavailable(operation, "the lexical write did not finish"))??;
+        let cache = self.lanes.content_cache();
+        self.lanes
+            .read
+            .run(operation, move || cache.flush_repository())
+            .await
+    }
+
     /// Registers a sync of this worktree in the line for the collection lane at asked
     /// priority. The sync keeps the ticket until it ends: its place counts from the
     /// request, through the workspace preparation, until its first turn. The ticket keeps
@@ -1026,23 +1051,29 @@ fn stopped() -> RiftError {
 }
 
 async fn wait_for_publication(lane: &LexicalLane, revision: &str) -> Result<(), RiftError> {
-    let wait = async {
-        loop {
-            let landed = lane.landed();
-            match lane.commit_report(revision).state {
-                LexicalCommitState::Settled => return Ok(()),
-                LexicalCommitState::Owed { cause } => {
-                    return Err(unavailable("sync index", cause));
-                }
-                LexicalCommitState::Committing => landed.await,
-            }
-        }
-    };
     // The lane can write several bounded transactions. An explicit sync waits longer
     // than a read, while still returning if a stopped lane owes an answer.
-    tokio::time::timeout(SYNC_WRITE_TIMEOUT, wait)
-        .await
-        .map_err(|_| unavailable("sync index", "the lexical write did not finish in one hour"))?
+    tokio::time::timeout(
+        SYNC_WRITE_TIMEOUT,
+        lexical_write(lane, revision, "sync index"),
+    )
+    .await
+    .map_err(|_| unavailable("sync index", "the lexical write did not finish in one hour"))?
+}
+
+async fn lexical_write(
+    lane: &LexicalLane,
+    revision: &str,
+    operation: &'static str,
+) -> Result<(), RiftError> {
+    loop {
+        let landed = lane.landed();
+        match lane.commit_report(revision).state {
+            LexicalCommitState::Settled => return Ok(()),
+            LexicalCommitState::Owed { cause } => return Err(unavailable(operation, cause)),
+            LexicalCommitState::Committing => landed.await,
+        }
+    }
 }
 
 async fn finish_trigrams(index: &rift_search::SearchIndex) -> Result<(), RiftError> {

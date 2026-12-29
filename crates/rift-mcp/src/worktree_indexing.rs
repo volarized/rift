@@ -19,7 +19,7 @@ use crate::server::RiftMcp;
 /// stopped workspace stores nothing after its leaving is stored.
 static SERVED: Mutex<()> = Mutex::new(());
 
-/// One worktree the server keeps indexed.
+/// One worktree selected for background indexing.
 #[derive(Clone, Debug)]
 pub(crate) struct Wanted {
     entry: WorktreeEntry,
@@ -117,7 +117,7 @@ fn unrecorded(repository: &Path, root: &Path) -> Result<Option<Wanted>, RiftErro
 
 /// Stores `worktree` as indexed with the `totals` its served index holds, unless `stop`
 /// ended the workspace.
-fn store_served(
+pub(crate) fn store_served(
     repository: &Path,
     worktree: &Wanted,
     totals: (u64, u64),
