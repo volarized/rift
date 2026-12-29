@@ -316,6 +316,17 @@ error_namespace! {
         },
     }
 
+    configuration_shared_process {
+        message = "{language} uses the shared language server {process}",
+        action = "set {setting} instead of {variable}",
+        fields = {
+            language: required(string),
+            process: required(string),
+            setting: required(string),
+            variable: required(string),
+        },
+    }
+
     configuration_unit_parse {
         message = "configuration value does not use its required unit form",
         action = "correct the reported configuration field, then retry",
@@ -333,17 +344,6 @@ error_namespace! {
             io: required(string),
             path: required(string),
             source: optional(source),
-        },
-    }
-
-    configuration_shared_process {
-        message = "{language} uses the shared language server {process}",
-        action = "set {setting} instead of {variable}",
-        fields = {
-            language: required(string),
-            process: required(string),
-            setting: required(string),
-            variable: required(string),
         },
     }
 
