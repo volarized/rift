@@ -95,6 +95,7 @@ error_namespace! {
         message = "workspace configuration failed validation",
         action = "correct the reported configuration field, then retry",
         fields = {
+            cause: optional(cause, hidden),
             detail: optional(string),
             field: optional(string),
             file: optional(string),
@@ -117,7 +118,7 @@ error_namespace! {
         fields = {
             detail: required(string),
             file: required(string),
-            path: required(string),
+            path: required(path),
         },
     }
 
@@ -318,6 +319,14 @@ error_namespace! {
         },
     }
 
+    configuration_toml_invalid {
+        message = "TOML syntax is invalid: {excerpt}",
+        action = "correct the TOML syntax, then retry",
+        fields = {
+            excerpt: required(lines),
+        },
+    }
+
     configuration_unit_parse {
         message = "configuration value does not use its required unit form",
         action = "correct the reported configuration field, then retry",
@@ -333,7 +342,7 @@ error_namespace! {
         fields = {
             file: required(string),
             io: required(string),
-            path: required(string),
+            path: required(path),
             source: optional(source),
         },
     }

@@ -1,13 +1,16 @@
 use crate::workspace_client::{TestResult, served_workspace};
 use rift_mcp::skill::{SKILL_DESCRIPTION, SKILL_NAME, SkillForm, generate};
-use rmcp::ServiceExt as _;
 use rmcp::model::{ErrorCode, GetSkillRequestParams, ReadResourceRequestParams, SkillResources};
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
 #[tokio::test]
 async fn skills_extension_serves_generated_files_and_refuses_unknown_skills() -> TestResult {
-    let (directory, client, server_task) = served_workspace(&[], None).await?;
+    let port = crate::serving_port::assigned_port()?;
+    let (directory, client, server_task) =
+        served_workspace(&[], Some(format!("[server]\nport = {port}\n"))).await?;
     let info = client.peer_info().ok_or("server initialized")?;
     let capabilities = serde_json::to_value(&info.capabilities)?;
     assert_eq!(
@@ -18,7 +21,19 @@ async fn skills_extension_serves_generated_files_and_refuses_unknown_skills() ->
 
     client.cancel().await?;
     server_task.await?;
-    let (client, server_task) = Box::pin(modern_client(directory.path())).await?;
+    let (shutdown, server) = crate::http_serve::served(directory.path()).await?;
+    let transport = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(crate::http_serve::mcp_url(&server))
+            .auth_header(server.token().to_owned()),
+    );
+    let client = rmcp::serve_client_with_lifecycle(
+        (),
+        transport,
+        rmcp::ClientLifecycleMode::Discover {
+            preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
+        },
+    )
+    .await?;
 
     let listed = client
         .list_skills(Some(rmcp::model::PaginatedRequestParams::default()))
@@ -62,32 +77,45 @@ async fn skills_extension_serves_generated_files_and_refuses_unknown_skills() ->
         "skill://rift/references/tools.md",
         "skill://rift/../SKILL.md",
     ] {
-        let refused = client
-            .get_skill(GetSkillRequestParams::new(uri))
-            .await
-            .expect_err("unknown skill");
-        let rmcp::ServiceError::McpError(error) = refused else {
-            return Err(format!("expected MCP error: {refused:?}").into());
-        };
+        let error = refusal(client.get_skill(GetSkillRequestParams::new(uri)).await)?;
         assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
     }
+    let long = format!("skill://{}", "a".repeat(100_000));
+    let error = refusal(
+        client
+            .get_skill(GetSkillRequestParams::new(long.clone()))
+            .await,
+    )?;
+    assert_eq!(
+        error.message,
+        format!("no skill is published at \"{}...\"", &long[..200])
+    );
     for uri in [
         "skill://rift/../SKILL.md",
         "skill://rift/SKILL.md?raw=1",
         "skill://rift/other.md",
     ] {
-        let error = client
-            .read_resource(ReadResourceRequestParams::new(uri))
-            .await
-            .expect_err("unknown resource");
-        let rmcp::ServiceError::McpError(error) = error else {
-            return Err("expected MCP error".into());
-        };
+        let error = refusal(
+            client
+                .read_resource(ReadResourceRequestParams::new(uri))
+                .await,
+        )?;
         assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
     }
     client.cancel().await?;
-    server_task.await?;
+    shutdown.cancel();
+    crate::http_serve::stopped_within_deadline(server).await?;
     Ok(())
+}
+
+/// The error the server answered to a request it had to refuse.
+fn refusal<T: std::fmt::Debug>(
+    answer: Result<T, rmcp::ServiceError>,
+) -> Result<rmcp::ErrorData, Box<dyn std::error::Error>> {
+    match answer {
+        Err(rmcp::ServiceError::McpError(error)) => Ok(error),
+        other => Err(format!("expected MCP error: {other:?}").into()),
+    }
 }
 
 async fn verify_file(
@@ -117,31 +145,4 @@ async fn verify_file(
     assert_eq!(text, expected);
     assert_eq!(mime_type.as_deref(), Some("text/markdown"));
     Ok(())
-}
-
-async fn modern_client(
-    root: &std::path::Path,
-) -> TestResult<(
-    rmcp::service::RunningService<rmcp::RoleClient, ()>,
-    tokio::task::JoinHandle<()>,
-)> {
-    crate::global_api::configure_empty(root)?;
-    let server =
-        rift_mcp::RiftMcp::build(root, rift_index::WorkspaceIndexLimits::default()).await?;
-    let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
-    let task = tokio::spawn(async move {
-        let held = server.clone();
-        let service = server.serve(server_transport).await.expect("server starts");
-        service.waiting().await.expect("server stops");
-        held.engine_pool().await.shutdown().await;
-    });
-    let client = rmcp::serve_client_with_lifecycle(
-        (),
-        client_transport,
-        rmcp::ClientLifecycleMode::Discover {
-            preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
-        },
-    )
-    .await?;
-    Ok((client, task))
 }

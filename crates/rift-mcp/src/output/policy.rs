@@ -4,9 +4,9 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use rmcp::model::{
-    CallToolResult, ClientNotification, ClientRequest, CustomResult, Extensions, JsonObject,
-    ListToolsResult, ProtocolVersion, ReadResourceResult, ResourceContents, ServerConfig,
-    ServerResult,
+    CallToolResult, ClientNotification, ClientRequest, CustomResult, ErrorCode, Extensions,
+    JsonObject, ListToolsResult, ProtocolVersion, ReadResourceResult, ResourceContents,
+    ServerConfig, ServerResult,
 };
 use rmcp::service::{NotificationContext, RequestContext, RoleServer};
 use rmcp::{ErrorData, Service};
@@ -43,7 +43,19 @@ impl<S: Service<RoleServer>> Service<RoleServer> for ServedResults<S> {
             }
             _ => {}
         }
-        server_info(self.service.handle_request(request, context).await?)
+        let result = self
+            .service
+            .handle_request(request, context)
+            .await
+            .map_err(|mut error| {
+                if error.code == ErrorCode::INVALID_PARAMS
+                    && let Some(message) = crate::skills::bounded_uri_refusal(&error.message)
+                {
+                    error.message = message.into();
+                }
+                error
+            })?;
+        server_info(result)
     }
 
     async fn handle_notification(

@@ -1031,7 +1031,7 @@ fn authenticated_router(
 }
 
 /// rmcp's HTTP service requires a `ServerHandler`, so results receive the same
-/// metadata as stdio at the HTTP response boundary.
+/// metadata and bounded skill URI refusals as stdio at the HTTP response boundary.
 /// A notification or request before the result makes rmcp fall back to
 /// `text/event-stream`, which this middleware passes through without adding metadata.
 /// Only the `subscriptions/listen` stream sends such messages, and rmcp names the server
@@ -1049,11 +1049,20 @@ pub(crate) async fn server_result_metadata(response: Response) -> Response {
     let Ok(mut message) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return Response::from_parts(parts, axum::body::Body::from(bytes));
     };
-    let Some(result) = message.get_mut("result") else {
+    if let Some(result) = message.get_mut("result") {
+        if crate::output::result_metadata(result).is_err() {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    } else if message
+        .pointer("/error/code")
+        .and_then(serde_json::Value::as_i64)
+        == Some(i64::from(rmcp::model::ErrorCode::INVALID_PARAMS.0))
+        && let Some(text) = message.pointer_mut("/error/message")
+        && let Some(bounded) = text.as_str().and_then(crate::skills::bounded_uri_refusal)
+    {
+        *text = serde_json::Value::String(bounded);
+    } else {
         return Response::from_parts(parts, axum::body::Body::from(bytes));
-    };
-    if crate::output::result_metadata(result).is_err() {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     parts.headers.remove(header::CONTENT_LENGTH);
     Response::from_parts(parts, axum::body::Body::from(message.to_string()))

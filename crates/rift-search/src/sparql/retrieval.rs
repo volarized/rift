@@ -130,7 +130,7 @@ pub(super) fn rewrite(
         _ => "",
     };
     if ![SEARCH_SERVICE, FLOWS_SERVICE].contains(&service) {
-        return super::query::refused(&format!("SERVICE {name}"));
+        return super::query::refused(&format!("SERVICE {}", super::inventory::written(name)));
     }
     let flows = service == FLOWS_SERVICE;
     let (mut request, scope_choice, written) = request(inner, flows)?;
@@ -545,14 +545,14 @@ fn decode_request(
         .remove("include")
         .map(serde_json::from_value::<RetrievalInclude>)
         .transpose()
-        .map_err(|error| invalid(&error.to_string()))?;
+        .map_err(|error| invalid(&rift_core::excerpt(&error.to_string())))?;
     let mut scope_choice = if flows || fields.contains_key(SCOPE_FIELD) {
         ScopeChoice::Service
     } else {
         ScopeChoice::Workspace
     };
     let mut request: SearchParams = serde_json::from_value(Value::Object(fields))
-        .map_err(|error| invalid(&error.to_string()))?;
+        .map_err(|error| invalid(&rift_core::excerpt(&error.to_string())))?;
     if !flows {
         accept_page_inputs(&request)?;
     }

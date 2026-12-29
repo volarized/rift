@@ -4,7 +4,7 @@ use rift_protocol::error::ErrorCode;
 use rift_protocol::mcp_sources::{SourceEntry, SourcesToolResult};
 
 use super::layout;
-use crate::output::text::{TextError, TextWriter};
+use crate::output::text::{TextError, TextWriter, visible};
 
 /// Writes each source in request order: `<address> | lines a-b | page p/n`, the context line, an
 /// empty line, then the lines as they are, a blank line between two sources.
@@ -39,7 +39,9 @@ pub(super) fn render(out: &mut TextWriter, answer: &SourcesToolResult) -> Result
                 };
                 let head = format!("{} {verdict}", failure.source);
                 layout::element(out, &head, &context)?;
-                out.raw_lines(0, &failure.message)?;
+                for line in failure.message.split('\n') {
+                    out.raw_line(0, &visible(line))?;
+                }
             }
         }
     }

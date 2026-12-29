@@ -15,7 +15,7 @@ use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
 use spargebra::vocab::sparql;
 
 use super::expression::GROUP_CONCAT_PREFIX;
-use super::inventory::{EdgeReification, SemanticInventory};
+use super::inventory::{EdgeReification, SemanticInventory, written};
 use super::limits::GraphLimits;
 use super::query::refused;
 use super::retrieval::{self, RetrievalSelection};
@@ -372,7 +372,7 @@ fn admit_pattern<'a>(
             return refused("RDF 1.0 statement reification");
         }
         QueryExpression::Service { name, .. } if pending.in_retrieval => {
-            return refused(&format!("SERVICE {name}"));
+            return refused(&format!("SERVICE {}", written(name)));
         }
         QueryExpression::Service { .. } => {
             let selected = retrieval::rewrite(pattern, admission.retrieval.len())?;
@@ -393,7 +393,7 @@ fn admit_pattern<'a>(
             } else {
                 admission.symbol_only = false;
                 admission.history.supported = false;
-                admission.refuse_inventory(format!("GRAPH {name}"));
+                admission.refuse_inventory(format!("GRAPH {}", written(name)));
                 admission.read_predicates(None);
             }
         }

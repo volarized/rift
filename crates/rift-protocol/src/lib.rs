@@ -6,6 +6,7 @@
 //! into the docs, so the served surface and the documented surface cannot
 //! drift apart.
 
+pub mod address_list;
 pub mod canonical;
 pub mod change;
 mod retained_size;

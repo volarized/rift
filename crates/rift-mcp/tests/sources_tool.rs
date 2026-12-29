@@ -9,6 +9,8 @@ use crate::workspace_client::{
     ServedWorkspace, TestResult, failed_call, served_prepared_workspace, tool_request,
 };
 use rift_history::fixture::printed_folder;
+#[cfg(unix)]
+use rift_protocol::error::{ErrorCode, RetryDirective};
 use rmcp::service::RunningService;
 use serde_json::{Value, json};
 
@@ -515,6 +517,62 @@ async fn a_list_of_failing_addresses_is_an_answer_for_sources_and_symbols() -> T
         ))
         .await?;
     assert_eq!(symbols.is_error, Some(false), "{symbols:?}");
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_path_that_is_no_served_file_answers_with_its_reason() -> TestResult {
+    let (_directory, client, server_task) = served_prepared(None, |root| {
+        std::fs::write(root.join(".gitignore"), "secret.txt\n").expect("ignore file");
+        std::fs::write(root.join("secret.txt"), "x\n").expect("ignored file");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("gone", root.join("dangling")).expect("link");
+    })
+    .await?;
+    let paths = [
+        "secret.txt",
+        "src",
+        "target/x",
+        "target/a%E2%80%A8b%E2%80%AEc",
+    ];
+    let addresses = paths.map(|path| format!("rift://source?namespace=local&path={path}"));
+    let (answer, text) = read(&client, json!({"source": addresses})).await?;
+    for (index, reason) in [
+        "secret.txt cannot be read: Git ignores it",
+        "src cannot be read: it is a folder",
+        "target/x cannot be read: Rift reads no file or folder named `target`",
+        "target/a\\u{2028}b\\u{202e}c cannot be read: Rift reads no file or folder",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let entry = &answer["sources"][index];
+        assert_eq!(entry["code"], "content_unavailable", "{answer}");
+        let message = entry["message"].as_str().ok_or("message")?;
+        assert!(message.starts_with(reason), "{message}");
+        assert!(text.contains(message), "{text}");
+    }
+    #[cfg(unix)]
+    {
+        let dangling = failed_call(
+            client
+                .call_tool(tool_request(
+                    "sources",
+                    &json!({"source": "rift://source?namespace=local&path=dangling"}),
+                ))
+                .await,
+        )?;
+        assert_eq!(dangling.code, ErrorCode::StorageFailure, "{dangling:?}");
+        assert_eq!(dangling.retry, RetryDirective::SameRequest, "{dangling:?}");
+    }
+    let single = failed_call(
+        client
+            .call_tool(tool_request("sources", &json!({"source": addresses[0]})))
+            .await,
+    )?;
+    assert!(single.message.contains("Git ignores it"), "{single:?}");
     client.cancel().await?;
     server_task.await?;
     Ok(())

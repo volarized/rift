@@ -21,7 +21,7 @@
 use rift_protocol::mcp_flows::{CandidateFlow, CandidateFlowStep, FlowEndpoint, SeveralTargets};
 
 use super::layout;
-use crate::output::text::{TextError, TextWriter};
+use crate::output::text::{TextError, TextWriter, visible};
 
 /// Label of a hop whose edge kind the answer does not name.
 const UNNAMED_EDGE: &str = "edge";
@@ -52,7 +52,7 @@ pub(super) fn flow(
     };
     let mut cells = vec![start.symbol.as_str().to_owned()];
     cells.extend(place(start));
-    out.raw_line(0, &cells.join(CELL_SEPARATOR))?;
+    out.raw_line(0, &visible(&cells.join(CELL_SEPARATOR)))?;
     let rows = hops
         .iter()
         .map(|step| {

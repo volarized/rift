@@ -168,7 +168,7 @@ pub(crate) fn bounded_causes(
         }
         causes.push(wire::ErrorCause {
             code,
-            message: current.to_string(),
+            message: rift_error::cause_text(current),
             retry,
         });
         source = current.source();
@@ -276,6 +276,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.server.read_engine_answer",
                 "rift.server.read_source_conflict",
                 "rift.server.read_source_not_text",
+                "rift.server.read_source_excluded",
                 "rift.server.read_source_unavailable",
             ],
         ),
@@ -476,6 +477,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
             &[
                 "rift.client.body_limit",
                 "rift.server.read_flows_bound",
+                "rift.server.read_limit_exceeded",
                 "rift.server.read_result_bound",
                 "rift.analysis.documentation_limit_exceeded",
                 "rift.analysis.package_input_too_many_bytes",
@@ -1182,6 +1184,31 @@ mod tests {
             "socket gone"
         );
         assert_eq!(rift_error::causes(&failure), ["socket gone"]);
+    }
+
+    /// The message, each cause and the JSON-RPC error show a supplied text on one line, so the
+    /// action still follows the message.
+    #[test]
+    fn a_supplied_text_stays_on_one_line_in_an_answer() {
+        let failure = super::McpFailure::new(RiftError::new(
+            ErrorSlug::new("rift.test.mcp_supplied"),
+            "key {key} is unknown",
+            "remove the key",
+            vec![
+                ErrorContext::new("key", "agent\na"),
+                ErrorContext::with_flags(
+                    "source",
+                    ErrorValue::source(std::io::Error::other("line\nfeed")),
+                    false,
+                    false,
+                ),
+            ],
+        ));
+        let phase = wire::ErrorPhase::Read;
+        let answer = failure.wire_error(phase);
+        assert_eq!(answer.message, "key agent\\na is unknown; remove the key");
+        assert_eq!(answer.causes[0].message, "line\\nfeed");
+        assert_eq!(failure.tool_error(phase).message, answer.message);
     }
 
     #[test]

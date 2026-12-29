@@ -60,6 +60,8 @@ pub(crate) fn retrieval_publication(
 const SLOTS_DEFAULT: usize = 256;
 // The largest `[search.query] retained_views`, `QUERY_RETAINED_VIEWS_MAX`; a test pins it.
 const RELEASED_KEYS_MAX: usize = 4096;
+/// Most symbols the refusal of a source selection names; the rest are counted.
+const REFUSED_SYMBOLS_NAMED_MAX: usize = 3;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -791,15 +793,27 @@ pub(in crate::server) fn naming_context(
         errors::server::read_selection()
             .operation(operation)
             .detail(format!(
-                "source {source} is not a source of {} in context {context}",
-                symbols
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                "source {} is not a source of {} in context {context}",
+                rift_core::excerpt(source.as_str()),
+                named_symbols(symbols)
             ))
             .error(),
     )
+}
+
+/// The first `REFUSED_SYMBOLS_NAMED_MAX` of `symbols`, each shortened, and how many follow.
+fn named_symbols(symbols: &rift_protocol::symbol_read::SymbolFqdns) -> String {
+    let mut symbols = symbols.iter();
+    let named: Vec<_> = symbols
+        .by_ref()
+        .take(REFUSED_SYMBOLS_NAMED_MAX)
+        .map(|symbol| rift_core::excerpt(symbol.as_str()))
+        .collect();
+    let named = named.join(", ");
+    match symbols.count() {
+        0 => named,
+        remaining => format!("{named} and {remaining} more"),
+    }
 }
 
 pub(in crate::server) fn read_failure(error: RiftError) -> ToolFailure {
@@ -1495,6 +1509,47 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn a_refused_selection_shows_a_bounded_part_of_its_addresses() -> TestResult {
+        let long = "a".repeat(100_000);
+        let source = format!("rift://source?namespace=local&path={long}");
+        let symbols =
+            ["b", "c", "d", "e", "f"].map(|name| format!("rift://symbol/rust/app#{name}{long}"));
+        let shown = symbols
+            .each_ref()
+            .map(|symbol| format!("{}...", &symbol[..200]));
+        for (count, named) in [
+            (1, shown[0].clone()),
+            (3, shown[..3].join(", ")),
+            (5, format!("{} and 2 more", shown[..3].join(", "))),
+        ] {
+            let refused = super::read_failure(
+                rift_error::errors::server::read_selection()
+                    .operation("edges")
+                    .detail("selection")
+                    .error(),
+            );
+            let refused = super::naming_context(
+                refused,
+                "edges",
+                &serde_json::from_value(serde_json::json!(symbols[..count]))?,
+                Some(&rift_protocol::identity::SourceAddress::parse(&source)?),
+                &serde_json::from_value(
+                    serde_json::json!({"value": "worktree=.", "worktree": "/work"}),
+                )?,
+            );
+            let super::ToolFailure::Registered(error, _) = refused else {
+                return Err("a registered failure".into());
+            };
+            let expected = format!(
+                "source {}... is not a source of {named} in context worktree=.",
+                &source[..200]
+            );
+            assert!(error.registered().message().contains(&expected), "{error}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn retrieval_publication_requires_explicit_valid_metadata() {

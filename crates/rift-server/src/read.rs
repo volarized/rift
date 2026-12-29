@@ -51,7 +51,7 @@ pub use committed::{AwaitedCommit, CommitPreparation, ComparisonInProgress};
 pub use edges::{CandidateEdgeProjection, page_candidate_edges};
 pub use holders::DependencyHolders;
 pub use named::NamedFacts;
-pub use source_bytes::SourceFiles;
+pub use source_bytes::{SourceFiles, source_refusal};
 pub use symbol::{ProjectUse, SymbolPresence};
 
 /// Inputs for one cancellable current-tree read-service build.

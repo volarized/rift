@@ -217,7 +217,7 @@ impl ReadService {
         request: &rift_protocol::symbol_read::SymbolCandidatesParams,
         context: &rift_protocol::context::LocalContext,
     ) -> Result<rift_protocol::symbol_read::SymbolCandidatesResult, RiftError> {
-        request.check_page("symbols")?;
+        request.check_page()?;
         self.accept_revision(request.revision.as_ref())?;
         let catalog = self.index.symbol_candidates(request)?;
         if request.source.as_ref().is_some_and(|source| {

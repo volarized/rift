@@ -958,7 +958,7 @@ fn unplaced_address(
     address: &rift_protocol::identity::SymbolAddress,
     manager: &str,
 ) -> ToolFailure {
-    let module = address.path().module().join("/");
+    let module = rift_core::excerpt(&address.path().module().join("/"));
     read_failure(
         errors::server::read_invalid()
             .field("context")
@@ -1920,6 +1920,27 @@ mod tests {
             ToolFailure::Registered(failure, phase) => Some(failure.wire_error(*phase).code),
             ToolFailure::Router(_) => None,
         }
+    }
+
+    #[test]
+    fn an_unplaced_address_shows_a_bounded_part_of_its_module() -> TestResult {
+        let long = "a".repeat(100_000);
+        for (module, shown) in [
+            ("yaml/nodes".to_owned(), "yaml/nodes".to_owned()),
+            (format!("yaml/{long}"), format!("yaml/{}...", &long[..195])),
+        ] {
+            let address = format!("rift://symbol/python/{module}#load");
+            let address = rift_protocol::identity::SymbolAddress::parse(&address)?;
+            let ToolFailure::Registered(error, _) = unplaced_address(&address, "pypi") else {
+                return Err("a registered failure".into());
+            };
+            let expected = format!(
+                "no locked package is known to hold `{shown}`; name the package in `context`, \
+                 such as `package=pkg:pypi/<name>@<version>`"
+            );
+            assert!(error.registered().message().contains(&expected), "{error}");
+        }
+        Ok(())
     }
 
     #[test]

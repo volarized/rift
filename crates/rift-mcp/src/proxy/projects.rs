@@ -247,11 +247,10 @@ impl Registrations {
             .iter()
             .filter(|(_, registered)| matches!(registered.scope, IndexScope::Project(_)))
             .map(|(name, registered)| {
+                let root = rift_core::without_verbatim_prefix(&registered.root);
                 (
                     format!("context: project={name}"),
-                    rift_core::without_verbatim_prefix(&registered.root)
-                        .display()
-                        .to_string(),
+                    rift_core::visible(&root.display().to_string()).into_owned(),
                 )
             })
             .collect();
@@ -368,11 +367,9 @@ impl ProjectNaming {
             }
             Err(error) => format!("could not be read: {error}"),
         };
-        let written = rift_core::visible(&self.written);
-        let root = rift_core::without_verbatim_prefix(&self.root)
-            .display()
-            .to_string();
-        let root = rift_core::visible(&root);
+        let written = &self.written;
+        let root = rift_core::without_verbatim_prefix(&self.root);
+        let root = root.display();
         let registration = if self.saved {
             "rift.toml [projects]".to_owned()
         } else {

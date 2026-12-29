@@ -375,14 +375,14 @@ pub(crate) fn accept_address(
             return Ok(());
         }
         errors::server::context_address_worktree()
-            .address(address.as_str())
-            .worktree(named.worktree().as_str())
-            .context(if written.is_empty() {
+            .address(rift_core::excerpt(address.as_str()))
+            .worktree(rift_core::visible(named.worktree().as_str()))
+            .context(rift_core::excerpt(if written.is_empty() {
                 "worktree=."
             } else {
                 written
-            })
-            .opened(opened.worktree().as_str())
+            }))
+            .opened(rift_core::visible(opened.worktree().as_str()))
             .fail()
     };
     let reused = checkouts.0.contains_key(root);
@@ -787,14 +787,15 @@ pub(crate) fn change_selection(
 
 /// One row per worktree, as an error that lists them writes it:
 /// `context: worktree=agent-a  | /work/example-project/.claude/worktrees/agent-a  | main`.
+/// Hidden characters of a folder or branch stand as escapes, so each worktree keeps one row.
 pub(crate) fn worktree_rows(worktrees: &[ContextWorktree]) -> String {
-    let cells: Vec<(String, String, &str)> = worktrees
+    let cells: Vec<(String, String, String)> = worktrees
         .iter()
         .map(|worktree| {
             (
                 format!("context: {}", worktree.context_value()),
-                worktree.printed_root(),
-                worktree.branch().unwrap_or(DETACHED),
+                rift_core::visible(&worktree.printed_root()).into_owned(),
+                rift_core::visible(worktree.branch().unwrap_or(DETACHED)).into_owned(),
             )
         })
         .collect();
@@ -847,7 +848,7 @@ fn select_worktree<'a>(
             Worktree::Name(name) | Worktree::Path(name) => name,
         };
         errors::server::context_worktree_unknown()
-            .worktree(name)
+            .worktree(rift_core::excerpt(name))
             .worktrees(worktree_rows(worktrees))
             .error()
     })
@@ -870,8 +871,8 @@ fn project_folder(
         .filter(|folder| folder.is_dir() && folder.starts_with(&worktree.root))
         .ok_or_else(|| {
             errors::server::context_project_folder_missing()
-                .worktree(worktree.worktree.as_str())
-                .folder(relative.display().to_string())
+                .worktree(rift_core::visible(worktree.worktree.as_str()))
+                .folder(relative)
                 .error()
         })
 }

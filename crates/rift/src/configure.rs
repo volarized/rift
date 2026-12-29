@@ -623,7 +623,9 @@ fn toml_entry_is_current(entry: &toml_edit::Item) -> bool {
 /// Creates, updates, or strips `[mcp_servers.rift]` in a Codex `config.toml`,
 /// keeping the document's other tables, comments, and formatting.
 fn merge_toml(text: &str, change: Change) -> Result<Merged, MergeError> {
-    let mut document: toml_edit::DocumentMut = text.parse()?;
+    let mut document = text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|error| crate::config::toml_invalid(&error))?;
     let action = match change {
         Change::Remove => match document.get_mut(CODEX_CONTAINER) {
             None => McpAction::Absent,
@@ -1304,6 +1306,25 @@ mod tests {
             Err(super::McpShape::UnclosedComment)
         );
         assert!(ZED.merge("{} /* open", Change::Write).is_err());
+    }
+
+    #[test]
+    fn toml_merge_shows_the_line_of_a_syntax_error() {
+        let refused = merge_toml("model = \"o3\"\n[mcp_servers", Change::Write)
+            .expect_err("the table header has no end")
+            .to_string();
+        let mut lines = refused.lines();
+        assert!(
+            lines
+                .next()
+                .is_some_and(|line| line.starts_with("TOML syntax is invalid: ")),
+            "{refused}"
+        );
+        assert!(
+            lines.clone().any(|line| line == "  2 | [mcp_servers"),
+            "{refused}"
+        );
+        assert!(lines.all(|line| line.starts_with("  ")), "{refused}");
     }
 
     #[test]

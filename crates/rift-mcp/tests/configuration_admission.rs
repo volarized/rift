@@ -152,6 +152,37 @@ async fn breaking_the_file_after_boot_gates_the_next_request() -> TestResult {
     Ok(())
 }
 
+/// A key of the file that holds a line break stays on one line in the answer of a tool and in
+/// the error of a resource read.
+#[tokio::test]
+async fn a_key_with_a_line_break_stays_on_one_line_in_each_answer() -> TestResult {
+    let directory = workspace_with(Some("[telemetry]\n\"agent\\na\" = true\n"))?;
+    let client = client_for(directory.path()).await?;
+
+    let refused = refused_search(&client).await?;
+    assert_eq!(refused.code, ErrorCode::ConfigurationInvalid);
+    assert!(
+        refused.text.contains("key telemetry.agent\\na, location"),
+        "{}",
+        refused.text
+    );
+    let outcome = client
+        .read_resource(rmcp::model::ReadResourceRequestParams::new("rift://map"))
+        .await;
+    let Err(rmcp::ServiceError::McpError(error)) = outcome else {
+        return Err(format!("the map must be refused: {outcome:?}").into());
+    };
+    assert!(
+        error.message.contains("key telemetry.agent\\na, location"),
+        "{}",
+        error.message
+    );
+    assert!(!error.message.contains('\n'), "{}", error.message);
+
+    client.cancel().await?;
+    Ok(())
+}
+
 /// A workspace carrying an unknown table refuses every read until the operator removes it.
 #[tokio::test]
 async fn unknown_table_fails_reads_typed() -> TestResult {

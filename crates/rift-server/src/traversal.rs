@@ -78,9 +78,7 @@ pub(crate) fn collect_traversal_hits(
 ) -> Result<(), RiftError> {
     let reached = reach_symbols(reads, seed, traversal, references)?;
     if !reached.seeded && graph_bindings(reads.index(), seed)?.is_empty() {
-        return errors::server::read_not_found()
-            .path(seed.as_str().to_owned())
-            .fail();
+        return errors::server::read_not_found().path(seed.as_str()).fail();
     }
     // A dropped engine contribution answers with its warning: no resend of the same
     // request clears the condition, so a refusal would only hide what the warning names.

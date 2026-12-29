@@ -396,7 +396,12 @@ impl SemanticInventory {
                 | PropertyPathExpression::Alt(left, right) => {
                     pending.extend([left.as_ref(), right.as_ref()]);
                 }
-                path => return Err(format!("the property path `{path}` over all symbols")),
+                path => {
+                    return Err(format!(
+                        "the property path `{}` over all symbols",
+                        written(path)
+                    ));
+                }
             }
         }
         Ok(())
@@ -408,22 +413,22 @@ fn unserved(pattern: &TriplePattern) -> String {
     let NamedNodePattern::NamedNode(predicate) = &pattern.predicate else {
         return format!(
             "a variable as the property, `{}`; write the property, such as `:calls`",
-            pattern.predicate
+            written(&pattern.predicate)
         );
     };
-    let subject = &pattern.subject;
+    let subject = written(&pattern.subject);
     if *predicate == rdf::TYPE {
         return match (class(pattern), &pattern.object) {
             (Some(name), _) if VocabularyClass::named(name).is_some() => {
                 format!("the class `:{name}` in this combination of patterns")
             }
-            (Some(name), _) => format!("the unknown class `:{name}`"),
+            (Some(name), _) => format!("the unknown class `:{}`", written(name)),
             (None, TermPattern::Variable(_)) => {
                 format!(
                     "a variable as the class of `{subject}`; write the class, such as `:Symbol`"
                 )
             }
-            (None, class) => format!("the unknown class `{class}`"),
+            (None, class) => format!("the unknown class `{}`", written(class)),
         };
     }
     match property(pattern).and_then(VocabularyProperty::named) {
@@ -443,9 +448,14 @@ fn unserved(pattern: &TriplePattern) -> String {
 /// A property as a query writes it.
 fn named(predicate: &NamedNode) -> String {
     match predicate.as_str().strip_prefix(VOCABULARY_NAMESPACE) {
-        Some(name) => format!("`:{name}`"),
-        None => format!("`{predicate}`"),
+        Some(name) => format!("`:{}`", written(name)),
+        None => format!("`{}`", written(predicate)),
     }
+}
+
+/// The start of `part`, a part of the query that a refusal repeats.
+pub(super) fn written(part: &(impl std::fmt::Display + ?Sized)) -> String {
+    rift_core::excerpt(&part.to_string())
 }
 
 fn edge(patterns: &[TriplePattern], term: &TermPattern) -> bool {

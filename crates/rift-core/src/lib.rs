@@ -33,6 +33,7 @@ pub use path::{
     PathKind, PathViolation, ProjectPath, SourcePath, UnservedName, composed, decomposed,
     is_ignored_workspace_name, may_resolve, without_verbatim_prefix,
 };
+pub use rift_error::shown::{excerpt, visible};
 #[cfg(unix)]
 pub use rift_protocol::file_identity::UnixStatus;
 pub use rift_protocol::file_identity::{FileIdentity, FileStat, GitBlobId};
@@ -49,7 +50,7 @@ pub use semantic::{
     SourceKind, SourceLocation, SourceRange, SymbolKind, SymbolRecord, SymbolResolution,
     TypeBinding, fact_indices, is_portable_name,
 };
-pub use shell::{index_sync_command, is_command_word, visible};
+pub use shell::{index_sync_command, is_command_word};
 pub use write_turn::write_turn;
 
 /// Iterates while charging one unit to a loop budget before each body execution.

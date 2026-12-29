@@ -237,7 +237,7 @@ error_namespace! {
         message = "language engine workspace root {root} is not absolute",
         action = "configure an absolute workspace root",
         fields = {
-            root: required(string),
+            root: required(path),
         },
     }
 

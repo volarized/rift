@@ -528,11 +528,14 @@ impl CliError {
                 (false, false) => "|->",
                 (false, true) => "`->",
             };
-            lines.push(
-                StatusLine::bare()
-                    .plain(format!("{branch} {cause}"))
-                    .hanging_indent(4),
-            );
+            for (row, text) in cause.split('\n').enumerate() {
+                let lead = if row == 0 { branch } else { "   " };
+                lines.push(
+                    StatusLine::bare()
+                        .plain(format!("{lead} {text}"))
+                        .hanging_indent(4),
+                );
+            }
         }
         lines.push(StatusLine::bare());
         lines.push(StatusLine::bare().plain(format!("    code: {}", self.code())));
@@ -1756,6 +1759,53 @@ mod tests {
             ..super::OutputStyle::plain()
         };
         assert!(super::style::rendered(&error.lines(style), style).contains("accepted: disabled"));
+    }
+
+    #[test]
+    fn configuration_shape_key_with_a_line_break_rendered() {
+        let error = configuration_shape_error("[telemetry]\n\"agent\\na\" = false\n");
+        assert_eq!(
+            error.rendered(),
+            concat!(
+                "[error] rift.toml:2:1 - telemetry.agent\\na - not a documented key\n",
+                "    1 | [telemetry]\n",
+                "    2 | \"agent\\na\" = false\n",
+                "        ^\n",
+                "    code: configuration_invalid\n",
+                "    hint: remove the unknown key\n",
+            )
+        );
+        let document = error.document("config set");
+        assert_eq!(
+            document.error.message,
+            "rift.toml:2:1 - telemetry.agent\\na - not a documented key"
+        );
+    }
+
+    #[test]
+    fn a_cause_of_several_lines_stays_below_its_branch() {
+        let error = CliError::Configure(
+            rift_error::errors::cli::configure_mcp_unparsable()
+                .path("config.toml")
+                .source(
+                    rift_error::errors::core::configuration_toml_invalid()
+                        .excerpt("line 2\n  2 | [mcp\n    |     ^")
+                        .error(),
+                )
+                .error(),
+        );
+        assert_eq!(
+            error.rendered(),
+            concat!(
+                "[error] the MCP configuration could not be read as a document `rift configure mcp` can merge into: config.toml\n",
+                "`-> TOML syntax is invalid: line 2\n",
+                "      2 | [mcp\n",
+                "        |     ^; correct the TOML syntax, then retry\n",
+                "\n",
+                "    code: configure_mcp_unparsable\n",
+                "    hint: fix or remove the file, then run `rift configure mcp` again\n",
+            )
+        );
     }
 
     #[test]

@@ -1093,6 +1093,18 @@ async fn only_map_is_listed_and_previous_workspace_uris_are_refused() -> TestRes
         };
         assert_eq!(error.code, ErrorCode::INVALID_PARAMS, "{uri}");
     }
+    let long = format!("rift://workspace/{}", "a".repeat(100_000));
+    let refused = client
+        .read_resource(ReadResourceRequestParams::new(long.clone()))
+        .await
+        .expect_err("unpublished URI");
+    let rmcp::ServiceError::McpError(error) = refused else {
+        return Err(format!("expected MCP error: {refused:?}").into());
+    };
+    assert_eq!(
+        error.message,
+        format!("no resource is published at \"{}...\"", &long[..200])
+    );
 
     client.cancel().await?;
     server_task.await?;

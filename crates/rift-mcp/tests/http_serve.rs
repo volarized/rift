@@ -65,7 +65,7 @@ fn workspace_with(configuration: Option<&str>) -> TestResult<tempfile::TempDir> 
     Ok(directory)
 }
 
-async fn served(root: &Path) -> TestResult<(CancellationToken, HttpServer)> {
+pub(crate) async fn served(root: &Path) -> TestResult<(CancellationToken, HttpServer)> {
     served_under(root, TokenCheck::Required).await
 }
 
@@ -79,7 +79,7 @@ async fn served_under(
     Ok((shutdown, server))
 }
 
-fn mcp_url(server: &HttpServer) -> String {
+pub(crate) fn mcp_url(server: &HttpServer) -> String {
     format!("http://127.0.0.1:{}/api/mcp", server.port())
 }
 
@@ -124,7 +124,7 @@ fn advertised_identity(client: &RunningService<RoleClient, ()>) -> TestResult<Pr
     )?)
 }
 
-async fn stopped_within_deadline(server: HttpServer) -> TestResult {
+pub(crate) async fn stopped_within_deadline(server: HttpServer) -> TestResult {
     let (_deadline, stopped) = tokio::time::timeout(STOP_DEADLINE, server.stopped(STOP_DEADLINE))
         .await
         .map_err(|_elapsed| format!("server must stop within {STOP_DEADLINE:?}"))?;

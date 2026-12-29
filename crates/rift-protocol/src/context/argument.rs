@@ -4,7 +4,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
-use rift_error::{RiftError, errors};
+use rift_error::{RiftError, errors, shown::excerpt};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::identity::valid_registration_name;
@@ -173,7 +173,8 @@ impl ReadContext {
     /// Parses a context argument, or a context line copied from an answer.
     ///
     /// A leading `context:` and a trailing ` (main worktree)` are accepted, so a copied
-    /// line reads the same worktree or branch.
+    /// line reads the same worktree or branch. Spaces beside `&` and `=` are left out: a
+    /// written value holds each of its own spaces as `%20`.
     ///
     /// # Errors
     /// Returns `context_key_unknown` with the list of keys for a key that does not exist,
@@ -196,8 +197,8 @@ impl ReadContext {
             return Ok(context);
         }
         let mut seen = [false; CONTEXT_KEYS.len()];
-        for pair in value.split('&') {
-            let (key, encoded) = pair.split_once('=').ok_or_else(|| invalid(pair, "pair"))?;
+        for pair in written_pairs(value) {
+            let (key, encoded) = pair.map_err(|pair| invalid(pair, "pair"))?;
             let index = CONTEXT_KEYS
                 .iter()
                 .position(|known| *known == key)
@@ -288,9 +289,8 @@ impl ReadContext {
             .strip_prefix(LINE_LABEL)
             .map_or(value, str::trim_start);
         value.ends_with(MAIN_WORKTREE_NOTE)
-            || pairs
-                .split('&')
-                .filter_map(|pair| pair.split_once('='))
+            || written_pairs(pairs)
+                .flatten()
                 .any(|(key, _)| key == WORKTREE_KEY)
     }
 
@@ -451,6 +451,17 @@ impl schemars::JsonSchema for ReadContext {
     }
 }
 
+/// The key and the encoded value of each pair in `value`, without the spaces around them. A
+/// part without `=` is an error that holds the part.
+fn written_pairs(value: &str) -> impl Iterator<Item = Result<(&str, &str), &str>> {
+    value.split('&').map(|pair| {
+        let pair = pair.trim();
+        pair.split_once('=')
+            .map(|(key, encoded)| (key.trim_end(), encoded.trim_start()))
+            .ok_or(pair)
+    })
+}
+
 /// Whether `revision` names what each worktree has for itself, by its text alone: `HEAD` and
 /// Git's other names in capitals such as `ORIG_HEAD`, `@` and every name that starts with it,
 /// and a reference Git keeps for one worktree, with `refs/` or without. A branch named like
@@ -484,7 +495,7 @@ fn accept_revision(value: &str) -> Result<(), RiftError> {
         || parent_exclusion;
     if range {
         return Err(errors::server::context_revision_range()
-            .revision(value)
+            .revision(excerpt(value))
             .error());
     }
     Ok(())
@@ -496,14 +507,14 @@ fn encode(value: &str) -> String {
 
 fn unknown_key(key: &str) -> RiftError {
     errors::server::context_key_unknown()
-        .key(key)
+        .key(excerpt(key))
         .keys(CONTEXT_KEYS.join(", "))
         .error()
 }
 
 fn invalid(key: &str, violation: &str) -> RiftError {
     errors::server::context_invalid()
-        .key(key)
+        .key(excerpt(key))
         .violation(violation)
         .error()
 }

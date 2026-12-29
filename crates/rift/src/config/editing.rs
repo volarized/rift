@@ -13,8 +13,8 @@ pub(super) fn set(
     keys: &[&str],
     value: Value,
 ) -> Result<String, RiftError> {
-    let document = Document::parse(raw)
-        .map_err(|error| super::invalid(path, &keys.join("."), &error.to_string()))?;
+    let document =
+        Document::parse(raw).map_err(|error| super::unparsable(path, &keys.join("."), &error))?;
     let (range, replacement) = replacement(path, &document, keys, value)?;
     let mut rendered = raw.to_owned();
     rendered.replace_range(range, &replacement);

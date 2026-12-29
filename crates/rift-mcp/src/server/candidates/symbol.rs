@@ -76,7 +76,7 @@ impl RiftMcp {
         mut params: SymbolsRequest,
         missing: MissingSymbols,
     ) -> Result<Json<SymbolCandidateReads>, super::ToolFailure> {
-        rift_protocol::symbol_read::check_page("symbols", params.page, params.max_results)
+        rift_protocol::symbol_read::check_page(params.page, params.max_results)
             .map_err(read_failure)?;
         self.under_one_deadline(Box::pin(async {
             let owner = release::selected_owner(&params.context, params.source.as_ref())
@@ -341,7 +341,7 @@ impl RiftMcp {
         held: &mut Option<EdgeEvidence>,
         cut: EdgeCut,
     ) -> Result<Json<EdgesResult>, super::ToolFailure> {
-        rift_protocol::symbol_read::check_page("edges", params.page, params.max_results)
+        rift_protocol::symbol_read::check_page(params.page, params.max_results)
             .map_err(read_failure)?;
         self.under_one_deadline(Box::pin(async {
             if params.revision.is_none() {
@@ -568,11 +568,11 @@ impl RiftMcp {
         release::validate_flow_registries(&params).map_err(read_failure)?;
         if params.max_results > FLOWS_MAX_RESULTS {
             return Err(read_failure(
-                SymbolUnavailableReason::ResultBound.read_error(
-                    "flows",
-                    &rift_protocol::symbol_read::SymbolReadErrorContext::new("flows")
-                        .bounded_by("max_results"),
-                ),
+                errors::server::read_limit_exceeded()
+                    .field("max_results")
+                    .limit(FLOWS_MAX_RESULTS)
+                    .observed(params.max_results)
+                    .error(),
             ));
         }
         if params.max_results == 0 {
@@ -1129,14 +1129,14 @@ fn flow_read(
 ) -> Result<FlowsToolResult, RiftError> {
     let (served, context) = (reads.served_revision()?, reads.local_context()?);
     let mut request = params.clone();
-    for endpoint in [&mut request.from, &mut request.to] {
+    for (argument, endpoint) in [("from", &mut request.from), ("to", &mut request.to)] {
         let Some(source) = endpoint.source_mut() else {
             continue;
         };
         match select_local_source(reads, &served, params.revision.as_ref(), source)? {
             Ok(selected) => *source = selected,
             Err(reason) => {
-                return Err(reads.flow_endpoint_error(endpoint, reason));
+                return Err(reads.flow_endpoint_error(argument, endpoint, reason));
             }
         }
     }
@@ -3508,6 +3508,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_missing_flow_symbol_names_its_argument_and_the_whole_closest_symbol() -> TestResult {
+        let long = "a".repeat(250);
+        let (_directory, server) = edge_server(&format!(
+            "export function leaf() {{ return 1; }}\nexport function {long}() {{ return leaf(); }}\n"
+        ))
+        .await?;
+        let leaf = "rift://symbol/typescript/index#leaf".to_owned();
+        let closest = format!("rift://symbol/typescript/index#{long}");
+        let missing = format!("{closest}n");
+        for (argument, from, to) in [("from", &missing, &leaf), ("to", &leaf, &missing)] {
+            let params = serde_json::from_value(json!({"from": from, "to": to}))?;
+            let ToolFailure::Registered(error, _) = server
+                .read_flows(params)
+                .await
+                .err()
+                .ok_or("missing symbol fails")?
+            else {
+                return Err("registered read failure".into());
+            };
+            let expected = format!(
+                "`{argument}` {}... does not exist. Closest:\n  {closest}",
+                &missing[..200]
+            );
+            let message = error.registered().message();
+            assert!(message.contains(&expected), "{message}");
+        }
+        let params = serde_json::from_value(json!({
+            "from": leaf,
+            "to": "rift://source?namespace=local&path=indx.ts"
+        }))?;
+        let ToolFailure::Registered(error, _) = server
+            .read_flows(params)
+            .await
+            .err()
+            .ok_or("missing source fails")?
+        else {
+            return Err("registered read failure".into());
+        };
+        let message = error.registered().message();
+        assert!(message.contains("`to` rift://source?"), "{message}");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn package_flow_page_past_the_bound_names_the_largest_page() -> TestResult {
         let (_directory, server) = edge_server("export function main() {}\n").await?;
         for page in [0_u64, 1 << 40] {
@@ -3556,8 +3600,9 @@ mod tests {
         };
         assert_eq!(error.wire_code(), "limit_exceeded");
         assert_eq!(
-            error.registered().action(),
-            "lower `max_results` and resend the request"
+            error.registered().to_string(),
+            "max_results 33 is above the limit 32; \
+             lower `max_results` to 32 or less and resend the request"
         );
         Ok(())
     }

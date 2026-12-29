@@ -43,7 +43,7 @@ error_namespace! {
         message = "worktree {worktree} has no folder {folder}, which this project is read from",
         action = "name a worktree that has the folder and resend the request",
         fields = {
-            folder: required(string),
+            folder: required(path),
             worktree: required(string),
         },
     }
@@ -53,7 +53,7 @@ error_namespace! {
         action = "leave project out for the served project, or name a registered one, and resend the request",
         fields = {
             project: required(string),
-            projects: required(string),
+            projects: required(lines),
         },
     }
 
@@ -61,7 +61,7 @@ error_namespace! {
         message = "context is required: this repository has several worktrees. Pass the context of the worktree whose folder holds your working directory:\n\n{worktrees}",
         action = "pass one of the listed context values and resend the request",
         fields = {
-            worktrees: required(string),
+            worktrees: required(lines),
         },
     }
 
@@ -84,7 +84,7 @@ error_namespace! {
         action = "pass one of the listed context values and resend the request",
         fields = {
             worktree: required(string),
-            worktrees: required(string),
+            worktrees: required(lines),
         },
     }
 
@@ -168,11 +168,21 @@ error_namespace! {
         },
     }
 
+    read_limit_exceeded {
+        message = "{field} {observed} is above the limit {limit}",
+        action = "lower `{field}` to {limit} or less and resend the request",
+        fields = {
+            field: required(string),
+            limit: required(unsigned),
+            observed: required(unsigned),
+        },
+    }
+
     read_no_results {
         message = "no result exists during {operation}: {detail}",
         action = "use one of the closest names, or search for a symbol or source",
         fields = {
-            detail: required(string),
+            detail: required(lines),
             operation: required(string),
         },
     }
@@ -181,7 +191,7 @@ error_namespace! {
         message = "requested source path does not exist: {path}",
         action = "search or list first, then retry with a path that answer returned",
         fields = {
-            path: required(string),
+            path: required(path),
         },
     }
 
@@ -190,7 +200,7 @@ error_namespace! {
         action = "give the user that runs Rift permission to open it, then retry",
         fields = {
             entry: required(string),
-            path: required(string),
+            path: required(path),
             reason: required(string),
         },
     }
@@ -226,7 +236,7 @@ error_namespace! {
         message = "source file is being changed: {path}",
         action = "repeat the read",
         fields = {
-            path: required(string),
+            path: required(path),
         },
     }
 
@@ -234,7 +244,16 @@ error_namespace! {
         message = "source is in conflict and has no staged version: {path}",
         action = "resolve the conflict and stage the file, or leave staged out to read the file on disk",
         fields = {
-            path: required(string),
+            path: required(path),
+        },
+    }
+
+    read_source_excluded {
+        message = "{path} cannot be read: {reason}",
+        action = "name a file of the project, such as one `search` finds, and resend the request",
+        fields = {
+            path: required(path),
+            reason: required(string),
         },
     }
 
@@ -242,15 +261,15 @@ error_namespace! {
         message = "source is not UTF-8 text: {path}",
         action = "read a file or a byte range that holds text",
         fields = {
-            path: required(string),
+            path: required(path),
         },
     }
 
     read_source_unavailable {
-        message = "claimed source path is not available in the index: {path}",
-        action = "request the declaration without its body, or read a source-backed unit",
+        message = "source is not available: {path}",
+        action = "check the path, the range and the selectors of the address, then resend the request",
         fields = {
-            path: required(string),
+            path: required(path),
         },
     }
 
@@ -260,7 +279,7 @@ error_namespace! {
         fields = {
             io: required(string),
             operation: required(string),
-            path: required(string),
+            path: required(path),
         },
     }
 

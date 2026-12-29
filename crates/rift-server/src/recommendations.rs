@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use rift_core::is_command_word;
 use rift_dependency::{JvmBuildFile, JvmBuildSystem};
-use rift_error::{RiftError, errors};
+use rift_error::{RiftError, errors, shown::is_hidden};
 use rift_index::WorkspaceSourcePolicy;
 use rift_lsp::JvmLanguageServer;
 use rift_protocol::configuration::{
@@ -236,7 +236,7 @@ pub(crate) fn registered_project_root(root: &Path, saved: &str) -> Result<PathBu
 fn unreadable(path: &Path, error: std::io::Error) -> RiftError {
     errors::core::configuration_unreadable()
         .file("rift.toml")
-        .path(path.display().to_string())
+        .path(path)
         .io(&error)
         .source(error)
         .error()
@@ -244,7 +244,7 @@ fn unreadable(path: &Path, error: std::io::Error) -> RiftError {
 
 fn invalid(path: &Path, detail: &str) -> RiftError {
     errors::core::configuration_invalid()
-        .file(path.display().to_string())
+        .file(rift_core::visible(&path.display().to_string()))
         .field("languages")
         .detail(detail)
         .error()
@@ -946,7 +946,10 @@ fn commands(
         };
     }
     let place = folder.map_or_else(String::new, |folder| {
-        format!(" # in project folder {}", json_string(folder))
+        format!(
+            " # in project folder {}",
+            with_toml_escapes(&json_string(folder))
+        )
     });
     Apply {
         commands: Vec::new(),
@@ -966,11 +969,18 @@ fn commands(
     }
 }
 
-/// The dotted TOML key of `parts`, each part quoted only when it is not a bare key.
+/// The dotted TOML key of `parts`, each part quoted only when it is not a bare key, and with
+/// each hidden character as an escape.
 fn toml_key(parts: &[String]) -> String {
     parts
         .iter()
-        .map(|part| toml_edit::Key::new(part.as_str()).to_string())
+        .map(|part| {
+            if part.chars().any(is_hidden) {
+                toml_string(part)
+            } else {
+                toml_edit::Key::new(part.as_str()).to_string()
+            }
+        })
         .collect::<Vec<_>>()
         .join(".")
 }
@@ -992,14 +1002,38 @@ fn toml_value(value: &str, is_list: bool) -> String {
 
 /// `text` as one TOML string written by the `toml_writer` serializer: a literal string when
 /// the text allows it (it survives PowerShell argument passing), a basic string with escapes
-/// otherwise. Never a multi-line string, so a value stays on one line.
+/// otherwise, as for a hidden character. Never a multi-line string, so a value stays on one
+/// line.
 fn toml_string(text: &str) -> String {
     use toml_writer::ToTomlValue as _;
     let builder = toml_writer::TomlStringBuilder::new(text);
+    if text.chars().any(is_hidden) {
+        return with_toml_escapes(&builder.as_basic().to_toml_value());
+    }
     builder
         .as_literal()
         .unwrap_or_else(|| builder.as_basic())
         .to_toml_value()
+}
+
+/// `quoted`, the text of a basic TOML string, with the escape TOML has for each hidden
+/// character that the serializer left as it is, such as `\u202E`.
+fn with_toml_escapes(quoted: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(quoted.len());
+    for character in quoted.chars() {
+        let code = u32::from(character);
+        let written = if !is_hidden(character) {
+            out.push(character);
+            Ok(())
+        } else if code <= 0xffff {
+            write!(out, "\\u{code:04X}")
+        } else {
+            write!(out, "\\U{code:08X}")
+        };
+        written.unwrap_or_else(|_| unreachable!("writing to a String does not fail"));
+    }
+    out
 }
 
 /// `words` as a one-line TOML array of strings written by the `toml_writer` serializer.
@@ -1086,6 +1120,29 @@ mod tests {
             toml::Value::Array(["jdtls", "-data", "a b"].map(Into::into).to_vec())
         );
         assert_eq!(table["profiles"]["docs"]["root"].as_str(), Some("it's"));
+        Ok(())
+    }
+
+    /// The escapes are those of TOML, so the line gives back the name it was made from.
+    #[test]
+    fn test_recommendation_settings_write_hidden_characters_as_toml_escapes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(toml_value("docs\u{202e}a", false), "\"docs\\u202Ea\"");
+        for name in [
+            "docs\u{202e}a",
+            "it's\u{200b} \"b\"\\",
+            "a\u{85}\n\tb",
+            "a\u{e0041}b",
+        ] {
+            let line = format!(
+                "{} = {}",
+                toml_key(&["profiles".to_owned(), name.to_owned()]),
+                toml_value(name, false)
+            );
+            assert!(!line.chars().any(is_hidden), "{line:?}");
+            let table: toml::Table = toml::from_str(&line)?;
+            assert_eq!(table["profiles"][name].as_str(), Some(name));
+        }
         Ok(())
     }
 

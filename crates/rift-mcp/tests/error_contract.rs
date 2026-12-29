@@ -198,6 +198,147 @@ async fn an_oversized_flow_max_results_is_limit_exceeded() -> TestResult {
     Ok(())
 }
 
+/// Requests whose argument breaks a rule of its own, each with the text of its refusal.
+fn broken_rules() -> [(&'static str, serde_json::Value, &'static str); 15] {
+    let many = (0..=100)
+        .map(|index| format!("{FLOW_ENTRY}{index}"))
+        .collect::<Vec<_>>();
+    let source = "rift://source?namespace=local&path=flow.mjs";
+    let misplaced = "rift://source?namespace=local&path=flow.mjs&worktree=w1";
+    [
+        (
+            "symbols",
+            json!({"symbol": many}),
+            "field symbol, violation the list holds more than 100 addresses",
+        ),
+        (
+            "edges",
+            json!({"symbol": []}),
+            "field symbol, violation the list is empty",
+        ),
+        (
+            "symbols",
+            json!({"symbol": [FLOW_ENTRY, FLOW_FINISH, FLOW_ENTRY]}),
+            "entry 3 repeats entry 1, rift://symbol/javascript/flow#entry",
+        ),
+        (
+            "symbols",
+            json!({"symbol": [FLOW_ENTRY, "flow#finish"]}),
+            "entry 2, `flow#finish`, is no symbol address of the form rift://symbol/<language>",
+        ),
+        (
+            "sources",
+            json!({"source": [source, source]}),
+            "field source, violation entry 2 repeats entry 1, rift://source?namespace=local&path=flow.mjs",
+        ),
+        (
+            "sources",
+            json!({"source": misplaced}),
+            "must be written rift://source?namespace=local&worktree=w1&path=flow.mjs",
+        ),
+        (
+            "sources",
+            json!({"source": "rift://source?namespace=local&cached=false&path=flow.mjs"}),
+            "is no source address: `cached` takes only the value true",
+        ),
+        (
+            "sources",
+            json!({"source": "a\nb\r\t\u{1b}[31m\u{2028}\u{202e}\"`c"}),
+            "violation `a\\nb\\r\\t\\u{1b}[31m\\u{2028}\\u{202e}\"`c` is no source address: it must",
+        ),
+        (
+            "change",
+            json!({"from": "bad\nkey=x"}),
+            "context has no key bad\\nkey; the keys are",
+        ),
+        (
+            "symbols",
+            json!({"symbol": FLOW_ENTRY, "source": misplaced}),
+            "must be written rift://source?namespace=local&worktree=w1&path=flow.mjs",
+        ),
+        (
+            "flows",
+            json!({"from": "flow#entry", "to": FLOW_FINISH}),
+            "field from, violation `flow#entry` is no symbol address",
+        ),
+        (
+            "change",
+            json!({"from": "revision=main..x"}),
+            "context revision main..x is a range, not one commit: field from; pass one commit",
+        ),
+        (
+            "change",
+            json!({"from": "revision=main", "to": "a=b"}),
+            "context has no key a; the keys are worktree, revision, staged, package, project, profile: field to",
+        ),
+        (
+            "change",
+            json!({"from": "revision=main&staged=true"}),
+            "context names staged=true and revision",
+        ),
+        (
+            "edges",
+            json!({"symbol": FLOW_ENTRY, "context": "a=b"}),
+            "context has no key a",
+        ),
+    ]
+}
+
+/// An argument of the right type that breaks a rule of its own is refused with that rule: the
+/// entry at fault, and the form it has to have.
+#[tokio::test]
+async fn a_refused_address_or_context_names_its_rule() -> TestResult {
+    let (_directory, client, task) = served_flow_workspace().await?;
+    for (tool, request, expected) in broken_rules() {
+        let result = client
+            .call_tool(workspace_client::tool_request(tool, &request))
+            .await?;
+        let failure = workspace_client::tool_failure(&result)?;
+        assert_eq!(failure.code, ErrorCode::InvalidRequest, "{failure:?}");
+        assert_eq!(failure.retry, RetryDirective::Never, "{failure:?}");
+        assert!(
+            failure.message.contains(expected),
+            "{tool} {request}: {failure:?}"
+        );
+        let metadata = result
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.0.get("rift/error"));
+        assert_eq!(
+            metadata.ok_or("error metadata")?["message"],
+            failure.message,
+            "the client reads the text as it is printed"
+        );
+        assert!(
+            failure.message.contains("resend the request") || failure.message.contains("pass "),
+            "the action follows: {failure:?}"
+        );
+    }
+    for (tool, request, expected) in [
+        (
+            "symbols",
+            json!({"symbol": FLOW_ENTRY, "max_results": 10_001}),
+            "lower `max_results` to 10000 or less",
+        ),
+        (
+            "flows",
+            json!({"from": FLOW_ENTRY, "to": FLOW_FINISH, "max_results": 33}),
+            "lower `max_results` to 32 or less",
+        ),
+    ] {
+        let failure = failed_call(
+            client
+                .call_tool(workspace_client::tool_request(tool, &request))
+                .await,
+        )?;
+        assert_eq!(failure.code, ErrorCode::LimitExceeded, "{failure:?}");
+        assert!(failure.message.contains(expected), "{failure:?}");
+    }
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_failed_flow_read_is_temporarily_unavailable() -> TestResult {
     use crate::global_api::{FixtureOptions, GlobalFixture};

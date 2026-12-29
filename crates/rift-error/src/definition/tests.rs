@@ -19,6 +19,7 @@ mod declared {
             path: optional(path),
             pid: required(pid),
             port: optional(port),
+            rows: optional(lines),
             secret: optional(string, sensitive),
             source: optional(source),
             internal: optional(string, hidden),
@@ -75,6 +76,7 @@ fn every_kind() -> RiftError {
         .code(-5_i32)
         .maybe_path(Some(Path::new("src/lib.rs")))
         .maybe_port(Some(8080_u16))
+        .maybe_rows(Some("a | b\nc\t| d"))
         .maybe_enabled(Some(true))
         .maybe_secret(Some("token"))
         .maybe_internal(Some("detail"))
@@ -94,6 +96,7 @@ fn declaration_expands_every_kind_into_its_value_conversion() {
     assert_eq!(value(&error, "pid").as_deref(), Some("41"));
     assert_eq!(value(&error, "port").as_deref(), Some("8080"));
     assert_eq!(value(&error, "enabled").as_deref(), Some("true"));
+    assert_eq!(value(&error, "rows").as_deref(), Some("a | b\nc\\t| d"));
     assert_eq!(value(&error, "path").as_deref(), Some("src/lib.rs"));
     assert_eq!(value(&error, "waited").as_deref(), Some("1.5s"));
     let keys = error

@@ -6232,19 +6232,19 @@ impl RiftMcp {
         match tokio::fs::metadata(&self.root).await {
             Ok(metadata) if metadata.is_dir() => Ok(()),
             Ok(_) => errors::server::read_not_found()
-                .path(self.root.display())
+                .path(&self.root)
                 .mcp()
                 .tool_error(wire::ErrorPhase::Read)
                 .fail(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 errors::server::read_not_found()
-                    .path(self.root.display())
+                    .path(&self.root)
                     .mcp()
                     .tool_error(wire::ErrorPhase::Read)
                     .fail()
             }
             Err(error) => errors::server::read_storage()
-                .path(self.root.display())
+                .path(&self.root)
                 .operation("read workspace root")
                 .io(&error)
                 .mcp()
@@ -6589,7 +6589,10 @@ impl ServerHandler for RiftMcp {
                         .map(Into::into)
                 } else {
                     Err(ErrorData::invalid_params(
-                        format!("no resource is published at {:?}", request.uri),
+                        format!(
+                            "no resource is published at \"{}\"",
+                            rift_core::excerpt(&request.uri)
+                        ),
                         None,
                     ))
                 }
@@ -6682,6 +6685,9 @@ impl ServerHandler for RiftMcp {
 /// call names its worktree when the project has several. `rift mcp` builds the same text
 /// from its own root, so a client reads it before the workspace server is up.
 pub(crate) fn instructions(root: &Path) -> String {
+    let root = rift_core::without_verbatim_prefix(root)
+        .display()
+        .to_string();
     format!(
         "Rift provides codebase information for {root}. Use it to read the codebase: its index \
          stays in sync with your changes. Read the `rift://map` resource first for the project \
@@ -6693,7 +6699,7 @@ pub(crate) fn instructions(root: &Path) -> String {
          passes `context`, starting with `worktree=` and the worktree name or the folder you \
          work in, for example `worktree=agent-a`. A call without it is refused, and the \
          refusal lists the worktrees. Each answer repeats the context it read.",
-        root = rift_core::without_verbatim_prefix(root).display()
+        root = rift_core::visible(&root)
     )
 }
 
@@ -6942,6 +6948,18 @@ mod tests {
             },
         ))
         .await
+    }
+
+    #[test]
+    fn instructions_show_the_hidden_characters_of_the_folder_as_escapes() {
+        let text = super::instructions(std::path::Path::new("/work/a\nb\u{202e}c"));
+        assert!(
+            text.starts_with(
+                "Rift provides codebase information for /work/a\\nb\\u{202e}c. Use it"
+            ),
+            "{text}"
+        );
+        assert_eq!(text.lines().count(), 1, "{text}");
     }
 
     /// The instructions name the project folder, point to `rift://map`, and name each read

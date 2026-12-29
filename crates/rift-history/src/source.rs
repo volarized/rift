@@ -321,7 +321,9 @@ fn index_entry(index: &gix::worktree::Index, path: &str) -> Result<SourceEntry, 
             return Ok(SourceEntry::Directory);
         }
         None if index.entry_range(path.as_bytes().as_bstr()).is_some() => {
-            return errors::server::read_source_conflict().path(path).fail();
+            return errors::server::read_source_conflict()
+                .path(rift_core::excerpt(path))
+                .fail();
         }
         None => return Ok(SourceEntry::Missing),
     };
@@ -724,20 +726,20 @@ pub fn validate_saved_submodule(root: &std::path::Path, submodule: &str) -> Resu
         let metadata = std::fs::symlink_metadata(&child).map_err(|error| {
             errors::server::read_storage()
                 .operation("read child checkout")
-                .path(submodule)
+                .path(rift_core::excerpt(submodule))
                 .io(error)
                 .error()
         })?;
         if !metadata.is_dir() {
             return errors::server::read_source_unavailable()
-                .path(submodule)
+                .path(rift_core::excerpt(submodule))
                 .fail();
         }
     }
     let repository = Repository::open(&child)?;
     if repository.worktree_root() != repository.root() {
         return errors::server::read_source_unavailable()
-            .path(submodule)
+            .path(rift_core::excerpt(submodule))
             .fail();
     }
     Ok(())
@@ -784,7 +786,9 @@ pub fn saved_submodule(
 }
 
 fn unavailable(path: &str) -> RiftError {
-    errors::server::read_source_unavailable().path(path).error()
+    errors::server::read_source_unavailable()
+        .path(rift_core::excerpt(path))
+        .error()
 }
 
 fn storage(operation: &str, error: impl std::fmt::Display) -> RiftError {
@@ -1227,6 +1231,86 @@ mod tests {
         assert!(selection.files(&|_| true)?.is_empty());
         let refused = selection.file("file").expect_err("a file in conflict");
         assert_eq!(refused.slug(), errors::server::read_source_conflict::SLUG);
+        Ok(())
+    }
+
+    /// A path of more characters than a refusal shows, short enough for every file system, with
+    /// a character that a refusal escapes, and the part of it a refusal shows.
+    #[cfg(unix)]
+    fn long_path() -> (String, String) {
+        let tail = "b".repeat(199);
+        (
+            format!("a\u{202e}/{tail}"),
+            format!("a\\u{{202e}}/{}...", &tail[..190]),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refusal_shows_a_bounded_part_of_the_path() -> TestResult {
+        let (path, shown) = long_path();
+        let root = tempfile::tempdir()?;
+        let root = root.path();
+        init(root);
+        fs::create_dir(root.join("a\u{202e}"))?;
+        fs::write(root.join(&path), "base")?;
+        commit_all(root, "initial");
+        let message = |refused: Result<(), rift_error::RiftError>| {
+            refused
+                .expect_err("the path is refused")
+                .message()
+                .to_owned()
+        };
+        let unavailable = format!("source is not available: {shown}");
+        let saved = || super::validate_saved_submodule(root, &path);
+        assert_eq!(message(saved()), unavailable, "a file is no submodule");
+        let selected = Repository::open(root)?
+            .select_source(GitSourceState::Index, Some(&path))
+            .map(|_| ());
+        assert_eq!(message(selected), unavailable);
+
+        git(root, &["checkout", "-q", "-b", "other"]);
+        fs::write(root.join(&path), "theirs")?;
+        commit_all(root, "edit");
+        git(root, &["checkout", "-q", "main"]);
+        git(root, &["rm", "-q", &path]);
+        commit_all(root, "remove");
+        let missing = saved().expect_err("nothing is there");
+        assert!(
+            missing
+                .context()
+                .any(|(key, value)| key == "path" && value == shown),
+            "{missing}"
+        );
+        fs::create_dir_all(root.join(&path))?;
+        assert_eq!(
+            message(saved()),
+            unavailable,
+            "a plain folder is no submodule"
+        );
+        fs::remove_dir_all(root.join("a\u{202e}"))?;
+        merge_conflict(root, "other");
+        let index = Repository::open(root)?.select_source(GitSourceState::Index, None)?;
+        let conflict = index.file(&path).expect_err("a file in conflict");
+        assert_eq!(conflict.slug(), errors::server::read_source_conflict::SLUG);
+        assert!(conflict.message().contains(&shown), "{conflict}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_refusal_shows_a_bounded_part_of_a_revision() -> TestResult {
+        let root = tempfile::tempdir()?;
+        init(root.path());
+        fs::write(root.path().join("file"), "text")?;
+        commit_all(root.path(), "initial");
+        let error = Repository::open(root.path())?
+            .resolve(&"z".repeat(100_000))
+            .expect_err("no such revision");
+        let shown = format!("{}...", "z".repeat(200));
+        assert_eq!(
+            error.message(),
+            format!("revision does not resolve: {shown}")
+        );
         Ok(())
     }
 

@@ -551,7 +551,7 @@ impl ConnectionRepository {
             |worktrees| crate::context::worktree_rows(&worktrees),
         );
         errors::server::context_worktree_unknown()
-            .worktree(self.worktree.as_str())
+            .worktree(rift_core::excerpt(self.worktree.as_str()))
             .worktrees(rows)
             .error()
     }
@@ -3941,6 +3941,18 @@ mod tests {
         assert_eq!(repositories.discoveries, 1);
         assert_eq!(repositories.checkouts.len(), 50);
         Ok(())
+    }
+
+    #[test]
+    fn a_removed_worktree_is_named_by_a_bounded_part_of_its_name() {
+        let repository = super::ConnectionRepository {
+            common: std::path::PathBuf::from("no-repository"),
+            relative: std::path::PathBuf::new(),
+            worktree: rift_protocol::context::Worktree::Name("a".repeat(250)),
+        };
+        let shown = format!("There is no worktree {}... in this", "a".repeat(200));
+        let error = repository.missing();
+        assert!(error.message().starts_with(&shown), "{error}");
     }
 
     /// A registered folder that disappears is refused before context resolution or a

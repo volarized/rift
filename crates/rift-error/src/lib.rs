@@ -13,13 +13,15 @@ pub mod ctx;
 /// Registered error builders, grouped by namespace.
 pub mod errors;
 
+pub mod shown;
+
 pub use evidence::EvidenceFor;
 pub use representation::IntoRiftError;
 #[doc(hidden)]
 pub use rift_error_macros::paste as __rift_paste;
 pub use runtime::{
     BuilderCore, CAUSE_DEPTH_MAX, ErrorContext, ErrorSlug, ErrorValue, FieldSet, IntoInteger,
-    IntoUnsigned, RiftError, Set, SourceView, Unset, causes,
+    IntoUnsigned, RiftError, Set, SourceView, Unset, cause_text, causes,
 };
 
 #[doc(hidden)]
