@@ -103,10 +103,7 @@ impl WorkspaceSourcePolicy {
             return Err(unavailable(path));
         }
         // A filesystem alias must not bypass an exclusion written for the recorded name.
-        let canonical = std::fs::canonicalize(&absolute).map_err(|error| storage(path, error))?;
-        if canonical != absolute {
-            return Err(unavailable(path));
-        }
+        validate_source_name(self, &absolute, path)?;
         let metadata =
             std::fs::symlink_metadata(&absolute).map_err(|error| storage(path, error))?;
         if !metadata.is_file() {
@@ -189,7 +186,7 @@ impl OpenedSource {
         stat: FileStat,
     ) -> Result<(), RiftError> {
         validate_root(policy, &self.root, path)?;
-        validate_name(absolute, path)?;
+        validate_source_name(policy, absolute, path)?;
         let held = same_file::Handle::from_file(
             self.file
                 .try_clone()
@@ -222,9 +219,20 @@ impl OpenedSource {
             }
             return Err(unavailable(path));
         }
-        validate_name(absolute, path)?;
+        validate_source_name(policy, absolute, path)?;
         validate_root(policy, &self.root, path)
     }
+}
+
+fn validate_source_name(
+    policy: &WorkspaceSourcePolicy,
+    absolute: &Path,
+    path: &str,
+) -> Result<(), RiftError> {
+    validate_source_name_with(policy.source_root(), absolute, path, |folder| {
+        std::fs::read_dir(folder)
+    })
+    .map(|_| ())
 }
 
 fn validate_name(absolute: &Path, path: &str) -> Result<(), RiftError> {
@@ -232,6 +240,75 @@ fn validate_name(absolute: &Path, path: &str) -> Result<(), RiftError> {
         return Err(unavailable(path));
     }
     Ok(())
+}
+
+fn validate_source_name_with(
+    root: &Path,
+    absolute: &Path,
+    path: &str,
+    mut list: impl FnMut(&Path) -> std::io::Result<std::fs::ReadDir>,
+) -> Result<std::path::PathBuf, RiftError> {
+    let canonical = std::fs::canonicalize(absolute).map_err(|error| storage(path, error))?;
+    let relative = absolute.strip_prefix(root).map_err(|_| unavailable(path))?;
+    let canonical = canonical
+        .strip_prefix(root)
+        .map_err(|_| unavailable(path))?;
+    let mut resolved = canonical.components();
+    let mut stored = root.to_path_buf();
+    for component in relative.components() {
+        let found = resolved.next().ok_or_else(|| unavailable(path))?;
+        let name = component.as_os_str();
+        if component == found {
+            stored.push(name);
+            continue;
+        }
+        if let std::path::Component::Normal(name) = component
+            && !name.as_encoded_bytes().is_ascii()
+            && let Some(text) = name.to_str()
+        {
+            // A differing Unicode name must identify one listed entry under both spellings.
+            let composed = rift_core::composed(text);
+            let wanted = composed.as_deref().unwrap_or(text);
+            let mut selected = None;
+            for entry in list(&stored).map_err(|error| storage(path, error))? {
+                let entry = entry.map_err(|error| storage(path, error))?;
+                let listed = entry.file_name();
+                let Some(listed_text) = listed.to_str() else {
+                    continue;
+                };
+                let composed = rift_core::composed(listed_text);
+                if composed.as_deref().unwrap_or(listed_text) != wanted {
+                    continue;
+                }
+                if selected.is_some() {
+                    return Err(unavailable(path));
+                }
+                selected = Some(listed);
+            }
+            let listed = selected.ok_or_else(|| unavailable(path))?;
+            if listed.as_os_str() != name
+                && listed.to_str().and_then(rift_core::composed).as_deref() != Some(text)
+            {
+                return Err(unavailable(path));
+            }
+            let listed_path = stored.join(&listed);
+            let metadata =
+                std::fs::symlink_metadata(&listed_path).map_err(|error| storage(path, error))?;
+            if !(metadata.is_file() || metadata.is_dir())
+                || !same_file::is_same_file(&listed_path, stored.join(name))
+                    .map_err(|error| storage(path, error))?
+            {
+                return Err(unavailable(path));
+            }
+            stored.push(listed);
+        } else {
+            return Err(unavailable(path));
+        }
+    }
+    if resolved.next().is_some() {
+        return Err(unavailable(path));
+    }
+    Ok(stored)
 }
 
 fn validate_root(
@@ -638,6 +715,199 @@ mod contract_tests {
     use rift_history::fixture::{commit_all, init};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    /// #2069: a composed path reads the listed entry only where both names reach it.
+    #[test]
+    fn saved_composed_names_require_one_resolved_entry() -> TestResult {
+        for stored in ["caf\u{e9}", "cafe\u{301}"] {
+            let directory = tempfile::tempdir()?;
+            let root = directory.path().canonicalize()?;
+            std::fs::create_dir(root.join(stored))?;
+            std::fs::write(
+                root.join(stored).join(format!("{stored}.rs")),
+                "pub fn accent() {}",
+            )?;
+            let path = "caf\u{e9}/caf\u{e9}.rs";
+            let policy = WorkspaceSourcePolicy::build(
+                &root,
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &TextFileInclusion::default(),
+            )?;
+            if root.join(path).exists() {
+                assert_eq!(policy.source_bytes(path)?.0, b"pub fn accent() {}");
+            } else {
+                assert!(policy.source_bytes(path).is_err());
+            }
+            let upper = stored.to_uppercase();
+            assert!(policy.source_bytes(&format!("{upper}/{upper}.rs")).is_err());
+            #[cfg(unix)]
+            {
+                let link = "li\u{e9}n.rs";
+                let target = format!("{stored}.rs");
+                std::os::unix::fs::symlink(target, root.join(stored).join(link))?;
+                assert!(policy.source_bytes(&format!("{stored}/{link}")).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    /// Exact names read their own bytes, including distinct Unicode forms and hard links.
+    #[test]
+    fn saved_exact_names_read_two_listed_entries() -> TestResult {
+        use std::io::Write as _;
+        for hard_link in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let root = directory.path().canonicalize()?;
+            let composed = root.join("caf\u{e9}.rs");
+            let decomposed = root.join("cafe\u{301}.rs");
+            std::fs::write(&composed, "pub fn first() {}")?;
+            let created = if hard_link {
+                std::fs::hard_link(&composed, &decomposed)
+            } else {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&decomposed)
+                    .and_then(|mut file| file.write_all(b"pub fn second() {}"))
+            };
+            let policy = WorkspaceSourcePolicy::build(
+                &root,
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &TextFileInclusion::default(),
+            )?;
+            match created {
+                Ok(()) => {
+                    assert_eq!(policy.source_bytes("caf\u{e9}.rs")?.0, b"pub fn first() {}");
+                    let expected = if hard_link {
+                        b"pub fn first() {}".as_slice()
+                    } else {
+                        b"pub fn second() {}".as_slice()
+                    };
+                    assert_eq!(policy.source_bytes("cafe\u{301}.rs")?.0, expected);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    assert_eq!(policy.source_bytes("caf\u{e9}.rs")?.0, b"pub fn first() {}");
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Neither source exclusions nor ignore rules can be bypassed with another Unicode form.
+    #[test]
+    fn saved_composed_names_keep_excluded_folders_hidden() -> TestResult {
+        for stored in ["caf\u{e9}", "cafe\u{301}"] {
+            for ignore in [false, true] {
+                let directory = tempfile::tempdir()?;
+                let root = directory.path().canonicalize()?;
+                std::fs::create_dir(root.join(stored))?;
+                std::fs::write(root.join(stored).join("file.rs"), "pub fn hidden() {}")?;
+                let visibility = if ignore {
+                    std::fs::write(root.join(".gitignore"), "caf\u{e9}/\n")?;
+                    SourceVisibility::default()
+                } else {
+                    SourceVisibility::new(Vec::new(), vec!["caf\u{e9}/**".into()], true)
+                };
+                for one_source in [false, true] {
+                    let policy = if one_source {
+                        WorkspaceSourcePolicy::for_source(
+                            &root,
+                            WorkspaceIndexLimits::default(),
+                            &visibility,
+                            &TextFileInclusion::default(),
+                            "caf\u{e9}/file.rs",
+                        )?
+                    } else {
+                        WorkspaceSourcePolicy::build(
+                            &root,
+                            WorkspaceIndexLimits::default(),
+                            &visibility,
+                            &TextFileInclusion::default(),
+                        )?
+                    };
+                    assert!(policy.source_bytes("caf\u{e9}/file.rs").is_err());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// #2069: the index's composed rules also govern reads of decomposed stored names.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn saved_composed_rules_read_decomposed_names() -> TestResult {
+        let rules = [
+            (
+                SourceVisibility::new(vec!["caf\u{e9}/**".into()], Vec::new(), true),
+                "",
+            ),
+            (
+                SourceVisibility::default().with_force_include(vec!["caf\u{e9}/**".into()]),
+                "*\n",
+            ),
+            (
+                SourceVisibility::default(),
+                "*\n!caf\u{e9}/\n!caf\u{e9}/file.rs\n",
+            ),
+        ];
+        for (visibility, ignore) in rules {
+            let directory = tempfile::tempdir()?;
+            let root = directory.path().canonicalize()?;
+            std::fs::create_dir(root.join("cafe\u{301}"))?;
+            std::fs::write(root.join("cafe\u{301}/file.rs"), "pub fn accent() {}")?;
+            std::fs::write(root.join(".gitignore"), ignore)?;
+            for one_source in [false, true] {
+                let policy = if one_source {
+                    WorkspaceSourcePolicy::for_source(
+                        &root,
+                        WorkspaceIndexLimits::default(),
+                        &visibility,
+                        &TextFileInclusion::default(),
+                        "caf\u{e9}/file.rs",
+                    )?
+                } else {
+                    WorkspaceSourcePolicy::build(
+                        &root,
+                        WorkspaceIndexLimits::default(),
+                        &visibility,
+                        &TextFileInclusion::default(),
+                    )?
+                };
+                assert_eq!(
+                    policy.source_bytes("caf\u{e9}/file.rs")?.0,
+                    b"pub fn accent() {}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn saved_exact_names_list_no_folder() -> TestResult {
+        for name in ["plain/file.rs", "中文/文件.rs", "cafe\u{301}/file.rs"] {
+            let directory = tempfile::tempdir()?;
+            let root = directory.path().canonicalize()?;
+            let absolute = root.join(name);
+            std::fs::create_dir(absolute.parent().ok_or("parent folder")?)?;
+            std::fs::write(&absolute, "pub fn exact() {}")?;
+            let absolute = absolute.canonicalize()?;
+            let path = absolute
+                .strip_prefix(&root)?
+                .to_str()
+                .ok_or("Unicode path")?;
+            let mut listings = 0;
+            let stored = validate_source_name_with(&root, &absolute, path, |folder| {
+                listings += 1;
+                std::fs::read_dir(folder)
+            })?;
+            assert_eq!(stored, absolute);
+            assert_eq!(listings, 0, "{name}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn saved_access_validates_canonical_names_at_opened_handles() -> TestResult {

@@ -1720,6 +1720,7 @@ path = "src/lib.rs"
                 (b"c:notes.rs", "pub fn odd() {}\n"),
                 (b"tab\there.txt", "odd\n"),
                 (b"evil-\xff.rs", "pub fn odd() {}\n"),
+                ("cafe\u{301}.rs".as_bytes(), "pub fn decomposed() {}\n"),
                 (b"kept.rs", "pub fn kept() {}\n"),
                 (b"README.txt", "kept\n"),
             ],
@@ -1736,8 +1737,9 @@ path = "src/lib.rs"
         .expect("the other committed files are served");
         let path = |text: &str| ProjectPath::new(text).expect("path");
         assert!(index.file(&path("kept.rs")).is_some());
+        assert!(index.file(&path("caf\u{e9}.rs")).is_some());
         assert!(index.text_file(&path("README.txt")).is_some());
-        assert_eq!(index.files().count(), 1);
+        assert_eq!(index.files().count(), 2);
     }
 
     #[test]

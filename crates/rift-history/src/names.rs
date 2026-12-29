@@ -39,6 +39,21 @@ pub fn served_name<'name>(folder: &Path, name: &'name [u8]) -> Option<&'name str
     None
 }
 
+/// Names in the log, once, the file stored as `name` below `folder`: another file is served
+/// under the path of both.
+pub(crate) fn log_second_spelling(folder: &Path, name: &str) {
+    let folder = folder.display();
+    if LEFT_OUT.first(&format!("{folder}/{name}")) {
+        rift_tracing::warn!(
+            component = "index",
+            operation = "index.names",
+            folder = %folder,
+            path = %name.escape_unicode(),
+            "a second file with the same name in another Unicode form is left out of the index"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -384,6 +384,9 @@ pub fn commit_symlink_in_place(root: &Path, path: &str, target: &str, branch: &s
     git(root, &["update-ref", branch, &commit]);
 }
 
+/// One file of a raw tree: the bytes of its name, and its text.
+pub type RawFile<'file> = (&'file [u8], &'file str);
+
 /// Commits a tree of `files`, each a raw byte path with its text, reachable as
 /// the ref `branch`. A path is one entry of the root tree, so it holds no `/`.
 ///
@@ -394,15 +397,67 @@ pub fn commit_symlink_in_place(root: &Path, path: &str, target: &str, branch: &s
 /// # Panics
 ///
 /// Panics when git cannot run or exits nonzero.
-pub fn commit_raw_paths(root: &Path, files: &[(&[u8], &str)], branch: &str) {
-    let mut entries = Vec::new();
-    for (raw_path, text) in files {
-        let blob = plumb(root, &["hash-object", "-w", "--stdin"], text.as_bytes());
-        entries.extend_from_slice(format!("100644 blob {blob}\t").as_bytes());
-        entries.extend_from_slice(raw_path);
-        entries.push(0);
+pub fn commit_raw_paths(root: &Path, files: &[RawFile<'_>], branch: &str) {
+    let tree = raw_files(root, files);
+    commit_raw_tree(root, &tree, branch);
+}
+
+/// Commits `files` as [`commit_raw_paths`] does, beside a symbolic link stored as `link`.
+///
+/// # Panics
+///
+/// Panics when git cannot run or exits nonzero.
+pub fn commit_raw_paths_and_link(root: &Path, files: &[RawFile<'_>], link: &[u8], branch: &str) {
+    let files = files
+        .iter()
+        .map(|(name, text)| (*name, format!("100644 blob {}", raw_blob(root, text))));
+    let link = (link, format!("120000 blob {}", raw_blob(root, "target")));
+    let entries: Vec<_> = files.chain([link]).collect();
+    let tree = raw_tree(root, &entries);
+    commit_raw_tree(root, &tree, branch);
+}
+
+/// Commits `folders`, each a name and its files, to `branch` as [`commit_raw_paths`] does.
+///
+/// # Panics
+///
+/// Panics when git cannot run or exits nonzero.
+pub fn commit_raw_folders(root: &Path, folders: &[(&[u8], &[RawFile<'_>])], branch: &str) {
+    let entries: Vec<_> = folders
+        .iter()
+        .map(|(name, files)| (*name, format!("040000 tree {}", raw_files(root, files))))
+        .collect();
+    let tree = raw_tree(root, &entries);
+    commit_raw_tree(root, &tree, branch);
+}
+
+/// Writes a tree that holds `files` alone and answers its object id.
+fn raw_files(root: &Path, files: &[RawFile<'_>]) -> String {
+    let entries: Vec<_> = files
+        .iter()
+        .map(|(name, text)| (*name, format!("100644 blob {}", raw_blob(root, text))))
+        .collect();
+    raw_tree(root, &entries)
+}
+
+/// Writes a blob that holds `text` and answers its object id.
+fn raw_blob(root: &Path, text: &str) -> String {
+    plumb(root, &["hash-object", "-w", "--stdin"], text.as_bytes())
+}
+
+/// Writes a tree of `entries`, each a raw name and the mode, kind and id behind it.
+fn raw_tree(root: &Path, entries: &[(&[u8], String)]) -> String {
+    let mut lines = Vec::new();
+    for (name, object) in entries {
+        lines.extend_from_slice(object.as_bytes());
+        lines.push(b'\t');
+        lines.extend_from_slice(name);
+        lines.push(0);
     }
-    let tree = plumb(root, &["mktree", "-z"], &entries);
-    let commit = plumb(root, &["commit-tree", &tree, "-m", "raw path"], b"");
+    plumb(root, &["mktree", "-z"], &lines)
+}
+
+fn commit_raw_tree(root: &Path, tree: &str, branch: &str) {
+    let commit = plumb(root, &["commit-tree", tree, "-m", "raw path"], b"");
     git(root, &["update-ref", branch, &commit]);
 }

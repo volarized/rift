@@ -530,7 +530,7 @@ error_namespace! {
 
     path_non_canonical_unicode {
         message = "project path does not use Unicode NFC",
-        action = "use a workspace-relative path with `/` separators and no `.` or `..` components",
+        action = "write the path in composed Unicode (NFC), as answers print it",
         fields = {
             path_kind: required(string),
         },

@@ -1,11 +1,13 @@
 //! One workspace's git repository, opened in place for revision-addressed reads.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use rift_core::FileStat;
 use rift_error::{RiftError, ctx, errors};
 
+use crate::spelling::{FolderNames, StoredEntry, WorkspaceFolder, served_form, served_one};
 use crate::status::RacyFiles;
 
 const SUBMODULES_OPERATION: &str = "index.submodules";
@@ -47,6 +49,8 @@ impl ResolvedRevision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeFile {
     pub(crate) path: String,
+    /// The name Git stores, where it differs from `path`.
+    pub(crate) stored: Option<Box<str>>,
     pub(crate) blob: gix::ObjectId,
     pub(crate) executable: bool,
 }
@@ -56,6 +60,13 @@ impl TreeFile {
     #[must_use]
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// The path Git stores the file under. It differs from [`Self::path`], which is in composed
+    /// Unicode, when the stored name is not.
+    #[must_use]
+    pub fn stored_path(&self) -> &str {
+        self.stored.as_deref().unwrap_or(&self.path)
     }
 
     /// Whether the tree entry has Git's executable file mode.
@@ -85,6 +96,9 @@ impl TreeFile {
     }
 }
 
+/// The tree of a commit, and the names read in its folders so far.
+pub(crate) type NamedTree<'tree, 'repo> = (&'tree gix::Tree<'repo>, &'tree FolderNames);
+
 /// The git repository that versions one workspace root.
 ///
 /// The workspace may sit below the repository's working-tree root; listings
@@ -99,6 +113,8 @@ pub struct Repository {
     /// The workspace root's forward-slash path inside the repository's
     /// working tree; empty when the workspace is that root.
     pub(crate) prefix: String,
+    /// The same folder, as the names Git stores are compared with it.
+    pub(crate) workspace: WorkspaceFolder,
 }
 
 impl Repository {
@@ -170,6 +186,7 @@ impl Repository {
             .map(|component| component.as_os_str().to_string_lossy())
             .collect::<Vec<_>>()
             .join("/");
+        let workspace = WorkspaceFolder::new(&prefix, &workdir, &root);
         Ok(Self {
             inner,
             root,
@@ -177,6 +194,7 @@ impl Repository {
             git_directory,
             common_directory,
             prefix,
+            workspace,
         })
     }
 
@@ -436,12 +454,13 @@ impl Repository {
                 continue;
             };
             files.push(TreeFile {
-                path: path.to_owned(),
+                stored: self.stored_name(&path, record.filepath.as_ref()),
+                path: path.into_owned(),
                 blob: record.oid,
                 executable: record.mode.is_executable(),
             });
         }
-        files.sort_by(|left, right| left.path.cmp(&right.path));
+        self.keep_one_per_path(&mut files);
         Ok(files)
     }
 
@@ -460,27 +479,55 @@ impl Repository {
         revision: &ResolvedRevision,
         path: &str,
     ) -> Result<Option<TreeFile>, RiftError> {
-        let repository_path = if self.prefix.is_empty() {
-            path.to_owned()
-        } else {
-            format!("{}/{path}", self.prefix)
-        };
-        let entry = self
-            .commit_tree(revision)?
-            .lookup_entry_by_path(repository_path)
-            .map_err(|error| {
-                errors::history::storage()
-                    .operation("read tree entry")
-                    .detail(&error)
-                    .error()
-            })?;
-        Ok(entry
-            .filter(|entry| entry.mode().is_blob())
-            .map(|entry| TreeFile {
-                path: path.to_owned(),
-                blob: entry.object_id(),
-                executable: entry.mode().is_executable(),
-            }))
+        let tree = self.commit_tree(revision)?;
+        self.served_file((&tree, &FolderNames::default()), path)
+    }
+
+    /// The regular file the tree of a commit serves at the workspace's `path`.
+    pub(crate) fn served_file(
+        &self,
+        tree: NamedTree<'_, '_>,
+        path: &str,
+    ) -> Result<Option<TreeFile>, RiftError> {
+        let entry = self.stored_entry(tree, path).map_err(|error| {
+            errors::history::storage()
+                .operation("read tree entry")
+                .detail(&error)
+                .error()
+        })?;
+        Ok(entry.and_then(|entry| self.file_of(path, &entry)))
+    }
+
+    /// The entry Rift serves at the workspace's `path` in the tree of a commit.
+    ///
+    /// Only a path beyond ASCII reads the names in the folders along it, each folder once for
+    /// as long as the names are held.
+    pub(crate) fn stored_entry(
+        &self,
+        (tree, names): NamedTree<'_, '_>,
+        path: &str,
+    ) -> gix::Result<Option<StoredEntry>> {
+        let full = self.workspace.path_of(path);
+        if full.is_ascii() {
+            let entry = tree.lookup_entry(full.split('/').map(str::as_bytes))?;
+            return Ok(entry.map(|entry| StoredEntry {
+                path: full,
+                mode: entry.mode(),
+                id: entry.object_id(),
+            }));
+        }
+        let entries = names.entries(&self.inner, tree.id, self.workspace.names(path, true))?;
+        Ok(served_one(entries, &full))
+    }
+
+    /// The regular file that `entry` is, served at `path`.
+    pub(crate) fn file_of(&self, path: &str, entry: &StoredEntry) -> Option<TreeFile> {
+        entry.mode.is_blob().then(|| TreeFile {
+            path: path.to_owned(),
+            stored: self.stored_name(path, entry.path.as_bytes()),
+            blob: entry.id,
+            executable: entry.mode.is_executable(),
+        })
     }
 
     /// The count of one committed file's bytes, which its object's header tells.
@@ -547,13 +594,36 @@ impl Repository {
 
     /// The workspace-relative form of one repository-relative path that `includes` selects:
     /// `None` when the path lies outside the workspace, or when no project path can spell it.
+    /// It is owned where the stored name is not in composed Unicode.
     pub(crate) fn selected_name<'path>(
         &self,
         filepath: &'path [u8],
         includes: &dyn Fn(&str) -> bool,
-    ) -> Option<&'path str> {
+    ) -> Option<Cow<'path, str>> {
         let folder = self.common_directory();
-        selected_name(folder, filepath, self.prefix.as_bytes(), includes)
+        selected_name(folder, filepath, &self.workspace, includes)
+    }
+
+    /// The stored name behind `path`, which [`Self::selected_name`] read from `filepath`,
+    /// where the two differ.
+    pub(crate) fn stored_name(&self, path: &str, filepath: &[u8]) -> Option<Box<str>> {
+        self.workspace.stored_name(path, filepath)
+    }
+
+    /// Sorts `files`, which come in the order Git holds them, by path and leaves one for each.
+    /// Of two spellings the composed one is kept, and otherwise the first; the log names the
+    /// other.
+    pub(crate) fn keep_one_per_path(&self, files: &mut Vec<TreeFile>) {
+        files.sort_by(|left, right| {
+            (&left.path, left.stored.is_some()).cmp(&(&right.path, right.stored.is_some()))
+        });
+        files.dedup_by(|file, kept| {
+            let is_second = file.stored.is_some() && file.path == kept.path;
+            if is_second {
+                crate::names::log_second_spelling(self.common_directory(), file.stored_path());
+            }
+            is_second
+        });
     }
 }
 
@@ -564,14 +634,27 @@ impl Repository {
 fn selected_name<'path>(
     folder: &Path,
     filepath: &'path [u8],
-    prefix: &[u8],
+    workspace: &WorkspaceFolder,
+    includes: &dyn Fn(&str) -> bool,
+) -> Option<Cow<'path, str>> {
+    let below = workspace.below(filepath)?;
+    match std::str::from_utf8(below).ok().and_then(served_form) {
+        Some(served) => selected_text(folder, served.as_bytes(), includes)
+            .map(|path| Cow::Owned(path.to_owned())),
+        None => selected_text(folder, below, includes).map(Cow::Borrowed),
+    }
+}
+
+/// [`selected_name`] of a path in the workspace as it is spelled.
+fn selected_text<'path>(
+    folder: &Path,
+    path: &'path [u8],
     includes: &dyn Fn(&str) -> bool,
 ) -> Option<&'path str> {
-    let relative = strip_workspace_prefix(filepath, prefix)?;
-    if std::str::from_utf8(relative).is_ok_and(|text| !includes(text)) {
+    if std::str::from_utf8(path).is_ok_and(|text| !includes(text)) {
         return None;
     }
-    crate::served_name(folder, relative)
+    crate::served_name(folder, path)
 }
 
 /// The bytes of `filepath` below the workspace prefix, or `None` for a path
@@ -611,6 +694,9 @@ type BlobState = (gix::ObjectId, bool);
 #[derive(Debug)]
 pub(crate) struct RecordedChange {
     pub(crate) path: String,
+    /// Whether a side stores the file under a name that is not `path`. The comparison goes by
+    /// stored names, so what each side serves at `path` is then looked up.
+    pub(crate) respelled: bool,
     pub(crate) old: Option<BlobState>,
     pub(crate) new: Option<BlobState>,
 }
@@ -656,7 +742,7 @@ pub(crate) struct ChangedPathRecorder<'a> {
     inner: gix::diff::tree::Recorder,
     /// The Git folder of the compared repository.
     folder: &'a Path,
-    prefix: &'a [u8],
+    workspace: &'a WorkspaceFolder,
     includes: &'a dyn Fn(&str) -> bool,
     changes: Vec<RecordedChange>,
 }
@@ -666,7 +752,7 @@ impl<'a> ChangedPathRecorder<'a> {
         Self {
             inner: gix::diff::tree::Recorder::default(),
             folder: repository.common_directory(),
-            prefix: repository.prefix.as_bytes(),
+            workspace: &repository.workspace,
             includes,
             changes: Vec::new(),
         }
@@ -685,6 +771,7 @@ impl<'a> ChangedPathRecorder<'a> {
         for change in changes {
             match merged.last_mut() {
                 Some(last) if last.path == change.path => {
+                    last.respelled |= change.respelled;
                     last.old = last.old.or(change.old);
                     last.new = last.new.or(change.new);
                 }
@@ -697,8 +784,8 @@ impl<'a> ChangedPathRecorder<'a> {
     /// The workspace-relative path this change names, or `None` for a path
     /// outside the workspace, one no project path can spell, or one the
     /// caller's predicate drops.
-    fn accepted(&self, filepath: &[u8]) -> Option<String> {
-        selected_name(self.folder, filepath, self.prefix, self.includes).map(str::to_owned)
+    fn accepted<'path>(&self, filepath: &'path [u8]) -> Option<Cow<'path, str>> {
+        selected_name(self.folder, filepath, self.workspace, self.includes)
     }
 }
 
@@ -730,7 +817,16 @@ impl gix::diff::tree::Visit for ChangedPathRecorder<'_> {
         let Some(path) = self.accepted(self.inner.path()) else {
             return std::ops::ControlFlow::Continue(());
         };
-        self.changes.push(RecordedChange { path, old, new });
+        let change = RecordedChange {
+            respelled: self
+                .workspace
+                .stored_name(&path, self.inner.path())
+                .is_some(),
+            path: path.into_owned(),
+            old,
+            new,
+        };
+        self.changes.push(change);
         std::ops::ControlFlow::Continue(())
     }
 }
@@ -1679,14 +1775,187 @@ mod tests {
     }
 
     /// Names Git stores and no project path can spell.
-    const ODD_NAMES: [&[u8]; 6] = [
+    const ODD_NAMES: [&[u8]; 5] = [
         b"evil-\xff.rs",
         b"back\\slash.rs",
         b"tab\there.rs",
         b"line\nbreak.rs",
         b"c:notes.rs",
-        "cafe\u{301}.rs".as_bytes(),
     ];
+
+    /// One name in composed and in decomposed Unicode.
+    const COMPOSED: &str = "caf\u{e9}.rs";
+    const DECOMPOSED: &str = "cafe\u{301}.rs";
+
+    /// Commits `files` to a new branch and resolves it.
+    fn commit_named(root: &Path, branch: &str, files: &[(&str, &str)]) -> ResolvedRevision {
+        let files: Vec<_> = files
+            .iter()
+            .map(|(name, text)| (name.as_bytes(), *text))
+            .collect();
+        crate::fixture::commit_raw_paths(root, &files, &format!("refs/heads/{branch}"));
+        let repository = Repository::open(root).expect("repository");
+        repository.resolve(branch).expect("raw branch resolves")
+    }
+
+    #[test]
+    fn test_a_decomposed_name_in_a_commit_is_served_under_its_composed_path() {
+        let directory = repository_fixture();
+        let root = directory.path();
+        let revision = commit_named(root, "raw", &[(DECOMPOSED, "text"), ("kept.rs", "")]);
+        let repository = Repository::open(root).expect("repository");
+        let files = repository
+            .tree_files(&revision, &include_all)
+            .expect("listing");
+        let paths: Vec<_> = files.iter().map(TreeFile::path).collect();
+        assert_eq!(paths, [COMPOSED, "kept.rs"]);
+        assert_eq!(files[0].stored_path(), DECOMPOSED);
+        assert_eq!(files[1].stored_path(), "kept.rs");
+        let found = repository.tree_file(&revision, COMPOSED).expect("lookup");
+        assert_eq!(found.as_ref(), Some(&files[0]));
+        let bytes = repository.blob_bytes(&files[0], 64).expect("text");
+        assert_eq!(bytes, b"text");
+    }
+
+    #[test]
+    fn test_the_composed_one_of_two_spellings_is_served_and_the_log_names_the_other_once() {
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+            .capture("warn")
+            .install()
+            .expect("capture records");
+        let directory = repository_fixture();
+        let root = directory.path();
+        let revision = commit_named(root, "raw", &[(DECOMPOSED, "second"), (COMPOSED, "first")]);
+        let repository = Repository::open(root).expect("repository");
+        for _ in 0..3 {
+            let files = repository
+                .tree_files(&revision, &include_all)
+                .expect("listing");
+            assert_eq!(files.len(), 1, "{files:?}");
+            assert_eq!(files[0].stored_path(), COMPOSED);
+            let found = repository.tree_file(&revision, COMPOSED).expect("lookup");
+            assert_eq!(found.as_ref(), Some(&files[0]));
+        }
+        let records = drain.queued_records();
+        let named = records.iter().filter(|record| {
+            record
+                .message()
+                .starts_with("a second file with the same name in another Unicode form")
+        });
+        assert_eq!(named.count(), 1, "{records:?}");
+    }
+
+    #[test]
+    fn test_a_comparison_goes_by_the_files_served_under_two_spellings() {
+        let directory = repository_fixture();
+        let root = directory.path();
+        let edited = commit_named(root, "edited", &[(DECOMPOSED, "2")]);
+        let plain = commit_named(root, "plain", &[(DECOMPOSED, "1")]);
+        let renamed = commit_named(root, "renamed", &[(COMPOSED, "2")]);
+        let both = commit_named(root, "both", &[(DECOMPOSED, "1"), (COMPOSED, "2")]);
+        let hidden = commit_named(root, "hidden", &[(DECOMPOSED, "9"), (COMPOSED, "2")]);
+        let repository = Repository::open(root).expect("repository");
+        let text = |file: Option<&TreeFile>| {
+            let bytes = file.map(|file| repository.blob_bytes(file, 64).expect("text"));
+            bytes.map(|bytes| String::from_utf8(bytes).expect("UTF-8"))
+        };
+        let changed = |base: &ResolvedRevision, head: &ResolvedRevision| -> Vec<_> {
+            let changed = repository
+                .changed_blobs(Some(base), head, &include_all)
+                .expect("comparison");
+            let blobs = changed.blobs().iter();
+            blobs
+                .map(|blob| {
+                    (
+                        blob.path().to_owned(),
+                        text(blob.old_blob()),
+                        text(blob.new_blob()),
+                    )
+                })
+                .collect()
+        };
+        let one = |old: Option<&str>, new: Option<&str>| {
+            let text = |text: Option<&str>| text.map(str::to_owned);
+            vec![(COMPOSED.to_owned(), text(old), text(new))]
+        };
+        let nothing = Vec::new();
+        assert_eq!(changed(&plain, &edited), one(Some("1"), Some("2")));
+        assert_eq!(changed(&edited, &renamed), nothing);
+        assert_eq!(changed(&both, &plain), one(Some("2"), Some("1")));
+        assert_eq!(changed(&plain, &both), one(Some("1"), Some("2")));
+        assert_eq!(changed(&both, &hidden), nothing);
+    }
+
+    /// Each of these has a composed form that is not the reverse of a decomposed one.
+    #[test]
+    fn test_a_comparison_knows_every_spelling_of_a_name() {
+        let directory = repository_fixture();
+        let root = directory.path();
+        for (branch, stored, composed) in [
+            ("ohm", "\u{2126}.rs", "\u{3a9}.rs"),
+            ("ideograph", "\u{fa19}.rs", "\u{795e}.rs"),
+            ("marks", "q\u{307}\u{323}.rs", "q\u{323}\u{307}.rs"),
+        ] {
+            let first = commit_named(root, &format!("{branch}-1"), &[(stored, "1")]);
+            let second = commit_named(root, &format!("{branch}-2"), &[(composed, "2")]);
+            let repository = Repository::open(root).expect("repository");
+            let changed = repository
+                .changed_blobs(Some(&first), &second, &include_all)
+                .expect("comparison");
+            let [blob] = changed.blobs() else {
+                panic!("one file changed: {changed:?}");
+            };
+            assert_eq!(blob.path(), composed);
+            assert_eq!(blob.old_blob().map(TreeFile::stored_path), Some(stored));
+            assert_eq!(blob.new_blob().map(TreeFile::stored_path), Some(composed));
+        }
+    }
+
+    /// One read of a folder serves every lookup of a comparison: once the first one is done, the
+    /// others need the folder's object no more.
+    #[test]
+    fn test_the_lookups_of_a_comparison_read_each_folder_once() {
+        let directory = repository_fixture();
+        let root = directory.path();
+        let names: Vec<_> = (0..20)
+            .map(|number| format!("e\u{301}{number}.rs"))
+            .collect();
+        let files: Vec<_> = names.iter().map(|name| (name.as_str(), "")).collect();
+        let revision = commit_named(root, "raw", &files);
+        let repository = Repository::open(root).expect("repository");
+        let tree = repository.commit_tree(&revision).expect("tree");
+        let held = FolderNames::default();
+        for (number, name) in names.iter().enumerate() {
+            let path = format!("\u{e9}{number}.rs");
+            let entry = repository
+                .stored_entry((&tree, &held), &path)
+                .expect("lookup");
+            assert_eq!(&entry.expect("the file").path, name);
+            if number == 0 {
+                let object = crate::fixture::loose_object(root, &tree.id.to_string());
+                fs::rename(object, root.join("moved")).expect("move the folder's object");
+            }
+        }
+    }
+
+    #[test]
+    fn test_a_project_in_a_folder_with_a_decomposed_name_finds_its_committed_files() {
+        // The Kelvin sign has a composed form, the letter K, that no path gives for it.
+        for folder in ["cafe\u{301}", "\u{212a}"] {
+            let directory = repository_fixture();
+            let project = directory.path().join(folder);
+            fs::create_dir(&project).expect("project folder");
+            fs::write(project.join("inner.rs"), "pub fn inner() {}\n").expect("source");
+            commit_all(directory.path(), "add a project");
+            let repository = Repository::open(&project).expect("repository");
+            let head = repository.resolve("HEAD").expect("commit");
+            let files = repository.tree_files(&head, &include_all).expect("listing");
+            let paths: Vec<_> = files.iter().map(TreeFile::path).collect();
+            assert_eq!(paths, ["inner.rs"], "{folder}");
+            let found = repository.tree_file(&head, "inner.rs").expect("lookup");
+            assert_eq!(found.as_ref(), Some(&files[0]), "{folder}");
+        }
+    }
 
     #[test]
     fn test_listings_leave_out_a_name_no_project_path_spells_and_keep_the_others() {

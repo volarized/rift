@@ -266,6 +266,13 @@ pub fn composed(text: &str) -> Option<String> {
     (!is_composed(text)).then(|| text.nfc().collect())
 }
 
+/// The Unicode NFD form of `text`, or `None` when `text` is in that form.
+#[must_use]
+pub fn decomposed(text: &str) -> Option<String> {
+    let is_decomposed = text.is_ascii() || text.nfd().eq(text.chars());
+    (!is_decomposed).then(|| text.nfd().collect())
+}
+
 fn is_composed(text: &str) -> bool {
     text.is_ascii() || text.chars().nfc().eq(text.chars())
 }
@@ -413,7 +420,7 @@ mod tests {
     use std::path::{Path, Prefix};
 
     use super::{
-        ProjectPath, SourcePath, composed, is_ignored_workspace_name, may_resolve,
+        ProjectPath, SourcePath, composed, decomposed, is_ignored_workspace_name, may_resolve,
         may_resolve_prefix, without_verbatim_prefix,
     };
 
@@ -587,6 +594,16 @@ mod tests {
         assert_eq!(composed("src/lib.rs"), None);
         assert_eq!(composed("caf\u{e9}.rs"), None);
         assert_eq!(composed("cafe\u{301}.rs").as_deref(), Some("caf\u{e9}.rs"));
+    }
+
+    #[test]
+    fn decomposed_answers_only_for_text_in_another_form() {
+        assert_eq!(decomposed("src/lib.rs"), None);
+        assert_eq!(decomposed("cafe\u{301}.rs"), None);
+        assert_eq!(
+            decomposed("caf\u{e9}.rs").as_deref(),
+            Some("cafe\u{301}.rs")
+        );
     }
 
     #[test]
