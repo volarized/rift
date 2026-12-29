@@ -368,18 +368,22 @@ struct ResolvedWorkspace {
     /// the same tree once more after its engine walk, and sizes the time it reserves
     /// for that check from this capture ([`RequestDeadline::walk_end`]).
     capture_elapsed: Duration,
+    /// The packages that are installed, read once, by the first step of this request that can
+    /// use an earlier answer of a language server.
+    installation: Arc<tokio::sync::OnceCell<candidates::Installation>>,
 }
 
 impl ResolvedWorkspace {
     /// A publication that answers for the tree as it stands, resolved by a capture that
     /// took `capture_elapsed`.
-    const fn current(published: Arc<PublishedWorkspace>, capture_elapsed: Duration) -> Self {
+    fn current(published: Arc<PublishedWorkspace>, capture_elapsed: Duration) -> Self {
         Self {
             published,
             stale: None,
             context_pending: None,
             current_tree_refusal: None,
             capture_elapsed,
+            installation: Arc::default(),
         }
     }
 
@@ -415,6 +419,7 @@ impl ResolvedWorkspace {
                 context_pending: None,
                 current_tree_refusal: Some(refusal),
                 capture_elapsed,
+                installation: Arc::default(),
             });
         }
         let stale = moved.map(|moved| stale_index_warning(&published, captured, moved, reason));
@@ -424,6 +429,7 @@ impl ResolvedWorkspace {
             context_pending: None,
             current_tree_refusal: None,
             capture_elapsed,
+            installation: Arc::default(),
         })
     }
 }

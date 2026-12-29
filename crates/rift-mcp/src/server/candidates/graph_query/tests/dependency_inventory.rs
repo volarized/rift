@@ -652,6 +652,27 @@ async fn installed_files_are_analyzed_again_only_after_a_change() -> TestResult 
     Ok(())
 }
 
+/// Stamps the file or folder at `place` as last changed long ago.
+fn stamp_early(place: &std::path::Path) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(not(windows))]
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        /// The right to write the times of a file or folder, `FILE_WRITE_ATTRIBUTES`.
+        const WRITE_ATTRIBUTES: u32 = 0x100;
+        /// What opens a folder too, `FILE_FLAG_BACKUP_SEMANTICS`.
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        options.access_mode(WRITE_ATTRIBUTES);
+        options.custom_flags(BACKUP_SEMANTICS);
+    }
+    let early = std::time::Duration::from_secs(1_000_000_000);
+    let place = options.open(place)?;
+    place.set_modified(std::time::SystemTime::UNIX_EPOCH + early)
+}
+
 /// A question whose answer is not remembered as a whole, because it names installed
 /// declarations, leaves what the language server said for the next one.
 #[tokio::test]
@@ -676,6 +697,10 @@ async fn a_language_server_is_asked_again_only_after_an_installed_file_changed()
     } else {
         ".venv/lib/python3.12/site-packages"
     };
+    // An answer is kept once the last installation is long over.
+    for place in [".venv/pyvenv.cfg", site] {
+        stamp_early(&root.join(place))?;
+    }
     let core = root.join(site).join("greeting/core.py");
     let base = "rift://symbol/python/greeting/core#Base";
     // The second question is about a type of the project, so its answer leaves out the edge

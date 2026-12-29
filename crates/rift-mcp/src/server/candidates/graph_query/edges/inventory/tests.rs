@@ -1265,6 +1265,83 @@ async fn a_second_question_about_a_type_asks_no_language_server_again()
     Ok(())
 }
 
+/// What the language server said is asked again once another package is installed, or a linked
+/// one is built again: a type can depend on an installed file that no answer names.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_language_server_is_asked_again_after_a_package_was_installed()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Each change is long over when the next question comes.
+    let settle = |place: &std::path::Path, step: u64| {
+        let over = std::time::Duration::from_secs(1_000_000_000 + step);
+        std::fs::File::open(place)?.set_modified(std::time::SystemTime::UNIX_EPOCH + over)
+    };
+    let typescript = ("typescript", &TYPED_TYPESCRIPT, "Shape");
+    let python = ("python", &TYPED_PYTHON, "Base");
+    let environment = ".venv/lib/python3.13/site-packages";
+    for ((language, files, name), folder, changes) in [
+        (typescript, "node_modules/@types", ["first", "second"]),
+        (typescript, "node_modules/linked", ["index.d.ts"; 2]),
+        (
+            python,
+            environment,
+            ["first-1.0.0.dist-info", "second-1.0.0.dist-info"],
+        ),
+    ] {
+        let (directory, beside) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let root = directory.path().canonicalize()?;
+        let installed = root.join(folder);
+        let is_linked = folder.ends_with("linked");
+        if is_linked {
+            let package = beside.path().join("package");
+            std::fs::create_dir(&package)?;
+            std::fs::create_dir(root.join("node_modules"))?;
+            std::os::unix::fs::symlink(package, &installed)?;
+        } else {
+            std::fs::create_dir_all(&installed)?;
+        }
+        for place in installed.ancestors().take_while(|place| *place != root) {
+            settle(place, 0)?;
+        }
+        if language == "python" {
+            let marker = root.join(".venv/pyvenv.cfg");
+            std::fs::write(&marker, "version = 3.13.0\n")?;
+            settle(&marker, 0)?;
+        }
+        let server = spelled_workspace((&root, beside.path()), language, files).await?;
+        let published = Arc::clone(&server.published.read().await.current);
+        let address = crate::server::declared_fqdn(&published.reads, name)?;
+        for (step, change) in (1..).zip(changes) {
+            let mut asked = Vec::new();
+            for _ in 0..2 {
+                let question = Arc::clone(&published);
+                let question = ResolvedWorkspace::current(question, std::time::Duration::ZERO);
+                let count = Arc::new(AtomicUsize::new(0));
+                let at = (&address, TraversalDirection::In);
+                let end = tokio::time::Instant::now() + SPELLED_READ_MAX;
+                let read = Box::pin(server.inventory_of_types(&question, at, end));
+                let read = FILES_ASKED.scope(Arc::clone(&count), read).await?;
+                assert!(!read.edge_facts.is_empty(), "{folder}");
+                asked.push(count.load(Ordering::Relaxed));
+            }
+            assert!(asked[0] > 0, "{folder}, before change {step}");
+            assert_eq!(asked[1], 0, "{folder}, before change {step}");
+            let changed = installed.join(change);
+            if is_linked {
+                std::fs::write(&changed, format!("export type Step = {step};\n"))?;
+            } else {
+                std::fs::create_dir(&changed)?;
+            }
+            settle(&changed, step)?;
+            settle(&installed, step)?;
+        }
+        server.engine_pool().await.shutdown().await;
+    }
+    Ok(())
+}
+
 /// A question that ends before the language server has answered about each file leaves what it
 /// learned to the next one, which asks about the other file alone and finds the same edges as
 /// a question with enough time.

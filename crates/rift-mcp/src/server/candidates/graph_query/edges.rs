@@ -36,10 +36,10 @@ mod inventory;
 pub(in crate::server::candidates) mod joined;
 pub(in crate::server::candidates) mod targets;
 pub(super) use flows::{AcquiredFlows, FlowAcquisition};
-pub(crate) use inventory::EngineInventoryCache;
 #[cfg(test)]
 pub(super) use inventory::FILES_ASKED;
 use inventory::InventoryRead;
+pub(crate) use inventory::{EngineInventoryCache, Installation};
 use rift_protocol::symbol_read::SymbolUnavailableReason;
 
 struct RemoteRevision {

@@ -1,5 +1,5 @@
 mod graph_query;
-pub(crate) use graph_query::{EngineInventoryCache, KeptAnalyses};
+pub(crate) use graph_query::{EngineInventoryCache, Installation, KeptAnalyses};
 pub(crate) use graph_query::{
     QueryPageOptions, query_page, retrieval::collect_retrieval, unkept_page,
 };

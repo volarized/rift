@@ -1,6 +1,7 @@
 //! Inventory answers retained by their source and configuration publication.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use rift_protocol::read::{ReadWarning, SymbolAddress};
 use rift_server::EngineInventorySelection;
@@ -8,6 +9,7 @@ use tokio::time::Instant;
 
 use super::InventoryRead;
 use super::begun::BegunReads;
+use super::installation::Installation;
 use crate::server::candidates::graph_query::installed::InstalledRefusals;
 
 /// Most inventory records the cache retains across selections, each answer charged one more.
@@ -26,18 +28,23 @@ pub(super) enum InventoryAsked {
     Incoming(SymbolAddress),
 }
 
-/// The facts a read selects, and the declarations it reads them from.
+/// The facts a read selects, the declarations it reads them from, and the packages that were
+/// installed when it began.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct InventoryKey {
     pub(super) selection: EngineInventorySelection,
     pub(super) asked: InventoryAsked,
+    /// Where the packages cannot be compared, the read is kept for its own question alone.
+    pub(super) installation: Installation,
 }
 
+#[cfg(test)]
 impl From<EngineInventorySelection> for InventoryKey {
     fn from(selection: EngineInventorySelection) -> Self {
         Self {
             selection,
             asked: InventoryAsked::Project,
+            installation: Installation::without_packages(),
         }
     }
 }
@@ -54,6 +61,8 @@ pub(crate) struct EngineInventoryCache {
     pub(super) begun: BegunReads,
     /// Packages whose refused installed sources this publication has logged.
     pub(in crate::server::candidates::graph_query) refusals: Arc<InstalledRefusals>,
+    /// Whether this publication has logged that its installed packages are too many to compare.
+    pub(super) has_logged_bound: Arc<AtomicBool>,
 }
 
 impl EngineInventoryCache {
@@ -65,6 +74,7 @@ impl EngineInventoryCache {
             incoming: tokio::sync::Mutex::default(),
             begun: BegunReads::default(),
             refusals: Arc::clone(&self.refusals),
+            has_logged_bound: Arc::clone(&self.has_logged_bound),
         }
     }
 
@@ -98,6 +108,13 @@ struct SavedInventory {
 }
 
 impl InventoryEntries {
+    /// Whether a read of `selection` about the whole project is kept, for whichever packages.
+    pub(super) fn holds(&self, selection: EngineInventorySelection) -> bool {
+        self.reads.iter().any(|held| {
+            held.key.selection == selection && held.key.asked == InventoryAsked::Project
+        })
+    }
+
     pub(super) fn get(
         &mut self,
         key: impl Into<InventoryKey>,
@@ -141,7 +158,12 @@ impl InventoryEntries {
         if charged > RETAINED_RECORDS_MAX {
             return false;
         }
-        self.reads.retain(|held| held.key != key);
+        // What was read for other installed packages answers no question any more, but for the
+        // question it belongs to.
+        self.reads.retain(|held| {
+            let is_current = held.key.installation == key.installation;
+            held.key != key && (is_current || held.expires.is_some())
+        });
         while !self.reads.is_empty()
             && self
                 .reads
@@ -154,6 +176,7 @@ impl InventoryEntries {
             self.reads.remove(0);
         }
         let provisional = read.partial
+            || !key.installation.is_comparable()
             || read
                 .warnings
                 .iter()

@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use futures_util::{StreamExt, stream};
 use rift_error::RiftError;
@@ -13,9 +14,11 @@ use super::{AcquiredAdjacency, RequestDeadline, ResolvedWorkspace, RiftMcp, cove
 
 mod begun;
 mod cache;
+mod installation;
 use begun::Answers;
 pub(crate) use cache::EngineInventoryCache;
 use cache::{InventoryAsked, InventoryKey};
+pub(crate) use installation::Installation;
 
 #[cfg(test)]
 tokio::task_local! {
@@ -479,6 +482,32 @@ impl RiftMcp {
         }
     }
 
+    /// The packages that were installed when the question behind `resolved` first asked for
+    /// them, for which what it reads is kept.
+    async fn installation(&self, resolved: &ResolvedWorkspace) -> Result<Installation, RiftError> {
+        let read = || async {
+            let reads = Arc::clone(&resolved.published.reads);
+            let read = move || Ok(Installation::read(&reads));
+            let installation = self.lanes.read.run("installed packages", read).await?;
+            let cache = &resolved.published.engine_inventory;
+            if let Some((bound, places)) = installation.exceeded()
+                && !cache.has_logged_bound.swap(true, Ordering::Relaxed)
+            {
+                rift_tracing::warn!(
+                    component = "edges",
+                    project = %resolved.published.reads.workspace_index().root().display(),
+                    bound,
+                    places,
+                    "the project has too many places to compare for installed packages, so each \
+                     question asks the language server about every file again"
+                );
+            }
+            Ok::<_, RiftError>(installation)
+        };
+        let installation = resolved.installation.get_or_try_init(read).await?;
+        Ok(installation.clone())
+    }
+
     /// Reads file groups through engine batches and maps their locations on the worker pool.
     async fn engine_inventory(
         &self,
@@ -487,11 +516,12 @@ impl RiftMcp {
         inventory: &InventorySelection<'_>,
         end: tokio::time::Instant,
     ) -> Result<Arc<InventoryRead>, RiftError> {
+        let mut cache = resolved.published.engine_inventory.entries.lock().await;
         let key = InventoryKey {
             selection: inventory.facts,
             asked: inventory.seeds.asked(),
+            installation: self.installation(resolved).await?,
         };
-        let mut cache = resolved.published.engine_inventory.entries.lock().await;
         if let Some(read) = cache.get(key.clone(), tokio::time::Instant::now()) {
             return Ok(read);
         }
@@ -536,6 +566,7 @@ impl RiftMcp {
         let key = InventoryKey {
             selection: facts,
             asked: seeds.asked(),
+            installation: self.installation(resolved).await?,
         };
         let held = &resolved.published.engine_inventory.incoming;
         let known = held
@@ -992,9 +1023,16 @@ impl RiftMcp {
             types,
             batch_inputs: usize::try_from(workers).unwrap_or(1),
         };
-        {
-            let mut cache = resolved.published.engine_inventory.entries.lock().await;
-            if let Some(read) = cache.get(facts, tokio::time::Instant::now()) {
+        let entries = &resolved.published.engine_inventory.entries;
+        let is_held = entries.lock().await.holds(facts);
+        if is_held {
+            let key = InventoryKey {
+                selection: facts,
+                asked: InventoryAsked::Project,
+                installation: self.installation(resolved).await?,
+            };
+            let known = entries.lock().await.get(key, tokio::time::Instant::now());
+            if let Some(read) = known {
                 return Ok(read);
             }
         }

@@ -186,10 +186,11 @@ impl Answers {
 pub(super) struct BegunReads(Mutex<Vec<(InventoryKey, Learned)>>);
 
 impl BegunReads {
-    /// What a question about `key` starts with. `None` for a read of calls: how many of them
-    /// are confirmed depends on the time the question had.
+    /// What a question about `key` starts with. `None` when it keeps nothing: for a read of
+    /// calls, because how many of them are confirmed depends on the time the question had, and
+    /// where the installed packages cannot be compared.
     pub(super) fn answers(&self, key: &InventoryKey) -> Option<Answers> {
-        if key.selection.calls {
+        if key.selection.calls || !key.installation.is_comparable() {
             return None;
         }
         let reads = lock(&self.0);
@@ -214,6 +215,8 @@ impl BegunReads {
     /// Adds `learned` to the read of `key`, and tells whether an answer was left out.
     fn add(&self, key: &InventoryKey, learned: Learned) -> bool {
         let mut reads = lock(&self.0);
+        // What was read for other installed packages answers no question any more.
+        reads.retain(|(held, _)| held.installation == key.installation);
         let position = reads.iter().position(|(held, _)| held == key);
         let mut read = position.map_or_else(Learned::default, |at| reads.remove(at).1);
         read.is_over = learned.is_over;
@@ -269,6 +272,7 @@ mod tests {
     use rift_server::{EngineInventorySelection, ReferenceSites};
 
     use super::super::cache::InventoryAsked;
+    use super::super::installation::Installation;
     use super::*;
 
     fn key(asked: InventoryAsked) -> InventoryKey {
@@ -283,6 +287,7 @@ mod tests {
                 batch_inputs: 4,
             },
             asked,
+            installation: Installation::without_packages(),
         }
     }
 
