@@ -55,7 +55,7 @@ pub use rift_core::CapturedStream;
 pub use rift_error::RiftError;
 pub use rift_lsp::capabilities::PositionEncoding;
 pub use search::{
-    PatternBounds, PatternDeclaration, SearchCandidateInput, SearchCandidateInputs,
+    PatternBounds, PatternDeclaration, PatternMatches, SearchCandidateInput, SearchCandidateInputs,
     SearchCandidateItem, SearchCandidateMatches, SearchRows, StoreAnswer, accepted_pattern,
     matched_fields, search_page_limit,
 };

@@ -3662,12 +3662,11 @@ impl RiftMcp {
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
         let mut collected = params.clone();
         collected.page = 1;
-        let collected = (collected, SearchRows::Every);
-        let mut local = self
-            .current_tree_search_selected(&resolved, collected, answer, references)
-            .await?
-            .0;
-        local.warnings.extend(warnings);
+        let local = self
+            .awaited_tree_operation(&resolved, move |reads, awaited| {
+                reads.prepare_pattern(&collected, &answer, &references, &|| awaited.is_cancelled())
+            })
+            .await?;
         let configuration = resolved.published.configuration.global_configuration();
         let read_context = ReadContext::accepted(
             &resolved.published.reads,
@@ -3677,7 +3676,7 @@ impl RiftMcp {
             &configuration.registries,
         )
         .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
-        let local_matches = crate::global::file_matches(&local.results);
+        let local_matches = local.file_count();
         let requested = &params;
         let (route, remote) = self
             .global_read(
@@ -3697,9 +3696,23 @@ impl RiftMcp {
         } else {
             PublicationAgreement::Unread
         };
-        let mut answer = merge_patterns(&params, limit, local, remote);
-        answer.warnings.extend(route.warnings());
-        Ok((Json(answer), publication))
+        let mut answer = self
+            .awaited_tree_read(&resolved, move |reads, awaited| {
+                let mut collected = params.clone();
+                collected.page = 1;
+                reads.finish_pattern(
+                    (&collected, SearchRows::Every),
+                    local,
+                    &|| awaited.is_cancelled(),
+                    |mut project| {
+                        project.warnings.extend(warnings);
+                        merge_patterns(&params, limit, project, remote)
+                    },
+                )
+            })
+            .await?;
+        answer.0.warnings.extend(route.warnings());
+        Ok((answer, publication))
     }
 
     /// Resolves the package context and reads every selected package within one deadline.
@@ -4686,6 +4699,24 @@ impl RiftMcp {
     where
         Answer: ReadAnswer + Send + 'static,
     {
+        let mut answer = self.awaited_tree_operation(resolved, operation).await?;
+        if let Some(stale) = resolved.stale.clone() {
+            answer.warnings_mut().push(stale);
+        }
+        if let Some(pending) = resolved.context_pending.clone() {
+            answer.warnings_mut().push(pending);
+        }
+        Ok(Json(answer))
+    }
+
+    /// Runs one step on the pinned tree. Only the completed read carries warnings.
+    async fn awaited_tree_operation<Answer: Send + 'static>(
+        &self,
+        resolved: &ResolvedWorkspace,
+        operation: impl FnOnce(&ReadService, &CancellationToken) -> Result<Answer, RiftError>
+        + Send
+        + 'static,
+    ) -> Result<Answer, ToolFailure> {
         resolved
             .published
             .configuration
@@ -4694,21 +4725,13 @@ impl RiftMcp {
         if let Some(history) = &self.history {
             reads.attach_history_store(history.stored());
         }
-        let mut answer = self
-            .lanes
+        self.lanes
             .read
             .run_while_awaited("current workspace read", move |awaited| {
                 operation(&reads, awaited)
             })
             .await
-            .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
-        if let Some(stale) = resolved.stale.clone() {
-            answer.warnings_mut().push(stale);
-        }
-        if let Some(pending) = resolved.context_pending.clone() {
-            answer.warnings_mut().push(pending);
-        }
-        Ok(Json(answer))
+            .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))
     }
 
     /// Resolves the publication one search attempt reads.

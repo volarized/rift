@@ -602,8 +602,9 @@ impl RiftProxy {
             };
             let producer = async {
                 if request.pattern.is_some() && request.scope == SearchScope::All {
-                    reader.combined_pattern(&request).await
+                    reader.combined_pattern(service, &request).await
                 } else {
+                    service.restrict_files(&mut request);
                     let collection =
                         collect_retrieval(request.clone(), 0, ProducerFailure::from, |request| {
                             reader.query_producer(request)
@@ -726,6 +727,7 @@ impl RiftProxy {
 
     async fn combined_pattern(
         &self,
+        service: &RetrievalSelection,
         request: &SearchParams,
     ) -> Result<Result<(Box<SearchResult>, PublicationAgreement), SearchUnavailable>, ProducerFailure>
     {
@@ -734,6 +736,7 @@ impl RiftProxy {
         }
         let mut results = Vec::new();
         let mut matches = 0;
+        let mut bounds = rift_server::PatternBounds::default();
         let mut publication = PublicationAgreement::default();
         let mut warnings = Vec::new();
         let mut views = Vec::new();
@@ -746,6 +749,7 @@ impl RiftProxy {
                 dispatched.scope = SearchScope::Local;
                 dispatched.packages.clear();
             }
+            service.restrict_files(&mut dispatched);
             let collected = backend
                 .producer_answer(collect_retrieval(
                     dispatched,
@@ -762,6 +766,9 @@ impl RiftProxy {
                 return Ok(Err(unavailable_read(reason.reason())));
             }
             matches += crate::global::file_matches(&result.results);
+            for source in result.results.iter().filter_map(|hit| hit.source.as_ref()) {
+                bounds.retain_source(source.len())?;
+            }
             results.append(&mut result.results);
             for warning in result.warnings {
                 if !warnings.contains(&warning) {

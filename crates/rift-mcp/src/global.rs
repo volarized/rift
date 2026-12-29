@@ -930,6 +930,7 @@ pub(crate) async fn package_patterns(
     let limit =
         rift_cloud_client::PAGE_LIMIT_MAX.min(client.capabilities().await?.bounds.page_limit_max);
     let mut result = GlobalPatternMatches::default();
+    let mut bounds = rift_server::PatternBounds::default();
     let mut view = None;
     let mut number = 1;
     loop {
@@ -950,12 +951,28 @@ pub(crate) async fn package_patterns(
         }
         if params.target != SearchParamsTarget::Symbol {
             // Each package item represents one file match, with its declaration if any.
-            let total = local_matches.saturating_add(page.pagination.total);
-            rift_server::PatternBounds::default().check_matches(total)?;
+            bounds.check_matches(local_matches.saturating_add(page.pagination.total))?;
         }
         extend_page_warnings(&mut result.warnings, page.warnings);
-        for item in &page.items {
-            result.matches.push(PackagePatternMatch::try_from(item)?);
+        for mut item in page.items {
+            // Move the wire text into the result without copying it. Do not retain
+            // source for a target the request did not select.
+            let file = item.source.take();
+            let symbol = item.declaration.as_mut().and_then(|hit| hit.source.take());
+            let mut matched = PackagePatternMatch::try_from(&item)?;
+            if params.target != SearchParamsTarget::Symbol
+                && let Some(source) = file
+            {
+                bounds.retain_source(source.len())?;
+                matched.file.source = Some(source);
+            }
+            if params.target != SearchParamsTarget::File
+                && let (Some(hit), Some(source)) = (&mut matched.declaration, symbol)
+            {
+                bounds.retain_source(source.len())?;
+                hit.source = Some(source);
+            }
+            result.matches.push(matched);
         }
         if number >= page.pagination.pages {
             return Ok(result);

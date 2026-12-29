@@ -24,7 +24,7 @@ mod candidates;
 pub use candidates::{
     SearchCandidateInput, SearchCandidateInputs, SearchCandidateItem, SearchCandidateMatches,
 };
-pub use pattern::{PatternBounds, PatternDeclaration, accepted_pattern};
+pub use pattern::{PatternBounds, PatternDeclaration, PatternMatches, accepted_pattern};
 use rift_error::errors;
 
 use std::cmp::Ordering;
@@ -395,7 +395,9 @@ impl ReadService {
             return self.search_commit_rows(params, rows);
         }
         if let Some(pattern) = self.validated_pattern(params, store, references)? {
-            return self.search_pattern((params, rows), &pattern, store, stopped);
+            rows.limit(params)?;
+            let matches = self.match_pattern(params, &pattern, store, stopped)?;
+            return self.finish_pattern((params, rows), matches, stopped, std::convert::identity);
         }
         if params.change.is_some() {
             // One snapshot holds one tree; a comparison needs two, and reaches its own
@@ -1641,7 +1643,7 @@ fn assembled_symbol_hit(
         },
         score,
         matched_by,
-        source: payloads.source.then(|| excerpt(file, range)),
+        source: payloads.source.then(|| excerpt(file, range).to_owned()),
         range: Some(text_range(range)),
         line: None,
         path: Some(path),

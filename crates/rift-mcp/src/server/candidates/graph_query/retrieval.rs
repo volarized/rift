@@ -49,6 +49,7 @@ impl RiftMcp {
                 };
             }
         }
+        selection.restrict_files(&mut request);
         // The named type splits the compiler's check for `Send`: a query down to the engine
         // reads of its search nests deeper than the compiler follows.
         let read = |request| -> RetrievalPage<'_> {
@@ -79,7 +80,7 @@ where
     let mut publication = PublicationAgreement::default();
     let mut attempts = 1;
     let mut matches = previous;
-    let bounds = PatternBounds::default();
+    let mut bounds = PatternBounds::default();
     loop {
         let (result, observed) = Box::pin(read(request.clone())).await?;
         if let Err(reason) = publication.join(&observed) {
@@ -100,6 +101,7 @@ where
             }
             attempts += 1;
             matches = previous;
+            bounds = PatternBounds::default();
             held = None;
             publication = PublicationAgreement::default();
             request.page = 1;
@@ -116,6 +118,11 @@ where
             }
             matches = matches.saturating_add(crate::global::file_matches(&page.results));
             bounds.check_matches(matches).map_err(&map_error)?;
+        }
+        if request.pattern.is_some() {
+            for source in page.results.iter().filter_map(|hit| hit.source.as_ref()) {
+                bounds.retain_source(source.len()).map_err(&map_error)?;
+            }
         }
         let next = request
             .page

@@ -184,6 +184,7 @@ pub(super) fn admit(query: &mut Query, limits: &GraphLimits) -> Result<Admission
     if named_local && !admission.retrieval.is_empty() {
         return refused("explicit FROM with a retrieval service");
     }
+    retrieval::select_files(root, &mut admission.retrieval)?;
     Ok(admission)
 }
 

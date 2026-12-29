@@ -1264,6 +1264,42 @@ fn helper_beacon_pattern_hits() -> Value {
 }
 
 #[tokio::test]
+async fn pattern_project_path_skips_packages() -> TestResult {
+    let fixture = GlobalFixture::start_with(FixtureOptions {
+        page_limit_max: 1,
+        pattern_total: Some(200_000),
+        ..FixtureOptions::default()
+    })
+    .await?;
+    let configuration = format!(
+        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\n{DEMO_PACKAGE}",
+        fixture.endpoint
+    );
+    let workspace = served_dependent_workspace(Some(&configuration)).await?;
+    let (directory, client, server_task) = workspace.served;
+    let answer = call_retrying_acceptance(
+        &client,
+        tool_request(
+            "search",
+            &json!({"query": "SELECT ?line { SERVICE :search {
+            ?hit :pattern 'beacon'; :target 'file'; :scope 'all'; :path 'src/lib.rs'; :line ?line
+        } }"}),
+        ),
+    )
+    .await?;
+    assert_eq!(
+        answer["answer"]["bindings"].as_array().map(Vec::len),
+        Some(2),
+        "{answer:#}"
+    );
+    assert!(pattern_requests(&fixture).await.is_empty());
+    drop(directory);
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn project_and_package_matches_refuse_before_the_second_page() -> TestResult {
     let fixture = GlobalFixture::start_with(FixtureOptions {
         page_limit_max: 1,
