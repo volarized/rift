@@ -638,34 +638,9 @@ impl CapturedFile {
                 .fail();
         }
         let stat = FileStat::of(&metadata);
-        #[cfg(not(unix))]
-        let held_identity = Handle::from_file(
-            handle
-                .try_clone()
-                .map_err(|error| capture_io_error(path, error))?,
-        )
-        .map_err(|error| capture_io_error(path, error))?;
-        let bytes = read_file_bytes(handle, path, limits)?;
+        let bytes = read_file_bytes(&handle, path, limits)?;
         after_read();
-        #[cfg(not(unix))]
-        {
-            let named_identity =
-                Handle::from_path(path).map_err(|error| capture_io_error(path, error))?;
-            if held_identity != named_identity {
-                return errors::index::workspace_changed_during_capture()
-                    .path(path)
-                    .fail();
-            }
-        }
-        let after_path =
-            fs::symlink_metadata(path).map_err(|error| capture_io_error(path, error))?;
-        if !after_path.is_file() {
-            return errors::index::workspace_changed_during_capture()
-                .path(path)
-                .fail();
-        }
-        let after = FileStat::of(&after_path);
-        if after != stat {
+        if let Some(after) = rewritten_during_read(path, &handle, stat)? {
             return errors::index::workspace_changed_during_capture()
                 .path(path)
                 .source(RewrittenWhileRead {
@@ -676,6 +651,36 @@ impl CapturedFile {
         }
         Ok((bytes, stat))
     }
+}
+
+/// Check the name as well as the open file. On Windows the stat alone
+/// cannot distinguish two files of equal length and modification time.
+pub(crate) fn rewritten_during_read(
+    path: &Path,
+    handle: &fs::File,
+    stat: FileStat,
+) -> Result<Option<FileStat>, RiftError> {
+    let after_path = fs::symlink_metadata(path).map_err(|error| capture_io_error(path, error))?;
+    if !after_path.is_file() {
+        return errors::index::workspace_changed_during_capture()
+            .path(path)
+            .fail();
+    }
+    let after = FileStat::of(&after_path);
+    #[cfg(not(unix))]
+    let replaced = {
+        let identity = handle
+            .try_clone()
+            .and_then(Handle::from_file)
+            .map_err(|error| capture_io_error(path, error))?;
+        identity != Handle::from_path(path).map_err(|error| capture_io_error(path, error))?
+    };
+    #[cfg(unix)]
+    let replaced = {
+        let _ = handle;
+        false // FileStat includes the device and inode.
+    };
+    Ok((replaced || after != stat).then_some(after))
 }
 
 /// The read a test hook waits for.
@@ -1005,6 +1010,28 @@ mod tests {
             error.slug(),
             errors::index::workspace_changed_during_capture::SLUG
         );
+    }
+
+    #[test]
+    fn steady_regular_replacements_are_rewrites() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let path = directory.path().join("generated.rs");
+        fs::write(&path, "pub fn a() {}").expect("source");
+        for name in ["b", "c"] {
+            let next = directory.path().join("next");
+            fs::write(&next, format!("pub fn {name}() {{}}")).expect("replacement");
+            let error =
+                super::CapturedFile::read_bytes(&path, WorkspaceIndexLimits::default(), || {
+                    fs::rename(&path, directory.path().join(name))
+                        .expect("move the open regular file");
+                    fs::rename(&next, &path).expect("replace the regular file");
+                })
+                .expect_err("the bytes belonged to the old file");
+            assert_eq!(
+                super::rewritten_path(&error).map(|(path, _)| path),
+                Some(path.as_path())
+            );
+        }
     }
 
     #[test]

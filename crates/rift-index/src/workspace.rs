@@ -1429,6 +1429,10 @@ impl<File> IndexRead<File> {
 /// its bound and measured value. Answers carry nothing for these files: a file a bound left
 /// out is outside the indexed set, as a file the source policy excludes is.
 fn record_omitted(warning: &WorkspaceIndexWarning) {
+    // Only the publication can say that the file stayed out of the index.
+    if matches!(warning, WorkspaceIndexWarning::Rewritten(_)) {
+        return;
+    }
     let path = warning.path().as_str();
     let reason = warning.reason();
     if warning.holds_text() {
@@ -6362,6 +6366,13 @@ impl WorkspaceIndex {
         })
     }
 
+    fn omitted_while_changing(&self, path: &ProjectPath) -> bool {
+        matches!(
+            self.record(path),
+            Some(FileRecord::LeftOut(WorkspaceIndexWarning::Rewritten(_)))
+        )
+    }
+
     /// Whether this index holds at least one file below `directory`, the files it left
     /// out included.
     ///
@@ -8858,27 +8869,10 @@ impl TreeCapture {
         &self.changes
     }
 
-    /// A file still different after the requested rebuild and written again between
-    /// observations cannot supply stable bytes. A deletion stays a deletion.
-    pub fn mark_rewritten_since(&mut self, previous: &Self) {
-        for (path, stat) in &self.moved {
-            if let Some(after) = stat
-                && let Some(Some(before)) = previous.moved.get(path)
-                && before != after
-            {
-                self.changes.omit_rewritten(path.clone());
-            }
-        }
-    }
-
     /// A publication that already omits a moving file answers for the other paths.
     pub fn accept_omissions(&mut self, published: &WorkspaceIndex) {
         self.changes.retain(|path, change| {
-            let omitted = change == PathChange::Rewritten
-                && matches!(
-                    published.record(path),
-                    Some(FileRecord::LeftOut(WorkspaceIndexWarning::Rewritten(_)))
-                );
+            let omitted = change == PathChange::Rewritten && published.omitted_while_changing(path);
             if omitted {
                 self.moved.remove(path);
             }
@@ -9339,14 +9333,7 @@ fn recorded_capture_path_lists(
                         None
                     }
                     (Verdict::Rewritten, _) => Some(PathChange::Rewritten),
-                    (Verdict::LeftOut, None)
-                        if !matches!(
-                            published.record(&project),
-                            Some(FileRecord::LeftOut(WorkspaceIndexWarning::Rewritten(_)))
-                        ) =>
-                    {
-                        None
-                    }
+                    (Verdict::LeftOut, None) if !published.omitted_while_changing(&project) => None,
                     (_, Some(_)) => Some(PathChange::Modified),
                     (_, None) => Some(PathChange::Added),
                 };
@@ -10840,20 +10827,28 @@ fn catalog_file(
             .fail();
     }
     let project_path = project_path_below(root, path)?;
-    let held_record = previous
-        .filter(|index| index.root() == root)
-        .and_then(|index| index.held_record(&project_path));
+    let previous = previous.filter(|index| index.root() == root);
+    let held_record = previous.and_then(|index| index.held_record(&project_path));
     let held = held_record
         .as_ref()
         .and_then(|record| record.read)
         .filter(|record| record.proven)
         .map(|record| record.stat);
-    if let Some(file) = read.take_from_base(&project_path, &handle, &metadata, held) {
+    // A watcher names a path, but only a stable read can restore its bytes.
+    let restoring = held_record.is_none()
+        && previous.is_some_and(|index| index.omitted_while_changing(&project_path));
+    if !restoring && let Some(file) = read.take_from_base(&project_path, &handle, &metadata, held) {
         return Ok(IndexRead::Included(file));
     }
     let taken = read.take_bytes(path, metadata.len())?;
     let bytes = read_file_bytes(&mut handle, path, limits)?;
     after_catalog_read(path);
+    let before = FileStat::of(&metadata);
+    if restoring && crate::capture::rewritten_during_read(path, &handle, before)?.is_some() {
+        return Ok(IndexRead::left_out(WorkspaceIndexWarning::Rewritten(
+            project_path,
+        )));
+    }
     let after = handle
         .metadata()
         .map_err(|error| capture_io_error(path, error))?;
@@ -10887,7 +10882,6 @@ fn catalog_file(
             },
         ));
     }
-    let before = FileStat::of(&metadata);
     // Bytes other than those the publication read under this same stat: neither the
     // stat nor a Git entry it matches names them, as where no status change time shows a
     // same-length rewrite that restored the modification time.
@@ -11803,6 +11797,74 @@ mod tests {
                     .expect("rewrite under the read");
             }),
         );
+    }
+
+    #[test]
+    fn steady_writer_watcher_and_rescan_restore_only_a_stable_read() {
+        check_restoration(false);
+    }
+
+    #[test]
+    fn steady_writer_watcher_and_rescan_reject_regular_replacements() {
+        check_restoration(true);
+    }
+
+    fn check_restoration(replace: bool) {
+        for whole in [false, true] {
+            let (directory, mut preparation, total) = moving_file_fixture();
+            let index = preparation.advance_to(total, &|| false).expect("prepared");
+            let path = ProjectPath::new("moving.rs").expect("path");
+            let mut omitted = crate::PathChanges::default();
+            omitted.omit_rewritten(path.clone());
+            let index = index
+                .rebuilt_cancellable(&omitted, &|| false)
+                .expect("omitted");
+            let mut changed = crate::PathChanges::default();
+            changed.record(path.clone(), crate::PathChange::Added);
+            let read = |index: &super::WorkspaceIndex| {
+                if whole {
+                    index.rescanned(&SourceVisibility::default())
+                } else {
+                    index.rebuilt_cancellable(&changed, &|| false)
+                }
+                .expect("watcher rebuild")
+            };
+            let moving = directory.path().join("moving.rs");
+            let mut current = index;
+            for round in 0..2 {
+                let target = moving.clone();
+                crate::on_catalog_read(
+                    &moving,
+                    Box::new(move || {
+                        let bytes = format!("pub fn saved_{round}() {{}}\n");
+                        if replace {
+                            let next = target.with_extension("tmp");
+                            fs::write(&next, bytes).expect("replacement");
+                            fs::rename(&target, target.with_extension(format!("old{round}")))
+                                .expect("move regular file");
+                            fs::rename(next, target).expect("replace regular file");
+                        } else {
+                            fs::write(target, bytes).expect("edit");
+                        }
+                    }),
+                );
+                current = read(&current);
+                assert!(
+                    matches!(
+                        current.record(&path),
+                        Some(crate::FileRecord::LeftOut(
+                            super::WorkspaceIndexWarning::Rewritten(_)
+                        ))
+                    ),
+                    "whole={whole}, replace={replace}, round={round}"
+                );
+            }
+            let recovered = read(&current);
+            assert_eq!(
+                recovered.file(&path).expect("stable source").source(),
+                "pub fn saved_1() {}\n"
+            );
+        }
     }
 
     #[test]

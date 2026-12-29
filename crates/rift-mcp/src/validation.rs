@@ -221,10 +221,18 @@ impl PendingWork {
         }
     }
 
+    /// Rewrites are a subset of the bounded named work. A whole scan
+    /// that dropped the names takes its own evidence from the files.
+    fn retain_rewritten(&mut self, paths: impl IntoIterator<Item = ProjectPath>) {
+        self.rewritten
+            .extend(paths.into_iter().filter(|path| self.paths.contains(path)));
+    }
+
     /// Asks for the whole workspace and drops the paths that scope it.
     fn escalate(&mut self) {
         self.ask_whole();
         self.paths.clear();
+        self.rewritten.clear();
         self.commit = None;
     }
 
@@ -238,9 +246,7 @@ impl PendingWork {
     /// it ran. Publication is the acknowledgement that lets them be dropped, so an attempt
     /// that never published returns its work here.
     fn absorb(&mut self, other: Self, paths_max: usize) {
-        let unscoped = other.is_unscoped();
-        self.rewritten.extend(other.rewritten);
-        if unscoped {
+        if other.is_unscoped() {
             self.escalate();
             self.retain(other.files, paths_max);
             return;
@@ -251,6 +257,7 @@ impl PendingWork {
         } else {
             self.retain(other.paths, paths_max);
         }
+        self.retain_rewritten(other.rewritten);
         self.requested_by_read |= other.requested_by_read;
         self.commit = self.commit.take().or(other.commit);
     }
@@ -439,6 +446,24 @@ pub(crate) struct PublishedWorkspace {
 }
 
 impl PublishedWorkspace {
+    /// Apply the request's captured changes to a private view while publication
+    /// is queued. Only reads independent of the search store can use this view.
+    pub(crate) fn for_queued_read(
+        &self,
+        changes: &PathChanges,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Self, RiftError> {
+        shared_workspace_candidate(
+            self.reads.workspace_index().root(),
+            (self, None),
+            (changes, &changes.paths().cloned().collect()),
+            None,
+            self.configuration.clone(),
+            self.epoch,
+            cancelled,
+        )
+    }
+
     /// Name each file once when it first leaves the index.
     fn warn_rewritten(&self, previous: &Self) {
         for warning in self.reads.workspace_index().warnings() {
@@ -1120,6 +1145,7 @@ struct ReadAsks {
 #[derive(Debug)]
 struct ReadAsk {
     epoch: u64,
+    names_reach: bool,
     capture: TreeCapture,
     configuration: ConfigurationFileState,
 }
@@ -1132,7 +1158,7 @@ impl ReadAsks {
         published_epoch: u64,
         capture: &TreeCapture,
         configuration: &ConfigurationFileState,
-    ) -> Option<u64> {
+    ) -> Option<(u64, bool)> {
         self.last
             .as_ref()
             .filter(|ask| {
@@ -1140,7 +1166,7 @@ impl ReadAsks {
                     && ask.capture == *capture
                     && ask.configuration == *configuration
             })
-            .map(|ask| ask.epoch)
+            .map(|ask| (ask.epoch, ask.names_reach))
     }
 
     /// Whether the publication at `published_epoch` predates an ask for the whole workspace.
@@ -1976,7 +2002,6 @@ impl IndexValidation {
         rewritten: impl Iterator<Item = ProjectPath>,
     ) -> Result<u64, RiftError> {
         let mut publication = self.locked_pending();
-        publication.rewritten.extend(rewritten);
         let mut named_by_read = false;
         let current = self.current_publication();
         let mut discovery_required = false;
@@ -1991,6 +2016,7 @@ impl IndexValidation {
         if discovery_required {
             self.invalidate_discovery_locked();
         }
+        publication.retain_rewritten(rewritten);
         publication.requested_by_read |= named_by_read;
         let result = self.observe_locked(&mut publication, WATCH_ROUTE_PATHS);
         let wake = result.is_ok() && named_by_read && publication.has_read_capture();
@@ -2345,7 +2371,7 @@ impl IndexValidation {
         names_reach: bool,
     ) -> Result<u64, RiftError> {
         let mut asks = self.locked_read_asks();
-        if let Some(epoch) = asks.owed(published_epoch, capture, configuration) {
+        if let Some((epoch, _)) = asks.owed(published_epoch, capture, configuration) {
             return Ok(epoch);
         }
         let epoch = if names_reach || asks.owes_whole(published_epoch) {
@@ -2361,6 +2387,7 @@ impl IndexValidation {
         };
         asks.last = Some(ReadAsk {
             epoch,
+            names_reach,
             capture: capture.clone(),
             configuration: configuration.clone(),
         });
@@ -2381,7 +2408,7 @@ impl IndexValidation {
         Ok(())
     }
 
-    /// The epoch of the rebuild a read already asked for after the same capture, while the
+    /// The epoch and whether named edits cover the capture a read already asked for, while the
     /// publication at `published_epoch` predates it. A superseded rebuild leaves its work
     /// owed, so the ask holds across restarts; a recorded failure forgets it.
     pub(crate) fn asked_by_a_read(
@@ -2389,7 +2416,7 @@ impl IndexValidation {
         published_epoch: u64,
         capture: &TreeCapture,
         configuration: &ConfigurationFileState,
-    ) -> Option<u64> {
+    ) -> Option<(u64, bool)> {
         self.locked_read_asks()
             .owed(published_epoch, capture, configuration)
     }
@@ -10257,7 +10284,7 @@ pub(crate) mod tests {
         let (again, unchanged) = capture()?;
         assert_eq!(
             validation.asked_by_a_read(published_epoch, &again, &unchanged),
-            Some(asked),
+            Some((asked, false)),
             "a restarted rebuild still owes the ask"
         );
         assert_eq!(
@@ -12515,6 +12542,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn steady_rewrites_share_the_pending_path_bound() -> TestResult {
+        let (validation, _events) = IndexValidation::new(1);
+        let observe = |name| {
+            let path = ProjectPath::new(name)?;
+            validation.observe_named_paths([path.clone()], true, std::iter::once(path))
+        };
+        observe("a.rs")?;
+        let first = validation.take_pending();
+        observe("b.rs")?;
+        validation.restore_pending(first.work);
+        observe("c.rs")?;
+        let pending = validation.take_pending();
+        assert!(pending.work.covers_whole_workspace());
+        assert!(pending.work.rewritten.len() <= 1, "{:?}", pending.work);
+        assert!(pending.work.rewritten.is_subset(&pending.work.paths));
+        Ok(())
+    }
+
+    #[test]
     fn retained_paths_past_the_workspace_file_bound_become_a_whole_rebuild() -> TestResult {
         const PATHS_MAX: usize = 2;
         let (validation, mut invalidations) = IndexValidation::new(PATHS_MAX);
@@ -14285,11 +14331,27 @@ pub(crate) mod tests {
                 .install()
                 .expect("warning recorder");
             let result = super::prepare_initial_batch(&cancellation, batch);
-            assert!(drain.queued_records().iter().any(|record| {
-                record.operation() == "index.build"
-                    && record.fields().contains("moving.rs")
-                    && record.fields().contains("source.exclude")
-            }));
+            let mut warnings = vec![rift_protocol::read::ReadWarning::SourceChanging {
+                unit: rift_protocol::identity::SourceAddress::parse(
+                    "rift://source?namespace=local&path=moving.rs",
+                )
+                .expect("source"),
+                detail: "moving.rs kept changing. Add it to `source.exclude`.".to_owned(),
+            }];
+            for _ in 0..2 {
+                crate::output::record_warnings(&mut warnings);
+                assert_eq!(warnings.len(), 1);
+            }
+            let records = drain.queued_records();
+            let omissions = records
+                .iter()
+                .filter(|record| {
+                    record.fields().contains("moving.rs")
+                        && record.fields().contains("source.exclude")
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(omissions.len(), 1);
+            assert_eq!(omissions[0].operation(), "index.build");
             result
         })
         .await?;

@@ -395,6 +395,55 @@ struct ResolvedWorkspace {
     python_files: Arc<tokio::sync::OnceCell<Option<u64>>>,
 }
 
+/// The same file can be missing from the publication and moving in the
+/// request's capture. Name it once, in the order used for source warnings.
+fn moving_files_warning<'a>(
+    current: &'a PublishedWorkspace,
+    captured: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    use rift_protocol::read::SOURCE_WARNINGS_MAX;
+    let omitted = current
+        .reads
+        .workspace_index()
+        .warnings()
+        .iter()
+        .filter_map(|warning| {
+            if let rift_index::WorkspaceIndexWarning::Rewritten(path) = warning {
+                Some(path.as_str())
+            } else {
+                None
+            }
+        });
+    let paths = omitted.chain(captured).collect::<BTreeSet<_>>();
+    if paths.is_empty() {
+        return None;
+    }
+    let rest = paths.len().saturating_sub(SOURCE_WARNINGS_MAX);
+    let mut names = paths
+        .into_iter()
+        .take(SOURCE_WARNINGS_MAX)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if rest != 0 {
+        use std::fmt::Write as _;
+        let _ = write!(names, " and {rest} more");
+    }
+    Some(format!(
+        "The following files kept changing during the read - {names}. To exclude them, add them to `source.exclude` in `rift.toml`."
+    ))
+}
+
+fn moving_files_context(
+    current: &PublishedWorkspace,
+    changes: &PathChanges,
+) -> Option<rift_error::ErrorContext> {
+    moving_files_warning(
+        current,
+        changes.rewritten().map(rift_core::ProjectPath::as_str),
+    )
+    .map(|detail| rift_error::ErrorContext::new("files", detail))
+}
+
 impl ResolvedWorkspace {
     /// A publication that answers for the tree as it stands, resolved by a capture that
     /// took `capture_elapsed`.
@@ -435,7 +484,10 @@ impl ResolvedWorkspace {
         if published.reads.has_git_repository()
             && let StaleIndexReason::RebuildFailed(failure) = reason
         {
-            let refusal = Arc::clone(&failure.error);
+            let mut refusal = Arc::clone(&failure.error);
+            if let Some(context) = moving_files_context(&published, captured.changes()) {
+                refusal = Arc::new((*refusal).clone().with(context));
+            }
             return Ok(Self {
                 published,
                 stale: None,
@@ -525,6 +577,25 @@ struct ReconciliationCapture {
     capture_elapsed: Duration,
     /// The latest superseded epoch recorded before the capture began.
     superseded_seen: u64,
+}
+
+impl ReconciliationCapture {
+    fn stale(
+        &self,
+        current: Arc<PublishedWorkspace>,
+        moved: Option<CaptureMovement>,
+        reason: &StaleIndexReason<'_>,
+        phase: wire::ErrorPhase,
+    ) -> Result<ResolvedWorkspace, ToolFailure> {
+        ResolvedWorkspace::stale(
+            current,
+            &self.tree,
+            moved,
+            reason,
+            phase,
+            self.capture_elapsed,
+        )
+    }
 }
 
 /// The last capture retained when bounded reconciliation cannot get a publication.
@@ -1311,9 +1382,9 @@ const WALK_CAPTURE_RESERVE_FACTOR: u32 = 2;
 /// tree: every such wait the read makes ends at the same instant, set when the first one
 /// begins.
 struct FreshnessWait {
-    /// Keep the last moving files while this same read waits for search rows.
-    rewritten: Option<Box<TreeCapture>>,
-    moving_file: Option<String>,
+    /// Evidence for a refusal, replaced on each successful capture.
+    moving: BTreeSet<String>,
+    waiting_for_rows: bool,
     deadline: RequestDeadline,
     end: Option<FreshnessEnd>,
 }
@@ -1342,42 +1413,21 @@ impl FreshnessWait {
     const fn within(deadline: RequestDeadline) -> Self {
         Self {
             deadline,
-            moving_file: None,
-            rewritten: None,
+            moving: BTreeSet::new(),
+            waiting_for_rows: false,
             end: None,
         }
     }
 
-    /// Rechecking the same read after a search store update must not start
-    /// another rebuild for a file still changing since its omission.
-    fn track_rewrites(
-        &mut self,
-        current: &PublishedWorkspace,
-        capture: &mut ReconciliationCapture,
-        previous: Option<&PreviousCapture>,
-    ) {
-        if let Some(previous) = previous
-            && current.epoch >= previous.requested_epoch
-            && previous.configuration == capture.configuration
-        {
-            capture.tree.mark_rewritten_since(&previous.tree);
-        }
-        if let Some(earlier) = &self.rewritten {
-            capture.tree.mark_rewritten_since(earlier);
-        }
-        let rewritten = capture
-            .tree
+    /// Differences between two successful captures are ordinary edits.
+    /// Only changes observed within this read justify leaving a file out.
+    fn observe_capture(&mut self, current: &PublishedWorkspace, tree: &mut TreeCapture) {
+        self.moving = tree
             .changes()
             .rewritten()
-            .next()
-            .is_some()
-            .then(|| Box::new(capture.tree.clone()));
-        capture
-            .tree
-            .accept_omissions(current.reads.workspace_index());
-        if capture.tree.is_current() {
-            self.rewritten = rewritten;
-        }
+            .map(ToString::to_string)
+            .collect();
+        tree.accept_omissions(current.reads.workspace_index());
     }
 
     /// Where the read stops waiting, [`RequestDeadline::freshness_end`] of the moment its
@@ -3080,7 +3130,7 @@ impl RiftMcp {
         Answer: std::future::Future<Output = Result<T, ToolFailure>>,
     {
         let deadline = self.request_deadline().await;
-        let mut moved = None;
+        let mut moved = BTreeSet::new();
         for attempt in 1..=INDEX_CAPTURE_ATTEMPTS_MAX {
             let answer = LIST_DEADLINE.scope(deadline, compare()).await;
             let Err(ToolFailure::Registered(failure, _)) = &answer else {
@@ -3089,7 +3139,7 @@ impl RiftMcp {
             if !files_moved(failure.registered()) {
                 return answer;
             }
-            moved = self.moving_file(failure.registered());
+            moved.extend(self.moving_file(failure.registered()));
             rift_tracing::debug!(
                 component = "change",
                 operation = "change.compare",
@@ -3101,12 +3151,17 @@ impl RiftMcp {
             }
             tokio::time::sleep(INDEX_DEBOUNCE).await;
         }
+        let current = Arc::clone(&read_published(&self.published).await.current);
+        let detail = moving_files_warning(&current, moved.iter().map(String::as_str)).map_or_else(
+            || {
+                "Files kept changing during the comparison. Retry once they stop changing."
+                    .to_owned()
+            },
+            |warning| format!("Files changed during the comparison. {warning}"),
+        );
         errors::server::read_unavailable()
             .operation("comparison")
-            .detail(moved.map_or_else(
-                || "Files kept changing during the comparison. Retry once they stop changing.".to_owned(),
-                |path| format!("{path} kept changing during the comparison. Retry once it stops changing or add it to `source.exclude` in `rift.toml`."),
-            ))
+            .detail(detail)
             .error()
             .mcp()
             .tool_failure(wire::ErrorPhase::Read)
@@ -4590,12 +4645,13 @@ impl RiftMcp {
             if !self.preparation_runs().await {
                 let resolved = match self.unmoved_since(matched.as_ref()).await {
                     Some(resolved) => resolved,
-                    None => self.reconcile_workspace(phase, freshness).await?,
+                    None => self.reconcile_workspace(phase, freshness, read).await?,
                 };
                 if resolved.published.preparation.is_none() && resolved.stale.is_none() {
                     if self.stores_ready(&resolved.published, read).await {
                         return Ok(resolved);
                     }
+                    freshness.waiting_for_rows = compared_later;
                     if compared_later && resolved.current_tree_refusal.is_none() {
                         matched = Some(MatchedTree::of(&resolved));
                     }
@@ -4737,7 +4793,7 @@ impl RiftMcp {
         {
             Ok(result) => result,
             Err(_elapsed) => Err(self
-                .readiness_error_for(deadline, freshness.moving_file.as_deref())
+                .readiness_error_for(deadline, Some(&freshness))
                 .await
                 .mcp()
                 .tool_failure(phase)),
@@ -4762,16 +4818,10 @@ impl RiftMcp {
     async fn readiness_error_for(
         &self,
         deadline: RequestDeadline,
-        moving: Option<&str>,
+        freshness: Option<&FreshnessWait>,
     ) -> RiftError {
         tokio::time::sleep_until(deadline.at()).await;
-        let detail = match moving {
-            Some(path) => format!(
-                "{path} kept changing for {}ms. Retry once it stops changing or add it to `source.exclude` in `rift.toml`.",
-                deadline.waited().as_millis()
-            ),
-            None => self.readiness_stall(deadline.waited()).await,
-        };
+        let detail = self.readiness_stall(deadline.waited(), freshness).await;
         rift_tracing::warn!(
             component = "index",
             operation = "index.readiness",
@@ -4792,7 +4842,35 @@ impl RiftMcp {
     /// is almost never the fault: the epochs say whether the index is behind
     /// the filesystem and by how far, and `rift server logs` holds the rebuild
     /// records that go with them.
-    async fn readiness_stall(&self, timeout: Duration) -> String {
+    async fn readiness_stall(
+        &self,
+        timeout: Duration,
+        freshness: Option<&FreshnessWait>,
+    ) -> String {
+        let current = Arc::clone(&read_published(&self.published).await.current);
+        let mut detail = if freshness.is_some_and(|wait| wait.waiting_for_rows) {
+            let progress = self
+                .index_status()
+                .await
+                .progress_text(|count| count.to_string());
+            format!(
+                "{progress}. Waiting for the search store after {}ms",
+                timeout.as_millis()
+            )
+        } else {
+            self.readiness_progress(timeout, &current).await
+        };
+        let moving = freshness
+            .into_iter()
+            .flat_map(|wait| wait.moving.iter().map(String::as_str));
+        if let Some(warning) = moving_files_warning(&current, moving) {
+            detail.push_str(". ");
+            detail.push_str(&warning);
+        }
+        detail
+    }
+
+    async fn readiness_progress(&self, timeout: Duration, current: &PublishedWorkspace) -> String {
         let waited_ms = timeout.as_millis();
         if self.validation.git_writes().is_some() {
             return format!(
@@ -4800,22 +4878,13 @@ impl RiftMcp {
                  the request once it ends"
             );
         }
-        let current = Arc::clone(&read_published(&self.published).await.current);
-        if let Some(warning) = current
-            .reads
-            .workspace_index()
-            .warnings()
-            .iter()
-            .find(|warning| matches!(warning, rift_index::WorkspaceIndexWarning::Rewritten(_)))
-        {
-            return format!("{} The request waited {waited_ms}ms.", warning.reason());
-        }
         let status = self.index_status().await;
         let progress = status.progress_text(|count| count.to_string());
         if status.indexing {
             return format!(
-                "the index is still {progress} after {waited_ms}ms; resend the request once \
-                 indexing finishes"
+                "the index is still {progress} after {waited_ms}ms (published epoch {}). Resend the request once \
+                 indexing finishes",
+                current.epoch
             );
         }
         if let Some(history) = &self.history {
@@ -5013,6 +5082,7 @@ impl RiftMcp {
         &self,
         phase: wire::ErrorPhase,
         freshness: &mut FreshnessWait,
+        read: StoreRead,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
         let mut spent: Option<SpentCapture> = None;
         let mut wait = ReadWait::Capture;
@@ -5026,7 +5096,7 @@ impl RiftMcp {
             };
             let superseded_seen = capture.superseded_seen;
             let configuration_matches = current.configuration.file_state == capture.configuration;
-            freshness.track_rewrites(&current, &mut capture, previous.as_ref());
+            freshness.observe_capture(&current, &mut capture.tree);
             if capture.tree.is_current()
                 && configuration_matches
                 && !self.project_environment_moved(&current, phase).await?
@@ -5039,14 +5109,7 @@ impl RiftMcp {
             let moved = CaptureMovement::from_changes(&changes, !configuration_matches);
             if let Some(failure) = rebuild_failure {
                 let reason = StaleIndexReason::RebuildFailed(&failure);
-                return ResolvedWorkspace::stale(
-                    current,
-                    &capture.tree,
-                    moved,
-                    &reason,
-                    phase,
-                    capture.capture_elapsed,
-                );
+                return capture.stale(current, moved, &reason, phase);
             }
             let owed_publication = previous.as_ref().filter(|previous| {
                 previous.awaits_publication(&current, &capture.tree, &capture.configuration)
@@ -5066,9 +5129,18 @@ impl RiftMcp {
                 .filter(|previous| !previous.matches(&capture.tree, &capture.configuration));
             attempts += 1;
             let captured = (&capture.tree, &capture.configuration);
-            let requested_epoch = self
+            let (requested_epoch, named) = self
                 .request_rebuild(&current, captured, phase, attempts)
                 .await?;
+            if named
+                && read == StoreRead::Unread
+                && current.preparation.is_none()
+                && !freshness.moving.is_empty()
+            {
+                return self
+                    .read_while_queued(current, changes, capture.capture_elapsed, phase)
+                    .await;
+            }
             if configuration_matches
                 && changes.rewritten().next().is_none()
                 && let Some(previous) = moved_since_previous
@@ -5080,14 +5152,7 @@ impl RiftMcp {
                     epoch,
                     changes: &changes,
                 };
-                return ResolvedWorkspace::stale(
-                    current,
-                    &capture.tree,
-                    moved,
-                    &reason,
-                    phase,
-                    capture.capture_elapsed,
-                );
+                return capture.stale(current, moved, &reason, phase);
             }
             wait = if configuration_matches {
                 ReadWait::rebuild(superseded_seen, requested_epoch)
@@ -5216,12 +5281,14 @@ impl RiftMcp {
                     error = %failure.registered(),
                     "request capture waits for files that move"
                 );
-                freshness.moving_file = self.moving_file(failure.registered());
+                freshness
+                    .moving
+                    .extend(self.moving_file(failure.registered()));
                 tokio::time::sleep(INDEX_DEBOUNCE).await;
                 wait = ReadWait::Capture;
                 continue;
             }
-            freshness.moving_file = None;
+            freshness.waiting_for_rows = false;
             if let Some(capture) = captured? {
                 return Ok(Some((current, rebuild_failure, capture)));
             }
@@ -5321,24 +5388,52 @@ impl RiftMcp {
         }))
     }
 
+    /// Apply captured edits without waiting for the queue. The rebuild still
+    /// owes publication and the corresponding search rows.
+    async fn read_while_queued(
+        &self,
+        current: Arc<PublishedWorkspace>,
+        changes: PathChanges,
+        elapsed: Duration,
+        phase: wire::ErrorPhase,
+    ) -> Result<ResolvedWorkspace, ToolFailure> {
+        current.configuration.accepted_for_tool(phase)?;
+        let view = self
+            .lanes
+            .read
+            .run_while_awaited("current workspace read", move |awaited| {
+                current
+                    .for_queued_read(&changes, &|| awaited.is_cancelled())
+                    .map_err(|error| match moving_files_context(&current, &changes) {
+                        Some(context) => error.with(context),
+                        None => error,
+                    })
+            })
+            .await
+            .map_err(|error| error.mcp().tool_failure(phase))?;
+        Ok(ResolvedWorkspace::current(Arc::new(view), elapsed))
+    }
+
     /// Asks the index supervisor for the rebuild one capture found owed.
     ///
     /// The request names the changed paths when a rebuild naming them reaches what the
     /// capture read, and asks for the whole workspace otherwise. It answers the epoch of the
     /// observation that asks, which is an earlier read's when that found the same tree and
     /// configuration and its rebuild is still owed.
+    /// The second result permits an immediate read only when the captured paths
+    /// cover all edits under the publication's current rules.
     async fn request_rebuild(
         &self,
         current: &Arc<PublishedWorkspace>,
         (tree, configuration): (&TreeCapture, &ConfigurationFileState),
         phase: wire::ErrorPhase,
         attempts: usize,
-    ) -> Result<u64, ToolFailure> {
-        let asked = self
+    ) -> Result<(u64, bool), ToolFailure> {
+        if let Some(asked) = self
             .validation
-            .asked_by_a_read(current.epoch, tree, configuration);
-        if let Some(requested_epoch) = asked {
-            return Ok(requested_epoch);
+            .asked_by_a_read(current.epoch, tree, configuration)
+        {
+            return Ok(asked);
         }
         let names_reach = current.configuration.file_state == *configuration
             && self
@@ -5355,7 +5450,7 @@ impl RiftMcp {
             requested_epoch,
             "request capture requested a rebuild"
         );
-        Ok(requested_epoch)
+        Ok((requested_epoch, names_reach))
     }
 
     /// Whether a rebuild naming the paths in `changes` reaches what the capture that found
@@ -11909,8 +12004,7 @@ done
         .await;
     }
 
-    /// Forces every request's capture to rewrite `lib.rs` before it reads the tree, so no
-    /// attempt ever captures the tree the publication it resolved was built for.
+    /// Change the file during each capture, after the bytes have been read.
     fn capture_a_tree_that_keeps_moving(server: &RiftMcp, root: &std::path::Path) {
         let root = root.to_path_buf();
         let rounds = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -11921,6 +12015,7 @@ done
                 format!("pub fn beacon() {{ let value = {round}; }}\n"),
             )
             .expect("the fixture write must land");
+            keep_writing(&root.join("lib.rs"));
             captured_tree(&root, current)
         });
     }
@@ -11939,6 +12034,150 @@ done
             super::published_behind(3),
             "published behind 3 changed files"
         );
+    }
+
+    #[tokio::test]
+    async fn steady_two_successful_saves_keep_the_second_declaration() -> TestResult {
+        let (directory, server, id) = canonical_fixture().await?;
+        let root = directory.path().to_owned();
+        let rounds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&rounds);
+        let omitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw = Arc::clone(&omitted);
+        let path = CoreProjectPath::new("lib.rs")?;
+        server.force_capture(move |current| {
+            let n = counted.fetch_add(1, Ordering::SeqCst);
+            if current.reads.file_warning(&path).is_some() {
+                saw.store(true, Ordering::SeqCst);
+            }
+            if n < 2 {
+                let ty = ["u16", "u32"][n];
+                fs::write(
+                    root.join("lib.rs"),
+                    format!("pub fn beacon() -> {ty} {{ 42 }}\n"),
+                )
+                .expect("completed save");
+            }
+            captured_tree(&root, current)
+        });
+        let params = serde_json::from_value(symbol_request(&id)?)?;
+        let answer = server
+            .symbols(Parameters(params), rmcp::model::Extensions::new())
+            .await?;
+        assert!(rounds.load(Ordering::SeqCst) >= 3);
+        assert!(
+            !omitted.load(Ordering::SeqCst),
+            "both reads saw stable bytes"
+        );
+        assert!(serde_json::to_string(&answer.0)?.contains("u32"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn steady_queued_symbols_name_the_changing_source() -> TestResult {
+        use rmcp::handler::server::tool::IntoCallToolResult as _;
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        rift_history::fixture::init(root);
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='beacon'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+        )?;
+        super::hermetic_workspace(root, "")?;
+        rift_history::fixture::commit_all(root, "add source");
+        let assembled = unsupervised_server(root).await?;
+        let server = &assembled.server;
+        let id = super::declared_fqdn(&current_publication(server).await.reads, "beacon")?;
+        let log = root.join("run.log");
+        fs::write(&log, "first\n")?;
+        keep_writing(&log);
+        fs::write(root.join("lib.rs"), "pub fn beacon() -> u32 { 42 }\n")?;
+        let params = serde_json::from_value(symbol_request(&id)?)?;
+        let answer = tokio::time::timeout(
+            Duration::from_secs(1),
+            server.symbols(Parameters(params), rmcp::model::Extensions::new()),
+        )
+        .await??
+        .into_call_tool_result()?;
+        let shown = assert_moving_warning(&answer, "run.log");
+        assert!(
+            shown["symbols"][0]["sources"][0]["preview"]
+                .as_str()
+                .is_some_and(|text| text.contains("u32"))
+        );
+        let params =
+            serde_json::from_value(json!({"source": shown["symbols"][0]["sources"][0]["source"]}))?;
+        let sources =
+            tokio::time::timeout(Duration::from_secs(1), server.sources(Parameters(params)))
+                .await??;
+        assert!(serde_json::to_string(&sources.0)?.contains("42"));
+        let params = serde_json::from_value(json!({"from": {"revision": "HEAD"}, "to": {}}))?;
+        let changed =
+            tokio::time::timeout(Duration::from_secs(1), server.compared_states(params)).await??;
+        assert!(!changed.changes.is_empty());
+        let result = rift_protocol::change::ChangeToolResult::from(changed);
+        assert_moving_warning(&super::Json(result).into_call_tool_result()?, "run.log");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn steady_queued_refusal_names_the_capture_and_reason() -> TestResult {
+        let (directory, assembled) = unsupervised_fixture().await?;
+        let server = &assembled.server;
+        let log = directory.path().join("run.log");
+        fs::write(&log, "started\n")?;
+        keep_writing(&log);
+        let deadline = RequestDeadline::starting(Duration::from_millis(400));
+        let Err(error) = server
+            .published_workspace(
+                rift_protocol::error::ErrorPhase::Read,
+                deadline,
+                super::StoreRead::Rows,
+            )
+            .await
+        else {
+            return Err("unpublished search rows answered".into());
+        };
+        let detail = error.to_string();
+        for part in ["400ms", "run.log", "source.exclude"] {
+            assert!(detail.contains(part), "{detail}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn steady_refusal_keeps_the_wait_reason_and_bounds_the_file_list() -> TestResult {
+        let (directory, assembled) = unsupervised_fixture().await?;
+        let server = &assembled.server;
+        for n in 0..10 {
+            let log = directory.path().join(format!("{n}.log"));
+            fs::write(&log, "started\n")?;
+            keep_writing(&log);
+        }
+        let current = current_publication(server).await;
+        let (tree, configuration) = captured_tree(directory.path(), &current)?;
+        server
+            .validation
+            .ask_for_read(current.epoch, &tree, &configuration, true)?;
+        let outcome = rebuild_workspace(
+            &assembled.context,
+            server.validation.take_pending(),
+            workspace_capture(),
+        )
+        .await?;
+        assert_eq!(outcome, RebuildOutcome::Published);
+        let detail = server
+            .readiness_stall(Duration::from_millis(27), None)
+            .await;
+        for part in ["27ms", "index", "epoch", "source.exclude", "2 more"] {
+            assert!(detail.contains(part), "{detail}");
+        }
+        assert_eq!(detail.matches(".log").count(), 8, "{detail}");
+        for n in 0..8 {
+            assert!(detail.contains(&format!("{n}.log")), "{detail}");
+        }
+        Ok(())
     }
 
     const EDIT_READ_MAX: Duration = Duration::from_millis(1500);
@@ -12009,19 +12248,34 @@ done
     }
 
     /// The next capture always meets another write, even on a fast filesystem.
-    fn keep_writing(path: &std::path::Path) {
+    fn keep_writing(path: &std::path::Path) -> Arc<std::sync::Mutex<bool>> {
+        let writing = Arc::new(std::sync::Mutex::new(true));
+        write_again(path, Arc::clone(&writing), rift_index::on_capture_read);
+        write_again(path, Arc::clone(&writing), rift_index::on_catalog_read);
+        writing
+    }
+
+    fn write_again(
+        path: &std::path::Path,
+        writing: Arc<std::sync::Mutex<bool>>,
+        install: fn(&std::path::Path, rift_index::ReadHook),
+    ) {
         let written = path.to_owned();
-        rift_index::on_capture_read(
+        install(
             path,
             Box::new(move || {
                 use std::io::Write as _;
+                let running = writing.lock().expect("writer");
+                if !*running {
+                    return;
+                }
                 fs::OpenOptions::new()
                     .append(true)
                     .open(&written)
                     .expect("log")
                     .write_all(b"next\n")
                     .expect("append");
-                keep_writing(&written);
+                write_again(&written, Arc::clone(&writing), install);
             }),
         );
     }
@@ -12043,7 +12297,7 @@ done
         let id = super::declared_fqdn(&current_publication(&server).await.reads, "beacon")?;
         let log = root.join("run.log");
         fs::write(&log, "started\n")?;
-        keep_writing(&log);
+        let writing = keep_writing(&log);
         let saved = "pub fn beacon() -> u32 { 42 }\n";
         fs::write(root.join("lib.rs"), saved)?;
         let params = serde_json::from_value(symbol_request(&id)?)?;
@@ -12070,24 +12324,47 @@ done
         assert!(!changed.changes.is_empty());
         let result = rift_protocol::change::ChangeToolResult::from(changed);
         assert_moving_warning(&super::Json(result).into_call_tool_result()?, "run.log");
-        rift_index::on_capture_read(&log, Box::new(|| {}));
-        fs::write(&log, "finished\n")?;
-        let params = serde_json::from_value(symbol_request(&id)?)?;
-        tokio::time::timeout(
-            EDIT_READ_MAX,
-            server.symbols(Parameters(params), rmcp::model::Extensions::new()),
-        )
-        .await??;
-        let current = current_publication(&server).await;
-        assert_eq!(
-            current
-                .reads
-                .workspace_index()
-                .text_file(&CoreProjectPath::new("run.log")?)
-                .ok_or("resting log")?
-                .content(),
-            "finished\n"
-        );
+        let path = CoreProjectPath::new("run.log")?;
+        tokio::time::timeout(EDIT_READ_MAX, async {
+            loop {
+                let changed = server.validation.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if current_publication(&server)
+                    .await
+                    .reads
+                    .file_warning(&path)
+                    .is_some()
+                {
+                    break;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .map_err(|_| "the omission did not publish")?;
+        *writing.lock().expect("writer") = false;
+        let last = fs::read_to_string(&log)?;
+        tokio::time::timeout(EDIT_READ_MAX, async {
+            loop {
+                let changed = server.validation.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                let current = current_publication(&server).await;
+                if current.reads.file_warning(&path).is_none() {
+                    let file = current
+                        .reads
+                        .workspace_index()
+                        .text_file(&path)
+                        .expect("resting log");
+                    assert_eq!(file.content(), last);
+                    break;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .map_err(|_| "the last write did not publish")?;
         Ok(())
     }
 
@@ -14030,7 +14307,7 @@ done
 
         let detail = assembled
             .server
-            .readiness_stall(Duration::from_millis(25))
+            .readiness_stall(Duration::from_millis(25), None)
             .await;
         let progress = assembled
             .server

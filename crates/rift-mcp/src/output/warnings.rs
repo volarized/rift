@@ -4,7 +4,9 @@ use rift_protocol::read::ReadWarning;
 
 pub(crate) fn log_warnings(warnings: &[ReadWarning]) {
     for warning in warnings {
-        log_warning(warning);
+        if !matches!(warning, ReadWarning::SourceChanging { .. }) {
+            log_warning(warning);
+        }
     }
 }
 
