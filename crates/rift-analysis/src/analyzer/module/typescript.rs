@@ -28,14 +28,20 @@ mod resolution;
 mod scoped_assignment_properties;
 mod scoped_returns;
 
-pub(crate) use compiler_options::{MappedPaths, ModuleReader, PackageLookup, PackageOptions};
+pub(crate) use compiler_options::{
+    ImportKind, MappedPaths, ModuleReader, PackageLookup, PackageOptions,
+};
 use entry::Entry;
 pub(super) use entry::build_paths;
 pub(crate) use entry::{
     Manifest, PACKAGE_MANIFEST, PackageFileField, PackageFileFields, PackageFiles, folder_path,
     manifest_directory, nested_runtime_candidates, package_file_candidates,
 };
-pub(crate) use resolution::{ResolutionModes, configuration_sources, states_no_configuration};
+#[cfg(test)]
+pub(crate) use resolution::{CONFIG_PARSES, PROGRAM_WORK};
+pub(crate) use resolution::{
+    NPM_LOCK, ResolutionModes, configuration_sources, states_no_configuration,
+};
 
 /// The shipped ECMAScript entry language of a physical module.
 fn module_language(language: &rift_protocol::read::Language) -> Option<ShippedLanguage> {

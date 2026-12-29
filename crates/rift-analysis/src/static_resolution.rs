@@ -33,6 +33,8 @@ mod tests;
 mod typescript_inline_imports;
 mod typescript_property_selectors;
 
+pub(crate) use rust::sorted_map::SortedMap;
+
 use declarations::Declarations;
 use javascript_parameters::{ParameterReads, ScopedParameterReads};
 use javascript_stages::{EcmaScriptPasses, EcmaScriptStage};

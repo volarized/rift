@@ -151,18 +151,27 @@ pub(crate) struct PackageFiles<'input> {
     captured: BTreeSet<(&'input str, CapturedRole)>,
     manifests: BTreeMap<&'input str, &'input str>,
     observed: Option<&'input BTreeMap<ObservationPath, Option<ArchiveMemberKind>>>,
-    resolution: ResolutionModes,
+    resolution: std::sync::Arc<ResolutionModes>,
+    source_only: bool,
 }
 
 impl<'input> PackageFiles<'input> {
     pub(crate) fn captured(input: &ModulePlacementInput<'input>) -> Self {
-        Self::from_sources(input.files(), input.context_sources(), input.build_paths())
+        Self::of(
+            input.files(),
+            input.context_sources(),
+            input.build_paths(),
+            input
+                .typescript_resolution()
+                .cloned()
+                .unwrap_or_else(|| ResolutionModes::publication(input, None)),
+        )
     }
 
     /// The files of `input`, whose configurations were read as `resolution`.
     pub(crate) fn configured(
         input: &ModulePlacementInput<'input>,
-        resolution: ResolutionModes,
+        resolution: std::sync::Arc<ResolutionModes>,
     ) -> Self {
         Self::of(
             input.files(),
@@ -172,20 +181,28 @@ impl<'input> PackageFiles<'input> {
         )
     }
 
+    /// Program answers select served source files, while context manifests still name folders.
+    pub(super) fn program_inventory(input: &ModulePlacementInput<'input>) -> Self {
+        let mut files = Self::configured(input, std::sync::Arc::default());
+        files.source_only = true;
+        files
+    }
+
+    #[cfg(test)]
     fn from_sources(
         sources: &[PackageSource<'input>],
         context: &[PackageSource<'input>],
         observed: Option<&'input BTreeMap<ObservationPath, Option<ArchiveMemberKind>>>,
     ) -> Self {
         let resolution = ResolutionModes::captured(sources.iter().chain(context).copied());
-        Self::of(sources, context, observed, resolution)
+        Self::of(sources, context, observed, std::sync::Arc::new(resolution))
     }
 
     fn of(
         sources: &[PackageSource<'input>],
         context: &[PackageSource<'input>],
         observed: Option<&'input BTreeMap<ObservationPath, Option<ArchiveMemberKind>>>,
-        resolution: ResolutionModes,
+        resolution: std::sync::Arc<ResolutionModes>,
     ) -> Self {
         Self {
             captured: sources
@@ -207,6 +224,7 @@ impl<'input> PackageFiles<'input> {
                 .collect(),
             observed,
             resolution,
+            source_only: false,
         }
     }
 
@@ -264,9 +282,17 @@ impl<'input> PackageFiles<'input> {
         for candidate in candidates {
             match self.presence(&candidate) {
                 Presence::File => {
+                    if self.source_only
+                        && !self
+                            .captured
+                            .contains(&(candidate.as_str(), CapturedRole::Source))
+                    {
+                        continue;
+                    }
                     return ProjectPath::new(candidate).map_or(Entry::Absent, Entry::File);
                 }
                 Presence::NoFile | Presence::Missing => {}
+                Presence::Unknown if self.source_only => {}
                 Presence::Unknown => return Entry::Unknown,
             }
         }
@@ -389,9 +415,43 @@ impl<'input> PackageFiles<'input> {
         if !export_subpath_is_valid(&path) {
             return None;
         }
-        let loader = self.resolution.mode(from.as_str());
+        self.program_path(
+            &path,
+            self.resolution.mode(from.as_str()),
+            declarations_only,
+        )
+    }
+
+    pub(super) fn program_file(
+        &self,
+        path: &str,
+        loader: Loader,
+        written_extension: bool,
+    ) -> Option<ProjectPath> {
+        if written_extension && let Entry::File(found) = self.first(vec![path.to_owned()]) {
+            return Some(found);
+        }
+        self.program_path(path, loader, false).or_else(|| {
+            let candidates = if loader == Loader::Module {
+                vec![path.to_owned()]
+            } else {
+                runtime_candidates(Some(path), path)?
+            };
+            match self.first(candidates) {
+                Entry::File(path) => Some(path),
+                _ => None,
+            }
+        })
+    }
+
+    pub(super) fn program_path(
+        &self,
+        path: &str,
+        loader: Loader,
+        declarations_only: bool,
+    ) -> Option<ProjectPath> {
         if let Some(file) =
-            self.first_type_file(type_file_candidates(&path, loader), declarations_only)
+            self.first_type_file(type_file_candidates(path, loader), declarations_only)
         {
             return Some(file);
         }
@@ -405,7 +465,7 @@ impl<'input> PackageFiles<'input> {
             && let Ok(metadata) =
                 serde_json::from_str::<Manifest>(self.manifests.get(manifest.as_str())?)
             && let Some(file) = metadata.package_file()
-            && let Some(target) = folder_path(&path, file)
+            && let Some(target) = folder_path(path, file)
             && let Some(found) = self.first_type_file(
                 package_file_candidates(&target, declarations_only, loader),
                 false,
@@ -427,6 +487,12 @@ impl<'input> PackageFiles<'input> {
         candidates
             .into_iter()
             .filter(|path| !declarations_only || is_declaration_file(path))
+            .filter(|path| {
+                !self.source_only
+                    || self
+                        .captured
+                        .contains(&(path.as_str(), CapturedRole::Source))
+            })
             .find(|path| self.presence(path) == Presence::File)
             .and_then(|path| ProjectPath::new(path).ok())
     }

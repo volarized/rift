@@ -75,6 +75,8 @@ pub struct WorkspaceSemantics {
     apart: captured::RowsApart,
     binding_dependents: Arc<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
     captured_sources: captured::AdmittedSources,
+    /// The TypeScript configurations of the captured workspace.
+    typescript_resolution: Arc<crate::analyzer::module::typescript::ResolutionModes>,
     /// The Cargo manifests of the captured workspace, held for the next publication.
     cargo_manifests: Arc<crate::analyzer::module::CargoManifests>,
     rust_module_cache: Option<Arc<crate::analyzer::module::RustModuleCache>>,
@@ -440,6 +442,7 @@ impl PreparedSemantics {
             apart: captured::RowsApart::default(),
             binding_dependents: Arc::default(),
             captured_sources: captured::AdmittedSources::default(),
+            typescript_resolution: Arc::default(),
             cargo_manifests: Arc::default(),
             rust_module_cache: None,
             typescript_module_cache: None,
@@ -1880,6 +1883,7 @@ impl WorkspaceSemantics {
             apart: captured::RowsApart::default(),
             binding_dependents: Arc::default(),
             captured_sources: captured::AdmittedSources::default(),
+            typescript_resolution: Arc::default(),
             cargo_manifests: Arc::default(),
             rust_module_cache: None,
             typescript_module_cache: None,
@@ -2135,6 +2139,12 @@ impl get_size2::GetSize for WorkspaceSemantics {
             crate::analyzer::module::CargoManifests::retained_size,
         );
         bytes = bytes.saturating_add(manifests);
+        let (configuration, tracker) = rift_protocol::retained_arc_material(
+            &self.typescript_resolution,
+            tracker,
+            crate::analyzer::module::typescript::ResolutionModes::retained_size,
+        );
+        bytes = bytes.saturating_add(configuration);
         let (modules, tracker) = self.retained_module_caches(tracker);
         bytes = bytes.saturating_add(modules);
         let (placed, tracker) = self.retained_placed_tree(tracker);

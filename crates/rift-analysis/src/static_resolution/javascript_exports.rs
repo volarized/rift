@@ -1223,13 +1223,18 @@ pub(super) fn mapped_file<'index, 'source>(
     from: &File<'source>,
     specifier: &str,
 ) -> Option<&'index File<'source>> {
-    if crate::analyzer::module::typescript::relative_specifier(specifier)
-        || !ShippedLanguage::of(from.document.facts.language())
-            .is_some_and(ShippedLanguage::is_typescript)
+    if super::external::is_node_module(specifier)
+        || crate::analyzer::module::typescript::relative_specifier(specifier)
     {
         return None;
     }
     let mapped = modes.mapped(from.document.path.as_str(), specifier);
+    if !mapped.javascript
+        && !ShippedLanguage::of(from.document.facts.language())
+            .is_some_and(ShippedLanguage::is_typescript)
+    {
+        return None;
+    }
     if !mapped.selectable {
         return None;
     }

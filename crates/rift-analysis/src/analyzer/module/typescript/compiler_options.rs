@@ -138,6 +138,26 @@ pub(super) fn readable<'de, T: DeserializeOwned, D: serde::Deserializer<'de>>(
 }
 
 impl CompilerOptions {
+    pub(super) fn retained_size<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        use get_size2::GetSize as _;
+        let (conditions, tracker) = self.custom_conditions.get_heap_size_with_tracker(tracker);
+        let (base, tracker) = self.base_url.get_heap_size_with_tracker(tracker);
+        let (out, tracker) = self.out_dir.get_heap_size_with_tracker(tracker);
+        let (directory, tracker) = self.paths_directory.get_heap_size_with_tracker(tracker);
+        let (paths, tracker) = match &self.paths {
+            Some(paths) => paths.0.get_heap_size_with_tracker(tracker),
+            None => (0, tracker),
+        };
+        (
+            conditions
+                .saturating_add(base)
+                .saturating_add(out)
+                .saturating_add(directory)
+                .saturating_add(paths),
+            tracker,
+        )
+    }
+
     /// The same options with the paths they write joined to `directory`, the folder of their
     /// configuration.
     pub(super) fn written_in(mut self, directory: &str) -> Self {
@@ -203,6 +223,10 @@ impl CompilerOptions {
         }
     }
 
+    pub(super) fn javascript_default(&mut self) {
+        self.allow_js.get_or_insert(true);
+    }
+
     pub(super) fn packages(self) -> PackageOptions {
         let lookup = self.lookup();
         let base = self.base_url.as_deref();
@@ -259,7 +283,7 @@ impl Default for PackageOptions {
 }
 
 /// The paths TypeScript tries for a specifier before it looks for a package.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct MappedPaths {
     pub(crate) paths: Vec<String>,
     /// Whether each target's paths entry writes an extension before substitution.
@@ -271,6 +295,10 @@ pub(crate) struct MappedPaths {
 }
 
 impl PackageOptions {
+    pub(super) fn same_paths(&self, other: &Self) -> bool {
+        self.base_url == other.base_url && self.mappings == other.mappings
+    }
+
     /// The paths `specifier` has by the key that spells it, else by the pattern with the
     /// longest prefix. Only an unmatched key permits lookup below `baseUrl`.
     pub(crate) fn mapped(&self, specifier: &str) -> MappedPaths {
@@ -342,6 +370,14 @@ impl PackageOptions {
             tracker,
         )
     }
+}
+
+/// The syntax at a module specifier decides its loader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+pub(crate) enum ImportKind {
+    Static,
+    Require,
+    Dynamic,
 }
 
 /// Who loads a module by a manifest. It decides which conditions of a target hold.

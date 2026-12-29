@@ -45,13 +45,7 @@ pub(super) enum ModuleMode {
     Unknown,
 }
 
-/// The syntax at a module specifier decides its loader.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ImportKind {
-    Static,
-    Require,
-    Dynamic,
-}
+pub(super) use crate::analyzer::module::typescript::ImportKind;
 
 impl ImportKind {
     /// TypeScript preserves import calls as ESM only under Node module resolution modes.
@@ -143,14 +137,15 @@ thread_local! {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ModuleContext {
     /// The module format each manifest states for its folder.
-    modes: BTreeMap<String, ModuleMode>,
-    typescript: ResolutionModes,
+    modes: Arc<BTreeMap<String, ModuleMode>>,
+    typescript: Arc<ResolutionModes>,
     /// What the manifest of each folder names for a specifier of the folder.
-    folders: BTreeMap<String, Folder>,
+    folders: Arc<BTreeMap<String, Folder>>,
     /// The private imports each manifest states for the files of its own scope.
-    imports: BTreeMap<String, PackageRoutes>,
-    workspace: WorkspacePackages,
+    imports: Arc<BTreeMap<String, PackageRoutes>>,
+    workspace: Arc<WorkspacePackages>,
     owner: String,
+    source_bytes_max: usize,
 }
 
 impl ModuleContext {
@@ -158,6 +153,21 @@ impl ModuleContext {
     /// one unit for each file. What the paths of other files decide is left to
     /// [`Self::observe_entries`].
     fn read(namespace: &ModulePlacementInput<'_>, previous: Option<&Self>) -> (Self, usize) {
+        let sources = || namespace.files().iter().chain(namespace.context_sources());
+        if let Some(previous) = previous.filter(|previous| {
+            previous.source_bytes_max == namespace.syntax().source_bytes_max()
+                && previous.owner == namespace.namespace().local_scope().unwrap_or_default()
+                && previous.typescript.same_manifests(sources().copied())
+        }) {
+            let mut context = previous.clone();
+            context.typescript = namespace
+                .typescript_resolution()
+                .cloned()
+                .unwrap_or_else(|| {
+                    ResolutionModes::publication(namespace, Some(&previous.typescript))
+                });
+            return (context, 0);
+        }
         #[cfg(test)]
         MANIFEST_READS.set(MANIFEST_READS.get() + 1);
         let mut work = Work::new();
@@ -166,7 +176,6 @@ impl ModuleContext {
         let mut packages = PackageManifests::new(namespace);
         let is_local = namespace.namespace().is_local();
         let mut imports = BTreeMap::new();
-        let sources = || namespace.files().iter().chain(namespace.context_sources());
         for source in sources() {
             let Some(directory) = manifest_directory(source.path().as_str()) else {
                 continue;
@@ -194,15 +203,18 @@ impl ModuleContext {
             imports.insert(String::new(), routes);
         }
         let context = Self {
-            modes,
-            typescript: ResolutionModes::updated(
-                sources().copied(),
-                previous.map(|held| &held.typescript),
-            ),
-            folders,
-            imports,
-            workspace: packages.linked(),
+            modes: Arc::new(modes),
+            typescript: namespace
+                .typescript_resolution()
+                .cloned()
+                .unwrap_or_else(|| {
+                    ResolutionModes::publication(namespace, previous.map(|held| &held.typescript))
+                }),
+            folders: Arc::new(folders),
+            imports: Arc::new(imports),
+            workspace: Arc::new(packages.linked()),
             owner: namespace.namespace().local_scope().unwrap_or_default(),
+            source_bytes_max: namespace.syntax().source_bytes_max(),
         };
         (context, work.used)
     }
@@ -218,7 +230,7 @@ impl ModuleContext {
     /// paths of `namespace` establish.
     fn observe_entries(&mut self, namespace: &ModulePlacementInput<'_>) {
         let mut observed_files = None;
-        for (directory, folder) in &mut self.folders {
+        for (directory, folder) in Arc::make_mut(&mut self.folders) {
             folder.observed_entry = None;
             folder.observes_explicit_main = false;
             folder.earlier_file = None;
@@ -228,7 +240,7 @@ impl ModuleContext {
                 && let Some(candidates) = nested_runtime_candidates(main, directory)
             {
                 let files = observed_files.get_or_insert_with(|| {
-                    PackageFiles::configured(namespace, self.typescript.clone())
+                    PackageFiles::configured(namespace, Arc::clone(&self.typescript))
                 });
                 folder.observes_explicit_main = candidates.explicit_script;
                 folder.observed_entry =
@@ -247,6 +259,19 @@ impl ModuleContext {
                 }
             }
         }
+    }
+
+    pub(super) fn changed_configurations<'context>(
+        &self,
+        now: &'context Self,
+    ) -> Option<&'context BTreeSet<String>> {
+        // Manifest decisions are shared unchanged by a compiler-only publication.
+        (self.modes == now.modes
+            && self.folders == now.folders
+            && self.imports == now.imports
+            && self.workspace == now.workspace)
+            .then(|| now.typescript.changes_after(&self.typescript))
+            .flatten()
     }
 
     pub(super) fn has_owner_of(&self, other: &Self) -> bool {
@@ -313,6 +338,16 @@ impl ModuleContext {
             .unwrap_or_default();
         mapped.selectable &= self.typescript.owns(from);
         mapped
+    }
+
+    pub(super) fn mappings_alike(&self, now: &Self, from: &str, specifier: &str) -> bool {
+        match (
+            self.typescript.mapped_answer(from, specifier),
+            now.typescript.mapped_answer(from, specifier),
+        ) {
+            (Some(before), Some(after)) => before == after,
+            _ => self.mapped(from, specifier) == now.mapped(from, specifier),
+        }
     }
 
     pub(super) fn folder(&self, directory: &str) -> Option<&Folder> {
@@ -393,6 +428,17 @@ impl ModuleContext {
                 .is_some_and(|folder| folder.known)
     }
 
+    pub(super) fn configuration_witness(&self, from: &str) -> Option<serde_json::Value> {
+        serde_json::to_value(self.typescript.file_options(from)).ok()
+    }
+
+    pub(super) fn mapping_witness(&self, from: &str, specifier: &str) -> Option<serde_json::Value> {
+        match self.typescript.mapped_answer(from, specifier) {
+            Some(answer) => serde_json::to_value(answer).ok(),
+            None => serde_json::to_value(self.mapped(from, specifier)).ok(),
+        }
+    }
+
     pub(super) fn witness(&self) -> impl serde::Serialize + '_ {
         let folders = self
             .folders
@@ -414,7 +460,6 @@ impl ModuleContext {
             .collect::<Vec<_>>();
         (
             &self.modes,
-            &self.typescript,
             folders,
             &self.imports,
             self.workspace.witness(),
@@ -441,7 +486,11 @@ impl ModuleContext {
                 let (entry, tracker) = folder.observed_entry.get_heap_size_with_tracker(tracker);
                 (main.saturating_add(types).saturating_add(entry), tracker)
             });
-        let (typescript, tracker) = self.typescript.retained_size(tracker);
+        let (typescript, tracker) = rift_protocol::retained_arc_material(
+            &self.typescript,
+            tracker,
+            ResolutionModes::retained_size,
+        );
         let (imports, tracker) =
             retained_map_material(&self.imports, tracker, PackageRoutes::retained_size);
         let (workspace, tracker) = self.workspace.retained_size(tracker);
@@ -478,6 +527,11 @@ impl<'source> PackageModes<'source> {
             );
             (Arc::new(context), used)
         };
+        if let Some(resolution) = namespace.typescript_resolution()
+            && !Arc::ptr_eq(&context.typescript, resolution)
+        {
+            Arc::make_mut(&mut context).typescript = Arc::clone(resolution);
+        }
         work.used = work.used.saturating_add(manifest_work);
         if context.has_nested_entries() {
             Arc::make_mut(&mut context).observe_entries(namespace);
@@ -525,18 +579,18 @@ impl<'source> PackageModes<'source> {
     }
 
     pub(super) fn typescript_loader(&self, from: &str) -> Loader {
-        Self::record_loaders(from);
+        record_configuration(from);
         self.context.typescript.mode(from)
     }
 
     fn dynamic_import_mode(&self, from: &str) -> Loader {
-        Self::record_loaders(from);
+        record_configuration(from);
         self.context.typescript.dynamic_import_mode(from)
     }
 
     /// How TypeScript looks for a package that `from` names.
     fn package_lookup(&self, from: &str) -> PackageLookup {
-        Self::record_loaders(from);
+        record_configuration(from);
         self.context.typescript.package_lookup(from)
     }
 
@@ -550,12 +604,9 @@ impl<'source> PackageModes<'source> {
 
     /// The paths TypeScript tries for a specifier of `from` before any package.
     pub(super) fn mapped(&self, from: &str, specifier: &str) -> MappedPaths {
+        record_configuration(from);
         record_package(|| PackageQuestion::Mapped(from.into(), specifier.into()));
         self.context.mapped(from, specifier)
-    }
-
-    fn record_loaders(from: &str) {
-        record_package(|| PackageQuestion::Loaders(from.into()));
     }
 
     /// What the manifest of a folder names, or `None` for a folder without one.
@@ -576,6 +627,7 @@ impl<'source> PackageModes<'source> {
         if specifier.starts_with(['.', '/', '#']) {
             return None;
         }
+        record_configuration(from);
         record_package(|| PackageQuestion::PackagePlace {
             directory: from.into(),
             specifier: specifier.into(),
@@ -592,6 +644,7 @@ impl<'source> PackageModes<'source> {
         reader: ModuleReader,
         work: &mut Work,
     ) -> Option<rift_core::ProjectPath> {
+        record_configuration(from);
         record_package(|| PackageQuestion::ImportAlias {
             directory: from.into(),
             specifier: specifier.into(),
@@ -1489,9 +1542,10 @@ impl<'source> Index<'source> {
     }
 
     /// The type `export` that a documentation comment takes from `module`. Only the format of
-    /// the file it reaches decides which exports it has, so a relative path is looked up as
-    /// the file of the comment loads modules, and then as the other format. The conditions of
-    /// a package are those of the file of the comment.
+    /// the file it reaches decides which exports it has, so a relative path and
+    /// one of the compiler option `paths` are looked up as the file of the comment loads
+    /// modules, and then as the other format. The conditions of a package are those of the
+    /// file of the comment.
     fn javascript_documented_import(
         &self,
         file: &File<'source>,
@@ -1505,7 +1559,10 @@ impl<'source> Index<'source> {
             ModuleMode::CommonJs => [ModuleMode::CommonJs, ModuleMode::Esm],
             _ => [ModuleMode::Esm, ModuleMode::CommonJs],
         };
-        let tried = if module.starts_with('.') { 2 } else { 1 };
+        let is_file = module.starts_with('.')
+            || super::javascript_exports::mapped_file(&self.files, &self.javascript, file, module)
+                .is_some();
+        let tried = if is_file { 2 } else { 1 };
         modes
             .into_iter()
             .take(tried)
@@ -2542,6 +2599,11 @@ fn shared_variable_binding(
 /// Whether a syntax facts language name is JavaScript or TypeScript.
 pub(super) fn javascript_or_typescript(language: &rift_protocol::read::Language) -> bool {
     ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_ecmascript)
+}
+
+/// Records that the answer depends on the configuration that owns the file `from`.
+fn record_configuration(from: &str) {
+    record_package(|| PackageQuestion::Configuration(from.into()));
 }
 
 #[cfg(test)]

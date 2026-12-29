@@ -13,27 +13,56 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 mod ownership;
+mod programs;
 use ownership::RootSelection;
+#[cfg(test)]
+pub(crate) use programs::PROGRAM_WORK;
 
 /// The folder npm installs dependencies into.
 const NODE_MODULES: &str = "node_modules";
 const TSCONFIG: &str = "tsconfig.json";
 const TSCONFIG_STEM: &str = "tsconfig";
 const JSCONFIG: &str = "jsconfig.json";
+const WORKSPACE_MANIFEST: &str = "pnpm-workspace.yaml";
+/// The lock file only npm writes.
+pub(crate) const NPM_LOCK: &str = "package-lock.json";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ResolutionModes {
-    configs: BTreeMap<String, PackageOptions>,
-    packages: BTreeMap<String, Loader>,
-    parsed: BTreeMap<String, Arc<ParsedConfig>>,
-    effective: BTreeMap<String, Option<CompilerOptions>>,
-    selections: BTreeMap<String, RootSelection>,
-    roots: BTreeMap<String, String>,
-    projects: BTreeMap<String, Vec<String>>,
-    dependents: BTreeMap<String, BTreeSet<String>>,
+    configs: Arc<BTreeMap<String, Arc<PackageOptions>>>,
+    packages: Arc<BTreeMap<String, Loader>>,
+    parsed: Arc<BTreeMap<String, Arc<ParsedConfig>>>,
+    effective: Arc<BTreeMap<String, Option<Arc<CompilerOptions>>>>,
+    selections: Arc<BTreeMap<String, Arc<RootSelection>>>,
+    roots: Arc<BTreeMap<String, String>>,
+    projects: Arc<BTreeMap<String, Vec<String>>>,
+    agreed_roots: Arc<BTreeSet<String>>,
+    selectors: Arc<BTreeMap<String, BTreeSet<String>>>,
+    membership: Arc<BTreeMap<String, BTreeMap<String, usize>>>,
     #[serde(skip)]
-    identities: BTreeMap<String, Option<rift_core::FileKey>>,
+    programs: programs::Programs,
+    #[serde(skip)]
+    source_count: usize,
+    #[serde(skip)]
+    source_identities: crate::static_resolution::SortedMap<String, rift_core::FileKey>,
+    #[serde(skip)]
+    predecessor: Predecessor,
+    dependents: Arc<BTreeMap<String, BTreeSet<String>>>,
+    #[serde(skip)]
+    identities: Arc<BTreeMap<String, Option<rift_core::FileKey>>>,
+    #[serde(skip)]
+    changed: Arc<BTreeSet<String>>,
 }
+
+#[derive(Debug, Clone, Default)]
+struct Predecessor(std::sync::Weak<ResolutionModes>);
+
+impl PartialEq for Predecessor {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+impl Eq for Predecessor {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,7 +101,7 @@ struct ParsedConfig {
 
 #[cfg(test)]
 thread_local! {
-    static CONFIG_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static CONFIG_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn readable_default<'de, T: serde::de::DeserializeOwned + Default, D: serde::Deserializer<'de>>(
@@ -82,6 +111,37 @@ fn readable_default<'de, T: serde::de::DeserializeOwned + Default, D: serde::Des
 }
 
 impl Config {
+    fn retained_size<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        use get_size2::GetSize as _;
+        let (options, tracker) = self.compiler_options.retained_size(tracker);
+        let (files, tracker) = self.files.get_heap_size_with_tracker(tracker);
+        let (include, tracker) = self.include.get_heap_size_with_tracker(tracker);
+        let (exclude, mut tracker) = self.exclude.get_heap_size_with_tracker(tracker);
+        let mut bytes = options
+            .saturating_add(files)
+            .saturating_add(include)
+            .saturating_add(exclude);
+        let inherited: &[String] = match &self.extends {
+            Some(Extends::Path(path)) => std::slice::from_ref(path),
+            Some(Extends::Paths(paths)) => paths,
+            None => &[],
+        };
+        bytes = bytes.saturating_add(
+            inherited
+                .len()
+                .saturating_mul(std::mem::size_of::<String>()),
+        );
+        for path in inherited
+            .iter()
+            .chain(self.references.iter().map(|reference| &reference.path))
+        {
+            let (size, next) = path.get_heap_size_with_tracker(tracker);
+            bytes = bytes.saturating_add(size);
+            tracker = next;
+        }
+        (bytes, tracker)
+    }
+
     fn parse(text: &str) -> Option<Self> {
         #[cfg(test)]
         CONFIG_PARSES.set(CONFIG_PARSES.get() + 1);
@@ -109,7 +169,7 @@ impl Config {
         path: &str,
         sources: &BTreeMap<&str, &str>,
         visiting: &mut BTreeSet<String>,
-        memo: &mut BTreeMap<String, Option<CompilerOptions>>,
+        memo: &mut BTreeMap<String, Option<Arc<CompilerOptions>>>,
     ) -> Option<CompilerOptions> {
         ResolutionModes::default().read_options(path, sources, visiting, memo)
     }
@@ -121,19 +181,21 @@ impl ResolutionModes {
         path: &str,
         sources: &BTreeMap<&str, &str>,
         visiting: &mut BTreeSet<String>,
-        memo: &mut BTreeMap<String, Option<CompilerOptions>>,
+        memo: &mut BTreeMap<String, Option<Arc<CompilerOptions>>>,
     ) -> Option<CompilerOptions> {
         if let Some(options) = memo.get(path) {
-            return options.clone();
+            return options.as_deref().cloned();
         }
         if visiting.len() >= 64 || !visiting.insert(path.to_owned()) {
             return None;
         }
-        let parsed = self.parsed.entry(path.to_owned()).or_insert_with(|| {
-            Arc::new(ParsedConfig {
-                config: sources.get(path).and_then(|text| Config::parse(text)),
-            })
-        });
+        let parsed = Arc::make_mut(&mut self.parsed)
+            .entry(path.to_owned())
+            .or_insert_with(|| {
+                Arc::new(ParsedConfig {
+                    config: sources.get(path).and_then(|text| Config::parse(text)),
+                })
+            });
         let parsed = Arc::clone(parsed);
         let result = parsed.config.as_ref().map(|config| {
             let mut options = CompilerOptions::default();
@@ -151,30 +213,37 @@ impl ResolutionModes {
                     probes.insert(base.clone());
                     let options = self.read_options(&base, sources, visiting, memo);
                     if let Some(inherited) = self.selections.get(&base) {
-                        selection.merge(inherited.clone());
+                        selection.merge(inherited.as_ref().clone());
                     }
                     options
                 });
                 if let Some(inherited) = inherited {
                     options.merge(inherited);
                 } else {
+                    rift_tracing::warn!(
+                        component = "analysis",
+                        "configuration base is not captured"
+                    );
                     options.has_unread_base = true;
                     options.can_ask_for_node = true;
                 }
             }
             for probe in probes {
-                self.dependents
+                Arc::make_mut(&mut self.dependents)
                     .entry(probe)
                     .or_default()
                     .insert(path.to_owned());
             }
             selection.merge(RootSelection::written_in(config, directory));
-            self.selections.insert(path.to_owned(), selection);
+            Arc::make_mut(&mut self.selections).insert(path.to_owned(), Arc::new(selection));
             options.merge(config.compiler_options.clone().written_in(directory));
+            if path.rsplit('/').next() == Some(JSCONFIG) {
+                options.javascript_default();
+            }
             options
         });
         visiting.remove(path);
-        memo.insert(path.to_owned(), result.clone());
+        memo.insert(path.to_owned(), result.clone().map(Arc::new));
         result
     }
 }
@@ -362,6 +431,32 @@ fn can_configure(extension: &str) -> bool {
 }
 
 impl ResolutionModes {
+    pub(crate) fn publication(
+        input: &crate::ModulePlacementInput<'_>,
+        previous: Option<&Arc<Self>>,
+    ) -> Arc<Self> {
+        let sources = || input.files().iter().chain(input.context_sources()).copied();
+        let inputs = configuration_sources(sources());
+        let same = previous.is_some_and(|held| {
+            inputs.len() == held.identities.len()
+                && inputs.iter().all(|source| {
+                    source.identity().is_some()
+                        && held
+                            .identities
+                            .get(source.path().as_str())
+                            .and_then(Option::as_ref)
+                            == source.identity()
+                })
+        });
+        if let Some(previous) = previous.filter(|_| same) {
+            return Arc::clone(previous);
+        }
+        let mut next = Self::updated(inputs.into_iter(), previous.map(Arc::as_ref));
+        next.predecessor = Predecessor(previous.map(Arc::downgrade).unwrap_or_default());
+        Arc::new(next)
+    }
+
+    #[cfg(test)]
     pub(crate) fn captured<'a>(sources: impl Iterator<Item = PackageSource<'a>>) -> Self {
         Self::updated(sources, None)
     }
@@ -386,18 +481,208 @@ impl ResolutionModes {
             })
             .collect::<BTreeMap<_, _>>();
         let mut modes = previous.cloned().unwrap_or_default();
-        modes.invalidate_inputs(identities);
-        modes.configs.clear();
-        modes.roots.clear();
-        modes.projects.clear();
-        modes.packages.clear();
-        let mut memo = std::mem::take(&mut modes.effective);
+        let dirty = modes.invalidate_inputs(identities);
+        Arc::make_mut(&mut modes.roots).clear();
+        Arc::make_mut(&mut modes.packages).clear();
+        let mut memo = std::mem::take(Arc::make_mut(&mut modes.effective));
+        modes.root_sources(&sources);
+        let roots = modes.roots.values().cloned().collect::<Vec<_>>();
+        let root_paths = modes.roots.values().cloned().collect::<BTreeSet<_>>();
+        Arc::make_mut(&mut modes.projects).retain(|root, _| root_paths.contains(root));
+        Arc::make_mut(&mut modes.membership).retain(|root, _| root_paths.contains(root));
+        let reachable = modes
+            .projects
+            .values()
+            .flatten()
+            .cloned()
+            .chain(roots.iter().cloned())
+            .collect::<BTreeSet<_>>();
+        for path in dirty.iter().filter(|path| reachable.contains(*path)) {
+            let options = modes.read_options(path, &configs, &mut BTreeSet::new(), &mut memo);
+            if let Some(options) = options {
+                Arc::make_mut(&mut modes.configs)
+                    .insert(path.clone(), Arc::new(options.packages()));
+            } else {
+                Arc::make_mut(&mut modes.configs).remove(path);
+            }
+        }
+        for root in roots {
+            if modes.projects.get(&root).is_some_and(|projects| {
+                projects.iter().all(|path| {
+                    !dirty.contains(path)
+                        || previous.is_some_and(|previous| {
+                            previous
+                                .parsed
+                                .get(path)
+                                .and_then(|parsed| parsed.config.as_ref())
+                                .map(|config| &config.references)
+                                == modes
+                                    .parsed
+                                    .get(path)
+                                    .and_then(|parsed| parsed.config.as_ref())
+                                    .map(|config| &config.references)
+                        })
+                })
+            }) {
+                continue;
+            }
+            modes.read_project(root, &configs, &mut memo);
+        }
+        modes.update_selectors(&dirty, previous);
+        modes.effective = Arc::new(memo);
+        modes.update_agreement(previous);
+        modes
+    }
+
+    fn update_agreement(&mut self, previous: Option<&Self>) {
+        self.agreed_roots = Arc::new(
+            self.projects
+                .iter()
+                .filter_map(|(root, projects)| {
+                    let options = self.configs.get(root)?;
+                    projects
+                        .iter()
+                        .all(|path| {
+                            self.configs
+                                .get(path)
+                                .is_some_and(|other| options.same_paths(other))
+                        })
+                        .then(|| root.clone())
+                })
+                .collect(),
+        );
+        if let Some(previous) = previous {
+            Arc::make_mut(&mut self.changed).extend(
+                previous
+                    .agreed_roots
+                    .symmetric_difference(&self.agreed_roots)
+                    .cloned(),
+            );
+            Arc::make_mut(&mut self.changed).retain(|path| {
+                previous.configs.get(path) != self.configs.get(path)
+                    || previous.selections.get(path) != self.selections.get(path)
+                    || previous.projects.get(path) != self.projects.get(path)
+                    || self.projects.get(path).into_iter().flatten().any(|config| {
+                        previous.selections.get(config) != self.selections.get(config)
+                    })
+                    || previous.agreed_roots.contains(path) != self.agreed_roots.contains(path)
+                    || previous.roots != self.roots
+            });
+        }
+        for root in self
+            .projects
+            .keys()
+            .filter(|root| self.configs.contains_key(*root) && !self.agreed_roots.contains(*root))
+        {
+            if previous.is_none_or(|previous| {
+                !previous.configs.contains_key(root) || previous.agreed_roots.contains(root)
+            }) {
+                rift_tracing::warn!(
+                    component = "analysis",
+                    configuration = root.as_str(),
+                    "referenced configurations disagree on path mappings"
+                );
+            }
+        }
+    }
+
+    fn update_selectors(&mut self, dirty: &BTreeSet<String>, previous: Option<&Self>) {
+        if let Some(previous) = previous {
+            for (root, projects) in self.projects.iter() {
+                if previous.projects.get(root) != Some(projects)
+                    || projects
+                        .iter()
+                        .any(|path| previous.selections.get(path) != self.selections.get(path))
+                {
+                    Arc::make_mut(&mut self.changed).insert(root.clone());
+                }
+            }
+        }
+        for path in dirty {
+            if let Some(selection) = previous.and_then(|previous| previous.selections.get(path)) {
+                let directory = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+                for prefix in selection.prefixes(directory) {
+                    if let Some(configs) = Arc::make_mut(&mut self.selectors).get_mut(&prefix) {
+                        configs.remove(path);
+                    }
+                }
+            }
+        }
+        for (path, selection) in self.selections.iter() {
+            if previous.is_some() && !dirty.contains(path) {
+                continue;
+            }
+            let directory = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+            for prefix in selection.prefixes(directory) {
+                Arc::make_mut(&mut self.selectors)
+                    .entry(prefix)
+                    .or_default()
+                    .insert(path.clone());
+            }
+        }
+        Arc::make_mut(&mut self.selectors).retain(|_, configs| !configs.is_empty());
+        let reachable = self.projects.values().flatten().collect::<BTreeSet<_>>();
+        Arc::make_mut(&mut self.configs).retain(|path, _| reachable.contains(path));
+    }
+
+    fn read_project(
+        &mut self,
+        root: String,
+        configs: &BTreeMap<&str, &str>,
+        memo: &mut BTreeMap<String, Option<Arc<CompilerOptions>>>,
+    ) {
+        let mut pending = vec![root.clone()];
+        let mut seen = BTreeSet::new();
+        let mut projects = Vec::new();
+        while let Some(path) = pending.pop() {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            if let Some(options) = self.read_options(&path, configs, &mut BTreeSet::new(), memo) {
+                Arc::make_mut(&mut self.configs).insert(path.clone(), Arc::new(options.packages()));
+            }
+            let references = self
+                .parsed
+                .get(&path)
+                .and_then(|parsed| parsed.config.as_ref())
+                .map(|config| config.references.clone())
+                .unwrap_or_default();
+            let directory = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+            for reference in references.into_iter().rev() {
+                let Some(candidate) = folder_path(directory, &reference.path) else {
+                    continue;
+                };
+                let target = if configs.contains_key(candidate.as_str())
+                    || candidate.ends_with(EcmaScriptExtension::Json.as_str())
+                {
+                    candidate
+                } else if candidate.is_empty() {
+                    TSCONFIG.to_owned()
+                } else {
+                    format!("{}/{TSCONFIG}", candidate.trim_end_matches('/'))
+                };
+                pending.push(target);
+            }
+            projects.push(path);
+        }
+        Arc::make_mut(&mut self.membership).insert(
+            root.clone(),
+            projects
+                .iter()
+                .enumerate()
+                .map(|(rank, path)| (path.clone(), if rank == 0 { usize::MAX } else { rank }))
+                .collect(),
+        );
+        Arc::make_mut(&mut self.projects).insert(root, projects);
+    }
+
+    fn root_sources(&mut self, sources: &[PackageSource<'_>]) {
         for source in sources {
             let path = source.path().as_str();
             if let Some(directory) = manifest_directory(path) {
                 let module = serde_json::from_str::<NestedManifest>(source.text())
                     .is_ok_and(|manifest| manifest.module_type == Some(ModuleType::Module));
-                modes.packages.insert(directory.to_owned(), loader(module));
+                Arc::make_mut(&mut self.packages).insert(directory.to_owned(), loader(module));
             } else if let Some(directory) = path.strip_suffix(TSCONFIG).or_else(|| path.strip_suffix(JSCONFIG))
                 && (directory.is_empty() || directory.ends_with('/'))
                 // A dependency's own tsconfig.json does not scope its files: the program's
@@ -408,61 +693,13 @@ impl ResolutionModes {
             {
                 let directory = directory.trim_end_matches('/').to_owned();
                 // TypeScript takes tsconfig before jsconfig in the same folder.
-                let root = modes
-                    .roots
+                let root = Arc::make_mut(&mut self.roots)
                     .entry(directory)
                     .or_insert_with(|| path.to_owned());
                 if path.ends_with(&format!("/{TSCONFIG}")) || path == TSCONFIG {
                     path.clone_into(root);
                 }
             }
-        }
-        modes.read_projects(&configs, &mut memo);
-        modes.effective = memo;
-        modes
-    }
-
-    fn read_projects(
-        &mut self,
-        configs: &BTreeMap<&str, &str>,
-        memo: &mut BTreeMap<String, Option<CompilerOptions>>,
-    ) {
-        let roots = self.roots.values().cloned().collect::<Vec<_>>();
-        for root in roots {
-            let mut pending = vec![root.clone()];
-            let mut seen = BTreeSet::new();
-            let mut projects = Vec::new();
-            while let Some(path) = pending.pop() {
-                if !seen.insert(path.clone()) {
-                    continue;
-                }
-                if let Some(options) = self.read_options(&path, configs, &mut BTreeSet::new(), memo)
-                {
-                    self.configs.insert(path.clone(), options.packages());
-                }
-                let references = self
-                    .parsed
-                    .get(&path)
-                    .and_then(|parsed| parsed.config.as_ref())
-                    .map(|config| config.references.clone())
-                    .unwrap_or_default();
-                let directory = path.rsplit_once('/').map_or("", |(folder, _)| folder);
-                for reference in references.into_iter().rev() {
-                    let Some(candidate) = folder_path(directory, &reference.path) else {
-                        continue;
-                    };
-                    let target = if configs.contains_key(candidate.as_str()) {
-                        candidate
-                    } else {
-                        format!("{}/{TSCONFIG}", candidate.trim_end_matches('/'))
-                    };
-                    if configs.contains_key(target.as_str()) {
-                        pending.push(target);
-                    }
-                }
-                projects.push(path);
-            }
-            self.projects.insert(root, projects);
         }
     }
 
@@ -491,17 +728,61 @@ impl ResolutionModes {
             if self.identities.get(path) != identities.get(path)
                 || identities.get(path).is_none_or(Option::is_none)
             {
-                self.parsed.remove(path);
+                Arc::make_mut(&mut self.parsed).remove(path);
             }
-            self.effective.remove(path);
-            self.selections.remove(path);
+            Arc::make_mut(&mut self.effective).remove(path);
+            Arc::make_mut(&mut self.selections).remove(path);
         }
-        self.dependents.retain(|_, dependents| {
+        Arc::make_mut(&mut self.dependents).retain(|_, dependents| {
             dependents.retain(|path| !dirty.contains(path));
             !dependents.is_empty()
         });
-        self.identities = identities;
+        self.changed = Arc::new(dirty.clone());
+        self.identities = Arc::new(identities);
         dirty
+    }
+
+    /// Identity checks reuse captured keys; source text is never compared or hashed. Of the
+    /// lock file of npm only its presence counts, which names the package manager.
+    pub(crate) fn same_manifests<'a>(
+        &self,
+        sources: impl Iterator<Item = PackageSource<'a>>,
+    ) -> bool {
+        let mut count = 0;
+        let mut is_locked = false;
+        for source in sources {
+            let path = source.path().as_str();
+            is_locked |= path == NPM_LOCK;
+            if manifest_directory(path).is_none() && !path.ends_with(WORKSPACE_MANIFEST) {
+                continue;
+            }
+            count += 1;
+            if source.identity().is_none()
+                || self.identities.get(path).and_then(Option::as_ref) != source.identity()
+            {
+                return false;
+            }
+        }
+        is_locked == self.identities.contains_key(NPM_LOCK)
+            && count
+                == self
+                    .identities
+                    .keys()
+                    .filter(|path| {
+                        manifest_directory(path).is_some() || path.ends_with(WORKSPACE_MANIFEST)
+                    })
+                    .count()
+    }
+
+    pub(crate) fn changes_after(&self, before: &Arc<Self>) -> Option<&BTreeSet<String>> {
+        static EMPTY: BTreeSet<String> = BTreeSet::new();
+        if std::ptr::eq(self, Arc::as_ptr(before)) {
+            return Some(&EMPTY);
+        }
+        self.predecessor
+            .0
+            .ptr_eq(&Arc::downgrade(before))
+            .then_some(&self.changed)
     }
 
     /// Node module modes preserve import calls even in a `CommonJS` source file.
@@ -514,7 +795,17 @@ impl ResolutionModes {
         let path = self
             .owned_configuration(from)
             .or_else(|| nearest(&self.roots, from).map(String::as_str))?;
-        self.configs.get(path)
+        self.configs.get(path).map(Arc::as_ref)
+    }
+
+    /// What the paths of the configuration give for `specifier` in `from`: `None` when that is
+    /// not known, `Some(None)` when they give no file.
+    #[allow(clippy::option_option)]
+    pub(crate) fn mapped_answer(&self, from: &str, specifier: &str) -> Option<Option<&str>> {
+        if !self.owns(from) {
+            return None;
+        }
+        self.programs.mapped_answer(from, specifier)
     }
 
     pub(crate) fn owns(&self, from: &str) -> bool {
@@ -525,6 +816,49 @@ impl ResolutionModes {
     }
 
     fn owned_configuration(&self, from: &str) -> Option<&str> {
+        if self.roots.is_empty() {
+            return None;
+        }
+        self.programs.owner(from).or_else(|| {
+            (!self.programs.contains(from))
+                .then(|| self.configuration_owner(from).0)
+                .flatten()
+        })
+    }
+
+    /// Selection wins. Unselected files use the nearest root only when its referenced
+    /// configurations agree on baseUrl and paths. Imports never decide ownership.
+    fn configuration_owner(&self, from: &str) -> (Option<&str>, bool) {
+        if let Some(owner) = self.direct_configuration(from) {
+            return (Some(owner), false);
+        }
+        let Some(root) = nearest(&self.roots, from) else {
+            return (None, false);
+        };
+        if !self.configs.contains_key(root) {
+            return (None, false);
+        }
+        let agrees = self.agreed_roots.contains(root);
+        (agrees.then_some(root.as_str()), !agrees)
+    }
+
+    pub(crate) fn file_options(&self, from: &str) -> impl serde::Serialize + '_ {
+        (
+            self.owned_configuration(from),
+            self.package_lookup(from),
+            self.owns(from),
+            self.package_options(from).map(|options| {
+                (
+                    options.can_ask_for_node,
+                    options.javascript,
+                    &options.conditions,
+                )
+            }),
+            self.loaders(from),
+        )
+    }
+
+    fn direct_configuration(&self, from: &str) -> Option<&str> {
         let root = nearest(&self.roots, from)?;
         if root.rsplit('/').next() == Some(JSCONFIG) {
             for end in from
@@ -547,18 +881,45 @@ impl ResolutionModes {
         if from.split('/').any(|part| part == NODE_MODULES) {
             return Some(root);
         }
-        let projects = self.projects.get(root)?;
-        projects
-            .iter()
-            .skip(1)
-            .chain(projects.first())
-            .find_map(|path| {
+        let membership = self.membership.get(root)?;
+        let mut selected = None;
+        for end in std::iter::once(from.len())
+            .chain(from.rmatch_indices('/').map(|(end, _)| end))
+            .chain(std::iter::once(0))
+        {
+            let Some(configs) = self.selectors.get(&from[..end]) else {
+                continue;
+            };
+            for path in configs {
+                let Some(rank) = membership.get(path) else {
+                    continue;
+                };
+                if selected
+                    .as_ref()
+                    .is_some_and(|(earlier, _)| *earlier <= rank)
+                {
+                    continue;
+                }
                 let directory = path.rsplit_once('/').map_or("", |(folder, _)| folder);
-                self.selections
-                    .get(path)?
-                    .accepts(from, directory)
-                    .then_some(path.as_str())
-            })
+                let javascript = rift_syntax::registry::provider_for_extension(
+                    from.rsplit('.').next().unwrap_or_default(),
+                )
+                .and_then(|provider| ShippedLanguage::of(provider.language()))
+                    == Some(ShippedLanguage::JavaScript);
+                if javascript
+                    && !self
+                        .configs
+                        .get(path)
+                        .is_some_and(|options| options.javascript)
+                {
+                    continue;
+                }
+                if self.selections.get(path)?.accepts(from, directory) {
+                    selected = Some((rank, path.as_str()));
+                }
+            }
+        }
+        selected.map(|(_, path)| path)
     }
 
     pub(crate) fn package_lookup(&self, from: &str) -> PackageLookup {
@@ -611,16 +972,87 @@ impl ResolutionModes {
     }
 
     pub(crate) fn retained_size<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
-        let (configs, tracker) = rift_protocol::retained_map_material(
-            &self.configs,
-            tracker,
-            PackageOptions::retained_size,
-        );
+        use get_size2::GetSize as _;
+
+        let (configs, tracker) =
+            rift_protocol::retained_map_material(&self.configs, tracker, |options, tracker| {
+                rift_protocol::retained_arc_material(
+                    options,
+                    tracker,
+                    PackageOptions::retained_size,
+                )
+            });
         let (packages, tracker) =
             rift_protocol::retained_map_material(&self.packages, tracker, |_, tracker| {
                 (0, tracker)
             });
-        (configs.saturating_add(packages), tracker)
+        let (identities, tracker) = self.identities.get_heap_size_with_tracker(tracker);
+        let (source_ids, tracker) =
+            self.source_identities
+                .retained_size(tracker, |path, key, tracker| {
+                    let (path, tracker) = path.get_heap_size_with_tracker(tracker);
+                    let (key, tracker) = key.get_heap_size_with_tracker(tracker);
+                    (path.saturating_add(key), tracker)
+                });
+        let identities = identities.saturating_add(source_ids);
+        let (dependencies, tracker) = self.dependents.get_heap_size_with_tracker(tracker);
+        let (roots, tracker) = self.roots.get_heap_size_with_tracker(tracker);
+        let (projects, tracker) = self.projects.get_heap_size_with_tracker(tracker);
+        let (agreed_roots, tracker) = self.agreed_roots.get_heap_size_with_tracker(tracker);
+        let (selectors, tracker) = self.selectors.get_heap_size_with_tracker(tracker);
+        let (membership, tracker) = self.membership.get_heap_size_with_tracker(tracker);
+        let (selections, tracker) = rift_protocol::retained_map_material(
+            &self.selections,
+            tracker,
+            |selection, tracker| {
+                rift_protocol::retained_arc_material(
+                    selection,
+                    tracker,
+                    RootSelection::retained_size,
+                )
+            },
+        );
+        let (effective, tracker) =
+            rift_protocol::retained_map_material(&self.effective, tracker, |options, tracker| {
+                match options {
+                    Some(options) => rift_protocol::retained_arc_material(
+                        options,
+                        tracker,
+                        CompilerOptions::retained_size,
+                    ),
+                    None => (0, tracker),
+                }
+            });
+        let (parsed, tracker) =
+            rift_protocol::retained_map_material(&self.parsed, tracker, |parsed, tracker| {
+                rift_protocol::retained_arc_material(parsed, tracker, |parsed, tracker| {
+                    match &parsed.config {
+                        Some(config) => config.retained_size(tracker),
+                        None => (0, tracker),
+                    }
+                })
+            });
+        let (programs, tracker) = self.programs.retained_size(tracker);
+        (
+            [
+                configs,
+                packages,
+                identities,
+                dependencies,
+                roots,
+                projects,
+                agreed_roots,
+                selectors,
+                membership,
+                selections,
+                effective,
+                parsed,
+                programs,
+            ]
+            .into_iter()
+            .fold(0_usize, usize::saturating_add),
+            tracker,
+        )
     }
 }
 
@@ -650,6 +1082,19 @@ mod tests {
 
     fn written(option: EcmaScriptModuleOption) -> ModuleOption {
         ModuleOption(Some(option))
+    }
+
+    #[test]
+    fn equal_prefix_patterns_keep_jsonc_property_order() {
+        let options = packages(
+            r#"{ // preserve property order
+            "compilerOptions":{"paths":{"tool/*z":["first/*"],"tool/*az":["second/*"]},},
+        }"#,
+        );
+        assert_eq!(options.mapped("tool/az").paths, ["app/first/a"]);
+        let options =
+            packages(r#"{"compilerOptions":{"moduleResolution":"bundler","paths":false}}"#);
+        assert_eq!(options.lookup, PackageLookup::Bundler);
     }
 
     #[test]
@@ -694,7 +1139,7 @@ mod tests {
             modes.package_lookup("web/lib/main.js"),
             PackageLookup::Folders
         );
-        assert!(!modes.owns("web/main.js"));
+        assert!(modes.owns("web/main.js"));
         assert_eq!(modes.package_lookup("web/main.js"), PackageLookup::Folders);
     }
 

@@ -128,6 +128,41 @@ impl RootSelection {
         self.out_dir = other.out_dir.or(self.out_dir.take());
     }
 
+    pub(super) fn retained_size<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        use get_size2::GetSize as _;
+        let (files, mut tracker) = self.files.get_heap_size_with_tracker(tracker);
+        let mut bytes = files;
+        for patterns in [&self.include, &self.exclude].into_iter().flatten() {
+            let (size, next) = patterns.paths.get_heap_size_with_tracker(tracker);
+            bytes = bytes.saturating_add(size);
+            tracker = next;
+        }
+        let (out, tracker) = self.out_dir.get_heap_size_with_tracker(tracker);
+        (bytes.saturating_add(out), tracker)
+    }
+
+    pub(super) fn prefixes(&self, directory: &str) -> Vec<String> {
+        let mut prefixes = self.files.clone().unwrap_or_default();
+        if let Some(include) = &self.include {
+            prefixes.extend(include.paths.iter().map(|path| {
+                let before = path
+                    .find(['*', '?'])
+                    .map_or(path.as_str(), |at| &path[..at]);
+                if before.len() == path.len() {
+                    before.trim_end_matches('/').to_owned()
+                } else {
+                    before
+                        .rsplit_once('/')
+                        .map_or("", |(directory, _)| directory)
+                        .to_owned()
+                }
+            }));
+        } else if self.files.is_none() {
+            prefixes.push(directory.to_owned());
+        }
+        prefixes
+    }
+
     pub(super) fn accepts(&self, path: &str, directory: &str) -> bool {
         if self
             .files

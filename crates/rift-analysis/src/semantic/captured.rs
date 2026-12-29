@@ -264,6 +264,7 @@ pub struct PreparedProjectSemantics<'source> {
     rust_crates: BTreeMap<rift_core::SourceUnitId, String>,
     apart: RowsApart,
     binding_dependents: Arc<BTreeMap<String, BTreeSet<String>>>,
+    typescript_resolution: Arc<crate::analyzer::module::typescript::ResolutionModes>,
     cargo_manifests: Arc<CargoManifests>,
     rust_module_cache: Option<Arc<RustModuleCache>>,
     typescript_module_cache: Option<Arc<TypeScriptModuleCache>>,
@@ -385,8 +386,12 @@ impl PreparedProjectSemantics<'_> {
         } else {
             Vec::new()
         };
+        let typescript_resolution = self.typescript_resolution;
         let cargo_manifests = self.cargo_manifests;
-        let input = self.input.with_cargo_manifests(&cargo_manifests);
+        let input = self
+            .input
+            .with_cargo_manifests(&cargo_manifests)
+            .with_typescript_resolution(&typescript_resolution);
         let static_inputs =
             (pass == StaticPass::Run).then_some((sources.as_slice(), shared.as_slice(), &input));
         let source_publication = self
@@ -395,13 +400,7 @@ impl PreparedProjectSemantics<'_> {
             .map(|(held, _)| Weak::clone(held));
         let mut prepared = self.prepared;
         if pass != StaticPass::Deferred && admitted_all {
-            let known = self
-                .held_definitions
-                .and_then(|(publication, definitions)| {
-                    let previous = previous?;
-                    std::ptr::eq(publication.as_ptr(), previous.publications().as_ref())
-                        .then_some(definitions)
-                });
+            let known = Self::known_definitions(self.held_definitions, previous);
             prepared.definition_reuse = Some(super::owners::DefinitionReuse {
                 previous: known,
                 current: placements
@@ -422,6 +421,7 @@ impl PreparedProjectSemantics<'_> {
         built.semantics.rust_crates = self.rust_crates;
         built.semantics.apart = self.apart;
         built.semantics.binding_dependents = self.binding_dependents;
+        built.semantics.typescript_resolution = Arc::clone(&typescript_resolution);
         built.semantics.cargo_manifests = Arc::clone(&cargo_manifests);
         built.semantics.rust_module_cache = self.rust_module_cache;
         built.semantics.typescript_module_cache = self.typescript_module_cache;
@@ -453,6 +453,15 @@ impl PreparedProjectSemantics<'_> {
             );
         }
         Ok(built)
+    }
+
+    fn known_definitions(
+        held: Option<HeldDefinitions>,
+        previous: Option<&NormalizedGraph>,
+    ) -> Option<Arc<super::owners::UnitDefinitions>> {
+        let (publication, definitions) = held?;
+        let previous = previous?;
+        std::ptr::eq(publication.as_ptr(), previous.publications().as_ref()).then_some(definitions)
     }
 
     /// Whether every supplied document survived publication admission.
@@ -765,14 +774,10 @@ impl WorkspaceSemantics {
         let placed_before = input.tree().map(|tree| tree.base).or(previous);
         let held_context = placed_before.and_then(|before| before.placed_context.as_ref());
         let placed_context = PlacedContext::of(&input, held_context);
-        let cargo_manifests = CargoManifests::updated(
-            input
-                .module_preparation()
-                .or(previous)
-                .or(placed_before)
-                .map(|prior| &prior.cargo_manifests),
-            &input,
-        );
+        let prior = input.module_preparation().or(previous).or(placed_before);
+        let typescript_resolution = Self::typescript_resolution(&input, documents, prior);
+        let cargo_manifests =
+            CargoManifests::updated(prior.map(|prior| &prior.cargo_manifests), &input);
         let placed_already = rift_tracing::traced!(
             component = "analysis",
             operation = "analysis.placed_tree",
@@ -781,7 +786,9 @@ impl WorkspaceSemantics {
         let modules = match placed_already {
             Some(modules) => modules,
             None => Self::placed_modules(
-                &input.with_cargo_manifests(&cargo_manifests),
+                &input
+                    .with_cargo_manifests(&cargo_manifests)
+                    .with_typescript_resolution(&typescript_resolution),
                 documents,
                 previous,
                 placed_before,
@@ -845,6 +852,7 @@ impl WorkspaceSemantics {
             #[cfg(test)]
             placed_files: rows.placed_files,
             binding_dependents: modules.binding_dependents,
+            typescript_resolution,
             cargo_manifests,
             rust_module_cache: modules.rust,
             typescript_module_cache: modules.typescript,
@@ -853,6 +861,27 @@ impl WorkspaceSemantics {
             placed_context,
             held_definitions: previous.map(Self::own_definitions),
         })
+    }
+    fn typescript_resolution(
+        input: &ModulePlacementInput<'_>,
+        documents: &[&IndexedFile],
+        prior: Option<&Self>,
+    ) -> Arc<crate::analyzer::module::typescript::ResolutionModes> {
+        let typescript_resolution =
+            crate::analyzer::module::typescript::ResolutionModes::publication(
+                input,
+                prior
+                    .filter(|prior| {
+                        prior.captured_sources.owner.as_ref() == Some(input.namespace())
+                    })
+                    .map(|prior| &prior.typescript_resolution),
+            );
+        crate::analyzer::module::typescript::ResolutionModes::with_program_files(
+            typescript_resolution,
+            input,
+            input.tree().map_or(documents, |tree| tree.documents),
+            prior.map(|prior| &prior.typescript_resolution),
+        )
     }
 }
 

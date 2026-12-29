@@ -222,18 +222,31 @@ fn a_missing_manifest_uses_node_default_and_manifest_edits_reach_readers() {
 
 #[test]
 fn a_type_in_a_comment_follows_the_format_of_the_file_it_names() {
-    let comment = "/** @param {import('./esm.js').K} k @param {import('./plain.js').P} p */\n\
-        function run(k, p) { k.go(); p.go(); }\n";
-    let commonjs = format!("{comment}module.exports = {{ run }};");
-    let module = format!("{comment}export {{ run }};");
-    let sources = [
-        ("main.js", commonjs.as_str()),
-        ("legacy.cjs", commonjs.as_str()),
-        ("module.js", module.as_str()),
-        ("esm.js", "export class K { go() {} }"),
-        ("plain.js", "class P { go() {} }\nexports.P = P;"),
-    ];
-    for metadata in [vec![], vec![("package.json", "{}")]] {
+    let paths = (
+        "jsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./*"]}}}"#,
+    );
+    let manifest = ("package.json", "{}");
+    for (folder, metadata) in [
+        (".", vec![]),
+        (".", vec![manifest]),
+        ("@", vec![paths]),
+        ("@", vec![paths, manifest]),
+    ] {
+        let comment = format!(
+            "/** @param {{import('{folder}/esm.js').K}} k
+              * @param {{import('{folder}/plain.js').P}} p */
+            function run(k, p) {{ k.go(); p.go(); }}\n"
+        );
+        let commonjs = format!("{comment}module.exports = {{ run }};");
+        let module = format!("{comment}export {{ run }};");
+        let sources = [
+            ("main.js", commonjs.as_str()),
+            ("legacy.cjs", commonjs.as_str()),
+            ("module.js", module.as_str()),
+            ("esm.js", "export class K { go() {} }"),
+            ("plain.js", "class P { go() {} }\nexports.P = P;"),
+        ];
         let result = resolution("javascript", &sources, &metadata);
         for path in ["main.js", "legacy.cjs", "module.js"] {
             let mut found = calls(&result, path).map(target).collect::<Vec<_>>();

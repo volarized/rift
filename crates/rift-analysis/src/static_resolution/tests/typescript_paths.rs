@@ -200,6 +200,27 @@ fn custom_conditions_select_exports_and_private_imports_in_manifest_order() {
 }
 
 #[test]
+fn jsconfig_paths_select_javascript_modules() {
+    let result = resolution(
+        "javascript",
+        &[
+            (
+                "main.js",
+                "import { part } from 'tool'; export function run() { part(); }",
+            ),
+            ("part.js", "export function part() {}"),
+        ],
+        &[(
+            "jsconfig.json",
+            r#"{"compilerOptions":{"paths":{"tool":["part.js"]}}}"#,
+        )],
+    );
+    let found = calls(&result, "main.js").map(target).collect::<Vec<_>>();
+    assert_eq!(found.len(), 1);
+    assert!(found[0].ends_with("/part#part"));
+}
+
+#[test]
 fn a_matched_key_never_falls_through_to_base_url() {
     for key in ["app/x", "app/*"] {
         let config = format!(
@@ -333,6 +354,43 @@ fn an_extension_from_the_specifier_still_prefers_typescript() {
 }
 
 #[test]
+fn a_jsconfig_selects_javascript_below_a_typescript_root() {
+    let result = resolution(
+        "javascript",
+        &[
+            (
+                "web/main.js",
+                "import { part } from 'tool'; export function run() { part(); }",
+            ),
+            ("web/part.js", "export function part() {}"),
+            ("wrong.js", "export function part() {}"),
+        ],
+        &[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"paths":{"tool":["wrong.js"]}}}"#,
+            ),
+            (
+                "web/jsconfig.json",
+                r#"{"compilerOptions":{"paths":{"tool":["part.js"]}}}"#,
+            ),
+        ],
+    );
+    let found = calls(&result, "web/main.js").collect::<Vec<_>>();
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0]
+            .target_binding
+            .as_ref()
+            .expect("binding")
+            .unit()
+            .key()
+            .as_str(),
+        "web/part.js"
+    );
+}
+
+#[test]
 fn a_base_url_outside_the_project_does_not_rebase_paths() {
     let result = resolution(
         "typescript",
@@ -349,6 +407,31 @@ fn a_base_url_outside_the_project_does_not_rebase_paths() {
         )],
     );
     assert_eq!(calls(&result, "main.ts").count(), 0);
+}
+
+#[test]
+fn a_javascript_configuration_respects_explicit_allow_js() {
+    for (name, allow_js, expected) in [("jsconfig.json", false, 0), ("tsconfig.json", true, 1)] {
+        let config = format!(
+            r#"{{"compilerOptions":{{"allowJs":{allow_js},"paths":{{"tool":["part.js"]}}}}}}"#
+        );
+        let result = resolution(
+            "javascript",
+            &[
+                (
+                    "main.js",
+                    "import { part } from 'tool'; export function run() { part(); }",
+                ),
+                ("part.js", "export function part() {}"),
+            ],
+            &[(name, &config)],
+        );
+        assert_eq!(
+            calls(&result, "main.js").count(),
+            expected,
+            "{name}: {allow_js}"
+        );
+    }
 }
 
 #[test]
@@ -426,4 +509,31 @@ fn node10_tries_typed_mapping_targets_before_javascript() {
             "{mode}: {found:?}"
         );
     }
+}
+
+#[test]
+fn configuration_witness_bytes_are_counted_for_eleven_thousand_files() {
+    use crate::analyzer::module::typescript::ResolutionModes;
+    use crate::static_resolution::replay::packages::PackageQuestion;
+    let path = rift_core::ProjectPath::new("tsconfig.json").expect("configuration path");
+    let config = r#"{"compilerOptions":{"paths":{"tool":["part"]}}}"#;
+    let modes =
+        ResolutionModes::captured(std::iter::once(crate::PackageSource::new(&path, config)));
+    let mut bytes = 0;
+    for number in 0..11_000 {
+        let from = format!("src/file{number:05}.ts");
+        let owner = serde_json::to_value(modes.file_options(&from)).expect("owner answer");
+        assert_eq!(serde_json::to_vec(&owner).expect("owner bytes").len(), 74);
+        let witnesses = vec![
+            (PackageQuestion::Configuration(from.as_str().into()), owner),
+            (
+                PackageQuestion::Mapped(from.as_str().into(), "tool".into()),
+                serde_json::json!("part.ts"),
+            ),
+        ];
+        let encoded = serde_json::to_vec(&witnesses).expect("question bytes");
+        assert_eq!(encoded.len(), 166);
+        bytes += encoded.len();
+    }
+    assert_eq!(bytes, 1_826_000);
 }

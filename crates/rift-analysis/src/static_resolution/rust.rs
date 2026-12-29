@@ -20,7 +20,7 @@ mod receiver_owners;
 mod receivers;
 mod references;
 mod returns;
-mod sorted_map;
+pub(super) mod sorted_map;
 mod stated_rows;
 mod value_reads;
 

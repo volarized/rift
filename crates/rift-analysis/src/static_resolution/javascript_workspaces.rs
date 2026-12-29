@@ -10,17 +10,14 @@ use super::Work;
 use super::external::is_node_module;
 use crate::ModulePlacementInput;
 use crate::analyzer::module::typescript::{
-    ConfiguredConditions, Manifest, ModuleReader, ModuleType, PACKAGE_MANIFEST, PackageFileField,
-    PackageFileFields, PackageRoutes, folder_path,
+    ConfiguredConditions, Manifest, ModuleReader, ModuleType, NPM_LOCK, PACKAGE_MANIFEST,
+    PackageFileField, PackageFileFields, PackageRoutes, folder_path,
 };
 
 mod ranges;
 
 /// The manifest field that gives a specifier another path for some compiler versions.
 const TYPES_VERSIONS: &str = "typesVersions";
-
-/// The lock file only npm writes.
-const NPM_LOCK: &str = "package-lock.json";
 
 /// What one manifest states of its package.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
