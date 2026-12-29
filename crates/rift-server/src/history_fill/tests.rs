@@ -675,6 +675,52 @@ fn an_analysis_asked_to_stop_answers_nothing() -> TestResult {
 }
 
 #[test]
+fn a_waiting_commit_analysis_ends_at_its_deadline() -> TestResult {
+    let directory = three_commits()?;
+    let first = analysis(directory.path(), &everything())?;
+    let plan = first.plan(&HashMap::new())?;
+    let pending = &plan.pending()[1];
+    let turn = loop {
+        if let Ok(turn) = super::ANALYSIS_TURN.try_acquire() {
+            break turn;
+        }
+        std::thread::yield_now();
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+    let entered = std::cell::Cell::new(false);
+    let result =
+        first.analyze_after_wait(pending, &|| std::time::Instant::now() >= deadline, || {
+            entered.set(true);
+        })?;
+    assert!(!entered.get(), "a waiting commit never starts analysis");
+    assert!(result.is_none());
+    drop(turn);
+
+    // Cancel after admission, while reading the compared files. Another project can analyze
+    // its next commit immediately afterward.
+    let calls = std::cell::Cell::new(0);
+    assert!(
+        first
+            .analyze(pending, &|| {
+                calls.set(calls.get() + 1);
+                calls.get() == 2
+            })?
+            .is_none()
+    );
+    let second_project = three_commits()?;
+    let second = analysis(second_project.path(), &everything())?;
+    let plan = second.plan(&HashMap::new())?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    assert!(
+        second
+            .analyze(&plan.pending()[1], &|| std::time::Instant::now()
+                >= deadline)?
+            .is_some()
+    );
+    Ok(())
+}
+
+#[test]
 fn an_analysis_asks_before_each_file_whether_it_stops() -> TestResult {
     let directory = three_commits()?;
     let analysis = analysis(directory.path(), &everything())?;

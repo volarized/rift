@@ -1291,7 +1291,7 @@ impl HistoryTask {
             if let Some(gate) = gate {
                 gate();
             }
-            let started = Instant::now();
+            let started = std::cell::Cell::new(Instant::now());
             let remaining = std::cell::Cell::new(left);
             let paused = std::cell::Cell::new(Duration::ZERO);
             // The analysis asks before each file, and at each path it looks for in the tree,
@@ -1308,14 +1308,19 @@ impl HistoryTask {
                 parent: &parent,
                 component = "history",
                 operation = "history.analyze",
-                { analysis.analyze(&commit, &stopped) }
+                {
+                    analysis.analyze_after_wait(&commit, &stopped, || {
+                        started.set(Instant::now());
+                        paused.set(Duration::ZERO);
+                    })
+                }
             );
             let tried = match analyzed {
                 Ok(Some(analyzed)) => Ok(TriedCommit::Analyzed(Box::new(analyzed))),
                 Ok(None) => Ok(TriedCommit::Ended),
                 Err(error) => TriedCommit::failed(&analysis, &commit, Some(&error)),
             };
-            (tried, started.elapsed().saturating_sub(paused.get()))
+            (tried, started.get().elapsed().saturating_sub(paused.get()))
         })
         .await;
         let (tried, spent) = if let Ok((tried, spent)) = tried {

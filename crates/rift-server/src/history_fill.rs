@@ -21,6 +21,9 @@ use crate::read::RiftError;
 /// release selection strips ends before the first of them.
 const WILDCARD_OPENERS: [char; 4] = ['*', '?', '[', '{'];
 
+/// Every project and profile in this process shares one commit analysis.
+static ANALYSIS_TURN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
 /// One commit a fill still owes the store: the commit, the commit it is
 /// compared with, whether history past it is out of the store's reach, and why its last
 /// analysis failed, when a fill tries it again.
@@ -465,6 +468,33 @@ impl HistoryAnalysis {
         pending: &PendingCommit,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<AnalyzedCommit>, RiftError> {
+        self.analyze_after_wait(pending, cancelled, || {})
+    }
+
+    /// Analyzes one commit, calling `started` once the process can start its analysis.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] when the repository cannot be read.
+    pub fn analyze_after_wait(
+        &self,
+        pending: &PendingCommit,
+        cancelled: &dyn Fn() -> bool,
+        started: impl FnOnce(),
+    ) -> Result<Option<AnalyzedCommit>, RiftError> {
+        let _turn = loop {
+            if let Ok(turn) = ANALYSIS_TURN.try_acquire() {
+                break turn;
+            }
+            if cancelled() {
+                return Ok(None);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        started();
+        if cancelled() {
+            return Ok(None);
+        }
         let repository = self.repository()?;
         let mut record = commit_record(&repository, pending)?;
         let compared_with_nothing = pending.base.is_none() && pending.boundary;
@@ -473,9 +503,6 @@ impl HistoryAnalysis {
                 record,
                 parsed_bytes: 0,
             }));
-        }
-        if cancelled() {
-            return Ok(None);
         }
         let changed = self.changed_blobs(&repository, pending)?;
         let compared = crate::change::committed_changes(
@@ -488,7 +515,10 @@ impl HistoryAnalysis {
         );
         let (contributions, complete, parsed_bytes) = match compared {
             Ok(compared) => compared,
-            Err(error) if error.slug() == errors::index::workspace_cancelled::SLUG => {
+            Err(error)
+                if error.slug() == errors::index::workspace_cancelled::SLUG
+                    || error.slug() == errors::server::read_cancelled::SLUG =>
+            {
                 return Ok(None);
             }
             Err(error) => return Err(error),

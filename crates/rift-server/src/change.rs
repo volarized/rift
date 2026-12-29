@@ -1648,12 +1648,15 @@ pub(crate) fn committed_changes(
     };
     let after_selection = side(after)?;
     let before_selection = before.map(side).transpose()?;
-    let mut after_side =
-        after_selection.read_with(limits, &paths, false, None, cache, cancelled)?;
-    let mut before_side = before_selection
-        .as_ref()
-        .map(|side| side.read_with(limits, &paths, false, None, cache, cancelled))
-        .transpose()?;
+    let read_sides = |paths: &std::collections::BTreeSet<String>| {
+        let after = after_selection.read_with(limits, paths, false, None, cache, cancelled)?;
+        let before = before_selection
+            .as_ref()
+            .map(|side| side.read_with(limits, paths, false, None, cache, cancelled))
+            .transpose()?;
+        Ok::<_, RiftError>((before, after))
+    };
+    let (before_side, after_side) = read_sides(&paths)?;
     let mut expanded = paths.clone();
     expanded.extend(
         after_side
@@ -1662,17 +1665,13 @@ pub(crate) fn committed_changes(
             .chain(before_side.iter().flat_map(|side| side.paths.iter()))
             .cloned(),
     );
-    if expanded != paths {
-        after_side = after_selection.read_with(limits, &expanded, false, None, cache, cancelled)?;
-        before_side = before_selection
-            .as_ref()
-            .map(|side| side.read_with(limits, &expanded, false, None, cache, cancelled))
-            .transpose()?;
-    }
-    if cancelled() {
-        return errors::index::workspace_cancelled().fail();
-    }
-    let compared = compare_sides(before_side.as_ref(), &after_side, &|| false)?;
+    let (before_side, after_side) = if expanded == paths {
+        (before_side, after_side)
+    } else {
+        drop((before_side, after_side));
+        read_sides(&expanded)?
+    };
+    let compared = compare_sides(before_side.as_ref(), &after_side, cancelled)?;
     let complete = compared.settle(None);
     let bytes = after_side
         .index
