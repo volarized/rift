@@ -513,22 +513,30 @@ impl OccurrenceFlowEvidence<'_> {
         claims: &mut VisitClaims,
     ) -> Result<(), SymbolUnavailableReason> {
         claims.complete &= self.index.static_call_evidence_complete_within(coordinate);
-        let unit = self.unit_records(family, &coordinate.0)?;
-        claims.complete &= !unit.gaps.contains(&position);
-        for record in &unit.records {
-            let owned = record
-                .owner
-                .as_ref()
-                .is_some_and(|owner| owner.candidate == visit.candidate && &owner.source == source);
-            if owned {
-                claims.records.push(record.clone());
+        // A module can own uses in a file other than the one declaring it.
+        let member = self.members[family].members().contributions()[position].member();
+        let mut units = self.index.units_of_uses(&|directory, units| {
+            units.extend(directory.owned_by(&visit.candidate.owner).cloned());
+            units.extend(directory.supplied_by(member).cloned());
+        });
+        units.insert(coordinate.0.clone());
+        for unit in units {
+            let unit = self.unit_records(family, &unit)?;
+            claims.complete &= !unit.gaps.contains(&position);
+            for record in &unit.records {
+                let owned = record.owner.as_ref().is_some_and(|owner| {
+                    owner.candidate == visit.candidate && &owner.source == source
+                });
+                if owned {
+                    claims.records.push(record.clone());
+                }
+                let scope = record.target.scope.as_ref().filter(|scope| {
+                    record.target.candidate == visit.candidate
+                        && record.target.source.as_ref() == Some(source)
+                        && !claims.scopes.contains(scope)
+                });
+                claims.scopes.extend(scope.cloned());
             }
-            let scope = record.target.scope.as_ref().filter(|scope| {
-                record.target.candidate == visit.candidate
-                    && record.target.source.as_ref() == Some(source)
-                    && !claims.scopes.contains(scope)
-            });
-            claims.scopes.extend(scope.cloned());
         }
         Ok(())
     }

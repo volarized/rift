@@ -279,6 +279,10 @@ async fn every_call_has_its_place() -> TestResult {
     let directory = tempfile::tempdir()?;
     crate::server::hermetic_workspace(directory.path(), "[global]\nenabled = false\n")?;
     std::fs::write(
+        directory.path().join("Cargo.toml"),
+        "[package]\nname='fixture'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+    )?;
+    std::fs::write(
         directory.path().join("lib.rs"),
         "pub fn run() { std::mem::drop(near()); }\nfn near() {}\n",
     )?;
