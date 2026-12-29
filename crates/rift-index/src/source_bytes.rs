@@ -581,11 +581,10 @@ mod policy_tests {
                 assert!(!many.visible(&root.join("other/file.rs")));
             }
         }
-        std::fs::write(root.join("other/.gitignore"), [0xff])?;
-        assert!(
-            WorkspaceSourcePolicy::build(root, limits, &SourceVisibility::default(), &text)
-                .is_err()
-        );
+        std::fs::write(root.join("other/.gitignore"), b"\xff\nhidden.rs\n")?;
+        let full = WorkspaceSourcePolicy::build(root, limits, &SourceVisibility::default(), &text)?;
+        assert!(full.visible(&root.join("other/file.rs")));
+        assert!(!full.visible(&root.join("other/hidden.rs")));
         let selected = WorkspaceSourcePolicy::for_source(
             root,
             limits,
@@ -596,7 +595,13 @@ mod policy_tests {
         assert_eq!(selected.source_bytes("src/kept.txt")?.0, b"bytes");
         let mut many =
             WorkspaceSourcePolicy::for_sources(root, limits, &SourceVisibility::default(), &text)?;
-        for path in ["other/file.rs", "../escape", ".git/config"] {
+        many.select_source("src/kept.txt")?;
+        // The earlier selection must not have read or cached the other folder's rules.
+        std::fs::write(root.join("other/.gitignore"), b"\xff\nfile.rs\n")?;
+        many.select_source("other/file.rs")?;
+        assert!(!many.visible(&root.join("other/file.rs")));
+        assert!(many.source_bytes("src/kept.txt").is_err());
+        for path in ["../escape", ".git/config"] {
             assert!(many.select_source(path).is_err(), "{path}");
             assert!(many.source_bytes("src/kept.txt").is_err(), "{path}");
         }

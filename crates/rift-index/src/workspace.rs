@@ -8579,7 +8579,8 @@ impl GitignoreChain {
         limits: WorkspaceIndexLimits,
     ) -> Result<(), RiftError> {
         let (layer, bytes) =
-            project_rules(&self.root, (path, directory), limits, self.ignore_case)?;
+            project_rules(&self.root, (path, directory), limits, self.ignore_case)?
+                .finish(path, directory);
         self.inputs.insert(path.to_path_buf(), bytes);
         self.layers
             .entry(directory.to_path_buf())
@@ -8640,7 +8641,10 @@ impl GitignoreChain {
                 }
                 let folder = served_path(root, entry.path());
                 observations.ignore_directory(&folder);
-                let files: Vec<_> = ignore_files(&folder).collect();
+                // The repository exclusion file was read and counted above.
+                let files: Vec<_> = ignore_files(&folder)
+                    .filter(|path| !inputs.contains_key(path))
+                    .collect();
                 Ok((!files.is_empty()).then_some(files))
             },
             |folder, files| {
@@ -8655,7 +8659,8 @@ impl GitignoreChain {
         )?;
         for (folder, compiled) in folders {
             check_cancelled(cancelled)?;
-            for (path, (layer, file_key)) in compiled {
+            for (path, rules) in compiled {
+                let (layer, file_key) = rules.finish(&path, &folder);
                 if inputs.insert(path, file_key).is_none() {
                     layers.entry(folder.clone()).or_default().push(layer);
                 }
@@ -15594,21 +15599,30 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_unreadable_gitignore_is_a_filesystem_refusal() {
+    fn an_unreadable_gitignore_leaves_its_files_visible() {
         use std::os::unix::fs::PermissionsExt as _;
         let directory = fixture();
         let ignore = directory.path().join(".gitignore");
-        fs::write(&ignore, "target\n").expect("ignore fixture");
+        fs::write(&ignore, "hidden\n").expect("ignore fixture");
         fs::set_permissions(&ignore, fs::Permissions::from_mode(0o000)).expect("revoke read");
-        let error = WorkspaceSourcePolicy::build(
+        let policy = WorkspaceSourcePolicy::build(
             directory.path(),
             WorkspaceIndexLimits::default(),
             &SourceVisibility::default(),
             &rift_core::TextFileInclusion::default(),
         )
-        .expect_err("unreadable ignore file must be refused");
+        .expect("an unreadable ignore file supplies no rules");
         fs::set_permissions(&ignore, fs::Permissions::from_mode(0o644)).expect("restore read");
-        assert_eq!(error.slug(), errors::index::workspace_filesystem::SLUG);
+        let hidden = directory.path().join("hidden");
+        assert!(policy.visible(&hidden));
+        let readable = WorkspaceSourcePolicy::build(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+        )
+        .expect("readable ignore file");
+        assert!(!readable.visible(&hidden));
     }
 
     #[test]

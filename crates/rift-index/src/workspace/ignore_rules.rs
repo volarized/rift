@@ -55,6 +55,23 @@ fn repository_exclude(folder: &Path) -> Option<PathBuf> {
     Some(repository.exclude_path())
 }
 
+/// The rules read on a worker and any refusal the calling thread must report.
+pub(super) struct ProjectRules {
+    layer: Gitignore,
+    bytes: Arc<[u8]>,
+    left_out: Option<RiftError>,
+}
+
+impl ProjectRules {
+    /// Reports an excluded folder to the log of the discovery that requested it.
+    pub(super) fn finish(self, path: &Path, directory: &Path) -> (Gitignore, Arc<[u8]>) {
+        if let Some(reason) = self.left_out {
+            log_folder_left_out(path, directory, &reason);
+        }
+        (self.layer, self.bytes)
+    }
+}
+
 /// As [`compiled_gitignore`], for one ignore file of the project at `root`.
 ///
 /// Rift can't tell what a file past the limit ignores. Below the root such a file therefore
@@ -64,17 +81,25 @@ pub(super) fn project_rules(
     (path, directory): (&Path, &Path),
     limits: WorkspaceIndexLimits,
     ignore_case: bool,
-) -> Result<(Gitignore, Arc<[u8]>), RiftError> {
+) -> Result<ProjectRules, RiftError> {
     let is_nested = directory != root && directory.starts_with(root);
     match compiled_gitignore(path, directory, limits, ignore_case) {
         Err(error)
             if is_nested
                 && error.slug() == errors::index::workspace_ignore_file_too_large::SLUG =>
         {
-            log_folder_left_out(path, directory, &error);
-            closed_folder(directory)
+            let (layer, bytes) = closed_folder(directory)?;
+            Ok(ProjectRules {
+                layer,
+                bytes,
+                left_out: Some(error),
+            })
         }
-        compiled => compiled,
+        compiled => compiled.map(|(layer, bytes)| ProjectRules {
+            layer,
+            bytes,
+            left_out: None,
+        }),
     }
 }
 
