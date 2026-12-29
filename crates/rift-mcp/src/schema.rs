@@ -707,7 +707,7 @@ mod tests {
             while let Some(syntax_element) = pending.pop() {
                 match syntax_element {
                     serde_json::Value::Object(object) => {
-                        // The `edges` answer serves the standard library targets without a source.
+                        // The `edges` answer serves the library targets without a source.
                         let served = object.get("warnings").is_some_and(|warnings| {
                             warnings["items"]["$ref"]
                                 .as_str()

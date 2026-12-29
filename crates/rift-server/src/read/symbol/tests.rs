@@ -804,6 +804,56 @@ fn a_standard_library_address_answers_its_library_not_an_empty_result() -> TestR
     Ok(())
 }
 
+// The edges of a library symbol are its uses in the project. Without a use the address names
+// its library, and a misspelled address of the project the closest symbols.
+#[test]
+fn a_library_address_answers_the_edges_that_reach_it_from_the_project() -> TestResult {
+    use rift_protocol::mcp_edges::EdgesInclude;
+    use rift_protocol::read::TraversalDirection::{In, Out};
+
+    let directory = tempfile::tempdir()?;
+    rust_package(
+        directory.path(),
+        "pub mod config;\n\npub fn load_config() -> std::io::Result<String> { std::fs::read_to_string(\"a\") }\n",
+    )?;
+    let service = build(directory.path())?;
+    let read = |address: &str, direction| -> TestResult<SymbolEdgesResult> {
+        let request: SymbolCandidatesParams =
+            serde_json::from_value(serde_json::json!({ "fqdn": address }))?;
+        let context = service.local_context()?;
+        let claims = rift_index::ProviderClaims::default();
+        let (directions, include) = ([direction], EdgesInclude::default());
+        let own = service.edge_publication(&request, &directions, &context, &claims, &|| false)?;
+        let uses = service.undeclared_publication(&request, &[], &context, &claims, &|| false)?;
+        let read = uses.unwrap_or(own);
+        Ok(service.every_published_edge(&read, &request, &directions, include, &context)?)
+    };
+    let used = "rift://symbol/rust/std/fs#read_to_string";
+    let incoming = read(used, In)?;
+    let [library] = incoming.candidates.as_slice() else {
+        return Err(format!("one list of uses: {incoming:?}").into());
+    };
+    assert!(library.sources.is_empty(), "{library:?}");
+    let callers = library.edges.iter().map(|edge| {
+        let from = edge.from_symbol.as_ref().map(SymbolAddress::as_str);
+        (edge.kind.0.as_str(), from, edge.to.as_str())
+    });
+    let caller = Some("rift://symbol/rust/beacon#load_config");
+    assert_eq!(callers.collect::<Vec<_>>(), [("calls", caller, used)]);
+    let outgoing = read(used, Out)?;
+    assert_eq!(outgoing.candidates.len(), 1, "{outgoing:?}");
+    assert!(outgoing.candidates[0].edges.is_empty(), "{outgoing:?}");
+    for direction in [In, Out] {
+        let unused = read("rift://symbol/rust/std/fs#write", direction)?;
+        assert_eq!(unused.pagination.total, 0, "{unused:?}");
+        assert!(unused.library.is_some(), "{unused:?}");
+        let missing = read("rift://symbol/rust/beacon#load_confg", direction)?;
+        assert!(missing.library.is_none(), "{missing:?}");
+        assert!(!missing.closest.is_empty(), "{missing:?}");
+    }
+    Ok(())
+}
+
 // A project that only uses a standard library symbol holds its uses: the caller is a use
 // that `symbols` merges into the edges of the library source it reads from the global index.
 #[test]
@@ -2210,6 +2260,7 @@ fn walk_between(
             .collect(),
         source: None,
         external: std::collections::BTreeSet::new(),
+        by_name: false,
     };
     let limits = FlowWalkLimits {
         flows_max: 4,
@@ -2398,6 +2449,61 @@ fn a_flow_ends_at_the_source_of_a_module_without_declarations() -> TestResult {
         note.len()
     );
     assert_eq!(flows(&source)?, by_address);
+    Ok(())
+}
+
+/// Nothing tells the declaration of a library symbol here, so the call that names it is the
+/// last step. A library symbol without a use has no flow, and a name that a module of the
+/// project lacks is a missing symbol.
+#[test]
+fn a_flow_ends_at_the_library_symbol_a_call_names() -> TestResult {
+    use rift_protocol::mcp_flows::FlowsToolResult;
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("app.py"),
+        "import json\nfrom local import gone\n\n\n\
+         def load(text):\n    gone()\n    return json.dumps(text)\n\n\n\
+         def main(text):\n    return load(text)\n",
+    )?;
+    std::fs::write(directory.path().join("local.py"), "def here():\n    pass\n")?;
+    let service = build(directory.path())?;
+    let context = service.local_context()?;
+    let claims = rift_index::ProviderClaims::default();
+    let flows = |to: &str| -> TestResult<Result<FlowsToolResult, RiftError>> {
+        let request = serde_json::from_value(serde_json::json!({
+            "from": "rift://symbol/python/app#main",
+            "to": to,
+        }))?;
+        Ok(service.flows_in_context(&request, &context, &claims, |record| record, None))
+    };
+    let dumps = "rift://symbol/python/json#dumps";
+    let FlowsToolResult::Flows { flows: found, .. } = flows(dumps)?? else {
+        return Err("a call names the symbol".into());
+    };
+    let called = found.iter().find(|flow| {
+        let mut kinds = flow.steps.iter().filter_map(|step| step.kind.as_ref());
+        kinds.all(|kind| kind.0 == "calls")
+    });
+    let steps = &called.ok_or("a flow of calls")?.steps;
+    assert_eq!(
+        steps
+            .iter()
+            .map(|step| step.symbol.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "rift://symbol/python/app#main",
+            "rift://symbol/python/app#load",
+            dumps,
+        ]
+    );
+    let last = steps.last().ok_or("the last step")?;
+    assert!(last.path.is_none() && last.release.is_none(), "{last:?}");
+    let FlowsToolResult::Flows { flows: unused, .. } = flows("rift://symbol/python/json#loads")??
+    else {
+        return Err("a library symbol without a use".into());
+    };
+    assert!(unused.is_empty(), "{unused:#?}");
+    assert!(flows("rift://symbol/python/local#gone")?.is_err());
     Ok(())
 }
 

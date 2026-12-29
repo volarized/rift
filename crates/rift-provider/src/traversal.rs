@@ -8,7 +8,8 @@
 //! claim that enters it, so the visit around it does not own the uses inside it. Resolved
 //! claims establish every relation; syntax establishes structural relations only; heuristic
 //! observations establish none. A physical occurrence whose claims compete stops its branch and
-//! keeps every claim, so ambiguity never reads as reachability.
+//! keeps every claim, so ambiguity never reads as reachability. An end outside the project can
+//! also be reached by name: the last hop is then a use whose claims all name it by syntax.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Instant;
@@ -145,8 +146,11 @@ pub struct FlowEnd {
     /// Exact contribution or callable scope the end selects.
     pub source: Option<SourceAddress>,
     /// Addresses outside the project the end selects. A visit accepted there carries the
-    /// release it was accepted at.
+    /// release it was accepted at, unless `by_name` holds.
     pub external: BTreeSet<SymbolAddress>,
+    /// Whether a use that names an address of `external` by syntax alone reaches the end, as
+    /// the use of a library symbol does whose declaration nothing supplied.
+    pub by_name: bool,
 }
 
 impl FlowEnd {
@@ -159,7 +163,12 @@ impl FlowEnd {
                 || (visit.scope.is_none() && visit.source.as_ref() == Some(source))
         });
         let external = visit.revision.is_some() && self.external.contains(&visit.symbol);
-        (candidate && source) || external
+        (candidate && source) || external || self.accepts_name(visit)
+    }
+
+    /// Whether `target` is an address of this end that a use can reach by its name.
+    fn accepts_name(&self, target: &OccurrenceTarget) -> bool {
+        self.by_name && target.source.is_none() && self.external.contains(&target.symbol)
     }
 }
 
@@ -250,6 +259,8 @@ struct Node {
 /// The visits reached from the starts, each with its hops.
 #[derive(Default)]
 struct Reach {
+    /// Where the walk ends. A reach without an end accepts no visit.
+    end: FlowEnd,
     nodes: Vec<Node>,
     index: BTreeMap<VisitKey, usize>,
     stopped: Vec<StoppedOccurrence>,
@@ -280,7 +291,8 @@ impl Reach {
         filter: &FlowFilter,
     ) -> Result<(), SymbolUnavailableReason> {
         let visit = self.nodes[index].visit.clone();
-        if visit.revision.is_some() && filter.direction == TraversalDirection::Out {
+        let outside = visit.revision.is_some() || self.end.accepts_name(&visit);
+        if outside && filter.direction == TraversalDirection::Out {
             // A target accepted outside the project is the last hop: the walk does not enter it.
             return Ok(());
         }
@@ -339,6 +351,7 @@ pub fn walk(
     ends_at: Option<Instant>,
 ) -> Result<FlowWalk, SymbolUnavailableReason> {
     let (mut reach, mut origins) = Reach::from_starts(starts);
+    reach.end = end.clone();
     let mut queue = origins.iter().copied().collect::<VecDeque<_>>();
     let mut read = BTreeSet::new();
     while let Some(index) = queue.pop_front() {
@@ -548,10 +561,30 @@ fn hops(
                     });
                 }
             }
+            Err(StopCause::NoEstablishedTarget) if names_end(&claims, &reach.end) => {
+                for claim in claims {
+                    hops.push(Hop {
+                        kind: claim.kind.clone(),
+                        to: reach.node(claim.target.clone()),
+                        claims: vec![claim],
+                    });
+                }
+            }
             Err(_) => reach.stop(visit, claims),
         }
     }
     sorted(hops)
+}
+
+/// Whether every one of `claims`, those of one physical occurrence, names by syntax the same
+/// address outside the project, and `end` accepts it by its name.
+fn names_end(claims: &[StoredOccurrence], end: &FlowEnd) -> bool {
+    let named = claims.first().map(|claim| &claim.target.symbol);
+    claims.iter().all(|claim| {
+        claim.derivation == EdgeDerivation::Syntax
+            && named == Some(&claim.target.symbol)
+            && end.accepts_name(&claim.target)
+    })
 }
 
 /// Incoming hops to `visit`: from the owner of each physical occurrence whose established

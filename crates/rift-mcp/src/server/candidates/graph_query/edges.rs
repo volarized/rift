@@ -33,6 +33,7 @@ use remote::RemotePage;
 mod claims;
 mod flows;
 mod inventory;
+pub(in crate::server::candidates) mod joined;
 pub(in crate::server::candidates) mod targets;
 pub(super) use flows::{AcquiredFlows, FlowAcquisition};
 pub(crate) use inventory::EngineInventoryCache;
@@ -932,7 +933,13 @@ impl RiftMcp {
                 &mut walk.acquired.publication,
                 walk.deadline.graph_walk_end(resolved.capture_elapsed),
             )
-            .await;
+            .await
+            .joined_with(
+                &joined::EngineTargets::of_edges(&walk.acquired.edge_facts),
+                walk.acquired.records.iter().map(|(record, _)| record),
+                &owners,
+                reads.dependency_context(),
+            );
         walk.acquired.warn_of_standard_deadline();
         Ok(Ok(walk.acquired))
     }
@@ -959,6 +966,8 @@ struct AdjacencyWalk<'request> {
     use_installed: Option<bool>,
     /// A request of this walk to the global index failed, so the walk asks it nothing more.
     index_failed: bool,
+    /// How long this walk waits for the global index.
+    index_wait: targets::IndexWait,
     /// Whether an outgoing step the global index does not offer is left out of the answer.
     leaves_out_unoffered: bool,
     /// Package analyses this walk's installed targets were placed in, one per source set.
@@ -988,6 +997,7 @@ impl<'request> AdjacencyWalk<'request> {
             local_reverse: None,
             use_installed: None,
             index_failed: false,
+            index_wait: targets::IndexWait::of_running_answer(),
             leaves_out_unoffered: false,
             installed_analyses: InstalledAnalyses::default(),
         }

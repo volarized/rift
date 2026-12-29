@@ -303,6 +303,10 @@ pub struct SymbolEdgesResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = crate::symbol_read::SYMBOL_CLOSEST_MAX))]
     pub closest: Vec<SymbolAddress>,
+    /// The standard library of an address without a candidate, when Rift does not read that
+    /// library; the `edges` tool serves it.
+    #[serde(skip)]
+    pub library: Option<crate::symbol_read::SymbolLibrary>,
 }
 
 impl SymbolEdgesResult {
@@ -326,6 +330,7 @@ impl SymbolEdgesResult {
             pagination,
             next_cursor,
             closest,
+            library: _,
         } = self;
         (closest.is_empty() || candidates.is_empty())
             && closest.len() <= crate::symbol_read::SYMBOL_CLOSEST_MAX

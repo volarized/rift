@@ -118,7 +118,13 @@ impl RiftMcp {
                     accepted = accepted.len(),
                     "standard library symbols"
                 );
-                self.remember_standard_answers(generation, &asked_release, &asked, &accepted, ttl);
+                self.global.remember_standard_answers(
+                    generation,
+                    &asked_release,
+                    &asked,
+                    &accepted,
+                    ttl,
+                );
                 for target in accepted {
                     let Some(found) = held
                         .value
@@ -262,7 +268,13 @@ impl RiftMcp {
                 let accepted = accepted_targets(held.value, &asked, &asked_release);
                 let ttl =
                     std::time::Duration::from_millis(configuration.failure_ttl.milliseconds());
-                self.remember_standard_answers(generation, &asked_release, &asked, &accepted, ttl);
+                self.global.remember_standard_answers(
+                    generation,
+                    &asked_release,
+                    &asked,
+                    &accepted,
+                    ttl,
+                );
                 accepted.into_iter().next()?
             }
         };

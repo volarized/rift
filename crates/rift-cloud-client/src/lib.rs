@@ -512,6 +512,10 @@ impl GlobalClient {
         if let Some(value) = self.fresh_capabilities().await {
             return Ok(value);
         }
+        // The request this one waited for may have failed: it answers every waiting caller.
+        if let Some(error) = self.recorded_failure().await {
+            return Err(error);
+        }
         let result = self.stats().await.map(|stats| stats.capabilities);
         self.observed(result).await
     }

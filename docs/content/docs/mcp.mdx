@@ -421,6 +421,10 @@ Each edge names its exact `kind`, the symbol at its other end, and the place whe
 occurs. Two calls at different ranges stay separate. `include: ["providers"]` adds the tools
 that found each edge.
 
+For a symbol of a library, `in` lists the uses in your project that Rift's own analysis finds,
+and `out` stays empty. A standard library symbol that the project doesn't use names its library,
+as in `symbols`.
+
 When a [language engine](/docs/developer/configuration#languages-and-lsp), such as
 rust-analyzer, is configured for the language, `edges` waits for it and adds the edges it finds.
 The call fails when the engine is not done within
@@ -437,6 +441,18 @@ With `[global]` off or unavailable, those rows keep their address and name no so
 answer adds the warning `global_access_disabled`, or the warning of the failed request:
 
 <ReadExample name="global-off-edges" />
+
+`edges` does not wait for a global index that answers slowly. The rows then name no source and
+the warning is `global_answer_pending`. Send the same request again to get the files and
+releases. The rows keep their order: in each kind the symbols with a file in the project come
+first, then library symbols by the address the project writes. A project that writes `std::mem::swap`
+and `core::mem::swap` gets a row for each. A use that both the index and a language engine found
+at the same place, with the same kind, is one row. Other uses can be two rows, also when they mean
+one symbol.
+
+One case waits up to `readiness_timeout`: only a language engine found the edge, it ends in a
+package, and the installed files of that package do not name the symbol. Without the global index
+that edge would be missing.
 
 Use [`search`](#tool-search) for walks over several edges.
 
@@ -459,8 +475,9 @@ to `rift://symbol/rust/std/fs#read_to_string`. The last step names the file and 
 
 <ReadExample name="stdlib-flow" />
 
-When the global index is off, does not answer or does not hold the symbol, no flow reaches the
-standard library: the answer is `no flow from … to …`.
+When the global index is off, does not answer or does not hold a library symbol, a flow still
+ends there if the step before names the symbol. That last step is a match by name, without a
+file, line or release.
 
 The answer repeats `from` and `to` and lists each flow of the page under `flows` with its
 `steps`, `from` first and `to` last. `total` counts the flows in all pages, `page` names
@@ -484,8 +501,8 @@ analysis established. A closure or generator body runs only through the call or 
 enters it.
 
 When analysis establishes several possible call targets, that branch stops. A walk that finds
-no path returns an empty flow list. Standard library targets continue through the global index
-when it holds the selected release.
+no path returns an empty flow list. In a flow of the project, a library symbol can only be the
+last step.
 
 Selectors that disagree fail with `invalid_request` naming the selector. An endpoint that does
 not exist fails with `resource_not_found` and lists the closest names, when any exist. A symbol

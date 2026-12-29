@@ -1,22 +1,28 @@
 //! The nearest edges of each source an answer of `symbols` shows.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolAddress};
-use rift_protocol::mcp_edges::{CandidateEdge, EdgesRequest, EdgesResult};
+use rift_protocol::mcp_edges::{CandidateEdge, EdgeEntry, EdgesRequest, EdgesResult};
 use rift_protocol::mcp_symbol::{
     EdgeGroup, SourceEdge, SourceEdges, SymbolInclude, SymbolSourceEntry, SymbolsParams,
     SymbolsRequest, SymbolsResult,
 };
+use rift_protocol::read::EdgeKind;
 use rift_protocol::symbol_read::{SYMBOL_FQDNS_MAX, SYMBOL_MAX_RESULTS, SymbolCandidatesParams};
 
 use super::super::{RiftMcp, ToolFailure};
 use super::edge_answer::PlacedFirst;
 use crate::blocking::completing_answer;
+use crate::global::unnamed::LibraryNames;
 use crate::output::Json;
 use crate::server::RequestDeadline;
+use crate::server::candidates::graph_query::edges::targets::{
+    ReleasePlace, StandardTargets, names_by_syntax,
+};
 
 /// The edges one direction shows; `edges` reads the rest.
 const EDGES_PER_DIRECTION: usize = 5;
@@ -54,7 +60,8 @@ impl RiftMcp {
         if !params.includes(SymbolInclude::Edges) || !request.context.is_local() {
             return Ok(());
         }
-        let edges = self.under_one_deadline(Box::pin(async {
+        let names = LibraryNames::brief();
+        let edges = Arc::clone(&names).shared_by(self.under_one_deadline(Box::pin(async {
             let deadline = self.request_deadline().await;
             let mut first = None::<BoxFuture<'_, Result<(), ToolFailure>>>;
             let mut others = Vec::<BoxFuture<'_, Result<(), ToolFailure>>>::new();
@@ -99,8 +106,10 @@ impl RiftMcp {
                 .buffer_unordered(at_a_time)
                 .try_collect::<()>()
                 .await
-        }));
-        completing_answer(edges).await
+        })));
+        let attached = completing_answer(edges).await;
+        names.log_pending("symbols");
+        attached
     }
 
     /// Reads the edges of `source`, a source of `symbol`, into it. A source for which analysis
@@ -153,9 +162,10 @@ impl RiftMcp {
         deadline: RequestDeadline,
     ) -> Result<Option<SourceEdges>, ToolFailure> {
         let mut incoming = BTreeMap::new();
-        let mut outgoing = BTreeMap::new();
+        let mut outgoing = OutgoingEdges::default();
         let mut cursor: Option<String> = None;
         let library = source.namespace() == SourceNamespace::Stdlib;
+        let mut held = None;
         let mut index_failure = None;
         loop {
             let edges: EdgesRequest = serde_json::from_value(serde_json::json!({
@@ -173,13 +183,13 @@ impl RiftMcp {
                         .error(),
                 )
             })?;
-            let read = self.edges_page(edges, source, deadline).await;
+            let read = self.edges_page(edges, source, deadline, &mut held).await;
             let Json(EdgesResult { symbols, .. }) = match read {
                 Ok(read) => read,
                 // The edges of the pages before the failure are no count of all edges.
                 Err(error) if library => {
                     incoming.clear();
-                    outgoing.clear();
+                    outgoing = OutgoingEdges::default();
                     index_failure = Some(error);
                     break;
                 }
@@ -196,15 +206,7 @@ impl RiftMcp {
                             incoming.entry(key).or_insert(None);
                         }
                         if leaves {
-                            let reached = edge
-                                .entries
-                                .iter()
-                                .filter_map(|entry| entry.target_source.clone())
-                                .find(|target| target.namespace() != SourceNamespace::Local);
-                            let held = outgoing.entry((edge.kind.0, edge.to)).or_insert(None);
-                            if held.is_none() {
-                                *held = reached;
-                            }
+                            outgoing.add((edge.kind.0, edge.to), &edge.kinds, &edge.entries);
                         }
                     }
                 }
@@ -241,9 +243,12 @@ impl RiftMcp {
             .await?
             .0;
         let outgoing = if answered {
-            let (group, _) = self
-                .edge_group(request, source, outgoing, library, deadline)
+            let (mut group, _) = self
+                .edge_group(request, source, outgoing.reached, library, deadline)
                 .await?;
+            if let Some(evidence) = &held {
+                name_declarations(&mut group.items, &outgoing.written, &evidence.standard);
+            }
             Some(group)
         } else {
             None
@@ -254,6 +259,7 @@ impl RiftMcp {
     /// Reads the edges of `source`: all at once for a source of the project, else the page
     /// `edges` names. The publication or the snapshot of the answer holds the files of the
     /// project, so their read does not end with `deadline`; one that asks the global index does.
+    /// `held` keeps what a read of the current tree answered from.
     ///
     /// # Errors
     ///
@@ -264,16 +270,17 @@ impl RiftMcp {
         edges: EdgesRequest,
         source: &SourceAddress,
         deadline: RequestDeadline,
+        held: &mut Option<super::EdgeEvidence>,
     ) -> Result<Json<EdgesResult>, ToolFailure> {
         let at_hand = super::reads_project_files(edges.revision.as_ref(), source);
         if !at_hand && deadline.is_spent() {
             return Err(crate::server::deadline_failure("symbols"));
         }
-        Box::pin(self.read_edges_cut(edges, &mut None, super::EdgeCut::Every)).await
+        Box::pin(self.read_edges_cut(edges, held, super::EdgeCut::Every)).await
     }
 
     /// The first edges of one direction in the order of `edges`: by kind, then edges whose
-    /// symbol has a file before those without, then address.
+    /// symbol has a file in the project before the others, then address.
     ///
     /// The lookups are bounded, not only the output: at most [`EDGES_EXAMINED_MAX`] edges are
     /// placed by a lookup, in batches of one list each. In the files of the project the edges
@@ -296,7 +303,7 @@ impl RiftMcp {
     ) -> Result<(EdgeGroup, usize), ToolFailure> {
         let total = u64::try_from(edges.len()).unwrap_or(u64::MAX);
         let edges: Vec<_> = edges.into_iter().collect();
-        let mut items = Vec::new();
+        let mut items = Vec::<(SourceEdge, Option<SourceAddress>)>::new();
         let mut examined = 0_usize;
         let at_hand = !library && super::reads_project_files(request.revision.as_ref(), near);
         for kind in edges.chunk_by(|left, right| left.0.0 == right.0.0) {
@@ -322,24 +329,11 @@ impl RiftMcp {
                 } else {
                     room.min(batch.len())
                 };
-                let reached: BTreeSet<_> = batch[..allowed]
-                    .iter()
-                    .filter_map(|(_, target)| target.clone())
-                    .filter(|_| !library)
-                    .collect();
-                let cached = self.release_places(&reached);
-                let mut held = Vec::with_capacity(batch.len());
                 let mut asked = Vec::<SymbolAddress>::new();
-                for (index, ((_, symbol), target)) in batch.iter().enumerate() {
-                    let may_look = index < allowed;
-                    let place = target
-                        .as_ref()
-                        .filter(|_| may_look && !library)
-                        .and_then(|target| cached.get(target).cloned());
-                    if place.is_none() && may_look && !asked.contains(symbol) {
+                for ((_, symbol), _) in &batch[..allowed] {
+                    if !asked.contains(symbol) {
                         asked.push(symbol.clone());
                     }
-                    held.push((place, may_look));
                 }
                 examined = examined.saturating_add(allowed);
                 let located = if asked.is_empty() {
@@ -348,42 +342,32 @@ impl RiftMcp {
                     let state = (request.revision.as_ref(), Some(near));
                     self.local_sources_of(state, &asked).await?
                 };
-                for (((kind, symbol), _), (place, may_look)) in batch.iter().zip(held) {
-                    let item = if let Some(place) = place {
-                        SourceEdge {
-                            kind: kind.clone(),
-                            symbol: symbol.clone(),
-                            path: Some(place.path),
-                            line: place.line,
-                            release: Some(place.release),
-                        }
-                    } else {
-                        let (mut path, mut line) = located
-                            .get(symbol)
-                            .map_or((None, None), |sources| nearest_place(near, sources));
-                        if library
-                            && path.is_none()
-                            && may_look
-                            && examined < EDGES_EXAMINED_MAX
-                            && !deadline.is_spent()
-                        {
-                            // A neighbor of a library source is placed in the release of that source.
-                            examined += 1;
-                            (path, line) = self
-                                .library_place(near, symbol)
-                                .await
-                                .map_or((None, None), |(path, line)| (Some(path), line));
-                        }
-                        SourceEdge {
-                            kind: kind.clone(),
-                            symbol: symbol.clone(),
-                            path,
-                            line,
-                            release: None,
-                        }
+                for (index, ((kind, symbol), target)) in batch.iter().enumerate() {
+                    let (mut path, mut line) = located
+                        .get(symbol)
+                        .map_or((None, None), |sources| nearest_place(near, sources));
+                    if library
+                        && path.is_none()
+                        && index < allowed
+                        && examined < EDGES_EXAMINED_MAX
+                        && !deadline.is_spent()
+                    {
+                        // A neighbor of a library source is placed in the release of that source.
+                        examined += 1;
+                        (path, line) = self
+                            .library_place(near, symbol)
+                            .await
+                            .map_or((None, None), |(path, line)| (Some(path), line));
+                    }
+                    let item = SourceEdge {
+                        kind: kind.clone(),
+                        symbol: symbol.clone(),
+                        path,
+                        line,
+                        release: None,
                     };
                     let placed = item.path.is_some();
-                    ordered.push(item, placed);
+                    ordered.push((item, target.clone()), placed);
                 }
                 if ordered.placed_len() >= wanted {
                     break;
@@ -391,7 +375,36 @@ impl RiftMcp {
             }
             items.extend(ordered.into_ordered().take(wanted));
         }
+        let items = if library {
+            items.into_iter().map(|(item, _)| item).collect()
+        } else {
+            self.placed_in_release(items)
+        };
         Ok((EdgeGroup { total, items }, examined))
+    }
+
+    /// `items`, each without a file in the project with the file, line and release the server
+    /// holds for the source it reaches. This comes after the order is fixed.
+    fn placed_in_release(
+        &self,
+        items: Vec<(SourceEdge, Option<SourceAddress>)>,
+    ) -> Vec<SourceEdge> {
+        let reached = items
+            .iter()
+            .filter(|(item, _)| item.path.is_none())
+            .filter_map(|(_, target)| target.clone())
+            .collect::<BTreeSet<_>>();
+        let places = self.release_places(&reached);
+        items
+            .into_iter()
+            .map(|(mut item, target)| {
+                let place = target.and_then(|target| places.get(&target).cloned());
+                if let Some(place) = place.filter(|_| item.path.is_none()) {
+                    set_place(&mut item, place);
+                }
+                item
+            })
+            .collect()
     }
 
     /// The local sources of each of `symbols` (at most [`rift_protocol::symbol_read::SYMBOL_FQDNS_MAX`] distinct ones)
@@ -506,6 +519,34 @@ fn is_collection_gap(failure: &ToolFailure) -> bool {
     refused.registered().slug() == rift_error::errors::server::read_no_results::SLUG
 }
 
+/// The edges that leave a source, by kind and target.
+#[derive(Default)]
+struct OutgoingEdges {
+    /// The source in a package or runtime release each edge reaches, when it is known.
+    reached: BTreeMap<(String, SymbolAddress), Option<SourceAddress>>,
+    /// The edges to library names the project writes, which the global index can name.
+    written: BTreeSet<(String, SymbolAddress)>,
+}
+
+impl OutgoingEdges {
+    /// Adds the edge `key` of the portable `kinds`, written at `entries`.
+    fn add(&mut self, key: (String, SymbolAddress), kinds: &[EdgeKind], entries: &[EdgeEntry]) {
+        let is_written = entries
+            .iter()
+            .any(|entry| names_by_syntax(entry.derivation, entry.target_source.as_ref(), kinds));
+        if is_written {
+            self.written.insert(key.clone());
+        }
+        let known = self.reached.entry(key).or_insert(None);
+        if known.is_none() {
+            *known = entries
+                .iter()
+                .filter_map(|entry| entry.target_source.clone())
+                .find(|target| target.namespace() != SourceNamespace::Local);
+        }
+    }
+}
+
 /// Whether `edge` leaves `symbol` at one of `sources`.
 ///
 /// A read of both directions names the owner of every edge it met on the way in. Such an edge
@@ -518,6 +559,34 @@ fn leaves(edge: &CandidateEdge, symbol: &SymbolAddress, sources: &[SourceAddress
                 .iter()
                 .any(|source| SymbolCandidatesParams::accepts_selected_source(source, &edge.from))
     })
+}
+
+/// Gives each of `items` that is one of the library names in `written` the declaration
+/// `standard` holds for it.
+fn name_declarations(
+    items: &mut [SourceEdge],
+    written: &BTreeSet<(String, SymbolAddress)>,
+    standard: &StandardTargets,
+) {
+    for item in items.iter_mut().filter(|item| item.path.is_none()) {
+        if !written.contains(&(item.kind.clone(), item.symbol.clone())) {
+            continue;
+        }
+        let Some((symbol, place)) = standard.shown_for(&item.symbol) else {
+            continue;
+        };
+        item.symbol = symbol;
+        if let Some(place) = place {
+            set_place(item, place);
+        }
+    }
+}
+
+/// Gives `item` the file, line and release of its declaration.
+fn set_place(item: &mut SourceEdge, place: ReleasePlace) {
+    item.path = Some(place.path);
+    item.line = place.line;
+    item.release = Some(place.release);
 }
 
 /// The file and line of the source of a symbol in the file of `near`, else its first source;

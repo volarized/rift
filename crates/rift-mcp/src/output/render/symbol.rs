@@ -7,11 +7,15 @@ use rift_protocol::mcp_edges::{EdgeItem, EdgePage, EdgeWarning, SymbolEdges};
 use rift_protocol::mcp_symbol::SymbolEntry;
 use rift_protocol::read::EdgeProvider;
 
-use crate::output::text::TextError;
+use crate::output::text::{TextError, visible};
 
 /// The line after the context of a symbol whose standard library Rift does not read.
 const UNREAD_LIBRARY: &str =
     "Rift does not read that library here, so it cannot check whether the symbol exists.";
+
+/// The line after the context of a symbol that the project uses and does not declare.
+const UNDECLARED: &str = "The project uses this symbol, and Rift finds no declaration of it \
+     there. Only uses that Rift's own analysis finds are listed, and no edge that leaves it.";
 
 pub(super) fn canonical(
     out: &mut crate::output::text::TextWriter,
@@ -28,12 +32,7 @@ pub(super) fn canonical(
         ..
     } = entry;
     if let Some(library) = library {
-        super::layout::element(
-            out,
-            &format!("{symbol} belongs to the standard library, {library}."),
-            &super::layout::context_label(context),
-        )?;
-        return out.raw_line(0, UNREAD_LIBRARY);
+        return unread_library(out, symbol, library, context);
     }
     let (Some(page), Some(pages)) = (page, pages) else {
         return missing(out, symbol, closest.as_deref().unwrap_or_default(), context);
@@ -156,6 +155,23 @@ pub(super) fn indented(
     out.raw_line(0, &format!("{}{text}", "  ".repeat(level)))
 }
 
+/// Writes the answer for an address in a standard library that Rift does not read.
+fn unread_library(
+    out: &mut crate::output::text::TextWriter,
+    symbol: &rift_protocol::identity::SymbolAddress,
+    library: &rift_protocol::symbol_read::SymbolLibrary,
+    context: Option<&rift_protocol::context::AnswerContext>,
+) -> Result<(), TextError> {
+    super::layout::element(
+        out,
+        &visible(&format!(
+            "{symbol} belongs to the standard library, {library}."
+        )),
+        &super::layout::context_label(context),
+    )?;
+    out.raw_line(0, UNREAD_LIBRARY)
+}
+
 /// Writes the answer for an address that does not exist: the sentence and context line, then
 /// the closest addresses.
 fn missing(
@@ -185,6 +201,9 @@ pub(super) fn edges(
     entry: &SymbolEdges,
     context: Option<&rift_protocol::context::AnswerContext>,
 ) -> Result<(), TextError> {
+    if let Some(library) = &entry.library {
+        return unread_library(out, &entry.symbol, library, context);
+    }
     if let Some(closest) = &entry.closest {
         return missing(out, &entry.symbol, closest, context);
     }
@@ -193,6 +212,9 @@ pub(super) fn edges(
         entry.symbol.as_str(),
         &super::layout::context_label(context),
     )?;
+    if entry.undeclared {
+        out.raw_line(0, UNDECLARED)?;
+    }
     if entry.page > entry.pages {
         out.raw_line(0, &format!("edges ({}/{}):", entry.page, entry.pages))?;
     } else {
@@ -276,7 +298,7 @@ fn place_in(path: Option<&str>, line: Option<u64>, release: Option<&str>) -> Opt
 }
 
 /// Writes the `warnings:` block of an `edges` answer: one line for each code, naming how many
-/// standard library targets have no source and why. Nothing when the answer has no warning.
+/// library targets have no source and why. Nothing when the answer has no warning.
 pub(super) fn edge_warnings(
     out: &mut crate::output::text::TextWriter,
     warnings: &[EdgeWarning],
@@ -287,14 +309,21 @@ pub(super) fn edge_warnings(
     out.raw_line(0, "warnings:")?;
     for warning in warnings {
         let targets = warning.targets();
-        let subject = if targets == 1 {
-            "1 standard library target has no source".to_owned()
-        } else {
-            format!("{targets} standard library targets have no source")
+        let library = match warning {
+            EdgeWarning::GlobalAnswerPending { .. } => "library",
+            _ => "standard library",
         };
-        let reason = match warning.failure_class() {
-            None => "set [global] enabled = true".to_owned(),
-            Some(class) => format!(
+        let subject = if targets == 1 {
+            format!("1 {library} target has no source")
+        } else {
+            format!("{targets} {library} targets have no source")
+        };
+        let reason = match (warning, warning.failure_class()) {
+            (EdgeWarning::GlobalAnswerPending { .. }, _) => {
+                "the global index had not answered yet, ask again".to_owned()
+            }
+            (_, None) => "set [global] enabled = true".to_owned(),
+            (_, Some(class)) => format!(
                 "the global index request failed: {}",
                 serde_json::to_value(class)
                     .ok()

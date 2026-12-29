@@ -71,6 +71,28 @@ impl CandidateEdgeProjection {
         self.add(&candidate, direction, include)
     }
 
+    /// The uses `publication` holds of an address the project does not declare, as the edges of
+    /// one candidate without a source. None of them leaves the address.
+    fn undeclared(
+        publication: &rift_provider::OccurrencePublication,
+        directions: &[TraversalDirection],
+        include: EdgesInclude,
+        context: &LocalContext,
+    ) -> Result<CandidateEdges, SymbolUnavailableReason> {
+        let mut adjacency = Self::new(Vec::new());
+        let mut targets = BTreeMap::<OccurrenceCandidate, Vec<StoredOccurrence>>::new();
+        if directions.contains(&TraversalDirection::In) {
+            for record in publication.records() {
+                let target = record.target.candidate.clone();
+                targets.entry(target).or_default().push(record.clone());
+            }
+        }
+        for (target, records) in targets {
+            adjacency.add_records(&target, records, context, TraversalDirection::In, include)?;
+        }
+        Ok(adjacency.finish(&SymbolBinding::default()))
+    }
+
     /// Finishes the candidate with entries in physical source order.
     #[must_use]
     pub fn finish(self, selected: &SymbolBinding) -> CandidateEdges {
@@ -166,15 +188,32 @@ impl ReadService {
     ) -> Result<rift_provider::OccurrencePublication, RiftError> {
         self.index
             .occurrence_publication_cancellable(context, request, directions, claims, cancelled)
-            .map_err(|end| match end {
-                PublicationEnd::Unavailable(reason) => edge_error(reason, request),
-                PublicationEnd::Cancelled => rift_error::errors::server::read_cancelled().error(),
-            })
+            .map_err(|end| publication_error(&end, request))
+    }
+
+    /// The uses the project has of the address `request` names, or of one of the `written`
+    /// names that stand for it, when the project does not declare it: a symbol of a library.
+    /// `None` when the project declares it, or when `request` selects one source or binding.
+    ///
+    /// # Errors
+    /// Returns the failure of a read whose context cannot be selected, and a cancelled read.
+    pub fn undeclared_publication(
+        &self,
+        request: &SymbolCandidatesParams,
+        written: &[rift_protocol::identity::SymbolAddress],
+        context: &LocalContext,
+        claims: &rift_index::ProviderClaims,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<rift_provider::OccurrencePublication>, RiftError> {
+        self.index
+            .undeclared_publication(context, request, written, claims, cancelled)
+            .map_err(|end| publication_error(&end, request))
     }
 
     /// Reads every edge `publication` holds at once, without the line of an occurrence. The
     /// publication is the one [`Self::edge_publication`] gave for the same `request` and
-    /// `directions`.
+    /// `directions`, or [`Self::undeclared_publication`] for the same `request`. The uses of an
+    /// address the project does not declare stand in one candidate without a source.
     ///
     /// # Errors
     /// Returns revision and index failures. Selection, coverage and bounds are typed outcomes.
@@ -224,29 +263,60 @@ impl ReadService {
                 "analysis did not cover every edge kind of the read"
             );
         }
-        let Some(pagination) = pagination else {
+        let Some(mut pagination) = pagination else {
             return unavailable(SymbolUnavailableReason::Selection);
         };
-        let candidates = candidates
+        let mut candidates = candidates
             .into_iter()
             .map(|(identity, adjacency)| adjacency.finish(identity.binding()))
-            .collect();
-        let closest = if pagination.total == 0 && self.unread_library(&request.fqdn)?.is_none() {
-            self.closest_to_missing(&request.fqdn)?
-        } else {
-            Vec::new()
-        };
+            .collect::<Vec<_>>();
+        let (mut closest, mut library) = (Vec::new(), None);
+        if pagination.total == 0 && !publication.records().is_empty() {
+            pagination = Pagination::new(request.page, request.max_results, 1);
+            if request.page == 1 {
+                let uses =
+                    CandidateEdgeProjection::undeclared(publication, directions, include, context);
+                match uses {
+                    Ok(uses) => candidates.push(uses),
+                    Err(reason) => return unavailable(reason),
+                }
+            }
+        } else if pagination.total == 0 {
+            library = self.unread_library(&request.fqdn)?;
+            if library.is_none() {
+                closest = self.closest_to_missing(&request.fqdn)?;
+            }
+        }
         Ok(SymbolEdgesResult {
             fqdn: request.fqdn.clone(),
             candidates,
             pagination,
             next_cursor: None,
             closest,
+            library,
         })
     }
 
-    /// Reads one page of the edges [`Self::every_published_edge`] reads, each occurrence with
-    /// its line.
+    /// Reads what [`Self::every_published_edge`] reads, each occurrence with its line.
+    ///
+    /// # Errors
+    /// Returns revision and index failures. Selection, coverage and bounds are typed outcomes.
+    pub fn every_placed_edge(
+        &self,
+        publication: &rift_provider::OccurrencePublication,
+        request: &SymbolCandidatesParams,
+        directions: &[TraversalDirection],
+        include: EdgesInclude,
+        context: &LocalContext,
+    ) -> Result<SymbolEdgesResult, RiftError> {
+        let mut read =
+            self.every_published_edge(publication, request, directions, include, context)?;
+        self.place_entries(&mut read.candidates);
+        Ok(read)
+    }
+
+    /// Reads one page of the edges [`Self::every_placed_edge`] reads. Each page projects the
+    /// whole publication again.
     ///
     /// # Errors
     /// Returns revision and index failures. Selection, coverage and bounds are typed outcomes.
@@ -260,8 +330,7 @@ impl ReadService {
         context: &LocalContext,
     ) -> Result<SymbolEdgesResult, RiftError> {
         let mut read =
-            self.every_published_edge(publication, request, directions, include, context)?;
-        self.place_entries(&mut read.candidates);
+            self.every_placed_edge(publication, request, directions, include, context)?;
         let mut selection = request.clone();
         selection.revision = Some(self.served_revision()?);
         let evidence = match self.index.occurrence_evidence() {
@@ -289,6 +358,13 @@ impl ReadService {
             Err(reason) => return Err(edge_error(reason, request)),
         };
         Ok(read)
+    }
+}
+
+fn publication_error(end: &PublicationEnd, request: &SymbolCandidatesParams) -> RiftError {
+    match end {
+        PublicationEnd::Unavailable(reason) => edge_error(*reason, request),
+        PublicationEnd::Cancelled => rift_error::errors::server::read_cancelled().error(),
     }
 }
 
