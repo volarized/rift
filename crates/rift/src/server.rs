@@ -333,9 +333,9 @@ pub(super) enum ServerOutcome {
     Listening { port: u16, pid: u32 },
     /// A server was already serving; nothing was started.
     AlreadyListening { port: u16, pid: u32 },
-    /// A server holds the election and is still building its index. Carries
-    /// the pid when this command spawned it; a server another command
-    /// started has not published its pid yet.
+    /// A process holds the election without a lock document: a server that is starting, or
+    /// an index sync outside Git. Carries the pid its election record names, or the pid of
+    /// the server this command spawned.
     Starting { pid: Option<u32> },
     /// The serving server was stopped.
     Stopped,
@@ -474,9 +474,10 @@ fn address(port: u16) -> String {
     format!("127.0.0.1:{port}")
 }
 
-/// The sentence of a start that outlasted its window.
-const STARTING_TEXT: &str = ": it is indexing the workspace, and `rift server status` shows it \
-                             listening once the index is built";
+/// What a holder of the election without a lock document lacks, and what helps when it stays so.
+const STARTING_TEXT: &str = ": its `server.json`, the file that says how to reach it, is not \
+                             there yet. If this stays and no `rift index sync` is running, run \
+                             `rift server stop`";
 
 impl Report for ServerOutcome {
     #[expect(
@@ -755,14 +756,19 @@ impl StaleCause {
 /// running server's address and starts nothing. A workspace whose server
 /// another start elected and is still building spawns nothing either: the
 /// start waits for that server's document within the window a spawning start
-/// waits, answers with its address once it serves, and answers that it is
-/// starting when the window runs out first. Concurrent starts therefore name
-/// the same server, whichever of them spawned it. A server that
-/// stopped answering its port is on its way out: the start waits for it to
-/// release the election, bounded by `stop_attempt_count` probes and the
-/// [`poll_window`] they span, before electing a fresh one. The commands pass
-/// [`STOP_POLL_ATTEMPT_COUNT`], the probes [`STOP_WAIT_MAX`] spans.
+/// waits, answers with its address once it serves, and fails when the window
+/// runs out first. Concurrent starts therefore name the same server, whichever
+/// of them spawned it. A server that stopped answering its port is on its way
+/// out: the start waits for it to release the election, bounded by
+/// `stop_attempt_count` probes and the [`poll_window`] they span, before
+/// electing a fresh one. The commands pass [`STOP_POLL_ATTEMPT_COUNT`], the
+/// probes [`STOP_WAIT_MAX`] spans.
 async fn start_detached(root: &Path, stop_attempt_count: u32) -> Result<ServerOutcome, RiftError> {
+    // A stale document keeps its bytes until the elected child scrubs it.
+    // Remember them so the wait below never answers with the old document
+    // read in the instant the child already holds the election. Read before the
+    // probe, so the document another start publishes meanwhile is no leftover.
+    let leftover = std::fs::read(rift_mcp::document_path(root)).ok();
     let holder_building = match probe(root) {
         ServerPresence::Serving(lock) => {
             return Ok(ServerOutcome::AlreadyListening {
@@ -779,10 +785,9 @@ async fn start_detached(root: &Path, stop_attempt_count: u32) -> Result<ServerOu
         }
         ServerPresence::Stale(_) | ServerPresence::Absent => false,
     };
-    // A stale document keeps its bytes until the elected child scrubs it.
-    // Remember them so the wait below never answers with the old document
-    // read in the instant the child already holds the election.
-    let stale_bytes = std::fs::read(rift_mcp::document_path(root)).ok();
+    // Beside a holder without a document there is no leftover: a running server writes the
+    // same bytes again when its document was lost.
+    let stale_bytes = leftover.filter(|_| !holder_building);
     let mut spawns = if holder_building {
         StartSpawns::behind_holder()
     } else {
@@ -860,9 +865,15 @@ fn start_failure(exited: ExitedServer) -> RiftError {
 /// [`START_SPAWN_COUNT_MAX`](rift_mcp::START_SPAWN_COUNT_MAX); a child
 /// that exited for another reason while no process holds the election ends
 /// the wait at once, since nothing is left to publish. A wait that runs out
-/// while the child is still running, or while another process holds the
-/// election, is not a failure: the server is indexing, and the outcome says
-/// so.
+/// while the child is still running is not a failure: the server this command
+/// spawned is coming up, and the outcome says so.
+///
+/// # Errors
+///
+/// A wait that runs out with no child of its own running, while another
+/// process holds the election without a document, ends in
+/// `server_start_unpublished`. Any other wait that runs out ends in
+/// `server_start_timed_out`.
 async fn await_serving<Spawned>(
     root: &Path,
     attempt_count: u32,
@@ -949,7 +960,7 @@ where
             pid: Some(child.pid()),
         });
     }
-    // A holder that has not published is starting, whether the document is
+    // A holder that has not published cannot be reached, whether the document is
     // absent or still the pre-spawn leftover it has yet to scrub.
     rift_tracing::debug!(
         component = "cli",
@@ -964,7 +975,9 @@ where
     let holder_unpublished = matches!(presence, ServerPresence::Starting)
         || (presence.election_held() && leftover_unscrubbed(root, stale_bytes));
     if holder_unpublished {
-        return Ok(ServerOutcome::Starting { pid: None });
+        return errors::cli::server_start_unpublished()
+            .waited(START_WAIT_MAX)
+            .fail();
     }
     errors::cli::server_start_timed_out()
         .waited(START_WAIT_MAX)
@@ -1624,13 +1637,71 @@ fn foreground_refused(root: &Path, error: RiftError) -> RiftError {
 /// at this moment, for an edit of `rift.toml`, stays stopped.
 async fn stop_for_good(root: &Path) -> Result<ServerOutcome, RiftError> {
     let state_directory = rift_mcp::repository::serving_state_directory(root);
+    let own_directory = root.join(rift_core::constants::RIFT_STATE_DIRECTORY);
+    let became_repository = own_directory != state_directory;
+    if became_repository && rift_mcp::probe_state_directory(&own_directory).election_held() {
+        // The server of the folder before `git init` can be on its way to restart in the
+        // repository, where nothing made the folder of the mark yet. A folder that cannot be
+        // made leaves the stop unmarked, which `mark_stop` reports.
+        let _ = std::fs::create_dir_all(&state_directory);
+    }
     // Marked before the stop probes, as `mark_stop` asks.
     let mark = rift_mcp::mark_stop(&state_directory);
-    let stopped = stop(root, STOP_POLL_ATTEMPT_COUNT).await?;
+    let stopped_earlier = became_repository
+        && stop_folder_server(root, &own_directory, STOP_POLL_ATTEMPT_COUNT).await?;
+    let mut stopped = stop(root, STOP_POLL_ATTEMPT_COUNT).await?;
+    if stopped_earlier && matches!(stopped, ServerOutcome::NothingToStop { .. }) {
+        stopped = ServerOutcome::Stopped;
+    }
     // A stop that failed or was interrupted leaves no mark: its server runs on, and restarts
     // itself as before.
     mark.finish();
     Ok(stopped)
+}
+
+/// Stops the server that serves `root` from the election in the folder's `own_directory`,
+/// although the folder belongs to a Git repository now, and answers whether one served there.
+///
+/// A repository's server holds that election too, for the worktree, and publishes no document
+/// in it, so it is never taken for the folder's server.
+///
+/// # Errors
+///
+/// Returns the failures of [`stop`] for a server that does not leave.
+async fn stop_folder_server(
+    root: &Path,
+    own_directory: &Path,
+    attempt_count: u32,
+) -> Result<bool, RiftError> {
+    let ServerPresence::Serving(lock) = rift_mcp::probe_state_directory(own_directory) else {
+        return Ok(false);
+    };
+    let mut process = ProcessExit::open(lock.pid);
+    let stopped = match request_stop(&lock).await {
+        Err(StopUnanswered::NotOurServer(refusal)) => return Err(refusal),
+        Err(StopUnanswered::Unanswered(failure))
+            if rift_mcp::probe_state_directory(own_directory).election_held() =>
+        {
+            Err(failure)
+        }
+        Ok(()) | Err(StopUnanswered::Unanswered(_)) => {
+            await_stopped_with_probe(root, &lock, &mut process, attempt_count, |_| {
+                std::future::ready(rift_mcp::probe_state_directory(own_directory))
+            })
+            .await
+        }
+    };
+    if let Err(unfinished) = stopped {
+        end_process(
+            own_directory,
+            &lock,
+            current_executable().as_deref(),
+            &mut process,
+            unfinished,
+        )
+        .await?;
+    }
+    Ok(true)
 }
 
 /// Stops the serving server, treating a workspace without one as done.
@@ -1729,11 +1800,13 @@ fn still_serving(root: &Path, lock: &ServerLock) -> bool {
 /// [`PROCESS_END_WAIT`]. Its exit releases the election, so a restart's spawn wins it.
 /// `attempt_count` bounds the wait for the record. A claim succeeds only once its record is
 /// written, so the record reads within that wait; a record naming this process leaves the
-/// outcome starting.
+/// outcome starting. A record and a document deleted under a running server leave its
+/// machine registration, which names the process then.
 ///
 /// # Errors
 ///
-/// Returns `server_holder_unknown` when no record reads within the wait, and
+/// Returns `server_holder_unknown` when neither names the process within the wait, or the
+/// registered process ended and another still holds the election unnamed, and
 /// `server_election_unreleased` when the process fails a check or outlives every signal.
 async fn stop_starting(
     root: &Path,
@@ -1741,19 +1814,25 @@ async fn stop_starting(
     attempt_count: u32,
 ) -> Result<ServerOutcome, RiftError> {
     let deadline = tokio::time::Instant::now() + poll_window(attempt_count);
-    let record = loop {
+    let holder_unknown = || {
+        errors::cli::server_holder_unknown()
+            .waited(poll_window(attempt_count))
+            .error()
+    };
+    let (record, registered) = loop {
         match probe(root) {
             ServerPresence::Starting => {
                 if let Some(record) = rift_mcp::election_record(state_directory) {
-                    break record;
+                    break (record, false);
                 }
             }
             _ => return Box::pin(stop(root, attempt_count)).await,
         }
         if tokio::time::Instant::now() >= deadline {
-            return errors::cli::server_holder_unknown()
-                .waited(poll_window(attempt_count))
-                .fail();
+            let registered = std::env::home_dir()
+                .and_then(|home| list::registered_last(&home, state_directory))
+                .ok_or_else(holder_unknown)?;
+            break (registered, true);
         }
         tokio::time::sleep(PRESENCE_POLL_INTERVAL).await;
     };
@@ -1772,7 +1851,8 @@ async fn stop_starting(
         component = "cli",
         operation = "server.stop",
         pid = record.pid,
-        "the server is still starting; ending its process"
+        registered,
+        "the server has no lock document; ending its process"
     );
     let ended = !matches!(process, ProcessExit::Unknown(_))
         && signal_until_exited(
@@ -1784,6 +1864,13 @@ async fn stop_starting(
         .await;
     if !ended {
         election_unreleased(&process, record.pid)?;
+    }
+    // A client can start the next server at once; that one is starting or serves.
+    if registered
+        && matches!(probe(root), ServerPresence::Starting)
+        && rift_mcp::election_record(state_directory).is_none()
+    {
+        return Err(holder_unknown());
     }
     Ok(ServerOutcome::Stopped)
 }
@@ -3048,13 +3135,15 @@ mod tests {
         );
         assert_eq!(
             printed(&ServerOutcome::Starting { pid: Some(42) }),
-            "⏳ rift server starting (pid 42): it is indexing the workspace, and `rift server \
-             status` shows it listening once the index is built"
+            "⏳ rift server starting (pid 42): its `server.json`, the file that says how to reach \
+             it, is not there yet. If this stays and no `rift index sync` is running, run `rift \
+             server stop`"
         );
         assert_eq!(
             printed(&ServerOutcome::Starting { pid: None }),
-            "⏳ rift server starting: it is indexing the workspace, and `rift server status` \
-             shows it listening once the index is built"
+            "⏳ rift server starting: its `server.json`, the file that says how to reach it, is \
+             not there yet. If this stays and no `rift index sync` is running, run `rift server \
+             stop`"
         );
         assert_eq!(printed(&ServerOutcome::Stopped), "🛑 rift server stopped");
         assert_eq!(
@@ -3250,6 +3339,12 @@ mod tests {
                 "rift.cli.server_start_timed_out",
             ),
             (
+                errors::cli::server_start_unpublished()
+                    .waited(START_WAIT_MAX)
+                    .error(),
+                "rift.cli.server_start_unpublished",
+            ),
+            (
                 errors::cli::server_election_unreleased()
                     .pid(7)
                     .waited(STOP_WAIT_MAX)
@@ -3433,6 +3528,12 @@ mod tests {
         Ok(())
     }
 
+    /// Requires a start that failed because no server beside it can be reached.
+    fn assert_start_unpublished(start: Result<ServerOutcome, rift_error::RiftError>) {
+        let refusal = start.expect_err("a start that reached no server fails");
+        assert_eq!(refusal.slug(), errors::cli::server_start_unpublished::SLUG);
+    }
+
     /// The pre-spawn leftover document paired with a held election is not an
     /// answer: the wait holds out for the fresh document the holder
     /// publishes, and returns its facts, not the leftover's.
@@ -3471,23 +3572,21 @@ mod tests {
     }
 
     /// A leftover that never scrubs keeps the wait unanswered to its bound; the held
-    /// election behind it means a server is starting, so the bound is not a failure.
+    /// election behind it means that a process holds the project and none can be reached.
     #[tokio::test(start_paused = true)]
-    async fn await_serving_reports_starting_while_the_leftover_stands_under_a_holder() -> TestResult
-    {
+    async fn await_serving_fails_while_the_leftover_stands_under_a_holder() -> TestResult {
         let directory = tempfile::tempdir()?;
         let _guard = rift_mcp::claim(directory.path())?;
         let leftover = serde_json::to_vec(&holder())?;
         std::fs::write(rift_mcp::document_path(directory.path()), &leftover)?;
         let mut spawns = StartSpawns::<FakeChild>::default();
         let wait = await_serving(directory.path(), 2, Some(&leftover), &mut spawns, no_launch);
-        let outcome = wait.await?;
-        assert_eq!(outcome, ServerOutcome::Starting { pid: None });
+        assert_start_unpublished(wait.await);
         Ok(())
     }
 
-    /// The child this command spawned is still running when the bound runs out: it is
-    /// indexing, and the outcome names it.
+    /// The child this command spawned is still running when the bound runs out: it is coming
+    /// up, and the outcome names it.
     #[tokio::test(start_paused = true)]
     async fn await_serving_reports_the_running_child_as_starting_at_the_bound() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -3524,14 +3623,14 @@ mod tests {
     }
 
     /// The child exited because another starter holds the election: the wait keeps
-    /// polling for that holder's document, and reports a starting server at its bound.
+    /// polling for that holder's document, and fails at its bound.
     #[tokio::test(start_paused = true)]
     async fn await_serving_waits_for_another_holder_when_the_child_lost() -> TestResult {
         let directory = tempfile::tempdir()?;
         let _guard = rift_mcp::claim(directory.path())?;
         let mut spawns = spawned(FakeChild::exited(77, FakeExit::LostElection));
-        let outcome = await_serving(directory.path(), 2, None, &mut spawns, no_launch).await?;
-        assert_eq!(outcome, ServerOutcome::Starting { pid: None });
+        let start = await_serving(directory.path(), 2, None, &mut spawns, no_launch).await;
+        assert_start_unpublished(start);
         Ok(())
     }
 
@@ -4049,18 +4148,15 @@ mod tests {
         Ok(())
     }
 
-    /// A holder that publishes nothing within the start window is still building when
-    /// the window runs out: the start answers that it is starting, with no pid of its
-    /// own, and only once the whole window has passed.
+    /// A holder that publishes nothing within the start window cannot be reached: the start
+    /// fails, and only once the whole window has passed.
     #[tokio::test(start_paused = true)]
-    async fn start_reports_a_building_holder_as_starting_once_the_window_runs_out() -> TestResult {
+    async fn start_fails_beside_an_unpublished_holder_once_the_window_runs_out() -> TestResult {
         let directory = tempfile::tempdir()?;
         let _guard = rift_mcp::claim(directory.path())?;
         let began = tokio::time::Instant::now();
-        assert_eq!(
-            start_detached(directory.path(), STOP_POLL_ATTEMPT_COUNT).await?,
-            ServerOutcome::Starting { pid: None }
-        );
+        let start = start_detached(directory.path(), STOP_POLL_ATTEMPT_COUNT).await;
+        assert_start_unpublished(start);
         let waited = began.elapsed();
         assert!(
             waited >= START_WAIT_MAX,

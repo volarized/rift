@@ -19,7 +19,6 @@ use std::time::SystemTime;
 
 use rift_core::constants::RIFT_STATE_DIRECTORY;
 use rift_core::{FileIdentity, FileKey, ProjectPath};
-use tempfile::NamedTempFile;
 
 use crate::workspace::{ReadRecord, SelectionRules, WorkspaceIndexLimits, read_file_bytes};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -97,13 +96,15 @@ fn filesystem_verifies_status_change_time(_root: &Path) -> bool {
     false
 }
 
-/// Whether a capture of `root` on this platform can reuse recorded file keys.
+/// Whether a capture of `root` on this platform can reuse recorded file keys, once a server
+/// has claimed `root`: the claim makes `.rift`, so this makes it too.
 #[cfg(test)]
 pub(crate) fn supports_stat_reuse(root: &Path) -> bool {
+    fs::create_dir_all(root.join(RIFT_STATE_DIRECTORY)).expect("state directory");
     CaptureBoundary::create(root, StatusChangeTime::of(root)).is_some()
 }
 
-/// A timestamped file on the workspace filesystem, created before capture reads.
+/// The workspace filesystem's own time, taken before capture reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CaptureBoundary {
     modified: SystemTime,
@@ -116,14 +117,16 @@ pub(crate) struct CaptureBoundary {
 }
 
 impl CaptureBoundary {
-    /// Creates a boundary under `.rift`; failure disables reuse for this capture.
+    /// Takes the time from a state folder; failure disables reuse for this capture.
+    ///
+    /// The folder is `<root>/.rift`. Where it is gone, as after `git clean -fdx`, it is the
+    /// one under the common Git directory, if that lies on the same filesystem. A capture
+    /// makes neither folder and adds nothing to them: it can run while `git worktree remove`
+    /// deletes `root`, and Git cannot remove a folder that gains an entry behind it.
     ///
     /// Without a verified status change time there is no boundary, so the capture reads
     /// every path.
     pub(crate) fn create(root: &Path, status_change_time: StatusChangeTime) -> Option<Self> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt as _;
-
         if status_change_time == StatusChangeTime::Unverified {
             return None;
         }
@@ -131,35 +134,44 @@ impl CaptureBoundary {
         if !root_metadata.is_dir() {
             return None;
         }
-        let directory = root.join(RIFT_STATE_DIRECTORY);
-        match fs::create_dir(&directory) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(_) => return None,
-        }
-        let directory_metadata = fs::symlink_metadata(&directory).ok()?;
-        if !directory_metadata.is_dir() {
+        Self::from_folder(&root.join(RIFT_STATE_DIRECTORY), &root_metadata).or_else(|| {
+            let repository = rift_history::Repository::open(root).ok()?;
+            let shared = repository.common_directory().join(RIFT_STATE_DIRECTORY);
+            Self::from_folder(&shared, &root_metadata)
+        })
+    }
+
+    /// Sets the times of `folder` to the filesystem's present time and reads them back.
+    /// `None` when `folder` is no folder of the filesystem that holds `root`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn from_folder(folder: &Path, root: &fs::Metadata) -> Option<Self> {
+        use nix::fcntl::OFlag;
+        use nix::sys::stat::futimens;
+        use nix::sys::time::TimeSpec;
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+        let folder = fs::File::options()
+            .read(true)
+            .custom_flags((OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC).bits())
+            .open(folder)
+            .ok()?;
+        if folder.metadata().ok()?.dev() != root.dev() {
             return None;
         }
-        #[cfg(unix)]
-        if directory_metadata.dev() != root_metadata.dev() {
-            return None;
-        }
-        let file = NamedTempFile::new_in(&directory).ok()?;
-        let metadata = file.as_file().metadata().ok()?;
-        #[cfg(unix)]
-        if metadata.dev() != root_metadata.dev() {
-            return None;
-        }
+        futimens(&folder, &TimeSpec::UTIME_NOW, &TimeSpec::UTIME_NOW).ok()?;
+        let metadata = folder.metadata().ok()?;
         Some(Self {
             modified: metadata.modified().ok()?,
-            #[cfg(unix)]
             changed_seconds: metadata.ctime(),
-            #[cfg(unix)]
             changed_nanoseconds: metadata.ctime_nsec(),
-            #[cfg(unix)]
             device: metadata.dev(),
         })
+    }
+
+    /// No other platform has a verified status change time.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn from_folder(_folder: &Path, _root: &fs::Metadata) -> Option<Self> {
+        None
     }
 
     pub(crate) fn proves_old_file(self, stat: FileStat) -> bool {

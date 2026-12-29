@@ -8537,23 +8537,22 @@ done
         Ok(())
     }
 
-    /// Corrupt metrics bytes refuse startup and stay in place for inspection.
+    /// A folder at the metrics path refuses startup and stays in place.
     #[tokio::test]
-    async fn build_refuses_and_preserves_a_corrupt_metrics_database() -> TestResult {
+    async fn build_refuses_and_preserves_a_folder_at_the_metrics_database() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         let state_directory = directory.path().join(".rift");
         fs::create_dir_all(&state_directory)?;
         let metrics_path = state_directory.join("metrics");
-        let corrupt = b"not a sqlite database";
-        fs::write(&metrics_path, corrupt)?;
+        fs::create_dir(&metrics_path)?;
         super::hermetic_workspace(directory.path(), "")?;
 
         let error = RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default())
             .await
-            .expect_err("corrupt metrics refuse startup");
+            .expect_err("a folder at the metrics path refuses startup");
         assert_eq!(error.slug(), errors::index::database_failed::SLUG);
-        assert_eq!(fs::read(metrics_path)?, corrupt);
+        assert!(fs::metadata(metrics_path)?.is_dir());
         Ok(())
     }
 

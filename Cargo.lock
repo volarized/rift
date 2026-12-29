@@ -4480,6 +4480,7 @@ dependencies = [
  "rift-tracing",
  "rmcp",
  "rusqlite",
+ "same-file",
  "schemars 1.2.3",
  "semver",
  "serde",

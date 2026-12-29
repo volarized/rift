@@ -47,6 +47,7 @@ rift-search.workspace = true
 rift-server.workspace = true
 rift-syntax.workspace = true
 rayon.workspace = true
+same-file.workspace = true
 schemars.workspace = true
 semver.workspace = true
 serde.workspace = true

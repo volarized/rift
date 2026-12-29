@@ -403,7 +403,7 @@ fn database_failure(
         .error()
 }
 
-/// Opens the metrics database without replacing a failed file.
+/// Opens the metrics database, setting aside a corrupt file before creating a new one.
 async fn open_log_store(
     state_directory: &Path,
     owner: Option<Arc<dyn Send + Sync>>,
@@ -531,8 +531,43 @@ mod tests {
         Ok(())
     }
 
+    /// #2066: an elected open repairs damaged metrics before opening the index database.
+    #[tokio::test]
+    async fn elected_storage_replaces_damaged_metrics() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let state = directory.path().join(RIFT_STATE_DIRECTORY);
+        std::fs::create_dir(&state)?;
+        let metrics = state.join(METRICS_DATABASE_FILE_NAME);
+        let damaged = b"not a SQLite database";
+        std::fs::write(&metrics, damaged)?;
+        let guard = Arc::new(crate::claim(directory.path())?);
+        let storage = WorkspaceStorage::open_elected(directory.path(), guard).await?;
+        assert_eq!(std::fs::read(state.join("metrics.damaged"))?, damaged);
+        let logs = storage.logs();
+        let record = rift_tracing::LogRecord::new(
+            1,
+            "info",
+            "rift",
+            "storage",
+            "database.open",
+            "opened",
+            "{}",
+        );
+        logs.append([record], 10).await?;
+        assert_eq!(logs.reader().connect()?.count()?, 1);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        storage.database().shutdown(deadline).await?;
+        assert!(matches!(
+            logs.close(deadline).await?,
+            rift_tracing::StoreClose::Closed(_)
+        ));
+        drop(storage);
+        let _lease = crate::claim(directory.path())?;
+        Ok(())
+    }
+
     /// A metrics database that cannot open refuses storage with the database, its path,
-    /// and the source error; the file stays byte-identical and the election is released
+    /// and the source error; a folder stays in place and the election is released
     /// before the refusal answers.
     #[tokio::test]
     async fn elected_storage_refuses_a_metrics_database_that_cannot_open() {
@@ -540,8 +575,7 @@ mod tests {
         let state = directory.path().join(RIFT_STATE_DIRECTORY);
         std::fs::create_dir_all(&state).expect("the state directory");
         let metrics = state.join(METRICS_DATABASE_FILE_NAME);
-        let corrupt = b"not a database page ".repeat(256);
-        std::fs::write(&metrics, &corrupt).expect("invalid bytes in the metrics database");
+        std::fs::create_dir(&metrics).expect("a folder occupies the metrics database path");
         let guard = Arc::new(crate::claim(directory.path()).expect("the election"));
 
         let error = WorkspaceStorage::open_elected(directory.path(), guard)
@@ -564,10 +598,10 @@ mod tests {
                 .any(|cause| cause.contains("metrics database operation failed")),
             "the source error is kept: {error:?}"
         );
-        assert_eq!(
-            std::fs::read(&metrics).expect("the metrics database stays"),
-            corrupt,
-            "the failed file stays in place unchanged"
+        assert!(
+            std::fs::metadata(&metrics)
+                .expect("the folder stays")
+                .is_dir()
         );
         let _lease = crate::claim(directory.path())
             .expect("a refused open releases the election before answering");

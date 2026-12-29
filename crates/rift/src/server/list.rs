@@ -4,9 +4,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rift_mcp::{
-    RegisteredServer, ServerPresence, probe_registered_server, read_server_registration,
+    ElectionRecord, RegisteredServer, SERVER_ELECTION_FILE_NAME, ServerPresence,
+    probe_registered_server, read_server_registration,
 };
-use rift_protocol::lock::{SERVER_REGISTRY_DIRECTORY, ServerLock, ServerRegistration, ServerTasks};
+use rift_protocol::lock::{
+    SERVER_LOCK_FILE_NAME, SERVER_REGISTRY_DIRECTORY, ServerLock, ServerRegistration, ServerTasks,
+};
 
 use crate::style::{Glyph, OutputStyle, Report, Role, StatusLine, Table, table_size};
 
@@ -147,6 +150,34 @@ pub(super) async fn list(home: Option<&Path>) -> Listing {
     }
     servers.sort_by(|left, right| left.path.cmp(&right.path));
     Listing::Servers(servers)
+}
+
+/// The server below `home` that registered last for the lock document in `state_directory`,
+/// with the time it registered. Its process may have ended.
+///
+/// A folder deleted and made again at the same path has a new election file, which nothing
+/// writes after a claim made it. A registration older than that file names a server of the
+/// earlier folder, never the holder here.
+pub(super) fn registered_last(home: &Path, state_directory: &Path) -> Option<ElectionRecord> {
+    let state_directory = state_directory.canonicalize().ok()?;
+    let lock = state_directory.join(SERVER_LOCK_FILE_NAME);
+    let claimed = std::fs::metadata(state_directory.join(SERVER_ELECTION_FILE_NAME))
+        .ok()?
+        .modified()
+        .ok()?;
+    let directory = registry_directory(home);
+    registration_pids(&directory, Instant::now() + LIST_TIMEOUT)
+        .into_iter()
+        .filter_map(|pid| {
+            let path = directory.join(format!("{pid}.json"));
+            let registration = read_server_registration(&path)?;
+            if registration.pid != pid || registration.lock != lock {
+                return None;
+            }
+            let written = std::fs::metadata(&path).ok()?.modified().ok()?;
+            (written >= claimed).then_some(ElectionRecord { pid, written })
+        })
+        .max_by_key(|registered| registered.written)
 }
 
 /// Reads at most [`REGISTRY_ENTRIES_MAX`] directory entries to find candidate registrations.
@@ -428,7 +459,10 @@ impl Report for Listing {
 
 #[cfg(test)]
 mod tests {
-    use super::{ListedServer, Listing, folder_bytes, list, read_before, registration_pid, shown};
+    use super::{
+        ListedServer, Listing, SERVER_ELECTION_FILE_NAME, folder_bytes, list, read_before,
+        registration_pid, shown,
+    };
     use crate::style::{OutputStyle, Report as _};
     use rift_protocol::lock::{SERVER_TOKEN_LENGTH, ServerLock, ServerTasks};
     use std::path::Path;
@@ -467,6 +501,41 @@ mod tests {
             lock: home.join("workspace/.rift/server.json"),
             state_paths: Vec::new(),
         }
+    }
+
+    /// The registration written last names the holder, unless it is older than the folder's
+    /// election file: the folder was made again since, and that server served the earlier one.
+    #[test]
+    fn a_registration_older_than_the_election_file_names_no_holder() {
+        let home = tempfile::tempdir().expect("home");
+        let home = home.path().canonicalize().expect("canonical home");
+        let directory = super::registry_directory(&home);
+        std::fs::create_dir_all(&directory).expect("registry");
+        let state = home.join("workspace/.rift");
+        std::fs::create_dir_all(&state).expect("state directory");
+        let election =
+            std::fs::File::create(state.join(SERVER_ELECTION_FILE_NAME)).expect("election file");
+        let start = std::time::SystemTime::now();
+        for (pid, seconds) in [(11, 10), (12, 20)] {
+            let path = directory.join(format!("{pid}.json"));
+            let document = serde_json::to_vec(&registration(&home, pid)).expect("document");
+            std::fs::write(&path, document).expect("registration");
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(start + Duration::from_secs(seconds)))
+                .expect("registration time");
+        }
+        let named_after = |seconds| {
+            election
+                .set_modified(start + Duration::from_secs(seconds))
+                .expect("election file time");
+            super::registered_last(&home, &state).map(|registered| registered.pid)
+        };
+
+        assert_eq!(named_after(5), Some(12));
+        assert_eq!(named_after(20), Some(12));
+        assert_eq!(named_after(21), None);
     }
 
     #[tokio::test]

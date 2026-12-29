@@ -213,9 +213,9 @@ error_namespace! {
         fields = {},
     }
 
-    start_building {
-        message = "workspace server did not finish building its first index within {waited}",
-        action = "resend the same request after a short delay",
+    start_unpublished {
+        message = "a rift process holds this project, but {waited} passed without a readable server.json, the file that says how to reach its server: the process is still starting or indexing, or the file was deleted",
+        action = "try again after a short delay; if this repeats and no `rift index sync` is running, run `rift server stop` in the project folder, and the next request starts a new server",
         fields = {
             waited: required(duration),
         },

@@ -243,6 +243,7 @@ async fn serve_repository(
         engines: None,
         search_index: None,
         logs: None,
+        restart: registry.restart(),
         repository_workspaces: Some(registry),
     })
 }
@@ -342,13 +343,14 @@ pub(crate) struct RepositoryWorkspaceRegistry {
     databases: Arc<RepositoryDatabases>,
     /// The database readings of the workspaces the process's stop closed.
     stopped_readings: std::sync::Mutex<StoppedReadings>,
-    /// Set when the process stops to restart on a change of the main worktree's `rift.toml`.
+    /// Set when the process stops to restart.
     restart: ServerRestart,
 }
 
-/// Whether a repository server stopped to restart: the main worktree's `rift.toml` changed
-/// a property the server reads when it starts. The process that served starts the new
-/// server once its own election is released.
+/// Whether a server stopped to restart: the main worktree's `rift.toml` changed a property a
+/// repository server reads when it starts, or clients look for the server in another election
+/// than the one it holds. The process that served starts the new server once its own election
+/// is released.
 #[derive(Clone, Debug, Default)]
 pub struct ServerRestart(Arc<std::sync::atomic::AtomicBool>);
 
@@ -359,7 +361,7 @@ impl ServerRestart {
         self.0.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    fn request(&self) {
+    pub(crate) fn request(&self) {
         self.0.store(true, std::sync::atomic::Ordering::Release);
     }
 
@@ -6117,6 +6119,55 @@ mod tests {
         Ok(())
     }
 
+    /// Worktrees are added, read, and removed one after another while the server watches them.
+    /// Every removal deletes its worktree whole, although each deleted file is a change the
+    /// server captures.
+    ///
+    /// Windows deletes no worktree whose metrics database is open, as
+    /// [`a_removed_worktree_is_released_and_the_others_stay_served`] proves.
+    #[cfg(not(windows))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_worktree_added_beside_a_server_is_removed_whole()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const ROUNDS: usize = 12;
+        const FOLDERS: usize = 40;
+        const FOLDER_FILES: usize = 20;
+
+        let _log = diagnostic_log()?;
+        let directory = tempfile::tempdir()?;
+        let main = committed_workspace(directory.path())?;
+        for folder in 0..FOLDERS {
+            let folder = main.join(format!("folder_{folder}"));
+            std::fs::create_dir(&folder)?;
+            for file in 0..FOLDER_FILES {
+                std::fs::write(folder.join(format!("file_{file}.txt")), "a note\n")?;
+            }
+        }
+        rift_history::fixture::commit_all(&main, "add notes");
+        let server = repository_server(&main).await?;
+        let _ = repository_symbol(&server, &main, "amber").await?;
+
+        for round in 0..ROUNDS {
+            let parent = tempfile::tempdir()?;
+            let linked = add_linked_worktree(&main, parent.path())?;
+            let _ = repository_symbol(&server, &linked, "amber").await?;
+            let (root, removed) = (main.clone(), linked.clone());
+            tokio::task::spawn_blocking(move || {
+                let removed = removed.to_str().expect("temporary path is UTF-8");
+                rift_history::fixture::git(&root, &["worktree", "remove", removed]);
+            })
+            .await
+            .map_err(|error| format!("removal {round} of {ROUNDS} failed: {error}"))?;
+            assert!(!linked.exists(), "removal {round} left the folder behind");
+        }
+
+        let _ = repository_symbol(&server, &main, "amber").await?;
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(STEP_MAX).await;
+        stopped?;
+        Ok(())
+    }
+
     /// A worktree leaves while the system holds the release of its file watcher, a read serves
     /// it again meanwhile, and the server stops.
     #[cfg(not(windows))]
@@ -7076,6 +7127,37 @@ mod tests {
             "{fields}"
         );
         drop(held);
+        Ok(())
+    }
+
+    /// A client beside the server of a folder that became part of the repository is told that
+    /// this server leaves by itself, and what to do when it does not.
+    #[tokio::test]
+    async fn a_held_worktree_index_names_the_server_of_the_folder_before_git_init()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = committed_workspace(directory.path())?;
+        let mut registry = unserved_registry(&root)?;
+        registry.common_directory = std::fs::canonicalize(root.join(".git"))?;
+        let registry = Arc::new(registry);
+        let _folder_server = crate::election::claim(&root)?;
+
+        let refusal = registry
+            .workspace_for(&root, |_| ())
+            .await
+            .map(drop)
+            .expect_err("the folder's server holds the index");
+        let answer = registry.refusal_response(refusal).await;
+        let body = axum::body::to_bytes(answer.into_body(), 4096).await?;
+        let body: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(body["refusal"], "held", "{body}");
+        assert_eq!(
+            body["detail"],
+            "another process holds this worktree's index; a rift server started before this \
+             folder became part of the repository may still serve it and leaves within \
+             seconds: retry, and if this repeats, run `rift server stop` in this folder or end \
+             that process"
+        );
         Ok(())
     }
 

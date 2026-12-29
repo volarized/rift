@@ -15,6 +15,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use notify::{RecursiveMode, Watcher as _};
+use rift_core::constants::RIFT_STATE_DIRECTORY;
 use rift_error::{RiftError, errors};
 use rift_history::Repository;
 use rmcp::ErrorData;
@@ -243,16 +244,20 @@ struct ControlFiles {
 
 impl ControlFiles {
     /// Watches the control folders below `common_directory` and notifies `wake` of each
-    /// event but a read.
+    /// event but a read and a change of Rift's own folder there.
     fn watch(common_directory: &Path, wake: Arc<Notify>) -> notify::Result<Self> {
         let lost: Arc<[AtomicBool; 3]> = Arc::new(std::array::from_fn(|_| AtomicBool::new(false)));
         let folders = control_folders(common_directory);
         let removed = Arc::clone(&lost);
+        let state_directory = common_directory.join(RIFT_STATE_DIRECTORY);
         let watcher =
             notify::recommended_watcher(move |outcome: notify::Result<notify::Event>| {
                 if let Ok(event) = &outcome {
-                    // Reading a control file reports an access; it never wakes a look.
-                    if matches!(event.kind, notify::EventKind::Access(_)) {
+                    // Reading a control file reports an access; it never wakes a look, and
+                    // neither does Rift's own folder, whose times a capture can set.
+                    if matches!(event.kind, notify::EventKind::Access(_))
+                        || only_below(event, &state_directory)
+                    {
                         return;
                     }
                     if matches!(event.kind, notify::EventKind::Remove(_)) {
@@ -297,6 +302,11 @@ impl ControlFiles {
         }
         Ok(())
     }
+}
+
+/// Whether `event` names paths, each of them `folder` or below it.
+fn only_below(event: &notify::Event, folder: &Path) -> bool {
+    !event.paths.is_empty() && event.paths.iter().all(|path| path.starts_with(folder))
 }
 
 /// The folders of Git's control files: the main `HEAD`, the worktree list and the references.
@@ -584,6 +594,26 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(10), changes.changed()).await??;
         }
         Ok(())
+    }
+
+    /// An event of Rift's own folder tells nothing about Git's control files. One that also
+    /// names a control file does, and so does one without a path, as after lost events.
+    #[test]
+    fn only_events_of_the_state_folder_alone_are_left_out() {
+        let common = Path::new("repository/.git");
+        let state = common.join(RIFT_STATE_DIRECTORY);
+        let event = |paths: &[PathBuf]| {
+            paths
+                .iter()
+                .cloned()
+                .fold(notify::Event::default(), notify::Event::add_path)
+        };
+        let (head, document) = (common.join("HEAD"), state.join("server.json"));
+        assert!(only_below(&event(std::slice::from_ref(&state)), &state));
+        assert!(only_below(&event(&[state.clone(), document]), &state));
+        assert!(!only_below(&event(std::slice::from_ref(&head)), &state));
+        assert!(!only_below(&event(&[state.clone(), head]), &state));
+        assert!(!only_below(&event(&[]), &state));
     }
 
     #[tokio::test]

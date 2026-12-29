@@ -81,7 +81,8 @@ pub(crate) const WORKSPACE_HELD_HEADER: &str = "x-rift-workspace-held";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceRefusal {
     /// Another process holds the workspace's lease on `.rift/server.lock`: a command that
-    /// works on its databases, or a server started before the repository shared one.
+    /// works on its databases, or the server of the folder before it became part of the
+    /// repository.
     Held,
     /// The workspace's common Git directory is not the one the server serves.
     Outside,
@@ -125,9 +126,9 @@ impl WorkspaceRefusal {
         match self {
             Self::Held => {
                 "another process holds this worktree's index; a rift server started before \
-                 the repository shared one server may still serve it: run `rift server stop` \
-                 in this worktree, which stops that server alone, or end that process, then \
-                 retry"
+                 this folder became part of the repository may still serve it and leaves \
+                 within seconds: retry, and if this repeats, run `rift server stop` in this \
+                 folder or end that process"
                     .to_owned()
             }
             Self::Outside => {
@@ -348,6 +349,7 @@ pub(crate) async fn serve_http_with_storage_for_owner(
         search_index: Some(search_index),
         logs,
         repository_workspaces: None,
+        restart: crate::ServerRestart::default(),
     })
 }
 
@@ -367,6 +369,7 @@ pub struct HttpServer {
     pub(crate) search_index: Option<Arc<rift_search::SearchIndex>>,
     pub(crate) logs: Option<Arc<rift_tracing::LogStore>>,
     pub(crate) repository_workspaces: Option<Arc<RepositoryWorkspaceRegistry>>,
+    pub(crate) restart: crate::ServerRestart,
 }
 
 /// The index database and the metrics database of a stopped server, closed
@@ -618,14 +621,10 @@ impl HttpServer {
         &self.identity
     }
 
-    /// The mark a repository server sets when it stops to restart on a change of the main
-    /// worktree's `rift.toml`; a workspace server never sets it.
+    /// The mark the server sets when it stops to restart.
     #[must_use]
     pub fn restart(&self) -> crate::ServerRestart {
-        self.repository_workspaces
-            .as_ref()
-            .map(|registry| registry.restart())
-            .unwrap_or_default()
+        self.restart.clone()
     }
 
     /// The `[server]` table the server runs with now.
@@ -2045,6 +2044,7 @@ mod tests {
                 search_index: None,
                 logs: None,
                 repository_workspaces: None,
+                restart: crate::ServerRestart::default(),
             };
             let (occupied, ready) = tokio::sync::oneshot::channel();
             let (release, released) = std::sync::mpsc::sync_channel(1);
@@ -2117,6 +2117,7 @@ mod tests {
             search_index: None,
             logs: None,
             repository_workspaces: None,
+            restart: crate::ServerRestart::default(),
         };
 
         let started = Instant::now();
@@ -2171,6 +2172,7 @@ mod tests {
             search_index: None,
             logs: None,
             repository_workspaces: None,
+            restart: crate::ServerRestart::default(),
         };
 
         let started = Instant::now();
@@ -2268,6 +2270,7 @@ mod tests {
             search_index: None,
             logs: None,
             repository_workspaces: None,
+            restart: crate::ServerRestart::default(),
         };
 
         let started = Instant::now();
@@ -2817,6 +2820,7 @@ mod tests {
             search_index: None,
             logs: None,
             repository_workspaces: None,
+            restart: crate::ServerRestart::default(),
         }
     }
 
