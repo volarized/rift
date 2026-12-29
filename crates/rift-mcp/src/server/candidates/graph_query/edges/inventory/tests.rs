@@ -1382,3 +1382,66 @@ async fn a_package_the_index_does_not_hold_is_named_from_its_installed_sources()
     service.abort();
     Ok(())
 }
+
+/// A question that needs the edges of the whole project while another one assembles them waits
+/// for that result and holds no place. An assembly whose question has ended keeps its turn.
+#[tokio::test]
+async fn the_edges_of_the_project_are_assembled_by_one_question_at_a_time()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::time::Duration;
+
+    const STEP_MAX: Duration = Duration::from_secs(60);
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    crate::server::hermetic_workspace(&root, "[global]\nenabled=false\n")?;
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='assembled'\nversion='0.1.0'\n[lib]\npath='lib.rs'\n",
+    )?;
+    std::fs::write(
+        root.join("lib.rs"),
+        "pub fn called() {}\npub fn caller() { called() }\n",
+    )?;
+    let limits = rift_index::WorkspaceIndexLimits::default();
+    for ends_early in [false, true] {
+        let mut server = RiftMcp::build_settled(&root, limits).await?;
+        server.lanes = crate::blocking::WorkerLanes::isolated(1, 60_000);
+        let reads = Arc::clone(&server.published.read().await.current.reads);
+        assert!(!reads.holds_edges());
+        let question = {
+            let (server, reads) = (server.clone(), Arc::clone(&reads));
+            async move { server.assembled_edges(&reads).await }
+        };
+        if ends_early {
+            // The thread of the lane is taken, so the assembly cannot end yet.
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            server.lanes.read.rayon_pool.spawn(move || {
+                let _ = held.recv_timeout(STEP_MAX);
+            });
+            let question = tokio::spawn(question);
+            tokio::time::timeout(STEP_MAX, async {
+                while !reads.holds_edges() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+            question.abort();
+            assert!(question.await.is_err(), "the question ended");
+            let turn = reads.edge_assembly();
+            assert!(turn.try_lock().is_err(), "its assembly goes on");
+            release.send(())?;
+            drop(tokio::time::timeout(STEP_MAX, turn.lock_owned()).await?);
+        } else {
+            let turn = reads.edge_assembly().lock_owned().await;
+            let mut question = tokio::spawn(question);
+            let early = tokio::time::timeout(Duration::from_millis(200), &mut question).await;
+            assert!(early.is_err(), "it waits for the running assembly");
+            assert_eq!(server.lanes.read.operations.available_permits(), 1);
+            reads.edges()?;
+            drop(turn);
+            tokio::time::timeout(STEP_MAX, question).await???;
+        }
+        server.validation.cancellation.cancel();
+    }
+    Ok(())
+}

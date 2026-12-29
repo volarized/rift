@@ -1560,14 +1560,14 @@ impl<'request> AdjacencyWalk<'request> {
         }
         self.ensure_local().await?;
         let reads = &self.resolved.published.reads;
+        // The calls of every seed follow, so their captured edges are read together.
+        self.server.assembled_edges(reads).await?;
         let capture = Arc::clone(reads);
         let (seeds, coverage) = self
             .server
             .lanes
             .read
             .run("local reverse caller seeds", move || {
-                // The calls of every seed follow, so their captured edges are read together.
-                capture.edges()?;
                 capture.local_search_view_input()?.semantic_seeds()
             })
             .await?;

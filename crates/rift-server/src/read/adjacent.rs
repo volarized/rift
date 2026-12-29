@@ -63,6 +63,8 @@ impl AddressEdges<'_> {
 pub(super) struct HeldEdges {
     /// Every captured edge, once a read needs all of them.
     pub(super) whole: OnceLock<CapturedEdges>,
+    /// Whose turn it is to assemble `whole`.
+    pub(super) assembly: Arc<tokio::sync::Mutex<()>>,
     adjacent: Mutex<Adjacent>,
 }
 

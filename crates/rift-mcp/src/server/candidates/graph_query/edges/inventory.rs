@@ -552,6 +552,42 @@ impl RiftMcp {
         Ok(read)
     }
 
+    /// Assembles the captured edges of the whole project, once for each state of the index.
+    ///
+    /// A question that comes while they are being assembled waits for them without a place of
+    /// the read lane. The assembly of a question that ended meanwhile goes on and keeps its
+    /// turn, because the next one uses the result.
+    pub(super) async fn assembled_edges(
+        &self,
+        reads: &Arc<rift_server::ReadService>,
+    ) -> Result<(), RiftError> {
+        if reads.holds_edges() {
+            return Ok(());
+        }
+        let turn = tokio::select! {
+            turn = reads.edge_assembly().lock_owned() => turn,
+            () = crate::blocking::request_ended() => {
+                return rift_error::errors::server::read_cancelled().fail();
+            }
+        };
+        if reads.holds_edges() {
+            return Ok(());
+        }
+        let (assembling, capture) = (Arc::clone(reads), Arc::clone(reads));
+        let prepare = move || {
+            // A failure is not held, and the read below reports it.
+            let _ = assembling.edges();
+        };
+        self.lanes
+            .read
+            .run_prepared_while_awaited("edge assembly", prepare, move |_| {
+                let assembled = capture.edges().map(|_| ());
+                drop(turn);
+                assembled
+            })
+            .await
+    }
+
     async fn read_engine_inventory(
         &self,
         resolved: &ResolvedWorkspace,
@@ -569,28 +605,20 @@ impl RiftMcp {
         let capture = Arc::clone(&reads);
         let asked = Arc::clone(engines);
         let selection = inventory.facts;
-        // Each engine answer below is compared with the captured edges of its seeds.
-        let compared = seeds.len() > 1 && reads.uses_edge_engines(engines);
-        let shared = Arc::clone(&reads);
-        let prepare = move || {
-            if compared {
-                // A failure is not held, and the read below reports it.
-                let _ = shared.edges();
-            }
-        };
+        if seeds.len() > 1 && reads.uses_edge_engines(engines) {
+            // Each engine answer below is compared with the captured edges of its seeds.
+            self.assembled_edges(&reads).await?;
+        }
         let (files, mut read, sources) = self
             .lanes
             .read
-            .run_prepared_while_awaited("engine inventory files", prepare, move |awaited| {
+            .run_while_awaited("engine inventory files", move |awaited| {
                 #[cfg(test)]
                 if let Some(started) = started {
                     started(awaited);
                 }
                 if awaited.is_cancelled() {
                     return rift_error::errors::server::read_cancelled().fail();
-                }
-                if compared {
-                    capture.edges()?;
                 }
                 let sources = if selection.reads_uses() {
                     rift_server::DocumentSources::of(&capture)

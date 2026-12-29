@@ -593,6 +593,19 @@ impl ReadService {
         Ok(self.captured_edges.whole.get_or_init(|| edges))
     }
 
+    /// Whether [`Self::edges`] has them already and answers at once.
+    #[must_use]
+    pub fn holds_edges(&self) -> bool {
+        self.captured_edges.whole.get().is_some()
+    }
+
+    /// The turn to assemble [`Self::edges`]. The holder keeps it until it has them, so whoever
+    /// waits for the turn finds them held.
+    #[must_use]
+    pub fn edge_assembly(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.captured_edges.assembly)
+    }
+
     /// How many static uses this snapshot captured.
     #[must_use]
     pub fn static_use_count(&self) -> usize {
