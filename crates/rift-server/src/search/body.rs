@@ -87,9 +87,7 @@ impl<'store> BodyMatching<'store> {
         range: &Range<u64>,
         pool: &mut BodyMatchPool<DocumentIdentity>,
     ) {
-        let Some(ResolvedCandidate::SourceFile(file)) =
-            resolve_file(index, row.identity().as_str())
-        else {
+        let Some(ResolvedCandidate::SourceFile(file)) = resolve_file(index, row.identity()) else {
             return;
         };
         let bounds = usize::try_from(range.start)

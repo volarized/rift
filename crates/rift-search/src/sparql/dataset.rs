@@ -485,6 +485,60 @@ impl GraphDatasetBuilder {
         true
     }
 
+    /// Moves each triple that every candidate of a shared symbol IRI has into the default graph:
+    /// no choice between them changes it. An IRI stays as it is when each of its candidates has
+    /// resolver facts, since a resolution can then keep none of them. Stops between two IRIs
+    /// once `cancelled` holds, and returns whether it reached the end.
+    fn settle_common_facts(&mut self, cancelled: &dyn Fn() -> bool) -> bool {
+        let mut shared = BTreeMap::<String, BTreeSet<&OccurrenceCandidate>>::new();
+        for candidate in self.choices.keys().flatten() {
+            shared
+                .entry(candidate_iri(candidate))
+                .or_default()
+                .insert(candidate);
+        }
+        let own_graph = |candidate: &&OccurrenceCandidate| {
+            let alone = BTreeSet::from([(*candidate).clone()]);
+            self.choices.get(&alone).cloned()
+        };
+        let graphs = shared
+            .values()
+            .filter(|candidates| {
+                candidates.len() > 1
+                    && candidates
+                        .iter()
+                        .any(|candidate| candidate.binding.facts().is_empty())
+            })
+            .filter_map(|candidates| candidates.iter().map(own_graph).collect())
+            .collect::<Vec<Vec<NamedNode>>>();
+        for graphs in graphs {
+            if cancelled() {
+                return false;
+            }
+            let Some((first, others)) = graphs.split_first() else {
+                continue;
+            };
+            let common = self
+                .dataset
+                .quads_for_graph_name(first)
+                .map(Triple::from)
+                .filter(|triple| {
+                    others
+                        .iter()
+                        .all(|graph| self.dataset.contains(triple.as_ref().in_graph(graph)))
+                })
+                .collect::<Vec<_>>();
+            for triple in common {
+                for graph in &graphs {
+                    self.dataset.remove(triple.as_ref().in_graph(graph));
+                }
+                self.dataset
+                    .insert(triple.as_ref().in_graph(GraphNameRef::DefaultGraph));
+            }
+        }
+        true
+    }
+
     /// Adds the triples of one fact, unless the query was cancelled.
     fn insert_fact(
         &mut self,
@@ -626,6 +680,7 @@ impl GraphDatasetBuilder {
     #[must_use]
     pub fn build(mut self) -> GraphDataset {
         self.settle_sole_candidates(&|| false);
+        self.settle_common_facts(&|| false);
         self.settled()
     }
 
@@ -638,7 +693,8 @@ impl GraphDatasetBuilder {
         mut self,
         cancellation: &QueryCancellation,
     ) -> Result<GraphDataset, RiftError> {
-        if !self.settle_sole_candidates(&|| cancellation.is_cancelled()) {
+        let cancelled = || cancellation.is_cancelled();
+        if !self.settle_sole_candidates(&cancelled) || !self.settle_common_facts(&cancelled) {
             return errors::search::query_cancelled().fail();
         }
         Ok(self.settled())

@@ -23,7 +23,8 @@ use rift_protocol::read::{
     Language, ProjectPath, SourceKind, SourceLocationKind, SymbolOrigin, TextRange,
 };
 use rift_ranking::{
-    DocumentFields, DocumentKind, IndexDocument, SearchableField as RankingField, identifier_terms,
+    DocumentFields, DocumentIdentity, DocumentKind, IndexDocument, SearchableField as RankingField,
+    identifier_terms,
 };
 
 use crate::chunk::text_chunks;
@@ -1182,6 +1183,7 @@ fn media_type(format: DocumentationSourceFormat) -> &'static str {
     }
 }
 
+/// The ranges `path` is indexed in, each under the identity its ranked document has.
 fn regular_chunks(
     path: &CoreProjectPath,
     text: &str,
@@ -1194,7 +1196,7 @@ fn regular_chunks(
             identity: if text.len() <= chunk_bytes_max {
                 path.as_str().to_owned()
             } else {
-                format!("{}#{index}", path.as_str())
+                DocumentIdentity::for_file_part(path, index).into_inner()
             },
             range: chunk_range(chunk.byte_offset(), chunk.content()),
         })
@@ -1886,6 +1888,38 @@ mod tests {
                 rift_protocol::documentation::DocumentationWarningKind::MalformedSource,
             ))
         );
+    }
+
+    /// A ranked part leads to its documentation by the identity that both have.
+    #[test]
+    fn a_split_file_has_the_same_parts_in_documentation_and_in_search() {
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        let path = rift_core::ProjectPath::new("guide.md").expect("valid path");
+        let text = "One more line of a long guide.\n".repeat(120);
+        std::fs::write(directory.path().join(path.as_str()), &text).expect("long guide");
+        let workspace = WorkspaceIndex::build(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::new(vec!["**".to_owned()], 1_024),
+        )
+        .expect("workspace index");
+
+        let ranked: Vec<_> = workspace
+            .index_documents()
+            .iter()
+            .filter(|document| document.kind() == rift_ranking::DocumentKind::TextFile)
+            .map(|document| {
+                let identity = document.identity().as_str().to_owned();
+                (identity, document.byte_offset())
+            })
+            .collect();
+        assert!(ranked.len() > 2, "the guide is split: {ranked:?}");
+        let documented: Vec<_> = super::regular_chunks(&path, &text, 1_024)
+            .into_iter()
+            .map(|chunk| (chunk.identity, Some(chunk.range.start)))
+            .collect();
+        assert_eq!(documented, ranked);
     }
 
     fn warning_kind(

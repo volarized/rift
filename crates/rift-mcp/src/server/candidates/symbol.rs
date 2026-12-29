@@ -889,6 +889,7 @@ fn candidate_read(
     if missing != MissingSymbols::Unexplained {
         reads.explain_missing(&mut symbols)?;
     }
+    reads.place_sources(&mut symbols);
     Ok(SymbolCandidateReads {
         context: None,
         revision: served,

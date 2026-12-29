@@ -1750,6 +1750,20 @@ impl ReadService {
         }
     }
 
+    /// The name an answer computed from this service keeps while the indexed text stays: the
+    /// commit it was built at, or the revision since which no indexed text of the working
+    /// tree moved. [`Self::served_revision`] moves with the stat of a file too.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] when the captured commit id or tree revision is not valid.
+    pub fn text_revision(&self) -> Result<Revision, RiftError> {
+        match &self.revision {
+            Some(commit) => Revision::commit(&commit.0),
+            None => Revision::tree(&self.index.text_revision().to_string()),
+        }
+    }
+
     /// Whether this service answers from the staged files.
     #[must_use]
     pub const fn serves_staged(&self) -> bool {

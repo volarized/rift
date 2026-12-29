@@ -69,7 +69,9 @@ impl RecordingUpstream {
             inputs.precise.push(rift_server::SearchCandidateInput {
                 kind: rift_ranking::RankingInputKind::Identifier,
                 order: vec![rift_server::SearchCandidateItem {
-                    hit: serde_json::from_value(retrieval["results"][0].clone()).expect("hit"),
+                    hit: Arc::new(
+                        serde_json::from_value(retrieval["results"][0].clone()).expect("hit"),
+                    ),
                     ranked: rift_ranking::RankedIdentity::new(
                         rift_ranking::DocumentIdentity::new("beacon").expect("identity"),
                         rift_ranking::FieldSet::of(rift_ranking::SearchableField::Name),
@@ -86,7 +88,9 @@ impl RecordingUpstream {
                 .iter_mut()
                 .flat_map(|input| &mut input.order)
             {
-                if let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &mut item.hit.hit {
+                if let rift_protocol::read::SearchHitTarget::Symbol { symbol } =
+                    &mut Arc::make_mut(&mut item.hit).hit
+                {
                     symbol.fqdn = Some(
                         rift_protocol::identity::SymbolAddress::parse(
                             "rift://symbol/rust/beacon#beacon",

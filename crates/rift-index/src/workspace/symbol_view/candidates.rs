@@ -122,7 +122,7 @@ impl WorkspaceIndex {
             rift_protocol::read::SourceKind::Authored,
         )?;
         let mut rows = Vec::new();
-        for extension in [
+        let extensions = [
             Ext::Dmts,
             Ext::Dcts,
             Ext::Dts,
@@ -134,12 +134,15 @@ impl WorkspaceIndex {
             Ext::Mjs,
             Ext::Cjs,
             Ext::Js,
-        ] {
-            let path = format!("{module}{}", extension.as_str());
+        ];
+        let extensions = extensions.iter().map(|extension| extension.as_str());
+        // A file without an extension is imported by its full name.
+        for extension in std::iter::once("").chain(extensions) {
+            let path = format!("{module}{extension}");
             let Some(file) = self.files.get(path.as_str()) else {
                 continue;
             };
-            if file.syntax().language().name != language.name {
+            if self.file_module(&path, file).as_ref() != Some(address) {
                 continue;
             }
             let owner = address.clone();
@@ -165,6 +168,31 @@ impl WorkspaceIndex {
             ));
         }
         Ok(rows)
+    }
+
+    /// The modules of JavaScript and TypeScript files that no record declares, in address order.
+    ///
+    /// Every such file is a module, and [`Self::symbol_candidates`] reads one by its address. A
+    /// record exists for the ones an edge or a declaration names, so an inventory of the
+    /// records alone leaves the others out. Walks the served files once.
+    #[must_use]
+    pub fn undeclared_file_modules(&self) -> BTreeSet<SymbolAddress> {
+        let modules = self
+            .files
+            .iter()
+            .filter_map(|(path, file)| self.file_module(path.as_str(), file));
+        modules.filter(|module| !self.declares(module)).collect()
+    }
+
+    /// The module that the JavaScript or TypeScript file at `path` is. A component file, such
+    /// as a `.vue` one, is no module of its own.
+    fn file_module(&self, path: &str, file: &IndexedFile) -> Option<SymbolAddress> {
+        let language = file.syntax().language();
+        if !ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_ecmascript) {
+            return None;
+        }
+        let path = rift_protocol::identity::SymbolPath::file(path, Vec::new());
+        rift_analysis::PackageAnalyzer::symbol_address(&self.owner, language, &path).ok()
     }
 
     /// Candidates of every symbol in `language`, the targets a static use can reach.

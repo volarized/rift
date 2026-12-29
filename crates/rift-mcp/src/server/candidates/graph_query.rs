@@ -482,10 +482,20 @@ impl RiftMcp {
             .revision
             .as_ref()
             .filter(|_| resolved.published.reads.serves_staged());
+        // A file that only got a new time moves the served revision and no row.
+        let text_revision = resolved
+            .published
+            .reads
+            .text_revision()
+            .map_err(read_failure)?;
+        let served = matches!(
+            revision.point(),
+            rift_protocol::revision::RevisionPoint::Tree(_)
+        );
         let key = query_key(
             query,
             params.language,
-            staged.unwrap_or(&revision),
+            staged.unwrap_or(if served { &text_revision } else { &revision }),
             resolved.published.epoch,
             &params.context,
         )
@@ -852,6 +862,14 @@ impl RiftMcp {
                  that clause",
             )));
         }
+        let reads_no_edges = query.symbol_selection().is_some()
+            || query.history_selection().is_some()
+            || query.syntax_element_selection().is_some()
+            || query.reads_only_package_namespaces()
+            || !query.reads_base();
+        if selected.is_none() && local_semantics.is_none() && !reads_no_edges {
+            return Err(read_failure(not_served(query.unserved())));
+        }
         let acquire = async {
             if let Some(selected) = selected {
                 let rows_stand = !query.is_exact();
@@ -866,15 +884,8 @@ impl RiftMcp {
                         deadline,
                     )
                     .await?))
-            } else if query.symbol_selection().is_some()
-                || query.history_selection().is_some()
-                || query.syntax_element_selection().is_some()
-                || query.reads_only_package_namespaces()
-                || !query.reads_base()
-            {
-                Ok(Ok(AcquiredAdjacency::default()))
             } else {
-                Err(edges::coverage_failure())
+                Ok(Ok(AcquiredAdjacency::default()))
             }
         };
         let result = match answered_by(deadline.at(), Box::pin(acquire)).await {
@@ -1488,7 +1499,8 @@ fn local_graph(
 /// Names one answer, and the epoch of the publication it is read from.
 ///
 /// The epoch stands apart from the name: files the index leaves out move it too, and the
-/// later pages of an answer keep their first page's answer across such a move.
+/// later pages of an answer keep their first page's answer across such a move. So does the
+/// time of an indexed file whose text stays, because the name holds the revision of the text.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct QueryKey {
     answer: Vec<u8>,
@@ -2315,6 +2327,52 @@ mod tests {
         Ok(())
     }
 
+    /// The tree revision `server` publishes now.
+    async fn served_tree(server: &RiftMcp) -> TestResult<String> {
+        Ok(server
+            .published
+            .read()
+            .await
+            .current
+            .reads
+            .tree_revision()
+            .to_owned())
+    }
+
+    /// The rows on page `page` of the answer to `query`, seven to a page.
+    async fn rows_on_page(
+        server: &RiftMcp,
+        query: &str,
+        page: u64,
+    ) -> Result<(Vec<String>, Pagination), String> {
+        let request = QueryParams {
+            context: SymbolNamespace::Local,
+            query: query.to_owned(),
+            page,
+            max_results: 7,
+            ..Default::default()
+        };
+        let output = server
+            .graph_query(request)
+            .await
+            .map_err(|error| format!("{error:?}"))?
+            .0;
+        let QueryReadResult::Results(answer) = output.result else {
+            return Err(format!("query result: {:?}", output.result));
+        };
+        let rows = match answer.answer {
+            QueryAnswer::Bindings { bindings, .. } => {
+                bindings.iter().map(|row| format!("{row:?}")).collect()
+            }
+            QueryAnswer::Graph { triples } => {
+                triples.iter().map(|triple| format!("{triple:?}")).collect()
+            }
+            QueryAnswer::Boolean { .. } => Vec::new(),
+        };
+        let pagination = answer.pagination.ok_or("a paged answer")?;
+        Ok((rows, pagination))
+    }
+
     /// The pages of one answer hold each of its rows once, whatever the form of the query and
     /// without a revision in the request. After an edit a later page is refused.
     #[tokio::test]
@@ -2334,37 +2392,6 @@ mod tests {
         let root = directory.path().canonicalize()?;
         let server =
             RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
-        let read = |query: &str, page: u64| {
-            let request = QueryParams {
-                context: rift_protocol::identity::SymbolNamespace::Local,
-                query: query.to_owned(),
-                page,
-                max_results: 7,
-                ..Default::default()
-            };
-            let server = server.clone();
-            async move {
-                let output = server
-                    .graph_query(request)
-                    .await
-                    .map_err(|error| format!("{error:?}"))?
-                    .0;
-                let QueryReadResult::Results(answer) = output.result else {
-                    return Err(format!("query result: {:?}", output.result));
-                };
-                let rows: Vec<String> = match answer.answer {
-                    QueryAnswer::Bindings { bindings, .. } => {
-                        bindings.iter().map(|row| format!("{row:?}")).collect()
-                    }
-                    QueryAnswer::Graph { triples } => {
-                        triples.iter().map(|triple| format!("{triple:?}")).collect()
-                    }
-                    QueryAnswer::Boolean { .. } => Vec::new(),
-                };
-                let pagination = answer.pagination.ok_or("a paged answer")?;
-                Ok::<_, String>((rows, pagination))
-            }
-        };
         let functions = "?symbol a :Symbol; :name ?name; :kind 'function'";
         let forms = [
             (format!("SELECT ?name {{ {functions} }}"), Some(FUNCTIONS)),
@@ -2380,15 +2407,15 @@ mod tests {
             (format!("DESCRIBE ?symbol {{ {functions} }}"), None),
         ];
         for (query, expected) in &forms {
-            let (mut rows, pagination) = read(query, 1).await?;
+            let (mut rows, pagination) = rows_on_page(&server, query, 1).await?;
             for page in 2..=pagination.pages {
                 // Another reader asks the same query between two pages of this one. A LIMIT
                 // without an order can give that reader other rows.
                 if expected.is_some() && !query.contains("LIMIT") {
-                    let (first, _) = read(query, 1).await?;
+                    let (first, _) = rows_on_page(&server, query, 1).await?;
                     assert_eq!(first, rows[..first.len()], "{query}");
                 }
-                let (more, later) = read(query, page).await?;
+                let (more, later) = rows_on_page(&server, query, page).await?;
                 assert_eq!(later.total, pagination.total, "{query}");
                 rows.extend(more);
             }
@@ -2402,15 +2429,48 @@ mod tests {
             let distinct = rows.iter().collect::<std::collections::BTreeSet<_>>();
             assert_eq!(distinct.len(), total, "{query}: {rows:?}");
         }
+        // A later page continues page 1 while the indexed text stays: over a new time of a
+        // file, a save of the same bytes, and a new file the index leaves out.
+        let query = &forms[0].0;
+        let seconds = std::time::Duration::from_secs;
+        let time = |after: u64| std::time::UNIX_EPOCH + seconds(1_750_000_000 + after);
+        for (step, name) in [(1, "lib.rs"), (2, "lib.rs"), (3, "image.rs")] {
+            let (first, _) = rows_on_page(&server, query, 1).await?;
+            let before = served_tree(&server).await?;
+            match step {
+                2 => std::fs::write(root.join(name), &source)?,
+                3 => std::fs::write(root.join(name), b"a\0b")?,
+                _ => {}
+            }
+            std::fs::File::options()
+                .write(true)
+                .open(root.join(name))?
+                .set_modified(time(step))?;
+            server
+                .validation
+                .observe_paths([rift_core::ProjectPath::new(name)?])?;
+            // The read can serve a retained page while an observed edit is still pending.
+            crate::server::tests::wait_for_complete_publication(&server)
+                .await
+                .map_err(|error| error.to_string())?;
+            let (second, _) = rows_on_page(&server, query, 2).await?;
+            assert_ne!(served_tree(&server).await?, before, "{name}, step {step}");
+            assert_eq!(second.len(), 7, "{name}, step {step}");
+            assert!(second.iter().all(|row| !first.contains(row)), "{second:?}");
+        }
         std::fs::write(
             root.join("lib.rs"),
             format!("{source}pub fn gamma() {{}}\n"),
         )?;
         server.validation.observe_whole_workspace()?;
-        let query = &forms[0].0;
-        let refused = read(query, 2).await.expect_err("the files changed");
+        crate::server::tests::wait_for_complete_publication(&server)
+            .await
+            .map_err(|error| error.to_string())?;
+        let refused = rows_on_page(&server, query, 2)
+            .await
+            .expect_err("the files changed");
         assert!(refused.contains("read page 1 again"), "{refused}");
-        let moved = read(query, 1).await?.1.total;
+        let moved = rows_on_page(&server, query, 1).await?.1.total;
         assert_eq!(usize::try_from(moved)?, FUNCTIONS + 1);
         Ok(())
     }
@@ -3949,18 +4009,14 @@ pub fn beta() {}
                 ..Default::default()
             })
             .await
-            .map_err(|failure| format!("{failure:?}"))?
-            .0
-            .result;
+            .map(|answer| answer.0.result);
+        let Err(refused) = unsupported else {
+            return Err(format!("expected a refusal, got {unsupported:?}").into());
+        };
+        let refused = format!("{refused:?}");
         assert!(
-            matches!(
-                unsupported,
-                QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                    reason: SymbolUnavailableReason::NoResultsFound,
-                    ..
-                })
-            ),
-            "{unsupported:?}"
+            refused.contains("the unknown property `:unservedNamespaceField`"),
+            "{refused}"
         );
         Ok(())
     }

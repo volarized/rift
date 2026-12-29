@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use strum::VariantArray as _;
+
 use rift_error::{ErrorSlug, RiftError, errors};
 use rift_protocol::read::{
     Edge, EdgeKind, Language, SourceAddress, SourceUnitSpan, SymbolAddress, TextRange,
@@ -10,7 +12,8 @@ use rift_protocol::revision::Revision;
 use super::{
     GraphAnswer, GraphDataset, GraphDatasetBuilder, GraphFact, GraphLimits, GraphQuery, GraphTerm,
     HistoryEvent, QueryCancellation, RevisionIri, SemanticEdges, SemanticInventory, SymbolRelation,
-    SymbolSelection, SyntaxAddress, SyntaxFact, SyntaxLocation,
+    SymbolSelection, SyntaxAddress, SyntaxFact, SyntaxLocation, VocabularyClass,
+    VocabularyProperty, VocabularyResource,
 };
 
 const MAIN: &str = "rift://symbol/rust/app/main";
@@ -1162,6 +1165,7 @@ fn a_query_for_calls_alone_reads_no_other_kind_of_use() {
         "SELECT ?a ?b { ?a :calls+ ?b }",
         "SELECT ?a ?b { ?a ^:calls ?b }",
         "SELECT ?n ?m { ?a :calls ?b ; :name ?n . ?b :name ?m }",
+        "SELECT ?a ?k { ?a :calls ?b; :kind ?k }",
         "SELECT ?a ?c { ?a :calls ?b OPTIONAL { ?b :calls ?c } }",
         "SELECT ?a ?b { { ?a :calls ?b } UNION { ?b :calls ?a } }",
         "SELECT ?a ?b { ?a :calls ?b { SELECT ?b { ?b :calls ?c } } }",
@@ -1200,11 +1204,336 @@ fn a_query_for_calls_alone_reads_no_other_kind_of_use() {
         "SELECT ?a ?b { ?a :calls* ?b }",
         "SELECT ?a ?b { ?a :calls? ?b }",
         "SELECT ?a ?b { ?a :calls ?c . ?c !:references ?b }",
-        "SELECT ?a ?k { ?a :calls ?b; :kind ?k }",
         "SELECT ?a ?b { GRAPH ?g { ?a :calls ?b } }",
     ] {
         let query = GraphQuery::parse(text, &limits).expect("query parses");
         assert_eq!(query.semantic_inventory(), None, "{text}");
+    }
+}
+
+/// The class adds nothing to a pattern that only a symbol can match, whichever property of
+/// symbols it reads and wherever the algebra puts it.
+#[test]
+fn the_symbol_class_selects_the_same_facts_as_a_pattern_only_symbols_match() {
+    let limits = GraphLimits::default();
+    let symbol = VocabularyResource::Class(VocabularyClass::Symbol);
+    let properties = VocabularyProperty::VARIANTS
+        .iter()
+        .filter(|property| property.definition().subjects.contains(&symbol));
+    for property in properties {
+        for shape in [
+            "SELECT * { ^?s :name 'hub'; <P> ?o }".to_owned(),
+            "SELECT * { ^?s :name ?n; <P> ?o; :kind ?k; :language ?l }".to_owned(),
+            "SELECT * { ^?s :name 'hub' OPTIONAL { ?s <P> ?o } }".to_owned(),
+            "SELECT * { ^?s :name 'hub' FILTER EXISTS { ?s <P> ?o } }".to_owned(),
+            "SELECT * { ^?s :name 'hub' MINUS { ?s <P> ?o } }".to_owned(),
+            "SELECT * { { ^?s :name 'hub'; <P> ?o } UNION { ^?s <P> ?o; :name 'spare' } }"
+                .to_owned(),
+            "SELECT * { ^?s :name 'hub' { SELECT ?s ?o { ?s <P> ?o } } }".to_owned(),
+            "SELECT * { ?s :name 'hub' { ?s :revision ?r OPTIONAL { ^?s <P> ?o } } }".to_owned(),
+            "SELECT * { ?s :name 'hub' { ?s :revision ?r MINUS { ^?s <P> ?o } } }".to_owned(),
+            "SELECT * { ?s :name 'hub' { ?s :revision ?r FILTER EXISTS { ^?s <P> ?o } } }"
+                .to_owned(),
+            // With a constant subject, two free objects would form a cartesian product.
+            format!("SELECT * {{ ^<{PARSE}> <P> ?o; :kind 'function' }}"),
+            format!("SELECT * {{ VALUES ?s {{ <{PARSE}> }} ^?s <P> ?o; :kind ?k }}"),
+        ] {
+            let read = |class: bool| {
+                let mut text = String::new();
+                for part in shape.split('^') {
+                    let subject = part.split(' ').next().unwrap_or_default();
+                    if class && (subject == "?s" || subject.ends_with('>')) {
+                        text.extend([subject, " a :Symbol . "]);
+                    }
+                    text.push_str(part);
+                }
+                let text = text.replace("<P>", &property.iri().to_string());
+                let query = GraphQuery::parse(&text, &limits).expect("query parses");
+                let inventory = query
+                    .semantic_inventory()
+                    .map(|required| SemanticInventory {
+                        symbol_class: false,
+                        ..required
+                    });
+                let selected = format!(
+                    "{inventory:?} {:?} {:?} {:?} {:?}",
+                    query.symbol_selection(),
+                    query.history_selection(),
+                    query.adjacency_selection(),
+                    query.constant_names(),
+                );
+                (text, selected)
+            };
+            let ((text, without), (_, with)) = (read(false), read(true));
+            assert_eq!(without, with, "{text}");
+        }
+    }
+}
+
+/// Queries with the names that select the symbols they read. `None` is a query that reads
+/// symbols of any name.
+const STATED_NAMES: &[(&str, Option<&[&str]>)] = &[
+    (
+        "SELECT * { VALUES ?n { 'a' 'b' } ?s a :Symbol; :name ?n }",
+        Some(&["a", "b"]),
+    ),
+    (
+        "SELECT * { ?s a :Symbol; :name ?n FILTER (?n IN ('a', 'b')) }",
+        Some(&["a", "b"]),
+    ),
+    (
+        "SELECT * { ?s a :Symbol; :name ?n FILTER (?n = 'a' || 'b' = ?n) }",
+        Some(&["a", "b"]),
+    ),
+    (
+        "SELECT * { ?s :name ?n; :kind ?k FILTER (?n = 'a' && ?k = 'function') }",
+        Some(&["a"]),
+    ),
+    (
+        "SELECT * { BIND('a' AS ?n) ?s :name ?n; :kind ?k }",
+        Some(&["a"]),
+    ),
+    (
+        "SELECT * { VALUES ?n { 'a' 'b' } ?s :name ?n OPTIONAL { ?s :kind ?k } }",
+        Some(&["a", "b"]),
+    ),
+    (
+        "SELECT * { ?s :name 'a' FILTER EXISTS { ?s :kind 'function' } }",
+        Some(&["a"]),
+    ),
+    (
+        "SELECT * { { ?s :name 'a'; :kind ?k } UNION { ?s :name 'b' } }",
+        Some(&["a", "b"]),
+    ),
+    (
+        "SELECT * { ?s :name 'a' { ?s :revision ?r OPTIONAL { ?s :kind ?k } } }",
+        Some(&["a"]),
+    ),
+    (
+        "SELECT * { ?s :name ?n OPTIONAL { ?s :kind ?k } FILTER (?n = 'a') }",
+        Some(&["a"]),
+    ),
+    // The `BIND` in the `EXISTS` takes a symbol of another name.
+    (
+        "SELECT * { ?s :name 'a' FILTER EXISTS { \
+         BIND(<rift://symbol/rust/app/b> AS ?s) FILTER EXISTS { ?s :kind ?k } } }",
+        None,
+    ),
+    // The condition holds of the name that the `BIND` replaces.
+    (
+        "SELECT * { VALUES ?n { 'a' } FILTER EXISTS { { FILTER (?n = 'a') } \
+         BIND(CONCAT('b', 'c') AS ?n) FILTER EXISTS { ?t :name ?n; :kind 'function' } } }",
+        None,
+    ),
+    (
+        "SELECT * { VALUES ?n { 'a' } FILTER EXISTS { { FILTER (?n = 'a') } \
+         BIND('b' AS ?n) FILTER EXISTS { ?t :name ?n; :kind 'function' } } }",
+        Some(&["b"]),
+    ),
+    // `GRAPH` answers only when the graph has a fact, of any symbol.
+    (
+        "SELECT * { GRAPH <urn:rift:graph:local> {} FILTER NOT EXISTS { ?s :name 'a' } }",
+        None,
+    ),
+    // The first `OPTIONAL` can leave the name open, and the second then binds any.
+    (
+        "SELECT * { VALUES ?n { 'a' } { ?s :name 'b' OPTIONAL { ?s :name ?n; :kind 'class' } \
+         OPTIONAL { ?t :name ?n } } }",
+        None,
+    ),
+    ("SELECT * { ?s :name ?n FILTER (?n != 'a') }", None),
+    (
+        "SELECT * { ?s :name ?n; :kind ?k FILTER (?n = 'a' || ?k = 'class') }",
+        None,
+    ),
+    ("SELECT * { ?s :name ?n FILTER (?n IN ('a', ?k)) }", None),
+    ("SELECT * { ?s :name ?n FILTER (!(?n = 'a')) }", None),
+    ("SELECT * { VALUES ?n { 'a' UNDEF } ?s :name ?n }", None),
+    // Literals that are no plain string.
+    ("SELECT * { ?s :name ?n FILTER (?n = 'a'@en) }", None),
+    ("SELECT * { ?s :name ?n FILTER (?n IN ('a', 5)) }", None),
+    ("SELECT * { VALUES ?n { 'a' 'b'@en } ?s :name ?n }", None),
+    ("SELECT * { BIND(5 AS ?n) ?s :name ?n }", None),
+    // Functions around the name, and conditions that hold for other names too.
+    ("SELECT * { ?s :name ?n FILTER (STR(?n) = 'a') }", None),
+    ("SELECT * { ?s :name ?n FILTER (LCASE(?n) = 'a') }", None),
+    (
+        "SELECT * { ?s :name ?n FILTER (IF(?n = 'a', true, true)) }",
+        None,
+    ),
+    (
+        "SELECT * { ?s :name ?n FILTER (COALESCE(?n = 'a', true)) }",
+        None,
+    ),
+    // One branch leaves the name open.
+    (
+        "SELECT * { { ?s :name 'a' } UNION { ?s a :Symbol; :kind 'class' } }",
+        None,
+    ),
+    (
+        "SELECT * { ?s :name ?n { VALUES ?n { 'a' } } UNION { ?s a :Symbol; :kind 'class' } }",
+        None,
+    ),
+    (
+        "SELECT * { { ?s :name ?n } UNION { ?s a :Symbol; :kind ?k } VALUES ?n { 'a' } }",
+        None,
+    ),
+    // A copy of the name that an `OPTIONAL` can leave unbound.
+    (
+        "SELECT * { ?s a :Symbol OPTIONAL { ?s :name ?n } BIND(?n AS ?m) FILTER (?m = 'a') }",
+        None,
+    ),
+    (
+        "SELECT * { ?s a :Symbol; :kind ?k OPTIONAL { ?s :name ?n } VALUES ?n { 'a' } }",
+        None,
+    ),
+    (
+        "SELECT * { ?s a :Symbol; :kind ?k MINUS { ?s :name 'a' } }",
+        None,
+    ),
+    // The first symbol of the slice can have another name.
+    (
+        "SELECT * { VALUES ?n { 'a' } { SELECT ?s ?n { ?s :name ?n } LIMIT 1 } }",
+        None,
+    ),
+    // The pattern of the `OPTIONAL` keeps a symbol of any name from staying unmatched.
+    (
+        "SELECT * { ?s a :Symbol OPTIONAL { ?s :name ?n } FILTER (?n = 'a') }",
+        None,
+    ),
+];
+
+/// Names a query states select the symbols it reads, wherever it states them.
+#[test]
+fn stated_names_select_the_symbols_of_a_query() {
+    let limits = GraphLimits::default();
+    for &(text, expected) in STATED_NAMES {
+        let query = GraphQuery::parse(text, &limits).expect("query parses");
+        let names = match query.symbol_selection() {
+            Some(SymbolSelection::AnyNamed(names)) => {
+                Some(names.iter().map(String::as_str).collect::<Vec<_>>())
+            }
+            Some(SymbolSelection::All) => None,
+            other => panic!("{text}: {other:?}"),
+        };
+        assert_eq!(names.as_deref(), expected, "{text}");
+    }
+}
+
+/// `:kind` describes more than symbols. A pattern that reads it is served where every solution
+/// has a symbol as its subject, and refused by name where another resource could match.
+#[test]
+fn a_shared_property_is_read_of_symbols_alone() {
+    let limits = GraphLimits::default();
+    for text in [
+        "SELECT ?k { ?s :calls ?t . ?t :kind ?k }".to_owned(),
+        "SELECT ?k { ?s :calls+ ?t . ?t :kind ?k }".to_owned(),
+        "SELECT ?k { ?use rdf:reifies <<( ?s :calls ?t )>> . ?t :kind ?k }".to_owned(),
+        "SELECT ?k { ?u a :Occurrence; :of ?s . ?s :kind ?k }".to_owned(),
+        format!("SELECT ?k {{ VALUES ?s {{ <{PARSE}> }} ?s :kind ?k }}"),
+        format!("SELECT ?k {{ BIND(<{PARSE}> AS ?s) ?s :kind ?k }}"),
+        "SELECT ?k { SERVICE :search { ?h :query 'a'; :target 'symbol'; :symbol ?s } ?s :kind ?k }"
+            .to_owned(),
+    ] {
+        let query = GraphQuery::parse(&text, &limits).expect("query parses");
+        let served = query.semantic_inventory().is_some() || query.symbol_selection().is_some();
+        assert!(served, "{text}: {}", query.unserved());
+    }
+    let kind = "`:kind` of `?s`, which can be more than a symbol; add its class, such as \
+                `?s a :Symbol`";
+    for (text, unserved) in [
+        ("SELECT ?k { ?s :kind ?k }", kind),
+        ("SELECT ?k { { ?s :name 'a' } UNION { ?s :kind ?k } }", kind),
+        // Without a callee, the second pattern matches every resource that has a kind.
+        (
+            "SELECT ?k { ?a :name 'a' OPTIONAL { ?a :calls ?s } OPTIONAL { ?s :kind ?k } }",
+            kind,
+        ),
+        // The first row can describe a syntax element.
+        (
+            "SELECT ?k { ?s :name 'a' { SELECT ?s ?k { ?s :kind ?k } LIMIT 1 } }",
+            kind,
+        ),
+        ("SELECT ?s { ?s :nam 'a' }", "the unknown property `:nam`"),
+        (
+            "SELECT ?s { ?s a :Function }",
+            "the unknown class `:Function`",
+        ),
+        (
+            "SELECT ?f ?t { ?f ?k ?t }",
+            "a variable as the property, `?k`; write the property, such as `:calls`",
+        ),
+        (
+            "SELECT ?f ?t { VALUES ?k { :calls :references } ?f ?k ?t }",
+            "a variable as the property, `?k`; write the property, such as `:calls`",
+        ),
+        (
+            "SELECT ?c { ?s :name 'a'; a ?c }",
+            "a variable as the class of `?s`; write the class, such as `:Symbol`",
+        ),
+        (
+            "SELECT ?s { ?s :renamedFrom ?t }",
+            "`:renamedFrom` in this combination of patterns",
+        ),
+    ] {
+        let query = GraphQuery::parse(text, &limits).expect("query parses");
+        assert_eq!(query.semantic_inventory(), None, "{text}");
+        assert_eq!(query.symbol_selection(), None, "{text}");
+        assert_eq!(query.unserved(), unserved, "{text}");
+    }
+}
+
+/// What the query shows of a symbol holds in a nested `OPTIONAL`, `MINUS` and `EXISTS`, as long
+/// as the pattern beside these always binds the variable.
+#[test]
+fn a_nested_pattern_knows_the_symbols_of_the_query_around_it() {
+    let limits = GraphLimits::default();
+    for nested in [
+        "{ ?s :revision ?r OPTIONAL { ?s :kind ?k } }",
+        "{ ?s :revision ?r OPTIONAL { ?s :revision ?q OPTIONAL { ?s :kind ?k } } }",
+        "{ ?s :revision ?r OPTIONAL { ?s :revision ?q FILTER EXISTS { ?s :kind ?k } } }",
+        "{ ?s :revision ?r MINUS { ?s :kind 'class' } }",
+        "{ ?s :revision ?r FILTER EXISTS { ?s :kind 'class' } }",
+        "{ ?s :revision ?r FILTER NOT EXISTS { ?s :kind 'class' } }",
+        "{ ?s :revision ?r BIND(EXISTS { ?s :kind 'class' } AS ?c) }",
+        "{ { ?s :revision ?r } UNION { ?s :language ?l } OPTIONAL { ?s :kind ?k } }",
+        "FILTER EXISTS { BIND(<rift://symbol/rust/app/spare> AS ?s) FILTER EXISTS { ?s :kind ?k } }",
+        "{ SELECT ?s (COUNT(?k) AS ?n) { ?s :revision ?r OPTIONAL { ?s :kind ?k } } GROUP BY ?s }",
+    ] {
+        let text = format!("SELECT * {{ ?s :name 'hub' {nested} }}");
+        let query = GraphQuery::parse(&text, &limits).expect("query parses");
+        let served = query.semantic_inventory().is_some() || query.symbol_selection().is_some();
+        assert!(served, "{text}: {}", query.unserved());
+    }
+    let unserved = "`:kind` of `?s`, which can be more than a symbol; add its class, such as \
+                    `?s a :Symbol`";
+    for text in [
+        // The right side alone shows a symbol: the left side also has solutions without it.
+        "SELECT * { ?s :kind ?k OPTIONAL { ?s :name 'hub' } }".to_owned(),
+        "SELECT * { ?s :kind ?k MINUS { ?s :name 'hub' } }".to_owned(),
+        // The pattern beside the last one can leave the variable unbound.
+        "SELECT * { ?s :name 'hub' { ?a :name 'spare' OPTIONAL { ?a :calls ?s } \
+         OPTIONAL { ?s :kind ?k } } }"
+            .to_owned(),
+        format!(
+            "SELECT * {{ ?s :name 'hub' {{ VALUES ?s {{ <{PARSE}> UNDEF }} \
+             OPTIONAL {{ ?s :kind ?k }} }} }}"
+        ),
+        // `EXISTS` starts from a symbol, and the `BIND` in it takes another resource.
+        "SELECT * { ?s :name 'hub' \
+         FILTER EXISTS { BIND(<urn:other> AS ?s) FILTER EXISTS { ?s :kind ?k } } }"
+            .to_owned(),
+        "SELECT * { ?s :name 'hub' FILTER EXISTS { { BIND(<urn:other> AS ?s) } ?s :kind ?k } }"
+            .to_owned(),
+        // The one row of the slice can describe another resource.
+        "SELECT * { ?s :name 'hub' \
+         { SELECT ?s ?k { ?s :revision ?r OPTIONAL { ?s :kind ?k } } LIMIT 1 } }"
+            .to_owned(),
+    ] {
+        let query = GraphQuery::parse(&text, &limits).expect("query parses");
+        assert_eq!(query.semantic_inventory(), None, "{text}");
+        assert_eq!(query.symbol_selection(), None, "{text}");
+        assert_eq!(query.unserved(), unserved, "{text}");
     }
 }
 

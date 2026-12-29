@@ -110,6 +110,7 @@ impl ReadService {
     ) -> Result<rift_protocol::symbol_read::SymbolCandidatesResult, RiftError> {
         let mut answer = self.held_symbol_candidates(request, context)?;
         self.explain_missing(std::slice::from_mut(&mut answer))?;
+        self.place_sources(std::slice::from_mut(&mut answer));
         Ok(answer)
     }
 
@@ -160,7 +161,8 @@ impl ReadService {
     }
 
     /// Reads candidates like [`Self::symbol_candidates`], and leaves an address without one
-    /// unexplained: [`Self::explain_missing`] passes over every served symbol.
+    /// unexplained: [`Self::explain_missing`] passes over every served symbol. Its sources have
+    /// no line and no preview until [`Self::place_sources`] sets them.
     ///
     /// # Errors
     /// Returns the failures of [`Self::symbol_candidates`].
@@ -184,7 +186,7 @@ impl ReadService {
         let catalog = catalog
             .in_local_context(context)
             .map_err(|reason| symbol_read_error(reason.reason(), request))?;
-        let mut answer = catalog
+        let answer = catalog
             .read(request)
             .map_err(|reason| symbol_read_error(reason, request))?;
         if !catalog.is_complete() {
@@ -195,17 +197,23 @@ impl ReadService {
                 "declarations of this language lack identity, so other candidates may exist"
             );
         }
-        self.place_sources(&mut answer);
         Ok(answer)
     }
 
-    /// Sets the line where each local source of `answer` begins, read from the served file.
-    /// A source whose file the index does not hold keeps no line.
-    fn place_sources(&self, answer: &mut rift_protocol::symbol_read::SymbolCandidatesResult) {
+    /// Sets the line where each local source of `answers` begins, read from the served file,
+    /// with its line count and the first lines of its code. A source whose file the index does
+    /// not hold keeps none of them.
+    ///
+    /// `answers` are reads of this service, so all of them name one state of each file, and a
+    /// file is scanned once however many of the symbols it holds.
+    pub fn place_sources(
+        &self,
+        answers: &mut [rift_protocol::symbol_read::SymbolCandidatesResult],
+    ) {
         let mut lines = FileLines::default();
-        for source in answer
-            .candidates
+        for source in answers
             .iter_mut()
+            .flat_map(|answer| answer.candidates.iter_mut())
             .flat_map(|candidate| candidate.sources.iter_mut())
         {
             let Some(range) = source.uri.range() else {

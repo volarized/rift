@@ -35,6 +35,10 @@ pub const CORPUS_TOKENIZER: &str = "unicode61 remove_diacritics 0";
 /// Separates a package declaration's source unit from the qualified name inside it.
 const UNIT_QUALIFIER_SEPARATOR: char = '#';
 
+/// Opens the identity of one part of a split text file. A project path holds no control
+/// character, so no path spells it.
+const FILE_PART_PREFIX: &str = "\u{1f}file-part/";
+
 /// How the derived identifier terms are split.
 ///
 /// The corpus revision carries this, so widening the split rule invalidates
@@ -324,6 +328,23 @@ impl DocumentIdentity {
     /// Returns [`RiftError`] when the constructed identity is empty.
     pub fn for_documentation_block(identity: &str) -> Result<Self, RiftError> {
         Self::new(format!("\u{1f}documentation-block/{identity}"))
+    }
+
+    /// Names part `part` of the text file at `path`, which is indexed in several parts.
+    ///
+    /// A file that is indexed whole has its path as identity. A path may hold any mark that
+    /// could set a number off, so a part has a kind of its own and equals no path.
+    #[must_use]
+    pub fn for_file_part(path: &ProjectPath, part: usize) -> Self {
+        Self(format!("{FILE_PART_PREFIX}{}/{part}", path.as_str()))
+    }
+
+    /// The path of the split file this identity names a part of, or `None` for an identity
+    /// that names something else.
+    #[must_use]
+    pub fn as_file_part(&self) -> Option<&str> {
+        let (path, _part) = self.0.strip_prefix(FILE_PART_PREFIX)?.rsplit_once('/')?;
+        Some(path)
     }
 
     /// The source unit and the qualified name inside it, or `None` for an identity that
@@ -671,6 +692,23 @@ mod tests {
             document.as_str(),
             "\u{1f}documentation-block/0123456789abcdef0123456789abcdef"
         );
+    }
+
+    #[test]
+    fn a_part_of_a_file_has_an_identity_no_path_has() {
+        let paths = ["guide.txt", "guide.txt#1", "guide.txt/1", "1"];
+        let mut parts = std::collections::BTreeSet::new();
+        for path in paths {
+            assert_eq!(identity(path).as_file_part(), None);
+            let file = ProjectPath::new(path).expect("path must be accepted");
+            for part in [0, 1, 12] {
+                let named = DocumentIdentity::for_file_part(&file, part);
+                assert_eq!(named.as_file_part(), Some(path));
+                assert!(ProjectPath::new(named.as_str()).is_err(), "{named:?}");
+                parts.insert(named);
+            }
+        }
+        assert_eq!(parts.len(), 3 * paths.len());
     }
 
     #[test]

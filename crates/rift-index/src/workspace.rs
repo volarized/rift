@@ -2911,6 +2911,30 @@ impl IndexContents {
         })
     }
 
+    /// Whether these contents hold, at every path `changes` names, the text `previous`
+    /// holds there, whatever stat the file has now. A path neither of them holds, such as a
+    /// new binary file, counts as the same.
+    fn indexes_as(&self, previous: &WorkspaceIndex, changes: &PathChanges) -> bool {
+        changes.paths().all(|path| {
+            let catalog = self.text_files.get(path).map(Arc::as_ref);
+            let framework = self.framework_sources.get(path).map(Arc::as_ref);
+            let left_out = self
+                .left_out
+                .get(path)
+                .map(|state| (&state.source, state.executable));
+            let text = |file: &TextSourceFile| (Arc::clone(&file.content), file.executable);
+            catalog.map(text) == previous.text_files.get(path).map(|file| text(file))
+                && framework.map(text)
+                    == previous.framework_sources.get(path).map(|file| text(file))
+                && left_out
+                    == previous
+                        .left_out
+                        .get(path)
+                        .map(|state| (&state.source, state.executable))
+                && self.files.contains_key(path) == previous.files.get(path).is_some()
+        })
+    }
+
     /// Files this build holds so far, syntax-indexed or text alone; every held file
     /// sits in `text_files`.
     pub(crate) fn held_count(&self) -> usize {
@@ -3478,6 +3502,8 @@ pub struct WorkspaceIndex {
     text_inclusion: TextFileInclusion,
     /// The tree revision this publication answers for.
     revision: WorkspaceRevision,
+    /// The earliest revision since which every rebuild left the indexed text as it was.
+    text_revision: WorkspaceRevision,
     /// The store lineage the revision came from, and the Git index reads take identities
     /// from; every rebuild of this index shares it.
     lineage: IndexLineage,
@@ -3792,7 +3818,7 @@ impl WorkspaceIndex {
         visibility: &SourceVisibility,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
-        Self::scanned(
+        let mut rescanned = Self::scanned(
             (self.root.clone(), self.owner.clone()),
             self.limits,
             visibility,
@@ -3801,7 +3827,55 @@ impl WorkspaceIndex {
             (Some(self), None),
             &self.content_cache,
             cancelled,
-        )
+        )?;
+        if rescanned.indexes_text_of(self) {
+            rescanned.text_revision = self.text_revision;
+        }
+        Ok(rescanned)
+    }
+
+    /// The revision of the text in a rebuild of this index that moved to `revision`:
+    /// `same_text` tells whether the rebuild left the indexed text as it was.
+    const fn text_revision_at(
+        &self,
+        revision: WorkspaceRevision,
+        same_text: bool,
+    ) -> WorkspaceRevision {
+        if same_text {
+            self.text_revision
+        } else {
+            revision
+        }
+    }
+
+    /// Whether this index holds the files `previous` holds with the same text, whatever stat
+    /// they have now. Compares every file; contents that both share compare by pointer.
+    fn indexes_text_of(&self, previous: &Self) -> bool {
+        let same_text = |files: &LayeredMap<Arc<TextSourceFile>>,
+                         before: &LayeredMap<Arc<TextSourceFile>>| {
+            files
+                .iter()
+                .map(|(path, file)| (path, &file.content, file.executable))
+                .eq(before
+                    .iter()
+                    .map(|(path, file)| (path, &file.content, file.executable)))
+        };
+        let left_out = |index: &Self| {
+            index
+                .left_out
+                .iter()
+                .map(|(path, state)| (path.clone(), Arc::clone(&state.source), state.executable))
+                .collect::<Vec<_>>()
+        };
+        same_text(&self.text_files, &previous.text_files)
+            && same_text(&self.framework_sources, &previous.framework_sources)
+            && left_out(self) == left_out(previous)
+            && self
+                .files
+                .iter()
+                .map(|(path, _)| path)
+                .eq(previous.files.iter().map(|(path, _)| path))
+            && self.observed_builds() == previous.observed_builds()
     }
 
     /// Rescans the workspace as an overlay of `base`, checking `cancelled` between
@@ -3871,9 +3945,7 @@ impl WorkspaceIndex {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
         check_cancelled(cancelled)?;
-        let composition = composition()?;
-        let lineage =
-            previous.map_or_else(|| IndexLineage::open(&root), |index| index.lineage.clone());
+        let lineage = previous.map_or_else(|| IndexLineage::open(&root), Self::shared_lineage);
         let read = lineage.read(&root);
         let reusable = previous.map(Self::reuse_basis);
         let classified =
@@ -3892,7 +3964,7 @@ impl WorkspaceIndex {
                 &classified,
                 (limits, language, text_inclusion),
                 (previous, &read),
-                (content_cache, lineage, composition),
+                (content_cache, lineage, composition()?),
                 cancelled,
             );
         }
@@ -3949,7 +4021,7 @@ impl WorkspaceIndex {
             build_paths,
             raw_syntax: raw_syntax.into(),
             left_out: left_out.into(),
-            composition,
+            composition: composition()?,
             limits,
             language,
             frameworks,
@@ -3957,6 +4029,7 @@ impl WorkspaceIndex {
             content_cache: content_cache.clone(),
             text_inclusion: text_inclusion.clone(),
             revision,
+            text_revision: revision,
             lineage,
             read_proof,
             semantics: Arc::new(semantics),
@@ -4083,6 +4156,11 @@ impl WorkspaceIndex {
         self.under().map_or(self, |(base, _)| &**base.index())
     }
 
+    /// The lineage a build after this index goes on with.
+    fn shared_lineage(&self) -> IndexLineage {
+        self.lineage.clone()
+    }
+
     /// The content this index holds at `path` under the content key `file identity` and the same
     /// executable bit, when it holds one.
     fn held_content(
@@ -4171,6 +4249,7 @@ impl WorkspaceIndex {
         } else {
             self.lineage.next()?
         };
+        let same_text = contents.indexes_as(self, changes);
         let read_proof = self.read_proof.extended(read.proof());
         let frameworks = self.incremental_frameworks(&mut contents, changes, cancelled)?;
         rift_tracing::traced!(
@@ -4218,6 +4297,8 @@ impl WorkspaceIndex {
         let candidate_reads = self
             .candidate_reads
             .after(self.semantics.graph(), semantics.graph());
+        let text_revision =
+            self.text_revision_at(revision, same_text && build_paths == self.build_paths);
         Ok(Self {
             layer: IndexLayer::Whole,
             root: self.root.clone(),
@@ -4237,6 +4318,7 @@ impl WorkspaceIndex {
             content_cache: self.content_cache.clone(),
             text_inclusion: self.text_inclusion.clone(),
             revision,
+            text_revision,
             lineage: self.lineage.clone(),
             read_proof,
             semantics: Arc::new(semantics),
@@ -4326,6 +4408,7 @@ impl WorkspaceIndex {
         let laid = self.edited_over_cancellable(base, &PathChanges::default(), cancelled)?;
         Ok(laid.map(|mut laid| {
             laid.revision = self.revision;
+            laid.text_revision = self.text_revision;
             laid
         }))
     }
@@ -4341,6 +4424,7 @@ impl WorkspaceIndex {
     ) -> Result<Self, RiftError> {
         // Asked before the files the base holds alike are taken from there.
         let same_tree = contents.holds_as(self, changes);
+        let same_text = contents.indexes_as(self, changes);
         let touched = changes.paths().collect::<BTreeSet<_>>();
         // What this index holds over its own base tells nothing of another one: a file edited
         // back since a fold differs from the fold alone.
@@ -4401,6 +4485,9 @@ impl WorkspaceIndex {
         // this index does. No row moves, so it answers for the revision the store already holds.
         if same_tree {
             rebuilt.revision = self.revision;
+        }
+        if same_text && rebuilt.observed_builds() == self.observed_builds() {
+            rebuilt.text_revision = self.text_revision;
         }
         Ok(rebuilt)
     }
@@ -4852,6 +4939,7 @@ impl WorkspaceIndex {
             content_cache,
             text_inclusion,
             revision,
+            text_revision: revision,
             lineage,
             read_proof: proof,
             semantics: Arc::new(semantics),
@@ -6400,6 +6488,13 @@ impl WorkspaceIndex {
     #[must_use]
     pub const fn revision(&self) -> &WorkspaceRevision {
         &self.revision
+    }
+
+    /// The revision that names the indexed text: it stays while a rebuild finds other stats
+    /// or files the index leaves out, and moves with the text of an indexed file.
+    #[must_use]
+    pub const fn text_revision(&self) -> &WorkspaceRevision {
+        &self.text_revision
     }
 
     /// Whether this workspace was discovered inside a Git repository.
@@ -11074,7 +11169,7 @@ fn push_text_documents(
             );
         }
         previous_offset = Some(chunk.byte_offset());
-        let identity = format!("{}#{index}", file.path().as_str());
+        let identity = DocumentIdentity::for_file_part(file.path(), index).into_inner();
         documents.extend(
             text_document(identity, file, name.as_deref(), chunk.content(), left_out)
                 .map(|document| document.at_byte_offset(chunk.byte_offset())),
@@ -12850,6 +12945,94 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// A new time, a save of the same bytes and a new binary file move the tree revision and
+    /// leave the revision of the text; an edit, a new file and a removed one move both.
+    #[test]
+    fn test_rebuilt_moves_the_text_revision_with_the_indexed_text_alone() {
+        const SOURCE: &str = "pub struct Rift;\n";
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        let source = root.join("lib.rs");
+        fs::write(&source, SOURCE).expect("source");
+        let touch = |seconds| {
+            fs::File::options()
+                .write(true)
+                .open(&source)
+                .and_then(|file| {
+                    file.set_modified(
+                        std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds),
+                    )
+                })
+                .expect("modification time");
+        };
+        touch(1_750_000_000);
+        // The first rebuild of `edited_cancellable` lies over a base, and `rebuilt` over none.
+        for over_base in [false, true] {
+            fs::write(&source, SOURCE).expect("source");
+            let mut index = Arc::new(indexed(root, &TextFileInclusion::default()));
+            assert_eq!(index.revision(), index.text_revision());
+            let mut step = |name: &str, same_text: bool| {
+                let changes = resolved(&index, root, &[name]);
+                assert_eq!(changes.len(), 1, "{name}");
+                let next = if over_base {
+                    index.edited_cancellable(&changes, &|| false)
+                } else {
+                    index.rebuilt(&changes)
+                }
+                .expect("rebuild");
+                assert_ne!(next.revision(), index.revision(), "{name}");
+                assert_eq!(
+                    next.text_revision() == index.text_revision(),
+                    same_text,
+                    "{name}, over a base: {over_base}"
+                );
+                if !same_text {
+                    assert_eq!(next.text_revision(), next.revision(), "{name}");
+                }
+                index = Arc::new(next);
+            };
+            touch(1_750_000_100);
+            step("lib.rs", true);
+            fs::write(&source, SOURCE).expect("the same bytes");
+            touch(1_750_000_200);
+            step("lib.rs", true);
+            fs::write(root.join("image.rs"), b"a\0b").expect("binary file");
+            step("image.rs", true);
+            fs::write(&source, "pub struct Rift2;\n").expect("edit");
+            step("lib.rs", false);
+            fs::write(root.join("more.rs"), "pub struct More;\n").expect("new source");
+            step("more.rs", false);
+            fs::remove_file(root.join("more.rs")).expect("removal");
+            step("more.rs", false);
+            fs::remove_file(root.join("image.rs")).expect("removal");
+        }
+    }
+
+    /// A rescan names no changed file, so it compares the text of all of them.
+    #[test]
+    fn test_rescanned_moves_the_text_revision_with_the_indexed_text_alone() {
+        let directory = fixture();
+        let root = directory.path();
+        let index = indexed(root, &TextFileInclusion::default());
+        let source = root.join("src/lib.rs");
+        fs::File::options()
+            .write(true)
+            .open(&source)
+            .and_then(|file| file.set_modified(std::time::UNIX_EPOCH))
+            .expect("modification time");
+        fs::write(root.join("src/image.rs"), b"a\0b").expect("binary file");
+        let touched = index
+            .rescanned(&SourceVisibility::default())
+            .expect("rescan");
+        assert_ne!(touched.revision(), index.revision());
+        assert_eq!(touched.text_revision(), index.text_revision());
+        fs::write(&source, "pub struct Rift2;\n").expect("edit");
+        let edited = touched
+            .rescanned(&SourceVisibility::default())
+            .expect("rescan");
+        assert_eq!(edited.text_revision(), edited.revision());
     }
 
     #[test]
@@ -17301,13 +17484,14 @@ mod tests {
             4,
             "an 8-line file chunked two lines at a time yields 4 units"
         );
-        let identities: Vec<&str> = units
+        let identities: Vec<_> = units
             .iter()
-            .map(|document| document.identity().as_str())
+            .map(|document| document.identity().clone())
             .collect();
+        let path = ProjectPath::new("big.txt").expect("valid path");
         assert_eq!(
             identities,
-            ["big.txt#0", "big.txt#1", "big.txt#2", "big.txt#3"]
+            [0, 1, 2, 3].map(|part| DocumentIdentity::for_file_part(&path, part))
         );
         let rejoined: String = units
             .iter()
@@ -21483,7 +21667,7 @@ mod tests {
         assert_eq!(small.byte_offset(), Some(0));
         let chunks: Vec<&IndexDocument> = documents
             .iter()
-            .filter(|document| document.identity().as_str().starts_with("big.txt#"))
+            .filter(|document| document.identity().as_file_part() == Some("big.txt"))
             .collect();
         assert!(chunks.len() > 2, "the big file splits: {}", chunks.len());
         for chunk in chunks {
