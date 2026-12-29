@@ -216,12 +216,6 @@ impl Slice {
         json!(self.publication.revision)
     }
 
-    fn primary(&self, address: &SymbolAddress) -> Option<&PackageSymbol> {
-        primary_declarations(&self.publication)
-            .get(address)
-            .copied()
-    }
-
     fn unit_text(&self, unit: &SourceAddress) -> Option<&str> {
         self.publication
             .units
@@ -264,6 +258,7 @@ impl Slice {
                 .is_some_and(|include| include.contains(&json!(name)))
         };
         let asked_release = body["revision"] == self.revision();
+        let primary = primary_declarations(&self.publication);
         let symbols = requested(&body["fqdn"])
             .into_iter()
             .map(|asked| {
@@ -273,7 +268,7 @@ impl Slice {
                 let declaration = address
                     .as_ref()
                     .filter(|_| asked_release)
-                    .and_then(|address| self.primary(address));
+                    .and_then(|address| primary.get(address).copied());
                 let candidates: Vec<Value> = declaration
                     .map(|declaration| {
                         vec![self.candidate(
@@ -371,22 +366,37 @@ impl Slice {
     pub(crate) fn edges_answer(&self, body: &Value) -> Value {
         let direction = body["direction"].as_str();
         let providers = body.pointer("/include/providers").and_then(Value::as_bool) == Some(true);
+        let primary = primary_declarations(&self.publication);
         let symbols = requested(&body["fqdn"])
             .into_iter()
             .map(|asked| {
                 let address = asked
                     .as_str()
                     .and_then(|text| SymbolAddress::parse(text).ok());
-                let declaration = address.as_ref().and_then(|address| self.primary(address));
+                let declaration = address
+                    .as_ref()
+                    .and_then(|address| primary.get(address).copied());
                 let candidates: Vec<Value> = declaration
                     .map(|declaration| {
                         let own = self.declaration_address(declaration);
                         let mut edges = Vec::new();
                         if direction != Some("in") {
-                            edges.extend(self.edges_of(declaration, &own, false, providers));
+                            edges.extend(self.edges_of(
+                                &primary,
+                                declaration,
+                                &own,
+                                false,
+                                providers,
+                            ));
                         }
                         if direction != Some("out") {
-                            edges.extend(self.edges_of(declaration, &own, true, providers));
+                            edges.extend(self.edges_of(
+                                &primary,
+                                declaration,
+                                &own,
+                                true,
+                                providers,
+                            ));
                         }
                         vec![json!({"sources": [own], "edges": edges})]
                     })
@@ -407,6 +417,7 @@ impl Slice {
     /// each with its occurrences in source order.
     fn edges_of(
         &self,
+        primary: &BTreeMap<&SymbolAddress, &PackageSymbol>,
         declaration: &PackageSymbol,
         own: &SourceAddress,
         incoming: bool,
@@ -419,7 +430,7 @@ impl Slice {
                 continue;
             }
             let other = if incoming { &edge.from } else { &edge.to };
-            let owner = self.primary(other);
+            let owner = primary.get(other).copied();
             let entry = self.entry(declaration, edge, owner, incoming.then_some(own));
             match merged.iter_mut().find(|(held, _)| {
                 held.kind == edge.kind && held.from == edge.from && held.to == edge.to
@@ -439,7 +450,7 @@ impl Slice {
                     "entries": entries,
                 });
                 if incoming {
-                    let owner = self.primary(&edge.from);
+                    let owner = primary.get(&edge.from).copied();
                     record["from"] = json!(
                         owner.map_or_else(|| own.clone(), |owner| self.declaration_address(owner))
                     );

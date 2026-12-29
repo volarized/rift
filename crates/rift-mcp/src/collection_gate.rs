@@ -850,32 +850,9 @@ impl CollectionGate {
         }
     }
 
-    /// Blocks this thread until [`Self::is_urgent`] did not hold for [`CALM_TIME`], for
-    /// `left` at most and until `cancellation`. Answers what is left of `left`. Not for a
-    /// thread that runs async tasks.
-    pub(crate) fn blocking_calm(
-        &self,
-        left: Duration,
-        cancellation: &CancellationToken,
-    ) -> Duration {
-        let started = Instant::now();
-        let mut urgent_at = started;
-        while !cancellation.is_cancelled() && started.elapsed() < left {
-            // An urgent edit can be waiting for this check's memory reservation.
-            // Finish the check instead of waiting for the edit that needs it.
-            if self.memory.under_pressure() {
-                break;
-            }
-            if self.is_urgent() {
-                urgent_at = Instant::now();
-            } else if urgent_at.elapsed() >= CALM_TIME {
-                break;
-            }
-            if !matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
-                std::thread::sleep(CALM_POLL);
-            }
-        }
-        left.saturating_sub(started.elapsed())
+    #[cfg(test)]
+    pub(crate) fn waiting_for_calm(&self) -> bool {
+        self.inner.urgent.receiver_count() > 0
     }
 
     /// Records one read lane run waiting for a permit until the answer drops; meanwhile a
