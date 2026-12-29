@@ -14,8 +14,9 @@ use rift_syntax::{
 
 use super::receivers::{ArgumentSite, split_references};
 use super::{
-    Namespace, Namespaces, ReadCrate, TableName, inherent_member, is_type_binding,
-    is_value_binding, path_segments, record_declaration, replaced_item_use, same_declaration,
+    Around, Namespace, Namespaces, ReadCrate, TableName, inherent_member, inner_value,
+    is_type_binding, is_value_binding, path_segments, record_declaration, replaced_item_use,
+    same_declaration, structural_owner,
 };
 use crate::ModulePlacementInput;
 use crate::analyzer::module::RustConfigurations;
@@ -1093,6 +1094,17 @@ impl<'source> Namespaces<'source> {
         if !matches!(call, rift_syntax::StaticCallMatch::Missing) {
             return self.call_owner(file, call.unique()?, work);
         }
+        if let Some(branches) = file.facts.rust_branch_values(range) {
+            return self.branches_owner(file, branches, work);
+        }
+        if let Some((around, value)) = inner_value(file, range) {
+            return match around {
+                Around::Try => self.tried_owner(file, value, work),
+                Around::Reference(_) | Around::Parentheses => {
+                    self.receiver_owner(file, value, work)
+                }
+            };
+        }
         if let Some((receiver, member)) = file.text(range)?.rsplit_once('.') {
             let receiver = ByteRange {
                 start: range.start,
@@ -1135,17 +1147,82 @@ impl<'source> Namespaces<'source> {
                     self.receiver_owner(file, initializer, work)
                 }
                 StaticBindingKind::Shadow => self.closure_parameter_owner(file, binding, work),
+                StaticBindingKind::Local | StaticBindingKind::RustUse { .. } => {
+                    self.unit_value_owner(file, range, work).map(read)
+                }
                 _ => None,
             },
-            Binding::Missing if RustKeyword::SelfType.matches(receiver) => self
-                .edge_type_target(file, range, work)
-                .filter(|owner| {
-                    RustSymbolKind::Struct.matches(owner.symbol.kind)
-                        && owner.symbol.body_range.is_none()
-                })
-                .map(read),
-            _ => None,
+            Binding::Missing => self.unit_value_owner(file, range, work).map(read),
+            Binding::Blocked => None,
         }
+    }
+
+    /// A unit struct constructor is a value of the struct type. Value bindings have
+    /// precedence over a name in the type namespace.
+    pub(super) fn unit_value_owner(
+        &self,
+        file: &File<'source>,
+        range: ByteRange,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let written = file.text(range)?;
+        let unit = |target: &Target<'_>| {
+            RustSymbolKind::Struct.matches(target.symbol.kind) && target.symbol.body_range.is_none()
+        };
+        match file.binding(written, range.start, is_value_binding, work) {
+            Binding::Found(binding) if binding.kind == StaticBindingKind::Local => {
+                if self
+                    .module_scope(file, range.start, work)
+                    .is_some_and(|scope| binding.scope != scope && binding.scope.encloses(scope))
+                {
+                    return None;
+                }
+                return file
+                    .target_at(binding.name)
+                    .filter(unit)
+                    .filter(|target| self.available(*target));
+            }
+            Binding::Found(binding)
+                if !matches!(binding.kind, StaticBindingKind::RustUse { .. }) =>
+            {
+                return None;
+            }
+            Binding::Blocked => return None,
+            _ => {}
+        }
+        let parts = path_segments(written, work)?;
+        let path = self.resolved_path(file, range.start, &parts, work)?;
+        if self.claimed(Namespace::ConstantOrStatic, &path) || self.claimed(Namespace::Value, &path)
+        {
+            return None;
+        }
+        self.lookup(file, range.start, &path, Namespace::Type, work)
+            .filter(unit)
+    }
+
+    /// The owner every branch of an `if` or `match` agrees on.
+    fn branches_owner(
+        &self,
+        file: &File<'source>,
+        branches: &[ByteRange],
+        work: &mut Work,
+    ) -> Option<ReceiverOwner<'source>> {
+        let mut agreed: Option<(Target<'source>, ReadCrate<'source>)> = None;
+        for &branch in branches {
+            let ReceiverOwner::Target(owner, declared) = self.receiver_owner(file, branch, work)?
+            else {
+                return None;
+            };
+            // A branch can reach a structural type by a coercion that the others show.
+            let differs = agreed.is_some_and(|(agreed, first)| {
+                !same_declaration(agreed, owner) || first != declared
+            });
+            if differs || structural_owner(owner) {
+                return None;
+            }
+            agreed = Some((owner, declared));
+        }
+        agreed.map(|(owner, declared)| ReceiverOwner::Target(owner, declared))
     }
 
     /// The owner of the value `call` returns.
@@ -1249,14 +1326,14 @@ impl<'source> Namespaces<'source> {
         {
             argument = tuple_element_range(file, argument, element)?;
         }
-        let argument = dereferenced(file, super::reference_operand(file, argument)?)?;
+        let argument = dereferenced(file, super::reference_operand(file, argument))?;
         self.receiver_owner(file, argument, work)
     }
 
     /// `value.clone()` without a local `clone` for the receiver's type: the standard
     /// `Clone::clone` returns the receiver's type (`T` for a `T: Clone` receiver, else the
     /// reference itself), whose members are the same.
-    fn cloned_owner(
+    pub(super) fn cloned_owner(
         &self,
         file: &File<'source>,
         call: &rift_syntax::StaticCall,

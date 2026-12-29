@@ -18,11 +18,14 @@ mod members;
 mod module_selection;
 mod receiver_owners;
 mod receivers;
+mod reference_owners;
 mod references;
 mod returns;
 pub(super) mod sorted_map;
 mod stated_rows;
+mod trait_scope;
 mod value_reads;
+mod value_types;
 
 use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
@@ -152,6 +155,9 @@ pub(super) struct Namespaces<'source> {
     bounds: BTreeMap<(&'source str, ByteRange), Vec<ByteRange>>,
     local_deref: Table<deref::WrapperKey<'source>, Option<deref::Implementation<'source>>>,
     referents: Table<DeclarationKey<'source>, (Target<'source>, Target<'source>)>,
+    /// The implementation owners `&T` and `&mut T` of each nominal type `T`, one for each
+    /// path their methods lie at.
+    reference_owners: Table<DeclarationKey<'source>, Vec<Target<'source>>>,
     /// The crate root of each crate name and each target crate key: `None` when library
     /// roots of several packages share the name.
     crate_roots: BTreeMap<String, Option<&'source str>>,
@@ -200,6 +206,7 @@ impl Default for Namespaces<'_> {
             bounds: BTreeMap::new(),
             local_deref: Table::new(TableName::LocalDeref),
             referents: Table::new(TableName::Referents),
+            reference_owners: Table::new(TableName::ReferenceOwners),
             crate_roots: BTreeMap::new(),
             single_roots: Table::new(TableName::CrateRoots),
             crate_keys: Table::new(TableName::CrateKeys),
@@ -375,6 +382,7 @@ impl<'source> Namespaces<'source> {
         let table: &dyn super::replay::lookups::Answering = match name {
             TableName::LocalDeref => &self.local_deref,
             TableName::Referents => &self.referents,
+            TableName::ReferenceOwners => &self.reference_owners,
             TableName::Imports => &*self.imports,
             TableName::CrateRoots => &self.single_roots,
             TableName::CrateKeys => &self.crate_keys,
@@ -1074,13 +1082,23 @@ impl<'source> Namespaces<'source> {
         if let Some(context) = self.callable_context(declared, callable) {
             return self.context_return(callable, context);
         }
-        let path = callable.file.path.as_str();
-        if let Some(module) = callable.file.placement.module()
-            && self.shared_files.contains_key(&(path, module))
-        {
+        if let Some(module) = self.shared_module(callable) {
             return self.shared_return(callable, module);
         }
         self.own_return(callable)
+    }
+
+    /// The module of another placement of its file that `target` is declared at.
+    fn shared_module(&self, target: Target<'source>) -> Option<&'source SymbolAddress> {
+        let module = target.file.placement.module()?;
+        let place = (target.file.path.as_str(), module);
+        self.shared_files.contains_key(&place).then_some(module)
+    }
+
+    /// Whether what `target` writes is read in the own crate of its file, for a value that
+    /// names it in the crate `declared`.
+    fn is_read_in_own_crate(&self, declared: ReadCrate<'source>, target: Target<'source>) -> bool {
+        self.callable_context(declared, target).is_none() && self.shared_module(target).is_none()
     }
 
     /// Reads the bounds of the type parameters, the calls and the types that reference
@@ -1149,6 +1167,7 @@ impl<'source> Namespaces<'source> {
         files: &BTreeMap<&'source str, File<'source>>,
         work: &mut Work,
     ) -> Option<()> {
+        let mut owners = reference_owners::OwnersByPath::new();
         for (&path, file) in files
             .iter()
             .filter(|(_, file)| file.language == Some(ShippedLanguage::Rust))
@@ -1176,9 +1195,16 @@ impl<'source> Namespaces<'source> {
                 {
                     self.referents
                         .insert(declaration_key(path, owner.symbol), (owner, referent));
+                    if let Some(place) = self.key_path(owner) {
+                        let referent =
+                            declaration_key(referent.file.path.as_str(), referent.symbol);
+                        let held = owners.entry(referent).or_default();
+                        held.entry(place).or_insert(owner);
+                    }
                 }
             }
         }
+        self.set_reference_owners(owners);
         Some(())
     }
 
@@ -1783,7 +1809,7 @@ impl<'source> Namespaces<'source> {
             return None;
         };
         let argument = references::call_arguments(file.facts.receiver_arguments(), call.range)?;
-        let argument = reference_operand(file, *argument)?;
+        let argument = reference_operand(file, *argument);
         let references::ReceiverOwner::Target(owner, _) =
             self.receiver_owner(file, argument, work)?
         else {
@@ -1969,37 +1995,7 @@ impl<'source> Namespaces<'source> {
         }
         let mut path = self.key_path(owner)?;
         path.push(member.to_owned());
-        let candidates = self.methods_at(&path);
-        if candidates.is_empty() {
-            return None;
-        }
-        let mut inherent = Vec::new();
-        let mut implemented = Vec::new();
-        for method in candidates {
-            work.charge();
-            if !self.available(method.target) {
-                return None;
-            }
-            if self.implemented_traits(&method)?.next().is_none() {
-                inherent.push(method);
-            } else {
-                implemented.push(method);
-            }
-        }
-        // Inherent methods take precedence.
-        let target = match (inherent.as_slice(), implemented.as_slice()) {
-            ([method], _) | ([], [method]) => method.target,
-            ([], methods) => receivers::enclosing_method(file, position, methods)?.target,
-            (methods, _) if methods.len() > 1 => {
-                self.method_for_arguments((file, position, site), methods, work)?
-                    .target
-            }
-            _ => return None,
-        };
-        (target.symbol.visibility.as_deref() == Some(RustKeyword::Pub.as_str())
-            || self.declaration_visible(file, position, target, work)
-            || target.symbol.visibility.is_none())
-        .then_some(target)
+        self.visible_method((file, position, site), self.methods_at(&path), work)
     }
 
     fn declaration_visible(
@@ -2798,37 +2794,66 @@ fn trait_name(written: &str) -> Option<&str> {
     Some(path.rsplit("::").next()?.trim())
 }
 
-/// The operand of `&value`, `&mut value` or a parenthesized value, else the range itself.
-fn reference_operand(file: &File<'_>, mut range: ByteRange) -> Option<ByteRange> {
-    // Each step removes at least one byte of the bounded argument text.
-    loop {
-        let text = file.text(range)?;
-        let (start, end) = if let Some(rest) = text.strip_prefix('&') {
-            let rest = rest.trim_start();
-            let rest = rest
-                .strip_prefix(RustKeyword::Mut.as_str())
-                .filter(|after| after.starts_with(char::is_whitespace))
-                .unwrap_or(rest)
-                .trim_start();
-            (text.len() - rest.len(), text.len())
-        } else if let Some(inner) = text
-            .strip_prefix('(')
-            .and_then(|text| text.strip_suffix(')'))
-        {
-            let leading = inner.len() - inner.trim_start().len();
-            let trailing = inner.len() - inner.trim_end().len();
-            (1 + leading, text.len() - 1 - trailing)
-        } else {
-            return Some(range);
-        };
-        if start >= end {
-            return None;
+/// What is written around a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Around {
+    /// `&value` or `&mut value`.
+    Reference(receivers::Reference),
+    /// `(value)`.
+    Parentheses,
+    /// `value?`.
+    Try,
+}
+
+/// The value inside the outermost reference, parentheses or `?` written at `range`; `None`
+/// for a value with none of these around it.
+fn inner_value(file: &File<'_>, range: ByteRange) -> Option<(Around, ByteRange)> {
+    let text = file.text(range)?;
+    let (around, inner) = if let Some(rest) = text.strip_prefix('&') {
+        let rest = rest.trim_start();
+        let unique = rest
+            .strip_prefix(RustKeyword::Mut.as_str())
+            .filter(|after| after.starts_with(char::is_whitespace));
+        match unique {
+            Some(value) => (Around::Reference(receivers::Reference::Unique), value),
+            None => (Around::Reference(receivers::Reference::Shared), rest),
         }
-        range = ByteRange {
-            start: range.start.checked_add(u64::try_from(start).ok()?)?,
-            end: range.start.checked_add(u64::try_from(end).ok()?)?,
-        };
+    } else if is_parenthesized(text) {
+        (Around::Parentheses, text.get(1..text.len() - 1)?)
+    } else {
+        (Around::Try, text.strip_suffix('?')?)
+    };
+    let inner = inner.trim();
+    (!inner.is_empty()).then_some(())?;
+    Some((around, receivers::subrange(file, range, inner)?))
+}
+
+/// Whether the parenthesis that opens `text` closes at its end, unlike in `(a).b(c)`.
+fn is_parenthesized(text: &str) -> bool {
+    if !text.starts_with('(') {
+        return false;
     }
+    let mut depth = 0_usize;
+    for (index, byte) in text.bytes().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 {
+            return index + 1 == text.len();
+        }
+    }
+    false
+}
+
+/// The operand of `&value`, `&mut value` or a parenthesized value, else the range itself.
+fn reference_operand(file: &File<'_>, mut range: ByteRange) -> ByteRange {
+    // Each step removes at least one byte of the bounded argument text.
+    while let Some((Around::Reference(_) | Around::Parentheses, inner)) = inner_value(file, range) {
+        range = inner;
+    }
+    range
 }
 
 /// How a method takes its receiver.

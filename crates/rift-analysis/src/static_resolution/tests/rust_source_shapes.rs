@@ -1477,3 +1477,34 @@ fn rust_chain_of_library_and_binary_keeps_the_types_of_each_crate() {
         assert_eq!(files, ["src/lib.rs", "src/main.rs"], "{site}");
     }
 }
+
+#[test]
+fn a_unit_struct_value_has_the_methods_of_its_type() {
+    let source = "pub struct K; impl K { pub fn go(&self) {} }
+                  pub fn direct() { K.go(); }
+                  pub fn local() { let k = K; k.go(); }
+                  mod other { use super::K as Held; pub fn run() { Held.go(); } }";
+    let result = resolution("rust", &[("src/lib.rs", source)], &[MANIFEST]);
+    let found = result
+        .occurrences
+        .iter()
+        .filter(|row| row.role == ReferenceRole::Call)
+        .filter(|row| target(row).ends_with("#K/go"))
+        .count();
+    assert_eq!(found, 3);
+}
+
+#[test]
+fn a_shadowing_value_is_not_a_unit_struct_constructor() {
+    for value in ["const K: u8 = 0;", "static K: u8 = 0;", "fn K() {}"] {
+        let source = format!(
+            "pub struct K; impl K {{ pub fn go(&self) {{}} }}\n\
+            mod other {{ use super::*; {value} pub fn run() {{ K.go(); }} }}"
+        );
+        let found = rust(&source);
+        assert!(
+            targets(&found, &source, ReferenceRole::Call, "K.go()").is_empty(),
+            "{value}"
+        );
+    }
+}

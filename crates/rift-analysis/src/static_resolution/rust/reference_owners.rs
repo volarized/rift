@@ -1,0 +1,458 @@
+//! Which methods a value takes: those of its type, or those of a reference to that type.
+//!
+//! `impl Read for &Item` gives its methods to values of `&Item` and not to those of `Item`.
+//! The compiler looks for a method at the type of the value, then at each type that one
+//! dereferences to. At each it takes a method whose `self` has the type itself, then one
+//! whose `self` is `&` and then `&mut` of it. Where a type and a reference to it both have a
+//! method of one name, the references in front of the type of the value decide.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rift_syntax::{
+    ByteRange, RustKeyword, RustSymbolKind, StaticBinding, StaticBindingKind, StaticCall,
+    StaticCallMatch, StaticCallee,
+};
+
+use super::receivers::{ArgumentSite, CallPlace, Reference, split_references, subrange};
+use super::references::ReceiverOwner;
+use super::trait_scope::{Visible, settled};
+use super::value_types::Written;
+use super::{
+    Around, DeclarationKey, Method, Namespaces, SelfKind, TableName, declaration_key, inner_value,
+    is_value_binding, receiver_form, record_declaration,
+};
+use crate::static_resolution::{Binding, File, Target, Work};
+
+/// Most values one receiver is followed through: the locals of a body, each initialized with
+/// the one before it, and what is written around them. Every receiver of a body can follow
+/// all its locals, so without a limit the work of a file grows with their product.
+pub(super) const VALUES_FOLLOWED_MAX: usize = 1 << 10;
+
+/// Most paths with implementations for a reference to one type. Every method call on a value
+/// of the type looks at each of them. They are the modules that write such implementations,
+/// two for each.
+const OWNERS_MAX: usize = 64;
+
+/// The owners `&T` and `&mut T` of each type `T`, by the path their methods lie at. The
+/// implementations of one module share a path.
+pub(super) type OwnersByPath<'source> =
+    BTreeMap<DeclarationKey<'source>, BTreeMap<Vec<String>, Target<'source>>>;
+
+/// The references in front of the type of a value, as far as they are read.
+#[derive(Default)]
+pub(super) struct ValueReferences {
+    /// The outermost first.
+    references: Vec<Reference>,
+    /// Whether they follow from more values, each read inside the one before, than one read
+    /// takes in.
+    is_cut: bool,
+    /// How many of them stand in front of the outermost `.clone()`. A clone of a reference is
+    /// a value of the type or another reference, depending on what implements `Clone`.
+    cloned_at: Option<usize>,
+    /// Whether every one is read.
+    is_settled: bool,
+}
+
+impl ValueReferences {
+    /// The references, where all of them are known.
+    pub(super) fn known(&self) -> Option<&[Reference]> {
+        let is_cloned = self.cloned_at.is_some_and(|at| at != self.references.len());
+        (self.is_settled && !is_cloned).then_some(self.references.as_slice())
+    }
+}
+
+/// Where the reading of a value goes on.
+enum Step {
+    Next(ByteRange),
+    Settled,
+}
+
+/// A method that a value of a type, or of a reference to it, can take.
+struct Choice<'source> {
+    visible: Visible<'source>,
+    /// The references its `self` has in front of the type; `None` where it takes another
+    /// type, such as `self: Box<Self>`.
+    form: Option<Vec<Reference>>,
+}
+
+impl<'source> Namespaces<'source> {
+    /// The method `member` that a value of the type `owner`, or of a reference to it, takes.
+    ///
+    /// The references in front of the type of the value choose among the methods of `owner`,
+    /// `&owner` and `&mut owner` whose `self` differs. Where these references are not known,
+    /// such a choice has no answer.
+    pub(super) fn nominal_method(
+        &self,
+        file: &File<'source>,
+        (receiver, site): (Option<ByteRange>, ArgumentSite),
+        position: u64,
+        (owner, member): (Target<'source>, &str),
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        // The members of a trait belong to no implementation.
+        let is_trait = RustSymbolKind::Trait.matches(owner.symbol.kind);
+        let Some(receiver) = receiver.filter(|_| !is_trait) else {
+            return self.inherent_method(file, position, (owner, member), site, work);
+        };
+        let at = (file, position, site);
+        let mut choices = self.own_methods(at, (owner, member), work)?;
+        choices.extend(self.reference_methods(at, (owner, member), work)?);
+        // Inherent methods of one type differ in its arguments, not in its references.
+        let is_free_of_references = choices.iter().all(|choice| choice.visible.is_inherent)
+            || choices
+                .windows(2)
+                .all(|pair| pair[0].form.is_some() && pair[0].form == pair[1].form);
+        let read = (!is_free_of_references).then(|| self.value_references(file, receiver, work));
+        // Such a value takes the method of its type, as one without references does.
+        if read.as_ref().is_some_and(|read| read.is_cut) {
+            return self.inherent_method(file, position, (owner, member), site, work);
+        }
+        let is_known = |choice: &Choice<'source>| choice.visible.is_known;
+        let method = settled(&choices, is_known, |choices| match &read {
+            None => {
+                let visible = choices.iter().map(|choice| choice.visible);
+                self.selected_method(at, &visible.collect::<Vec<_>>(), work)
+            }
+            Some(read) => self.taken_method(at, read.known()?, choices, work),
+        })?;
+        self.reached(file, position, method, work)
+    }
+
+    /// The method of `choices` that comes first for a value with `references` in front of
+    /// its type.
+    fn taken_method(
+        &self,
+        at: CallPlace<'_, 'source>,
+        references: &[Reference],
+        choices: &[&Choice<'source>],
+        work: &mut Work,
+    ) -> Option<Method<'source>> {
+        if choices.iter().any(|choice| choice.form.is_none()) {
+            return None;
+        }
+        for removed in 0..=references.len() {
+            let probed = &references[removed..];
+            for borrowed in [None, Some(Reference::Shared), Some(Reference::Unique)] {
+                let has_form = |choice: &&&Choice<'source>| {
+                    let form = choice.form.iter().flatten();
+                    form.eq(borrowed.iter().chain(probed))
+                };
+                let found = choices.iter().filter(has_form);
+                let found = found.map(|choice| choice.visible).collect::<Vec<_>>();
+                if !found.is_empty() {
+                    return self.selected_method(at, &found, work);
+                }
+            }
+        }
+        None
+    }
+
+    /// Takes in the implementation owners of the references to each type.
+    pub(super) fn set_reference_owners(&mut self, owners: OwnersByPath<'source>) {
+        let rows = owners.into_iter();
+        let rows = rows.map(|(referent, held)| (referent, held.into_values().collect()));
+        self.reference_owners.set_rows(rows.collect());
+    }
+
+    /// The methods `member` of the implementations for a reference to `owner`. `None` for
+    /// more than [`OWNERS_MAX`] of them that a call at `at` can take.
+    fn reference_methods(
+        &self,
+        at: CallPlace<'_, 'source>,
+        (owner, member): (Target<'source>, &str),
+        work: &mut Work,
+    ) -> Option<Vec<Choice<'source>>> {
+        let mut found = Vec::new();
+        for other in self.owners_of_references(owner) {
+            work.charge();
+            let Some(mut path) = self.key_path(*other) else {
+                continue;
+            };
+            path.push(member.to_owned());
+            let (written, _) = split_references(&other.symbol.name);
+            for visible in self.visible_methods(at, self.methods_at(&path), work)? {
+                found.extend(self.choice(visible, &written, work));
+                if found.len() > OWNERS_MAX {
+                    work.rust_owners.end_walk(at.0, "reference methods");
+                    return None;
+                }
+            }
+        }
+        Some(found)
+    }
+
+    /// The implementation owners of the references to `owner`.
+    fn owners_of_references(&self, owner: Target<'source>) -> &[Target<'source>] {
+        let key = declaration_key(owner.file.path.as_str(), owner.symbol);
+        let others = self.reference_owners.get(&key);
+        others.map_or(&[], Vec::as_slice)
+    }
+
+    /// How `method` takes its receiver.
+    fn written_self(&self, method: Target<'source>, work: &mut Work) -> Option<SelfKind> {
+        // A generated method has no authored receiver binding to inspect.
+        if method.symbol.is_rust_macro_method() {
+            return None;
+        }
+        let file = self.source_files.of(method)?;
+        let item = method.symbol.item_range;
+        let is_own = |binding: &StaticBinding| {
+            matches!(binding.kind, StaticBindingKind::RustReceiver { .. })
+                && item.encloses(binding.scope)
+        };
+        let name = RustKeyword::SelfValue.as_str();
+        match file.binding_where(name, item.end.checked_sub(1)?, is_own, work) {
+            Binding::Found(binding) => receiver_form(file.document.source, binding),
+            Binding::Missing => Some(SelfKind::Absent),
+            Binding::Blocked => None,
+        }
+    }
+
+    /// The methods `member` of `owner` itself.
+    fn own_methods(
+        &self,
+        at: CallPlace<'_, 'source>,
+        (owner, member): (Target<'source>, &str),
+        work: &mut Work,
+    ) -> Option<Vec<Choice<'source>>> {
+        let mut path = self.key_path(owner)?;
+        path.push(member.to_owned());
+        let methods = self.visible_methods(at, self.methods_at(&path), work)?;
+        let methods = methods.into_iter();
+        let methods = methods.filter_map(|visible| self.choice(visible, &[], work));
+        Some(methods.collect())
+    }
+
+    /// `visible` with the references its `self` has in front of the type its implementation
+    /// is for behind `written` ones. `None` for a function without `self`, which no value
+    /// takes.
+    fn choice(
+        &self,
+        visible: Visible<'source>,
+        written: &[Reference],
+        work: &mut Work,
+    ) -> Option<Choice<'source>> {
+        let kind = self.written_self(visible.method.target, work);
+        if kind == Some(SelfKind::Absent) {
+            return None;
+        }
+        let form = kind.and_then(form_references).map(|mut form| {
+            form.extend(written.iter().copied());
+            form
+        });
+        Some(Choice { visible, form })
+    }
+
+    /// Reads the references in front of the type of the value at `value`, whose owner is
+    /// known: those written with it and with the values it comes from, then those of the
+    /// type it is declared with.
+    pub(super) fn value_references(
+        &self,
+        file: &File<'source>,
+        value: ByteRange,
+        work: &mut Work,
+    ) -> ValueReferences {
+        if !work.rust_owners.enter_references() {
+            return ValueReferences::default();
+        }
+        let mut read = self.followed_references(file, value, work);
+        if work.rust_owners.leave_references() {
+            read.is_cut = true;
+            read.is_settled = false;
+        }
+        read
+    }
+
+    fn followed_references(
+        &self,
+        file: &File<'source>,
+        mut value: ByteRange,
+        work: &mut Work,
+    ) -> ValueReferences {
+        let mut read = ValueReferences::default();
+        for _ in 0..VALUES_FOLLOWED_MAX {
+            work.charge();
+            match self.value_step(file, value, &mut read, work) {
+                Some(Step::Next(next)) => value = next,
+                Some(Step::Settled) => {
+                    read.is_settled = true;
+                    return read;
+                }
+                None => return read,
+            }
+        }
+        work.rust_owners.end_walk(file, "values");
+        read
+    }
+
+    fn value_step(
+        &self,
+        file: &File<'source>,
+        value: ByteRange,
+        read: &mut ValueReferences,
+        work: &mut Work,
+    ) -> Option<Step> {
+        let call = self.initializer(file, value);
+        if !matches!(call, StaticCallMatch::Missing) {
+            return self.called_step(file, call.unique()?, read, work);
+        }
+        if file.facts.rust_branch_values(value).is_some() {
+            return None;
+        }
+        if let Some((around, inner)) = inner_value(file, value) {
+            match around {
+                Around::Reference(reference) => read.references.push(reference),
+                Around::Parentheses => {}
+                Around::Try => return None,
+            }
+            return Some(Step::Next(inner));
+        }
+        let name = file.text(value)?.trim();
+        if name.contains('.') {
+            return self.field_step(file, value, read, work);
+        }
+        match file.binding(name, value.start, is_value_binding, work) {
+            Binding::Found(binding) => match binding.kind {
+                StaticBindingKind::RustValue { initializer } => Some(Step::Next(initializer)),
+                StaticBindingKind::RustReceiver { type_path } => {
+                    self.bound_step((file, type_path), binding, read, work)
+                }
+                StaticBindingKind::Local | StaticBindingKind::RustUse { .. } => self
+                    .unit_value_owner(file, value, work)
+                    .map(|_| Step::Settled),
+                _ => None,
+            },
+            Binding::Missing => self
+                .unit_value_owner(file, value, work)
+                .map(|_| Step::Settled),
+            Binding::Blocked => None,
+        }
+    }
+
+    /// The references a call returns.
+    fn called_step(
+        &self,
+        file: &File<'source>,
+        call: &StaticCall,
+        read: &mut ValueReferences,
+        work: &mut Work,
+    ) -> Option<Step> {
+        if let StaticCallee::Member { receiver, .. } = call.callee
+            && self.cloned_owner(file, call, work).is_some()
+        {
+            let at = read.references.len();
+            read.cloned_at.get_or_insert(at);
+            return Some(Step::Next(receiver));
+        }
+        let (callable, _) = self.call_in_crate(file, call, work)?;
+        if RustSymbolKind::Struct.matches(callable.symbol.kind) {
+            return Some(Step::Settled);
+        }
+        let (declaring, written) = self.declared_type(callable)?;
+        let signature = declaring.text(ByteRange {
+            start: callable.symbol.name_range?.end,
+            end: written.start,
+        })?;
+        let (_, before) = signature.rsplit_once("->")?;
+        self.type_step((declaring, written), before, read, work)
+    }
+
+    /// The references of the type a field is declared with.
+    fn field_step(
+        &self,
+        file: &File<'source>,
+        value: ByteRange,
+        read: &mut ValueReferences,
+        work: &mut Work,
+    ) -> Option<Step> {
+        let (receiver, member) = file.text(value)?.rsplit_once('.')?;
+        let receiver = subrange(file, value, receiver)?;
+        let ReceiverOwner::Target(owner, _) = self.receiver_owner(file, receiver, work)? else {
+            return None;
+        };
+        let mut path = self.key_path(self.field_owner(owner))?;
+        path.push(member.trim().to_owned());
+        let field = self.stated(TableName::Fields, &path).target()?;
+        record_declaration(field);
+        let declaring = self.source_files.naming(field)?;
+        let declared = ByteRange {
+            start: field.symbol.name_range?.end,
+            end: field.symbol.item_range.end,
+        };
+        let written = declaring.text(declared)?.trim_start().strip_prefix(':')?;
+        let written = subrange(declaring, declared, written.trim())?;
+        self.type_step((declaring, written), "", read, work)
+    }
+
+    /// The references of the type a parameter or a local is declared with.
+    fn bound_step(
+        &self,
+        (file, type_path): Written<'_, 'source>,
+        binding: &StaticBinding,
+        read: &mut ValueReferences,
+        work: &mut Work,
+    ) -> Option<Step> {
+        if RustKeyword::SelfValue.matches(file.text(binding.name)?) {
+            let form = receiver_form(file.document.source, binding)?;
+            read.references.extend(form_references(form)?);
+            return Some(Step::Settled);
+        }
+        let before = file.text(ByteRange {
+            start: binding.name.end,
+            end: type_path.start,
+        })?;
+        let before = before.trim_start();
+        // `let item = Item { .. }` has the type of the struct expression.
+        if before
+            .strip_prefix('=')
+            .is_some_and(|rest| rest.trim().is_empty())
+        {
+            return Some(Step::Settled);
+        }
+        self.type_step((file, type_path), before.strip_prefix(':')?, read, work)
+    }
+
+    /// Takes in the references written `before` a type and those of the type, through every
+    /// alias it is written with.
+    fn type_step<'index>(
+        &'index self,
+        (mut file, mut range): Written<'index, 'source>,
+        before: &str,
+        read: &mut ValueReferences,
+        work: &mut Work,
+    ) -> Option<Step> {
+        let (references, rest) = split_references(before);
+        rest.is_empty().then_some(())?;
+        read.references.extend(references);
+        // An alias met twice names no type.
+        let mut visited = BTreeSet::new();
+        while visited.insert((file.document.path.as_str(), range)) {
+            work.charge();
+            let (references, named) = split_references(file.text(range)?);
+            read.references.extend(references);
+            range = subrange(file, range, named)?;
+            let named = self.edge_type_target_in_crate(file, range, work);
+            let Some((alias, declared)) =
+                named.filter(|(target, _)| RustSymbolKind::TypeAlias.matches(target.symbol.kind))
+            else {
+                return Some(Step::Settled);
+            };
+            if !self.is_read_in_own_crate(declared, alias) {
+                return None;
+            }
+            (file, range) = self.declared_type(alias)?;
+        }
+        None
+    }
+}
+
+/// The references a receiver has in front of `Self`; `None` for one of another type, such as
+/// `self: Box<Self>`.
+fn form_references(form: SelfKind) -> Option<Vec<Reference>> {
+    match form {
+        SelfKind::Value => Some(Vec::new()),
+        SelfKind::Shared => Some(vec![Reference::Shared]),
+        SelfKind::Unique => Some(vec![Reference::Unique]),
+        SelfKind::Other | SelfKind::Absent => None,
+    }
+}

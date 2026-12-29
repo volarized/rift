@@ -37,6 +37,12 @@ filter = 'package(=rift) and test(=mcp_proxy::repository_foreground_routes_four_
 success-output = "immediate"
 junit.store-success-output = true
 
+# The Rust chain test resolves each call from scratch as well as in a shared pass.
+# Keep the independent walks clear of other builds of large syntax trees.
+[[profile.default.overrides]]
+filter = 'package(=rift-analysis) & test(=static_resolution::tests::lookup_bounds::rust_receivers_end_after_thousands_of_links)'
+threads-required = "num-test-threads"
+
 # This suite times each syntax shape at two sizes and compares the two times, a
 # comparison that holds only while both sizes meet the same machine load. Tests on
 # the other slots start and end between the two measurements, so the suite reserves

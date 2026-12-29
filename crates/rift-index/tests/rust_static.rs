@@ -244,10 +244,16 @@ fn test_rust_reexport_and_implementation_of_one_type_are_two_symbols() {
             (EdgeKind::Aliases, "/facade#Task", "/task#Task"),
             (EdgeKind::Contains, "/task#Task", "/task#Task/start"),
             (EdgeKind::Reads, "/task#Task/start", "/task#Task/id"),
-            (EdgeKind::Calls, "/outer#take", "/task#Task/start"),
         ] {
             assert!(edge(kind, from, to), "{facade}: {kind:?} {from} -> {to}");
         }
+        // The outer module imports Task alone. Its inherent method is in scope,
+        // but the method of the Run trait would require a trait import.
+        assert_eq!(
+            edge(EdgeKind::Calls, "/outer#take", "/task#Task/start"),
+            !facade.contains("trait Run"),
+            "{facade}"
+        );
         assert!(
             !edge(EdgeKind::HasType, "/facade#Task", "/task#Task")
                 && !edge(EdgeKind::Contains, "/fixture/facade", "/facade#Task"),
@@ -1895,7 +1901,7 @@ fn test_rust_inactive_alternative_modules_are_never_endpoints() {
 #[test]
 fn test_rust_enclosing_trait_implementation_selects_its_member() {
     // Inside `impl t::A for Error`, `Error::make` names A's member even though `t::B` also
-    // gives `Error` a `make`; outside any implementation the two stay ambiguous.
+    // gives `Error` a `make`. Only B is in scope in the outside module.
     let source = "pub mod t { pub trait A { fn make(value: u8) -> Self; fn wrap(value: u8) -> Self; } pub trait B { fn make(value: u8) -> Self; } }\npub struct Error;\nimpl t::A for Error { fn make(_: u8) -> Self { Error } fn wrap(value: u8) -> Self { Error::make(value) } }\nimpl t::B for Error { fn make(_: u8) -> Self { Error } }\nmod outside { use super::t::B; pub fn build() -> super::Error { super::Error::make(1) } }\n";
     let (_directory, index) = fixture_index(PLAIN_MANIFEST, &[("src/lib.rs", source)]);
     assert!(has_edge(
@@ -1904,11 +1910,22 @@ fn test_rust_enclosing_trait_implementation_selects_its_member() {
         "#Error/wrap",
         "#Error/make"
     ));
-    assert!(!owned_occurrences(&index).into_iter().any(|edge| {
-        edge.kinds[0] == EdgeKind::Calls
-            && occurrence_owner(&edge).as_str().ends_with("/outside#build")
-            && edge.target.candidate.owner.as_str().ends_with("/make")
-    }));
+    let calls = owned_occurrences(&index)
+        .into_iter()
+        .filter(|edge| {
+            edge.kinds[0] == EdgeKind::Calls
+                && occurrence_owner(edge).as_str().ends_with("/outside#build")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 1);
+    assert!(
+        calls[0]
+            .target
+            .candidate
+            .owner
+            .as_str()
+            .ends_with("#Error/make")
+    );
 }
 
 #[test]

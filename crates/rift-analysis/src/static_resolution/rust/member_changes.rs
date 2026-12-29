@@ -39,7 +39,11 @@ const MEMBERS: [TableName; 7] = [
 ];
 
 /// The tables with one row for a reference type or a wrapper.
-const WRAPPERS: [TableName; 2] = [TableName::LocalDeref, TableName::Referents];
+const WRAPPERS: [TableName; 3] = [
+    TableName::LocalDeref,
+    TableName::Referents,
+    TableName::ReferenceOwners,
+];
 
 /// Whether `rows` names every differing row of the tables that follow from the types the
 /// files name. No other table can answer for these again.
@@ -440,6 +444,10 @@ impl WrapperRows {
         for (key, row) in namespaces.referents.prepared_rows() {
             let rows = files.entry(key.0.into()).or_default();
             rows.push((TableName::Referents, key.key(), written_out(row)));
+        }
+        for (key, row) in namespaces.reference_owners.prepared_rows() {
+            let rows = files.entry(key.0.into()).or_default();
+            rows.push((TableName::ReferenceOwners, key.key(), written_out(row)));
         }
         Self(files)
     }

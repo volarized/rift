@@ -1003,6 +1003,37 @@ fn the_methods_of_a_shared_module_follow_a_second_file_for_it() {
     case.check("a second file for a module");
 }
 
+/// Two test crates compile a module that calls a method of a trait it declares. The trait is
+/// in scope in the module of each crate, so each call reaches the copy of its own crate.
+#[test]
+fn a_trait_beside_its_call_in_a_file_of_two_crates_is_in_scope_in_both() {
+    const COMMON: &str = "pub struct Held;\npub trait Travel { fn travel(&self); }\n\
+        impl Travel for Held { fn travel(&self) {} }\n\
+        pub fn run(held: &Held) { held.travel(); }\n";
+    const CALLER: &str = "mod common;\nfn go(held: common::Held) { common::run(&held); }\n";
+    let files = [
+        source_file("src/lib.rs", "pub fn alone() {}\n"),
+        source_file("tests/common/mod.rs", COMMON),
+        source_file("tests/one.rs", CALLER),
+        source_file("tests/two.rs", CALLER),
+    ];
+    let view = build(&files.each_ref(), false, 1, (None, None));
+    let calls = view.static_occurrences().filter(|row| {
+        row.role == rift_core::ReferenceRole::Call
+            && row.binding.unit().key().as_str() == "tests/common/mod.rs"
+    });
+    let mut targets = calls
+        .map(|row| format!("{:?}", row.target))
+        .collect::<Vec<_>>();
+    targets.sort_unstable();
+    targets.dedup();
+    assert_eq!(targets.len(), 2, "{targets:?}");
+    assert!(
+        targets.iter().all(|target| target.contains("travel")),
+        "{targets:?}"
+    );
+}
+
 /// The library and the binary of a package share a crate name, and both compile a module
 /// that names a type of the crate around it.
 #[test]

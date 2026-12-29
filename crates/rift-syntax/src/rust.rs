@@ -406,6 +406,8 @@ grammar_kinds! {
     CompoundAssignmentExpr => "compound_assignment_expr",
     /// Grammar node `const_block`.
     ConstBlock => "const_block",
+    /// Grammar node `unsafe_block`.
+    UnsafeBlock => "unsafe_block",
     /// Grammar node `crate`.
     Crate => "crate",
     /// Grammar node `expression_statement`.
@@ -532,6 +534,8 @@ grammar_kinds! {
     RangeExpression => "range_expression",
     /// Grammar node `break_expression`.
     BreakExpression => "break_expression",
+    /// Grammar node `continue_expression`.
+    ContinueExpression => "continue_expression",
     /// Grammar node `yield_expression`.
     YieldExpression => "yield_expression",
     /// Grammar node `let_chain`.

@@ -740,18 +740,26 @@ async fn static_rust_flows_and_counts_use_the_captured_calls() -> TestResult {
     let (_fixture, client, task) = served_workspace(&files, None).await?;
     let entry = captured_seed(&client, "entry", RUST_PATH).await?;
     let middle = captured_seed(&client, "middle", RUST_PATH).await?;
-    let (partial, warnings) = workspace_client::populated_answer(
+    let finish = captured_seed(&client, "finish", RUST_PATH).await?;
+    let (flow, warnings) = workspace_client::populated_answer(
         &client,
         "search",
         &serde_json::to_value(workspace_client::query::tool_params(&flows(""))?)?,
     )
     .await?;
-    assert_steps(&partial, &[(0, entry.as_str()), (1, middle.as_str())])?;
+    assert_steps(
+        &flow,
+        &[
+            (0, entry.as_str()),
+            (1, middle.as_str()),
+            (2, finish.as_str()),
+        ],
+    )?;
     assert!(
-        warnings
+        !warnings
             .iter()
             .any(|warning| warning["code"] == "edge_coverage_missing"),
-        "captured flow logs unavailable call coverage: {partial}"
+        "both calls in the captured flow are resolved: {warnings:?}"
     );
 
     let count = sparql(format!(
@@ -769,7 +777,7 @@ async fn static_rust_flows_and_counts_use_the_captured_calls() -> TestResult {
         .and_then(|tool| tool.output_schema.as_deref())
         .ok_or("search must advertise its output schema")?;
     let validator = jsonschema::validator_for(&Value::Object(schema.clone()))?;
-    for answer in [&partial, &count] {
+    for answer in [&flow, &count] {
         validator
             .validate(answer)
             .map_err(|error| error.to_string())?;

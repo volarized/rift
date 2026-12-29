@@ -1140,6 +1140,9 @@ pub struct StaticFactsParts {
     /// Rust calls with a closure argument and the range of every argument in order, which
     /// relate the closure's parameters to the callee's declared parameters.
     pub closure_calls: Vec<(ByteRange, Vec<ByteRange>)>,
+    /// Rust `if` and `match` expressions a receiver or a local has its value from, in source
+    /// order, with the expression each branch that gives a value takes it from.
+    pub rust_branch_values: Vec<(ByteRange, Vec<ByteRange>)>,
 }
 
 crate::extract::row_lists! {
@@ -1225,6 +1228,7 @@ crate::extract::row_lists! {
         python_returns,
         python_operations,
         closure_calls,
+        rust_branch_values,
     } values {
         javascript_module_syntax,
         javascript_module_statement,
@@ -1830,6 +1834,17 @@ impl StaticFacts {
         &self.0.closure_calls
     }
 
+    /// The expressions the branches of the Rust `if` or `match` at `range` take their value
+    /// from, where a receiver or a local has that value.
+    #[must_use]
+    pub fn rust_branch_values(&self, range: ByteRange) -> Option<&[ByteRange]> {
+        let rows = &self.0.rust_branch_values;
+        let at = rows
+            .binary_search_by_key(&range, |(value, _)| *value)
+            .ok()?;
+        Some(&rows[at].1)
+    }
+
     /// Rust use paths with their captured group components.
     #[must_use]
     pub fn rust_uses(&self) -> &[StaticRustUse] {
@@ -2236,6 +2251,7 @@ impl StaticFacts {
         let fields = self.python_initializers().iter();
         let paths = self.rust_uses().iter();
         let arguments = self.0.closure_calls.iter();
+        let arguments = arguments.chain(&self.0.rust_branch_values);
         fields
             .map(|row| vector_capacity(&row.fields))
             .chain(paths.map(|row| vector_capacity(&row.path)))
@@ -2327,6 +2343,7 @@ impl StaticFacts {
             vector_capacity(&self.0.commonjs_writes),
             vector_capacity(&self.0.skippable),
             vector_capacity(&self.0.closure_calls),
+            vector_capacity(&self.0.rust_branch_values),
         ]
         .into_iter()
         .fold(0, usize::saturating_add)
@@ -2418,6 +2435,7 @@ impl StaticFacts {
             self.commonjs_writes().len(),
             self.skippable().len(),
             self.closure_calls().len(),
+            self.0.rust_branch_values.len(),
         ];
         if lengths
             .into_iter()
@@ -2425,6 +2443,11 @@ impl StaticFacts {
         {
             return errors::syntax::facts_count_exceeded().fail();
         }
+        self.validate_rust_use_components(limits)
+    }
+
+    /// Checks the components of all Rust `use` paths together.
+    fn validate_rust_use_components(&self, limits: &SyntaxLimits) -> Result<(), RiftError> {
         let components = self
             .rust_uses()
             .iter()
@@ -2457,13 +2480,18 @@ impl StaticFacts {
             && self.receiver_arguments().iter().all(|(call, argument)| {
                 valid(*call) && valid(*argument) && contains(*call, *argument)
             })
-            && self.closure_calls().iter().all(|(call, arguments)| {
-                valid(*call)
-                    && arguments.len() <= limits.syntax_elements_max()
-                    && arguments
-                        .iter()
-                        .all(|argument| valid(*argument) && contains(*call, *argument))
-            });
+            && self.0.rust_branch_values.is_sorted()
+            && self
+                .closure_calls()
+                .iter()
+                .chain(&self.0.rust_branch_values)
+                .all(|(call, arguments)| {
+                    valid(*call)
+                        && arguments.len() <= limits.syntax_elements_max()
+                        && arguments
+                            .iter()
+                            .all(|argument| valid(*argument) && contains(*call, *argument))
+                });
         imports
             && conditional
             && self.rust_value_reads().iter().all(|read| valid(read.range))
