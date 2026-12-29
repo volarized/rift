@@ -9,22 +9,17 @@ const STORIES = [
   {
     id: "context",
     statement: "Agents depend on context and tooling",
-    body: "rift provides contextual, precise and well-structured codebase reading tools",
+    body: "Rift provides contextual, precise and well-structured codebase reading tools",
   },
   {
     id: "language-providers",
-    statement: "Code facts with symbol history",
-    body: "Rift combines syntax and symbol history to give agents context about the code they read",
-  },
-  {
-    id: "dependencies",
-    statement: "Source from the project and its dependencies",
-    body: "Rift works in accordance with your project context and dependencies, providing details about them for your agents",
+    statement: "Codebase analysis with history",
+    body: "Rift automatically builds a local index that combines history and current state into a cohesive context",
   },
   {
     id: "mcp",
     statement: "Structured code reads",
-    body: "Agents find declarations, inspect syntax, and follow edges through MCP tools",
+    body: "Token-effective codebase reads and entity analysis via a curated MCP surface",
   },
 ] as const;
 

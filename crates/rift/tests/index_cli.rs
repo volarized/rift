@@ -671,20 +671,6 @@ async fn sync_waits_in_the_queue() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn installation_prompt_names_the_initial_sync_command() {
-    let page = include_str!("../../../docs/content/docs/installation.mdx").replace("\r\n", "\n");
-    let (_, configuration) = page
-        .split_once("## MCP configuration\n")
-        .expect("MCP setup");
-    let (_, fenced) = configuration.split_once("```\n").expect("setup prompt");
-    let (prompt, _) = fenced.split_once("\n```").expect("prompt end");
-    assert_eq!(
-        prompt,
-        "Use the rift CLI to install the rift skill and launch the initial index sync via:\nrift index sync --initial"
-    );
-}
-
 /// A root declaring a `dev` profile and registering `alpha` and `beta`, where `beta`
 /// declares its own `dev` profile; each folder holds one Rust file.
 fn registered_root() -> Result<tempfile::TempDir, Box<dyn std::error::Error>> {

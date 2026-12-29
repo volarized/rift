@@ -1,24 +1,22 @@
 ---
 title: Rift
-description: Overview of rift, the codebase intelligence layer.
+description: Overview of Rift, the codebase intelligence layer.
 ---
 
 Rift is a codebase intelligence layer for agents and humans.
 
-If you're new to rift, we suggest starting from [installing it](/docs/installation) and
-[configuring your agent](/docs/installation#mcp-configuration) to use it in your project. For a better
+If you're new to Rift, we suggest starting from [installing it](/docs/installation) and
+[configuring your agent](/docs/agentic-usage#configure) to use it in your project. For a better
 user experience, the [skills](/docs/agentic-usage) could be of much help.
 
-If you're interested in the core ideas and concepts behind rift, please read the
+If you're interested in the core ideas and concepts behind Rift, please read the
 [vision page](/docs/vision).
 
-This page provides a very high-level overview of rift's capabilities.
+## Approach
 
-## Reads
-
-When rift is running alongside your agents, it builds a local index of your project. This index is
-located purely on your machine, and changes together with it, as the codebase grows and changes
-over time.
+Rift is running in the background, and constantly keeps an up-to-date, locally stored index of your
+projects. Any changes, including parallel edits in the worktrees, are automatically saved and
+immediately available for analysis.
 
 ### Map
 
@@ -26,7 +24,7 @@ The first thing an agent usually does is try to understand the repository struct
 can put such facts into some kind of `AGENTS.md` file or skills, but usually they quickly get out
 of sync as the project grows.
 
-To simplify discovery, rift provides a map resource, which deterministically goes through the
+To simplify discovery, Rift provides a map resource, which deterministically goes through the
 repository and provides a nice, up-to-date structure and context information about the project
 in a compact form.
 
@@ -34,7 +32,7 @@ The agent reads this information through the [`rift://map`](/docs/mcp#resource-m
 
 ### Search
 
-To avoid grepping through the entire codebase on a given task, rift provides a search capability
+To avoid grepping through the entire codebase on a given task, Rift provides a search capability
 which returns precise, fact-close information about the repository structure.
 
 At the same time, there are almost no projects without dependencies, and using these dependencies
@@ -67,6 +65,3 @@ The agent retrieves this information through the [`edges`](/docs/mcp#tool-edges)
 A flow is a path of edges. When an agent needs to follow calls from one symbol to another,
 the [`flows`](/docs/mcp#tool-flows) MCP tool takes a `from` and a `to` symbol and returns the
 call paths between them, step by step.
-
-Inside search, the agent writes its own query with `SERVICE :flows` to match symbols through
-ranked text retrieval and follow call edges into and out of them.
