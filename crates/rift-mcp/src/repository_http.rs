@@ -4842,7 +4842,7 @@ mod tests {
         let _log = diagnostic_log()?;
         let (_directory, _linked_parent, main, linked) = main_and_edited_linked_worktree()?;
         let server = repository_server(&main).await?;
-        let _ = repository_symbol(&server, &main, "wide").await?;
+        let _ = repository_symbol(&server, &main, "amber").await?;
         let registry = server
             .repository_workspaces
             .as_ref()
@@ -4874,7 +4874,7 @@ mod tests {
         let state = linked.join(rift_core::constants::RIFT_STATE_DIRECTORY);
         std::fs::create_dir_all(&state)?;
         let metrics = state.join(rift_core::constants::METRICS_DATABASE_FILE_NAME);
-        std::fs::write(metrics, b"not a database page ".repeat(256))?;
+        std::fs::create_dir(metrics)?;
         let server = repository_server(&main).await?;
         let answer = changes_between(&server, (&linked, &main)).await?;
         assert_ne!(answer.is_error, Some(true), "{answer:?}");
@@ -4903,7 +4903,7 @@ mod tests {
         configuration.push_str("\n[server]\nreadiness_timeout = \"2s\"\n");
         std::fs::write(main.join("rift.toml"), configuration)?;
         let server = repository_server(&main).await?;
-        let _ = repository_symbol(&server, &main, "wide").await?;
+        let _ = repository_symbol(&server, &main, "amber").await?;
         let registry = server
             .repository_workspaces
             .as_ref()
