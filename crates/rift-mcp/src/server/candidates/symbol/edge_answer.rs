@@ -17,6 +17,7 @@ use rift_protocol::symbol_read::{
 
 use super::super::RiftMcp;
 use super::edges_of_source::PlacedSource;
+use crate::blocking::Late;
 use crate::global::unnamed::LibraryNames;
 use crate::output::Json;
 use crate::server::candidates::graph_query::edges::targets::{
@@ -54,10 +55,37 @@ impl PageBudget {
 /// Ends the request with the typed deadline failure once the shared deadline is spent.
 fn within(deadline: crate::server::RequestDeadline) -> Result<(), super::super::ToolFailure> {
     if deadline.is_spent() {
-        let step = "reading the edges";
-        return Err(crate::server::deadline_failure("edges", step, deadline));
+        return Err(late_answer(Late::Working, deadline));
     }
     Ok(())
+}
+
+/// The failure of an answer whose edges were not read when `deadline` ended: `late` tells
+/// whether a read of it still waited for a worker.
+pub(super) fn late_answer(
+    late: Late,
+    deadline: crate::server::RequestDeadline,
+) -> super::super::ToolFailure {
+    match late {
+        Late::Queued => super::super::read_failure(
+            rift_error::errors::server::read_capacity_timeout()
+                .operation("edges")
+                .timeout_ms(u64::try_from(deadline.budget().as_millis()).unwrap_or(u64::MAX))
+                .error(),
+        ),
+        Late::Working => crate::server::deadline_failure("edges", "reading the edges", deadline),
+    }
+}
+
+/// Whether a read of `source` at `revision` answers from the current tree, and not from the
+/// files of a commit, the staged ones, or a submodule.
+fn reads_current_tree(
+    revision: Option<&rift_protocol::revision::Revision>,
+    source: Option<&SourceAddress>,
+) -> bool {
+    let pinned = super::source_revision(source).ok().flatten();
+    crate::server::git_files(revision.or(pinned.as_ref())).is_none()
+        && super::git_state(source, None).is_none()
 }
 
 /// One edge as it groups: its kind, the symbol at the other end, and how it reaches that
@@ -355,7 +383,17 @@ impl RiftMcp {
                 if !missing.is_empty() {
                     within(deadline)?;
                     let state = (request.revision.as_ref(), request.source.as_ref());
-                    located.extend(self.local_sources_of(state, &missing).await?);
+                    let places = Box::pin(self.local_sources_of(state, &missing));
+                    // The snapshot of a commit goes to the next question, so its build is
+                    // never dropped.
+                    let places = if reads_current_tree(state.0, state.1) {
+                        crate::blocking::answered_by(deadline.at(), places)
+                            .await
+                            .map_err(|late| late_answer(late, deadline))?
+                    } else {
+                        places.await
+                    };
+                    located.extend(places?);
                 }
                 for row in batch {
                     let mut row = row.clone();
@@ -854,6 +892,77 @@ mod tests {
         }
         assert_eq!(reads, 3);
         assert!(unlocated(&items, &located).is_empty());
+        Ok(())
+    }
+
+    /// The files of the symbols on a page are looked up until the deadline, also while no
+    /// worker is free for the lookup.
+    #[tokio::test]
+    async fn a_page_whose_places_wait_for_a_worker_is_refused_at_the_deadline() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(directory.path(), "")?;
+        let source = "export function known() {}\n";
+        std::fs::write(directory.path().join("index.ts"), source)?;
+        let limits = rift_index::WorkspaceIndexLimits::default();
+        let server = RiftMcp::build_settled_unwatched(directory.path(), limits).await?;
+        let known = "rift://symbol/typescript/index#known";
+        let request: EdgesRequest = serde_json::from_value(serde_json::json!({"fqdn": known}))?;
+        let params: EdgesParams = serde_json::from_value(serde_json::json!({"symbol": known}))?;
+        let item = EdgeItem {
+            kind: "calls".to_owned(),
+            symbol: SymbolAddress::parse(known)?,
+            path: None,
+            line: None,
+            release: None,
+            target: None,
+            at: Vec::new(),
+            providers: BTreeSet::new(),
+        };
+        let key = (item.kind.clone(), known.to_owned(), Reached::Declared);
+        let edges = BTreeMap::from([(key, item)]);
+        let standard = StandardTargets::default();
+        let page = |seconds| {
+            let budget = std::time::Duration::from_secs(seconds);
+            let deadline = crate::server::RequestDeadline::starting(budget);
+            Box::pin(server.edge_page(&request, &params, (edges.clone(), &standard), deadline))
+        };
+        let (answered, _) = page(30).await?;
+        assert_eq!(answered.items[0].path.as_deref(), Some("index.ts"));
+
+        let workers = u32::try_from(server.lanes.read.rayon_pool.current_num_threads())?;
+        let operations = Arc::clone(&server.lanes.read.operations);
+        let _busy = operations.acquire_many_owned(workers).await?;
+        let limit = std::time::Duration::from_secs(10);
+        let refused = tokio::time::timeout(limit, page(1)).await?.err();
+        let refused = format!("{:?}", refused.ok_or("a refusal at the deadline")?);
+        let expected = "edges was still waiting for a free worker after 1000 ms";
+        assert!(refused.contains(expected), "{refused}");
+        Ok(())
+    }
+
+    /// Only a lookup in the current tree ends at the deadline: a snapshot of other files is
+    /// built to its end.
+    #[test]
+    fn a_commit_the_staged_files_and_a_submodule_are_not_the_current_tree() -> TestResult {
+        let local = "rift://source?namespace=local";
+        for (revision, source, current) in [
+            (None, None, true),
+            (None, Some("&path=index.ts"), true),
+            (Some("HEAD"), None, false),
+            (Some("HEAD"), Some("&path=index.ts"), false),
+            (None, Some("&revision=HEAD&path=index.ts"), false),
+            (None, Some("&cached=true&path=index.ts"), false),
+            (None, Some("&submodule=vendor/lib&path=index.ts"), false),
+        ] {
+            let source = source.map(|rest| SourceAddress::parse(&format!("{local}{rest}")));
+            let source = source.transpose()?;
+            let revision = revision.map(rift_protocol::revision::Revision::parse);
+            let revision = revision.transpose()?;
+            let read = reads_current_tree(revision.as_ref(), source.as_ref());
+            assert_eq!(read, current, "{revision:?} {source:?}");
+        }
+        let staged = rift_protocol::revision::Revision::staged();
+        assert!(!reads_current_tree(Some(&staged), None));
         Ok(())
     }
 

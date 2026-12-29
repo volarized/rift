@@ -864,7 +864,7 @@ fn a_library_address_answers_the_edges_that_reach_it_from_the_project() -> TestR
         let read = uses.unwrap_or(own);
         let mut read =
             service.every_published_edge(&read, &request, &directions, include, &context)?;
-        service.explain_missing_edges(std::slice::from_mut(&mut read))?;
+        service.explain_missing_edges(std::slice::from_mut(&mut read), &|| false)?;
         Ok(read)
     };
     let used = "rift://symbol/rust/std/fs#read_to_string";
@@ -3226,10 +3226,36 @@ fn missing_addresses_of_one_edges_question_share_one_pass() -> TestResult {
         edges.push(read);
     }
     let before = CLOSEST_PASSES.get();
-    service.explain_missing_edges(&mut edges)?;
+    service.explain_missing_edges(&mut edges, &|| false)?;
     assert_eq!(CLOSEST_PASSES.get() - before, 1);
     let named = edges.into_iter().map(|read| (read.closest, read.library));
     assert_eq!(named.collect::<Vec<_>>(), expected);
+    Ok(())
+}
+
+// Once nobody waits for the answer, the pass for closest names compares no further symbol.
+#[test]
+fn a_pass_for_closest_names_ends_when_nobody_waits_for_it() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    rust_package(directory.path(), "pub fn load() {}\n")?;
+    let service = build(directory.path())?;
+    let missing: SymbolEdgesResult = serde_json::from_value(serde_json::json!({
+        "fqdn": "rift://symbol/rust/beacon#laod",
+        "candidates": [],
+        "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 0},
+    }))?;
+    let explain = |cancelled: bool| {
+        let (mut read, before) = ([missing.clone()], NAMES_NORMALIZED.get());
+        let explained = service.explain_missing_edges(&mut read, &|| cancelled);
+        (explained, NAMES_NORMALIZED.get() - before)
+    };
+    let (explained, compared) = explain(false);
+    explained?;
+    assert!(compared > 0);
+    let (ended, compared) = explain(true);
+    let ended = ended.expect_err("a pass nobody waits for");
+    assert_eq!(ended.slug(), errors::server::read_cancelled::SLUG);
+    assert_eq!(compared, 0);
     Ok(())
 }
 

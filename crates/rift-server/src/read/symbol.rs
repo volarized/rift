@@ -127,34 +127,39 @@ impl ReadService {
     ) -> Result<(), RiftError> {
         let missing = answers.iter_mut();
         let missing = missing.filter(|answer| answer.pagination.total == 0);
-        self.explain(missing.map(|answer| Unexplained {
+        let missing = missing.map(|answer| Unexplained {
             fqdn: &answer.fqdn,
             library: &mut answer.library,
             closest: &mut answer.closest,
-        }))
+        });
+        self.explain(missing, &|| false)
     }
 
     /// Names, for each of `answers` without a candidate, its library, else the closest served
-    /// symbols, in one pass as [`Self::explain_missing`] does.
+    /// symbols, in one pass as [`Self::explain_missing`] does. The pass stops soon after
+    /// `cancelled` holds.
     ///
     /// # Errors
-    /// Returns the index read failure.
+    /// Returns the index read failure, and a cancelled read.
     pub fn explain_missing_edges(
         &self,
         answers: &mut [rift_protocol::mcp_edges::SymbolEdgesResult],
+        cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), RiftError> {
         let missing = answers.iter_mut();
         let missing = missing.filter(|answer| answer.pagination.total == 0);
-        self.explain(missing.map(|answer| Unexplained {
+        let missing = missing.map(|answer| Unexplained {
             fqdn: &answer.fqdn,
             library: &mut answer.library,
             closest: &mut answer.closest,
-        }))
+        });
+        self.explain(missing, cancelled)
     }
 
     fn explain<'answer>(
         &self,
         missing: impl Iterator<Item = Unexplained<'answer>>,
+        cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), RiftError> {
         let mut unknown = Vec::new();
         for answer in missing {
@@ -179,11 +184,14 @@ impl ReadService {
             .map(|answer| answer.fqdn.clone())
             .collect::<Vec<_>>();
         let view = self.index.symbol_view()?;
-        let closest = closest_to_each(
-            &wanted,
-            ClosestScope::Language,
-            view.established_identities(),
-        );
+        let awaited = |position: usize| !position.is_multiple_of(SYMBOLS_PER_LOOK) || !cancelled();
+        let symbols = view.established_identities().enumerate();
+        let symbols = symbols.take_while(|(position, _)| awaited(*position));
+        let symbols = symbols.map(|(_, symbol)| symbol);
+        let closest = closest_to_each(&wanted, ClosestScope::Language, symbols);
+        if cancelled() {
+            return rift_error::errors::server::read_cancelled().fail();
+        }
         for (answer, closest) in unknown.into_iter().zip(closest) {
             *answer.closest = closest.into_iter().cloned().collect();
         }
@@ -593,6 +601,10 @@ pub(super) fn closest_symbols<'symbols>(
         .pop()
         .unwrap_or_default()
 }
+
+/// How many served symbols a pass for closest names compares between two looks at whether
+/// anybody still waits for it.
+const SYMBOLS_PER_LOOK: usize = 1_024;
 
 /// What [`closest_symbols`] gives for each address of `wanted`, from one pass over `symbols`.
 /// The names of a symbol are normalized once and its trigrams looked up once, however many

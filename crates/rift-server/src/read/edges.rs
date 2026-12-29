@@ -332,7 +332,7 @@ impl ReadService {
     ) -> Result<SymbolEdgesResult, RiftError> {
         let mut read =
             self.every_placed_edge(publication, request, directions, include, context)?;
-        self.explain_missing_edges(std::slice::from_mut(&mut read))?;
+        self.explain_missing_edges(std::slice::from_mut(&mut read), &|| false)?;
         let mut selection = request.clone();
         selection.revision = Some(self.served_revision()?);
         let evidence = match self.index.occurrence_evidence() {
