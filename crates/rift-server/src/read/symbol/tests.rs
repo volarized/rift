@@ -2880,7 +2880,8 @@ fn facts_at_a_name_are_those_of_the_whole_read_and_no_others() -> TestResult {
         Ok((facts.symbols.len(), facts.ends.len(), facts.records.len()))
     };
     let few = loaded(2)?;
-    assert!(few.0 == 1 && few.2 > 0, "{few:?}");
+    // The file module and the function it exports both have the name `leaf`.
+    assert_eq!(few, (2, 2, 6));
     assert_eq!(loaded(40)?, few);
     Ok(())
 }

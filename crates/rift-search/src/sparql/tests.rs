@@ -1234,7 +1234,9 @@ fn the_symbol_class_selects_the_same_facts_as_a_pattern_only_symbols_match() {
             "SELECT * { ?s :name 'hub' { ?s :revision ?r MINUS { ^?s <P> ?o } } }".to_owned(),
             "SELECT * { ?s :name 'hub' { ?s :revision ?r FILTER EXISTS { ^?s <P> ?o } } }"
                 .to_owned(),
-            format!("SELECT * {{ ^<{PARSE}> <P> ?o; :kind ?k }}"),
+            // With a constant subject, two free objects would form a cartesian product.
+            format!("SELECT * {{ ^<{PARSE}> <P> ?o; :kind 'function' }}"),
+            format!("SELECT * {{ VALUES ?s {{ <{PARSE}> }} ^?s <P> ?o; :kind ?k }}"),
         ] {
             let read = |class: bool| {
                 let mut text = String::new();
