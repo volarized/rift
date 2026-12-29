@@ -15,7 +15,7 @@ use crate::workspace_client::{
 /// The `sh` function `messages`, which writes each LSP message of standard input as one line
 /// and ends after `exit`. One `perl` process reads every message of an engine, so a
 /// message starts no process: a loaded machine starts one slowly enough that a `dd` per
-/// message outlasts a 1 s `readiness_timeout`. No byte is read past the current message, and
+/// message outlasts a 1 s `server.timeouts.index`. No byte is read past the current message, and
 /// with an argument a message of 64 KiB or more is read that many seconds late, after the line
 /// `late` on standard error.
 ///

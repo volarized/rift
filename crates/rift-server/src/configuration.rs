@@ -353,10 +353,16 @@ fn accept_workspace(
         .map(|definition| definition.shipped().language().identity_segment())
         .collect();
     let languages: Vec<&str> = shipped.iter().map(String::as_str).collect();
-    let members = [NamedMembers {
-        table: "languages",
-        names: &languages,
-    }];
+    let members = [
+        NamedMembers::Listed {
+            table: "languages",
+            names: &languages,
+        },
+        NamedMembers::Document {
+            table: "lsp",
+            section: "timeouts",
+        },
+    ];
     let (configuration, variables) = accept_configuration_naming::<WorkspaceConfiguration>(
         file,
         document,
@@ -490,6 +496,82 @@ mod tests {
             Some(raw),
             &ConfigurationEnvironment::default(),
         )
+    }
+
+    #[test]
+    fn lsp_timeout_variables_override_named_and_inline_processes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let settings = accept_workspace(
+            WORKSPACE_CONFIGURATION_FILE,
+            Some(
+                r#"
+                [lsp.shared_engine]
+                command = ["engine"]
+                timeouts.start = "10s"
+                [languages.python.lsp]
+                embedded = "ty"
+                timeouts.request = "11s"
+            "#,
+            ),
+            &ConfigurationEnvironment::from_variables([
+                ("RIFT_LSP_SHARED_ENGINE_TIMEOUTS_START", "12s"),
+                ("RIFT_LSP_SHARED_ENGINE_TIMEOUTS_REQUEST", "13s"),
+                ("RIFT_LANGUAGES_PYTHON_LSP_TIMEOUTS_START", "14s"),
+                ("RIFT_LANGUAGES_PYTHON_LSP_TIMEOUTS_REQUEST", "15s"),
+            ]),
+        )?;
+        let document = serde_json::to_value(settings)?;
+        assert_eq!(
+            document["lsp"]["shared_engine"]["timeouts"],
+            serde_json::json!({"start":"12s", "request":"13s"})
+        );
+        assert_eq!(
+            document["languages"]["python"]["lsp"]["timeouts"],
+            serde_json::json!({"start":"14s", "request":"15s"})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn misplaced_timeout_keys_are_unknown() {
+        for (table, key) in [
+            ("server", "readiness_timeout"),
+            ("server", "version_control_timeout"),
+            ("server", "idle_timeout"),
+            ("global", "connect_timeout"),
+            ("global", "request_timeout"),
+            ("dependencies", "command_timeout"),
+            ("execution", "max_timeout"),
+            ("search", "busy_timeout"),
+            ("lsp.ty", "startup_timeout"),
+            ("lsp.ty", "request_timeout"),
+            ("languages.python.lsp", "startup_timeout"),
+            ("languages.python.lsp", "request_timeout"),
+        ] {
+            let engine = if table.contains("lsp") {
+                "embedded = 'ty'\n"
+            } else {
+                ""
+            };
+            let raw = format!("[{table}]\n{engine}{key} = '5s'\n");
+            let error = accept(&raw).expect_err(&raw);
+            assert_eq!(
+                error.slug(),
+                errors::core::configuration_malformed::SLUG,
+                "{raw}"
+            );
+            assert!(
+                error.to_string().contains(&format!("key {table}.{key}")),
+                "{error}"
+            );
+            assert_eq!(
+                std::error::Error::source(&error)
+                    .expect("key refusal")
+                    .to_string(),
+                "not a documented key",
+                "{raw}"
+            );
+        }
     }
 
     #[test]
@@ -638,7 +720,7 @@ mod tests {
         let contents = r#"
 [execution]
 max_code = "16kb"
-max_timeout = "30s"
+timeouts.run = "30s"
 max_output = "8kb"
 max_concurrent = 2
 
@@ -684,7 +766,7 @@ lexical_weight = 0.6
             "the refusal names the table and the line the unknown key stands on: {message}"
         );
         assert!(
-            message.contains("accepted max_code, max_concurrent, max_output, max_timeout"),
+            message.contains("accepted max_code, max_concurrent, max_output, timeouts"),
             "the refusal names the keys that table accepts: {message}"
         );
         assert!(

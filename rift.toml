@@ -42,9 +42,11 @@ root = "docs"
 
 [profiles.docs.execution]
 max_code = "16kb"
-max_timeout = "30s"
 max_output = "8kb"
 max_concurrent = 2
+
+[profiles.docs.execution.timeouts]
+run = "30s"
 
 [profiles.docs.source]
 exclude = ["public/**", "node_modules/**", ".next/**", ".source/**"]

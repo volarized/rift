@@ -55,7 +55,7 @@ async fn proxy_keeps_dependency_call_paths_and_original_source_bytes() -> TestRe
     })
     .await?;
     let configuration = format!(
-        "[source]\nexclude=['.venv/**']\n[global]\nenabled=true\nendpoint='{}'\nattempts=1\nrequest_timeout='10s'\nconnect_timeout='5s'\n[languages.python.lsp]\nembedded='ty'\n",
+        "[source]\nexclude=['.venv/**']\n[global]\nenabled=true\nendpoint='{}'\nattempts=1\ntimeouts.request='10s'\ntimeouts.connect='5s'\n[languages.python.lsp]\nembedded='ty'\n",
         fixture.endpoint
     );
     let directory = laid_out_workspace(FILES, &configuration)?;

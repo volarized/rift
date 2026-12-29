@@ -258,7 +258,7 @@ mod tests {
             serde_json::json!({
                 "dependencies": {"resolution":"static"},
                 "lsp": {"shared":{"command":"root-server"}, "retained":{"command":"retained-server"}},
-                "profiles": {"docs": {"root":"docs", "dependencies":{"resolution":"auto", "command_timeout":"3s"},
+                "profiles": {"docs": {"root":"docs", "dependencies":{"resolution":"auto", "timeouts":{"command":"3s"}},
                     "languages":{"typescript":{"lsp":"shared"}}, "lsp":{"shared":{"command":"profile-server"}}}}
             }),
         )?;
@@ -266,7 +266,7 @@ mod tests {
         let selected = configuration
             .for_profile("docs")
             .ok_or("missing docs profile")?;
-        assert_eq!(selected.dependencies.command_timeout.milliseconds(), 3_000);
+        assert_eq!(selected.dependencies.timeouts.command.milliseconds(), 3_000);
         assert_ne!(
             selected.dependencies.resolution,
             configuration.dependencies.resolution
@@ -295,11 +295,12 @@ mod tests {
             .dependencies
             .as_mut()
             .ok_or("missing profile dependencies")?
-            .command_timeout = super::super::Duration::from_millis(0);
+            .timeouts
+            .command = super::super::Duration::from_millis(0);
         assert!(matches!(
             configuration.validate(),
             Err(ConfigurationViolation::LimitOutOfRange {
-                field: "dependencies.command_timeout",
+                field: "dependencies.timeouts.command",
                 ..
             })
         ));
@@ -309,10 +310,10 @@ mod tests {
     #[test]
     fn profile_execution_preserves_child_configuration_and_inherits_when_absent()
     -> Result<(), Box<dyn std::error::Error>> {
-        let expected = serde_json::json!({"max_code":"16kb", "max_timeout":"30s", "max_output":"8kb", "max_concurrent":2});
+        let expected = serde_json::json!({"max_code":"16kb", "timeouts":{"run":"30s"}, "max_output":"8kb", "max_concurrent":2});
         let mut configuration: WorkspaceConfiguration = serde_json::from_value(
             serde_json::json!({
-                "execution": {"max_code":"32kb", "max_timeout":"1m", "max_output":"16kb", "max_concurrent":4},
+                "execution": {"max_code":"32kb", "timeouts":{"run":"1m"}, "max_output":"16kb", "max_concurrent":4},
                 "profiles": {"docs": {"root":"docs", "execution": expected}}
             }),
         )?;

@@ -2383,7 +2383,7 @@ impl CapturedRevisions {
 ///
 /// The resolvers read manifests and lockfiles, and the Python `RECORD` lists that name
 /// install folders; the one program the pass runs is a standard library version probe,
-/// under `[dependencies] resolution = "auto"` alone and bounded by `command_timeout`.
+/// under `[dependencies] resolution = "auto"` alone and bounded by `dependencies.timeouts.command`.
 /// The walk is the policy's own, so a manifest the `[source]` policy or `.gitignore`
 /// hides reaches no resolver.
 fn resolved_context(

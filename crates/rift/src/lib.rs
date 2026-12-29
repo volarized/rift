@@ -1518,7 +1518,7 @@ mod tests {
         assert_eq!(
             configuration_shape_error("[search.vector]\ndisabled = false\n").rendered(),
             concat!(
-                "[error] workspace configuration does not match its documented shape: accepted busy_timeout, default_scope, journal_size_limit, lexical, pattern_compiled_size, pool_slots, query, ranking, text, example {\"query\":{\"local_symbol_inventory\":true,\"page_limit\":\"4mb\",\"retained_views\":256,\"retained_size\":\"8gb\",\"resolutions\":64}}, key search.vector, location rift.toml:1:9\n",
+                "[error] workspace configuration does not match its documented shape: accepted default_scope, journal_size_limit, lexical, pattern_compiled_size, pool_slots, query, ranking, text, timeouts, example {\"query\":{\"local_symbol_inventory\":true,\"page_limit\":\"4mb\",\"retained_views\":256,\"retained_size\":\"8gb\",\"resolutions\":64}}, key search.vector, location rift.toml:1:9\n",
                 "`-> not a documented key\n",
                 "\n",
                 "    code: configuration_invalid\n",
@@ -1573,10 +1573,10 @@ mod tests {
             concat!(
                 "[error] workspace configuration does not match\n",
                 "        its documented shape: accepted\n",
-                "        busy_timeout, default_scope,\n",
-                "        journal_size_limit, lexical,\n",
-                "        pattern_compiled_size, pool_slots,\n",
-                "        query, ranking, text, example\n",
+                "        default_scope, journal_size_limit,\n",
+                "        lexical, pattern_compiled_size,\n",
+                "        pool_slots, query, ranking, text,\n",
+                "        timeouts, example\n",
                 "        {\"query\":{\"local_symbol_inventory\":true,\n",
                 "        \"page_limit\":\"4mb\",\"retained_views\":256,\n",
                 "        \"retained_size\":\"8gb\",\"resolutions\":64}}\n",
@@ -1651,10 +1651,10 @@ mod tests {
             super::style::rendered(&error.lines(style), style),
             concat!(
                 "\x1b[1m\x1b[31m× workspace configuration does not match its\x1b[0m\n",
-                "  \x1b[1m\x1b[31mdocumented shape: accepted busy_timeout,\x1b[0m\n",
-                "  \x1b[1m\x1b[31mdefault_scope, journal_size_limit, lexical,\x1b[0m\n",
+                "  \x1b[1m\x1b[31mdocumented shape: accepted default_scope,\x1b[0m\n",
+                "  \x1b[1m\x1b[31mjournal_size_limit, lexical,\x1b[0m\n",
                 "  \x1b[1m\x1b[31mpattern_compiled_size, pool_slots, query,\x1b[0m\n",
-                "  \x1b[1m\x1b[31mranking, text, example\x1b[0m\n",
+                "  \x1b[1m\x1b[31mranking, text, timeouts, example\x1b[0m\n",
                 "  \x1b[1m\x1b[31m{\"query\":{\"local_symbol_inventory\":true,\"page_\x1b[0m\n",
                 "  \x1b[1m\x1b[31mlimit\":\"4mb\",\"retained_views\":256,\"retained_si\x1b[0m\n",
                 "  \x1b[1m\x1b[31mze\":\"8gb\",\"resolutions\":64}}, key\x1b[0m\n",

@@ -109,7 +109,7 @@ SDK_DISABLED = "OTEL_SDK_DISABLED"
 #     STEADY_READ_SECONDS < READINESS_SECONDS < READ_SECONDS < CONVERGENCE_SECONDS
 #                                                            < Corpus.work_seconds()
 #
-# READINESS_SECONDS is what the corpus writes to `[server] readiness_timeout`. The server
+# READINESS_SECONDS is what the corpus writes to `server.timeouts.index`. The server
 # answers one read within it, or fails it with `temporarily_unavailable`. A client
 # deadline equal to that budget tears the transport down at the instant the server answers,
 # so a read whose lane genuinely needs the whole budget can never deliver the answer the
@@ -157,7 +157,7 @@ OBSERVATION_SECONDS = 60.0
 SYNTAX_FILE_BYTES = 4 << 20
 STARTUP_PUBLICATION = "the startup index publication"
 CONFIGURATION = (
-    f'[server]\nreadiness_timeout = "{int(READINESS_SECONDS)}s"\n'
+    f'[server.timeouts]\nindex = "{int(READINESS_SECONDS)}s"\n'
     "[logs]\n"
     'capture = "rift=info,rift_mcp=debug,rift_server=debug,rift_index=info"\n'
 )

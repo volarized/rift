@@ -289,7 +289,7 @@ fn absolute_root(root: &Path) -> Result<PathBuf, RiftError> {
 
 /// Applies accepted lexical collection, connection pool, and transaction bounds.
 fn lexical_index_limits(search: &SearchConfiguration) -> LexicalIndexLimits {
-    // Acceptance bounds pool_slots to 1..=SEARCH_POOL_SLOTS_MAX and busy_timeout to
+    // Acceptance bounds pool_slots to 1..=SEARCH_POOL_SLOTS_MAX and timeouts.database to
     // SEARCH_BUSY_TIMEOUT_MS_MIN..=SEARCH_BUSY_TIMEOUT_MS_MAX, so these clamps only guard the
     // narrowing conversion into the adapter's `u32` fields.
     let pool_slots = u32::try_from(search.pool_slots.min(SEARCH_POOL_SLOTS_MAX))
@@ -297,7 +297,8 @@ fn lexical_index_limits(search: &SearchConfiguration) -> LexicalIndexLimits {
         .max(1);
     let busy_timeout_ms = u32::try_from(
         search
-            .busy_timeout
+            .timeouts
+            .database
             .milliseconds()
             .min(SEARCH_BUSY_TIMEOUT_MS_MAX),
     )
@@ -1570,7 +1571,7 @@ struct AnswerReads {
 
 /// The instant every readiness wait inside one request must end by.
 ///
-/// `[server] readiness_timeout` bounds one request, not each wait that request makes. A
+/// `server.timeouts.index` bounds one request, not each wait that request makes. A
 /// search can wait for a publication, recapture when the tree moves, and wait for language
 /// engine references. The deadline is taken once, where the request enters, and each wait
 /// spends what remains.
@@ -1683,7 +1684,7 @@ impl RequestDeadline {
 #[derive(Debug)]
 enum StoreReadFailure {
     /// The workspace database handed the read no pooled connection within
-    /// `[search] busy_timeout`, so the request waits for the store within its read deadline.
+    /// `search.timeouts.database`, so the request waits for the store within its read deadline.
     ConnectionUnavailable,
     /// The store refused, and the request refuses with it.
     Refused(ToolFailure),
@@ -3261,7 +3262,7 @@ impl RiftMcp {
     /// cannot place. The next attempt captures the publication the store already holds, and
     /// the bound is the same one `reconcile_workspace` applies to a tree that keeps moving.
     /// The publication and reference waits spend one [`RequestDeadline`], taken once
-    /// from `[server] readiness_timeout`. Recapturing a publication does not grant a new
+    /// from `server.timeouts.index`. Recapturing a publication does not grant a new
     /// budget.
     ///
     /// A request that cannot capture a matched store waits until its read deadline and
@@ -4581,7 +4582,7 @@ impl RiftMcp {
     /// Returns one atomically published index and configuration policy.
     ///
     /// The wait ends at `deadline`, which the request took once from
-    /// `[server] readiness_timeout` on the last accepted `rift.toml` - the
+    /// `server.timeouts.index` on the last accepted `rift.toml` - the
     /// default table's value while the file is invalid, since the acceptance
     /// failure itself is what a request meets once the wait ends. Index
     /// validation and a specific engine's readiness spend that one budget, never a fresh
@@ -4999,7 +5000,7 @@ impl RiftMcp {
             .await
     }
 
-    /// The `[server] readiness_timeout` this request's waits are bounded by: the one in force
+    /// The `server.timeouts.index` this request's waits are bounded by: the one in force
     /// of the server that holds the workspace. A workspace no server holds yet reads it from
     /// whatever configuration is currently published - stale or
     /// not, since a deadline this call needs before validation can even
@@ -5021,7 +5022,8 @@ impl RiftMcp {
             timeout_ms = current
                 .configuration
                 .server_configuration()
-                .readiness_timeout
+                .timeouts
+                .index
                 .milliseconds(),
             "request readiness budget resolved"
         );
@@ -5029,7 +5031,8 @@ impl RiftMcp {
             current
                 .configuration
                 .server_configuration()
-                .readiness_timeout
+                .timeouts
+                .index
                 .milliseconds(),
         )
     }
@@ -7106,7 +7109,7 @@ done
         fs::write(directory.path().join("src/lib.rs"), "pub fn beacon() {}\n")?;
         super::hermetic_workspace(
             directory.path(),
-            &format!("[server]\nreadiness_timeout = \"{readiness_timeout}\"\n"),
+            &format!("[server]\ntimeouts.index = \"{readiness_timeout}\"\n"),
         )?;
         let assembled = RiftMcp::assemble(
             super::absolute_root(directory.path())?,
@@ -9499,7 +9502,7 @@ done
 
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        super::hermetic_workspace(directory.path(), "[server]\nreadiness_timeout = '1s'\n")?;
+        super::hermetic_workspace(directory.path(), "[server]\ntimeouts.index = '1s'\n")?;
         let mut assembled = unsupervised_server(directory.path()).await?;
         assembled.server.lanes = super::WorkerLanes::isolated(1, 2_000);
         let permit = Arc::clone(&assembled.server.lanes.read.operations)
@@ -9576,7 +9579,7 @@ done
         super::hermetic_workspace(
             directory.path(),
             &format!(
-                "[server]\nreadiness_timeout = '1s'\n[languages.rust.lsp]\ncommand = ['sh', {}]\n",
+                "[server]\ntimeouts.index = '1s'\n[languages.rust.lsp]\ncommand = ['sh', {}]\n",
                 serde_json::to_string(&script)?
             ),
         )?;
@@ -9675,7 +9678,7 @@ done
                 directory.path(),
                 &format!(
                     concat!(
-                        "[server]\nreadiness_timeout = '1s'\n",
+                        "[server]\ntimeouts.index = '1s'\n",
                         "[languages.rust.lsp]\ncommand = ['sh', {}, {}]\n",
                     ),
                     serde_json::to_string(&script)?,
@@ -9745,7 +9748,7 @@ done
             directory.path(),
             &format!(
                 concat!(
-                    "[server]\nreadiness_timeout = '3s'\n",
+                    "[server]\ntimeouts.index = '3s'\n",
                     "[languages.rust.lsp]\nsettle_delay = '10ms'\ncommand = ['sh', {}]\n",
                 ),
                 serde_json::to_string(&script)?,
@@ -9942,7 +9945,7 @@ done
         captured_python_traversal_metadata(directory.path())?;
         super::hermetic_workspace(
             directory.path(),
-            "[server]\nreadiness_timeout = '30s'\n\
+            "[server]\ntimeouts.index = '30s'\n\
              [languages.python.lsp]\nembedded = 'ty'\n\
              retry = { attempts = 2, delay = '1ms', delay_limit = '1ms' }\n",
         )?;
@@ -10435,7 +10438,7 @@ done
         rift_history::fixture::init(directory.path());
         captured_rust_traversal_metadata(directory.path())?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        super::hermetic_workspace(directory.path(), "[server]\nreadiness_timeout = '30s'\n")?;
+        super::hermetic_workspace(directory.path(), "[server]\ntimeouts.index = '30s'\n")?;
         rift_history::fixture::commit_all(directory.path(), "introduce beacon");
         let (mut held, gate) = HeldAnalysis::new();
         let assembled = RiftMcp::assemble_settled(
@@ -11178,7 +11181,7 @@ done
     async fn a_comparison_awaits_its_commit_while_a_save_is_built() -> TestResult {
         let directory = tempfile::tempdir()?;
         let root = fs::canonicalize(directory.path())?;
-        super::hermetic_workspace(&root, "[server]\nreadiness_timeout = '1s'\n")?;
+        super::hermetic_workspace(&root, "[server]\ntimeouts.index = '1s'\n")?;
         fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
         rift_history::fixture::init(&root);
         rift_history::fixture::commit_all(&root, "one function");
@@ -11239,7 +11242,7 @@ done
     async fn a_comparison_prepares_a_commit_no_event_reported() -> TestResult {
         let directory = tempfile::tempdir()?;
         let root = fs::canonicalize(directory.path())?;
-        super::hermetic_workspace(&root, "[server]\nreadiness_timeout = '1s'\n")?;
+        super::hermetic_workspace(&root, "[server]\ntimeouts.index = '1s'\n")?;
         fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
         rift_history::fixture::init(&root);
         rift_history::fixture::commit_all(&root, "one function");
@@ -11632,7 +11635,7 @@ done
     fn package_configuration(endpoint: &str) -> String {
         format!(
             "[global]\nenabled = true\nendpoint = \"{endpoint}\"\nattempts = 1\n\
-             request_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n\n\
+             timeouts.request = \"1s\"\ntimeouts.connect = \"100ms\"\n\n\
              [[dependencies.packages]]\nmanager = \"cargo\"\nregistry = \"crates.io\"\n\
              name = \"demo\"\nversion = \"1.0.0\"\n"
         )
@@ -12513,7 +12516,7 @@ done
     async fn a_read_over_files_that_never_rest_ends_at_its_deadline() -> TestResult {
         let directory = tempfile::tempdir()?;
         let root = fs::canonicalize(directory.path())?;
-        super::hermetic_workspace(&root, "[server]\nreadiness_timeout = '1s'\n")?;
+        super::hermetic_workspace(&root, "[server]\ntimeouts.index = '1s'\n")?;
         fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
         let assembled = unsupervised_server(&root).await?;
         let captures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -12552,8 +12555,7 @@ done
     async fn a_read_waits_for_the_end_of_a_git_command_that_writes_files() -> TestResult {
         let directory = tempfile::tempdir()?;
         let root = fs::canonicalize(directory.path())?;
-        let configuration =
-            "[server]\nversion_control_timeout = '30s'\nreadiness_timeout = '60s'\n";
+        let configuration = "[server]\ntimeouts.git = '30s'\ntimeouts.index = '60s'\n";
         super::hermetic_workspace(&root, configuration)?;
         let write = |file: &str, branch: &str| {
             let text = format!("pub fn branch_{branch}_{file}() {{}}\n");
@@ -12633,7 +12635,7 @@ done
 
         let directory = tempfile::tempdir()?;
         let root = fs::canonicalize(directory.path())?;
-        super::hermetic_workspace(&root, "[server]\nreadiness_timeout = '1s'\n")?;
+        super::hermetic_workspace(&root, "[server]\ntimeouts.index = '1s'\n")?;
         fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
         let assembled = unsupervised_server(&root).await?;
         let server = &assembled.server;
@@ -12937,7 +12939,7 @@ done
     async fn a_read_of_a_pending_edit_fails_with_progress() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        super::hermetic_workspace(directory.path(), "[server]\nreadiness_timeout = \"1s\"\n")?;
+        super::hermetic_workspace(directory.path(), "[server]\ntimeouts.index = \"1s\"\n")?;
         let assembled = unsupervised_server(directory.path()).await?;
         let server = &assembled.server;
         fs::write(directory.path().join("lib.rs"), "pub fn lantern() {}\n")?;
@@ -12966,7 +12968,7 @@ done
     async fn a_read_waits_for_configuration_acceptance_before_answering() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        super::hermetic_workspace(directory.path(), "[server]\nreadiness_timeout = \"1s\"\n")?;
+        super::hermetic_workspace(directory.path(), "[server]\ntimeouts.index = \"1s\"\n")?;
         let assembled = unsupervised_server(directory.path()).await?;
         let server = &assembled.server;
         fs::write(directory.path().join("lib.rs"), "pub fn lantern0() {}\n")?;
@@ -12974,7 +12976,7 @@ done
             .validation
             .observe_paths([CoreProjectPath::new("lib.rs")?])?;
         publish_behind(&assembled, "pub fn lantern1() {}\n".to_owned()).await?;
-        super::hermetic_workspace(directory.path(), "[server]\nreadiness_timeout = \"0ms\"\n")?;
+        super::hermetic_workspace(directory.path(), "[server]\ntimeouts.index = \"0ms\"\n")?;
 
         let error = tokio::time::timeout(UNWAITED_READ_MAX, search_symbols(server, "beacon"))
             .await
@@ -13007,7 +13009,7 @@ done
             )
             .expect("the source edit must land");
             if round == super::INDEX_CAPTURE_ATTEMPTS_MAX {
-                super::hermetic_workspace(&root, "[server]\nreadiness_timeout = \"0ms\"\n")
+                super::hermetic_workspace(&root, "[server]\ntimeouts.index = \"0ms\"\n")
                     .expect("the configuration edit must land");
             }
             captured_tree(&root, current)
@@ -13113,7 +13115,7 @@ done
     }
 
     /// A server whose workspace database pools one connection, waiting at most the least
-    /// `[search] busy_timeout` for it, with its lexical lane held at the gate so no write
+    /// `search.timeouts.database` for it, with its lexical lane held at the gate so no write
     /// takes that connection; returns the database to hold the connection through.
     async fn server_over_one_slot(
         root: &std::path::Path,
@@ -13125,7 +13127,7 @@ done
         fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
         super::hermetic_workspace(
             root,
-            "\n[search]\npool_slots = 1\nbusy_timeout = \"100ms\"\n",
+            "\n[search]\npool_slots = 1\ntimeouts.database = \"100ms\"\n",
         )?;
         let storage = WorkspaceStorage::open(root).await?;
         let database = storage.database();
@@ -13931,7 +13933,7 @@ done
     async fn a_search_deadline_reports_the_held_lexical_commit() -> TestResult {
         let directory = tempfile::tempdir()?;
         let (server, _double) =
-            server_over_gated_store(directory.path(), "[server]\nreadiness_timeout = \"1s\"\n")
+            server_over_gated_store(directory.path(), "[server]\ntimeouts.index = \"1s\"\n")
                 .await?;
         let progress = server
             .index_status()
@@ -15816,7 +15818,7 @@ done
         let directory = tempfile::tempdir()?;
         let root = directory.path().canonicalize()?;
         rift_history::fixture::init(&root);
-        super::hermetic_workspace(&root, "[server]\nreadiness_timeout = \"30s\"\n")?;
+        super::hermetic_workspace(&root, "[server]\ntimeouts.index = \"30s\"\n")?;
         fs::write(root.join("index.ts"), source)?;
         rift_history::fixture::commit_all(&root, "seed");
         let mut server = RiftMcp::build_settled(&root, WorkspaceIndexLimits::default()).await?;

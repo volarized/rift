@@ -114,7 +114,7 @@ pub(crate) const PROXIED_ENGINE_CALL_MAX: Duration = Duration::from_mins(2);
 /// referencing it.
 pub(crate) const LIBRARY: &str = "pub fn beacon() {}\n";
 
-/// `[server] readiness_timeout` of every fixture but the engine one.
+/// `server.timeouts.index` of every fixture but the engine one.
 ///
 /// With [`FIXTURE_WORKER_QUEUE_TIMEOUT`] and the proxy's answer grace it makes
 /// the forward budget the proxy gives each request, which ends inside
@@ -220,7 +220,7 @@ pub(crate) fn bounded_workspace(
     extra_toml: &str,
 ) -> TestResult<tempfile::TempDir> {
     let request_bounds = format!(
-        "readiness_timeout = \"{}\"\nworker_queue_timeout = \"{}\"\n",
+        "timeouts.index = \"{}\"\nworker_queue_timeout = \"{}\"\n",
         String::from(FIXTURE_READINESS_TIMEOUT),
         String::from(FIXTURE_WORKER_QUEUE_TIMEOUT)
     );
@@ -245,7 +245,7 @@ fn fixture_workspace(
     }
     fs::write(
         directory.path().join("rift.toml"),
-        format!("{tables}[server]\nidle_timeout = \"60s\"\n{server_keys}{extra_toml}"),
+        format!("{tables}[server]\ntimeouts.idle = \"60s\"\n{server_keys}{extra_toml}"),
     )?;
     Ok(directory)
 }

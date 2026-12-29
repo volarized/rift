@@ -115,8 +115,8 @@ async fn refused_global_api_fails_the_whole_search() -> TestResult {
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"http://127.0.0.1:{port}/rift/rest\"\n\
          token_env = \"RIFT_TEST_GLOBAL_TOKEN\"\nattempts = 1\n\
-         request_timeout = \"{REFUSAL_REQUEST_TIMEOUT}\"\n\
-         connect_timeout = \"{REFUSAL_CONNECT_TIMEOUT}\"\n\n{DEMO_PACKAGE}"
+         timeouts.request = \"{REFUSAL_REQUEST_TIMEOUT}\"\n\
+         timeouts.connect = \"{REFUSAL_CONNECT_TIMEOUT}\"\n\n{DEMO_PACKAGE}"
     );
     let (_directory, client, server_task) = served_workspace(
         &[
@@ -165,9 +165,9 @@ async fn request_deadline_bounds_global_capability_discovery() -> TestResult {
     let hold = Some(Hold::Capabilities(RESOLUTION_DELAY));
     let fixture = GlobalFixture::start_holding(SymbolFixture::Valid, hold).await?;
     let configuration = format!(
-        "[server]\nreadiness_timeout = \"1s\"\n\n\
+        "[server]\ntimeouts.index = \"1s\"\n\n\
          [global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"30s\"\nconnect_timeout = \"100ms\"\n\n{DEMO_PACKAGE}",
+         timeouts.request = \"30s\"\ntimeouts.connect = \"100ms\"\n\n{DEMO_PACKAGE}",
         fixture.endpoint
     );
     let (_directory, client, server_task) = served_workspace(
@@ -221,9 +221,9 @@ async fn request_deadline_bounds_the_remote_package_read() -> TestResult {
     let hold = Some(Hold::Read(READ_DELAY));
     let fixture = GlobalFixture::start_holding(SymbolFixture::Valid, hold).await?;
     let configuration = format!(
-        "[server]\nreadiness_timeout = \"1s\"\n\n\
+        "[server]\ntimeouts.index = \"1s\"\n\n\
          [global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"30s\"\nconnect_timeout = \"100ms\"\n\n{DEMO_PACKAGE}",
+         timeouts.request = \"30s\"\ntimeouts.connect = \"100ms\"\n\n{DEMO_PACKAGE}",
         fixture.endpoint
     );
     let symbol = global_api::collected_identity(SymbolFixture::Valid, "beacon");
@@ -282,9 +282,9 @@ async fn a_held_global_answer_is_waited_for_once() -> TestResult {
     ] {
         let fixture = GlobalFixture::start_holding(SymbolFixture::Valid, Some(hold)).await?;
         let configuration = format!(
-            "[server]\nreadiness_timeout = \"4s\"\n\n\
+            "[server]\ntimeouts.index = \"4s\"\n\n\
              [global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-             request_timeout = \"30s\"\nconnect_timeout = \"100ms\"\nfailure_ttl = \"1h\"\n\n\
+             timeouts.request = \"30s\"\ntimeouts.connect = \"100ms\"\nfailure_ttl = \"1h\"\n\n\
              {DEMO_PACKAGE}",
             fixture.endpoint
         );
@@ -344,9 +344,9 @@ async fn a_graph_query_waits_for_a_held_global_answer_once() -> TestResult {
     ] {
         let fixture = GlobalFixture::start_holding(SymbolFixture::Valid, Some(hold)).await?;
         let configuration = format!(
-            "[server]\nreadiness_timeout = \"4s\"\n\n\
+            "[server]\ntimeouts.index = \"4s\"\n\n\
              [global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-             request_timeout = \"30s\"\nconnect_timeout = \"100ms\"\nfailure_ttl = \"1h\"\n\n\
+             timeouts.request = \"30s\"\ntimeouts.connect = \"100ms\"\nfailure_ttl = \"1h\"\n\n\
              {DEMO_PACKAGE}",
             fixture.endpoint
         );
@@ -384,7 +384,7 @@ async fn a_graph_query_waits_for_a_held_global_answer_once() -> TestResult {
 /// request deadline [`CALLEE_WALK_BUDGET`] sets, however slow the machine running the test.
 const CALLEE_HOLD: Duration = Duration::from_secs(60);
 
-/// The `[server] readiness_timeout` an outgoing walk against a held global answer runs
+/// The `server.timeouts.index` an outgoing walk against a held global answer runs
 /// under: the scripted engine's walk fits in the nine tenths of it the walk may spend,
 /// and the held answer outlasts all of it.
 const CALLEE_WALK_BUDGET: &str = "5s";
@@ -443,9 +443,9 @@ async fn outgoing_walk_past_a_held_global_answer(hold: Hold) -> TestResult {
     })
     .await?;
     let configuration = format!(
-        "[server]\nreadiness_timeout = \"{CALLEE_WALK_BUDGET}\"\n\n\
+        "[server]\ntimeouts.index = \"{CALLEE_WALK_BUDGET}\"\n\n\
          [global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"30s\"\nconnect_timeout = \"100ms\"\n",
+         timeouts.request = \"30s\"\ntimeouts.connect = \"100ms\"\n",
         fixture.endpoint
     );
     let runtime = matches!(hold, Hold::Declarations(_));
@@ -681,7 +681,7 @@ async fn served_engine_project(
 /// The `[global]` table of the service at `endpoint`, whose requests do not end on their own
 /// while a test runs.
 fn patient_global(endpoint: &str) -> String {
-    format!("[global]\nenabled = true\nendpoint = \"{endpoint}\"\nrequest_timeout = \"60s\"\n")
+    format!("[global]\nenabled = true\nendpoint = \"{endpoint}\"\ntimeouts.request = \"60s\"\n")
 }
 
 /// The outgoing `edges` of the functions `names` of `app.py`, with the tools that found each.
@@ -772,7 +772,7 @@ async fn the_engine_targets_of_many_symbols_wait_for_a_silent_global_api_once() 
 
 /// A target that installed sources do not name waits for the global API, so its edge is not
 /// missing because the answer came late. The end of the brief wait before it says nothing about
-/// the service, also when that wait is longer than `connect_timeout`.
+/// the service, also when that wait is longer than `global.timeouts.connect`.
 #[tokio::test]
 async fn an_engine_target_that_is_not_installed_waits_for_the_global_api() -> TestResult {
     let fixture =
@@ -785,7 +785,7 @@ async fn an_engine_target_that_is_not_installed_waits_for_the_global_api() -> Te
         ..FOLLOWED_CALL
     };
     let global = format!(
-        "{}connect_timeout = \"150ms\"\n[providers.syntax]\nmax_file = \"1kb\"\n",
+        "{}timeouts.connect = \"150ms\"\n[providers.syntax]\nmax_file = \"1kb\"\n",
         patient_global(&fixture.endpoint)
     );
     let (_directory, client, server_task) = served_engine_project(&project, &global).await?;
@@ -880,7 +880,7 @@ async fn remote_reads_report_locally_unserved_entries() -> TestResult {
     let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n\n{THREE_PACKAGES}",
+         timeouts.request = \"1s\"\ntimeouts.connect = \"100ms\"\n\n{THREE_PACKAGES}",
         fixture.endpoint
     );
     let workspace = served_dependent_workspace(Some(&configuration)).await?;
@@ -932,7 +932,7 @@ async fn successful_search_uses_remote_phases_without_local_request_fields() -> 
     let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n\n{THREE_PACKAGES}",
+         timeouts.request = \"1s\"\ntimeouts.connect = \"100ms\"\n\n{THREE_PACKAGES}",
         fixture.endpoint
     );
     let workspace = served_dependent_workspace(Some(&configuration)).await?;
@@ -1005,7 +1005,7 @@ async fn a_package_history_query_names_what_is_not_served() -> TestResult {
     let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n\n{DEMO_PACKAGE}",
+         timeouts.request = \"1s\"\ntimeouts.connect = \"100ms\"\n\n{DEMO_PACKAGE}",
         fixture.endpoint
     );
     let workspace = served_dependent_workspace(Some(&configuration)).await?;
@@ -1045,7 +1045,7 @@ async fn test_global_prose_search_preserves_broad_full_text_order() -> TestResul
     let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n\n{DEMO_PACKAGE}",
+         timeouts.request = \"1s\"\ntimeouts.connect = \"100ms\"\n\n{DEMO_PACKAGE}",
         fixture.endpoint
     );
     let workspace = served_dependent_workspace(Some(&configuration)).await?;
@@ -1119,7 +1119,7 @@ async fn a_search_asks_one_page_per_phase_at_the_advertised_limit() -> TestResul
         .await?;
         let configuration = format!(
             "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-             request_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n\n{DEMO_PACKAGE}",
+             timeouts.request = \"1s\"\ntimeouts.connect = \"100ms\"\n\n{DEMO_PACKAGE}",
             fixture.endpoint
         );
         let workspace = served_dependent_workspace(Some(&configuration)).await?;
@@ -1164,7 +1164,7 @@ async fn a_page_warning_preserves_the_answer() -> TestResult {
     .await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n\n{DEMO_PACKAGE}",
+         timeouts.request = \"1s\"\ntimeouts.connect = \"100ms\"\n\n{DEMO_PACKAGE}",
         fixture.endpoint
     );
     let workspace = served_dependent_workspace(Some(&configuration)).await?;
@@ -1309,7 +1309,7 @@ async fn a_package_scoped_pattern_answers_package_matches_from_one_request() -> 
     let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n\n{DEMO_PACKAGE}",
+         timeouts.request = \"1s\"\ntimeouts.connect = \"100ms\"\n\n{DEMO_PACKAGE}",
         fixture.endpoint
     );
     let workspace = served_dependent_workspace(Some(&configuration)).await?;
@@ -1412,7 +1412,7 @@ async fn a_refused_package_scoped_pattern_makes_no_global_request() -> TestResul
     let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n\n{DEMO_PACKAGE}",
+         timeouts.request = \"1s\"\ntimeouts.connect = \"100ms\"\n\n{DEMO_PACKAGE}",
         fixture.endpoint
     );
     let workspace = served_dependent_workspace(Some(&configuration)).await?;
@@ -1438,7 +1438,7 @@ async fn local_file_and_map_reads_make_no_global_request() -> TestResult {
     let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n",
+         timeouts.request = \"1s\"\ntimeouts.connect = \"100ms\"\n",
         fixture.endpoint
     );
     let (directory, client, server_task) = served_workspace(
@@ -1479,7 +1479,7 @@ async fn invalid_remote_page_fails_the_whole_search() -> TestResult {
     let fixture = GlobalFixture::start(SymbolFixture::InvalidIdentity).await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n\n{DEMO_PACKAGE}",
+         timeouts.request = \"1s\"\ntimeouts.connect = \"100ms\"\n\n{DEMO_PACKAGE}",
         fixture.endpoint
     );
     let workspace = served_dependent_workspace(Some(&configuration)).await?;
@@ -1517,7 +1517,7 @@ async fn a_cached_invalid_page_fails_without_another_request() -> TestResult {
     let fixture = GlobalFixture::start(SymbolFixture::InvalidIdentity).await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"1s\"\nconnect_timeout = \"100ms\"\nfailure_ttl = \"1h\"\n\n\
+         timeouts.request = \"1s\"\ntimeouts.connect = \"100ms\"\nfailure_ttl = \"1h\"\n\n\
          {DEMO_PACKAGE}",
         fixture.endpoint
     );
@@ -1563,7 +1563,7 @@ async fn refused_capabilities_fail_the_whole_search() -> TestResult {
     .await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"10s\"\nconnect_timeout = \"100ms\"\n\n{DEMO_PACKAGE}",
+         timeouts.request = \"10s\"\ntimeouts.connect = \"100ms\"\n\n{DEMO_PACKAGE}",
         fixture.endpoint
     );
     let (_directory, client, server_task) = served_workspace(
@@ -1862,7 +1862,7 @@ async fn the_package_argument_replaces_a_context_version_for_one_read() -> TestR
     let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n\n\
+         timeouts.request = \"1s\"\ntimeouts.connect = \"100ms\"\n\n\
          [[dependencies.packages]]\nmanager = \"cargo\"\nregistry = \"crates.io\"\nname = \"demo\"\nversion = \"0.9.0\"\n\n\
          [[dependencies.packages]]\nmanager = \"cargo\"\nregistry = \"crates.io\"\nname = \"absent\"\nversion = \"1.0.0\"\n",
         fixture.endpoint
@@ -1894,7 +1894,7 @@ async fn the_package_argument_adds_a_package_the_context_lacks() -> TestResult {
     let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n",
+         timeouts.request = \"1s\"\ntimeouts.connect = \"100ms\"\n",
         fixture.endpoint
     );
     let (directory, client, server_task) = served_probe_workspace(configuration).await?;
@@ -1938,7 +1938,7 @@ async fn a_refused_package_scoped_read_makes_no_global_request() -> TestResult {
     let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n\n{DEMO_PACKAGE}",
+         timeouts.request = \"1s\"\ntimeouts.connect = \"100ms\"\n\n{DEMO_PACKAGE}",
         fixture.endpoint
     );
     let workspace = served_dependent_workspace(Some(&configuration)).await?;
@@ -2005,7 +2005,7 @@ async fn an_advertised_entry_bound_below_the_client_bound_refuses_the_read() -> 
     .await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"10s\"\nconnect_timeout = \"100ms\"\n",
+         timeouts.request = \"10s\"\ntimeouts.connect = \"100ms\"\n",
         fixture.endpoint
     );
     let mut lockfile =
@@ -2065,7 +2065,7 @@ async fn an_advertised_entry_bound_below_the_requested_count_refuses_the_read() 
     .await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"10s\"\nconnect_timeout = \"100ms\"\n",
+         timeouts.request = \"10s\"\ntimeouts.connect = \"100ms\"\n",
         fixture.endpoint
     );
     let registry = "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
@@ -2148,7 +2148,7 @@ async fn a_requested_package_past_the_entry_bound_refuses_the_read() -> TestResu
     let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"10s\"\nconnect_timeout = \"100ms\"\n",
+         timeouts.request = \"10s\"\ntimeouts.connect = \"100ms\"\n",
         fixture.endpoint
     );
     let bound = rift_dependency::PACKAGES_MAX;
@@ -2215,7 +2215,7 @@ async fn an_unadvertised_feature_fails_the_whole_search() -> TestResult {
     .await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n\n{DEMO_PACKAGE}",
+         timeouts.request = \"1s\"\ntimeouts.connect = \"100ms\"\n\n{DEMO_PACKAGE}",
         fixture.endpoint
     );
     let workspace = served_dependent_workspace(Some(&configuration)).await?;
@@ -2251,7 +2251,7 @@ async fn a_body_matched_package_declaration_answers_as_a_content_match() -> Test
     let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n\n{DEMO_PACKAGE}",
+         timeouts.request = \"1s\"\ntimeouts.connect = \"100ms\"\n\n{DEMO_PACKAGE}",
         fixture.endpoint
     );
     let (directory, client, server_task) = served_probe_workspace(configuration).await?;
@@ -2292,7 +2292,7 @@ async fn a_pattern_beside_packages_matches_the_requested_release() -> TestResult
     let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n",
+         timeouts.request = \"1s\"\ntimeouts.connect = \"100ms\"\n",
         fixture.endpoint
     );
     let (directory, client, server_task) = served_probe_workspace(configuration).await?;
@@ -2660,7 +2660,7 @@ async fn pattern_graph_acquisitions_preserve_publications_for_hits_and_misses() 
             })
             .await?;
             let configuration = format!(
-                "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\nrequest_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n",
+                "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\ntimeouts.request = \"1s\"\ntimeouts.connect = \"100ms\"\n",
                 fixture.endpoint
             );
             let configuration = format!("{configuration}\n{DEMO_PACKAGE}");
@@ -2882,7 +2882,7 @@ async fn a_package_read_names_the_release_the_workspace_pins() -> TestResult {
     })
     .await?;
     let configuration = format!(
-        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\nrequest_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n\n{DEMO_PACKAGE}",
+        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\ntimeouts.request = \"1s\"\ntimeouts.connect = \"100ms\"\n\n{DEMO_PACKAGE}",
         fixture.endpoint
     );
     let workspace = served_dependent_workspace(Some(&configuration)).await?;

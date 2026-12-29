@@ -4777,7 +4777,7 @@ fn count_warned_files(published: &PublishedWorkspace) {
 /// and the transaction's own end decides what the store is owed. A transaction writing
 /// many units gets a longer deadline, derived by [`commit_deadline`].
 ///
-/// Fixed, not `[server] readiness_timeout`: a slow lexical transaction is an internal
+/// Fixed, not `server.timeouts.index`: a slow lexical transaction is an internal
 /// write-side condition independent of how long an operator lets a read wait for the
 /// workspace to settle.
 pub(crate) const LEXICAL_COMMIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -5331,7 +5331,7 @@ impl LexicalQueue {
 /// A publication hands its write over and returns. The lane runs one write at a time:
 /// `SQLite` would otherwise meet two rebuilds' writes as contention rather than as an
 /// order. A request that captures a publication before its write lands waits for the
-/// landing under `[server] readiness_timeout`, and answers from identifier matching,
+/// landing under `server.timeouts.index`, and answers from identifier matching,
 /// saying so, only once that budget runs out.
 ///
 /// The lane holds one write behind the running one. A write handed while one waits merges

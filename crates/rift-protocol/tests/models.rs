@@ -170,3 +170,35 @@ fn paging_schemas_pin_defaults_and_maximums_to_the_model_constants() {
     );
     check::<rift_protocol::read::GlobalPageParams>(rift_protocol::read::GLOBAL_MAX_RESULTS);
 }
+
+#[test]
+fn timeout_tables_fill_each_missing_operation() -> TestResult {
+    use rift_protocol::configuration::WorkspaceConfiguration;
+    let settings: WorkspaceConfiguration = serde_json::from_value(json!({
+        "server": {"timeouts": {"index": "11s"}},
+        "global": {"timeouts": {"request": "16s"}},
+        "lsp": {"ty": {"embedded": "ty", "timeouts": {"start": "31s"}}},
+        "languages": {"python": {"lsp": {"embedded": "ty", "timeouts": {"request": "2m"}}}}
+    }))?;
+    let document = serde_json::to_value(settings)?;
+    let server = &document["server"]["timeouts"];
+    assert_eq!(server["index"], "11s");
+    assert_eq!(server["git"], "3s");
+    assert_eq!(server["idle"], "30m");
+    assert_eq!(
+        document["global"]["timeouts"],
+        json!({"connect":"3s", "request":"16s"})
+    );
+    assert_eq!(
+        document["lsp"]["ty"]["timeouts"],
+        json!({"start":"31s", "request":"1m"})
+    );
+    assert_eq!(
+        document["languages"]["python"]["lsp"]["timeouts"],
+        json!({"start":"30s", "request":"2m"})
+    );
+    assert_eq!(document["dependencies"]["timeouts"]["command"], "2m");
+    assert_eq!(document["execution"]["timeouts"]["run"], "30s");
+    assert_eq!(document["search"]["timeouts"]["database"], "5s");
+    Ok(())
+}

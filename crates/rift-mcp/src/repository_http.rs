@@ -2551,7 +2551,7 @@ mod tests {
         fixtures: &[(&str, &str)],
     ) -> Result<Vec<std::path::PathBuf>, Box<dyn std::error::Error>> {
         use std::fmt::Write as _;
-        let mut configuration = "[server]\nidle_timeout = \"10s\"\n".to_owned();
+        let mut configuration = "[server]\ntimeouts.idle = \"10s\"\n".to_owned();
         let mut roots = Vec::new();
         for &(directory_name, symbol) in fixtures {
             let root = authority.join(directory_name);
@@ -3820,22 +3820,25 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let (_main_directory, _linked_parent, main, _linked) = main_and_linked_worktree()?;
         let file = main.join("rift.toml");
-        std::fs::write(&file, "[server]\nnum_workers = 3\nidle_timeout = \"20m\"\n")?;
+        std::fs::write(
+            &file,
+            "[server]\nnum_workers = 3\ntimeouts.idle = \"20m\"\n",
+        )?;
         let server = repository_server(&main).await?;
         let quiet = super::CONFIGURATION_WATCH_TICK * 4 + super::CONFIGURATION_SETTLE * 2;
 
         for (case, text) in [
             (
                 "a comment and another order of the keys",
-                "# fewer workers\n[server]\nidle_timeout = \"20m\"\nnum_workers = 3\n",
+                "# fewer workers\n[server]\ntimeouts.idle = \"20m\"\nnum_workers = 3\n",
             ),
             (
                 "an equal duration in another unit",
-                "[server]\nidle_timeout = \"1200s\"\nnum_workers = 3\n",
+                "[server]\ntimeouts.idle = \"1200s\"\nnum_workers = 3\n",
             ),
             (
                 "a value the running server takes over",
-                "[server]\nidle_timeout = \"25m\"\nnum_workers = 3\n",
+                "[server]\ntimeouts.idle = \"25m\"\nnum_workers = 3\n",
             ),
         ] {
             std::fs::write(&file, text)?;
@@ -3875,8 +3878,8 @@ mod tests {
                 .as_ref()
                 .ok_or("a repository server holds its registry")?,
         );
-        let edited = "[server]\nworkspaces = 3\nidle_timeout = \"20m\"\n\
-                      readiness_timeout = \"7s\"\nworker_queue_timeout = \"1250ms\"\n";
+        let edited = "[server]\nworkspaces = 3\ntimeouts.idle = \"20m\"\n\
+                      timeouts.index = \"7s\"\nworker_queue_timeout = \"1250ms\"\n";
         let in_force = || {
             assert_eq!(registry.settings.workspaces(), 3);
             assert_eq!(registry.settings.idle_timeout(), Duration::from_mins(20));
@@ -3929,9 +3932,9 @@ mod tests {
 
         std::fs::write(
             root.join("rift.toml"),
-            "[server]\nidle_timeout = \"20m\"\nnum_workers = 3\n",
+            "[server]\ntimeouts.idle = \"20m\"\nnum_workers = 3\n",
         )?;
-        settings_reach(&server, |now| now.idle_timeout.milliseconds() == 1_200_000).await?;
+        settings_reach(&server, |now| now.timeouts.idle.milliseconds() == 1_200_000).await?;
         assert_ne!(
             server.server_configuration().num_workers,
             3,
@@ -3952,7 +3955,7 @@ mod tests {
         let (_main_directory, _linked_parent, main, _linked) = main_and_linked_worktree()?;
         let server = repository_server(&main).await?;
 
-        std::fs::write(main.join("rift.toml"), "[server]\nidle_timeout = \"1s\"\n")?;
+        std::fs::write(main.join("rift.toml"), "[server]\ntimeouts.idle = \"1s\"\n")?;
         assert!(
             stops_within(&server, Duration::from_secs(20)).await,
             "the new idle timeout ends the server"
@@ -4175,7 +4178,7 @@ mod tests {
         let (_main_directory, _linked_parent, main, linked) = main_and_linked_worktree()?;
         std::fs::write(
             linked.join("rift.toml"),
-            "[server]\nreadiness_timeout = \"3s\"\n",
+            "[server]\ntimeouts.index = \"3s\"\n",
         )?;
         let server = repository_server(&main).await?;
         repository_symbol(&server, &linked, "cedar").await?;
@@ -4200,9 +4203,9 @@ mod tests {
 
         std::fs::write(
             main.join("rift.toml"),
-            "[server]\nreadiness_timeout = \"7s\"\n",
+            "[server]\ntimeouts.index = \"7s\"\n",
         )?;
-        settings_reach(&server, |now| now.readiness_timeout.milliseconds() == 7_000).await?;
+        settings_reach(&server, |now| now.timeouts.index.milliseconds() == 7_000).await?;
         assert_eq!(
             worktree.server.readiness_timeout().await,
             Duration::from_secs(7)
@@ -4988,7 +4991,7 @@ mod tests {
         Ok(())
     }
 
-    /// A comparison whose other worktree is not opened within `[server] readiness_timeout` is
+    /// A comparison whose other worktree is not opened within `server.timeouts.index` is
     /// refused with that reason.
     #[tokio::test]
     async fn a_comparison_names_the_worktree_it_waited_for()
@@ -4996,7 +4999,7 @@ mod tests {
         let _log = diagnostic_log()?;
         let (_directory, _linked_parent, main, linked) = main_and_edited_linked_worktree()?;
         let mut configuration = std::fs::read_to_string(main.join("rift.toml"))?;
-        configuration.push_str("\n[server]\nreadiness_timeout = \"2s\"\n");
+        configuration.push_str("\n[server]\ntimeouts.index = \"2s\"\n");
         std::fs::write(main.join("rift.toml"), configuration)?;
         let server = repository_server(&main).await?;
         let _ = repository_symbol(&server, &main, "amber").await?;
@@ -5166,13 +5169,14 @@ mod tests {
         Ok(())
     }
 
-    /// How long a read waits for the index before it refuses: the configured `[server]
-    /// readiness_timeout` of the fixture.
+    /// How long a read waits for the index before it refuses: the configured
+    /// `server.timeouts.index` of the fixture.
     fn readiness(main: &Path) -> Duration {
         Duration::from_millis(
             crate::validation::ConfigurationState::accept(main)
                 .server_configuration()
-                .readiness_timeout
+                .timeouts
+                .index
                 .milliseconds(),
         )
     }
@@ -6146,7 +6150,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(
             missed.is_empty(),
-            "failed, or a request took as long as readiness_timeout, {readiness:?}: {missed:?}\n{}",
+            "failed, or a request took as long as server.timeouts.index, {readiness:?}: {missed:?}\n{}",
             measured.join("\n")
         );
     }
@@ -6157,7 +6161,7 @@ mod tests {
     /// so while the fifteen are held as reading, the reads of the other three are refused.
     /// A worktree is observed building in the background, and it and main are read meanwhile.
     /// Each request of these seventeen reads is measured by itself against
-    /// `[server] readiness_timeout`: the connect, which opens the worktree, every `search`,
+    /// `server.timeouts.index`: the connect, which opens the worktree, every `search`,
     /// and `symbols`. Every held linked worktree then lays its index over main's one base
     /// generation, the held workspaces share one index pool, and the held worktrees own
     /// together no more than twice what main owns.
@@ -6175,12 +6179,8 @@ mod tests {
             rift_protocol::configuration::SERVER_WORKSPACES_DEFAULT,
             "the default limit is in force"
         );
-        let readiness = Duration::from_millis(
-            server
-                .server_configuration()
-                .readiness_timeout
-                .milliseconds(),
-        );
+        let readiness =
+            Duration::from_millis(server.server_configuration().timeouts.index.milliseconds());
         let _ = repository_symbol(&server, &main, "amber").await?;
         let registry = server
             .repository_workspaces
@@ -6238,18 +6238,14 @@ mod tests {
 
     /// Reads take their own slots (D22): with every build slot of the shared executor held,
     /// as when background indexing occupies them, a read of main and a read of an indexed
-    /// linked worktree each answer within `[server] readiness_timeout`.
+    /// linked worktree each answer within `server.timeouts.index`.
     #[tokio::test]
     async fn reads_answer_while_every_build_slot_is_held() -> Result<(), Box<dyn std::error::Error>>
     {
         let (_directory, _linked_parent, main, linked) = main_and_linked_worktree()?;
         let server = repository_server(&main).await?;
-        let readiness = Duration::from_millis(
-            server
-                .server_configuration()
-                .readiness_timeout
-                .milliseconds(),
-        );
+        let readiness =
+            Duration::from_millis(server.server_configuration().timeouts.index.milliseconds());
         let _ = repository_symbol(&server, &main, "amber").await?;
         let _ = repository_symbol(&server, &linked, "cedar").await?;
         let registry = server
@@ -6931,7 +6927,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let _log = diagnostic_log()?;
         let (_main_directory, linked_parent, main, linked) = main_and_linked_worktree()?;
-        crate::server::hermetic_workspace(&main, "[server]\nidle_timeout = \"3s\"\n")?;
+        crate::server::hermetic_workspace(&main, "[server]\ntimeouts.idle = \"3s\"\n")?;
         let unread_parent = tempfile::tempdir()?;
         let unread = unread_parent.path().join("unread");
         rift_history::fixture::git(

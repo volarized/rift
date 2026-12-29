@@ -379,7 +379,7 @@ pub(crate) fn configured_pool(root: &Path) -> DatabasePool {
     let search = crate::validation::ConfigurationState::accept(root).search_configuration();
     DatabasePool::new(
         u32::try_from(search.pool_slots).unwrap_or(u32::MAX),
-        u32::try_from(search.busy_timeout.milliseconds()).unwrap_or(u32::MAX),
+        u32::try_from(search.timeouts.database.milliseconds()).unwrap_or(u32::MAX),
     )
     .memory_mapped(search.lexical.mmap_size.bytes())
     .journal_size_limited(search.journal_size_limit.bytes())

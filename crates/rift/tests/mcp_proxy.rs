@@ -120,7 +120,7 @@ fn proxied_forward_budget_ends_inside_the_call_bound() -> TestResult {
         &environment,
     )?;
     let server = &accepted.configuration().server;
-    assert_eq!(server.readiness_timeout, FIXTURE_READINESS_TIMEOUT);
+    assert_eq!(server.timeouts.index, FIXTURE_READINESS_TIMEOUT);
     assert_eq!(server.worker_queue_timeout, FIXTURE_WORKER_QUEUE_TIMEOUT);
     let budget = rift_mcp::forward_budget(server);
     assert!(

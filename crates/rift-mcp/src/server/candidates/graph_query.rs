@@ -2484,10 +2484,7 @@ mod tests {
         use rift_search::sparql::{BRACKETS_MAX, OPERATORS_MAX};
         let directory = tempfile::tempdir()?;
         // An unoptimized build parses this text slowly.
-        crate::server::hermetic_workspace(
-            directory.path(),
-            "[server]\nreadiness_timeout = '2m'\n",
-        )?;
+        crate::server::hermetic_workspace(directory.path(), "[server]\ntimeouts.index = '2m'\n")?;
         std::fs::write(directory.path().join("lib.py"), "def alpha():\n    pass\n")?;
         let root = directory.path().canonicalize()?;
         let server =

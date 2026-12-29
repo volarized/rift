@@ -1438,7 +1438,7 @@ impl RiftProxy {
 }
 
 /// Bound on one forwarded request: the two waits the server bounds one
-/// request by - `[server] readiness_timeout` for the workspace to be ready,
+/// request by - `server.timeouts.index` for the workspace to be ready,
 /// `[server] worker_queue_timeout` for a free worker - and
 /// `FORWARD_ANSWER_GRACE` for the answer. The reads that complete an answer once it has begun
 /// wait for their workers without a bound of their own, so this one ends them too.
@@ -1449,7 +1449,7 @@ impl RiftProxy {
 /// budget here, so its own bound can end after the proxy's.
 #[must_use]
 pub fn forward_budget(server: &ServerConfiguration) -> Duration {
-    Duration::from_millis(server.readiness_timeout.milliseconds())
+    Duration::from_millis(server.timeouts.index.milliseconds())
         .saturating_add(Duration::from_millis(
             server.worker_queue_timeout.milliseconds(),
         ))
@@ -4656,7 +4656,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         std::fs::write(
             directory.path().join("rift.toml"),
-            "[server]\nreadiness_timeout = \"1s\"\nworker_queue_timeout = \"1s\"\n",
+            "[server]\ntimeouts.index = \"1s\"\nworker_queue_timeout = \"1s\"\n",
         )?;
         let proxy = RiftProxy::new(directory.path(), test_identity(), OutputPolicy::default());
         let (running, upstream_silent) = direct_upstream();
@@ -4983,7 +4983,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         std::fs::write(
             directory.path().join("rift.toml"),
-            "[server]\nreadiness_timeout = \"1s\"\nworker_queue_timeout = \"1s\"\n",
+            "[server]\ntimeouts.index = \"1s\"\nworker_queue_timeout = \"1s\"\n",
         )?;
         let proxy = RiftProxy::new(directory.path(), test_identity(), OutputPolicy::default());
         let (running, mut first_half) = direct_upstream();
@@ -6246,7 +6246,7 @@ mod tests {
         let primary = tempfile::tempdir()?;
         crate::server::hermetic_workspace(
             primary.path(),
-            "[server]\nreadiness_timeout = \"1s\"\nvalidation_interval = \"1h\"\n",
+            "[server]\ntimeouts.index = \"1s\"\nvalidation_interval = \"1h\"\n",
         )?;
         let preparing = crate::server::RiftMcp::build_settled_unwatched(
             primary.path(),
@@ -7571,7 +7571,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         std::fs::write(
             directory.path().join("rift.toml"),
-            "[server]\nreadiness_timeout = \"1s\"\nworker_queue_timeout = \"1s\"\n",
+            "[server]\ntimeouts.index = \"1s\"\nworker_queue_timeout = \"1s\"\n",
         )?;
         let proxy = RiftProxy::new(directory.path(), test_identity(), OutputPolicy::default());
         let (running, _upstream_silent) = direct_upstream();

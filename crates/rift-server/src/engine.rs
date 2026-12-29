@@ -406,7 +406,7 @@ struct SlotState {
     /// A start running as a task the slot owns. A request that is dropped while it
     /// waits for the start leaves it here, and the next request waits for the same
     /// start instead of claiming another: the start ends when the engine answers
-    /// `initialize` or `startup_timeout` passes, whatever happens to the requests.
+    /// `initialize` or `timeouts.start` passes, whatever happens to the requests.
     starting: Option<tokio::task::JoinHandle<Result<EngineSession, RiftError>>>,
     restarts: RestartBudget,
     /// The slot discarded a live session because an exchange was dropped midway
@@ -619,7 +619,7 @@ pub enum OutgoingAnswer<T> {
 ///
 /// The retry table's waits apply as they do to every request, and hold at
 /// `delay_limit` once its attempt bound is spent: a walk waits under
-/// `[server] readiness_timeout`, not under `retry.attempts`, since a
+/// `server.timeouts.index`, not under `retry.attempts`, since a
 /// loading engine's readiness, not its answer, is what the walk waits for.
 fn walk_wait(
     retry: &RetryPolicy,
@@ -737,7 +737,7 @@ enum AttemptEnd<T> {
 ///
 /// `retrying` holds the walk's deadline and the condition an earlier attempt answered
 /// with. It holds nothing for a walk's first attempt, which is the request itself and is
-/// bounded by the engine's `request_timeout` as every request is, and nothing for an
+/// bounded by the engine's `timeouts.request` as every request is, and nothing for an
 /// exchange that is no walk. A retry belongs to the readiness wait: the wait before it
 /// already ends before the deadline, and a retry started just before the deadline would
 /// otherwise hold the walk a whole round trip past it, and the request past its own
@@ -1520,7 +1520,7 @@ impl EngineSlot {
 
     /// Spawns one start of this slot's engine as a task the slot owns.
     ///
-    /// The task ends when the engine answers `initialize` or `startup_timeout` passes;
+    /// The task ends when the engine answers `initialize` or `timeouts.start` passes;
     /// a request that waits for it can be dropped without ending it.
     fn spawn_start(&self) -> tokio::task::JoinHandle<Result<EngineSession, RiftError>> {
         let root = self.workspace_root.clone();
@@ -1670,10 +1670,10 @@ impl EngineSlot {
             environment: self.configuration.environment.clone(),
             initialization_options: self.configuration.initialization_options.clone(),
             startup_timeout: Duration::from_millis(
-                self.configuration.startup_timeout.milliseconds(),
+                self.configuration.timeouts.start.milliseconds(),
             ),
             request_timeout: Duration::from_millis(
-                self.configuration.request_timeout.milliseconds(),
+                self.configuration.timeouts.request.milliseconds(),
             ),
             settle_delay: Duration::from_millis(self.configuration.settle_delay.milliseconds()),
             stderr_capture_bytes: usize::try_from(self.configuration.output_limit.bytes())
@@ -1694,10 +1694,10 @@ impl EngineSlot {
             environment: BTreeMap::new(),
             initialization_options: None,
             startup_timeout: Duration::from_millis(
-                self.configuration.startup_timeout.milliseconds(),
+                self.configuration.timeouts.start.milliseconds(),
             ),
             request_timeout: Duration::from_millis(
-                self.configuration.request_timeout.milliseconds(),
+                self.configuration.timeouts.request.milliseconds(),
             ),
             settle_delay: Duration::from_millis(self.configuration.settle_delay.milliseconds()),
             stderr_capture_bytes: usize::try_from(self.configuration.output_limit.bytes())
@@ -2461,8 +2461,10 @@ done
             package_manager: None,
             environment: BTreeMap::new(),
             initialization_options: Some(serde_json::json!({ "engine": "fake" })),
-            startup_timeout: ConfiguredDuration::from_millis(10_000),
-            request_timeout: ConfiguredDuration::from_millis(20_000),
+            timeouts: rift_protocol::configuration::LspTimeouts {
+                start: ConfiguredDuration::from_millis(10_000),
+                request: ConfiguredDuration::from_millis(20_000),
+            },
             settle_delay: ConfiguredDuration::from_millis(500),
             output_limit: ByteSize::from_bytes(2_048),
             retry: RetryPolicy::default(),
@@ -2621,7 +2623,7 @@ done
         assert!(!built.built_from(&renamed, &bindings));
         let mut retimed = definitions.clone();
         if let Some(engine) = retimed.get_mut(&key) {
-            engine.request_timeout = ConfiguredDuration::from_millis(30_000);
+            engine.timeouts.request = ConfiguredDuration::from_millis(30_000);
         }
         assert!(!built.built_from(&retimed, &bindings));
         assert!(!built.built_from(&definitions, &BTreeMap::new()));

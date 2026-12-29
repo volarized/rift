@@ -476,7 +476,8 @@ async fn profile_engine_references_keep_original_declarations_and_callers() -> T
     let deadline = tokio::time::Instant::now()
         + std::time::Duration::from_millis(
             rift_protocol::configuration::ServerConfiguration::default()
-                .readiness_timeout
+                .timeouts
+                .index
                 .milliseconds(),
         );
     let answers = pool

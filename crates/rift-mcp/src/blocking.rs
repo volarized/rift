@@ -352,7 +352,7 @@ impl<Kind: LaneKind> Lane<Kind> {
             .unwrap_or_else(|_elapsed| {
                 errors::server::read_unavailable()
                     .operation(operation)
-                    .detail("it ran past `[server] readiness_timeout`")
+                    .detail("it ran past `server.timeouts.index`")
                     .fail()
             })
     }
@@ -1016,7 +1016,7 @@ mod tests {
         let refusal = work.await.expect_err("the work outlasts its time");
         assert_eq!(refusal.slug(), errors::server::read_unavailable::SLUG);
         assert!(
-            refusal.to_string().contains("readiness_timeout"),
+            refusal.to_string().contains("server.timeouts.index"),
             "{refusal}"
         );
         assert!(was_told.recv_timeout(STEP_MAX)?, "the worker is free again");

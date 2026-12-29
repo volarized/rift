@@ -407,7 +407,7 @@ async fn served_task(
 ) -> TestResult<(tempfile::TempDir, Client, tokio::task::JoinHandle<()>)> {
     let configuration = format!(
         "{server}[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"60s\"\nconnect_timeout = \"5s\"\n",
+         timeouts.request = \"60s\"\ntimeouts.connect = \"5s\"\n",
         fixture.endpoint
     );
     let workspace = served_workspace(&TASK_FILES, Some(configuration)).await?;
@@ -859,7 +859,7 @@ async fn a_search_keeps_the_written_name_when_its_deadline_ends_the_wait() -> Te
     })
     .await?;
     let (_directory, client, task) =
-        served_task(&fixture, "[server]\nreadiness_timeout = \"4s\"\n\n").await?;
+        served_task(&fixture, "[server]\ntimeouts.index = \"4s\"\n\n").await?;
     let started = tokio::time::Instant::now();
     let query = "SELECT ?to { <rift://symbol/rust/fixture#load> :calls ?to }";
     let (found, warnings) = answer_with_warnings(&client, query).await?;
@@ -883,7 +883,7 @@ async fn a_silent_global_index_is_asked_once_until_the_failure_lifetime_ends() -
     .await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"1s\"\nconnect_timeout = \"500ms\"\nfailure_ttl = \"10m\"\n",
+         timeouts.request = \"1s\"\ntimeouts.connect = \"500ms\"\nfailure_ttl = \"10m\"\n",
         fixture.endpoint
     );
     let (_directory, client, task) = served_workspace(&TASK_FILES, Some(configuration)).await?;
@@ -969,7 +969,7 @@ async fn with_the_global_index_off_the_row_has_no_place_and_the_answer_warns() -
 #[tokio::test]
 async fn a_failed_standard_library_request_adds_its_warning_and_keeps_the_rows() -> TestResult {
     let configuration = "[global]\nenabled = true\nendpoint = \"http://127.0.0.1:9\"\n\
-         attempts = 1\nrequest_timeout = \"5s\"\nconnect_timeout = \"1s\"\n"
+         attempts = 1\ntimeouts.request = \"5s\"\ntimeouts.connect = \"1s\"\n"
         .to_owned();
     let workspace = served_workspace(&TASK_FILES, Some(configuration)).await?;
     captured_seed(&workspace.1, "load", "src/lib.rs").await?;
@@ -1053,7 +1053,7 @@ async fn a_package_target_gets_its_source_from_the_global_index() -> TestResult 
     let fixture = global_api::GlobalFixture::start(global_api::SymbolFixture::Valid).await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"60s\"\nconnect_timeout = \"5s\"\n",
+         timeouts.request = \"60s\"\ntimeouts.connect = \"5s\"\n",
         fixture.endpoint
     );
     let workspace = served_workspace(&DEMO_FILES, Some(configuration)).await?;
@@ -1079,7 +1079,7 @@ async fn answers_past_unoffered_edges(queries: &[&str]) -> TestResult<Vec<Value>
     .await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"60s\"\nconnect_timeout = \"5s\"\n",
+         timeouts.request = \"60s\"\ntimeouts.connect = \"5s\"\n",
         fixture.endpoint
     );
     let [manifest, lock, _] = DEMO_FILES;
@@ -1427,7 +1427,7 @@ async fn a_standard_library_read_names_no_package_of_an_unserved_registry() -> T
     .await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"60s\"\nconnect_timeout = \"5s\"\n\n\
+         timeouts.request = \"60s\"\ntimeouts.connect = \"5s\"\n\n\
          [global.registries]\ncargo = \"registry.example.test\"\n",
         fixture.endpoint
     );
@@ -1471,7 +1471,7 @@ async fn an_installed_package_of_an_unserved_registry_reaches_no_global_request(
     let fixture = global_api::GlobalFixture::start(global_api::SymbolFixture::Valid).await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"60s\"\nconnect_timeout = \"5s\"\n\n\
+         timeouts.request = \"60s\"\ntimeouts.connect = \"5s\"\n\n\
          [global.registries]\ncargo = \"registry.example.test\"\n",
         fixture.endpoint
     );
@@ -1500,7 +1500,7 @@ async fn an_installed_package_of_an_unserved_registry_reaches_no_global_request(
 fn unserved_configuration(fixture: &global_api::GlobalFixture) -> String {
     format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"60s\"\nconnect_timeout = \"5s\"\n\n\
+         timeouts.request = \"60s\"\ntimeouts.connect = \"5s\"\n\n\
          [global.registries]\ncargo = \"registry.example.test\"\n",
         fixture.endpoint
     )
@@ -2380,7 +2380,7 @@ async fn a_flow_to_a_project_symbol_sends_no_standard_library_request() -> TestR
     .await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"60s\"\nconnect_timeout = \"5s\"\n",
+         timeouts.request = \"60s\"\ntimeouts.connect = \"5s\"\n",
         fixture.endpoint
     );
     let files = [
@@ -2465,7 +2465,7 @@ async fn assert_flows_with_an_empty_index(
     .await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"60s\"\nconnect_timeout = \"5s\"\n",
+         timeouts.request = \"60s\"\ntimeouts.connect = \"5s\"\n",
         fixture.endpoint
     );
     let (_directory, client, task) = served_workspace(files, Some(configuration)).await?;

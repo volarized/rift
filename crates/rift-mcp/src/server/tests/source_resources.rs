@@ -624,7 +624,7 @@ async fn the_sources_tool_answers_before_the_first_index_as_after_it() -> TestRe
     std::fs::write(main.join("secret.txt"), "excluded bytes\n")?;
     std::fs::write(main.join("ignored.txt"), "excluded bytes\n")?;
     std::fs::write(main.join(".gitignore"), "ignored.txt\n")?;
-    let settings = "[server]\nreadiness_timeout = \"1s\"\n[source]\nexclude = ['secret.txt']\n\
+    let settings = "[server]\ntimeouts.index = \"1s\"\n[source]\nexclude = ['secret.txt']\n\
                     [profiles.docs]\nroot = 'docs'\n[projects]\nsample = '../sample'\n";
     crate::server::hermetic_workspace(&main, settings)?;
     init(&main);

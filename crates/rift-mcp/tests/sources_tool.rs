@@ -290,7 +290,7 @@ const RELEASE: &str =
 /// index.
 async fn served_with_release(fixture: &GlobalFixture) -> TestResult<ServedWorkspace> {
     served(Some(format!(
-        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\nrequest_timeout = \"1m\"\n\n[[dependencies.packages]]\nmanager = \"cargo\"\nregistry = \"crates.io\"\nname = \"demo\"\nversion = \"1.0.0\"\n",
+        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\ntimeouts.request = \"1m\"\n\n[[dependencies.packages]]\nmanager = \"cargo\"\nregistry = \"crates.io\"\nname = \"demo\"\nversion = \"1.0.0\"\n",
         fixture.endpoint,
     )))
     .await
@@ -408,7 +408,7 @@ async fn a_whole_global_file_over_one_read_asks_for_a_range() -> TestResult {
 /// How long the fixture holds each source answer: past the end of the test.
 const HELD: Duration = Duration::from_mins(10);
 
-/// The default `[server] readiness_timeout`, which this workspace keeps, so the local part of the
+/// The default `server.timeouts.index`, which this workspace keeps, so the local part of the
 /// call has the time every other read of the suite has.
 const READINESS_DEFAULT: Duration = Duration::from_secs(10);
 

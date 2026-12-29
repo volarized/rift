@@ -197,10 +197,20 @@ fn walked_keys<'schema>(
             }
             Some(_) => {}
             None if path.is_empty() || is_named_table(syntax_element) => {}
-            None => keys.push(DeclaredKey {
-                textual: is_textual(syntax_element),
-                path,
-            }),
+            None => {
+                // A language can name a shared process or supply an inline table.
+                // Keep the key for the name and walk the table's keys as well.
+                if path.len() < DECLARED_KEY_DEPTH_MAX
+                    && let Some(table) = table_branch(schema, syntax_element)
+                    && let Some(members) = table[keyword::PROPERTIES].as_object()
+                {
+                    push_members(&mut pending, schema, members, &path);
+                }
+                keys.push(DeclaredKey {
+                    textual: is_textual(syntax_element),
+                    path,
+                });
+            }
         }
     }
     keys
@@ -431,6 +441,11 @@ pub fn expected_shape(schema: &Value, path: &[DocumentStep<'_>]) -> ExpectedShap
     let mut example = declared_value(syntax_element);
     let mut followed = 0;
     for step in path {
+        if matches!(step, DocumentStep::Member(_))
+            && let Some(table) = table_branch(root, syntax_element)
+        {
+            syntax_element = table;
+        }
         let Some(reached) = declared_member(syntax_element, *step) else {
             break;
         };
@@ -534,6 +549,16 @@ fn value_branches(syntax_element: &Value) -> Vec<&Value> {
         .flatten()
         .filter(|branch| !is_null_schema(branch))
         .collect()
+}
+
+/// The table branch of a choice between a table and a scalar value.
+fn table_branch<'schema>(root: &'schema Value, element: &'schema Value) -> Option<&'schema Value> {
+    let mut tables = value_branches(element)
+        .into_iter()
+        .map(|branch| resolved(root, branch))
+        .filter(|branch| branch.get(keyword::PROPERTIES).is_some());
+    let table = tables.next()?;
+    tables.next().is_none().then_some(table)
 }
 
 /// Whether a branch declares the absent value alone.
@@ -1083,15 +1108,35 @@ pub fn declare_workspace_contract(schema: &mut Schema) {
     );
 }
 
+fn timeout_range(schema: &mut Schema, name: &str, min: u64, max: u64) {
+    use crate::configuration::Duration;
+    annotate_property(
+        schema,
+        name,
+        RIFT_RANGE,
+        range(&Duration::from_millis(min), &Duration::from_millis(max)),
+    );
+}
+
+/// Timeouts for code execution.
+pub(crate) fn declare_execution_timeout_ranges(schema: &mut Schema) {
+    use crate::configuration::{EXECUTION_TIMEOUT_MS_MAX, ExecutionTimeouts};
+    timeout_range(
+        schema,
+        property!(ExecutionTimeouts, run),
+        1,
+        EXECUTION_TIMEOUT_MS_MAX,
+    );
+}
+
 /// An [`ExecutionConfiguration`](crate::configuration::ExecutionConfiguration)
-/// states each `ByteSize` and `Duration` ceiling as `rift:range` on its key:
+/// states each `ByteSize` ceiling as `rift:range` on its key:
 /// schema validation alone cannot compare `"16kb"` against a ceiling, so
 /// the server enforces the bound at load and the schema carries it for
 /// readers.
 pub fn declare_execution_ranges(schema: &mut Schema) {
     use crate::configuration::{
-        ByteSize, Duration, EXECUTION_CODE_BYTES_MAX, EXECUTION_OUTPUT_BYTES_MAX,
-        EXECUTION_TIMEOUT_MS_MAX, ExecutionConfiguration,
+        ByteSize, EXECUTION_CODE_BYTES_MAX, EXECUTION_OUTPUT_BYTES_MAX, ExecutionConfiguration,
     };
     let ranges = [
         (
@@ -1099,13 +1144,6 @@ pub fn declare_execution_ranges(schema: &mut Schema) {
             range(
                 &ByteSize::from_bytes(1),
                 &ByteSize::from_bytes(EXECUTION_CODE_BYTES_MAX),
-            ),
-        ),
-        (
-            property!(ExecutionConfiguration, max_timeout),
-            range(
-                &Duration::from_millis(1),
-                &Duration::from_millis(EXECUTION_TIMEOUT_MS_MAX),
             ),
         ),
         (
@@ -1187,17 +1225,60 @@ pub fn declare_history_ranges(schema: &mut Schema) {
     );
 }
 
+/// Timeouts for index readiness, the Git index lock and idle shutdown.
+pub(crate) fn declare_server_timeout_ranges(schema: &mut Schema) {
+    use crate::configuration::{
+        SERVER_IDLE_TIMEOUT_MS_MAX, SERVER_IDLE_TIMEOUT_MS_MIN, SERVER_READINESS_TIMEOUT_MS_MAX,
+        SERVER_READINESS_TIMEOUT_MS_MIN, SERVER_VERSION_CONTROL_TIMEOUT_MS_MAX, ServerTimeouts,
+    };
+    timeout_range(
+        schema,
+        property!(ServerTimeouts, index),
+        SERVER_READINESS_TIMEOUT_MS_MIN,
+        SERVER_READINESS_TIMEOUT_MS_MAX,
+    );
+    timeout_range(
+        schema,
+        property!(ServerTimeouts, git),
+        1,
+        SERVER_VERSION_CONTROL_TIMEOUT_MS_MAX,
+    );
+    timeout_range(
+        schema,
+        property!(ServerTimeouts, idle),
+        SERVER_IDLE_TIMEOUT_MS_MIN,
+        SERVER_IDLE_TIMEOUT_MS_MAX,
+    );
+}
+
+/// Timeouts for global API requests.
+pub(crate) fn declare_global_timeout_ranges(schema: &mut Schema) {
+    use crate::configuration::{
+        GLOBAL_CONNECT_TIMEOUT_MS_MAX, GLOBAL_CONNECT_TIMEOUT_MS_MIN,
+        GLOBAL_REQUEST_TIMEOUT_MS_MAX, GLOBAL_REQUEST_TIMEOUT_MS_MIN, GlobalTimeouts,
+    };
+    timeout_range(
+        schema,
+        property!(GlobalTimeouts, connect),
+        GLOBAL_CONNECT_TIMEOUT_MS_MIN,
+        GLOBAL_CONNECT_TIMEOUT_MS_MAX,
+    );
+    timeout_range(
+        schema,
+        property!(GlobalTimeouts, request),
+        GLOBAL_REQUEST_TIMEOUT_MS_MIN,
+        GLOBAL_REQUEST_TIMEOUT_MS_MAX,
+    );
+}
+
 /// A [`ServerConfiguration`](crate::configuration::ServerConfiguration)
 /// states its `Duration` ceiling as `rift:range` on the key: schema
 /// validation alone cannot compare `"30s"` against a ceiling, so the server
 /// enforces the bound at load and the schema carries it for readers.
 pub fn declare_server_ranges(schema: &mut Schema) {
     use crate::configuration::{
-        Duration, SERVER_IDLE_TIMEOUT_MS_MAX, SERVER_IDLE_TIMEOUT_MS_MIN,
-        SERVER_QUEUE_TIMEOUT_MS_MAX, SERVER_READINESS_TIMEOUT_MS_MAX,
-        SERVER_READINESS_TIMEOUT_MS_MIN, SERVER_VALIDATION_INTERVAL_MS_MAX,
-        SERVER_VALIDATION_INTERVAL_MS_MIN, SERVER_VERSION_CONTROL_TIMEOUT_MS_MAX,
-        ServerConfiguration,
+        Duration, SERVER_QUEUE_TIMEOUT_MS_MAX, SERVER_VALIDATION_INTERVAL_MS_MAX,
+        SERVER_VALIDATION_INTERVAL_MS_MIN, ServerConfiguration,
     };
     annotate_property(
         schema,
@@ -1210,38 +1291,11 @@ pub fn declare_server_ranges(schema: &mut Schema) {
     );
     annotate_property(
         schema,
-        property!(ServerConfiguration, idle_timeout),
-        RIFT_RANGE,
-        range(
-            &Duration::from_millis(SERVER_IDLE_TIMEOUT_MS_MIN),
-            &Duration::from_millis(SERVER_IDLE_TIMEOUT_MS_MAX),
-        ),
-    );
-    annotate_property(
-        schema,
-        property!(ServerConfiguration, readiness_timeout),
-        RIFT_RANGE,
-        range(
-            &Duration::from_millis(SERVER_READINESS_TIMEOUT_MS_MIN),
-            &Duration::from_millis(SERVER_READINESS_TIMEOUT_MS_MAX),
-        ),
-    );
-    annotate_property(
-        schema,
         property!(ServerConfiguration, validation_interval),
         RIFT_RANGE,
         range(
             &Duration::from_millis(SERVER_VALIDATION_INTERVAL_MS_MIN),
             &Duration::from_millis(SERVER_VALIDATION_INTERVAL_MS_MAX),
-        ),
-    );
-    annotate_property(
-        schema,
-        property!(ServerConfiguration, version_control_timeout),
-        RIFT_RANGE,
-        range(
-            &Duration::from_millis(1),
-            &Duration::from_millis(SERVER_VERSION_CONTROL_TIMEOUT_MS_MAX),
         ),
     );
     append(
@@ -1256,25 +1310,28 @@ pub fn declare_server_ranges(schema: &mut Schema) {
     );
 }
 
+/// Timeouts for the index database.
+pub(crate) fn declare_search_timeout_ranges(schema: &mut Schema) {
+    use crate::configuration::{
+        SEARCH_BUSY_TIMEOUT_MS_MAX, SEARCH_BUSY_TIMEOUT_MS_MIN, SearchTimeouts,
+    };
+    timeout_range(
+        schema,
+        property!(SearchTimeouts, database),
+        SEARCH_BUSY_TIMEOUT_MS_MIN,
+        SEARCH_BUSY_TIMEOUT_MS_MAX,
+    );
+}
+
 /// A [`SearchConfiguration`](crate::configuration::SearchConfiguration) states its
-/// `Duration` and `ByteSize` bounds as `rift:range` on each key: schema validation alone
-/// cannot compare `"1s"` or `"1mb"` against a ceiling, so the server enforces the bounds at
+/// `ByteSize` bounds as `rift:range` on each key: schema validation alone
+/// cannot compare `"1mb"` against a ceiling, so the server enforces the bounds at
 /// load and the schema carries them for readers.
 pub fn declare_search_ranges(schema: &mut Schema) {
     use crate::configuration::{
-        ByteSize, Duration, SEARCH_BUSY_TIMEOUT_MS_MAX, SEARCH_BUSY_TIMEOUT_MS_MIN,
-        SEARCH_JOURNAL_SIZE_LIMIT_BYTES_MAX, SEARCH_JOURNAL_SIZE_LIMIT_BYTES_MIN,
+        ByteSize, SEARCH_JOURNAL_SIZE_LIMIT_BYTES_MAX, SEARCH_JOURNAL_SIZE_LIMIT_BYTES_MIN,
         SEARCH_PATTERN_COMPILED_BYTES_MAX, SEARCH_PATTERN_COMPILED_BYTES_MIN, SearchConfiguration,
     };
-    annotate_property(
-        schema,
-        property!(SearchConfiguration, busy_timeout),
-        RIFT_RANGE,
-        range(
-            &Duration::from_millis(SEARCH_BUSY_TIMEOUT_MS_MIN),
-            &Duration::from_millis(SEARCH_BUSY_TIMEOUT_MS_MAX),
-        ),
-    );
     annotate_property(
         schema,
         property!(SearchConfiguration, journal_size_limit),
@@ -1477,23 +1534,19 @@ pub fn declare_dependencies_collection_ranges(schema: &mut Schema) {
 }
 
 /// A [`DependenciesConfiguration`](crate::dependencies::DependenciesConfiguration) states
-/// its `command_timeout` bounds as `rift:range` on the key: schema validation alone cannot
+/// its `timeouts.command` bounds as `rift:range` on the key: schema validation alone cannot
 /// compare `"2m"` against a ceiling, so the server enforces the bounds at load and the
 /// schema carries them for readers.
 pub fn declare_dependencies_ranges(schema: &mut Schema) {
-    use crate::configuration::Duration;
     use crate::dependencies::{
         DEPENDENCIES_COMMAND_TIMEOUT_MS_MAX, DEPENDENCIES_COMMAND_TIMEOUT_MS_MIN,
-        DependenciesConfiguration,
+        DependenciesTimeouts,
     };
-    annotate_property(
+    timeout_range(
         schema,
-        property!(DependenciesConfiguration, command_timeout),
-        RIFT_RANGE,
-        range(
-            &Duration::from_millis(DEPENDENCIES_COMMAND_TIMEOUT_MS_MIN),
-            &Duration::from_millis(DEPENDENCIES_COMMAND_TIMEOUT_MS_MAX),
-        ),
+        property!(DependenciesTimeouts, command),
+        DEPENDENCIES_COMMAND_TIMEOUT_MS_MIN,
+        DEPENDENCIES_COMMAND_TIMEOUT_MS_MAX,
     );
 }
 
@@ -1541,6 +1594,26 @@ pub fn declare_logs_ranges(schema: &mut Schema) {
     );
 }
 
+/// Timeouts for this language server.
+pub(crate) fn declare_lsp_timeout_ranges(schema: &mut Schema) {
+    use crate::configuration::{
+        LSP_REQUEST_TIMEOUT_MS_MAX, LSP_REQUEST_TIMEOUT_MS_MIN, LSP_STARTUP_TIMEOUT_MS_MAX,
+        LSP_STARTUP_TIMEOUT_MS_MIN, LspTimeouts,
+    };
+    timeout_range(
+        schema,
+        property!(LspTimeouts, start),
+        LSP_STARTUP_TIMEOUT_MS_MIN,
+        LSP_STARTUP_TIMEOUT_MS_MAX,
+    );
+    timeout_range(
+        schema,
+        property!(LspTimeouts, request),
+        LSP_REQUEST_TIMEOUT_MS_MIN,
+        LSP_REQUEST_TIMEOUT_MS_MAX,
+    );
+}
+
 /// An [`LspConfiguration`](crate::configuration::LspConfiguration)
 /// states its `Duration` and `ByteSize` ceilings as `rift:range` on their
 /// keys: schema validation alone cannot compare `"30s"` or `"4kb"` against
@@ -1549,25 +1622,9 @@ pub fn declare_logs_ranges(schema: &mut Schema) {
 pub fn declare_lsp_ranges(schema: &mut Schema) {
     use crate::configuration::{
         ByteSize, Duration, LSP_ENVIRONMENT_ENTRIES_MAX, LSP_OUTPUT_BYTES_MAX,
-        LSP_OUTPUT_BYTES_MIN, LSP_REQUEST_TIMEOUT_MS_MAX, LSP_REQUEST_TIMEOUT_MS_MIN,
-        LSP_SETTLE_DELAY_MS_MAX, LSP_SETTLE_DELAY_MS_MIN, LSP_STARTUP_TIMEOUT_MS_MAX,
-        LSP_STARTUP_TIMEOUT_MS_MIN, LspConfiguration,
+        LSP_OUTPUT_BYTES_MIN, LSP_SETTLE_DELAY_MS_MAX, LSP_SETTLE_DELAY_MS_MIN, LspConfiguration,
     };
     let ranges = [
-        (
-            property!(LspConfiguration, startup_timeout),
-            range(
-                &Duration::from_millis(LSP_STARTUP_TIMEOUT_MS_MIN),
-                &Duration::from_millis(LSP_STARTUP_TIMEOUT_MS_MAX),
-            ),
-        ),
-        (
-            property!(LspConfiguration, request_timeout),
-            range(
-                &Duration::from_millis(LSP_REQUEST_TIMEOUT_MS_MIN),
-                &Duration::from_millis(LSP_REQUEST_TIMEOUT_MS_MAX),
-            ),
-        ),
         (
             property!(LspConfiguration, settle_delay),
             range(
@@ -2584,13 +2641,29 @@ mod tests {
     }
 
     #[test]
+    fn timeout_tables_state_the_range_of_each_operation() {
+        let schema = super::configuration_schema();
+        for (table, key, min, max) in [
+            ("ServerTimeouts", "idle", "1s", "1d"),
+            ("ExecutionTimeouts", "run", "1ms", "1d"),
+            ("LspTimeouts", "start", "1s", "10m"),
+            ("LspTimeouts", "request", "1s", "10m"),
+        ] {
+            assert_eq!(
+                schema["$defs"][table]["properties"][key][RIFT_RANGE],
+                json!({"min":min,"max":max}),
+                "{table}.{key}"
+            );
+        }
+    }
+
+    #[test]
     fn execution_configuration_schema_states_ranges_on_each_bounded_key() {
         let schema =
             serde_json::to_value(schema_for!(crate::configuration::ExecutionConfiguration))
                 .expect("schema");
         let cases = [
             ("max_code", json!({ "min": "1b", "max": "32kb" })),
-            ("max_timeout", json!({ "min": "1ms", "max": "1d" })),
             ("max_output", json!({ "min": "0b", "max": "16kb" })),
         ];
         for (name, accepted) in cases {
@@ -2617,9 +2690,9 @@ mod tests {
         let schema = serde_json::to_value(schema_for!(crate::configuration::ServerConfiguration))
             .expect("schema");
         assert_eq!(
-            schema["properties"]["readiness_timeout"][RIFT_RANGE],
+            schema["$defs"]["ServerTimeouts"]["properties"]["index"][RIFT_RANGE],
             json!({ "min": "1s", "max": "1h" }),
-            "readiness_timeout must state its accepted range"
+            "timeouts.index must state its accepted range"
         );
     }
 
@@ -2632,7 +2705,7 @@ mod tests {
             json!({ "min": "1s", "max": "1h" })
         );
         assert_eq!(
-            schema["properties"]["version_control_timeout"][RIFT_RANGE],
+            schema["$defs"]["ServerTimeouts"]["properties"]["git"][RIFT_RANGE],
             json!({ "min": "1ms", "max": "30s" })
         );
     }
@@ -2642,9 +2715,9 @@ mod tests {
         let schema = serde_json::to_value(schema_for!(crate::configuration::SearchConfiguration))
             .expect("schema");
         assert_eq!(
-            schema["properties"]["busy_timeout"][RIFT_RANGE],
+            schema["$defs"]["SearchTimeouts"]["properties"]["database"][RIFT_RANGE],
             json!({ "min": "100ms", "max": "30s" }),
-            "busy_timeout must state its accepted range"
+            "timeouts.database must state its accepted range"
         );
     }
 
@@ -2745,8 +2818,7 @@ mod tests {
         let schema = serde_json::to_value(schema_for!(crate::configuration::LspConfiguration))
             .expect("schema");
         let cases = [
-            ("startup_timeout", json!({ "min": "1s", "max": "10m" })),
-            ("request_timeout", json!({ "min": "1s", "max": "10m" })),
+            ("settle_delay", json!({ "min": "10ms", "max": "1m" })),
             ("output_limit", json!({ "min": "1kb", "max": "8mb" })),
         ];
         for (name, accepted) in cases {
@@ -2971,13 +3043,13 @@ mod tests {
                 "LspConfiguration",
                 serde_json::to_value(schema_for!(crate::configuration::LspConfiguration))
                     .expect("schema"),
-                &["startup_timeout", "request_timeout", "output_limit"],
+                &["timeouts", "output_limit"],
             ),
             (
                 "ExecutionConfiguration",
                 serde_json::to_value(schema_for!(crate::configuration::ExecutionConfiguration))
                     .expect("schema"),
-                &["max_code", "max_timeout", "max_output"],
+                &["max_code", "timeouts", "max_output"],
             ),
             (
                 "SearchHit",
@@ -3096,6 +3168,10 @@ mod tests {
                 .collect()
         };
         let languages = dotted("languages");
+        for operation in ["start", "request"] {
+            assert!(languages.contains(&format!("languages.python.lsp.timeouts.{operation}")));
+            assert!(dotted("lsp").contains(&format!("lsp.python.timeouts.{operation}")));
+        }
         assert!(
             languages.contains(&"languages.python.enabled".to_owned()),
             "{languages:?}"

@@ -59,8 +59,8 @@ from rift_dev.rift_test_client import (
 Corpus = Literal["bun", "fastapi"]
 PATHS = {"bun": "bench/test/isolate/setup.ts", "fastapi": "fastapi/exceptions.py"}
 LOG_FILTER = "rift=info,rift_mcp=debug,rift_server=debug,rift_index=info,rift_analysis=info,rift_history=info,rift_search=info"
-CONFIGURATION = f'''[server]
-readiness_timeout = "600s"
+CONFIGURATION = f'''[server.timeouts]
+index = "600s"
 [logs]
 capture = "{LOG_FILTER}"
 stderr_limit = "64mb"

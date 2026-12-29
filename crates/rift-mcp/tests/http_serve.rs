@@ -34,7 +34,7 @@ const INVALID_CONFIGURATION: &str = "[server]\nnum_workers = 0\n";
 /// A `[server]` table at the shortest accepted idle span.
 const SHORT_IDLE_CONFIGURATION: &str = r#"
 [server]
-idle_timeout = "1s"
+timeouts.idle = "1s"
 "#;
 
 /// A `[server]` table selecting a custom range, away from the default one.

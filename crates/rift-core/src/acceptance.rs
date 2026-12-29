@@ -113,16 +113,23 @@ pub fn variable_name(key: &DeclaredKey) -> String {
     )
 }
 
-/// The member names one table whose members the caller names accepts from the
-/// environment, such as the shipped language names for `[languages]`. A variable
-/// naming one of them, in any case, reaches that member's keys; a variable naming
-/// any other member stays unknown.
+/// Which members of a named table accept environment variables.
 #[derive(Clone, Copy, Debug)]
-pub struct NamedMembers<'a> {
-    /// The table, such as `languages`.
-    pub table: &'a str,
-    /// The member names, such as `python`.
-    pub names: &'a [&'a str],
+pub enum NamedMembers<'a> {
+    /// Members supplied by the caller, such as the shipped language names.
+    Listed {
+        /// The table, such as `languages`.
+        table: &'a str,
+        /// The member names, such as `python`.
+        names: &'a [&'a str],
+    },
+    /// One section of each member in the document, such as `lsp.<name>.timeouts`.
+    Document {
+        /// The table whose members the document names.
+        table: &'a str,
+        /// The section of each member that accepts variables.
+        section: &'a str,
+    },
 }
 
 /// Accepts one configuration: `document`, when present, then every variable
@@ -170,27 +177,36 @@ where
     Model: DeserializeOwned + JsonSchema + Default,
 {
     let schema = schemars::schema_for!(Model).to_value();
-    let overrides = matched_overrides(&schema, environment, named)?;
     let accepted = match document {
         Some(raw) => accept_document::<Model>(file, raw, &schema)?,
         None => Model::default(),
     };
-    let Some(first) = overrides.first() else {
+    let tables = table_prefixes(&schema);
+    if !environment
+        .variables
+        .iter()
+        .any(|(name, _)| tables.iter().any(|prefix| name.starts_with(prefix)))
+    {
         return Ok(AcceptedConfiguration {
             configuration: accepted,
             variables: Vec::new(),
         });
-    };
+    }
     let mut table = match document {
         Some(raw) => raw
             .parse::<toml::Table>()
             .map_err(|error| malformed_toml(file, raw, &error))?,
         None => toml::Table::new(),
     };
+    let overrides = matched_overrides(&schema, environment, named, &table, &tables)?;
     for applied in &overrides {
-        insert_value(&mut table, applied.key.path(), applied.value.clone());
+        insert_value(&mut table, applied.key.path(), applied.value.clone())
+            .ok_or_else(|| variable_malformed(&applied.variable, &applied.key, &schema))?;
     }
-    let configuration = accept_merged::<Model>(table, first, &overrides, &schema)?;
+    let configuration = match overrides.first() {
+        Some(first) => accept_merged::<Model>(table, first, &overrides, &schema)?,
+        None => accepted,
+    };
     Ok(AcceptedConfiguration {
         configuration,
         variables: overrides
@@ -212,16 +228,32 @@ fn matched_overrides(
     schema: &Value,
     environment: &ConfigurationEnvironment,
     named: &[NamedMembers<'_>],
+    document: &toml::Table,
+    tables: &[String],
 ) -> Result<Vec<Override>, RiftError> {
     let mut keys = declared_keys(schema);
-    for members in named {
-        keys.extend(declared_named_keys(schema, members.table, members.names));
+    for &members in named {
+        match members {
+            NamedMembers::Listed { table, names } => {
+                keys.extend(declared_named_keys(schema, table, names));
+            }
+            NamedMembers::Document { table, section } => {
+                let Some(entries) = document.get(table).and_then(toml::Value::as_table) else {
+                    continue;
+                };
+                let member_names: Vec<_> = entries.keys().map(String::as_str).collect();
+                keys.extend(
+                    declared_named_keys(schema, table, &member_names)
+                        .into_iter()
+                        .filter(|key| key.path().get(2).is_some_and(|part| part == section)),
+                );
+            }
+        }
     }
-    let tables = table_prefixes(schema);
     let mut overrides = Vec::new();
     for (variable, value) in &environment.variables {
         let Some(key) = keys.iter().find(|key| variable_name(key) == *variable) else {
-            refuse_unknown(variable, &tables, &keys)?;
+            refuse_unknown(variable, tables, &keys)?;
             continue;
         };
         let Some(text) = value else {
@@ -302,24 +334,18 @@ fn parsed_value(text: &str) -> Option<toml::Value> {
 }
 
 /// Places one value at a key's path, creating the tables above it.
-fn insert_value(table: &mut toml::Table, path: &[String], value: toml::Value) {
-    let Some((leaf, tables)) = path.split_last() else {
-        return;
-    };
+fn insert_value(table: &mut toml::Table, path: &[String], value: toml::Value) -> Option<()> {
+    let (leaf, tables) = path.split_last()?;
     let mut current = table;
     for member in tables {
-        // The document already passed its shape check, so a member above a
-        // declared key holds a table whenever it is present.
-        let Some(next) = current
+        // An inline setting cannot replace the name of a shared process.
+        current = current
             .entry(member.clone())
             .or_insert_with(|| toml::Value::Table(toml::Table::new()))
-            .as_table_mut()
-        else {
-            return;
-        };
-        current = next;
+            .as_table_mut()?;
     }
     current.insert(leaf.clone(), value);
+    Some(())
 }
 
 /// Reads the documented shape out of one document, refusing an oversized one.
@@ -952,7 +978,7 @@ mod tests {
         variables: &[(&str, &str)],
     ) -> Result<(WorkspaceConfiguration, Vec<String>), RiftError> {
         let environment = ConfigurationEnvironment::from_variables(variables.iter().copied());
-        let named = [NamedMembers {
+        let named = [NamedMembers::Listed {
             table: "languages",
             names: &LANGUAGE_NAMES,
         }];
@@ -963,6 +989,29 @@ mod tests {
             &named,
         )
         .map(super::AcceptedConfiguration::into_parts)
+    }
+
+    #[test]
+    fn inline_timeout_requires_an_inline_process() {
+        let environment = ConfigurationEnvironment::from_variables([(
+            "RIFT_LANGUAGES_PYTHON_LSP_TIMEOUTS_START",
+            "2m",
+        )]);
+        let named = [NamedMembers::Listed {
+            table: "languages",
+            names: &LANGUAGE_NAMES,
+        }];
+        let error = accept_configuration_naming::<WorkspaceConfiguration>(
+            super::WORKSPACE_CONFIGURATION_FILE,
+            Some("[languages.python]\nlsp = 'shared'\n[lsp.shared]\nembedded = 'ty'\n"),
+            &environment,
+            &named,
+        )
+        .expect_err("an inline timeout cannot change a shared process");
+        assert_eq!(
+            error.slug().as_str(),
+            "rift.core.configuration_variable_malformed"
+        );
     }
 
     #[test]

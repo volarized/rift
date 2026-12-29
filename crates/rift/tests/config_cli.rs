@@ -158,6 +158,38 @@ fn test_config_cli_refuses_invalid_value_document_and_unknown_key() -> TestResul
     Ok(())
 }
 
+#[test]
+fn config_cli_sets_timeout_operations_and_preserves_siblings() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let path = root.path().join("rift.toml");
+    fs::write(
+        &path,
+        "[server.timeouts]\ngit = '2s'\n[languages.python.lsp]\nembedded = 'ty'\n",
+    )?;
+    for (property, value) in [
+        ("server.timeouts.index", "25s"),
+        ("search.timeouts.database", "500ms"),
+        ("languages.python.lsp.timeouts.start", "45s"),
+    ] {
+        let output = run(
+            root.path(),
+            home.path(),
+            &["config", "set", "--no-restart", property, value],
+        )?;
+        assert!(output.status.success(), "{property}: {output:?}");
+    }
+    let settings = rift_server::load_configuration(root.path())?;
+    assert_eq!(settings.server.timeouts.index.milliseconds(), 25_000);
+    assert_eq!(settings.server.timeouts.git.milliseconds(), 2_000);
+    assert_eq!(settings.search.timeouts.database.milliseconds(), 500);
+    let python = settings
+        .resolve_language_lsp("python")
+        .ok_or("missing Python configuration")?;
+    assert_eq!(python.configuration.timeouts.start.milliseconds(), 45_000);
+    Ok(())
+}
+
 /// One accepted write per value kind: boolean, integer, array, table, enumerated string.
 #[test]
 fn test_config_cli_sets_each_value_type_from_the_schema() -> TestResult {

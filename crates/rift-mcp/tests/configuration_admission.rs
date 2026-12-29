@@ -47,8 +47,8 @@ const VALID_GLOBAL_CONFIGURATION: &str = r#"
 enabled = false
 endpoint = "https://api.volar.sh/rift/rest"
 token_env = "RIFT_API_TOKEN"
-connect_timeout = "100ms"
-request_timeout = "5m"
+timeouts.connect = "100ms"
+timeouts.request = "5m"
 attempts = 5
 max_in_flight = 32
 resolution_ttl = "1m"
@@ -213,15 +213,15 @@ async fn valid_global_configuration_reaches_published_workspace() -> TestResult 
 async fn out_of_range_global_values_refuse_with_exact_evidence() -> TestResult {
     let cases = [
         (
-            "connect_timeout",
+            "timeouts.connect",
             "\"0ms\"",
-            "global.connect_timeout",
+            "global.timeouts.connect",
             "100..=30000",
         ),
         (
-            "request_timeout",
+            "timeouts.request",
             "\"0ms\"",
-            "global.request_timeout",
+            "global.timeouts.request",
             "1000..=300000",
         ),
         ("attempts", "0", "global.attempts", "1..=5"),
