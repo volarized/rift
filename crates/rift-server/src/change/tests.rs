@@ -5239,6 +5239,8 @@ fn a_rust_source_link_ends_no_manifest_comparison() -> TestResult {
         ])?;
         let root = fixture.directory.path();
         fs::rename(root.join("crates/app/src"), root.join("shared"))?;
+        // An identical declaration under another path would be a move.
+        fs::write(root.join("shared/lib.rs"), "pub fn changed() {}\n")?;
         if gitlink {
             let id = Repository::open(root)?.resolve("HEAD")?.commit_id();
             git(root, &["rm", "--cached", "crates/app/src/lib.rs"]);
@@ -5246,6 +5248,7 @@ fn a_rust_source_link_ends_no_manifest_comparison() -> TestResult {
             git(root, &["update-index", "--add", "--cacheinfo", &entry]);
         } else {
             std::os::unix::fs::symlink("../../shared", root.join("crates/app/src"))?;
+            git(root, &["add", "crates/app/src"]);
         }
         fs::write(
             root.join("crates/app/Cargo.toml"),
@@ -5264,10 +5267,10 @@ fn a_rust_source_link_ends_no_manifest_comparison() -> TestResult {
             let answer = fixture.search(&json!({"change":{
                 "from":{"revision":"baseline"}, "to":to
             }}))?;
+            let rows = changes(&answer);
             assert!(
-                changes(&answer)
-                    .iter()
-                    .any(|row| row.0 == "f" && row.1 == "removed")
+                rows.contains(&row("f", "removed", Some("crates/app/src/lib.rs"), None)),
+                "{rows:?}"
             );
         }
     }

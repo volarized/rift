@@ -421,9 +421,13 @@ fn nested_submodules_follow_parent_gitlinks_or_saved_child_checkouts() -> TestRe
         assert!(read(&address(&state, "file")).is_err());
     }
     fs::rename(&nested, child.join("vendor/unserved"))?;
-    for mut state in [vec![], vec![("cached", "true")], vec![("revision", "HEAD")]] {
-        state.push(("submodule", submodule));
-        assert!(read(&address(&state, "file")).is_err());
+    assert!(read(&address(&[("submodule", submodule)], "file")).is_err());
+    for (selector, expected) in [
+        (("cached", "true"), "index child"),
+        (("revision", "HEAD"), "committed child"),
+    ] {
+        let state = [("submodule", submodule), selector];
+        assert_eq!(read(&address(&state, "file"))?.bytes(), expected.as_bytes());
     }
     Ok(())
 }
