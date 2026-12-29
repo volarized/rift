@@ -17,7 +17,9 @@ use rift_syntax::{
 use rift_syntax::{EcmaScriptExtension, EcmaScriptKeyword};
 use rift_syntax::{EcmaScriptNodeKind, EcmaScriptSymbolKind};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum ExportSlot<'source> {
@@ -135,9 +137,53 @@ pub(super) struct Exports<'index, 'source> {
     pub(super) names: Option<&'index NameIndex<'source>>,
 }
 
-/// The names each file exports, read once. `None` for a file whose module value is open.
-pub(super) type NameIndex<'source> =
-    std::cell::RefCell<BTreeMap<&'source str, Option<std::rc::Rc<Names<'source>>>>>;
+/// What a file holds by its path, read once.
+type ByPath<'source, Held> = RefCell<BTreeMap<&'source str, Option<Rc<Held>>>>;
+
+#[cfg(test)]
+thread_local! {
+    /// The stars that lookups with a [`NameIndex`] asked for a name.
+    pub(crate) static STARS_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What each file exports, for a caller that asks every file for every name.
+#[derive(Default)]
+pub(super) struct NameIndex<'source> {
+    /// The names of a file. `None` for one whose module value is open.
+    names: ByPath<'source, Names<'source>>,
+    /// The stars of a file by the names they give. `None` for one that writes its module
+    /// value, whose stars depend on that write.
+    stars: ByPath<'source, StarsByName<'source>>,
+}
+
+/// The stars of one file that can give each name, as positions among all its stars.
+#[derive(Default)]
+struct StarsByName<'source> {
+    written: BTreeMap<&'source str, Vec<usize>>,
+    literals: BTreeMap<String, Vec<usize>>,
+    /// Stars over a module that leaves open what it exports.
+    open: Vec<usize>,
+}
+
+impl<'source> StarsByName<'source> {
+    fn add(&mut self, position: usize, names: &Names<'source>) {
+        for name in &names.written {
+            self.written.entry(*name).or_default().push(position);
+        }
+        for name in &names.literals {
+            let stars = self.literals.entry(name.clone()).or_default();
+            stars.push(position);
+        }
+    }
+
+    /// The stars that can give `name`, in the order the file writes them.
+    fn giving(&self, name: &ExportName<'_>) -> BTreeSet<usize> {
+        let written = name.written().and_then(|name| self.written.get(name));
+        let literal = name.value().and_then(|name| self.literals.get(name));
+        let named = written.into_iter().chain(literal).flatten();
+        named.chain(&self.open).copied().collect()
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Names<'source> {
@@ -370,7 +416,7 @@ impl<'source> Exports<'_, 'source> {
             return false;
         };
         // An ESM import can use a directly written, named CommonJS export at this checked entry.
-        for binding in exports.candidates(Some(&ExportName::Written(name)), false) {
+        for binding in exports.candidates(Some(&ExportName::Written(name)), false, &[]) {
             work.charge();
             if binding.kind == SyntaxExportKind::Named
                 && binding.container.is_none()
@@ -820,7 +866,9 @@ impl<'source> Exports<'_, 'source> {
         };
         let default =
             name == ExportSlot::Default || named.as_ref().is_some_and(ExportName::is_default);
-        for binding in file.exports.as_ref()?.candidates(named.as_ref(), default) {
+        let exports = file.exports.as_ref()?;
+        let asked = self.stars_for(file, exports, named.as_ref(), work);
+        for binding in exports.candidates(named.as_ref(), default, &asked) {
             work.charge();
             let written = file.text(binding.range)?;
             if !matches_export_form(written, mode)
@@ -955,19 +1003,83 @@ impl<'source> Exports<'_, 'source> {
         file: &File<'source>,
         asked: Option<(&str, ModuleMode)>,
         work: &mut Work,
-    ) -> Option<std::rc::Rc<Names<'source>>> {
+    ) -> Option<Rc<Names<'source>>> {
         let path = file.document.path.as_str();
         let known = self
             .names
-            .and_then(|index| index.borrow().get(path).cloned());
+            .and_then(|index| index.names.borrow().get(path).cloned());
         if let Some(names) = known {
             return names;
         }
-        let names = self.read_names(file, asked, work).map(std::rc::Rc::new);
+        let names = self.read_names(file, asked, work).map(Rc::new);
         if let Some(index) = self.names {
-            index.borrow_mut().insert(path, names.clone());
+            index.names.borrow_mut().insert(path, names.clone());
         }
         names
+    }
+
+    /// The stars of `exports` to ask for `name`: the ones that can give it when the names of
+    /// the files are held, else every one.
+    fn stars_for(
+        &self,
+        file: &File<'source>,
+        exports: &ExportBindings<'source>,
+        name: Option<&ExportName<'_>>,
+        work: &mut Work,
+    ) -> Vec<&'source SyntaxExportBinding> {
+        let giving = name
+            .filter(|name| !name.is_default())
+            .and_then(|name| Some(self.stars_by_name(file, exports, work)?.giving(name)));
+        let stars = match giving {
+            Some(giving) => giving.iter().map(|star| exports.stars[*star]).collect(),
+            None => exports.stars.clone(),
+        };
+        #[cfg(test)]
+        if self.names.is_some() {
+            STARS_ASKED.set(STARS_ASKED.get() + stars.len());
+        }
+        stars
+    }
+
+    fn stars_by_name(
+        &self,
+        file: &File<'source>,
+        exports: &ExportBindings<'source>,
+        work: &mut Work,
+    ) -> Option<Rc<StarsByName<'source>>> {
+        let index = self.names?;
+        let path = file.document.path.as_str();
+        let known = index.stars.borrow().get(path).cloned();
+        if let Some(stars) = known {
+            return stars;
+        }
+        let stars = self.read_stars(file, exports, work).map(Rc::new);
+        index.stars.borrow_mut().insert(path, stars.clone());
+        stars
+    }
+
+    fn read_stars(
+        &self,
+        file: &File<'source>,
+        exports: &ExportBindings<'source>,
+        work: &mut Work,
+    ) -> Option<StarsByName<'source>> {
+        if file.module_value.value != ModuleValue::Unwritten {
+            return None;
+        }
+        let mut stars = StarsByName::default();
+        for (position, star) in exports.stars.iter().enumerate() {
+            work.charge();
+            let module = literal_contents(file.text(star.source?)?)?;
+            let Some(imported) = self.imported(file, module, work) else {
+                continue;
+            };
+            match self.names(imported, None, work) {
+                Some(names) => stars.add(position, &names),
+                None => stars.open.push(position),
+            }
+        }
+        Some(stars)
     }
 
     /// The names that `from` passes on when it exports everything of each of `modules`, and
@@ -1621,11 +1733,13 @@ impl<'source> ExportBindings<'source> {
         read
     }
 
-    fn candidates(
-        &self,
+    /// The bindings that can answer for `name`, then `stars`.
+    fn candidates<'read>(
+        &'read self,
         name: Option<&ExportName<'_>>,
         default: bool,
-    ) -> impl Iterator<Item = &'source SyntaxExportBinding> + '_ {
+        stars: &'read [&'source SyntaxExportBinding],
+    ) -> impl Iterator<Item = &'source SyntaxExportBinding> {
         let written = name
             .and_then(ExportName::written)
             .and_then(|name| self.named.get(name));
@@ -1637,7 +1751,7 @@ impl<'source> ExportBindings<'source> {
             .flatten()
             .chain(literal.into_iter().flatten())
             .chain(self.defaults.iter().filter(move |_| default))
-            .chain(&self.stars)
+            .chain(stars)
             .copied()
     }
 }

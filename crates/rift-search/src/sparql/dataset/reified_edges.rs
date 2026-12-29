@@ -28,8 +28,8 @@ fn span_key(span: &SourceUnitSpan) -> (String, u64, u64) {
 
 impl GraphDatasetBuilder {
     /// Writes a plain relation and the reifier data the query requests for this use.
-    /// Pass the exact contribution and revision the analysis establishes. Both absent
-    /// writes just the relation.
+    /// Pass the exact contribution and revision the analysis establishes. A use of a package
+    /// can have neither, and keeps its place and its evidence.
     ///
     /// # Errors
     /// Refuses an invalid identity or a fact that needs more triples or literal bytes than fit.
@@ -40,7 +40,7 @@ impl GraphDatasetBuilder {
         selection: EdgeReification,
         (target_source, target_revision): (Option<&SourceUnitSpan>, Option<&Revision>),
     ) -> Result<(), RiftError> {
-        if selection.is_empty() || (target_source.is_none() && target_revision.is_none()) {
+        if selection.is_empty() {
             return self.insert(GraphFact::Relation {
                 source: &edge.from,
                 relation,

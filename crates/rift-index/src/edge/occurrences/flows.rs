@@ -2,38 +2,37 @@
 //!
 //! The evidence reads the claims the edge publication builds: the same candidate members and
 //! the same record of each captured occurrence, plus the claims of language engines and servers
-//! the read supplies. One thing differs: a use of a declaration inside a callable enters that
-//! callable at the scope of the declaration. It groups the captured occurrences by unit, and
-//! the units that reach each unit, once per walk. It reads one language's candidate members the
-//! first time a visit of that language is reached, and builds the claims of one unit the first
-//! time a visit owns a use in that unit or is reached from it. A walk therefore builds claims
-//! only for the units it reaches, once each.
+//! the read supplies. It reads the uses of one file the first time a visit owns a use there or
+//! is reached from it, and the declarations those uses bind through, each once per walk. The
+//! work follows the files a walk reaches, not the size of the project, and ends at the time the
+//! caller sets.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::time::Instant;
 
 use rift_core::{ProviderId, SourceUnitId};
 use rift_protocol::{
     context::LocalContext,
-    identity::{SourceAddress, SourceTarget, SymbolAddress},
+    identity::{SourceAddress, SourceTarget, SymbolAddress, SymbolPath},
     occurrence::{OccurrenceCandidate, OccurrenceTarget, StoredOccurrence},
     read::{EdgeProvider, Language},
     search::TraversalDirection,
-    symbol_read::{SymbolBinding, SymbolCandidatesParams, SymbolUnavailableReason},
+    symbol_read::{SymbolCandidatesParams, SymbolUnavailableReason},
 };
 use rift_provider::{
     CandidateContribution,
     traversal::{FlowEvidence, VisitClaims},
 };
+use rift_syntax::ShippedLanguage;
 
-use super::{Coordinate, OccurrenceMembers, Use, local_coordinate, produces_calls};
+use super::{
+    Coordinate, PublicationEnd, USES_PER_LOOK, Use, local_coordinate, produces_calls,
+    reached::{ReachedMembers, ReachedUses, claimed_uses, within},
+};
 
-/// Candidate members of one language in the walk's context.
-struct LanguageMembers {
-    shared: OccurrenceMembers,
-    candidates: BTreeMap<OccurrenceCandidate, Vec<usize>>,
-    addresses: BTreeMap<SymbolAddress, AddressChoices>,
-    complete: bool,
-}
+/// What the read of one more file counts for among the records a walk passes between two looks
+/// at the clock, [`USES_PER_LOOK`].
+const FILE_WORK: usize = 128;
 
 /// How many contributions and bindings share one symbol address.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -44,65 +43,15 @@ pub struct AddressChoices {
     pub bindings: usize,
 }
 
-impl LanguageMembers {
-    fn new(
-        index: &crate::WorkspaceIndex,
-        language: &Language,
-        context: &LocalContext,
-    ) -> Result<Self, SymbolUnavailableReason> {
-        let shared = OccurrenceMembers::new(index, language, context)?;
-        let mut candidates = BTreeMap::<OccurrenceCandidate, Vec<usize>>::new();
-        for (position, contribution) in shared.contributions().iter().enumerate() {
-            candidates
-                .entry(OccurrenceCandidate::from(contribution.identity()))
-                .or_default()
-                .push(position);
-        }
-        let addresses = address_choices(shared.contributions());
-        let complete = produces_calls(language)
-            && index
-                .identity_coverage_complete(language)
-                .map_err(|_| SymbolUnavailableReason::ReadFailed)?;
-        Ok(Self {
-            shared,
-            candidates,
-            addresses,
-            complete,
-        })
+/// The visit of `contribution`.
+fn visit(contribution: &CandidateContribution) -> OccurrenceTarget {
+    OccurrenceTarget {
+        revision: None,
+        candidate: OccurrenceCandidate::from(contribution.identity()),
+        symbol: contribution.address().clone(),
+        source: Some(contribution.source().uri.clone()),
+        scope: None,
     }
-
-    /// The visit of the contribution at `position`.
-    fn visit(&self, position: usize) -> OccurrenceTarget {
-        let contribution = &self.shared.contributions()[position];
-        OccurrenceTarget {
-            revision: None,
-            candidate: OccurrenceCandidate::from(contribution.identity()),
-            symbol: contribution.address().clone(),
-            source: Some(contribution.source().uri.clone()),
-            scope: None,
-        }
-    }
-}
-
-/// Contribution and binding counts per symbol address.
-fn address_choices(
-    contributions: &[CandidateContribution],
-) -> BTreeMap<SymbolAddress, AddressChoices> {
-    let mut seen = BTreeMap::<&SymbolAddress, (BTreeSet<String>, BTreeSet<&SymbolBinding>)>::new();
-    for contribution in contributions {
-        let (sources, bindings) = seen.entry(contribution.address()).or_default();
-        sources.insert(contribution.source().uri.to_string());
-        bindings.insert(contribution.identity().binding());
-    }
-    seen.into_iter()
-        .map(|(address, (sources, bindings))| {
-            let choices = AddressChoices {
-                sources: sources.len(),
-                bindings: bindings.len(),
-            };
-            (address.clone(), choices)
-        })
-        .collect()
 }
 
 /// The claims of one unit: every candidate-bound record of its captured uses, and the owners
@@ -113,29 +62,26 @@ struct UnitClaims {
     gaps: Vec<usize>,
 }
 
-/// One captured use of a unit: a static row or a published contribution edge.
-enum Row<'index> {
-    Static(rift_analysis::StaticUse<'index>),
-    Edge(&'index rift_provider::NormalizedEdge),
-}
+/// A file, read through the members of one language family.
+type FamilyUnit = (String, SourceUnitId);
 
 /// Candidate-bound claims of reached visits in one read context.
 pub struct OccurrenceFlowEvidence<'index> {
     index: &'index crate::WorkspaceIndex,
-    context: LocalContext,
+    context: &'index LocalContext,
     provider_revision: u64,
     syntax: ProviderId,
-    rows: BTreeMap<SourceUnitId, Vec<Row<'index>>>,
-    /// Units holding a use whose target contribution lies in each unit.
-    callers: BTreeMap<SourceUnitId, BTreeSet<SourceUnitId>>,
-    /// Units holding a use whose target is named by owner alone, placed per language the first
-    /// time an incoming visit of that language is read.
-    unplaced: BTreeSet<SourceUnitId>,
-    placed: BTreeSet<String>,
-    /// Uses of language engine and server claims, by language and unit of use.
-    claimed: BTreeMap<(String, SourceUnitId), Vec<Use>>,
-    languages: BTreeMap<String, LanguageMembers>,
-    units: BTreeMap<(String, SourceUnitId), UnitClaims>,
+    /// When the evidence stops answering claims.
+    ends_at: Option<Instant>,
+    /// Records passed since the last look at the clock.
+    unlooked: usize,
+    /// Declarations read so far, by language family.
+    members: BTreeMap<String, ReachedMembers<'index>>,
+    /// Uses of language engine and server claims by the file that holds them.
+    claimed: BTreeMap<FamilyUnit, Vec<Use>>,
+    /// Files with a claimed use that reaches a declaration in each file.
+    claimants: BTreeMap<SourceUnitId, BTreeSet<SourceUnitId>>,
+    units: BTreeMap<FamilyUnit, UnitClaims>,
     /// Names the accepted target of a record that the project knows by name only.
     retarget: Option<Retarget<'index>>,
 }
@@ -144,14 +90,15 @@ pub struct OccurrenceFlowEvidence<'index> {
 type Retarget<'a> = Box<dyn Fn(StoredOccurrence) -> StoredOccurrence + 'a>;
 
 impl<'index> OccurrenceFlowEvidence<'index> {
-    /// Groups the captured occurrences of `index` by unit for one walk in `context`.
+    /// The evidence of one walk over `index` in `context`. It reads nothing until a visit
+    /// asks for its claims.
     ///
     /// # Errors
     /// Refuses a context of another owner, and answers nothing found when no static provider
     /// published occurrences.
     pub fn new(
         index: &'index crate::WorkspaceIndex,
-        context: &LocalContext,
+        context: &'index LocalContext,
     ) -> Result<Self, SymbolUnavailableReason> {
         super::accept_owner(index.namespace(), context)?;
         let syntax = ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID)
@@ -163,47 +110,28 @@ impl<'index> OccurrenceFlowEvidence<'index> {
             .ok_or(SymbolUnavailableReason::NoResultsFound)?
             .revision()
             .get();
-        let mut rows = BTreeMap::<SourceUnitId, Vec<Row<'index>>>::new();
-        let mut callers = BTreeMap::<SourceUnitId, BTreeSet<SourceUnitId>>::new();
-        let mut unplaced = BTreeSet::new();
-        let mut place =
-            |unit: &SourceUnitId, target: Option<&rift_core::DeclarationBinding>| match target {
-                Some(target) => {
-                    callers
-                        .entry(target.unit().clone())
-                        .or_default()
-                        .insert(unit.clone());
-                }
-                None => {
-                    unplaced.insert(unit.clone());
-                }
-            };
-        for row in index.static_uses() {
-            let unit = row.source.unit().clone();
-            place(&unit, row.target_source);
-            rows.entry(unit).or_default().push(Row::Static(row));
-        }
-        for edge in index.occurrence_edges() {
-            if let (Some(occurrence), Some(_)) = (edge.occurrence(), edge.derivation()) {
-                let unit = occurrence.unit().clone();
-                place(&unit, edge.target_source());
-                rows.entry(unit).or_default().push(Row::Edge(edge));
-            }
-        }
         Ok(Self {
             index,
-            context: context.clone(),
+            context,
             provider_revision,
             syntax,
-            rows,
-            callers,
-            unplaced,
-            placed: BTreeSet::new(),
+            ends_at: None,
+            unlooked: 0,
+            members: BTreeMap::new(),
             claimed: BTreeMap::new(),
-            languages: BTreeMap::new(),
+            claimants: BTreeMap::new(),
             units: BTreeMap::new(),
             retarget: None,
         })
+    }
+
+    /// Ends the walk with [`SymbolUnavailableReason::ResultBound`] at its first look at the
+    /// clock after `ends_at`. A walk too small for a look is answered at any time. Call it
+    /// before anything is read.
+    #[must_use]
+    pub const fn ending_at(mut self, ends_at: Option<Instant>) -> Self {
+        self.ends_at = ends_at;
+        self
     }
 
     /// Passes every record through `retarget` as it enters the claims of a unit. Call it before
@@ -226,84 +154,116 @@ impl<'index> OccurrenceFlowEvidence<'index> {
         mut self,
         claims: &crate::ProviderClaims,
     ) -> Result<Self, SymbolUnavailableReason> {
-        for row in claims
-            .rows
-            .iter()
-            .filter(|row| row.provider != EdgeProvider::Static)
-        {
-            let language = row.from.language();
-            let key = String::from(language.clone());
-            self.members(&language)?;
-            let members = &self.languages[&key].shared;
-            let Some(mut found) = members.claim_use(row, &self.context)? else {
-                continue;
-            };
-            // An engine names a call by its whole expression or by its callee: both are
-            // the one physical occurrence the static claim keys by its callee.
-            if let Some(callee) = self.rows.get(&found.unit.0).and_then(|rows| {
-                rows.iter().find_map(|row| match row {
-                    Row::Static(static_use) => static_use.callee.filter(|_| {
-                        static_use.source.range().start() == found.unit.1
-                            && static_use.source.range().end() == found.unit.2
-                    }),
-                    Row::Edge(_) => None,
-                })
-            }) {
-                found.key = format!("{}-{}", callee.start, callee.end);
+        let mut families = BTreeMap::<String, (Language, Vec<_>)>::new();
+        for row in &claims.rows {
+            if row.provider != EdgeProvider::Static {
+                let language = row.from.language();
+                let (_, rows) = families
+                    .entry(family(&language))
+                    .or_insert_with(|| (language, Vec::new()));
+                rows.push(row);
             }
-            for target in &found.targets {
-                self.callers
-                    .entry(members.coordinates[target.0].0.clone())
-                    .or_default()
-                    .insert(found.unit.0.clone());
+        }
+        for (family, (language, rows)) in families {
+            let members = self.members(&language)?;
+            let uses = claimed_uses(rows, members)?;
+            let mut units = BTreeMap::<SourceUnitId, Vec<Use>>::new();
+            for found in uses {
+                for (target, _) in &found.targets {
+                    let (unit, ..) = &self.members[&family].members().coordinates[*target];
+                    self.claimants
+                        .entry(unit.clone())
+                        .or_default()
+                        .insert(found.unit.0.clone());
+                }
+                units.entry(found.unit.0.clone()).or_default().push(found);
             }
-            self.claimed
-                .entry((key.clone(), found.unit.0.clone()))
-                .or_default()
-                .push(found);
+            for (unit, mut uses) in units {
+                self.key_by_callee(&unit, &mut uses);
+                self.claimed.insert((family.clone(), unit), uses);
+            }
         }
         Ok(self)
     }
 
+    /// Keys each of `uses` in `unit` that spans a whole call by the callee of that call. An
+    /// engine names a call by its whole expression or by its callee: both are the one physical
+    /// occurrence the static claim keys by its callee.
+    fn key_by_callee(&self, unit: &SourceUnitId, uses: &mut [Use]) {
+        let ranges = uses.iter().map(|found| (found.unit.1, found.unit.2));
+        let mut callees = BTreeMap::new();
+        for row in self.index.unit_static_uses_at(unit, ranges.collect()) {
+            if let Some(callee) = row.callee {
+                let range = row.source.range();
+                callees
+                    .entry((range.start(), range.end()))
+                    .or_insert(callee);
+            }
+        }
+        for found in uses {
+            if let Some(callee) = callees.get(&(found.unit.1, found.unit.2)) {
+                found.key = format!("{}-{}", callee.start, callee.end);
+            }
+        }
+    }
+
+    /// The members read so far for the family of `language`.
     fn members(
         &mut self,
         language: &Language,
-    ) -> Result<&LanguageMembers, SymbolUnavailableReason> {
-        let key = String::from(language.clone());
-        if !self.languages.contains_key(&key) {
-            let members = LanguageMembers::new(self.index, language, &self.context)?;
-            self.languages.insert(key.clone(), members);
+    ) -> Result<&mut ReachedMembers<'index>, SymbolUnavailableReason> {
+        match self.members.entry(family(language)) {
+            Entry::Occupied(held) => Ok(held.into_mut()),
+            Entry::Vacant(free) => {
+                let language = crate::WorkspaceIndex::occurrence_language(language);
+                let members = ReachedMembers::new(self.index, &language, self.context)?;
+                Ok(free.insert(members.ending_at(self.ends_at)))
+            }
         }
-        self.languages
-            .get(&key)
-            .ok_or(SymbolUnavailableReason::ReadFailed)
     }
 
-    /// Builds the claims of `unit` against the members of `language`, once per walk.
+    /// Counts `records` the walk passes, and looks at the clock after every
+    /// [`USES_PER_LOOK`] of them.
+    fn pass(&mut self, records: usize) -> Result<(), SymbolUnavailableReason> {
+        self.unlooked = self.unlooked.saturating_add(records);
+        if self.unlooked < USES_PER_LOOK {
+            return Ok(());
+        }
+        self.unlooked = 0;
+        within(self.ends_at)
+    }
+
+    /// The claims of `unit` for one visit, which passes every record of them.
+    fn unit_records(
+        &mut self,
+        family: &str,
+        unit: &SourceUnitId,
+    ) -> Result<&UnitClaims, SymbolUnavailableReason> {
+        self.unit_claims(family, unit)?;
+        let key = (family.to_owned(), unit.clone());
+        self.pass(self.units[&key].records.len())?;
+        Ok(&self.units[&key])
+    }
+
+    /// Builds the claims of `unit` against the members of `family`, once per walk.
     fn unit_claims(
         &mut self,
-        language: &str,
+        family: &str,
         unit: &SourceUnitId,
     ) -> Result<(), SymbolUnavailableReason> {
-        let key = (language.to_owned(), unit.clone());
+        let key = (family.to_owned(), unit.clone());
         if self.units.contains_key(&key) {
             return Ok(());
         }
-        let members = &self.languages[language].shared;
-        let mut uses = Vec::new();
-        let mut repeats = BTreeMap::new();
-        for row in self.rows.get(unit).map_or(&[][..], Vec::as_slice) {
-            match row {
-                Row::Static(row) => {
-                    let mut found = members.static_use(row, &self.context)?;
-                    super::number_use(&mut found, row.kind, &mut repeats);
-                    uses.push(found);
-                }
-                Row::Edge(edge) => {
-                    uses.extend(members.edge_use(edge, &self.syntax, &self.context)?);
-                }
-            }
-        }
+        self.pass(FILE_WORK)?;
+        let members = self
+            .members
+            .get_mut(family)
+            .ok_or(SymbolUnavailableReason::ReadFailed)?;
+        let read = BTreeSet::from([unit.clone()]);
+        let uses = ReachedUses::read(self.index, &read, self.syntax.clone())
+            .every(members)
+            .map_err(PublicationEnd::reason)?;
         let mut claims = UnitClaims::default();
         for found in uses
             .iter()
@@ -312,7 +272,7 @@ impl<'index> OccurrenceFlowEvidence<'index> {
             if found.targets.is_empty() {
                 claims.gaps.extend(&found.owners);
             }
-            let records = members.records(found, self.provider_revision);
+            let records = members.members().records(found, self.provider_revision);
             claims.records.extend(match &self.retarget {
                 Some(retarget) => records.into_iter().map(retarget).collect(),
                 None => records,
@@ -332,7 +292,7 @@ impl<'index> OccurrenceFlowEvidence<'index> {
         &mut self,
         request: &SymbolCandidatesParams,
     ) -> Result<Vec<OccurrenceTarget>, SymbolUnavailableReason> {
-        Self::selected_visits(self.index, &self.context, request)
+        Self::selected_visits(self.index, self.context, request)
     }
 
     /// The visits [`Self::symbol_visits`] answers, read from `index` before any evidence is
@@ -351,16 +311,7 @@ impl<'index> OccurrenceFlowEvidence<'index> {
             .in_local_context(context)
             .map_err(|_| SymbolUnavailableReason::Selection)?;
         let selected = catalog.selected_contributions(request)?;
-        Ok(selected
-            .into_iter()
-            .map(|contribution| OccurrenceTarget {
-                revision: None,
-                candidate: OccurrenceCandidate::from(contribution.identity()),
-                symbol: contribution.address().clone(),
-                source: Some(contribution.source().uri.clone()),
-                scope: None,
-            })
-            .collect())
+        Ok(selected.into_iter().map(visit).collect())
     }
 
     /// The visits of every admitted contribution whose candidate owner is `fqdn`.
@@ -369,19 +320,15 @@ impl<'index> OccurrenceFlowEvidence<'index> {
     /// Refuses unreadable candidate metadata of the language of `fqdn`.
     pub fn fqdn_visits(
         &mut self,
-        fqdn: &rift_protocol::identity::SymbolAddress,
+        fqdn: &SymbolAddress,
     ) -> Result<Vec<OccurrenceTarget>, SymbolUnavailableReason> {
-        let language = fqdn.language();
-        let members = self.members(&language)?;
-        Ok(members
-            .shared
-            .owned_by(fqdn)
-            .iter()
-            .map(|position| members.visit(*position))
-            .collect())
+        let members = self.members(&fqdn.language())?;
+        members.read_address(fqdn)?;
+        Ok(members.members().declared_at(fqdn).map(visit).collect())
     }
 
-    /// The visits a source endpoint selects: the contributions at exactly that source.
+    /// The visits a source endpoint selects: the contributions at exactly that source, or the
+    /// module of a TypeScript or JavaScript file the source spans whole.
     ///
     /// A source that holds no published contribution selects nothing. The static publication
     /// records no callable scope inside a contribution and no fileless contribution, so a range
@@ -403,26 +350,72 @@ impl<'index> OccurrenceFlowEvidence<'index> {
         };
         let language = self.file_language(&source)?;
         let members = self.members(&language)?;
+        members.read_unit(&coordinate.0)?;
+        let members = members.members();
         let visits = members
-            .shared
             .at(&coordinate)
             .iter()
-            .map(|position| members.visit(*position))
+            .map(|position| visit(&members.contributions()[*position]))
             .collect::<Vec<_>>();
         if visits.is_empty() {
-            return Err(SymbolUnavailableReason::NoResultsFound);
+            return self.file_module_visits(&language, &coordinate);
         }
         Ok(visits)
     }
 
-    /// How many contributions and bindings share the address of `visit` in its language.
+    /// The visit of the module of a TypeScript or JavaScript file that spans `coordinate`. No
+    /// record declares such a module, so no contribution at a coordinate is one.
+    fn file_module_visits(
+        &self,
+        language: &Language,
+        coordinate: &Coordinate,
+    ) -> Result<Vec<OccurrenceTarget>, SymbolUnavailableReason> {
+        if !ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_ecmascript) {
+            return Err(SymbolUnavailableReason::NoResultsFound);
+        }
+        let path = SymbolPath::file(coordinate.0.key().as_str(), Vec::new());
+        let module =
+            rift_analysis::PackageAnalyzer::symbol_address(self.index.namespace(), language, &path)
+                .map_err(|_| SymbolUnavailableReason::NoResultsFound)?;
+        let request = SymbolCandidatesParams {
+            fqdn: module,
+            revision: None,
+            source: None,
+            binding: None,
+            include: BTreeSet::new(),
+            page: 1,
+            max_results: rift_protocol::symbol_read::SYMBOL_MAX_RESULTS,
+        };
+        let mut spanning = Vec::new();
+        for visit in Self::selected_visits(self.index, self.context, &request)? {
+            let source = visit.source.as_ref().map(local_coordinate).transpose()?;
+            if source.flatten().as_ref() == Some(coordinate) {
+                spanning.push(visit);
+            }
+        }
+        if spanning.is_empty() {
+            return Err(SymbolUnavailableReason::NoResultsFound);
+        }
+        Ok(spanning)
+    }
+
+    /// How many contributions and bindings share the address of `visit`, which the walk
+    /// reached.
     #[must_use]
     pub fn choices(&self, visit: &OccurrenceTarget) -> AddressChoices {
-        self.languages
-            .get(&String::from(visit.symbol.language()))
-            .and_then(|members| members.addresses.get(&visit.symbol))
-            .copied()
-            .unwrap_or_default()
+        let Some(members) = self.members.get(&family(&visit.symbol.language())) else {
+            return AddressChoices::default();
+        };
+        let mut sources = BTreeSet::new();
+        let mut bindings = BTreeSet::new();
+        for contribution in members.members().declared_at(&visit.symbol) {
+            sources.insert(contribution.source().uri.to_string());
+            bindings.insert(contribution.identity().binding());
+        }
+        AddressChoices {
+            sources: sources.len(),
+            bindings: bindings.len(),
+        }
     }
 
     fn file_language(&self, source: &SourceAddress) -> Result<Language, SymbolUnavailableReason> {
@@ -439,6 +432,11 @@ impl<'index> OccurrenceFlowEvidence<'index> {
     }
 }
 
+/// The key of the languages whose declarations can bind the uses of `language`.
+fn family(language: &Language) -> String {
+    crate::WorkspaceIndex::occurrence_language(language).identity_segment()
+}
+
 impl FlowEvidence for OccurrenceFlowEvidence<'_> {
     fn claims(
         &mut self,
@@ -446,22 +444,31 @@ impl FlowEvidence for OccurrenceFlowEvidence<'_> {
         direction: TraversalDirection,
     ) -> Result<VisitClaims, SymbolUnavailableReason> {
         let language = visit.symbol.language();
-        let key = String::from(language.clone());
-        self.members(&language)?;
-        let positions = self.languages[&key]
-            .candidates
-            .get(&visit.candidate)
-            .cloned()
-            .unwrap_or_default();
+        let owner = &visit.candidate.owner;
+        let members = self.members(&language)?;
+        members.read_address(owner)?;
+        let members = members.members();
+        let positions = members
+            .owned_by(owner)
+            .iter()
+            .filter(|position| {
+                let identity = members.contributions()[**position].identity();
+                OccurrenceCandidate::from(identity) == visit.candidate
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        let family = family(&language);
         let mut claims = VisitClaims {
-            complete: self.languages[&key].complete,
+            complete: produces_calls(&language)
+                && self
+                    .index
+                    .identity_coverage_complete(&language)
+                    .map_err(|_| SymbolUnavailableReason::ReadFailed)?,
             ..VisitClaims::default()
         };
         for position in positions {
-            let source = self.languages[&key].shared.contributions()[position]
-                .source()
-                .uri
-                .clone();
+            let contribution = &self.members[&family].members().contributions()[position];
+            let source = contribution.source().uri.clone();
             if visit.source.as_ref().is_some_and(|visit| visit != &source) {
                 continue;
             }
@@ -471,10 +478,22 @@ impl FlowEvidence for OccurrenceFlowEvidence<'_> {
             };
             match direction {
                 TraversalDirection::Out => {
-                    self.owned(visit, position, &source, &coordinate, &mut claims)?;
+                    self.owned(
+                        visit,
+                        (&family, position),
+                        &source,
+                        &coordinate,
+                        &mut claims,
+                    )?;
                 }
                 TraversalDirection::In => {
-                    self.entering(visit, &source, &coordinate, &mut claims)?;
+                    self.entering(
+                        visit,
+                        (&family, position),
+                        &source,
+                        &coordinate,
+                        &mut claims,
+                    )?;
                 }
             }
         }
@@ -483,79 +502,71 @@ impl FlowEvidence for OccurrenceFlowEvidence<'_> {
 }
 
 impl OccurrenceFlowEvidence<'_> {
-    /// Places the uses named by owner alone under the units of their targets in `language`,
-    /// once per walk.
-    fn place(&mut self, language: &str) {
-        if !self.placed.insert(language.to_owned()) {
-            return;
-        }
-        let members = &self.languages[language].shared;
-        for unit in &self.unplaced {
-            for row in self.rows.get(unit).map_or(&[][..], Vec::as_slice) {
-                let target = match row {
-                    Row::Static(row) if row.target_source.is_none() => &row.target,
-                    Row::Edge(edge) if edge.target_source().is_none() => edge.target(),
-                    Row::Static(_) | Row::Edge(_) => continue,
-                };
-                for target in members.target_units(target) {
-                    self.callers
-                        .entry(target.clone())
-                        .or_default()
-                        .insert(unit.clone());
-                }
-            }
-        }
-    }
-
     /// Adds the claims the contribution at `position` owns, and the callable scopes recorded
     /// inside it.
     fn owned(
         &mut self,
         visit: &OccurrenceTarget,
-        position: usize,
+        (family, position): (&str, usize),
         source: &SourceAddress,
         coordinate: &Coordinate,
         claims: &mut VisitClaims,
     ) -> Result<(), SymbolUnavailableReason> {
-        let key = String::from(visit.symbol.language());
         claims.complete &= self.index.static_call_evidence_complete_within(coordinate);
-        self.unit_claims(&key, &coordinate.0)?;
-        let unit = &self.units[&(key.clone(), coordinate.0.clone())];
-        claims.complete &= !unit.gaps.contains(&position);
-        for record in &unit.records {
-            let owned = record
-                .owner
-                .as_ref()
-                .is_some_and(|owner| owner.candidate == visit.candidate && &owner.source == source);
-            if owned {
-                claims.records.push(record.clone());
+        // A module can own uses in a file other than the one declaring it.
+        let member = self.members[family].members().contributions()[position].member();
+        let mut units = self.index.units_of_uses(&|directory, units| {
+            units.extend(directory.owned_by(&visit.candidate.owner).cloned());
+            units.extend(directory.supplied_by(member).cloned());
+        });
+        units.insert(coordinate.0.clone());
+        for unit in units {
+            let unit = self.unit_records(family, &unit)?;
+            claims.complete &= !unit.gaps.contains(&position);
+            for record in &unit.records {
+                let owned = record.owner.as_ref().is_some_and(|owner| {
+                    owner.candidate == visit.candidate && &owner.source == source
+                });
+                if owned {
+                    claims.records.push(record.clone());
+                }
+                let scope = record.target.scope.as_ref().filter(|scope| {
+                    record.target.candidate == visit.candidate
+                        && record.target.source.as_ref() == Some(source)
+                        && !claims.scopes.contains(scope)
+                });
+                claims.scopes.extend(scope.cloned());
             }
-            let scope = record.target.scope.as_ref().filter(|scope| {
-                record.target.candidate == visit.candidate
-                    && record.target.source.as_ref() == Some(source)
-                    && !claims.scopes.contains(scope)
-            });
-            claims.scopes.extend(scope.cloned());
         }
         Ok(())
     }
 
-    /// Adds every claim at each occurrence that reaches the contribution at `source`, from the
-    /// units that hold a use reaching its unit or a use named by owner alone, and the callable
-    /// scopes recorded there. A use without a target in one of those units can hide a claim.
+    /// Adds every claim at each occurrence that reaches the contribution at `position`, from
+    /// the files with a use that names it or has a target in its file, and the callable scopes
+    /// recorded there. A use without a target in one of those files can hide a claim.
     fn entering(
         &mut self,
         visit: &OccurrenceTarget,
+        (family, position): (&str, usize),
         source: &SourceAddress,
         coordinate: &Coordinate,
         claims: &mut VisitClaims,
     ) -> Result<(), SymbolUnavailableReason> {
-        let key = String::from(visit.symbol.language());
-        self.place(&key);
-        let units = self.callers.get(&coordinate.0).cloned().unwrap_or_default();
+        let member = self.members[family].members().contributions()[position].member();
+        let mut units = self.index.units_of_uses(&|directory, units| {
+            units.extend(directory.reaching(&coordinate.0).cloned());
+            units.extend(directory.naming(&visit.candidate.owner).cloned());
+            units.extend(directory.naming_contribution(member).cloned());
+        });
+        units.extend(
+            self.claimants
+                .get(&coordinate.0)
+                .into_iter()
+                .flatten()
+                .cloned(),
+        );
         for unit in units {
-            self.unit_claims(&key, &unit)?;
-            let unit = &self.units[&(key.clone(), unit)];
+            let unit = self.unit_records(family, &unit)?;
             claims.complete &= unit.gaps.is_empty();
             let entering = unit
                 .records
@@ -581,3 +592,6 @@ impl OccurrenceFlowEvidence<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

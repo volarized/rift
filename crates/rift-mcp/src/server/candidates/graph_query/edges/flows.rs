@@ -47,22 +47,27 @@ impl<'request> FlowAcquisition<'request> {
                 Some((symbol.fqdn.clone()?, hit.score?))
             })
             .collect::<Vec<_>>();
+        let ends_at = self.deadline.at().into_std();
         let mut claims = ProviderClaims::default();
         let mut acquired = BTreeSet::new();
         let traversal = loop {
             let seeds = seeds.clone();
             let claims_read = claims.clone();
             let reads = std::sync::Arc::clone(&self.resolved.published.reads);
+            let index = reads.workspace_index_handle();
+            let prepare = move || index.prepare_uses();
             let traversal = self
                 .server
                 .lanes
                 .read
-                .run("ranked candidate claims", move || {
+                .run_prepared_while_awaited("ranked candidate claims", prepare, move |_| {
                     let failure = flow_failure;
                     let context = reads.local_context()?;
                     let mut evidence =
                         OccurrenceFlowEvidence::new(reads.workspace_index(), &context)
-                            .and_then(|evidence| evidence.with_claims(&claims_read))
+                            .and_then(|evidence| {
+                                evidence.ending_at(Some(ends_at)).with_claims(&claims_read)
+                            })
                             .map_err(failure)?;
                     let mut selected = Vec::new();
                     for (symbol, score) in seeds {
@@ -76,7 +81,8 @@ impl<'request> FlowAcquisition<'request> {
                     }
                     RankedTraversal::read(selected, &mut evidence).map_err(failure)
                 })
-                .await?;
+                .await
+                .map_err(|error| self.late(error))?;
             let addresses = traversal
                 .inputs()
                 .filter(|address| !acquired.contains(*address))
@@ -119,6 +125,14 @@ impl<'request> FlowAcquisition<'request> {
             })
             .await?;
         Ok(AcquiredFlows { flows })
+    }
+
+    /// The failure of a walk: the time limit of the query once that has passed, else `error`.
+    fn late(&self, error: RiftError) -> RiftError {
+        if self.deadline.is_spent() {
+            return super::super::deadline_failure(self.deadline.budget());
+        }
+        error
     }
 }
 

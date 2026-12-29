@@ -506,7 +506,7 @@ impl RiftMcp {
         deadline: crate::server::RequestDeadline,
     ) -> Result<(ProviderClaims, StandardTargets), super::ToolFailure> {
         let claims = self
-            .flow_provider_claims(resolved, params, deadline.at())
+            .flow_provider_claims(resolved, params, deadline)
             .await
             .map_err(read_failure)?;
         let standard = self
@@ -516,7 +516,8 @@ impl RiftMcp {
                 &claims,
                 deadline.graph_walk_end(resolved.capture_elapsed),
             )
-            .await;
+            .await
+            .map_err(read_failure)?;
         Ok((claims, standard))
     }
 
@@ -1427,8 +1428,22 @@ mod tests {
         configuration: &str,
         body: &str,
     ) -> TestResult<(tempfile::TempDir, RiftMcp)> {
+        edge_server_with_dependency(file, configuration, body, None).await
+    }
+
+    /// The project declares the npm dependency whose uses the test reads.
+    async fn edge_server_with_dependency(
+        file: &str,
+        configuration: &str,
+        body: &str,
+        dependency: Option<&str>,
+    ) -> TestResult<(tempfile::TempDir, RiftMcp)> {
         let directory = tempfile::tempdir()?;
         crate::server::hermetic_workspace(directory.path(), configuration)?;
+        if let Some(name) = dependency {
+            let manifest = json!({"dependencies": { (name): "1.0.0" }});
+            std::fs::write(directory.path().join("package.json"), manifest.to_string())?;
+        }
         std::fs::write(directory.path().join(file), body)?;
         // Replayed setup events must not rebuild a preparation installed by the fixture.
         let server = Box::pin(RiftMcp::assemble_settled(
@@ -3155,6 +3170,38 @@ mod tests {
             })
             .await?;
         assert_eq!(late, in_time);
+        Ok(())
+    }
+
+    /// The outside targets of the uses that were not read stay without a name, so a walk after
+    /// them could answer that no flow leads there.
+    #[tokio::test]
+    async fn a_flow_to_a_package_refuses_when_its_uses_are_not_all_read_in_time() -> TestResult {
+        let body = format!(
+            "import {{ tool }} from 'ext';\nexport function main() {{ {}}}\n",
+            "tool(); ".repeat(1_100)
+        );
+        let (_directory, server) =
+            edge_server_with_dependency("index.ts", "", &body, Some("ext")).await?;
+        let params: FlowsToolParams = serde_json::from_value(json!({
+            "from": "rift://symbol/typescript/index#main",
+            "to": "rift://symbol/typescript/ext#tool"
+        }))?;
+        let resolved = server
+            .published_workspace(
+                crate::server::wire::ErrorPhase::Read,
+                server.request_deadline().await,
+                crate::server::StoreRead::Unread,
+            )
+            .await?;
+        let claims = ProviderClaims::default();
+        let now = tokio::time::Instant::now();
+        let refusal = server
+            .standard_targets_of_flows(&resolved, &params, &claims, now)
+            .await
+            .err()
+            .ok_or("the uses of `main` are not read")?;
+        assert_eq!(refusal.slug(), errors::server::read_flows_bound::SLUG);
         Ok(())
     }
 

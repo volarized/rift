@@ -4538,8 +4538,32 @@ fn prepare_tables(whole: &rift_index::WorkspaceIndex) {
     let _ = whole.static_use_count();
 }
 
-/// Writes one `warn` record counting the files `published` warns about, by kind, or none
-/// when it warns about no file.
+/// Most files past a limit that one warning names.
+const FILES_PAST_LIMIT_MAX: usize = 8;
+
+/// The first files `published` holds no declarations of because of a limit, each with the
+/// limit it is past, or `None` when no file is past one.
+fn files_past_limit(published: &PublishedWorkspace) -> Option<String> {
+    let named = published
+        .reads
+        .workspace_index()
+        .warnings()
+        .iter()
+        .filter(|warning| warning.is_left_out_by_bound())
+        .take(FILES_PAST_LIMIT_MAX)
+        .map(|warning| {
+            let path = warning.path().as_str();
+            warning.syntax_limit_key().map_or_else(
+                || format!("{path}: {}", warning.reason()),
+                |key| format!("{path}: past [providers.syntax] {key}"),
+            )
+        })
+        .collect::<Vec<_>>();
+    (!named.is_empty()).then(|| named.join("; "))
+}
+
+/// Writes one `warn` record counting the files `published` warns about, by kind, and naming
+/// the first ones past a limit, or no record when it warns about no file.
 fn count_warned_files(published: &PublishedWorkspace) {
     let warnings = crate::index_management::sync_warnings(&published.reads);
     if warnings.is_empty() {
@@ -4557,6 +4581,7 @@ fn count_warned_files(published: &PublishedWorkspace) {
         left_out = count(rift_protocol::lock::SyncWarningKind::LeftOut),
         held_unparsed = count(rift_protocol::lock::SyncWarningKind::HeldUnparsed),
         chunked = count(rift_protocol::lock::SyncWarningKind::Chunked),
+        past_limit = files_past_limit(published),
         "files left out of the index, held unparsed, or indexed in chunks; a capture of \
          rift_index=info,rift_mcp=info names each file"
     );
@@ -18426,6 +18451,40 @@ pub(crate) mod tests {
         assert_eq!(warning.level(), "info");
         assert_eq!(warning.component(), "search");
         cancellation.cancel();
+        Ok(())
+    }
+
+    /// The one warning of a serving process names the file whose declarations are missing and
+    /// the limit it is past, and no file that is parsed.
+    #[tokio::test]
+    async fn the_warning_names_a_file_past_a_limit_and_that_limit() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        fs::write(
+            directory.path().join("generated.rs"),
+            "pub fn wide() {}\n".repeat(100),
+        )?;
+        fs::write(
+            directory.path().join("rift.toml"),
+            "[providers.syntax]\nmax_syntax_elements = 100\n",
+        )?;
+        let published = stable_candidate(directory.path(), 0)?;
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+        super::populate_search(&published, true);
+        let records = drain.queued_records();
+        let warnings = records
+            .iter()
+            .filter(|record| record.level() == "warn" && record.component() == "index")
+            .collect::<Vec<_>>();
+        let [warning] = warnings.as_slice() else {
+            return Err(format!("one warning counts the files: {records:?}").into());
+        };
+        let fields: serde_json::Value = serde_json::from_str(warning.fields())?;
+        assert_eq!(fields["held_unparsed"], "1", "{warning:?}");
+        assert_eq!(
+            fields["past_limit"], "generated.rs: past [providers.syntax] max_syntax_elements",
+            "{warning:?}"
+        );
         Ok(())
     }
 

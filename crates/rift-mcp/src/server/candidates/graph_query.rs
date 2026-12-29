@@ -3265,6 +3265,58 @@ mod tests {
         Ok(())
     }
 
+    /// A file without readable text and one with a call no one can name each leave the index
+    /// short. The callers in the other files are known all the same.
+    #[tokio::test]
+    async fn callers_of_a_package_symbol_are_answered_beside_a_broken_file() -> TestResult {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let endpoint = listener.local_addr()?;
+        let service =
+            tokio::spawn(async move { axum::serve(listener, reverse_graph_routes()).await });
+        for (path, text) in [
+            ("unreadable.py", "def held(): pass\n\0"),
+            (
+                "broken.py",
+                "def held():\n    return absent('rift')\n\ndef cut(:\n",
+            ),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let root = directory.path().canonicalize()?;
+            reverse_graph_workspace(&root, endpoint)?;
+            std::fs::write(root.join(path), text)?;
+            let limits = rift_index::WorkspaceIndexLimits::default();
+            let server = RiftMcp::build_settled(&root, limits).await?;
+            let response = server
+                .graph_query(QueryParams {
+                    context: SymbolNamespace::registry_package("pypi", "pypi.org", "greeting")?,
+                    query: format!("SELECT ?caller {{ ?caller :calls <{PACKAGE_GREETING}> }}"),
+                    language: QueryLanguage::Sparql,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|failure| format!("{path}: {failure:?}"))?
+                .0
+                .result;
+            let QueryReadResult::Results(answer) = response else {
+                return Err(format!("{path}: {response:?}").into());
+            };
+            let QueryAnswer::Bindings { bindings, .. } = &answer.answer else {
+                return Err(format!("{path}: {answer:?}").into());
+            };
+            let callers = bindings
+                .iter()
+                .filter_map(|row| match &row["caller"] {
+                    rift_protocol::query::RdfTerm::Iri { value } => Some(value.as_str()),
+                    _ => None,
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            let expected = ["rift://symbol/python/app#hello", PACKAGE_BRIDGE];
+            assert_eq!(callers, expected.into(), "{path}");
+        }
+        service.abort();
+        Ok(())
+    }
+
     fn assert_identified_incoming_callers(response: QueryReadResult) -> TestResult {
         let QueryReadResult::Results(answer) = response else {
             return Err(format!("identified callers remain available: {response:?}").into());

@@ -251,17 +251,15 @@ impl LocalSymbolViewInput {
         self.material.index.file(&path)?.source().get(start..end)
     }
 
-    /// Collects every canonical declaration with a source name for an engine read.
+    /// Collects every canonical declaration with a source name for an engine read, with the
+    /// coverage of the inventory they come from.
     ///
     /// # Errors
-    /// Refuses incomplete source coverage.
-    pub fn semantic_seeds(&self) -> Result<Vec<rift_protocol::read::SymbolAddress>, RiftError> {
+    /// Returns the captured publication failure.
+    pub fn semantic_seeds(
+        &self,
+    ) -> Result<(Vec<rift_protocol::read::SymbolAddress>, InventoryCoverage), RiftError> {
         let index = &self.material.index;
-        if !index.objects_complete() {
-            return errors::server::search_coverage_unavailable()
-                .operation("local semantic inventory")
-                .fail();
-        }
         // A Python file module has no source name token for an engine request.
         // Its declaration remains in the captured symbol inventory.
         let file_module = |facts: &rift_core::PortableSymbolFacts| {
@@ -274,8 +272,20 @@ impl LocalSymbolViewInput {
                 modules.insert(id);
             }
         }
-        let seeds = index.established_identities();
-        Ok(seeds.filter(|id| !modules.contains(id)).cloned().collect())
+        let seeds = index
+            .established_identities()
+            .filter(|id| !modules.contains(id))
+            .cloned()
+            .collect();
+        Ok((seeds, self.inventory_coverage()))
+    }
+
+    fn inventory_coverage(&self) -> InventoryCoverage {
+        if self.material.index.objects_complete() {
+            InventoryCoverage::Complete
+        } else {
+            InventoryCoverage::Partial
+        }
     }
 
     /// Collects every established canonical declaration for a captured inventory read,
@@ -290,11 +300,6 @@ impl LocalSymbolViewInput {
         &self,
     ) -> Result<(Vec<rift_protocol::read::SymbolAddress>, InventoryCoverage), RiftError> {
         let index = &self.material.index;
-        let coverage = if index.objects_complete() {
-            InventoryCoverage::Complete
-        } else {
-            InventoryCoverage::Partial
-        };
         // An object that cannot be read fails the inventory; the others need no assembly.
         for (_, object) in index.objects_matching(|_, _| false) {
             object?;
@@ -303,7 +308,7 @@ impl LocalSymbolViewInput {
             .established_identities()
             .map(|id| SymbolAddress::parse(id.as_str()))
             .collect::<Result<_, _>>()?;
-        Ok((seeds, coverage))
+        Ok((seeds, self.inventory_coverage()))
     }
 
     /// The established symbols that carry one of `names`; `None` when a declaration without

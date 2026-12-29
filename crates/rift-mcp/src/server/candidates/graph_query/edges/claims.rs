@@ -11,7 +11,7 @@ use rift_protocol::read::{EdgeKind, EdgeProvider, TraversalDirection};
 use rift_protocol::symbol_read::SymbolCandidatesParams;
 use rift_protocol::symbol_read::SymbolUnavailableReason;
 
-use super::super::super::super::{ResolvedWorkspace, RiftMcp};
+use super::super::super::super::{RequestDeadline, ResolvedWorkspace, RiftMcp};
 
 /// Kinds a language engine answers from its inventory, apart from calls and references.
 const INVENTORY_KINDS: [EdgeKind; 3] = [EdgeKind::Extends, EdgeKind::Implements, EdgeKind::HasType];
@@ -25,13 +25,15 @@ tokio::task_local! {
 impl RiftMcp {
     /// Acquires engine claims of every input reachable from a flow's start. New engine
     /// targets join the next round; each address is acquired once. Where no engine can be
-    /// asked, there is nothing to walk for.
+    /// asked, there is nothing to walk for. The inputs end with the time of the walk itself,
+    /// which then answers for the bound.
     pub(in crate::server) async fn flow_provider_claims(
         &self,
         resolved: &ResolvedWorkspace,
         request: &rift_protocol::mcp_flows::FlowsToolParams,
-        end: tokio::time::Instant,
+        deadline: RequestDeadline,
     ) -> Result<ProviderClaims, RiftError> {
+        let inputs_end = deadline.walk_end(resolved.capture_elapsed).into_std();
         let mut claims = ProviderClaims::default();
         if resolved.stale.is_some()
             || !self
@@ -49,17 +51,21 @@ impl RiftMcp {
             let request = request.clone();
             let supplied = claims.clone();
             let reads = std::sync::Arc::clone(&resolved.published.reads);
+            let index = reads.workspace_index_handle();
+            let prepare = move || index.prepare_uses();
             let inputs = self
                 .lanes
                 .read
-                .run("flow inputs", move || {
-                    Ok(reads.flow_inputs(&request, &supplied))
+                .run_prepared_while_awaited("flow inputs", prepare, move |_| {
+                    Ok(reads.flow_inputs(&request, &supplied, Some(inputs_end)))
                 })
                 .await?;
             let inputs = match inputs {
                 Ok(inputs) => inputs,
                 Err(
-                    SymbolUnavailableReason::NoResultsFound | SymbolUnavailableReason::Selection,
+                    SymbolUnavailableReason::NoResultsFound
+                    | SymbolUnavailableReason::Selection
+                    | SymbolUnavailableReason::ResultBound,
                 ) => break,
                 Err(reason) => {
                     return Err(reason.read_error(
@@ -85,7 +91,7 @@ impl RiftMcp {
                     resolved,
                     &requests,
                     &[rift_protocol::read::TraversalDirection::Out],
-                    end,
+                    deadline.at(),
                 )
                 .await?;
             let added = !next.rows.is_empty();

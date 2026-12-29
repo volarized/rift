@@ -2,6 +2,7 @@
 //! publication's directories instead of a pass over the workspace.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 use rift_analysis::StaticUse;
 use rift_core::{ContributionReference, DeclarationBinding, ProviderId, SourceUnitId};
@@ -16,7 +17,8 @@ use rift_provider::{CandidateContribution, NormalizedEdge, NormalizedTarget};
 use rift_syntax::ShippedLanguage;
 
 use super::{
-    Coordinate, OccurrenceMembers, PublicationEnd, Use, local_coordinate, look, span_coordinate,
+    Coordinate, OccurrenceMembers, PublicationEnd, USES_PER_LOOK, Use, local_coordinate, look,
+    span_coordinate,
 };
 
 #[cfg(test)]
@@ -39,8 +41,7 @@ type Places = BTreeMap<SourceUnitId, BTreeSet<(u64, u64)>>;
 
 /// The members of one language read so far. A file is read whole and an address with every
 /// declaration of it, so a use whose file, owner and target are read binds as it does
-/// through the members of the whole workspace. A declaration inside a callable is the target of
-/// its own uses.
+/// through the members of the whole workspace.
 pub(super) struct ReachedMembers<'index> {
     index: &'index crate::WorkspaceIndex,
     context: &'index LocalContext,
@@ -48,6 +49,8 @@ pub(super) struct ReachedMembers<'index> {
     name: String,
     /// Whether nobody waits for the read any more.
     cancelled: &'index (dyn Fn() -> bool + Sync),
+    /// When the read stops binding further uses.
+    ends_at: Option<Instant>,
     members: OccurrenceMembers,
     units: BTreeSet<SourceUnitId>,
     addresses: BTreeSet<SymbolAddress>,
@@ -66,6 +69,7 @@ impl<'index> ReachedMembers<'index> {
                 .ok_or(SymbolUnavailableReason::NoResultsFound)?,
             name: language.name.clone(),
             cancelled: &|| false,
+            ends_at: None,
             members: OccurrenceMembers::empty(),
             units: BTreeSet::new(),
             addresses: BTreeSet::new(),
@@ -78,8 +82,50 @@ impl<'index> ReachedMembers<'index> {
         self
     }
 
+    /// The same members, for a read that ends at `ends_at`.
+    pub(super) const fn ending_at(mut self, ends_at: Option<Instant>) -> Self {
+        self.ends_at = ends_at;
+        self
+    }
+
+    /// Ends the read at every [`USES_PER_LOOK`]th use once it is cancelled, or with
+    /// [`SymbolUnavailableReason::ResultBound`] once its time is over. The first uses are
+    /// bound at any time.
+    fn look(&self, position: usize) -> Result<(), PublicationEnd> {
+        look(position, self.cancelled)?;
+        if position > 0 && position.is_multiple_of(USES_PER_LOOK) {
+            within(self.ends_at)?;
+        }
+        Ok(())
+    }
+
     pub(super) const fn members(&self) -> &OccurrenceMembers {
         &self.members
+    }
+
+    /// Reads every declaration of `address`.
+    pub(super) fn read_address(
+        &mut self,
+        address: &SymbolAddress,
+    ) -> Result<(), SymbolUnavailableReason> {
+        if self.addresses.contains(address) {
+            return Ok(());
+        }
+        self.read(Wanted {
+            addresses: BTreeSet::from([address.clone()]),
+            ..Wanted::default()
+        })
+    }
+
+    /// Reads every declaration of the file `unit`.
+    pub(super) fn read_unit(&mut self, unit: &SourceUnitId) -> Result<(), SymbolUnavailableReason> {
+        if self.units.contains(unit) {
+            return Ok(());
+        }
+        self.read(Wanted {
+            units: BTreeSet::from([unit.clone()]),
+            ..Wanted::default()
+        })
     }
 
     /// Reads the wanted declarations that are not read yet.
@@ -87,15 +133,20 @@ impl<'index> ReachedMembers<'index> {
         let Wanted { units, addresses } = wanted;
         self.read_addresses(addresses)?;
         let mut declared = BTreeSet::new();
-        for unit in units {
-            if !self.units.contains(&unit) {
-                declared.extend(self.index.unit_addresses(self.language, &unit));
-                self.units.insert(unit);
-            }
+        let unread = units
+            .into_iter()
+            .filter(|unit| !self.units.contains(unit))
+            .collect::<Vec<_>>();
+        for unit in &unread {
+            declared.extend(self.index.unit_addresses(self.language, unit));
         }
         self.read_addresses(declared)?;
-        self.members.link();
-        self.members.locals.clear();
+        // Only a file read whole is asked which declaration holds a place, and no later read
+        // adds a declaration to it.
+        for unit in unread {
+            self.members.link(&unit);
+            self.units.insert(unit);
+        }
         Ok(())
     }
 
@@ -442,7 +493,7 @@ impl<'index> ReachedUses<'index> {
         let mut positions = Vec::new();
         let mut wanted = Wanted::default();
         for (position, (row, bound)) in self.rows.iter_mut().enumerate() {
-            look(position, members.cancelled)?;
+            members.look(position)?;
             if *bound || !takes(row) {
                 continue;
             }
@@ -486,11 +537,19 @@ impl<'index> ReachedUses<'index> {
         members.read(wanted)?;
         let mut uses = Vec::with_capacity(positions.len());
         for (bound, position) in positions.into_iter().enumerate() {
-            look(bound, members.cancelled)?;
+            members.look(bound)?;
             uses.extend(members.bind(&self.rows[position].0, &self.syntax)?);
         }
         Ok(uses)
     }
+}
+
+/// Refuses to read on once `ends_at` has come.
+pub(super) fn within(ends_at: Option<Instant>) -> Result<(), SymbolUnavailableReason> {
+    if ends_at.is_some_and(|ends_at| Instant::now() >= ends_at) {
+        return Err(SymbolUnavailableReason::ResultBound);
+    }
+    Ok(())
 }
 
 /// The located contribution edges of the file `unit`.
@@ -519,12 +578,12 @@ pub(super) fn claimed_places(claims: &[StoredEdge], context: &LocalContext) -> P
 }
 
 /// Binds the engine and server `claims` through the declarations they name.
-pub(super) fn claimed_uses(
-    claims: &[StoredEdge],
+pub(super) fn claimed_uses<'a>(
+    claims: impl IntoIterator<Item = &'a StoredEdge>,
     members: &mut ReachedMembers<'_>,
 ) -> Result<Vec<Use>, SymbolUnavailableReason> {
     let claims = claims
-        .iter()
+        .into_iter()
         .filter(|row| row.provider != EdgeProvider::Static)
         .collect::<Vec<_>>();
     let mut wanted = Wanted::default();

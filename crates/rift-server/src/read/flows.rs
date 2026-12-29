@@ -24,7 +24,7 @@ use crate::file_lines::FileLines;
 
 #[cfg(test)]
 thread_local! {
-    /// How often this thread grouped the uses of a project for a walk.
+    /// How often this thread built the evidence of a walk.
     pub(super) static EVIDENCE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -33,16 +33,18 @@ impl ReadService {
     /// claims, including claims awaiting resolution. Engine acquisition visits these addresses.
     ///
     /// # Errors
-    /// Returns the typed cause of an endpoint or publication failure.
+    /// Returns the typed cause of an endpoint or publication failure, and
+    /// [`SymbolUnavailableReason::ResultBound`] when `ends_at` comes before the last address.
     pub fn flow_inputs(
         &self,
         request: &FlowsToolParams,
         claims: &ProviderClaims,
+        ends_at: Option<Instant>,
     ) -> Result<BTreeSet<rift_protocol::identity::SymbolAddress>, SymbolUnavailableReason> {
         let context = self
             .local_context()
             .map_err(|_| SymbolUnavailableReason::ReadFailed)?;
-        let mut evidence = flow_evidence(self.index(), &context, claims)?;
+        let mut evidence = flow_evidence(self.index(), &context, claims, ends_at)?;
         flow_reach(&mut evidence, request).map(|(addresses, _)| addresses)
     }
 
@@ -50,14 +52,16 @@ impl ReadService {
     /// walk reads them. Targets outside the project name the standard library or a package.
     ///
     /// Only a flow that ends outside the project passes such a target, so a request whose end
-    /// the project holds reads none and groups no uses.
+    /// the project holds reads none.
     ///
     /// # Errors
-    /// Returns the typed cause of an endpoint or publication failure.
+    /// Returns the typed cause of an endpoint or publication failure, and
+    /// [`SymbolUnavailableReason::ResultBound`] when `ends_at` comes before the last claim.
     pub fn flow_uses(
         &self,
         request: &FlowsToolParams,
         claims: &ProviderClaims,
+        ends_at: Option<Instant>,
     ) -> Result<Vec<StoredOccurrence>, SymbolUnavailableReason> {
         let Some(end) = outside_symbol(&request.to) else {
             return Ok(Vec::new());
@@ -69,7 +73,7 @@ impl ReadService {
         match OccurrenceFlowEvidence::selected_visits(self.index(), &context, &selected) {
             Ok(visits) if !visits.is_empty() => Ok(Vec::new()),
             Ok(_) | Err(SymbolUnavailableReason::NoResultsFound) => {
-                let mut evidence = flow_evidence(self.index(), &context, claims)?;
+                let mut evidence = flow_evidence(self.index(), &context, claims, ends_at)?;
                 flow_reach(&mut evidence, request).map(|(_, uses)| uses)
             }
             Err(reason) => Err(reason),
@@ -113,10 +117,8 @@ impl ReadService {
                 ))
                 .error());
         }
-        let mut evidence = match flow_evidence(self.index(), context, claims)
-            .map(|evidence| evidence.with_retarget(&retarget))
-        {
-            Ok(evidence) => evidence,
+        let mut evidence = match flow_evidence(self.index(), context, claims, ends_at) {
+            Ok(evidence) => evidence.with_retarget(&retarget),
             Err(reason) => return unwalked(request, reason),
         };
         let walked = walk_endpoints(self, &mut evidence, request, ends_at)?;
@@ -155,6 +157,17 @@ impl ReadService {
         })
     }
 
+    /// Logs what ended the walk of `request` before its page was full, and describes it.
+    #[must_use]
+    pub fn flow_bound(request: &FlowsToolParams, ends_at: Option<Instant>) -> RiftError {
+        log_walk_end(request, ends_at);
+        rift_error::errors::server::read_flows_bound()
+            .from(SymbolReadErrorContext::endpoint(&request.from).detail)
+            .page(request.page)
+            .to(SymbolReadErrorContext::endpoint(&request.to).detail)
+            .error()
+    }
+
     /// Describes a refused flow endpoint, with closest names when it does not exist.
     #[must_use]
     pub fn flow_endpoint_error(
@@ -166,15 +179,19 @@ impl ReadService {
     }
 }
 
-/// The evidence of one walk: the captured uses of the whole project and the supplied `claims`.
+/// The evidence of one walk: the captured uses of the project and the supplied `claims`, read
+/// until `ends_at`.
 fn flow_evidence<'index>(
     index: &'index rift_index::WorkspaceIndex,
-    context: &LocalContext,
+    context: &'index LocalContext,
     claims: &ProviderClaims,
+    ends_at: Option<Instant>,
 ) -> Result<OccurrenceFlowEvidence<'index>, SymbolUnavailableReason> {
     #[cfg(test)]
     EVIDENCE_BUILDS.set(EVIDENCE_BUILDS.get() + 1);
-    OccurrenceFlowEvidence::new(index, context)?.with_claims(claims)
+    OccurrenceFlowEvidence::new(index, context)?
+        .ending_at(ends_at)
+        .with_claims(claims)
 }
 
 /// The symbol addresses the start of a flow reaches, and the claims owned on the way.
@@ -236,11 +253,7 @@ fn walk_endpoints(
     };
     let end = FlowEnd {
         candidates: ends.iter().map(|visit| visit.candidate.clone()).collect(),
-        source: request
-            .to
-            .source()
-            .and(ends.first())
-            .and_then(|visit| visit.scope.clone().or_else(|| visit.source.clone())),
+        source: end_source(evidence, request, &ends),
         external,
     };
     let flows_max = usize::try_from(request.max_results).unwrap_or(usize::MAX);
@@ -278,6 +291,27 @@ fn walk_endpoints(
     Ok(walked)
 }
 
+/// The place a flow to `ends` stops at, when `request.to` names a source. An end that its
+/// address alone selects needs none, and is reached as by that address: also at a callable
+/// scope inside it, and by a use that names no place, as of a file module without
+/// declarations.
+fn end_source(
+    evidence: &mut OccurrenceFlowEvidence<'_>,
+    request: &FlowsToolParams,
+    ends: &[OccurrenceTarget],
+) -> Option<rift_protocol::identity::SourceAddress> {
+    request.to.source()?;
+    let end = ends.first()?;
+    if end.scope.is_some() {
+        return end.scope.clone();
+    }
+    let by_address = endpoint_selection(request, end.symbol.clone(), None, None);
+    match evidence.symbol_visits(&by_address).as_deref() {
+        Ok([only]) if only == end => None,
+        _ => end.source.clone(),
+    }
+}
+
 /// The failure of a walk: the bound it reached before the page was full, else the read error
 /// for `reason`.
 fn walk_error(
@@ -291,12 +325,7 @@ fn walk_error(
             &SymbolReadErrorContext::new("flow occurrence claims"),
         );
     }
-    log_walk_end(request, ends_at);
-    rift_error::errors::server::read_flows_bound()
-        .from(SymbolReadErrorContext::endpoint(&request.from).detail)
-        .page(request.page)
-        .to(SymbolReadErrorContext::endpoint(&request.to).detail)
-        .error()
+    ReadService::flow_bound(request, ends_at)
 }
 
 /// Logs what ended a walk before it counted every flow.

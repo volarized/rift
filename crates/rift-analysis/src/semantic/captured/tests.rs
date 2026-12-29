@@ -265,6 +265,46 @@ fn aliases_are_compared_with_the_files_of_their_modules_alone() {
     }
 }
 
+/// A name of an index file asks the modules that export it, not every module the file passes
+/// on. Two modules that export one name give none.
+#[test]
+fn a_reexported_name_asks_the_modules_that_export_it() {
+    const MODULES: usize = 40;
+    let mut files = (0..MODULES)
+        .map(|at| {
+            let twice = if at < 2 {
+                "export const twice = 1;"
+            } else {
+                ""
+            };
+            let source = format!("export const value{at} = 1; {twice}");
+            source_file(&format!("module{at}.ts"), &source)
+        })
+        .collect::<Vec<_>>();
+    let stars = (0..MODULES)
+        .map(|at| format!("export * from './module{at}';\n"))
+        .collect::<Vec<_>>();
+    files.push(source_file("index.ts", &stars.concat()));
+    files.push(source_file("outer.ts", "export * from './index';"));
+    crate::static_resolution::STARS_ASKED.take();
+    let view = static_project(&files.iter().collect::<Vec<_>>(), 1, None);
+    let asked = crate::static_resolution::STARS_ASKED.take();
+    let mut expected = (0..MODULES)
+        .map(|at| format!("value{at}"))
+        .collect::<Vec<_>>();
+    expected.sort();
+    for file in &files[MODULES..] {
+        let aliases = view.captured_sources.files[file.path()].placement.aliases();
+        let mut names = aliases
+            .iter()
+            .map(|alias| alias.name.clone())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, expected, "{}", file.path());
+    }
+    assert!(asked < 10 * MODULES, "{asked} stars for {MODULES} names");
+}
+
 #[test]
 fn rust_namespace_reuses_checked_inputs_across_ecmascript_edits() {
     let fixture_file_key_1 = rift_core::FileKey::released(

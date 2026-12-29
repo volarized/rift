@@ -54,7 +54,7 @@ async fn edge_inventories_keep_identified_pairs_beside_unestablished_captures() 
     }
     let input = published.reads.local_search_view_input()?;
     let (seeds, coverage) = input.inventory_seeds()?;
-    assert_eq!(input.semantic_seeds()?, seeds);
+    assert_eq!(input.semantic_seeds()?, (seeds, coverage));
     assert_eq!(coverage, rift_server::InventoryCoverage::Complete);
     Ok(())
 }
@@ -268,6 +268,36 @@ async fn queries_by_constant_names_answer_as_the_whole_inventory_does() -> TestR
             answers.push(answer);
         }
         assert_eq!(answers[0], answers[1], "{text}");
+    }
+    Ok(())
+}
+
+/// Every call the graph lists has its place, also one of a package or of the standard library.
+#[tokio::test]
+async fn every_call_has_its_place() -> TestResult {
+    let (_directory, scripts) = named_fixture().await?;
+    let directory = tempfile::tempdir()?;
+    crate::server::hermetic_workspace(directory.path(), "[global]\nenabled = false\n")?;
+    std::fs::write(
+        directory.path().join("Cargo.toml"),
+        "[package]\nname='fixture'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+    )?;
+    std::fs::write(
+        directory.path().join("lib.rs"),
+        "pub fn run() { std::mem::drop(near()); }\nfn near() {}\n",
+    )?;
+    let root = directory.path().canonicalize()?;
+    let limits = rift_index::WorkspaceIndexLimits::default();
+    let rust = RiftMcp::build_settled(&root, limits).await?;
+    for (server, outside) in [
+        (&scripts, "rift://symbol/javascript/ext#tool"),
+        (&rust, "rift://symbol/rust/std/mem#drop"),
+    ] {
+        let (calls, _) = answered(server, "SELECT DISTINCT ?f ?t { ?f :calls ?t }").await?;
+        assert!(calls.iter().any(|row| row.contains(outside)), "{calls:?}");
+        let placed = "SELECT DISTINCT ?f ?t { ?r rdf:reifies <<( ?f :calls ?t )>>; :occurrence ?o . \
+                      ?o :unit ?u; :start ?a }";
+        assert_eq!(answered(server, placed).await?.0, calls, "{outside}");
     }
     Ok(())
 }

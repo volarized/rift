@@ -1348,20 +1348,33 @@ impl<'request> AdjacencyWalk<'request> {
             ))
             .await
         };
+        let details = self
+            .selected
+            .is_some_and(|selection| selection.symbol_details);
+        if let Some(calls) = self.known_calls(answer, details).await? {
+            self.admit_local_calls(seed, calls, frontier);
+        }
+        Ok(())
+    }
+
+    /// The calls one read of a symbol established, with their package callees named, or
+    /// `None` when it established none. A read or a name that falls short marks the walk
+    /// incomplete and takes no other call away.
+    async fn known_calls(
+        &mut self,
+        answer: Result<rift_server::GraphCalls, RiftError>,
+        details: bool,
+    ) -> Result<Option<rift_server::GraphCalls>, RiftError> {
         let mut calls = match answer {
             Ok(calls) => calls,
             Err(error) if error.slug() == errors::server::search_coverage_unavailable::SLUG => {
                 self.acquired.incomplete = true;
-                return Ok(());
+                return Ok(None);
             }
             Err(error) => return Err(error),
         };
-
         self.acquired.incomplete |= !calls.complete;
         self.acquired.warnings.append(&mut calls.edge_warnings);
-        let details = self
-            .selected
-            .is_some_and(|selection| selection.symbol_details);
         if let Err(error) = self.name_package_calls(&mut calls, details).await {
             if !super::lacks_coverage(&error) {
                 return Err(error);
@@ -1371,8 +1384,7 @@ impl<'request> AdjacencyWalk<'request> {
             self.acquired.incomplete = true;
             calls.packages.clear();
         }
-        self.admit_local_calls(seed, calls, frontier);
-        Ok(())
+        Ok(Some(calls))
     }
 
     /// Reads one step of `kind` from the captured uses of `seed`.
@@ -1528,6 +1540,8 @@ impl<'request> AdjacencyWalk<'request> {
         Ok(())
     }
 
+    /// Reads the calls out of every symbol of the project once, to find the callers of the
+    /// package symbols this walk asks for.
     async fn acquire_local_reverse(&mut self) -> Result<(), RiftError> {
         if self.local_reverse.is_some() {
             return Ok(());
@@ -1535,7 +1549,7 @@ impl<'request> AdjacencyWalk<'request> {
         self.ensure_local().await?;
         let reads = &self.resolved.published.reads;
         let capture = Arc::clone(reads);
-        let seeds = self
+        let (seeds, coverage) = self
             .server
             .lanes
             .read
@@ -1545,11 +1559,12 @@ impl<'request> AdjacencyWalk<'request> {
                 capture.local_search_view_input()?.semantic_seeds()
             })
             .await?;
+        self.acquired.incomplete |= coverage == rift_server::InventoryCoverage::Partial;
         let deadline = self.deadline.graph_walk_end(self.resolved.capture_elapsed);
         let mut callers = BTreeMap::<SymbolAddress, BTreeSet<SymbolAddress>>::new();
         for seed in seeds {
             let (engines, roots) = self.local.as_ref().ok_or_else(coverage_failure)?;
-            let mut calls = Box::pin(rift_server::graph_calls(
+            let answer = Box::pin(rift_server::graph_calls(
                 reads,
                 engines,
                 roots,
@@ -1557,14 +1572,15 @@ impl<'request> AdjacencyWalk<'request> {
                 TraversalDirection::Out,
                 deadline,
             ))
-            .await?;
-            if !calls.complete {
-                return Err(coverage_failure());
+            .await;
+            let known = self.known_calls(answer, false).await?;
+            // The callers found until then would read as all of them.
+            if tokio::time::Instant::now() >= deadline {
+                return Err(super::deadline_failure(self.deadline.budget()));
             }
-            if !calls.packages.is_empty() {
-                self.name_package_calls(&mut calls, false).await?;
-            }
-
+            let Some(calls) = known else {
+                continue;
+            };
             self.acquired.edge_facts.extend(calls.edges);
             let targets = calls.local.iter().map(|(target, _)| target.clone());
             self.acquired.name_owners(reads, targets)?;
@@ -2107,5 +2123,37 @@ mod domain_tests {
             ..AcquiredAdjacency::default()
         };
         assert!(acquired.remote_revision(&symbol).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_callers_of_a_package_symbol_are_refused_when_time_ends_before_all_are_read()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use std::time::Duration;
+
+        use rift_error::errors::search::query_deadline_exceeded;
+        use rift_protocol::read::{EdgeKind, TraversalDirection};
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        crate::server::hermetic_workspace(&root, "[global]\nenabled=false\n")?;
+        std::fs::write(root.join("main.mjs"), "export function caller() {}\n")?;
+        let limits = rift_index::WorkspaceIndexLimits::default();
+        let server = super::RiftMcp::build_settled(&root, limits).await?;
+        let published = std::sync::Arc::clone(&server.published.read().await.current);
+        let resolved = super::ResolvedWorkspace::current(published, Duration::ZERO);
+        let step = super::AdjacencyStep {
+            kind: EdgeKind::Calls,
+            direction: TraversalDirection::In,
+        };
+        for (budget, refused) in [
+            (Duration::from_secs(30), None),
+            (Duration::ZERO, Some(query_deadline_exceeded::SLUG)),
+        ] {
+            let deadline = super::RequestDeadline::starting(budget);
+            let mut walk = super::AdjacencyWalk::new(&server, &resolved, None, step, deadline);
+            let read = Box::pin(walk.acquire_local_reverse()).await;
+            assert_eq!(read.err().map(|error| error.slug()), refused, "{budget:?}");
+        }
+        Ok(())
     }
 }
