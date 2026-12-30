@@ -565,7 +565,7 @@ mod tests {
     use rift_error::errors;
     use std::fs;
 
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
     /// A wrong trailing checksum changes no read, since none hashes the index file.
     #[test]

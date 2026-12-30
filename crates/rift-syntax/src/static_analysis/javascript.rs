@@ -2732,6 +2732,9 @@ impl Kinds {
             },
             None => StaticBindingKind::Shadow,
         };
+        if takes_a_type(statement) || takes_a_type(syntax_element) {
+            facts.type_imports.push(byte_range(name)?);
+        }
         facts
             .bindings
             .push(binding(name, scope, byte_range(scope)?.start, kind)?);
@@ -2756,6 +2759,9 @@ impl Kinds {
             .transpose()?
             .flatten();
         if let Some(((name, scope), module)) = name.zip(scope).zip(module) {
+            if statement.is_some_and(takes_a_type) {
+                facts.type_imports.push(byte_range(name)?);
+            }
             facts.bindings.push(binding(
                 name,
                 scope,
@@ -3237,6 +3243,18 @@ pub(super) fn settle_class_values(source: &str, facts: &mut StaticFactsParts) {
             binding.kind = StaticBindingKind::Local;
         }
     }
+}
+
+/// Whether `import`, an import statement or one name in its braces, is written with `type`.
+fn takes_a_type(import: Node<'_>) -> bool {
+    let mut cursor = import.walk();
+    import.children(&mut cursor).any(|child| {
+        !child.is_named()
+            && matches!(
+                EcmaScriptNodeKind::parse(child.kind()),
+                Some(EcmaScriptNodeKind::Type | EcmaScriptNodeKind::Typeof)
+            )
+    })
 }
 
 fn text<'a>(syntax_element: Node<'_>, source: &'a str) -> Option<&'a str> {

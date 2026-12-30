@@ -832,6 +832,9 @@ pub struct StaticFactsParts {
     pub typescript_module_imports: Vec<ByteRange>,
     /// Literal specifier interiors of ECMAScript dynamic import expressions.
     pub javascript_dynamic_imports: Vec<ByteRange>,
+    /// Local names of ECMAScript imports that take the type of the name alone:
+    /// `import type { Shape }` and `import { type Shape }`.
+    pub type_imports: Vec<ByteRange>,
     /// The single direct default write in a file with closed `CommonJS` wrapper uses.
     pub commonjs_export: Option<StaticCommonJsExport>,
     /// Whether an unshadowed wrapper assigns an expression directly at the file root.
@@ -1010,6 +1013,7 @@ crate::extract::row_lists! {
         skippable,
         typescript_module_imports,
         javascript_dynamic_imports,
+        type_imports,
         references,
         javascript_documented_types,
         members,
@@ -1161,6 +1165,12 @@ impl StaticFacts {
     #[must_use]
     pub fn javascript_dynamic_imports(&self) -> &[ByteRange] {
         &self.0.javascript_dynamic_imports
+    }
+
+    /// Local names of ECMAScript imports that take the type of the name alone.
+    #[must_use]
+    pub fn type_imports(&self) -> &[ByteRange] {
+        &self.0.type_imports
     }
 
     /// Assignments to `module.exports` or a computed key of `module` that run while the file
@@ -1961,6 +1971,7 @@ impl StaticFacts {
                 .map_or(0, |export| vector_capacity(&export.initialized)),
             vector_capacity(&self.0.typescript_module_imports),
             vector_capacity(&self.0.javascript_dynamic_imports),
+            vector_capacity(&self.0.type_imports),
             self.retained_reference_bytes(),
             vector_capacity(&self.0.members),
             vector_capacity(&self.0.member_aliases),
@@ -2047,6 +2058,7 @@ impl StaticFacts {
                 .map_or(0, |export| export.initialized.len()),
             self.typescript_module_imports().len(),
             self.javascript_dynamic_imports().len(),
+            self.type_imports().len(),
             self.references().len(),
             self.0.javascript_documented_types.len(),
             self.members().len(),
@@ -2408,6 +2420,7 @@ impl StaticFacts {
         };
         if !self.typescript_module_imports().iter().copied().all(valid)
             || !self.javascript_dynamic_imports().iter().copied().all(valid)
+            || !self.type_imports().iter().copied().all(valid)
             || self
                 .commonjs_export()
                 .is_some_and(|export| !export.ranges_valid(valid))
@@ -3543,6 +3556,41 @@ mod javascript_member_tests {
 #[cfg(test)]
 mod javascript_dynamic_import_tests {
     use crate::{SyntaxLimits, SyntaxSource, registry};
+
+    /// `type` before the names of an import holds for each of them, and before one name in the
+    /// braces for that one.
+    #[test]
+    fn an_import_that_takes_a_type_alone_is_told_by_its_local_name() {
+        let source = concat!(
+            "import type First from './first';\n",
+            "import type * as everything from './second';\n",
+            "import type { One, Two as Renamed } from './third';\n",
+            "import { type Three, type Four as Other, value } from './fourth';\n",
+            "import plain, { also } from './fifth';\n",
+            "import * as all from './sixth';\n",
+        );
+        let path = rift_core::ProjectPath::new("main.ts").expect("path");
+        let document = registry::provider_for_extension("ts")
+            .expect("provider")
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text: source,
+                    identity: None,
+                },
+                SyntaxLimits::default(),
+            )
+            .expect("syntax");
+        let facts = document.facts().static_facts().expect("static facts");
+        let names = facts.type_imports().iter().map(|range| {
+            &source[usize::try_from(range.start).expect("start")
+                ..usize::try_from(range.end).expect("end")]
+        });
+        assert_eq!(
+            names.collect::<Vec<_>>(),
+            ["First", "everything", "One", "Renamed", "Three", "Other"]
+        );
+    }
 
     #[test]
     fn javascript_dynamic_imports_capture_literals_across_ecmascript_grammars() {
