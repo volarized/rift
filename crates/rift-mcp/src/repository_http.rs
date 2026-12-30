@@ -8160,6 +8160,16 @@ mod tests {
         // `index.build` span, whose close record names the workspace only through the span.
         // The watcher starts after the initial build, and only a read sees an edit before
         // it runs, so the edit repeats until the watcher reports one.
+        let workspace = other_root.display().to_string();
+        let other_build = |stored: &rift_tracing::StoredLogRecord| {
+            let record = stored.record();
+            if record.message() != "index.build" {
+                return false;
+            }
+            let fields = log_fields(stored);
+            fields["code.function.name"] == "rift_mcp::validation::rebuild_observed"
+                && fields["workspace"] == workspace
+        };
         let built_deadline = tokio::time::Instant::now() + STEP_MAX;
         for edit in 0_u32.. {
             std::fs::write(
@@ -8167,7 +8177,7 @@ mod tests {
                 format!("pub fn routed_{edit}() {{}}\n"),
             )?;
             let records = stored_records(&other.logs)?;
-            if records.iter().any(is_supervised_build) {
+            if records.iter().any(other_build) {
                 break;
             }
             if tokio::time::Instant::now() >= built_deadline {
@@ -8197,11 +8207,15 @@ mod tests {
         let main_records = stored_records(&main.logs)?;
         let other_records = stored_records(&other.logs)?;
         assert!(
-            other_records.iter().any(is_supervised_build),
+            other_records.iter().any(other_build),
             "the build's records reach the store of the workspace they name: {other_records:?}"
         );
         assert!(
-            !main_records.iter().any(is_supervised_build),
+            !main_records.iter().map(log_fields).any(|fields| {
+                fields["workspace"] == workspace
+                    || fields["nearest_span"]["fields"]["workspace"] == workspace
+                    || fields["root_span"]["fields"]["workspace"] == workspace
+            }),
             "no record of the other workspace's build reaches the main worktree's store: \
              {main_records:?}"
         );
@@ -8237,13 +8251,9 @@ mod tests {
             .any(|stored| stored.record().message() == message)
     }
 
-    /// Whether `stored` is a record of the `index.build` span the index supervisor opens.
-    fn is_supervised_build(stored: &rift_tracing::StoredLogRecord) -> bool {
-        stored.record().message() == "index.build"
-            && stored
-                .record()
-                .fields()
-                .contains("rift_mcp::validation::rebuild_observed")
+    /// The fields of a stored event or span.
+    fn log_fields(stored: &rift_tracing::StoredLogRecord) -> serde_json::Value {
+        serde_json::from_str(stored.record().fields()).expect("log fields are JSON")
     }
 
     /// A first request gives up its place when its admission time ends.

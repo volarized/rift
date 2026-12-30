@@ -19089,7 +19089,7 @@ pub(crate) mod tests {
     ///
     /// The release is a rendezvous: it succeeds only while the capture still waits in
     /// it, so a successful release proves the capture was blocking at that moment.
-    fn held_capture() -> (
+    pub(crate) fn held_capture() -> (
         impl super::CaptureWorkspace + Clone + Send + 'static,
         tokio::sync::mpsc::UnboundedReceiver<()>,
         std::sync::mpsc::SyncSender<()>,

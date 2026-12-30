@@ -947,7 +947,7 @@ mod tests {
     use super::*;
     use crate::blocking::{CollectionLane, WorkerLanes};
     use crate::validation::tests::{
-        commit_state_within_bound, compare_with_head, initial_preparation_context,
+        commit_state_within_bound, compare_with_head, held_capture, initial_preparation_context,
         owed_within_bound, published_facts, running_within_bound, stable_candidate,
         with_read_context,
     };
@@ -2714,28 +2714,7 @@ mod tests {
             Ok(repository.resolve("HEAD")?.commit_id())
         };
 
-        // The first build waits until a commit and a save are there, so the next turn finds
-        // both. The build of that turn waits until the commit is read.
-        let moved = Arc::new(std::sync::OnceLock::<(Arc<rift_server::ReadService>, String)>::new());
-        let (begins, mut begun) = mpsc::channel(1);
-        let (reports, mut read_meanwhile) = mpsc::channel(1);
-        let awaited = Arc::clone(&moved);
-        let capture = move |root: &Path, limits, request: &RebuildRequest| {
-            let until = std::time::Instant::now() + COMMIT_READ_MAX;
-            let holds = |held: &dyn Fn() -> bool| {
-                while held() && std::time::Instant::now() < until {
-                    std::thread::sleep(FOLD_PAUSE);
-                }
-            };
-            if let Some((reads, commit)) = awaited.get() {
-                holds(&|| reads.owes_commit(commit));
-                let _ = reports.try_send(!reads.owes_commit(commit));
-            } else {
-                let _ = begins.try_send(());
-                holds(&|| awaited.get().is_none());
-            }
-            build_workspace_candidate(root, limits, request)
-        };
+        let (capture, mut begun, release) = held_capture();
         let watcher = unwatched(&root, &validation)?;
         let supervisor = tokio::spawn(run_index_supervisor_with(
             watcher,
@@ -2750,14 +2729,17 @@ mod tests {
                 if current.preparation.is_none() && current.reads.holds_commit(&first) {
                     return;
                 }
-                tokio::time::sleep(FOLD_PAUSE).await;
+                tokio::task::yield_now().await;
             }
         };
         tokio::time::timeout(COMMIT_READ_MAX, started).await?;
         std::fs::write(root.join("wide.rs"), "pub fn maple() {}\n")?;
         validation.observe_paths([ProjectPath::new("wide.rs")?])?;
-        tokio::time::timeout(COMMIT_READ_MAX, begun.recv()).await?;
+        tokio::time::timeout(COMMIT_READ_MAX, begun.recv())
+            .await?
+            .ok_or("the first build starts")?;
 
+        // Hold the first build until the next turn has both the commit and the save.
         commit_all(&root, "main moves");
         validation.observe_git_control()?;
         std::fs::write(root.join("lib.rs"), "pub fn birch() {}\n")?;
@@ -2766,16 +2748,25 @@ mod tests {
         let _awaited = reads.await_commit();
         let second = head(&root)?;
         assert!(reads.owes_commit(&second));
-        assert!(moved.set((reads, second)).is_ok());
 
-        let read = tokio::time::timeout(COMMIT_READ_MAX * 2, read_meanwhile.recv()).await;
+        // A worker joining the parallel parts of the commit can take the save itself.
+        // Keep the commit behind a comparison until the save occupies its own worker.
+        let comparing = reads.comparing().await;
+        release.send(())?;
+        tokio::time::timeout(COMMIT_READ_MAX, begun.recv())
+            .await?
+            .ok_or("the save starts")?;
+        drop(comparing);
+        let read = tokio::time::timeout(COMMIT_READ_MAX, async {
+            while !reads.holds_commit(&second) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
         validation.cancellation.cancel();
+        release.send(())?;
         supervisor.await?;
-        assert_eq!(
-            read?,
-            Some(true),
-            "the commit is read before the save is built"
-        );
+        read.map_err(|_| "the commit is read before the save is built")?;
         Ok(())
     }
 
@@ -2915,12 +2906,16 @@ mod tests {
             validation: Arc::downgrade(&main.validation),
             found,
         };
-        let work = tokio::spawn(work.run(|gives_way| {
+        // Start the work before the fold can take it while joining its parallel tasks.
+        let (begun, running) = tokio::sync::oneshot::channel();
+        let work = tokio::spawn(work.run(move |gives_way| {
+            let _ = begun.send(());
             while !gives_way() {
                 std::thread::sleep(FOLD_PAUSE);
             }
             Ok(())
         }));
+        tokio::time::timeout(std::time::Duration::from_secs(30), running).await??;
         assert!(!work.is_finished());
         fold(&main).await?;
         rebuilt(&main, build_workspace_candidate).await?;
