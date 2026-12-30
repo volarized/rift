@@ -1514,6 +1514,22 @@ impl<'a> Comparison<'a> {
         }
     }
 
+    fn warnings(&self) -> Result<Vec<rift_protocol::read::ReadWarning>, RiftError> {
+        let folders = self.unreadable.folder_warnings()?;
+        let mut warnings = crate::read::selected_source_warnings(folders.iter());
+        for side in [&self.before, &self.after] {
+            warnings.extend(crate::read::selected_source_warnings(
+                side.index
+                    .index()
+                    .warnings()
+                    .iter()
+                    .filter(|warning| !self.unreadable.names(warning.path().as_str()))
+                    .filter(|warning| side.warns_of_compared(warning)),
+            ));
+        }
+        Ok(warnings)
+    }
+
     /// The declarations that differ, and the re-exported names that do.
     fn changes(
         &self,
@@ -1734,6 +1750,16 @@ pub fn local_change(
     )?);
     let (changes, pagination) = page(changes, params.page, limit);
     Ok(ChangeResult {
+        warnings: compared
+            .warnings()?
+            .into_iter()
+            .filter(|warning| {
+                matches!(
+                    warning,
+                    rift_protocol::read::ReadWarning::SourceChanging { .. }
+                )
+            })
+            .collect(),
         from: None,
         to: None,
         changes,
@@ -1799,25 +1825,13 @@ pub fn search_change(
                 .is_none_or(|matcher| matcher.includes(&root.join(&path.0)))
         })
     });
-    let folders = compared.unreadable.folder_warnings()?;
-    let mut warnings = crate::read::selected_source_warnings(folders.iter());
-    for side in [&compared.before, &compared.after] {
-        warnings.extend(crate::read::selected_source_warnings(
-            side.index
-                .index()
-                .warnings()
-                .iter()
-                .filter(|warning| !compared.unreadable.names(warning.path().as_str()))
-                .filter(|warning| side.warns_of_compared(warning)),
-        ));
-    }
     let (results, pagination) = page(results, params.page, limit);
     Ok(SearchResult {
         view: None,
         revision: None,
         results,
         pagination,
-        warnings,
+        warnings: compared.warnings()?,
     })
 }
 

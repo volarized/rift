@@ -514,7 +514,22 @@ fn capture_path_with(
             },
             true,
         )),
-        captured => captured.map(|captured| (captured, true)),
+        Err(error) => {
+            let Some((_, after)) = rewritten_path(&error) else {
+                return Err(error);
+            };
+            Ok((
+                CapturedPath {
+                    stat: after,
+                    verdict: Verdict::Rewritten,
+                    length: 0,
+                    compared,
+                    boundary: None,
+                },
+                true,
+            ))
+        }
+        Ok(captured) => Ok((captured, true)),
     }
 }
 
@@ -528,6 +543,8 @@ pub(crate) enum Verdict {
     LeftOut,
     /// The file has another identity or bytes, or the publication holds no record there.
     Differs,
+    /// The file changed during the read. No bytes or reusable proof survived.
+    Rewritten,
 }
 
 /// One path's stat and what capturing it found.
@@ -557,7 +574,7 @@ impl CapturedPath {
     pub(crate) const fn indexed_length(&self) -> Option<usize> {
         match self.verdict {
             Verdict::Held | Verdict::Differs => Some(self.length),
-            Verdict::LeftOut => None,
+            Verdict::LeftOut | Verdict::Rewritten => None,
         }
     }
 
@@ -621,40 +638,49 @@ impl CapturedFile {
                 .fail();
         }
         let stat = FileStat::of(&metadata);
-        #[cfg(not(unix))]
-        let held_identity = Handle::from_file(
-            handle
-                .try_clone()
-                .map_err(|error| capture_io_error(path, error))?,
-        )
-        .map_err(|error| capture_io_error(path, error))?;
-        let bytes = read_file_bytes(handle, path, limits)?;
+        let bytes = read_file_bytes(&handle, path, limits)?;
         after_read();
-        #[cfg(not(unix))]
-        {
-            let named_identity =
-                Handle::from_path(path).map_err(|error| capture_io_error(path, error))?;
-            if held_identity != named_identity {
-                return errors::index::workspace_changed_during_capture()
-                    .path(path)
-                    .fail();
-            }
-        }
-        let after_path =
-            fs::symlink_metadata(path).map_err(|error| capture_io_error(path, error))?;
-        if !after_path.is_file() {
+        if let Some(after) = rewritten_during_read(path, &handle, stat)? {
             return errors::index::workspace_changed_during_capture()
                 .path(path)
-                .fail();
-        }
-        if FileStat::of(&after_path) != stat {
-            return errors::index::workspace_changed_during_capture()
-                .path(path)
-                .source(RewrittenWhileRead(path.to_path_buf()))
+                .source(RewrittenWhileRead {
+                    path: path.to_path_buf(),
+                    after,
+                })
                 .fail();
         }
         Ok((bytes, stat))
     }
+}
+
+/// Check the name as well as the open file. On Windows the stat alone
+/// cannot distinguish two files of equal length and modification time.
+pub(crate) fn rewritten_during_read(
+    path: &Path,
+    handle: &fs::File,
+    stat: FileStat,
+) -> Result<Option<FileStat>, RiftError> {
+    let after_path = fs::symlink_metadata(path).map_err(|error| capture_io_error(path, error))?;
+    if !after_path.is_file() {
+        return errors::index::workspace_changed_during_capture()
+            .path(path)
+            .fail();
+    }
+    let after = FileStat::of(&after_path);
+    #[cfg(not(unix))]
+    let replaced = {
+        let identity = handle
+            .try_clone()
+            .and_then(Handle::from_file)
+            .map_err(|error| capture_io_error(path, error))?;
+        identity != Handle::from_path(path).map_err(|error| capture_io_error(path, error))?
+    };
+    #[cfg(unix)]
+    let replaced = {
+        let _ = handle;
+        false // FileStat includes the device and inode.
+    };
+    Ok((replaced || after != stat).then_some(after))
 }
 
 /// The read a test hook waits for.
@@ -744,14 +770,17 @@ pub(crate) const fn after_catalog_read(_path: &Path) {}
 /// `rift.index.workspace_changed_during_capture`. A removed path, a removed parent, and a
 /// path that names anything but a regular file refuse without it.
 #[derive(Debug)]
-pub(crate) struct RewrittenWhileRead(PathBuf);
+struct RewrittenWhileRead {
+    path: PathBuf,
+    after: FileStat,
+}
 
 impl std::fmt::Display for RewrittenWhileRead {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
             "{} was rewritten while it was read",
-            self.0.display()
+            self.path.display()
         )
     }
 }
@@ -760,13 +789,13 @@ impl std::error::Error for RewrittenWhileRead {}
 
 /// The file `error` names as rewritten while it was read, when that is why a capture
 /// refused.
-pub(crate) fn rewritten_path(error: &RiftError) -> Option<&Path> {
+fn rewritten_path(error: &RiftError) -> Option<(&Path, FileStat)> {
     use std::error::Error as _;
 
     error
         .source()
         .and_then(|source| source.downcast_ref::<RewrittenWhileRead>())
-        .map(|rewritten| rewritten.0.as_path())
+        .map(|rewritten| (rewritten.path.as_path(), rewritten.after))
 }
 
 /// Opens a capture path without following a symbolic link or waiting on a pipe that
@@ -984,6 +1013,28 @@ mod tests {
     }
 
     #[test]
+    fn steady_regular_replacements_are_rewrites() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let path = directory.path().join("generated.rs");
+        fs::write(&path, "pub fn a() {}").expect("source");
+        for name in ["b", "c"] {
+            let next = directory.path().join("next");
+            fs::write(&next, format!("pub fn {name}() {{}}")).expect("replacement");
+            let error =
+                super::CapturedFile::read_bytes(&path, WorkspaceIndexLimits::default(), || {
+                    fs::rename(&path, directory.path().join(name))
+                        .expect("move the open regular file");
+                    fs::rename(&next, &path).expect("replace the regular file");
+                })
+                .expect_err("the bytes belonged to the old file");
+            assert_eq!(
+                super::rewritten_path(&error).map(|(path, _)| path),
+                Some(path.as_path())
+            );
+        }
+    }
+
+    #[test]
     fn a_file_rewritten_under_the_read_is_named_as_rewritten() {
         use super::CapturedFile;
 
@@ -1000,7 +1051,13 @@ mod tests {
             error.slug(),
             errors::index::workspace_changed_during_capture::SLUG
         );
-        assert_eq!(super::rewritten_path(&error), Some(path.as_path()));
+        assert_eq!(
+            super::rewritten_path(&error),
+            Some((
+                path.as_path(),
+                rift_core::FileStat::of(&fs::metadata(&path).expect("new stat"))
+            ))
+        );
     }
 
     #[test]

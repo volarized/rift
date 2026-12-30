@@ -173,10 +173,11 @@ impl Render for QueryOutput {
 
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
         match &self.result {
-            QueryReadResult::Results(result) => render_result(out, result, &self.display),
-            QueryReadResult::Unavailable(SearchUnavailable::Unavailable { reason, .. }) => {
-                out.raw_line(0, &super::unavailable::line(*reason))
+            QueryReadResult::Results(result) => {
+                render_result(out, result, &self.display)?;
+                super::moving_sources(out, &result.warnings)
             }
+            QueryReadResult::Unavailable(result) => result.render(out),
         }
     }
 }

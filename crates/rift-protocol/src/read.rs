@@ -837,6 +837,13 @@ pub enum ReadWarning {
     /// project files; package and runtime facts selected by that context are missing
     /// until a later read finds it.
     DependencyContextPending,
+    /// The server left a file out of the index because it kept changing during the read.
+    SourceChanging {
+        /// The file the server left out.
+        unit: SourceAddress,
+        /// Why the file is absent and how to exclude it.
+        detail: String,
+    },
     /// A file answers nothing from its bytes. Either the index left the claimed file out -
     /// its bytes are not valid UTF-8, or, for a file the request names through
     /// `paths.force_include` or a comparison, it crosses a per-file bound - so it answers no

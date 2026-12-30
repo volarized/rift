@@ -2831,6 +2831,424 @@ pub struct CapturedView {
 }
 /// A service-issued key for one immutable view in one serving context.
 pub type CapturedViewId = String;
+/// One warning attached to a read result. The answer stands; the warning carries evidence
+/// of a condition the caller weighs before relying on it.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(default)]
+pub struct ReadWarning {
+    #[default(Some("object_unavailable".to_string()))]
+    pub code: Option<String>,
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    pub unit: Option<String>,
+    /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
+    /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
+    /// numbers arrive here on the same scale. No JSON Schema keyword can tie one field to
+    /// another, so that `end` is never below `start` is asserted by the surface
+    /// validation tests instead.
+    pub range: Option<TextRange>,
+    /// Full original qualified name of the retained object.
+    pub qualified_name: Option<String>,
+    /// Public field whose bound the object crossed.
+    pub field: Option<String>,
+    /// Enforced public field bound.
+    pub bound: Option<u64>,
+    /// Frameworks whose syntax depends on package or component context.
+    #[default(Some("angular".to_string()))]
+    pub framework: Option<String>,
+    /// The missing package version, configuration, or template source.
+    pub detail: Option<String>,
+    /// One bounded warning with repeated conditions counted per source.
+    pub warning: Option<DocumentationWarning>,
+    /// One working tree revision, `<origin>.<serial>`: the origin names the index store in 16
+    /// lowercase hex characters, and the serial moves on each publication that changes a file.
+    pub index_tree_revision: Option<String>,
+    /// One working tree revision, `<origin>.<serial>`: the origin names the index store in 16
+    /// lowercase hex characters, and the serial moves on each publication that changes a file.
+    pub captured_tree_revision: Option<String>,
+    /// The files past `max_chunk` the request's `paths` reach.
+    pub skipped: Option<u64>,
+    /// The files held as text alone.
+    pub files: Option<Vec<String>>,
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
+    pub symbol: Option<String>,
+    /// Providers whose Contribution carries a differing value for at least one
+    /// presentation field, sorted and deduplicated.
+    pub providers: Option<Vec<String>>,
+    /// The requested kinds no lane populates, in the request's own order,
+    /// deduplicated. Absent when every requested kind has a lane.
+    pub kinds: Option<Vec<EdgeKind>>,
+    /// A language name and its optional dialect, joined by `:`. `sql` and `sql:postgresql` are two languages with two symbol spaces.
+    pub language: Option<String>,
+    /// Edges the walk dropped over every depth, one per call the engine named.
+    pub callees: Option<u64>,
+    /// The engines the walk took unconfirmed, by accepted process key, sorted. Inline
+    /// processes use the exact language identity segment.
+    pub processes: Option<Vec<String>>,
+    /// Bounded classes a global API failure can carry in a read warning.
+    pub failure_class: Option<GlobalFailureClass>,
+    /// Stable conditions a global package page can report while returning valid items.
+    pub warning_code: Option<GlobalPageWarningCode>,
+    /// One package as its package manager identifies it.
+    pub package: Option<PackageIdentity>,
+    /// One package the workspace depends on, as its manifests and lockfiles state it.
+    ///
+    /// Entries order by manager, then name, then the selector they state: a declared
+    /// requirement before an exact version.
+    pub entry: Option<PackageContextEntry>,
+    /// Why no global package index answers for the entry, for a reader.
+    pub reason: Option<String>,
+    /// What degraded: a resolver by its manager name, `cargo`, `uv`, `npm`, or `bun`, a
+    /// standard library entry, `stdlib/rust`, `stdlib/node`, `stdlib/python`,
+    /// `stdlib/java`, or `stdlib/kotlin`, or the
+    /// package manager whose held or requested entries left past the entry bound, such
+    /// as `pypi`, or `context` when the whole dependency context read failed and the
+    /// context holds no entry.
+    pub resolver: Option<String>,
+}
+/// Frameworks whose syntax depends on package or component context.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
+pub enum SyntaxFramework {
+    /// Angular templates owned by an imported `Component` decorator.
+    #[serde(rename = "angular")]
+    #[default]
+    Angular,
+}
+impl core::fmt::Display for SyntaxFramework {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Angular => write!(f, "angular"),
+        }
+    }
+}
+impl<'de> serde::Deserialize<'de> for SyntaxFramework {
+    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        match s.to_ascii_lowercase().as_str() {
+            "angular" => Ok(SyntaxFramework::Angular),
+            _ => Err(serde::de::Error::unknown_variant(&s, &["angular"])),
+        }
+    }
+}
+/// One bounded warning with repeated conditions counted per source.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct DocumentationWarning {
+    /// One content owner: a regular source or decoded notebook cell.
+    pub source: DocumentationContentIdentity,
+    /// The collection step reporting incomplete documentation.
+    pub stage: DocumentationStage,
+    /// Why one documentation source is incomplete.
+    pub kind: DocumentationWarningKind,
+    /// Number of items omitted or truncated for this condition.
+    pub count: u64,
+}
+/// The collection step reporting incomplete documentation.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
+pub enum DocumentationStage {
+    /// Source selection and byte validation.
+    #[default]
+    Source,
+    /// Format parsing and block extraction.
+    Extract,
+    /// Authored link and declaration reference resolution.
+    Resolve,
+    /// Mapping metadata to existing ranked documents.
+    Index,
+}
+impl core::fmt::Display for DocumentationStage {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Source => write!(f, "source"),
+            Self::Extract => write!(f, "extract"),
+            Self::Resolve => write!(f, "resolve"),
+            Self::Index => write!(f, "index"),
+        }
+    }
+}
+impl<'de> serde::Deserialize<'de> for DocumentationStage {
+    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        match s.to_ascii_lowercase().as_str() {
+            "source" => Ok(DocumentationStage::Source),
+            "extract" => Ok(DocumentationStage::Extract),
+            "resolve" => Ok(DocumentationStage::Resolve),
+            "index" => Ok(DocumentationStage::Index),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &["source", "extract", "resolve", "index"],
+                    ),
+                )
+            }
+        }
+    }
+}
+/// Why one documentation source is incomplete.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
+pub enum DocumentationWarningKind {
+    /// Source bytes or their format are unavailable.
+    #[default]
+    SourceUnavailable,
+    /// Format and extension do not select a supported parser.
+    UnsupportedFormat,
+    /// Parser refused malformed source.
+    MalformedSource,
+    /// Recognized syntax was excluded from documentation metadata.
+    OmittedRange,
+    /// A configured or format bound stopped output.
+    LimitExceeded,
+}
+impl core::fmt::Display for DocumentationWarningKind {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::SourceUnavailable => write!(f, "source_unavailable"),
+            Self::UnsupportedFormat => write!(f, "unsupported_format"),
+            Self::MalformedSource => write!(f, "malformed_source"),
+            Self::OmittedRange => write!(f, "omitted_range"),
+            Self::LimitExceeded => write!(f, "limit_exceeded"),
+        }
+    }
+}
+impl<'de> serde::Deserialize<'de> for DocumentationWarningKind {
+    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        match s.to_ascii_lowercase().as_str() {
+            "source_unavailable" => Ok(DocumentationWarningKind::SourceUnavailable),
+            "unsupported_format" => Ok(DocumentationWarningKind::UnsupportedFormat),
+            "malformed_source" => Ok(DocumentationWarningKind::MalformedSource),
+            "omitted_range" => Ok(DocumentationWarningKind::OmittedRange),
+            "limit_exceeded" => Ok(DocumentationWarningKind::LimitExceeded),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &[
+                            "source_unavailable",
+                            "unsupported_format",
+                            "malformed_source",
+                            "omitted_range",
+                            "limit_exceeded",
+                        ],
+                    ),
+                )
+            }
+        }
+    }
+}
+/// One working tree revision, `<origin>.<serial>`: the origin names the index store in 16
+/// lowercase hex characters, and the serial moves on each publication that changes a file.
+pub type TreeRevision = String;
+/// Bounded classes a global API failure can carry in a read warning.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
+pub enum GlobalFailureClass {
+    /// The endpoint could not accept a connection.
+    #[default]
+    Connection,
+    /// The operation exceeded its time bound.
+    Timeout,
+    /// Bounded retry attempts ended without a valid response.
+    RetryExhausted,
+    /// The endpoint rejected credentials or access.
+    Authentication,
+    /// Credential configuration prevented a request.
+    CredentialConfiguration,
+    /// The endpoint returned a non-success status.
+    NonSuccessResponse,
+    /// The response did not satisfy its wire fields.
+    InvalidResponse,
+    /// The response exceeded its byte or item bound.
+    ResponseTruncated,
+    /// The response named an unsupported corpus revision.
+    CorpusRevision,
+    /// The response omitted a required field set.
+    RequiredFieldSet,
+}
+impl core::fmt::Display for GlobalFailureClass {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Connection => write!(f, "connection"),
+            Self::Timeout => write!(f, "timeout"),
+            Self::RetryExhausted => write!(f, "retry_exhausted"),
+            Self::Authentication => write!(f, "authentication"),
+            Self::CredentialConfiguration => write!(f, "credential_configuration"),
+            Self::NonSuccessResponse => write!(f, "non_success_response"),
+            Self::InvalidResponse => write!(f, "invalid_response"),
+            Self::ResponseTruncated => write!(f, "response_truncated"),
+            Self::CorpusRevision => write!(f, "corpus_revision"),
+            Self::RequiredFieldSet => write!(f, "required_field_set"),
+        }
+    }
+}
+impl<'de> serde::Deserialize<'de> for GlobalFailureClass {
+    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        match s.to_ascii_lowercase().as_str() {
+            "connection" => Ok(GlobalFailureClass::Connection),
+            "timeout" => Ok(GlobalFailureClass::Timeout),
+            "retry_exhausted" => Ok(GlobalFailureClass::RetryExhausted),
+            "authentication" => Ok(GlobalFailureClass::Authentication),
+            "credential_configuration" => Ok(GlobalFailureClass::CredentialConfiguration),
+            "non_success_response" => Ok(GlobalFailureClass::NonSuccessResponse),
+            "invalid_response" => Ok(GlobalFailureClass::InvalidResponse),
+            "response_truncated" => Ok(GlobalFailureClass::ResponseTruncated),
+            "corpus_revision" => Ok(GlobalFailureClass::CorpusRevision),
+            "required_field_set" => Ok(GlobalFailureClass::RequiredFieldSet),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &[
+                            "connection",
+                            "timeout",
+                            "retry_exhausted",
+                            "authentication",
+                            "credential_configuration",
+                            "non_success_response",
+                            "invalid_response",
+                            "response_truncated",
+                            "corpus_revision",
+                            "required_field_set",
+                        ],
+                    ),
+                )
+            }
+        }
+    }
+}
+/// Stable conditions a global package page can report while returning valid items.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
+pub enum GlobalPageWarningCode {
+    /// The publication changed while pages were assembled.
+    #[default]
+    PublicationChanged,
+    /// A requested feature was unavailable.
+    FeatureUnavailable,
+    /// The service returned a code this client does not know.
+    Unknown,
+}
+impl core::fmt::Display for GlobalPageWarningCode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::PublicationChanged => write!(f, "publication_changed"),
+            Self::FeatureUnavailable => write!(f, "feature_unavailable"),
+            Self::Unknown => write!(f, "unknown"),
+        }
+    }
+}
+impl<'de> serde::Deserialize<'de> for GlobalPageWarningCode {
+    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        match s.to_ascii_lowercase().as_str() {
+            "publication_changed" => Ok(GlobalPageWarningCode::PublicationChanged),
+            "feature_unavailable" => Ok(GlobalPageWarningCode::FeatureUnavailable),
+            "unknown" => Ok(GlobalPageWarningCode::Unknown),
+            _ => Ok(GlobalPageWarningCode::Unknown),
+        }
+    }
+}
+/// One package the workspace depends on, as its manifests and lockfiles state it.
+///
+/// Entries order by manager, then name, then the selector they state: a declared
+/// requirement before an exact version.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct PackageContextEntry {
+    /// Package manager or ecosystem name.
+    pub manager: String,
+    /// Package name in that ecosystem.
+    pub name: String,
+    /// Accepted registry endpoint. Absent for a path, Git repository or direct URL source.
+    pub registry: Option<String>,
+    /// The exact version a lockfile pins. Absent when only a manifest names the package.
+    pub version: Option<String>,
+    /// The version requirement a manifest declares. Absent when a lockfile pins the
+    /// version.
+    pub requirement: Option<String>,
+    /// Whether a global package index can answer for one package, and where the entry's
+    /// source comes from when none can.
+    pub availability: PackageAvailability,
+}
+/// Whether a global package index can answer for one package, and where the entry's
+/// source comes from when none can.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
+pub enum PackageAvailability {
+    /// The entry names a package a public registry serves, crates.io, npm, or the
+    /// Python Package Index, or a standard library: `stdlib/rust`, `stdlib/node`,
+    /// `stdlib/python`, `stdlib/java`, or `stdlib/kotlin`.
+    #[default]
+    Canonical,
+    /// The entry names a path outside the workspace, or an archive at a path, that only
+    /// this machine can read.
+    Path,
+    /// The entry names a git repository.
+    Git,
+    /// The entry names a registry other than the public one its package manager reads.
+    PrivateRegistry,
+    /// The entry names a package fetched from a URL no registry serves, such as a uv
+    /// wheel URL or an npm tarball URL.
+    Url,
+    /// Accepted source evidence does not name the registry serving this entry.
+    RegistryUnresolved,
+}
+impl core::fmt::Display for PackageAvailability {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Canonical => write!(f, "canonical"),
+            Self::Path => write!(f, "path"),
+            Self::Git => write!(f, "git"),
+            Self::PrivateRegistry => write!(f, "private_registry"),
+            Self::Url => write!(f, "url"),
+            Self::RegistryUnresolved => write!(f, "registry_unresolved"),
+        }
+    }
+}
+impl<'de> serde::Deserialize<'de> for PackageAvailability {
+    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        match s.to_ascii_lowercase().as_str() {
+            "canonical" => Ok(PackageAvailability::Canonical),
+            "path" => Ok(PackageAvailability::Path),
+            "git" => Ok(PackageAvailability::Git),
+            "private_registry" => Ok(PackageAvailability::PrivateRegistry),
+            "url" => Ok(PackageAvailability::Url),
+            "registry_unresolved" => Ok(PackageAvailability::RegistryUnresolved),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &[
+                            "canonical",
+                            "path",
+                            "git",
+                            "private_registry",
+                            "url",
+                            "registry_unresolved",
+                        ],
+                    ),
+                )
+            }
+        }
+    }
+}
 /// Reads one file or byte range in its selected state.
 #[serde_with::skip_serializing_none]
 #[derive(

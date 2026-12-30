@@ -1108,6 +1108,7 @@ fn add_read_warnings(
 ) {
     warnings.extend(resolved.stale.iter().cloned());
     warnings.extend(resolved.context_pending.iter().cloned());
+    extend_warnings(warnings, resolved.published.reads.moving_sources());
     let retrieved = retrieved.iter().flat_map(|entry| &entry.result.warnings);
     extend_warnings(warnings, retrieved.cloned());
 }

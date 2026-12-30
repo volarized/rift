@@ -21,11 +21,18 @@ impl ReadDiagnostics {
     ) -> Result<(Value, Vec<Value>), Box<dyn Error>> {
         let mut diagnostics = Self::capture()?;
         let answer = read.await?;
-        // Only the standard library warnings of `edges` are served; they count their targets.
+        // Standard library warnings count their targets. A moving source names the file.
         assert!(
-            answer["warnings"].as_array().is_none_or(|warnings| warnings
-                .iter()
-                .all(|warning| warning.get("targets").is_some())),
+            answer["warnings"]
+                .as_array()
+                .is_none_or(|warnings| warnings.iter().all(|warning| warning
+                    .get("targets")
+                    .is_some()
+                    || (warning["code"] == "source_changing"
+                        && warning["unit"].is_string()
+                        && warning["detail"]
+                            .as_str()
+                            .is_some_and(|detail| detail.contains("source.exclude"))))),
             "{answer:#}"
         );
         assert!(

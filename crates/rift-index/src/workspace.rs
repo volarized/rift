@@ -86,8 +86,7 @@ use crate::capture::{
     CaptureBoundary, CaptureProof, CaptureSelection, CapturedPath, DiscoveryInputs, HeldRecord,
     LastCapture, MovedFolder, RootIdentity, SelectionInputs, Verdict, WalkedFolders,
     after_catalog_read, capture_io_error, capture_path, closed_folder, closed_on_disk,
-    in_closed_folder, open_capture_file, path_was_removed, read_denied, rewritten_path,
-    root_identity,
+    in_closed_folder, open_capture_file, path_was_removed, read_denied, root_identity,
 };
 
 use crate::change_set::{FileKey, FileRecord, PathChange, PathChanges, WorkspaceFileKeys};
@@ -1216,6 +1215,8 @@ pub enum WorkspaceIndexWarning {
     },
     /// File bytes contain a NUL byte.
     BinarySource(ProjectPath),
+    /// The file changed while the server read it.
+    Rewritten(ProjectPath),
     /// This process has no permission to read the file.
     UnreadableSource(ProjectPath),
     /// This process has no permission to list the folder, so no file below it is read.
@@ -1304,7 +1305,8 @@ impl PartialEq for WorkspaceIndexWarning {
                     error: right_error,
                 },
             ) => left_path == right_path && same_error(left_error, right_error),
-            (Self::BinarySource(left), Self::BinarySource(right))
+            (Self::Rewritten(left), Self::Rewritten(right))
+            | (Self::BinarySource(left), Self::BinarySource(right))
             | (Self::UnreadableSource(left), Self::UnreadableSource(right))
             | (Self::UnreadableFolder(left), Self::UnreadableFolder(right)) => left == right,
             _ => false,
@@ -1427,6 +1429,10 @@ impl<File> IndexRead<File> {
 /// its bound and measured value. Answers carry nothing for these files: a file a bound left
 /// out is outside the indexed set, as a file the source policy excludes is.
 fn record_omitted(warning: &WorkspaceIndexWarning) {
+    // Only the publication can say that the file stayed out of the index.
+    if matches!(warning, WorkspaceIndexWarning::Rewritten(_)) {
+        return;
+    }
     let path = warning.path().as_str();
     let reason = warning.reason();
     if warning.holds_text() {
@@ -2014,8 +2020,7 @@ pub struct WorkspaceIndexPreparation {
     lockfile_position: usize,
     /// Live counts, read while the preparation runs.
     progress: Arc<PreparationProgress>,
-    /// Prepared files a capture found rewritten while it read them. Each keeps the bytes
-    /// this preparation read, and later captures of this preparation leave it out.
+    /// Files rewritten during capture. Leave them out until a later rebuild.
     pending: BTreeSet<PathBuf>,
     /// Whether the selection holds the documentation pages ahead of the other files of
     /// their kind, as [`Self::read_pages`] orders it.
@@ -2440,9 +2445,7 @@ impl WorkspaceIndexPreparation {
         );
     }
 
-    /// Project-relative paths of the prepared files a capture found rewritten while it read
-    /// them. Each is a regular file the snapshot holds with the bytes this preparation
-    /// read, so the caller owes it to the next rebuild.
+    /// Files rewritten during capture, for the caller to omit before publication.
     ///
     /// # Errors
     ///
@@ -2475,53 +2478,41 @@ impl WorkspaceIndexPreparation {
             return Ok((TreeCapture::default(), LastCapture::default()));
         };
         let (source_count, text_count, lockfile_count) = self.prepared_of_each_kind();
-        let mut source = paths.source[..source_count]
+        let source = paths.source[..source_count]
             .iter()
             .map(|(path, _)| path)
             .filter(|path| !self.pending.contains(*path))
             .cloned()
             .collect::<Vec<_>>();
-        let mut other = paths.text[..text_count]
+        let other = paths.text[..text_count]
             .iter()
             .chain(&paths.lockfiles[..lockfile_count])
             .filter(|path| !self.pending.contains(*path))
             .cloned()
             .collect::<Vec<_>>();
-        // Each refused attempt takes one file out of the lists, so the loop ends.
-        loop {
-            let captured = capture_path_lists_with_boundary(
-                &self.root,
-                self.limits,
-                &CapturePathLists {
-                    source: &source,
-                    other: &other,
-                    published,
-                    last,
-                    boundary: last.boundary_at(&self.root),
-                    root_identity: root_identity(&self.root),
-                    cancelled,
-                },
-            );
-            let error = match captured {
-                Ok((mut captured, next)) => {
-                    // A held file the lists leave out compares as removed. It is pending,
-                    // so this capture does not answer for it.
-                    for path in self.pending_paths()? {
-                        captured.forget(&path);
-                    }
-                    return Ok((captured, next));
-                }
-                Err(error) => error,
-            };
-            let Some(rewritten) = rewritten_path(&error).map(Path::to_path_buf) else {
-                return Err(error);
-            };
-            source.retain(|path| *path != rewritten);
-            other.retain(|path| *path != rewritten);
-            if !self.pending.insert(rewritten) {
-                return Err(error);
-            }
+        let (mut captured, next) = capture_path_lists_with_boundary(
+            &self.root,
+            self.limits,
+            &CapturePathLists {
+                source: &source,
+                other: &other,
+                published,
+                last,
+                boundary: last.boundary_at(&self.root),
+                root_identity: root_identity(&self.root),
+                cancelled,
+            },
+        )?;
+        self.pending.extend(
+            captured
+                .changes()
+                .rewritten()
+                .map(|path| self.root.join(path.as_str())),
+        );
+        for path in self.pending_paths()? {
+            captured.forget(&path);
         }
+        Ok((captured, next))
     }
 
     /// Verifies the complete preparation's selected paths and retains its discovery inputs.
@@ -3502,6 +3493,7 @@ impl WorkspaceIndexWarning {
             Self::FrameworkContextUnresolved { path, .. }
             | Self::InvalidUtf8Source { path, .. }
             | Self::BinarySource(path)
+            | Self::Rewritten(path)
             | Self::UnreadableSource(path)
             | Self::UnreadableFolder(path)
             | Self::FileTooLarge { path, .. }
@@ -3517,6 +3509,10 @@ impl WorkspaceIndexWarning {
         match self {
             Self::FrameworkContextUnresolved { detail, .. } => detail.clone(),
             Self::InvalidUtf8Source { .. } => "holds bytes that are not valid UTF-8".to_owned(),
+            Self::Rewritten(path) => format!(
+                "The server left {} out of the index because it kept changing. To exclude it, add it to `source.exclude` in `rift.toml`.",
+                path.as_str()
+            ),
             Self::BinarySource(_) => "contains a NUL byte".to_owned(),
             Self::UnreadableSource(_) | Self::UnreadableFolder(_) => {
                 "cannot be read: permission denied".to_owned()
@@ -4707,6 +4703,9 @@ impl WorkspaceIndex {
     ) -> Result<(), RiftError> {
         let mut workspace_bytes =
             Self::indexed_bytes(&contents.files, &contents.text_files, &contents.left_out);
+        for path in changes.rewritten() {
+            contents.leave_out(WorkspaceIndexWarning::Rewritten(path.clone()));
+        }
         let mut folders = WalkedFolders::below(&self.root);
         let paths: Vec<_> = changes
             .indexed()
@@ -6365,6 +6364,13 @@ impl WorkspaceIndex {
                 .ok()
                 .map(|position| FileRecord::LeftOut(self.warnings[position].clone()))
         })
+    }
+
+    fn omitted_while_changing(&self, path: &ProjectPath) -> bool {
+        matches!(
+            self.record(path),
+            Some(FileRecord::LeftOut(WorkspaceIndexWarning::Rewritten(_)))
+        )
     }
 
     /// Whether this index holds at least one file below `directory`, the files it left
@@ -8863,6 +8869,17 @@ impl TreeCapture {
         &self.changes
     }
 
+    /// A publication that already omits a moving file answers for the other paths.
+    pub fn accept_omissions(&mut self, published: &WorkspaceIndex) {
+        self.changes.retain(|path, change| {
+            let omitted = change == PathChange::Rewritten && published.omitted_while_changing(path);
+            if omitted {
+                self.moved.remove(path);
+            }
+            !omitted
+        });
+    }
+
     /// The visible files the capture could not key and the publication holds no record of,
     /// such as one past the file bound. Only a capture of the visible files names them. They
     /// are no changes: the publication may have left the same files out.
@@ -9315,7 +9332,8 @@ fn recorded_capture_path_lists(
                     {
                         None
                     }
-                    (Verdict::LeftOut, None) => None,
+                    (Verdict::Rewritten, _) => Some(PathChange::Rewritten),
+                    (Verdict::LeftOut, None) if !published.omitted_while_changing(&project) => None,
                     (_, Some(_)) => Some(PathChange::Modified),
                     (_, None) => Some(PathChange::Added),
                 };
@@ -9331,23 +9349,40 @@ fn recorded_capture_path_lists(
             source = source_count,
             text = text_count,
         );
-        if held_seen != published.record_count() {
-            let selected = next.selected_projects(root);
-            let removed = published
-                .held_record_paths()
-                .filter(|path| !selected.contains(*path))
-                .cloned()
-                .collect::<Vec<_>>();
-            for path in removed {
-                tree.record(path, PathChange::Removed, None);
-            }
-        }
+        next.record_removals(root, published, held_seen, &mut tree);
         Ok(tree)
     })();
     Ok(RecordedCapture { answer, last: next })
 }
 
 impl LastCapture {
+    /// A file omitted while moving has no held record. Drop its warning too
+    /// when the next capture no longer selects it.
+    fn record_removals(
+        &self,
+        root: &Path,
+        published: &WorkspaceIndex,
+        held_seen: usize,
+        tree: &mut TreeCapture,
+    ) {
+        for warning in published.warnings() {
+            if let WorkspaceIndexWarning::Rewritten(path) = warning
+                && self.project_path(root, &root.join(path.as_str())).is_none()
+            {
+                tree.record(path.clone(), PathChange::Removed, None);
+            }
+        }
+        if held_seen != published.record_count() {
+            let selected = self.selected_projects(root);
+            for path in published
+                .held_record_paths()
+                .filter(|path| !selected.contains(*path))
+            {
+                tree.record(path.clone(), PathChange::Removed, None);
+            }
+        }
+    }
+
     /// The project paths this capture recorded under `root`.
     fn selected_projects(&self, root: &Path) -> HashSet<ProjectPath> {
         self.selection
@@ -9601,7 +9636,9 @@ fn recorded_capture_visible_attempt(
                         .par_iter()
                         .map(|path| {
                             check_cancelled(cancelled)?;
-                            if published.held_record(path).is_some() {
+                            if published.held_record(path).is_some()
+                                || indexed.get(path) == Some(PathChange::Rewritten)
+                            {
                                 return Ok(None);
                             }
                             let absolute = root.join(path.as_str());
@@ -10790,20 +10827,28 @@ fn catalog_file(
             .fail();
     }
     let project_path = project_path_below(root, path)?;
-    let held_record = previous
-        .filter(|index| index.root() == root)
-        .and_then(|index| index.held_record(&project_path));
+    let previous = previous.filter(|index| index.root() == root);
+    let held_record = previous.and_then(|index| index.held_record(&project_path));
     let held = held_record
         .as_ref()
         .and_then(|record| record.read)
         .filter(|record| record.proven)
         .map(|record| record.stat);
-    if let Some(file) = read.take_from_base(&project_path, &handle, &metadata, held) {
+    // A watcher names a path, but only a stable read can restore its bytes.
+    let restoring = held_record.is_none()
+        && previous.is_some_and(|index| index.omitted_while_changing(&project_path));
+    if !restoring && let Some(file) = read.take_from_base(&project_path, &handle, &metadata, held) {
         return Ok(IndexRead::Included(file));
     }
     let taken = read.take_bytes(path, metadata.len())?;
     let bytes = read_file_bytes(&mut handle, path, limits)?;
     after_catalog_read(path);
+    let before = FileStat::of(&metadata);
+    if restoring && crate::capture::rewritten_during_read(path, &handle, before)?.is_some() {
+        return Ok(IndexRead::left_out(WorkspaceIndexWarning::Rewritten(
+            project_path,
+        )));
+    }
     let after = handle
         .metadata()
         .map_err(|error| capture_io_error(path, error))?;
@@ -10837,7 +10882,6 @@ fn catalog_file(
             },
         ));
     }
-    let before = FileStat::of(&metadata);
     // Bytes other than those the publication read under this same stat: neither the
     // stat nor a Git entry it matches names them, as where no status change time shows a
     // same-length rewrite that restored the modification time.
@@ -11319,7 +11363,8 @@ mod tests {
             | WorkspaceIndexWarning::FileTooLarge { path, error }
             | WorkspaceIndexWarning::SyntaxTooLarge { path, error }
             | WorkspaceIndexWarning::Contribution { path, error } => (path, error),
-            WorkspaceIndexWarning::BinarySource(_)
+            WorkspaceIndexWarning::Rewritten(_)
+            | WorkspaceIndexWarning::BinarySource(_)
             | WorkspaceIndexWarning::UnreadableSource(_)
             | WorkspaceIndexWarning::UnreadableFolder(_)
             | WorkspaceIndexWarning::FrameworkContextUnresolved { .. } => return false,
@@ -11752,6 +11797,74 @@ mod tests {
                     .expect("rewrite under the read");
             }),
         );
+    }
+
+    #[test]
+    fn steady_writer_watcher_and_rescan_restore_only_a_stable_read() {
+        check_restoration(false);
+    }
+
+    #[test]
+    fn steady_writer_watcher_and_rescan_reject_regular_replacements() {
+        check_restoration(true);
+    }
+
+    fn check_restoration(replace: bool) {
+        for whole in [false, true] {
+            let (directory, mut preparation, total) = moving_file_fixture();
+            let index = preparation.advance_to(total, &|| false).expect("prepared");
+            let path = ProjectPath::new("moving.rs").expect("path");
+            let mut omitted = crate::PathChanges::default();
+            omitted.omit_rewritten(path.clone());
+            let index = index
+                .rebuilt_cancellable(&omitted, &|| false)
+                .expect("omitted");
+            let mut changed = crate::PathChanges::default();
+            changed.record(path.clone(), crate::PathChange::Added);
+            let read = |index: &super::WorkspaceIndex| {
+                if whole {
+                    index.rescanned(&SourceVisibility::default())
+                } else {
+                    index.rebuilt_cancellable(&changed, &|| false)
+                }
+                .expect("watcher rebuild")
+            };
+            let moving = directory.path().join("moving.rs");
+            let mut current = index;
+            for round in 0..2 {
+                let target = moving.clone();
+                crate::on_catalog_read(
+                    &moving,
+                    Box::new(move || {
+                        let bytes = format!("pub fn saved_{round}() {{}}\n");
+                        if replace {
+                            let next = target.with_extension("tmp");
+                            fs::write(&next, bytes).expect("replacement");
+                            fs::rename(&target, target.with_extension(format!("old{round}")))
+                                .expect("move regular file");
+                            fs::rename(next, target).expect("replace regular file");
+                        } else {
+                            fs::write(target, bytes).expect("edit");
+                        }
+                    }),
+                );
+                current = read(&current);
+                assert!(
+                    matches!(
+                        current.record(&path),
+                        Some(crate::FileRecord::LeftOut(
+                            super::WorkspaceIndexWarning::Rewritten(_)
+                        ))
+                    ),
+                    "whole={whole}, replace={replace}, round={round}"
+                );
+            }
+            let recovered = read(&current);
+            assert_eq!(
+                recovered.file(&path).expect("stable source").source(),
+                "pub fn saved_1() {}\n"
+            );
+        }
     }
 
     #[test]
