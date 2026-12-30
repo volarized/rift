@@ -14,7 +14,7 @@ from collections.abc import Callable, Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from itertools import batched
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 
 from rift_dev.corpus_assertions import (
     CONTEXT_DEGRADED,
@@ -31,11 +31,10 @@ from rift_dev.corpus_assertions import (
     churn_answer,
     database_bytes,
     declaration_pool,
-    exact_degradation,
     language_counts,
     last_line_pattern,
-    lexical_breach,
     lexical_content,
+    lexical_unit_count,
     logged_read_warnings,
     map_paths,
     no_failed_builds,
@@ -58,7 +57,6 @@ from rift_dev.log_records import (
     DATABASE_CLOSE,
     STAGE_ENDED,
     Line,
-    closes_span,
     instant,
     stop_measurements,
 )
@@ -93,6 +91,7 @@ from rift_dev.rift_test_client import (
     utc_now,
 )
 from rift_dev.trace import (
+    PID_KEY,
     TEST_CASE_KEY,
     Collector,
     resource_attribute,
@@ -159,7 +158,7 @@ STARTUP_PUBLICATION = "the startup index publication"
 CONFIGURATION = (
     f'[server.timeouts]\nindex = "{int(READINESS_SECONDS)}s"\n'
     "[logs]\n"
-    'capture = "rift=info,rift_mcp=debug,rift_server=debug,rift_index=info"\n'
+    f'capture = "{LOG_FILTER}"\n'
 )
 SAMPLE_LANGUAGES = {
     "bun": ("rust", "typescript", "typescript:tsx"),
@@ -446,7 +445,9 @@ class Corpus:
             self.report.parent / f"{self.report.stem}.server-{self.sequence}.log",
             startup_seconds=180.0,
             env={
-                "RUST_LOG": LOG_FILTER,
+                # Keep the synchronous rebuild and history starts visible on bounded
+                # stderr. The log store and telemetry keep the full capture above.
+                "RUST_LOG": "warn,rift_mcp::validation=debug,rift_mcp::history=debug",
                 "NO_COLOR": "1",
                 "OTEL_RESOURCE_ATTRIBUTES": resource_attribute(
                     TEST_CASE_KEY, self.test_case_name()
@@ -661,7 +662,7 @@ class Corpus:
                     "server": index,
                     "root": str(server.root),
                     "stderr": str(server.log_path),
-                    "stderr_cut": server.output_cut,
+                    "stderr_cut": server.output_cut(server.read_log()),
                     "proxy_stderr": [str(path) for path in server.proxy_logs],
                     "records": str(server.records_path),
                     "window": str(server.window_path),
@@ -692,7 +693,7 @@ class Corpus:
         if self.pin.name == "nextjs":
             await self.source_bound()
         if self.pin.name == "bun":
-            await self.lexical_bound()
+            await self.lexical_restart()
 
     def configure(self, extra: str = "", root: Path | None = None) -> None:
         """Apply corpus server bounds while preserving source, lexical, and dependency defaults."""
@@ -906,18 +907,14 @@ class Corpus:
                 )
                 self.record("publication", symbols=len(candidates))
                 workspace_map = await client.resource("rift://map")
-                found = await observed(
-                    server,
-                    "dependency",
-                    lambda rows: any(closes_span(row, CONTEXT_SPAN) for row in rows),
-                )
-                self.dependencies(found)
+                await self.dependencies(server)
                 if self.pin.name == "fastapi":
                     packages = objects(workspace_map, "packages")
                     require(
                         any(package.get("manager") == "pypi" for package in packages),
                         "uv.lock produced no pypi packages",
                     )
+                    await self.class_history(client, server, depth=50)
                 await self.symbols(client, candidates)
                 await self.oversized(client, server)
                 await self.unparsed(client, server)
@@ -929,39 +926,64 @@ class Corpus:
                 "stop", state="idle", process_gone=server.process.poll() is not None
             )
 
-    def dependencies(self, found: list[Line]) -> None:
-        """Pin the resolver's visible manifest count separately from raw tree blobs."""
-        count = self.visible_manifests()
-        expected = (
-            None
-            if count <= 256
-            else f"{count - 256} of {count} package.json manifests were not read: at most 256 are read per workspace"
-        )
-        exact_degradation(found, expected)
-        passes = [row for row in found if closes_span(row, CONTEXT_SPAN)]
+    async def dependencies(self, server: Server) -> None:
+        """Check the resolver's input count against the independently visible paths."""
+        collector = self.telemetry
+        if collector is None:
+            raise AssertionError("dependency checks require the case collector")
+        # Export and local persistence have independent queues. A burst of
+        # diagnostics can fill the local queue before the span closes.
+        process = (PID_KEY, str(server.process.pid))
+        async with asyncio.timeout(OBSERVATION_SECONDS):
+            while True:
+                await asyncio.to_thread(collector.settle)
+                found = [
+                    entry
+                    for entry in collector.logs.between(None, None)
+                    if process in entry.resource
+                    and ("component", "dependency") in entry.attributes
+                ]
+                passes = [
+                    dict(entry.attributes)
+                    for entry in found
+                    if entry.body == CONTEXT_SPAN
+                    and ("operation", CONTEXT_SPAN) in entry.attributes
+                    and ("span", "closed") in entry.attributes
+                ]
+                if passes:
+                    break
+                await asyncio.sleep(POLL_SECONDS)
         require(
             len(passes) == 1, f"startup read the dependency context {len(passes)} times"
         )
+        fields = passes[0]
         require(
-            {"entries", "degraded"}.issubset(passes[0].fields("close")),
+            {"entries", "degraded"}.issubset(fields),
             "the dependency context lost named fields",
         )
+        count = self.visible_manifests()
+        observed_count = fields.get("package_manifests")
+        require(
+            observed_count == str(count),
+            f"resolver read {observed_count} of {count} visible package.json manifests",
+        )
+        degraded = [
+            dict(entry.attributes) for entry in found if entry.body == CONTEXT_DEGRADED
+        ]
+        for row in degraded:
+            string_value(row.get("resolver"), "dependency resolver")
+            string_value(row.get("reason"), "dependency reason")
         if self.pin.name == "fastapi":
-            degraded = [
-                row.fields(CONTEXT_DEGRADED).get("reason")
-                for row in found
-                if row.is_message(CONTEXT_DEGRADED)
-            ]
             require(
-                degraded == [],
+                not degraded and fields["degraded"] == "false",
                 f"the fastapi context reads manifests and lockfiles alone: {degraded}",
             )
         self.record(
             "manifests",
             raw=self.pin.measurement.package_json,
             visible=count,
-            degradation=expected,
-            resolvers=[] if expected is None else ["bun", "npm"],
+            read=int(fields["package_manifests"]),
+            resolvers=sorted({row["resolver"] for row in degraded}),
         )
 
     def visible_manifests(self) -> int:
@@ -1171,19 +1193,14 @@ class Corpus:
             )
             content = path.read_bytes()
             require(0 <= start < end <= len(content), "symbol range exceeds source")
-            if identity is not None:
-                await self.require_symbol_item(
-                    client, identity, unit, start, end, content, path
-                )
-                require(path.read_bytes() == content, f"read changed {path}")
-                return 0
-            # A declaration without a canonical identity has no graph symbol to read, and
-            # graph coverage can exclude its file. The retrieval read that sampled it
-            # carries its source.
             require(
                 literal(hit, "source").encode() == content[start:end],
                 f"search source disagrees with captured bytes at {path}:{start}-{end}",
             )
+            if identity is not None:
+                await self.require_symbol_item(
+                    client, identity, unit, start, end, content, path
+                )
             require(path.read_bytes() == content, f"read changed {path}")
             return 0
 
@@ -1239,17 +1256,37 @@ class Corpus:
     ) -> None:
         """Require the source address, resource bytes and every syntax page for the sampled source."""
         address = symbol_address(identity)
-        uri = (
-            "rift://source?namespace=local&path="
-            + quote(unit, safe="/._-!$&'()*+,;=:@")
-            + f"#{start}-{end}"
+        # Search includes decorators in the excerpt. The address of the
+        # declaration can start later, but must end at the same byte.
+        candidates: set[tuple[int, str]] = set()
+        page = 1
+        while True:
+            listed = await client.call(
+                "symbols", {"symbol": address, "include": [], "page": page}
+            )
+            for candidate in symbol_sources(listed, address):
+                file, first, last = source_range(candidate)
+                if file == unit and start <= first and last == end:
+                    candidates.add(
+                        (first, string_value(candidate.get("source"), "source address"))
+                    )
+            if page >= number(only_symbol(listed).get("pages"), "source pages"):
+                break
+            page += 1
+        require(
+            len(candidates) == 1, f"expected one declaration at {path}:{start}-{end}"
         )
+        declaration_start, uri = candidates.pop()
         exact = await client.call("symbols", {"symbol": address, "source": uri})
         warnings(exact)
         sources = symbol_sources(exact, address)
         require(bool(sources), "symbols omitted sampled declaration")
         require(
-            all(source_range(source) == (unit, start, end) for source in sources),
+            all(
+                source.get("source") == uri
+                and source_range(source) == (unit, declaration_start, end)
+                for source in sources
+            ),
             "symbols changed sampled range",
         )
         for source in sources:
@@ -1257,10 +1294,12 @@ class Corpus:
                 string_value(source.get("source"), "source address")
             )
             require(
-                data == content[start:end],
-                f"symbol resource disagrees with captured bytes at {path}:{start}-{end}",
+                data == content[declaration_start:end],
+                f"symbol resource disagrees with captured bytes at {path}:{declaration_start}-{end}",
             )
         arguments: JsonObject = {
+            # A single declaration can have hundreds of syntax elements.
+            "max_results": 100,
             "query": f"SELECT ?index ?unit ?start ?end ?source {{ ?element a :SyntaxElement; "
             f":of <{identity}>; :index ?index; :source ?source; "
             ":range [ :unit ?unit; :start ?start; :end ?end ] } ORDER BY ?unit ?start ?index",
@@ -1316,7 +1355,7 @@ class Corpus:
         )
         with self.server(link) as server:
             async with server.connect() as client:
-                await await_startup_publication(server)
+                await await_startup_publication(server, client)
                 if link is not None:
                     await self.require_linked_reads(client)
                 path.write_bytes(PROBE_SOURCE.encode())
@@ -1420,6 +1459,9 @@ class Corpus:
             f"search indexed symlink {path}: {answer}",
         )
         require(path not in workspace, "workspace map lists a symlink")
+        # A logical module need not spell its file path. Check the physical
+        # path in the published index as well.
+        require(lexical_unit_count(self.root, path) == 0, f"indexed symlink {path}")
 
     async def churn_case(self) -> None:
         """Run sustained reads and edits in their own required bounded case."""
@@ -1648,7 +1690,7 @@ class Corpus:
     async def symlink_root(self) -> None:
         with self.server(self.linked_root()) as server:
             async with server.connect() as client:
-                await await_startup_publication(server)
+                await await_startup_publication(server, client)
                 await self.require_linked_reads(client)
                 no_failed_builds(await logged(server, "index"))
             self.stop(server)
@@ -1656,86 +1698,101 @@ class Corpus:
     async def shallow(self, root: Path) -> None:
         self.pin.checkout(root, depth=1)
         self.configure(root=root)
-        application = "fastapi/applications.py"
         with self.server(root) as server:
             async with server.connect() as client:
-                found = await settled_local(
-                    client,
-                    "search",
-                    corpus_request(
-                        {
-                            "query": "FastAPI",
-                            "target": "symbol",
-                            "paths": {"include": [application]},
-                            "max_results": 1000,
-                        }
-                    ),
-                )
-                selected = []
-                for hit in bindings(found):
-                    if (
-                        literal(hit, "name") == "FastAPI"
-                        and literal(hit, "kind") == "class"
-                    ):
-                        identity = iri(hit, "symbol")
-                        require(
-                            identity.startswith("rift://symbol/python/"),
-                            "shallow class lost its canonical Python identity",
-                        )
-                        require(
-                            literal(hit, "path") == application,
-                            "shallow class lost its original Python source path",
-                        )
-                        selected.append(hit)
-                require(
-                    len(selected) == 1,
-                    "shallow checkout must have one canonical FastAPI class",
-                )
-                hit = selected[0]
-                identity = iri(hit, "symbol")
-                answer = only_symbol(
-                    await settled_local(
-                        client,
-                        "symbols",
-                        {
-                            "symbol": identity,
-                            "include": ["history"],
-                            "exclude": ["documentation", "source"],
-                        },
-                    )
-                )
-                require(
-                    object_value(answer.get("symbol"), "shallow symbol").get("fqdn")
-                    == identity,
-                    "shallow class changed its identity",
-                )
-                evidence = {
-                    "name": literal(hit, "name"),
-                    "fqdn": identity,
-                    "path": literal(hit, "path"),
-                    "history": answer.get("history"),
-                    "revision": answer.get("revision"),
-                    "root": str(root),
-                }
-                history = object_value(
-                    answer.get("history"),
-                    "symbol history " + json.dumps(evidence, sort_keys=True)[:4096],
-                )
-                require(
-                    isinstance(history.get("edges"), list),
-                    "shallow history must retain its captured timeline",
-                )
-                await observed(
-                    server,
-                    "history",
-                    lambda rows: any(
-                        row.operation == "history.read" and row.level == "WARN"
-                        for row in rows
-                    ),
-                )
+                await self.class_history(client, server, depth=1)
                 no_failed_builds(await logged(server, "index"))
             self.stop(server)
         self.record("shallow_history", depth=1)
+
+    async def class_history(
+        self, client: Client, server: Server, *, depth: int
+    ) -> None:
+        """Check every history predicate and the project's own boundary warning."""
+        application = "fastapi/applications.py"
+        found = await settled_local(
+            client,
+            "search",
+            corpus_request(
+                {
+                    "query": "FastAPI",
+                    "target": "symbol",
+                    "paths": {"include": [application]},
+                    "max_results": 1000,
+                }
+            ),
+        )
+        selected = []
+        for hit in bindings(found):
+            if literal(hit, "name") == "FastAPI" and literal(hit, "kind") == "class":
+                identity = iri(hit, "symbol")
+                require(
+                    identity.startswith("rift://symbol/python/"),
+                    "class lost its canonical Python identity",
+                )
+                require(
+                    literal(hit, "path") == application,
+                    "class lost its original Python source path",
+                )
+                selected.append(hit)
+        require(
+            len(selected) == 1,
+            "checkout must have one canonical FastAPI class",
+        )
+        hit = selected[0]
+        identity = iri(hit, "symbol")
+        require(
+            identity == "rift://symbol/python/fastapi/applications#FastAPI",
+            "class changed its identity",
+        )
+        change = "5429fed84e84e32672c25a953eca3429b841ce90"
+        commits = (
+            git(server.root, "rev-list", "--first-parent", "HEAD")
+            .output_bytes()
+            .decode()
+            .splitlines()
+        )
+        require(len(commits) == depth, f"expected {depth} commits, saw {len(commits)}")
+        for predicate in ("introducedIn", "changedIn", "removedIn"):
+            expected = [change] if depth == 50 and predicate == "changedIn" else []
+            answer = await settled_local(
+                client,
+                "search",
+                {
+                    "query": f"SELECT ?revision {{ <{identity}> :{predicate} ?revision . ?revision a :Revision }}"
+                },
+            )
+            revisions = [literal(row, "revision") for row in bindings(answer)]
+            require(
+                revisions == expected
+                and answer.get("total") == len(expected)
+                and all(commit in commits for commit in revisions),
+                f"{predicate} at depth {depth}: expected {expected}, received {answer}",
+            )
+        # Both pinned copies end at a Git shallow boundary, even the one
+        # with enough commits to show the change.
+        boundary = (
+            git(server.root, "rev-parse", "--is-shallow-repository")
+            .output_bytes()
+            .strip()
+        )
+        require(boundary == b"true", "expected a shallow checkout")
+        await observed(
+            server,
+            "history",
+            lambda rows: any(
+                row.operation == "history.read"
+                and row.level == "WARN"
+                and row.is_message("selected history evidence ended the timeline")
+                for row in rows
+            ),
+        )
+        self.record(
+            "class_history",
+            depth=depth,
+            border=commits[-1],
+            changes=[change] if depth == 50 else [],
+        )
 
     async def source_bound(self) -> None:
         # https://github.com/volarized/rift/issues/495
@@ -1806,47 +1863,39 @@ class Corpus:
             server.close()
             self.configure()
 
-    async def lexical_bound(self) -> None:
-        self.configure("[search.lexical]\nunits_max = 20000\n")
+    async def lexical_restart(self) -> None:
+        """A large lexical index survives restart and answers from the published tree."""
+        before = lexical_unit_count(self.root)
+        require(before > 20_000, f"expected over 20000 lexical units, found {before}")
         with self.server() as server:
             async with server.connect() as client:
-                await await_startup_publication(server)
-                failure_records = await observed(
-                    server,
+                await await_startup_publication(server, client)
+                await await_lexical_settled(server)
+                answer = await client.call(
                     "search",
-                    lambda rows: any(
-                        row.operation == "search.commit"
-                        and row.label("outcome") == "error"
-                        for row in rows
-                    ),
+                    {
+                        "query": "SELECT (COUNT(*) AS ?matches) (COUNT(DISTINCT ?index) AS ?ranks) "
+                        "(MIN(?index) AS ?first) (MAX(?index) AS ?last) "
+                        '{ SERVICE :search { ?hit :query "test" . ?hit :index ?index } }'
+                    },
                 )
-                count = lexical_breach(failure_records, 20000)
-                try:
-                    await client.call(
-                        "search", corpus_request({"query": "test", "max_results": 1})
-                    )
-                except ToolFailure as failure:
-                    require(
-                        failure.code == "temporarily_unavailable",
-                        f"lexical bound failure: {failure}",
-                    )
-                    require(
-                        failure.retry == "same_request",
-                        f"lexical bound retry: {failure}",
-                    )
-                else:
-                    raise AssertionError(
-                        "a rejected lexical commit must fail at the readiness deadline"
-                    )
-
+                (row,) = bindings(answer)
+                matches = int(literal(row, "matches"))
+                require(
+                    matches > 20_000
+                    and int(literal(row, "ranks")) == matches
+                    and int(literal(row, "first")) == 0
+                    and int(literal(row, "last")) == matches - 1,
+                    f"expected over 20000 consecutive lexical matches: {row}",
+                )
+                after = lexical_unit_count(self.root)
+                require(
+                    after == before,
+                    f"restart changed lexical units from {before} to {after}",
+                )
+                no_failed_builds(await logged(server, "index"))
             self.stop(server)
-        self.configure()
-        self.record(
-            "lexical_bound",
-            failure="temporarily_unavailable",
-            observed=count,
-            maximum=20000,
-        )
+        self.record("lexical_restart", before=before, after=after, matches=matches)
 
     async def stop_states(self) -> None:
         with self.server() as server:
@@ -1864,7 +1913,9 @@ class Corpus:
     async def stop_during_rebuild(self) -> None:
         """Observe filesystem rebuild output without a proxy that restarts a stopped server."""
         with self.server() as server:
-            await await_startup_publication(server)
+            # Close the proxy before the edit so it cannot restart the stopped server.
+            async with server.connect() as client:
+                await await_startup_publication(server, client)
             offset = len(server.read_log())
             (self.root / PROBE_PATH).write_text(PROBE_SOURCE)
             output = await observed_output(server, offset, "index capture started")
@@ -1947,18 +1998,23 @@ async def settled_local(client: Client, name: str, request: JsonObject) -> JsonO
     )
 
 
-async def await_startup_publication(server: Server) -> None:
-    """Wait for startup publication before asking the server to retain a view."""
+async def await_startup_publication(
+    server: Server, restart_client: Client | None = None
+) -> None:
+    """A stored workspace starts indexing on its first read."""
     async with gate_deadline(STARTUP_PUBLICATION, LOCAL_PREPARATION_SECONDS):
+        if restart_client is not None:
+            await settled_local(restart_client, "search", {"query": "ASK {}"})
         while True:
             server.check_running()
             output = server.read_log()
             if startup_published(output):
                 return
-            if server.output_cut:
+            if server.output_cut(output):
                 published = await logged(server, "index")
                 if any(
                     row.operation == "index.publish"
+                    and row.is_message("index snapshot published")
                     and row.label("trigger") == "startup"
                     for row in published
                 ):
@@ -1971,10 +2027,13 @@ async def await_lexical_settled(server: Server) -> None:
     async with gate_deadline("lexical settle", LOCAL_PREPARATION_SECONDS):
         while True:
             server.check_running()
-            if "lexical commit settled" in server.read_log():
+            output = server.read_log()
+            if "lexical commit settled" in output:
                 return
-            if server.output_cut and any(
-                row.operation == "search.commit" and row.label("outcome") == "ok"
+            if server.output_cut(output) and any(
+                row.operation == "search.commit"
+                and row.is_message("lexical commit settled")
+                and row.label("outcome") == "ok"
                 for row in await logged(server, "search")
             ):
                 return

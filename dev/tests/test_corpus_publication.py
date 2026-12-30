@@ -1,0 +1,101 @@
+"""A server can stop writing stderr before its index is ready."""
+
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from rift_dev.check_corpus import await_lexical_settled, await_startup_publication
+from rift_dev.rift_test_client import Server
+
+
+class CorpusPublicationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_server_redirects_publication_to_persisted_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / "server.log"
+            log.write_text(
+                "rift: standard error reached its byte bound; "
+                "later diagnostics are under `rift server logs`\n"
+            )
+            server = Server(root / "rift", root / "workspace", log)
+            records = (
+                (
+                    "2026-01-01 00:00:00.000Z INFO  publish   component=index "
+                    "operation=index.publish trigger=startup  index snapshot published\n"
+                ),
+                (
+                    "2026-01-01 00:00:01.000Z INFO  write   component=search "
+                    "operation=search.commit outcome=ok  lexical commit settled\n"
+                ),
+            )
+            with (
+                patch.object(server, "check_running"),
+                patch.object(server, "read_logs", side_effect=records),
+                patch(
+                    "rift_dev.check_corpus.asyncio.sleep",
+                    side_effect=AssertionError("publication already recorded"),
+                ),
+            ):
+                await await_startup_publication(server)
+                await await_lexical_settled(server)
+
+    async def test_collected_context_counts_only_this_servers_manifests(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        from rift_dev.check_corpus import Corpus
+        from rift_dev.trace import PID_KEY, Collector, LogEntry
+
+        collector = Collector()
+        corpus = Corpus.__new__(Corpus)
+        corpus.telemetry = collector
+        corpus.pin = SimpleNamespace(
+            name="project", measurement=SimpleNamespace(package_json=310)
+        )
+        server = SimpleNamespace(process=SimpleNamespace(pid=2))
+
+        def close(pid: int, count: int) -> None:
+            collector.logs.keep(
+                LogEntry(
+                    1,
+                    "INFO",
+                    "dependency.context",
+                    (
+                        ("component", "dependency"),
+                        ("operation", "dependency.context"),
+                        ("span", "closed"),
+                        ("entries", "20"),
+                        ("degraded", "false"),
+                        ("package_manifests", str(count)),
+                    ),
+                    ((PID_KEY, str(pid)),),
+                )
+            )
+
+        close(1, 5)
+        close(2, 300)
+        with (
+            patch.object(corpus, "visible_manifests", return_value=300) as visible,
+            patch.object(corpus, "record", Mock()) as record,
+        ):
+            await corpus.dependencies(server)
+            self.assertEqual(record.call_args.kwargs["read"], 300)
+            visible.return_value = 301
+            with self.assertRaisesRegex(AssertionError, "300 of 301"):
+                await corpus.dependencies(server)
+
+
+class MapPathsTests(unittest.TestCase):
+    def test_module_path_ends_before_the_first_member(self) -> None:
+        from rift_dev.corpus_assertions import map_paths
+
+        answer = {
+            "revision": "4e1b6c1ab5d6ddbd.1",
+            "entry_points": [
+                "rift://symbol/rust/app#main",
+                "rift://symbol/java#Main/main",
+            ],
+            "hubs": [{"symbol": "rift://symbol/python/src/my%20module#Outer/inner"}],
+        }
+        self.assertEqual(map_paths(answer), {"app", "src/my module"})
