@@ -614,7 +614,7 @@ const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 type HeadRead = Result<Arc<WorkspaceIndex>, String>;
 
-/// Reads of `HEAD` and of the current tree on a pool of four workers. An answer that does not
+/// Reads of `HEAD` and of the current tree on a pool of two workers. An answer that does not
 /// come fails the test, which joins no worker.
 struct CommitReads {
     current: Arc<ReadService>,
@@ -625,7 +625,7 @@ struct CommitReads {
 }
 
 impl CommitReads {
-    const WORKERS: usize = 4;
+    const WORKERS: usize = 2;
 
     fn new() -> TestResult<Self> {
         let source = |number: usize, answer: usize| {

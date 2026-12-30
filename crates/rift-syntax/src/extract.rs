@@ -693,7 +693,7 @@ fn qualified_symbol(
         documentation: Arc::from(declaration.documentation),
         documentation_ranges: declaration.documentation_ranges,
         module_path: rules.module_path(visited, text)?,
-        python_overload: rules.python_overload(visited, text)?,
+        python_overload: rules.python_overload(visited, text)?.map(Box::new),
         rust_structural_impl: rules.rust_structural_impl(syntax_element),
         ecmascript_implicit_export: rules.ecmascript_implicit_export(visited),
     })

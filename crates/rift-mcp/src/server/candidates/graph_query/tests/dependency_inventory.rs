@@ -68,6 +68,42 @@ async fn targets(
 }
 
 #[tokio::test]
+async fn named_calls_match_the_engine_inventory_without_assembling_the_project() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    installed_python_workspace(&root)?;
+    std::fs::write(
+        root.join("local.py"),
+        "def target():\n    return 1\n\ndef caller():\n    return target()\n\ndef other():\n    return target()\n",
+    )?;
+    let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+    let selected = query(
+        &server,
+        "SELECT ?a ?b { ?a a :Symbol; :name 'caller'; :calls ?b . ?b :name 'target' }".into(),
+    )
+    .await?;
+    let reads = Arc::clone(&server.published.read().await.current.reads);
+    assert!(!reads.holds_edges(), "the two named ends suffice");
+    let full = query(&server, "SELECT ?a ?b { ?a a :Symbol; :name ?n; :calls ?b . ?b :name 'target' FILTER (?n = 'caller') }".into()).await?;
+    assert_eq!(selected.answer, full.answer);
+    let QueryAnswer::Bindings { bindings, .. } = selected.answer else {
+        return Err("expected caller and target".into());
+    };
+    assert_eq!(bindings.len(), 1);
+    let incoming = query(
+        &server,
+        "SELECT DISTINCT ?a { ?a :calls ?b . ?b :name 'target' }".into(),
+    )
+    .await?;
+    let QueryAnswer::Bindings { bindings, .. } = incoming.answer else {
+        return Err("expected both callers".into());
+    };
+    assert_eq!(bindings.len(), 2);
+    server.engine_pool().await.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn python_inventory_names_dependency_calls_heritage_references_and_types() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path().canonicalize()?;
@@ -711,7 +747,7 @@ async fn a_language_server_is_asked_again_only_after_an_installed_file_changed()
             true,
         ),
         (
-            "SELECT ?source { ?source :extends <rift://symbol/python/app#Child> }",
+            "SELECT ?source { ?source :extends <rift://symbol/python/app#Child> } ORDER BY ?source",
             false,
         ),
     ] {

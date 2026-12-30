@@ -20,12 +20,10 @@ from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
 
 from rift_dev import trace
 from rift_dev.nextest_run import (
-    EVIDENCE,
     IN_FLIGHT_MESSAGE,
     ArtifactStore,
     CaseIdentity,
     Outcome,
-    RequestEvidence,
     TestEvent,
     pace,
 )
@@ -109,12 +107,116 @@ class RequestAccountingTests(unittest.TestCase):
                 self.assertEqual(artifact.request_errors, len(failed_requests) + 1)
 
             self.assertEqual(
-                [EVIDENCE.validate_json(line) for line in ArtifactStore.read(path)],
-                [
-                    RequestEvidence(record=request)
-                    for request in (abandoned, *failed_requests, strict_request)
-                ],
+                list(ArtifactStore.read(path)),
+                [abandoned, *failed_requests, strict_request],
             )
+
+
+class TelemetryArtifactTests(unittest.TestCase):
+    def test_records_from_one_process_fit_and_round_trip_in_order(self) -> None:
+        resource = (
+            ("process.pid", "1234"),
+            ("service.instance.id", "44444444-3333-2222-1111-000000000000"),
+            ("nextest.test_name", "tests::retains_histograms"),
+            ("test.case.name", "run:binary$tests::retains_histograms"),
+            ("telemetry.sdk.name", "opentelemetry"),
+        )
+        at = 1_798_604_653_033_889_000
+        # Order and repeated attribute keys are part of the record.
+        attrs = (("component", "émission"), ("component", "test"), ("state", "ready"))
+        point = trace.MetricPoint(
+            "traces.span.metrics.duration",
+            "histogram",
+            "s",
+            "cumulative",
+            attrs,
+            resource,
+            at,
+            at,
+            0.125,
+            1,
+            (0.25, 1.0),
+            (1, 0, 0),
+            ("rift-collector", "1.0"),
+        )
+        trace_id = "0123456789abcdef" * 2
+        span_id = "0123456789abcdef"
+        span = trace.SpanRecord(
+            "request",
+            trace_id,
+            span_id,
+            at - 999,
+            at,
+            attrs,
+            instance="instance",
+            resource=resource,
+            parent_span_id="parent",
+            status_code=2,
+            status_message="failed",
+            kind=3,
+        )
+        log = trace.LogEntry(
+            at, "INFO", "a message\ncontinued", attrs, resource, trace_id, span_id
+        )
+        requests = trace.ExportRequest(
+            request_id=1,
+            path=trace.METRICS_PATH,
+            arrived_unix_nano=at,
+            intended_status=200,
+            outcome="ok",
+            identities=(trace.RequestIdentity("case", "1234", "instance", True),),
+        )
+        records: list[
+            trace.LogEntry | trace.SpanRecord | trace.MetricPoint | trace.ExportRequest
+        ] = [
+            replace(point, time_unix_nano=at + i * 1_000 + i % 7) for i in range(24_000)
+        ]
+        records[999:999] = [span, log, requests]
+        records.extend(
+            (
+                replace(log, time_unix_nano=0, resource=()),
+                replace(
+                    point,
+                    start_time_unix_nano=0,
+                    time_unix_nano=at,
+                    value=0.0,
+                    count=0,
+                    bucket_counts=(0, 0, 0),
+                ),
+                replace(
+                    point,
+                    start_time_unix_nano=0,
+                    time_unix_nano=at - 1,
+                    value=-0.0,
+                    count=0,
+                    bucket_counts=(0, 0, 0),
+                ),
+                replace(
+                    point,
+                    scope=("other", ""),
+                    temporality="delta",
+                    resource=(*resource, ("port", "2")),
+                ),
+            )
+        )
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "telemetry.jsonl.gz"
+            with closing(ArtifactStore(path, {})) as artifact:
+                for index, record in enumerate(records):
+                    if isinstance(record, trace.ExportRequest):
+                        artifact.request(record)
+                    else:
+                        artifact.record(record)
+                    if index == 11_999:
+                        artifact.flush()
+
+            self.assertLess(path.stat().st_size, 30_000)
+            self.assertEqual((artifact.retained, artifact.omitted), (len(records), 0))
+            restored = list(ArtifactStore.read(path))
+            self.assertEqual(restored, records)
+            signed_zero = restored[-2]
+            assert isinstance(signed_zero, trace.MetricPoint)
+            self.assertEqual(float(signed_zero.value).hex(), "-0x0.0p+0")
 
 
 class StoppedCaseTests(unittest.TestCase):

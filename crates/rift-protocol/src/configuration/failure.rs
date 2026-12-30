@@ -93,9 +93,6 @@ pub fn configuration_violation_error(violation: &ConfigurationViolation) -> Rift
         ConfigurationViolation::PortRangeInverted { .. } => {
             build!(errors::core::configuration_port_range_inverted())
         }
-        ConfigurationViolation::HistoryCpuShareInvalid { .. } => {
-            build!(errors::core::configuration_history_cpu_share_invalid())
-        }
         ConfigurationViolation::HistoryReleasesMissing => {
             build!(errors::core::configuration_history_releases_missing())
         }

@@ -358,6 +358,12 @@ pub(super) enum ServerOutcome {
         /// The worktrees of the served repository; absent outside Git.
         #[serde(skip_serializing_if = "Option::is_none")]
         worktrees: Option<WorktreeStatus>,
+        /// Live memory use in bytes.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        memory_bytes: Option<u64>,
+        /// Memory budget in bytes.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        memory_limit_bytes: Option<u64>,
     },
     /// Lock state exists but names no live server; the next starter
     /// replaces it. Carries why the probe found it stale.
@@ -528,6 +534,8 @@ impl Report for ServerOutcome {
                 pid,
                 version,
                 worktrees,
+                memory_bytes,
+                memory_limit_bytes,
             } => {
                 let mut lines = vec![
                     StatusLine::new(Glyph::Ok)
@@ -540,6 +548,15 @@ impl Report for ServerOutcome {
                         .text(")"),
                 ];
                 lines.extend(worktrees.as_ref().map(WorktreeStatus::line));
+                if let (Some(used), Some(limit)) = (memory_bytes, memory_limit_bytes) {
+                    lines.push(
+                        StatusLine::bare()
+                            .text("Memory: ")
+                            .value(crate::style::table_size(*used))
+                            .text(" of ")
+                            .value(crate::style::table_size(*limit)),
+                    );
+                }
                 lines
             }
             Self::Stale { reason } => vec![
@@ -675,22 +692,27 @@ fn foreground_root(root: &Path) -> Result<std::path::PathBuf, RiftError> {
 async fn status(root: &Path) -> ServerOutcome {
     let presence = probe(root);
     let held = match &presence {
-        ServerPresence::Serving(lock) => rift_mcp::request_status(lock, root)
-            .await
-            .and_then(|status| status.held_workspaces),
+        ServerPresence::Serving(lock) => rift_mcp::request_status(lock, root).await,
         _ => None,
     };
     outcome(root, presence, held)
 }
 
 /// The outcome `presence` names; `held` is the workspace slots the serving process reports.
-fn outcome(root: &Path, presence: ServerPresence, held: Option<u64>) -> ServerOutcome {
+fn outcome(
+    root: &Path,
+    presence: ServerPresence,
+    held: Option<rift_protocol::lock::ServerStatus>,
+) -> ServerOutcome {
     match presence {
         ServerPresence::Serving(lock) => ServerOutcome::Serving {
             port: lock.port,
             pid: lock.pid,
             version: lock.identity.version,
+            memory_bytes: held.and_then(|status| status.memory_bytes),
+            memory_limit_bytes: held.map(|status| status.memory_limit_bytes),
             worktrees: held
+                .and_then(|status| status.held_workspaces)
                 .and_then(|held| WorktreeStatus::read(root, lock.server.workspaces, held)),
         },
         ServerPresence::Starting => ServerOutcome::Starting {
@@ -3038,6 +3060,8 @@ mod tests {
                 pid: 2,
                 version: "0.0.109".to_owned(),
                 worktrees: None,
+                memory_bytes: None,
+                memory_limit_bytes: None,
             },
             ServerOutcome::Stale {
                 reason: super::StaleCause::ElectionUnheld,
@@ -3059,6 +3083,8 @@ mod tests {
                 pid: 51_234,
                 version: "0.0.109".to_owned(),
                 worktrees: None,
+                memory_bytes: None,
+                memory_limit_bytes: None,
             }
             .json(),
             serde_json::json!({
@@ -3106,6 +3132,8 @@ mod tests {
             pid: 51_234,
             version: "0.0.109".to_owned(),
             worktrees: None,
+            memory_bytes: None,
+            memory_limit_bytes: None,
         }
         .lines(terminal)[0]
             .render(terminal);
@@ -3194,6 +3222,8 @@ mod tests {
                 pid: 42,
                 version: "0.0.11".to_owned(),
                 worktrees: None,
+                memory_bytes: None,
+                memory_limit_bytes: None,
             }),
             "✅ rift server listening on 127.0.0.1:12345 (pid 42, v0.0.11)"
         );
@@ -3253,6 +3283,8 @@ mod tests {
                 pid: 4_242,
                 version: "0.0.11".to_owned(),
                 worktrees: None,
+                memory_bytes: None,
+                memory_limit_bytes: None,
             }
         );
         Ok(())

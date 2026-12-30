@@ -67,6 +67,29 @@ class CorpusSyntaxTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(call.await_args.args[1]["symbol"], identity)
                     client.source.assert_not_awaited()
 
+    async def test_decorated_hit_selects_the_returned_declaration(self) -> None:
+        identity = "rift://symbol/python/probe#lamp"
+        uri = "rift://source?namespace=local&path=probe.py#3-7"
+        entry = {"symbol": identity, "sources": [{"source": uri}], "pages": 1}
+        exact = {"symbols": [entry]}
+        call = AsyncMock(
+            side_effect=[
+                exact,
+                exact,
+                answer(1, 0, 3, 7, "lamp"),
+                answer(2, 1, 4, 6, "am"),
+            ]
+        )
+        client = SimpleNamespace(call=call, source=AsyncMock(return_value=b"lamp"))
+        await Corpus.__new__(Corpus).require_symbol_item(
+            client, identity, "probe.py", 0, 7, b"@f\nlamp", Path("probe.py")
+        )
+        self.assertEqual(
+            call.await_args_list[1].args,
+            ("symbols", {"symbol": identity, "source": uri}),
+        )
+        client.source.assert_awaited_once_with(uri)
+
     async def read_pages(self, pages: list[dict]) -> AsyncMock:
         exact = {
             "symbols": [
@@ -84,7 +107,7 @@ class CorpusSyntaxTests(unittest.IsolatedAsyncioTestCase):
                 }
             ],
         }
-        call = AsyncMock(side_effect=[exact, *pages])
+        call = AsyncMock(side_effect=[exact, exact, *pages])
         client = SimpleNamespace(call=call, source=AsyncMock(return_value=b"lamp"))
         corpus = Corpus.__new__(Corpus)
         await corpus.require_symbol_item(
@@ -104,9 +127,10 @@ class CorpusSyntaxTests(unittest.IsolatedAsyncioTestCase):
         call = await self.read_pages(
             [answer(1, 0, 0, 4, "lamp"), answer(2, 1, 1, 3, "am")]
         )
-        self.assertEqual(call.await_count, 3)
+        self.assertEqual(call.await_count, 4)
         self.assertEqual(call.await_args_list[0].args[0], "symbols")
-        self.assertEqual(call.await_args_list[1].args[0], "search")
+        self.assertEqual(call.await_args_list[1].args[0], "symbols")
+        self.assertEqual(call.await_args_list[2].args[0], "search")
         self.assertEqual(call.call_args.args[1]["page"], 2)
 
     async def test_later_descendant_bytes_are_required(self) -> None:

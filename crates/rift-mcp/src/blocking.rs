@@ -1,6 +1,5 @@
-//! The worker lanes of a process: reads and request control steps on one, collection on
-//! another, so a read never waits behind an index build, and background checks on a third, so
-//! an index build never waits behind a check.
+//! Reads, collection and validation have separate admission queues. CPU work
+//! shares one server pool. Blocking waits can give the worker back between steps.
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -10,7 +9,7 @@ use std::time::Duration;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use rift_error::{RiftError, errors};
 use rift_index::repository_generation::WorkCapacity;
-use rift_protocol::configuration::{SERVER_NUM_WORKERS_MAX, ServerConfiguration};
+use rift_protocol::configuration::{SERVER_CPU_MAX, ServerConfiguration};
 use rift_search::sparql::QueryCancellation;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -18,13 +17,29 @@ use tokio_util::sync::CancellationToken;
 use crate::collection_gate::CollectionGate;
 use crate::metrics::SCOPE;
 
+/// Schedules CPU work without occupying a Tokio blocking thread while the pool is busy.
+/// A panic drops the sender and is reported to the waiting task.
+pub(crate) async fn on_pool<T: Send + 'static>(
+    pool: &ThreadPool,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::sync::oneshot::error::RecvError> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    pool.spawn(move || {
+        if let Ok(value) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+            let _ = sender.send(value);
+        }
+    });
+    receiver.await
+}
+
 /// Stack bytes of one pool thread. Name lookups at their depth limits take 192 KiB in a release
 /// build; this leaves a debug build, with its larger frames, forty times that. The memory is
 /// committed only as touched.
 pub(crate) const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// One admitted blocking operation's worker permit, recorded under its lane's lock.
-pub(crate) type WorkerPermit = rift_tracing::Held<tokio::sync::OwnedSemaphorePermit>;
+type WorkerPermit = rift_tracing::Held<tokio::sync::OwnedSemaphorePermit>;
+pub(crate) type Admission = (WorkerPermit, crate::memory::Reservation);
 
 /// `worker_pool.permit.count`: each lane's worker permits, by `worker_pool.lane` = `read`
 /// or `collection` and `worker_pool.permit.state` = `available` or `used`, read when the
@@ -44,17 +59,21 @@ const _: () = assert!(
         >= 3 * rift_protocol::configuration::SERVER_WORKSPACES_MAX
 );
 
-/// What sets one lane apart: its metric label, the lock its permit is recorded under, and
-/// the name of its pool's threads.
+/// Where an operation runs. Only blocking waits and serial I/O need a Tokio thread.
+#[derive(Clone, Copy)]
+enum Execution {
+    Compute,
+    Blocking,
+}
+
+/// Each lane has its own metric label and lock.
 pub(crate) trait LaneKind: Send + Sync + 'static {
     /// The `worker_pool.lane` label of the lane's permit readings.
     const LABEL: &'static str;
+    /// Whole-workspace operations can need an entire batch in memory.
+    const LARGE: bool = true;
     /// The lock a permit of the lane is recorded under, waits and holds alike.
     const LOCK: &'static str;
-    /// The prefix of the lane's pool thread names.
-    const THREAD: &'static str;
-    /// The operation a refused pool build names.
-    const POOL: &'static str;
 }
 
 tokio::task_local! {
@@ -169,24 +188,19 @@ pub(crate) enum Collection {}
 pub(crate) enum Validation {}
 
 impl LaneKind for Read {
+    const LARGE: bool = false;
     const LABEL: &'static str = "read";
     const LOCK: &'static str = "worker.read";
-    const THREAD: &'static str = "rift-read";
-    const POOL: &'static str = "read worker pool";
 }
 
 impl LaneKind for Collection {
     const LABEL: &'static str = "collection";
     const LOCK: &'static str = "worker.collection";
-    const THREAD: &'static str = "rift-index";
-    const POOL: &'static str = "index worker pool";
 }
 
 impl LaneKind for Validation {
     const LABEL: &'static str = "validation";
     const LOCK: &'static str = "worker.validation";
-    const THREAD: &'static str = "rift-validate";
-    const POOL: &'static str = "validation worker pool";
 }
 
 /// The lane reads and request control steps run on.
@@ -198,12 +212,15 @@ pub(crate) type CollectionLane = Lane<Collection>;
 /// The lane background checks run on.
 pub(crate) type ValidationLane = Lane<Validation>;
 
-/// Bounded Tokio acceptance for one kind of blocking work: `num_workers` permits and a
-/// pool of as many threads, apart from every other lane's.
+/// Separate admission queues feed the same CPU pool.
 pub(crate) struct Lane<Kind> {
     pub(crate) operations: Arc<Semaphore>,
+    // Kept while a writer lends its compute permit. A queued writer must
+    // never take the permit back from the thread it is queued behind.
+    blocking: Arc<Semaphore>,
     #[cfg(test)]
     pub(crate) refuse_work: Arc<std::sync::atomic::AtomicBool>,
+    memory: Arc<crate::memory::MemoryBudget>,
     pub(crate) rayon_pool: Arc<ThreadPool>,
     /// The collection gate a wait for one of the lane's permits withholds turns from, and
     /// which counts the runs that answer a request: the read lane's, none on the collection
@@ -216,8 +233,10 @@ impl<Kind> Clone for Lane<Kind> {
     fn clone(&self) -> Self {
         Self {
             operations: Arc::clone(&self.operations),
+            blocking: Arc::clone(&self.blocking),
             #[cfg(test)]
             refuse_work: Arc::clone(&self.refuse_work),
+            memory: Arc::clone(&self.memory),
             rayon_pool: Arc::clone(&self.rayon_pool),
             withholds: self.withholds.clone(),
             kind: PhantomData,
@@ -236,26 +255,37 @@ impl<Kind: LaneKind> std::fmt::Debug for Lane<Kind> {
 }
 
 impl<Kind: LaneKind> Lane<Kind> {
-    fn new(workers: usize, withholds: Option<CollectionGate>) -> Result<Self, RiftError> {
-        let rayon_pool = ThreadPoolBuilder::new()
-            .num_threads(workers)
-            .thread_name(|index| format!("{}-{index}", Kind::THREAD))
-            .stack_size(WORKER_STACK_BYTES)
-            .build()
-            .map_err(|error| {
-                errors::server::read_task()
-                    .operation(Kind::POOL)
-                    .detail(error.to_string())
-                    .error()
-            })?;
-        Ok(Self {
+    fn new(
+        workers: usize,
+        withholds: Option<CollectionGate>,
+        pool: &Arc<ThreadPool>,
+        memory: &Arc<crate::memory::MemoryBudget>,
+    ) -> Self {
+        Self {
             operations: Arc::new(Semaphore::new(workers)),
+            blocking: Arc::new(Semaphore::new(workers)),
             #[cfg(test)]
             refuse_work: Arc::default(),
-            rayon_pool: Arc::new(rayon_pool),
+            memory: Arc::clone(memory),
+            rayon_pool: Arc::clone(pool),
             withholds,
             kind: PhantomData,
-        })
+        }
+    }
+
+    /// A blocking caller waits outside the CPU pool while a worker computes.
+    pub(crate) fn blocking_analysis<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
+        let parent = rift_tracing::Span::current();
+        self.rayon_pool.install(move || parent.in_scope(work))
+    }
+
+    /// Hand analysis from an async request to the same workers as parallel jobs.
+    pub(crate) async fn analyze<T: Send + 'static>(
+        &self,
+        operation: &'static str,
+        work: impl FnOnce() -> Result<T, RiftError> + Send + 'static,
+    ) -> Result<T, RiftError> {
+        self.run_while_awaited(operation, move |_| work()).await
     }
 
     /// Runs one blocking operation after queued, bounded acceptance.
@@ -285,17 +315,19 @@ impl<Kind: LaneKind> Lane<Kind> {
     where
         Output: Send + 'static,
     {
-        self.run_prepared_while_awaited(operation, || {}, work)
-            .await
+        let awaited = REQUEST_ENDED
+            .try_with(CancellationToken::child_token)
+            .unwrap_or_default();
+        let _ends_with_the_caller = awaited.clone().drop_guard();
+        self.run_with_cancellation(operation, awaited, work).await
     }
 
     /// As [`Self::run_while_awaited`], with `prepare` ahead of `work`: it fills the values
     /// `work` shares with other callers, and can take long the first time.
     ///
-    /// `prepare` runs under the operation's permit on a thread outside the lane's pool. A
-    /// thread of the pool that waits for a part of its own work, as a capture does, takes
-    /// on whole operations meanwhile and goes on once they end. So a long one there holds up
-    /// reads that ask for nothing it builds.
+    /// The blocking thread waits between the two steps. The index schedules its
+    /// preparation on the shared workers. Reserve for a project-wide read before
+    /// starting either step.
     pub(crate) async fn run_prepared_while_awaited<Output>(
         &self,
         operation: &'static str,
@@ -309,11 +341,20 @@ impl<Kind: LaneKind> Lane<Kind> {
             .try_with(CancellationToken::child_token)
             .unwrap_or_default();
         let _ends_with_the_caller = awaited.clone().drop_guard();
-        self.run_on_blocking_thread(operation, awaited, move |token, pool| {
-            prepare();
-            let parent = rift_tracing::Span::current();
-            pool.install(move || parent.in_scope(|| work(token)))
-        })
+        let memory = self.reserve(operation, true, &awaited).await?;
+        let permit = Box::pin(self.admitted(operation, &awaited)).await?;
+        let reading = self.withholds.as_ref().map(CollectionGate::reading);
+        self.run_guarded(
+            (reading, permit, memory),
+            operation,
+            Execution::Blocking,
+            awaited,
+            move |token, pool| {
+                prepare();
+                let parent = rift_tracing::Span::current();
+                pool.install(move || parent.in_scope(|| work(token)))
+            },
+        )
         .await
     }
 
@@ -371,10 +412,15 @@ impl<Kind: LaneKind> Lane<Kind> {
     where
         Output: Send + 'static,
     {
-        self.run_on_blocking_thread(operation, cancellation, move |token, pool| {
-            let parent = rift_tracing::Span::current();
-            pool.install(move || parent.in_scope(|| work(token)))
-        })
+        let permit = self.admit(operation, &cancellation).await?;
+        let reading = self.withholds.as_ref().map(CollectionGate::reading);
+        self.run_guarded(
+            (reading, permit),
+            operation,
+            Execution::Compute,
+            cancellation,
+            move |token, _| work(token),
+        )
         .await
     }
 
@@ -389,12 +435,35 @@ impl<Kind: LaneKind> Lane<Kind> {
     where
         Output: Send + 'static,
     {
+        let memory = self.reserve(operation, Kind::LARGE, &cancellation).await?;
         let permit = Box::pin(self.readmitted(operation, &cancellation)).await?;
-        self.run_guarded(permit, operation, cancellation, move |token, pool| {
-            let parent = rift_tracing::Span::current();
-            pool.install(move || parent.in_scope(|| work(token)))
-        })
+        self.run_guarded(
+            (permit, memory),
+            operation,
+            Execution::Compute,
+            cancellation,
+            move |token, _| work(token),
+        )
         .await
+    }
+
+    /// Queue for the blocking pool before taking any permit a running
+    /// publication needs to resume. Only its compute permit can be lent.
+    pub(crate) async fn admit_blocking(
+        &self,
+        operation: &'static str,
+        cancellation: &CancellationToken,
+    ) -> Result<(tokio::sync::OwnedSemaphorePermit, Admission), RiftError> {
+        let place = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return errors::server::read_cancelled().fail(),
+            () = request_ended() => return errors::server::read_cancelled().fail(),
+            place = wait_for_worker(Arc::clone(&self.blocking).acquire_owned(), operation) => place?.map_err(|error| {
+                errors::server::read_task().operation(operation).detail(error.to_string()).error()
+            })?,
+        };
+        let permit = Box::pin(self.admit(operation, cancellation)).await?;
+        Ok((place, permit))
     }
 
     /// Admits one operation under one of the lane's permits. A serial database write runs
@@ -408,9 +477,12 @@ impl<Kind: LaneKind> Lane<Kind> {
     where
         Output: Send + 'static,
     {
-        let permit = self.admit(operation, &cancellation).await?;
-        self.run_admitted(permit, operation, cancellation, work)
-            .await
+        let (place, permit) = self.admit_blocking(operation, &cancellation).await?;
+        self.run_admitted(permit, operation, cancellation, move |token, pool| {
+            let _place = place;
+            work(token, pool)
+        })
+        .await
     }
 
     /// Admits one operation as [`Self::run_on_blocking_thread`] does and lends it its permit:
@@ -431,7 +503,7 @@ impl<Kind: LaneKind> Lane<Kind> {
     where
         Output: Send + 'static,
     {
-        let permit = self.admit(operation, &cancellation).await?;
+        let (place, (permit, memory)) = self.admit_blocking(operation, &cancellation).await?;
         let lent = Arc::new(LentPermit {
             lane: self.clone(),
             operation,
@@ -440,9 +512,13 @@ impl<Kind: LaneKind> Lane<Kind> {
             permit: std::sync::Mutex::new(Some(permit)),
         });
         let capacity: Arc<dyn WorkCapacity> = Arc::clone(&lent) as Arc<dyn WorkCapacity>;
-        self.run_guarded(lent, operation, cancellation, move |token, pool| {
-            work(token, pool, &capacity)
-        })
+        self.run_guarded(
+            (place, lent, memory),
+            operation,
+            Execution::Blocking,
+            cancellation,
+            move |token, pool| work(token, pool, &capacity),
+        )
         .await
     }
 
@@ -451,10 +527,33 @@ impl<Kind: LaneKind> Lane<Kind> {
         &self,
         operation: &'static str,
         cancellation: &CancellationToken,
-    ) -> Result<WorkerPermit, RiftError> {
+    ) -> Result<Admission, RiftError> {
+        // Reserve before taking a worker. A publisher that lent its worker while
+        // waiting for the database keeps its reservation and needs a worker back.
+        let memory = self.reserve(operation, Kind::LARGE, cancellation).await?;
         // The admission's timer and lock records live on the heap: every blocking operation
         // awaits this body, and its callers' futures sit near `clippy::large_futures`.
-        Box::pin(self.admitted(operation, cancellation)).await
+        let permit = Box::pin(self.admitted(operation, cancellation)).await?;
+        Ok((permit, memory))
+    }
+
+    async fn reserve(
+        &self,
+        operation: &'static str,
+        large: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<crate::memory::Reservation, RiftError> {
+        let bytes = if large {
+            rift_search::sparql::COMPUTED_BYTES_MAX as u64
+        } else {
+            WORKER_STACK_BYTES as u64
+        };
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => errors::server::read_cancelled().fail(),
+            () = request_ended() => errors::server::read_cancelled().fail(),
+            result = Box::pin(wait_for_worker(self.memory.admit(bytes, large), operation)) => result?,
+        }
     }
 
     /// Waits for a permit an operation gave back, or one no request waits on, until
@@ -489,7 +588,7 @@ impl<Kind: LaneKind> Lane<Kind> {
     /// on Tokio's blocking thread; its CPU batches can enter the lane's pool.
     pub(crate) async fn run_admitted<Output>(
         &self,
-        permit: WorkerPermit,
+        permit: Admission,
         operation: &'static str,
         cancellation: CancellationToken,
         work: impl FnOnce(&CancellationToken, &ThreadPool) -> Result<Output, RiftError> + Send + 'static,
@@ -499,15 +598,22 @@ impl<Kind: LaneKind> Lane<Kind> {
     {
         // Counted until the work ends, which can be after its caller stopped waiting.
         let reading = self.withholds.as_ref().map(CollectionGate::reading);
-        self.run_guarded((reading, permit), operation, cancellation, work)
-            .await
+        self.run_guarded(
+            (reading, permit),
+            operation,
+            Execution::Blocking,
+            cancellation,
+            work,
+        )
+        .await
     }
 
-    /// Runs one operation on a blocking thread and drops `permit` when it ends.
+    /// Keeps the permit and memory reservation until the worker returns.
     async fn run_guarded<Permit, Output>(
         &self,
         permit: Permit,
         operation: &'static str,
+        execution: Execution,
         cancellation: CancellationToken,
         work: impl FnOnce(&CancellationToken, &ThreadPool) -> Result<Output, RiftError> + Send + 'static,
     ) -> Result<Output, RiftError>
@@ -539,25 +645,57 @@ impl<Kind: LaneKind> Lane<Kind> {
                 // The blocking thread has no ambient span, so the work's own spans attach to
                 // the current one explicitly rather than opening a disconnected trace.
                 let parent = rift_tracing::Span::current();
-                tokio::task::spawn_blocking(move || {
-                    let result = parent.in_scope(|| {
+                let pool = Arc::clone(&rayon_pool);
+                let queued = WorkerWait::begin();
+                // Other lanes can still occupy the shared pool after we get
+                // our permit. A foreground operation pays for that wait too.
+                let (started, waiting) = if OPERATION_END.try_with(|_| ()).is_ok() {
+                    let (send, receive) = tokio::sync::oneshot::channel();
+                    (Some(send), Some(receive))
+                } else {
+                    (None, None)
+                };
+                let run = move || {
+                    drop(queued);
+                    let _held = permit;
+                    if started.is_some_and(|send| send.send(()).is_err()) {
+                        return errors::server::read_cancelled().fail();
+                    }
+                    parent.in_scope(|| {
                         rift_tracing::debug!(work = operation, "worker execution started");
-                        work(&cancellation, &rayon_pool)
-                    });
-                    // Explicit success-path release; unwinding also drops the owned permit.
-                    drop(permit);
-                    result
-                })
-                .await
+                        work(&cancellation, &pool)
+                    })
+                };
+                let mut answer = std::pin::pin!(async move {
+                    match execution {
+                        Execution::Blocking => tokio::task::spawn_blocking(run)
+                            .await
+                            .map_err(|error| error.to_string()),
+                        Execution::Compute => on_pool(&rayon_pool, run)
+                            .await
+                            .map_err(|_| "worker panicked".to_owned()),
+                    }
+                    .map_err(|detail| {
+                        errors::server::read_task()
+                            .operation(operation)
+                            .detail(detail)
+                            .error()
+                    })?
+                });
+                if let Some(waiting) = waiting {
+                    tokio::select! {
+                        biased;
+                        result = &mut answer => return result,
+                        started = wait_for_worker(waiting, operation) => {
+                            // A worker panic closes the channel. The join reports it.
+                            let _ = started?;
+                        }
+                    }
+                }
+                answer.await
             }),
         )
         .await
-        .map_err(|error| {
-            errors::server::read_task()
-                .operation(operation)
-                .detail(error.to_string())
-                .error()
-        })?
     }
 }
 
@@ -607,26 +745,34 @@ impl<Kind: LaneKind> WorkCapacity for LentPermit<Kind> {
     }
 }
 
+/// Memory and capacity waits spend the same operation deadline.
+async fn wait_for_worker<T>(
+    turn: impl Future<Output = T>,
+    operation: &'static str,
+) -> Result<T, RiftError> {
+    let _waits = WorkerWait::begin();
+    let acquired = if let Ok(end) = OPERATION_END.try_with(|end| *end) {
+        tokio::time::timeout_at(end, turn).await.map_err(|_| {
+            rift_tracing::publish_in_flight("operation_timeout");
+            errors::server::read_unavailable()
+                .operation(operation)
+                .detail("waiting for a free worker took the remaining time")
+                .error()
+        })?
+    } else {
+        turn.await
+    };
+    Ok(acquired)
+}
+
 /// Records the wait as part of the foreground operation that needs a worker.
 async fn permit(
     operations: Arc<Semaphore>,
     operation: &'static str,
 ) -> Result<tokio::sync::OwnedSemaphorePermit, rift_tracing::Refusal<RiftError>> {
-    let _waits = WorkerWait::begin();
-    let turn = operations.acquire_owned();
-    let acquired = if let Ok(end) = OPERATION_END.try_with(|end| *end) {
-        tokio::time::timeout_at(end, turn).await.map_err(|_| {
-            rift_tracing::publish_in_flight("operation_timeout");
-            rift_tracing::Refusal::Timeout(
-                errors::server::read_unavailable()
-                    .operation(operation)
-                    .detail("waiting for a free worker took the remaining time")
-                    .error(),
-            )
-        })?
-    } else {
-        turn.await
-    };
+    let acquired = wait_for_worker(operations.acquire_owned(), operation)
+        .await
+        .map_err(rift_tracing::Refusal::Timeout)?;
     acquired.map_err(|closed| {
         rift_tracing::Refusal::Refused(
             errors::server::read_task()
@@ -634,29 +780,6 @@ async fn permit(
                 .detail(closed.to_string())
                 .error(),
         )
-    })
-}
-
-/// Runs `work` on a scoped thread with [`WORKER_STACK_BYTES`] of stack, whichever runtime the
-/// caller's blocking thread belongs to, and returns its result. A panic resumes on the caller.
-fn on_worker_stack<Output: Send>(
-    operation: &'static str,
-    work: impl FnOnce() -> Result<Output, RiftError> + Send,
-) -> Result<Output, RiftError> {
-    let parent = rift_tracing::Span::current();
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name("rift-query".to_owned())
-            .stack_size(WORKER_STACK_BYTES)
-            .spawn_scoped(scope, move || parent.in_scope(work))
-            .map_err(|error| {
-                errors::server::read_task()
-                    .operation(operation)
-                    .detail(error.to_string())
-                    .error()
-            })?
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     })
 }
 
@@ -674,12 +797,9 @@ const GRAPH_QUERY_PLACE: &str = "worker.graph_query";
 
 /// The process's worker lanes and the one content cache they share.
 ///
-/// The read and the collection lane each have `[server] num_workers` permits and their own
-/// pool of as many threads, so
-/// collection holding every one of its permits leaves every read permit free. The validation
-/// lane has one permit and one thread: one workspace is checked at a time.
 #[derive(Clone)]
 pub(crate) struct WorkerLanes {
+    pub(crate) memory: Arc<crate::memory::MemoryBudget>,
     pub(crate) read: ReadLane,
     pub(crate) collection: CollectionLane,
     pub(crate) validation: ValidationLane,
@@ -719,40 +839,55 @@ impl WorkerLanes {
         server: &ServerConfiguration,
         main: Option<&std::path::Path>,
     ) -> Result<Self, RiftError> {
-        // Acceptance bounds the value to 1..=SERVER_NUM_WORKERS_MAX, so
+        // Acceptance bounds the value to 1..=SERVER_CPU_MAX, so
         // the clamp only guards the usize conversion.
-        let workers = usize::try_from(server.num_workers.min(SERVER_NUM_WORKERS_MAX))
+        let workers = usize::try_from(server.limits.cpu.min(SERVER_CPU_MAX))
             .unwrap_or(1)
             .max(1);
         Self::sized(
             workers,
-            CollectionGate::new(main.map(std::path::Path::to_path_buf)),
+            CollectionGate::new(main.map(std::path::Path::to_path_buf))
+                .with_memory(server.limits.memory.bytes()),
         )
     }
 
     fn sized(workers: usize, gate: CollectionGate) -> Result<Self, RiftError> {
-        let gate = gate.beside_with(workers);
-        let read = ReadLane::new(workers, Some(gate.clone()))?;
-        let collection = CollectionLane::new(workers, None)?;
-        let validation = ValidationLane::new(1, None)?;
+        let rayon_pool = ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .thread_name(|index| format!("rift-worker-{index}"))
+            .stack_size(WORKER_STACK_BYTES)
+            .build()
+            .map_err(|error| {
+                errors::server::read_task()
+                    .operation("server worker pool")
+                    .detail(error.to_string())
+                    .error()
+            })?;
+        let pool = Arc::new(rayon_pool);
+        let gate = gate.beside_with(workers).with_pool(Arc::clone(&pool));
+        let read = ReadLane::new(workers, Some(gate.clone()), &pool, &gate.memory);
+        let collection = CollectionLane::new(workers, None, &pool, &gate.memory);
+        let validation = ValidationLane::new(1, None, &pool, &gate.memory);
+        let content_cache = rift_index::WorkspaceContentCache::default().with_workers(
+            pool,
+            gate.memory.limit(),
+            Arc::clone(&gate.memory.pressure),
+        );
         Ok(Self {
+            memory: Arc::clone(&gate.memory),
             _permit_readings: permit_readings(&read, &collection, workers),
             read,
             collection,
             validation,
             gate,
             graph_queries: Arc::new(Semaphore::new(workers.saturating_sub(1).max(1))),
-            content_cache: rift_index::WorkspaceContentCache::default(),
+            content_cache,
         })
     }
 
     /// Runs one graph query for its caller alone, in one of the places graph queries have to
     /// themselves. It can compute for seconds, so it takes no read permit: the short steps of
     /// all requests keep every one of them while queries run.
-    ///
-    /// `work` runs on a thread of its own with a pool thread's stack, and not in the lane's
-    /// pool: a step that waits there for its parallel parts would take the query over, and end
-    /// after it.
     ///
     /// The cancellation `work` receives and the end of the wait for a place are those of
     /// [`Self::run_short_query`]. The place is free once `work` returns.
@@ -764,13 +899,26 @@ impl WorkerLanes {
     where
         Output: Send + 'static,
     {
+        let queued = WorkerWait::begin();
+        self.run_query(
+            operation,
+            true,
+            self.graph_place(operation),
+            move |token, pool| {
+                let parent = rift_tracing::Span::current();
+                pool.install(move || {
+                    drop(queued);
+                    parent.in_scope(|| work(token))
+                })
+            },
+        )
+        .await
+    }
+
+    async fn graph_place(&self, operation: &'static str) -> Result<WorkerPermit, RiftError> {
         let places = Arc::clone(&self.graph_queries);
-        let place = Box::pin(async move {
-            rift_tracing::lock(GRAPH_QUERY_PLACE)
-                .acquire_fallible(permit(places, operation))
-                .await
-        });
-        self.run_query(operation, place, work).await
+        Box::pin(rift_tracing::lock(GRAPH_QUERY_PLACE).acquire_fallible(permit(places, operation)))
+            .await
     }
 
     /// Runs one query over a bounded number of facts for its caller alone, as
@@ -787,16 +935,23 @@ impl WorkerLanes {
         Output: Send + 'static,
     {
         let unended = CancellationToken::new();
-        self.run_query(operation, self.read.admit(operation, &unended), work)
-            .await
+        self.run_query(
+            operation,
+            false,
+            self.read.admitted(operation, &unended),
+            move |token, _| work(token),
+        )
+        .await
     }
 
-    /// Runs one query on a thread of its own once `admission` gave its permit.
+    /// Keeps a query place across CPU steps. A wait between steps stays outside
+    /// the pool so a worker waiting for a parallel part cannot steal a blocking wait.
     async fn run_query<Output>(
         &self,
         operation: &'static str,
+        large: bool,
         admission: impl Future<Output = Result<WorkerPermit, RiftError>> + Send,
-        work: impl FnOnce(&QueryCancellation) -> Result<Output, RiftError> + Send + 'static,
+        work: impl FnOnce(&QueryCancellation, &ThreadPool) -> Result<Output, RiftError> + Send + 'static,
     ) -> Result<Output, RiftError>
     where
         Output: Send + 'static,
@@ -805,10 +960,21 @@ impl WorkerLanes {
         let _ends_with_the_caller = EndsWithItsCaller(cancellation.clone());
         let answer = async {
             let permit = admission.await?;
+            let token = CancellationToken::new();
+            let memory = self.read.reserve(operation, large, &token).await?;
+            let reading = self.gate.reading();
             self.read
-                .run_admitted(permit, operation, CancellationToken::new(), move |_, _| {
-                    on_worker_stack(operation, || work(&cancellation))
-                })
+                .run_guarded(
+                    (reading, permit, memory),
+                    operation,
+                    if large {
+                        Execution::Blocking
+                    } else {
+                        Execution::Compute
+                    },
+                    token,
+                    move |_, pool| work(&cancellation, pool),
+                )
                 .await
         };
         tokio::select! {
@@ -949,7 +1115,7 @@ mod tests {
         )
         .await??;
         assert!(
-            thread.is_some_and(|name| name.starts_with("rift-read-")),
+            thread.is_some_and(|name| name.starts_with("rift-worker-")),
             "a read runs on the read pool"
         );
         drop(held);
@@ -973,7 +1139,7 @@ mod tests {
         )
         .await??;
         assert!(
-            thread.is_some_and(|name| name.starts_with("rift-index-")),
+            thread.is_some_and(|name| name.starts_with("rift-worker-")),
             "collection runs on the collection pool"
         );
         drop(held);
@@ -1182,12 +1348,23 @@ mod tests {
         seen: tokio::sync::oneshot::Sender<bool>,
     ) -> Result<(), rift_error::RiftError> {
         lanes
-            .run_graph_query("held query", move |cancellation| {
-                let _ = started.send(());
-                let _ = release.recv();
-                let _ = seen.send(cancellation.is_cancelled());
-                Ok(())
-            })
+            .run_query(
+                "held query",
+                true,
+                lanes.graph_place("held query"),
+                move |cancellation, pool| {
+                    // Both phases run on the server pool. The simulated external
+                    // wait keeps the graph place but leaves the CPU available.
+                    pool.install(|| {
+                        let _ = started.send(());
+                    });
+                    let _ = release.recv();
+                    pool.install(|| {
+                        let _ = seen.send(cancellation.is_cancelled());
+                    });
+                    Ok(())
+                },
+            )
             .await
     }
 
@@ -1550,6 +1727,86 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn staged_publications_progress_with_one_blocking_thread() -> TestResult {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let lane = WorkerLanes::isolated(1).collection;
+            let cancellation = tokio_util::sync::CancellationToken::new();
+            let cancel = cancellation.clone();
+            let first = lane.clone();
+            let (given, ready) = tokio::sync::oneshot::channel();
+            let (resume, next) = std::sync::mpsc::channel();
+            let running = tokio::spawn(async move {
+                first
+                    .run_lending("first publication", cancel, move |_, _, capacity| {
+                        capacity.give_back();
+                        let _ = given.send(());
+                        let _ = next.recv();
+                        capacity.take()
+                    })
+                    .await
+            });
+            ready.await?;
+            let second = lane.run_lending(
+                "second publication",
+                cancellation.clone(),
+                |_, _, capacity| {
+                    capacity.give_back();
+                    capacity.take()
+                },
+            );
+            tokio::pin!(second);
+            let result = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::select! {
+                    biased;
+                    result = &mut second => {
+                        resume.send(())?;
+                        result?;
+                    }
+                    () = tokio::task::yield_now() => {
+                        resume.send(())?;
+                        second.await?;
+                    }
+                }
+                running.await??;
+                Ok::<_, Box<dyn std::error::Error>>(())
+            })
+            .await;
+            cancellation.cancel();
+            result??;
+            Ok(())
+        })
+    }
+
+    #[tokio::test]
+    async fn a_publisher_can_retake_its_only_worker_under_memory_pressure() -> TestResult {
+        let mut lane = WorkerLanes::isolated(1).collection;
+        lane.memory = Arc::new(crate::memory::MemoryBudget::new(
+            rift_search::sparql::COMPUTED_BYTES_MAX as u64,
+        ));
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let (worker, reservation) = lane.admit("publisher", &cancellation).await?;
+        drop(worker);
+        let next = lane.run("next build", || Ok(()));
+        tokio::pin!(next);
+        tokio::select! {
+            biased;
+            _ = &mut next => panic!("a second build ran while memory was full"),
+            () = tokio::task::yield_now() => {}
+        }
+        assert!(lane.memory.under_pressure());
+        let worker =
+            tokio::time::timeout(STEP_MAX, lane.readmitted("publisher", &cancellation)).await??;
+        drop((worker, reservation));
+        tokio::time::timeout(STEP_MAX, next).await??;
+        Ok(())
+    }
+
     /// Three worktrees wait for the shared database's write turn, one permit each when they
     /// started. A fourth build is admitted meanwhile, and once the turn is free all three
     /// publish.
@@ -1755,6 +2012,33 @@ mod tests {
             .expect("cancelled queue wait must retain no permit");
     }
 
+    /// A read can own its lane permit while collection still holds the shared CPU.
+    #[tokio::test(start_paused = true)]
+    async fn the_operation_deadline_includes_the_shared_pool_queue() -> TestResult {
+        let lanes = WorkerLanes::isolated(1);
+        let (entered, busy) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        lanes.collection.rayon_pool.spawn(move || {
+            let _ = entered.send(());
+            let _ = held.recv();
+        });
+        busy.await?;
+        let ran = Arc::new(AtomicBool::new(false));
+        let executed = Arc::clone(&ran);
+        let read = lanes.read.run("queued on shared pool", move || {
+            executed.store(true, Ordering::Release);
+            Ok(())
+        });
+        let end = tokio::time::Instant::now() + Duration::from_millis(25);
+        let result = tokio::time::timeout(STEP_MAX, super::OPERATION_END.scope(end, read)).await;
+        release.send(())?;
+        let error = result?.expect_err("the CPU was still busy when the deadline passed");
+        assert_eq!(error.slug(), errors::server::read_unavailable::SLUG);
+        lanes.read.run("next read", || Ok(())).await?;
+        assert!(!ran.load(Ordering::Acquire));
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_read_wait_is_bounded_by_its_operation() {
         const OPERATION_MS: u64 = 25;
@@ -1944,13 +2228,82 @@ mod tests {
         assert_eq!(error.slug(), errors::server::read_unsupported::SLUG);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_tokio_and_parallel_analysis_share_cpu_places() -> TestResult {
+        use rayon::prelude::*;
+        use std::sync::atomic::AtomicUsize;
+        for cpu in [1, 2] {
+            let lanes = WorkerLanes::isolated(cpu);
+            let active = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let step = move || {
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                move || {
+                    peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(12));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    peak.load(Ordering::SeqCst)
+                }
+            };
+            let parallel = step();
+            let blocking = step();
+            let analysis = step();
+            let read = lanes.read.clone();
+            let worker = lanes.collection.clone();
+            let (a, b, c) = tokio::join!(
+                lanes.validation.run("parallel", move || Ok((0..8)
+                    .into_par_iter()
+                    .map(|_| parallel())
+                    .max()
+                    .expect("work"))),
+                tokio::task::spawn_blocking(move || worker.blocking_analysis(blocking)),
+                tokio::spawn(async move { read.analyze("answer", move || Ok(analysis())).await })
+            );
+            assert_eq!(a?.max(b?).max(c??), cpu);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
-    async fn each_lane_runs_parallel_work_on_its_own_named_bounded_pool() {
+    async fn parallel_work_across_lanes_and_queries_respects_the_cpu_limit() -> TestResult {
+        use rayon::prelude::*;
+        use std::sync::atomic::AtomicUsize;
+        for cpu in [1, 2] {
+            let lanes = WorkerLanes::isolated(cpu);
+            let active = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let work = || {
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                move || {
+                    (0..16).into_par_iter().for_each(|_| {
+                        peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(2));
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    });
+                    Ok(())
+                }
+            };
+            let query = work();
+            tokio::try_join!(
+                lanes.read.run("read", work()),
+                lanes.collection.run("index", work()),
+                lanes.validation.run("validation", work()),
+                lanes.run_graph_query("query", move |_| query())
+            )?;
+            assert_eq!(peak.load(Ordering::SeqCst), cpu);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn every_lane_runs_parallel_work_on_the_same_named_bounded_pool() {
         use rayon::prelude::IntoParallelIterator as _;
         use rayon::prelude::ParallelIterator as _;
 
         let configuration = rift_protocol::configuration::ServerConfiguration {
-            num_workers: 2,
+            limits: rift_protocol::configuration::ServerLimits::default(),
             ..Default::default()
         };
         let lanes = WorkerLanes::for_configuration(&configuration, None)
@@ -1977,20 +2330,23 @@ mod tests {
             .run("pool worker names", names)
             .await
             .expect("parallel work must run inside the collection pool");
-        assert_eq!(read_workers, 2, "the read pool is bounded by num_workers");
+        assert_eq!(read_workers, 2, "the read pool is bounded by cpu");
         assert_eq!(
             collection_workers, 2,
-            "the collection pool is bounded by num_workers"
+            "the collection pool is bounded by cpu"
         );
         assert!(
-            !read_names.is_empty() && read_names.iter().all(|name| name.starts_with("rift-read-")),
+            !read_names.is_empty()
+                && read_names
+                    .iter()
+                    .all(|name| name.starts_with("rift-worker-")),
             "every parallel read task runs on a named read worker: {read_names:?}"
         );
         assert!(
             !collection_names.is_empty()
                 && collection_names
                     .iter()
-                    .all(|name| name.starts_with("rift-index-")),
+                    .all(|name| name.starts_with("rift-worker-")),
             "every parallel collection task runs on a named index worker: {collection_names:?}"
         );
     }

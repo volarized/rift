@@ -57,15 +57,19 @@ impl RetainedViewLimits {
     }
 }
 
-impl From<&rift_protocol::query::QueryConfiguration> for RetainedViewLimits {
-    /// Reads the accepted `[search.query]` bounds; a bound past this platform's address
-    /// space saturates, since no allocation can reach it.
-    fn from(configuration: &rift_protocol::query::QueryConfiguration) -> Self {
-        let views_max = usize::try_from(configuration.retained_views)
-            .unwrap_or(usize::MAX)
-            .max(1);
-        let bytes_max = usize::try_from(configuration.retained_size.bytes()).unwrap_or(usize::MAX);
-        Self::new(views_max, bytes_max)
+impl RetainedViewLimits {
+    /// The view count from `search.query` and the memory budget of the serving process.
+    #[must_use]
+    pub fn for_server(
+        configuration: &rift_protocol::query::QueryConfiguration,
+        memory: u64,
+    ) -> Self {
+        Self::new(
+            usize::try_from(configuration.retained_views)
+                .unwrap_or(usize::MAX)
+                .max(1),
+            usize::try_from(memory).unwrap_or(usize::MAX),
+        )
     }
 }
 
@@ -138,7 +142,8 @@ impl LocalSymbolViewInput {
                 rift_search::sparql::SymbolSelection::AnyNamed(names) => {
                     names.contains(symbol?.facts().name())
                 }
-                rift_search::sparql::SymbolSelection::Identified(_) => false,
+                rift_search::sparql::SymbolSelection::Identified(_)
+                | rift_search::sparql::SymbolSelection::AnyIdentified(_) => false,
             };
             if selected {
                 return errors::server::search_coverage_unavailable()
@@ -411,7 +416,7 @@ impl LocalSymbolViewInput {
             Ok::<_, RiftError>(())
         };
 
-        if let SymbolSelection::Identified(selected) = selection {
+        let mut identified = |selected: &str| {
             let identity = rift_protocol::identity::SymbolAddress::parse(selected)?;
             // The module of a JavaScript or TypeScript file can have no declaration of its own.
             let module = identity.path().declarations().is_empty();
@@ -425,8 +430,20 @@ impl LocalSymbolViewInput {
                     "no declaration found, and declarations of this language lack identity"
                 );
             }
-            check()?;
-            return Ok(InventoryCoverage::Complete);
+            check()
+        };
+        match selection {
+            SymbolSelection::Identified(selected) => {
+                identified(selected)?;
+                return Ok(InventoryCoverage::Complete);
+            }
+            SymbolSelection::AnyIdentified(addresses) => {
+                for address in addresses {
+                    identified(address)?;
+                }
+                return Ok(InventoryCoverage::Complete);
+            }
+            _ => {}
         }
         let coverage = if index.objects_complete() {
             InventoryCoverage::Complete
@@ -767,6 +784,35 @@ pub struct LocalSymbolViews {
 }
 
 impl LocalSymbolViews {
+    /// Releases the oldest retained answer under memory pressure.
+    #[must_use]
+    pub fn release_oldest(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .release_least_recent(None)
+    }
+
+    /// The server budget in effect for the publication.
+    #[must_use]
+    pub fn limits_for(
+        &self,
+        query: &rift_protocol::query::QueryConfiguration,
+    ) -> RetainedViewLimits {
+        let current = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .current_limits;
+        RetainedViewLimits::for_server(
+            query,
+            current.map_or(
+                rift_protocol::configuration::SERVER_MEMORY_DEFAULT,
+                |limits| limits.bytes_max as u64,
+            ),
+        )
+    }
+
     /// Creates a service-local authority store; each capture states its own bounds.
     #[must_use]
     pub fn new(service_identity: [u8; 32]) -> Self {
@@ -876,18 +922,16 @@ impl LocalSymbolViews {
             query: input.query,
             used: state.next_use(),
         };
-        let alone = map_bytes(1).saturating_add(held.bytes(id.capacity()));
+        // Include the same two map charges as State::retained_bytes. The stored
+        // key is copied from the slice, without the format buffer's spare capacity.
+        let alone = map_bytes(1)
+            .saturating_add(rift_protocol::btree_material_bytes::<String, ()>(0))
+            .saturating_add(held.bytes(id.len()));
         if alone > limits.bytes_max {
             refuse_view(&state, limits, alone);
             return Ok(None);
         }
-        let (released, fits) = Self::admit(&mut state, &id, held, limits);
-        if !fits {
-            // Every other view is released; the released keys alone push past the bound.
-            state.remove(&id);
-            refuse_view(&state, limits, alone);
-            return Ok(None);
-        }
+        let released = Self::admit(&mut state, &id, held, limits);
         if released > 0 {
             rift_tracing::debug!(
                 component = "server",
@@ -941,26 +985,24 @@ impl LocalSymbolViews {
 
     /// Inserts `held` under `id`, releasing least recently used views past either bound.
     ///
-    /// Returns the released count and whether the result fits the bound. At most every
-    /// previous view is released, so the loops run at most `views_max` times.
-    fn admit(
-        state: &mut State,
-        id: &str,
-        held: HeldView,
-        limits: RetainedViewLimits,
-    ) -> (usize, bool) {
+    /// The new view fits alone. Discard old expiry keys too if necessary.
+    fn admit(state: &mut State, id: &str, held: HeldView, limits: RetainedViewLimits) -> usize {
         let mut released = 0;
         while state.views.len() >= limits.views_max && state.release_least_recent(None) {
             released += 1;
         }
         state.insert(id.to_owned(), held);
         while state.retained_bytes() > limits.bytes_max {
-            if !state.release_least_recent(Some(id)) {
-                return (released, false);
+            if state.release_least_recent(Some(id)) {
+                released += 1;
+            } else if let Some(key) = state.expired.pop_first() {
+                state.held_bytes = state.held_bytes.saturating_sub(key.capacity());
+            } else {
+                debug_assert!(state.retained_bytes() <= limits.bytes_max);
+                break;
             }
-            released += 1;
         }
-        (released, true)
+        released
     }
 
     fn next_key(&self, state: &mut State) -> Result<String, RiftError> {
@@ -1032,7 +1074,7 @@ fn refuse_view(state: &State, limits: RetainedViewLimits, view_bytes: usize) {
         views_max = limits.views_max,
         view_bytes,
         bytes_max = limits.bytes_max,
-        "an answer exceeds the byte bound on retained views"
+        "an answer exceeds server.limits.memory"
     );
 }
 
@@ -1081,6 +1123,9 @@ fn matches_symbol(
         SymbolSelection::AnyNamed(selected) => named(&|name| selected.contains(name)),
         SymbolSelection::Identified(selected) => {
             matches!(address, SymbolNode::Established(id) if selected == id.as_str())
+        }
+        SymbolSelection::AnyIdentified(selected) => {
+            matches!(address, SymbolNode::Established(id) if selected.contains(id.as_str()))
         }
     }
 }

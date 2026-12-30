@@ -30,6 +30,17 @@ fn captured_symbol_material_keeps_source_graph_and_binding_facts() {
     let identity = object.identity().expect("established identity").clone();
     let view = index.symbol_view().expect("captured material");
     assert!(std::ptr::eq(view.normalized_graph(), index.own_graph()));
+    let graph = view.normalized_graph();
+    let member = (0..graph.record_count())
+        .flat_map(|position| graph.record_contributions(position))
+        .find(|row| row.facts().is_some_and(|facts| facts.name() == "kept"))
+        .expect("declaration");
+    let provider = member.key().reference().symbol().as_str();
+    assert!(
+        view.declarations
+            .own_provider()
+            .any(|rows| std::ptr::eq(rows[0].0.as_str(), provider))
+    );
     assert_eq!(
         view.object_by_identity(&identity)
             .expect("object")
@@ -220,6 +231,21 @@ fn a_view_assembles_the_objects_that_are_read() {
     for (identity, object) in objects {
         assert_eq!(object.identity(), Some(identity));
     }
+}
+
+#[test]
+fn a_full_budget_leaves_objects_for_the_first_read() {
+    let root = tempfile::tempdir().expect("workspace");
+    fs::write(root.path().join("one.py"), "def kept():\n    pass\n").expect("source");
+    let mut index = built(root.path());
+    index.content_cache.memory_limit = Some(0);
+    index.prepare_reads();
+    assert!(index.reads_prepared());
+    let view = index.symbol_view().expect("view");
+    let (read, count) = assembled(|| view.objects().filter(|(_, object)| object.is_ok()).count());
+    assert!(read > 0);
+    assert_eq!(count, read, "the first read assembled each object");
+    assert_eq!(assembled(|| view.objects().count()), (read, 0));
 }
 
 #[test]

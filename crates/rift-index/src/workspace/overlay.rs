@@ -22,9 +22,9 @@ use rift_analysis::WorkspaceSemantics;
 
 use super::widen::Structure;
 use super::{
-    IndexContents, IndexedFile, ReadRecord, ReadableSymbol, ReadableSymbolMissing, Resolution,
-    SharedFiles, SymbolDeclarations, TextSourceFile, WorkspaceIndex, WorkspaceIndexWarning,
-    built_contents_resolving,
+    Binding, IndexContents, IndexedFile, ReadRecord, ReadableSymbol, ReadableSymbolMissing,
+    Resolution, SharedFiles, SymbolDeclarations, TextSourceFile, WorkspaceIndex,
+    WorkspaceIndexWarning, built_contents_resolving,
 };
 
 /// The publication of the main checkout that an overlay index builds on.
@@ -768,15 +768,23 @@ impl WorkspaceIndex {
             return Ok(());
         };
         let below = base.index.declarations()?;
-        for (identity, own) in &mut declarations.canonical {
+        let own_rows = std::mem::take(&mut declarations.canonical);
+        declarations.canonical.reserve_exact(own_rows.len());
+        for rows in own_rows.chunk_by(|a, b| a.0 == b.0) {
+            let identity = &rows[0].0;
             let shared = below
                 .bindings(identity)
                 .filter(|(path, _)| !shadowed.contains(path))
                 .cloned()
                 .collect::<Vec<_>>();
             if shared.is_empty() {
+                declarations.canonical.extend_from_slice(rows);
                 continue;
             }
+            let own = rows
+                .iter()
+                .map(|(_, binding)| binding.clone())
+                .collect::<Vec<_>>();
             let [own_keys, shared_keys] = [(above, own.as_slice()), (beneath, shared.as_slice())]
                 .map(|(layer, bindings)| {
                     layer
@@ -785,11 +793,15 @@ impl WorkspaceIndex {
                 });
             let mut ordered = own_keys
                 .into_iter()
-                .zip(std::mem::take(own))
+                .zip(own)
                 .chain(shared_keys.into_iter().zip(shared))
                 .collect::<Vec<_>>();
             ordered.sort();
-            own.extend(ordered.into_iter().map(|(_, binding)| binding));
+            declarations.canonical.extend(
+                ordered
+                    .into_iter()
+                    .map(|(_, binding)| (identity.clone(), binding)),
+            );
         }
         for (language, packages) in &below.incomplete {
             for (package, files) in packages {
@@ -1790,7 +1802,6 @@ enum Held<'held> {
     Object(HeldObject<'held>),
 }
 
-type Binding = (ProjectPath, usize);
 type HeldObject<'held> = (&'held SymbolAddress, Object<'held>);
 
 /// The objects of one graph's records, each assembled when it is first read and then held.
@@ -1924,6 +1935,16 @@ pub fn objects_assembled() -> usize {
     OBJECTS_ASSEMBLED.get()
 }
 
+/// The complete run for one key, in definition order within the run.
+fn declaration_run<'a, K: Borrow<Q>, Q: Ord + ?Sized>(
+    rows: &'a [(K, Binding)],
+    key: &Q,
+) -> &'a [(K, Binding)] {
+    let first = rows.partition_point(|(id, _)| id.borrow() < key);
+    let rest = &rows[first..];
+    &rest[..rest.partition_point(|(id, _)| id.borrow() == key)]
+}
+
 impl SymbolDeclarations {
     /// The declarations of `identity` in rank order. An overlay that declares the symbol
     /// holds the list of both layers; otherwise the base's unshadowed ones answer.
@@ -1931,8 +1952,9 @@ impl SymbolDeclarations {
         &'held self,
         identity: &SymbolAddress,
     ) -> Box<dyn Iterator<Item = &'held Binding> + 'held> {
-        if let Some(own) = self.canonical.get(identity) {
-            return Box::new(own.iter());
+        let own = declaration_run(&self.canonical, identity);
+        if !own.is_empty() {
+            return Box::new(own.iter().map(|(_, binding)| binding));
         }
         self.below(|base| base.bindings(identity))
     }
@@ -1942,8 +1964,9 @@ impl SymbolDeclarations {
         &'held self,
         key: &str,
     ) -> Box<dyn Iterator<Item = &'held Binding> + 'held> {
-        if let Some(own) = self.provider.get(key) {
-            return Box::new(own.iter());
+        let own = declaration_run(&self.provider, key);
+        if !own.is_empty() {
+            return Box::new(own.iter().map(|(_, binding)| binding));
         }
         self.below(|base| base.provider_bindings(key))
     }
@@ -1981,8 +2004,9 @@ impl SymbolDeclarations {
     ) -> Box<dyn Iterator<Item = &'held SymbolAddress> + 'held> {
         let own = self
             .addresses
-            .range((path.clone(), 0)..=(path.clone(), usize::MAX))
-            .map(|(_, identity)| identity);
+            .get(path)
+            .into_iter()
+            .flat_map(|rows| rows.iter().flatten());
         match &self.under {
             Some(under) if !under.shadowed.contains(path) => {
                 Box::new(own.chain(under.base.declared_in(path)))
@@ -2129,9 +2153,11 @@ impl SymbolDeclarations {
         ))
     }
 
-    /// The entries of this directory's own provider-local keys.
-    pub(super) const fn own_provider(&self) -> &BTreeMap<String, Vec<Binding>> {
-        &self.provider
+    /// One run per provider-local key in the directory's own files.
+    pub(super) fn own_provider(
+        &self,
+    ) -> impl Iterator<Item = &[(rift_core::ProviderSymbolId, Binding)]> {
+        self.provider.chunk_by(|a, b| a.0 == b.0)
     }
 }
 

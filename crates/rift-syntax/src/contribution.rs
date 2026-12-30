@@ -498,7 +498,7 @@ impl DocumentPlacement {
     fn scoped_local_property_owner<'facts>(
         &self,
         symbol: &crate::SyntaxSymbol,
-        earlier: &HashMap<&str, &'facts crate::SyntaxSymbol>,
+        earlier: &HashMap<&str, (&'facts crate::SyntaxSymbol, usize)>,
     ) -> Option<&'facts crate::SyntaxSymbol> {
         if symbol.kind != "property"
             || (symbol.container.is_some()
@@ -512,7 +512,7 @@ impl DocumentPlacement {
             .get(&symbol.qualified_name)?
             .get(&symbol.declaration_ordinal)?;
         let parent = scoped.path().parent()?;
-        let owner = *earlier.get(parent.declarations().last()?.as_str())?;
+        let (owner, _) = *earlier.get(parent.declarations().last()?.as_str())?;
         let parent = scoped.with_path(&parent).ok()?;
         (owner.syntax_element_kind == Some("variable_declarator")
             && owner.kind == "variable"
@@ -764,8 +764,9 @@ impl SyntaxPublicationBuilder {
         package_bindings: bool,
     ) -> Result<(), RiftError> {
         let language_segment = syntax.language().identity_segment();
-        let mut additions = Vec::with_capacity(syntax.symbols().len());
-        let mut latest: HashMap<&str, &crate::SyntaxSymbol> = HashMap::new();
+        let mut additions: Vec<Contribution> = Vec::with_capacity(syntax.symbols().len());
+        let mut latest: HashMap<&str, (&crate::SyntaxSymbol, usize)> = HashMap::new();
+        let mut classes = HashMap::new();
         for symbol in syntax.symbols() {
             if symbol.is_package_binding()
                 && (!package_bindings || placement.logical_identity_for_symbol(symbol).is_none())
@@ -783,6 +784,10 @@ impl SyntaxPublicationBuilder {
                 .cloned();
             let language = logical.map_or_else(|| syntax.language(), |logical| &logical.language);
             let mut facts = symbol.placed_facts(language, anchor.as_ref());
+            let first = *classes.entry(symbol.kind).or_insert(additions.len());
+            if let Some(prior) = additions.get(first).and_then(Contribution::facts) {
+                facts.share_class_with(prior);
+            }
             let container = placement
                 .scoped_local_property_owner(symbol, &latest)
                 .map(|owner| (owner.qualified_name.as_str(), owner.declaration_ordinal))
@@ -790,22 +795,30 @@ impl SyntaxPublicationBuilder {
                     let container = symbol.container.as_deref()?;
                     Some((
                         container,
-                        enclosing_ordinal(latest.get(container).copied(), symbol),
+                        enclosing_ordinal(latest.get(container).map(|row| row.0), symbol),
                     ))
                 });
             if let Some((container, ordinal)) = container {
-                let container_address = declaration_address(
-                    &language_segment,
-                    placement.identity_path(),
-                    container,
-                    ordinal,
-                );
-                facts = facts.container(ContributionReference::new(
-                    self.provider.clone(),
-                    ProviderSymbolId::for_symbol(&container_address)?,
-                ));
+                let reference = match latest.get(container) {
+                    Some((owner, position)) if owner.declaration_ordinal == ordinal => {
+                        additions[*position].key().reference().clone()
+                    }
+                    _ => {
+                        let address = declaration_address(
+                            &language_segment,
+                            placement.identity_path(),
+                            container,
+                            ordinal,
+                        );
+                        ContributionReference::new(
+                            self.provider.clone(),
+                            ProviderSymbolId::for_symbol(&address)?,
+                        )
+                    }
+                };
+                facts = facts.container(reference);
             }
-            latest.insert(symbol.qualified_name.as_str(), symbol);
+            latest.insert(symbol.qualified_name.as_str(), (symbol, additions.len()));
             let source = rift_core::DeclarationBinding::new(
                 placement.unit().clone(),
                 if symbol.kind == "module"
@@ -1238,6 +1251,15 @@ mod tests {
                 .expect("builder");
         builder.add_document(&document).expect("document");
         let publication = builder.build().expect("distinct keys publish");
+        let rows = publication.contributions();
+        let first = rows[1].facts().expect("first open");
+        let second = rows[3].facts().expect("second open");
+        assert!(std::ptr::eq(
+            rows[0].key().reference().symbol().as_str(),
+            first.container_reference().expect("sys").symbol().as_str(),
+        ));
+        assert!(std::ptr::eq(first.language(), second.language()));
+        assert!(std::ptr::eq(first.kind(), second.kind()));
         let keys = publication
             .contributions()
             .iter()

@@ -3,7 +3,7 @@ version = "0.0.18"
 edition = "2024"
 
 [server]
-num_workers = 4
+limits.cpu = 2
 timeouts.search = "5s"
 
 [server.tls]

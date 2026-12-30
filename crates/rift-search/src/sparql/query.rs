@@ -10,6 +10,7 @@ use spargebra::algebra::QueryExpression;
 use spargebra::{Query, SparqlParser};
 
 use super::admission::{Admission, admit};
+use super::identity::Place;
 use super::limits::GraphLimits;
 use super::query_thread;
 use super::retrieval::RetrievalSelection;
@@ -133,23 +134,37 @@ impl GraphQuery {
                     .error()
             })?;
             let mut candidates = BTreeMap::new();
-            super::identity::rewrite(&mut query, |iri| {
+            let mut listed = std::collections::BTreeSet::new();
+            let mut required = std::collections::BTreeSet::new();
+            super::identity::rewrite_placed(&mut query, |iri, place| {
                 let address = SymbolAddress::parse(iri)?;
+                match place {
+                    Place::List => listed.insert(address.clone()),
+                    Place::Pattern => required.insert(address.clone()),
+                };
                 if let Entry::Vacant(entry) = candidates.entry(address) {
                     let owners = resolve(entry.key())?;
                     entry.insert(owners);
                 }
                 Ok(iri.to_owned())
             })?;
-            if candidates.values().any(Vec::is_empty) {
+            let unresolved = |address: &SymbolAddress| candidates[address].is_empty();
+            if required.iter().any(unresolved)
+                || (!listed.is_empty() && listed.iter().all(unresolved))
+            {
                 return Ok(Vec::new());
             }
+            // An unresolved IRI of a VALUES table or an IN list has no facts to match. Leave
+            // it in the query so that the other alternatives still match their declarations.
+            let primary = |address: &SymbolAddress| {
+                candidates[address].first().unwrap_or(address).to_string()
+            };
             // Acquisition seeds every candidate. Resolutions select compatible candidates
             // during evaluation, without multiplying the acquisition by their combinations.
             let mut base = query.clone();
             super::identity::rewrite(&mut base, |iri| {
                 let address = SymbolAddress::parse(iri)?;
-                Ok(candidates[&address][0].to_string())
+                Ok(primary(&address))
             })?;
             let mut queries = vec![base];
             for (address, owners) in &candidates {
@@ -158,11 +173,10 @@ impl GraphQuery {
                     super::identity::rewrite(&mut selected, |iri| {
                         let current = SymbolAddress::parse(iri)?;
                         Ok(if current == *address {
-                            owner
+                            owner.to_string()
                         } else {
-                            &candidates[&current][0]
-                        }
-                        .to_string())
+                            primary(&current)
+                        })
                     })?;
                     if !queries.contains(&selected) {
                         queries.push(selected);

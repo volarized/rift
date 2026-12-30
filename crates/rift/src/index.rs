@@ -2792,7 +2792,7 @@ mod tests {
             configuration: rift_protocol::lock::ConfigurationFailure::read(&error).map(Box::new),
         };
         let sent = serde_json::to_vec(&failure)?;
-        std::fs::write(file, "[server]\nnum_workers = 2\n")?;
+        std::fs::write(file, "[server]\nlimits.cpu = 2\n")?;
         let direct = crate::CliError::Index(error);
         let served = crate::CliError::Index(super::sync_failure(serde_json::from_slice(&sent)?));
         assert_eq!(served.rendered(), direct.rendered());

@@ -8,7 +8,7 @@ use rift_protocol::read::{PAGE_LIMIT_MAX, SearchParams, SearchParamsTarget, Sear
 use rift_protocol::search_read::{SearchReadResult, SearchUnavailable};
 use rift_protocol::symbol_read::SymbolUnavailableReason;
 use rift_search::sparql::RetrievalSelection;
-use rift_server::SearchRows;
+use rift_server::{PatternBounds, SearchRows};
 
 use super::{RiftMcp, ToolFailure, edges::coverage_failure, read_failure};
 use crate::server::ResolvedWorkspace;
@@ -49,27 +49,25 @@ impl RiftMcp {
                 };
             }
         }
+        selection.restrict_files(&mut request);
         // The named type splits the compiler's check for `Send`: a query down to the engine
         // reads of its search nests deeper than the compiler follows.
         let read = |request| -> RetrievalPage<'_> {
             Box::pin(self.graph_search_over(request, SearchRows::Every, compared))
         };
-        Box::pin(collect_retrieval(request, read_failure, read)).await
+        Box::pin(collect_retrieval(request, 0, read_failure, read)).await
     }
 }
-
-/// Most matches of a pattern one query holds as rows. A search that answers one page has no
-/// such bound.
-const PATTERN_MATCHES_MAX: u64 = 200_000;
 
 /// Acquires every page selected by a producer, preserving its retained view and publication.
 ///
 /// The pages of an answer without a view must name one revision and one count of hits. When
 /// the tree moves between two of them, the pages are read again from the first, at most
-/// [`INDEX_CAPTURE_ATTEMPTS_MAX`] times in all. More than [`PATTERN_MATCHES_MAX`] matches of
-/// a pattern are refused at the first page.
+/// [`INDEX_CAPTURE_ATTEMPTS_MAX`] times in all. File matches from earlier projects
+/// count against the same limit as the pages read here.
 pub(crate) async fn collect_retrieval<E, F>(
     mut request: SearchParams,
+    previous: u64,
     map_error: impl Fn(RiftError) -> E,
     mut read: impl FnMut(SearchParams) -> F,
 ) -> Result<Result<(Box<SearchResult>, PublicationAgreement), SearchUnavailable>, E>
@@ -81,6 +79,8 @@ where
     let mut held: Option<Box<SearchResult>> = None;
     let mut publication = PublicationAgreement::default();
     let mut attempts = 1;
+    let mut matches = previous;
+    let mut bounds = PatternBounds::default();
     loop {
         let (result, observed) = Box::pin(read(request.clone())).await?;
         if let Err(reason) = publication.join(&observed) {
@@ -100,6 +100,8 @@ where
                 return Err(map_error(moved_failure()));
             }
             attempts += 1;
+            matches = previous;
+            bounds = PatternBounds::default();
             held = None;
             publication = PublicationAgreement::default();
             request.page = 1;
@@ -108,8 +110,19 @@ where
         if let Some(reason) = page_failure(&request, &page, held.as_deref()) {
             return Ok(Err(unavailable(reason, page)));
         }
-        if let Some(failure) = matches_failure(&request, page.pagination.total) {
-            return Err(map_error(failure));
+        if request.pattern.is_some() && request.target != SearchParamsTarget::Symbol {
+            if request.target == SearchParamsTarget::File {
+                bounds
+                    .check_matches(previous.saturating_add(page.pagination.total))
+                    .map_err(&map_error)?;
+            }
+            matches = matches.saturating_add(crate::global::file_matches(&page.results));
+            bounds.check_matches(matches).map_err(&map_error)?;
+        }
+        if request.pattern.is_some() {
+            for source in page.results.iter().filter_map(|hit| hit.source.as_ref()) {
+                bounds.retain_source(source.len()).map_err(&map_error)?;
+            }
         }
         let next = request
             .page
@@ -135,21 +148,6 @@ where
         }
         request.page = next;
     }
-}
-
-/// The refusal of a pattern whose `total` matches pass what one query holds. A declaration
-/// answers once however many matches it holds, so a search for symbols has no such bound.
-fn matches_failure(request: &SearchParams, total: u64) -> Option<RiftError> {
-    let bounded = request.pattern.is_some() && request.target != SearchParamsTarget::Symbol;
-    (bounded && total > PATTERN_MATCHES_MAX).then(|| {
-        errors::server::read_invalid()
-            .field("pattern")
-            .violation(format!(
-                "it matches {total} times and one query holds at most {PATTERN_MATCHES_MAX} \
-                 matches; narrow the pattern, or select fewer files with `paths`"
-            ))
-            .error()
-    })
 }
 
 /// Whether `page`, of an answer without a view, was read from another tree than `held`.
@@ -235,6 +233,7 @@ mod tests {
             .expect("recorder");
         let result = super::collect_retrieval(
             serde_json::from_value(serde_json::json!({"query":"beacon"})).expect("selection"),
+            0,
             |error| error,
             |_request| async {
                 let mut page = page_of(3, 1, 1);
@@ -287,6 +286,7 @@ mod tests {
             .expect("selection");
             let held = super::collect_retrieval(
                 request,
+                0,
                 |error| error.to_string(),
                 |params| async move {
                     Ok::<_, String>((
@@ -318,6 +318,7 @@ mod tests {
         let mut pages = Vec::new();
         let collected = super::collect_retrieval(
             serde_json::from_value(serde_json::json!({"pattern": "load"})).expect("selection"),
+            0,
             |error| error,
             |request| {
                 pages.push(request.page);
@@ -378,6 +379,7 @@ mod tests {
     ) -> Result<Box<super::SearchResult>, super::RiftError> {
         super::collect_retrieval(
             serde_json::from_value(selection).expect("selection"),
+            0,
             |error| error,
             |_request| {
                 let mut page = page_of(3, 1, 1);
@@ -396,7 +398,7 @@ mod tests {
     /// get fewer. The bound itself still answers, and so does a search for symbols.
     #[tokio::test]
     async fn more_matches_than_one_query_holds_are_refused_by_name() {
-        let past = super::PATTERN_MATCHES_MAX + 1;
+        let past = super::PatternBounds::PATTERN_MATCHES_MAX + 1;
         let files = serde_json::json!({"pattern": "load", "target": "file"});
         let symbols = serde_json::json!({"pattern": "load", "target": "symbol"});
 
@@ -408,10 +410,50 @@ mod tests {
         for named in ["pattern", &past.to_string(), "narrow the pattern"] {
             assert!(message.contains(named), "{named}: {message}");
         }
-        for (selection, total) in [(files, super::PATTERN_MATCHES_MAX), (symbols, past)] {
+        for (selection, total) in [
+            (files, super::PatternBounds::PATTERN_MATCHES_MAX),
+            (symbols, past),
+        ] {
             let held = collected_total(selection, total).await.expect("an answer");
             assert_eq!(held.results.len(), 3);
         }
+    }
+
+    #[tokio::test]
+    async fn a_pattern_page_counts_file_hits_apart_from_declarations() {
+        let all = serde_json::json!({"pattern": "load", "target": "all"});
+        let page = collected_total(all, super::PatternBounds::PATTERN_MATCHES_MAX + 1)
+            .await
+            .expect("declarations can take the row count past the match limit");
+        assert_eq!(page.results.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn file_matches_from_earlier_projects_count_before_another_page() {
+        let request =
+            serde_json::from_value(serde_json::json!({"pattern": "load"})).expect("selection");
+        let mut pages = Vec::new();
+        let refusal = super::collect_retrieval(
+            request,
+            super::PatternBounds::PATTERN_MATCHES_MAX - 1,
+            |error| error,
+            |request| {
+                pages.push(request.page);
+                let mut page = page_of(3, request.page, 3);
+                page.results[0].hit = rift_protocol::read::SearchHitTarget::File {
+                    size: 12,
+                    languages: Vec::new(),
+                };
+                std::future::ready(Ok((
+                    super::SearchReadResult::Results(Box::new(page)),
+                    super::PublicationAgreement::Unread,
+                )))
+            },
+        )
+        .await
+        .expect_err("the second file match exceeds the limit");
+        assert_eq!(pages, [1, 2]);
+        assert_eq!(refusal.slug(), super::errors::server::read_invalid::SLUG);
     }
 
     #[tokio::test]
@@ -421,6 +463,7 @@ mod tests {
                 serde_json::from_value(serde_json::json!({"query":"load_config"})).expect("search");
             let result = super::collect_retrieval(
                 request,
+                0,
                 |error| error,
                 |params| async move {
                     Ok((
@@ -465,6 +508,7 @@ mod publication_tests {
         ] {
             let result = super::collect_retrieval(
                 serde_json::from_value(serde_json::json!({"pattern":"beacon"})).expect("selection"),
+                0,
                 |error| error,
                 |request| async move {
                     let (analyzer, corpus) = if request.page == 1 {

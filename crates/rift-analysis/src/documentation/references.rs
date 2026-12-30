@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use rift_protocol::documentation::{
     DocumentationContentIdentity, DocumentationReference, DocumentationReferenceCandidate,
@@ -17,7 +18,7 @@ use rift_error::{RiftError, errors};
 #[derive(Debug)]
 pub struct DocumentationSymbol {
     wire: SymbolAddress,
-    scope: (rift_protocol::identity::SymbolAddressNamespace, Language),
+    scope: Arc<(rift_protocol::identity::SymbolAddressNamespace, Language)>,
 }
 
 impl DocumentationSymbol {
@@ -27,7 +28,24 @@ impl DocumentationSymbol {
         wire: SymbolAddress,
         owner: rift_protocol::identity::SymbolAddressNamespace,
     ) -> Self {
-        let scope = (owner, wire.language());
+        Self::following(wire, owner, None)
+    }
+
+    /// Shares a preceding declaration's scope when both the canonical language
+    /// and the owner agree. A file can contain declarations in several scopes.
+    #[must_use]
+    pub fn following(
+        wire: SymbolAddress,
+        owner: rift_protocol::identity::SymbolAddressNamespace,
+        previous: Option<&Self>,
+    ) -> Self {
+        let language = wire.language();
+        let scope = match previous {
+            Some(prior) if prior.scope.0 == owner && prior.scope.1 == language => {
+                Arc::clone(&prior.scope)
+            }
+            _ => Arc::new((owner, language)),
+        };
         Self { wire, scope }
     }
 
@@ -39,7 +57,7 @@ impl DocumentationSymbol {
 
     /// Returns the canonical namespace and language.
     #[must_use]
-    pub const fn scope(&self) -> (&rift_protocol::identity::SymbolAddressNamespace, &Language) {
+    pub fn scope(&self) -> (&rift_protocol::identity::SymbolAddressNamespace, &Language) {
         (&self.scope.0, &self.scope.1)
     }
 

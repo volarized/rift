@@ -81,8 +81,11 @@ impl Default for CandidateViews {
     fn default() -> Self {
         Self {
             rows: Mutex::new(Vec::with_capacity(
-                RetainedViewLimits::from(&rift_protocol::query::QueryConfiguration::default())
-                    .views_max(),
+                RetainedViewLimits::for_server(
+                    &rift_protocol::query::QueryConfiguration::default(),
+                    rift_protocol::configuration::SERVER_MEMORY_DEFAULT,
+                )
+                .views_max(),
             )),
             released: Mutex::default(),
         }
@@ -129,32 +132,32 @@ impl CandidateViews {
         rows.retain(|row| row.expires > now);
         let key = view.id.as_str().to_owned();
         let incoming = bytes.capacity().saturating_add(key.capacity());
-        if retained_row_bytes(&rows[..0], rows.capacity(), incoming)
-            .is_none_or(|size| size > limits.bytes_max())
-        {
-            return Err(invalid("view", "captured search exceeds the byte bound"));
+        if retained_row_bytes(&[], 1, incoming).is_none_or(|size| size > limits.bytes_max()) {
+            return Err(invalid(
+                "view",
+                "captured search exceeds server.limits.memory",
+            ));
         }
         if rows.iter().any(|row| row.key == key) {
             return Err(invalid("view", "captured search view is already retained"));
-        }
-        if rows.len() == rows.capacity() && rows.len() < limits.views_max() {
-            let mut grown = Vec::with_capacity(limits.views_max());
-            if retained_row_bytes(&grown, grown.capacity(), incoming)
-                .is_none_or(|size| size > limits.bytes_max())
-            {
-                return Err(invalid("view", "captured search exceeds the byte bound"));
-            }
-            grown.append(&mut rows);
-            *rows = grown;
         }
         // Each release scans the rows once; at most every retained row is released.
         let mut released = Vec::new();
         while !rows.is_empty()
             && (rows.len() >= limits.views_max()
-                || retained_row_bytes(&rows, rows.capacity(), incoming)
+                || retained_row_bytes(&rows, rows.len() + 1, incoming)
                     .is_none_or(|size| size > limits.bytes_max()))
         {
             released.push(rows.remove(0).key);
+        }
+        // Spare table capacity must never cost a view its place.
+        let needed = rows.len() + 1;
+        if rows.capacity() < needed {
+            rows.reserve_exact(1);
+        } else if retained_row_bytes(&rows, rows.capacity(), incoming)
+            .is_none_or(|size| size > limits.bytes_max())
+        {
+            rows.shrink_to(needed);
         }
         rows.push(SavedCandidateBytes {
             key,
@@ -809,7 +812,10 @@ mod tests {
     use std::error::Error as _;
 
     fn limits() -> RetainedViewLimits {
-        RetainedViewLimits::from(&rift_protocol::query::QueryConfiguration::default())
+        RetainedViewLimits::for_server(
+            &rift_protocol::query::QueryConfiguration::default(),
+            rift_protocol::configuration::SERVER_MEMORY_DEFAULT,
+        )
     }
 
     fn params() -> SearchParams {
@@ -1121,13 +1127,19 @@ mod tests {
         );
         assert_eq!(store.rows.lock().expect("rows").len(), limits.views_max());
         let mut oversized = numbered(limits.views_max() + 1);
-        // Encodes inside the message bound, but not beside the table's own charge.
+        // Fits on the wire, but exceeds this smaller server memory limit.
         oversized.pools[0].root = "x".repeat(CANDIDATE_BYTES_MAX - 8192);
         let refused = store
-            .save(&params(), &oversized, None, limits, now)
+            .save(
+                &params(),
+                &oversized,
+                None,
+                RetainedViewLimits::new(limits.views_max(), CANDIDATE_BYTES_MAX - 8192),
+                now,
+            )
             .expect_err("oversized search");
         assert!(
-            refused.to_string().contains("exceeds the byte bound"),
+            refused.to_string().contains("exceeds server.limits.memory"),
             "{refused}"
         );
         assert_eq!(
@@ -1135,6 +1147,14 @@ mod tests {
             limits.views_max(),
             "an oversized search releases nothing"
         );
+        let fitted = store
+            .save(&params(), &oversized, None, limits, now)
+            .expect("freeing older views and spare table capacity makes room");
+        assert!(matches!(selected(&fitted), Ok(Some(_))));
+        assert!(matches!(
+            selected(&views[2]),
+            Err(SymbolUnavailableReason::ViewExpired)
+        ));
     }
 
     #[test]

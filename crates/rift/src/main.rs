@@ -1,11 +1,15 @@
 //! The `rift` executable.
 
-/// Use one allocator for Rust and C allocations across Linux index rebuilds.
-#[cfg(target_os = "linux")]
 #[global_allocator]
-static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static ALLOCATOR: stats_alloc::StatsAlloc<mimalloc::MiMalloc> =
+    stats_alloc::StatsAlloc::new(mimalloc::MiMalloc);
 
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
-    Box::pin(rift::run_process()).await
+fn main() -> std::process::ExitCode {
+    rift_tracing::install_heap_reader(|| {
+        let stats = ALLOCATOR.stats();
+        stats
+            .bytes_allocated
+            .saturating_sub(stats.bytes_deallocated) as u64
+    });
+    rift::run_process()
 }

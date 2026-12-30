@@ -1355,19 +1355,16 @@ pub fn declare_search_ranges(schema: &mut Schema) {
     );
 }
 
-/// A [`QueryConfiguration`](crate::query::QueryConfiguration) states its `ByteSize` bounds
-/// as `rift:range` on each key: schema validation alone cannot compare `"1mb"` against a
-/// ceiling, so the server enforces the bounds at load and the schema carries them for readers.
-pub fn declare_query_ranges(schema: &mut Schema) {
-    use crate::configuration::ByteSize;
-    use crate::query::{QUERY_RETAINED_BYTES_MAX, QUERY_RETAINED_BYTES_MIN, QueryConfiguration};
+/// Memory bounds for `server.limits.memory`, expressed as byte sizes.
+pub fn declare_limit_ranges(schema: &mut Schema) {
+    use crate::configuration::{ByteSize, SERVER_MEMORY_MAX, SERVER_MEMORY_MIN, ServerLimits};
     annotate_property(
         schema,
-        property!(QueryConfiguration, retained_size),
+        property!(ServerLimits, memory),
         RIFT_RANGE,
         range(
-            &ByteSize::from_bytes(QUERY_RETAINED_BYTES_MIN),
-            &ByteSize::from_bytes(QUERY_RETAINED_BYTES_MAX),
+            &ByteSize::from_bytes(SERVER_MEMORY_MIN),
+            &ByteSize::from_bytes(SERVER_MEMORY_MAX),
         ),
     );
 }

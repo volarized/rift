@@ -414,7 +414,7 @@ impl OverloadContext {
         if let Some((suite, state)) = self.guarded_members.get(&symbol.item_range) {
             return Some((Some(*suite), state));
         }
-        symbol.python_overload.as_ref().map(|state| (None, state))
+        symbol.python_overload.as_deref().map(|state| (None, state))
     }
 }
 

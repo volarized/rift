@@ -717,6 +717,8 @@ mod tests {
             &[
                 ("RIFT_SOURCE_EXCLUDE", r#"["docs/**", "vendor/**"]"#),
                 ("RIFT_SEARCH_POOL_SLOTS", "4"),
+                ("RIFT_SERVER_LIMITS_CPU", "6"),
+                ("RIFT_SERVER_LIMITS_MEMORY", "8gb"),
                 ("RIFT_SERVER_PORT_RANGE_MIN", "41000"),
                 ("RIFT_SERVER_PORT_RANGE_MAX", "41999"),
             ],
@@ -731,6 +733,8 @@ mod tests {
             .collect();
         assert_eq!(excluded, ["docs/**", "vendor/**"]);
         assert_eq!(configuration.search.pool_slots, 4);
+        assert_eq!(configuration.server.limits.cpu, 6);
+        assert_eq!(configuration.server.limits.memory.bytes(), 8 << 30);
         assert_eq!(
             configuration.server.port_range.map(|range| range.min),
             Some(41_000)

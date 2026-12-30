@@ -1236,7 +1236,7 @@ impl RiftProxy {
         let operation = match request {
             ClientRequest::CallToolRequest(call) => call.params.name.as_ref(),
             ClientRequest::ReadResourceRequest(read)
-                if read.params.uri == crate::resource::MAP_URI =>
+                if crate::resource::is_map_uri(&read.params.uri) =>
             {
                 "map"
             }
@@ -4980,6 +4980,17 @@ mod tests {
         root: &std::path::Path,
         ending: usize,
     ) -> TestResult<(Successors, tokio::task::JoinHandle<()>)> {
+        let upstream = StructuredUpstream {
+            root: root.to_string_lossy().into_owned(),
+        };
+        serve_upstream(root, ending, upstream).await
+    }
+
+    async fn serve_upstream(
+        root: &std::path::Path,
+        ending: usize,
+        upstream: impl rmcp::ServerHandler + Clone + 'static,
+    ) -> TestResult<(Successors, tokio::task::JoinHandle<()>)> {
         use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let servers = Successors {
@@ -4991,9 +5002,6 @@ mod tests {
             listed: Arc::default(),
         };
         servers.record(0);
-        let upstream = StructuredUpstream {
-            root: root.to_string_lossy().into_owned(),
-        };
         let service = rmcp::transport::StreamableHttpService::new(
             move || Ok(upstream.clone()),
             Arc::new(NeverSessionManager::default()),
@@ -5014,6 +5022,78 @@ mod tests {
             let _ = axum::serve(listener, router).await;
         });
         Ok((servers, served))
+    }
+
+    #[tokio::test]
+    async fn proxy_reads_every_ranked_symbol_of_a_map_larger_than_one_frame() -> TestResult {
+        use rift_protocol::map::MapHub;
+        use rift_protocol::read::{ExactKind, SymbolAddress};
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        crate::server::hermetic_workspace(root, "")?;
+        std::fs::write(root.join("guide.md"), "# Guide\n")?;
+        let server = crate::server::RiftMcp::build_settled_unwatched(
+            root,
+            rift_index::WorkspaceIndexLimits::default(),
+        )
+        .await?;
+        let published = server.known_dependency_context().await;
+        let mut map = published.workspace_map(&|| false)?;
+        let prefix = "a".repeat(840);
+        map.hubs = (0..20_001)
+            .map(|index| MapHub {
+                symbol: SymbolAddress::parse(&format!("rift://symbol/rust/app#{prefix}{index}"))
+                    .expect("valid symbol"),
+                kind: ExactKind("function".to_owned()),
+                references: 20_001 - index,
+            })
+            .collect();
+        assert!(serde_json::to_vec(&map)?.len() > crate::transport::INBOUND_FRAME_BYTES_MAX);
+        let expected = map.hubs.clone();
+        assert!(published.map.set(map.into()).is_ok());
+        let (_servers, listener) = serve_upstream(root, 0, server).await?;
+        let proxy = RiftProxy::new(root, test_identity(), OutputPolicy::All);
+        let mut uri = crate::resource::MAP_URI.to_owned();
+        let mut seen = 0;
+        for page in 1..=expected.len() {
+            let response = proxy
+                .forward_resource(ReadResourceRequestParams::new(uri.clone()))
+                .await?;
+            let ReadResourceResponse::Complete(answer) = response else {
+                return Err("map must be complete".into());
+            };
+            let ResourceContents::TextResourceContents {
+                text,
+                uri: returned,
+                ..
+            } = &answer.contents[1]
+            else {
+                return Err("expected map JSON".into());
+            };
+            assert_eq!(returned, &uri);
+            let value: serde_json::Value = serde_json::from_str(text)?;
+            let info = &value["pagination"];
+            assert_eq!(info["page"], page);
+            assert_eq!(info["total"], expected.len());
+            assert_eq!(value.get("docs").is_some(), page == 1);
+            let hubs: Vec<MapHub> = serde_json::from_value(value["hubs"].clone())?;
+            assert!(!hubs.is_empty());
+            for hub in hubs {
+                assert_eq!(hub, expected[seen]);
+                seen += 1;
+            }
+            if seen == expected.len() {
+                assert_eq!(info["pages"], page);
+                assert!(info.get("next").is_none());
+                break;
+            }
+            uri = info["next"].as_str().ok_or("missing next page")?.to_owned();
+            assert_eq!(uri, format!("rift://map?page={}", page + 1));
+        }
+        assert_eq!(seen, expected.len());
+        listener.abort();
+        Ok(())
     }
 
     /// Forwards one `tools/list` through `proxy`, as a client's request does.

@@ -3,6 +3,7 @@
 mod blocking;
 mod checkout_watch;
 mod collection_gate;
+mod memory;
 /// Test holds on collection turns, for suites that serve a repository in their own process.
 #[cfg(any(test, feature = "fixtures"))]
 pub use collection_gate::test_hold;

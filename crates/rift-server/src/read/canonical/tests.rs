@@ -776,7 +776,10 @@ fn released_keys_stay_bounded() {
 
 #[test]
 fn retained_view_limits_read_the_accepted_configuration() {
-    let defaults = RetainedViewLimits::from(&rift_protocol::query::QueryConfiguration::default());
+    let defaults = RetainedViewLimits::for_server(
+        &rift_protocol::query::QueryConfiguration::default(),
+        rift_protocol::configuration::SERVER_MEMORY_DEFAULT,
+    );
     assert_eq!(defaults.views_max(), VIEWS_DEFAULT);
     assert_eq!(
         u64::try_from(RELEASED_KEYS_MAX),
@@ -784,15 +787,14 @@ fn retained_view_limits_read_the_accepted_configuration() {
     );
     assert_eq!(
         u64::try_from(defaults.bytes_max()).expect("default fits"),
-        rift_protocol::query::QUERY_RETAINED_BYTES_DEFAULT
+        rift_protocol::configuration::SERVER_MEMORY_DEFAULT
     );
     let configured = rift_protocol::query::QueryConfiguration {
         retained_views: 8,
-        retained_size: rift_protocol::configuration::ByteSize::from_bytes(64 << 20),
         ..Default::default()
     };
     assert_eq!(
-        RetainedViewLimits::from(&configured),
+        RetainedViewLimits::for_server(&configured, 64 << 20),
         RetainedViewLimits::new(8, 64 << 20)
     );
 }

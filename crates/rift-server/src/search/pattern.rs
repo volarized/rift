@@ -23,15 +23,71 @@ use rift_ranking::{IdentifierMatchClass, Pattern};
 
 use super::{
     HitPayloads, SearchRows, SelectedPaths, StoreAnswer, build_symbol_hit, includes, order_hits,
-    populate_symbol_lines, text_file_hit_target,
+    text_file_hit_target,
 };
-use crate::file_lines::FileLines;
-use crate::read::{ReadService, RiftError, page, project_path};
+use crate::engine_read::EngineReferences;
+use crate::read::{ReadService, RiftError, excerpt, page, project_path};
+use rift_syntax::ByteRange;
 
 /// The `[search]` bounds one `pattern` search runs under.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PatternBounds {
     compiled_bytes_max: usize,
+    matches_max: u64,
+    source_bytes_left: usize,
+}
+
+impl PatternBounds {
+    /// Most file matches one pattern search can return across the project and packages.
+    pub const PATTERN_MATCHES_MAX: u64 = 200_000;
+
+    #[cfg(test)]
+    pub(super) const fn with_matches_max(mut self, maximum: u64) -> Self {
+        self.matches_max = maximum;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) const fn with_source_bytes(mut self, bytes: usize) -> Self {
+        self.source_bytes_left = bytes;
+        self
+    }
+
+    /// Charges source text before retaining it in a pattern answer.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a search whose selected hits would retain too much source.
+    pub fn retain_source(&mut self, bytes: usize) -> Result<(), RiftError> {
+        let Some(left) = self.source_bytes_left.checked_sub(bytes) else {
+            return errors::server::read_invalid()
+                .field("pattern")
+                .violation("the matched source exceeds the size limit. Omit `source` or narrow the pattern")
+                .fail();
+        };
+        self.source_bytes_left = left;
+        Ok(())
+    }
+
+    /// Checks the number of file matches before they become search hits.
+    ///
+    /// # Errors
+    ///
+    /// Returns `invalid_request` at the first match past the limit.
+    pub fn check_matches(self, total: u64) -> Result<(), RiftError> {
+        if total <= self.matches_max {
+            return Ok(());
+        }
+        errors::server::read_invalid()
+            .field("pattern")
+            .violation(format!(
+                "the pattern matches at least {} times. One search accepts at most {} matches. \
+                 Select fewer files or packages, or narrow the pattern",
+                self.matches_max + 1,
+                self.matches_max,
+            ))
+            .fail()
+    }
 }
 
 impl From<&SearchConfiguration> for PatternBounds {
@@ -39,6 +95,8 @@ impl From<&SearchConfiguration> for PatternBounds {
     /// narrowing conversions here only guard the platform's integer widths.
     fn from(search: &SearchConfiguration) -> Self {
         Self {
+            matches_max: Self::PATTERN_MATCHES_MAX,
+            source_bytes_left: 16 * 1024 * 1024,
             compiled_bytes_max: usize::try_from(search.pattern_compiled_size.bytes())
                 .unwrap_or(usize::MAX),
         }
@@ -172,6 +230,16 @@ impl<'a> Candidate<'a> {
         spans.clone()
     }
 
+    fn matches<'p>(
+        &self,
+        pattern: &'p Pattern,
+    ) -> impl Iterator<Item = Range<usize>> + use<'a, 'p> {
+        let text = self.file.content();
+        self.spans()
+            .into_iter()
+            .flat_map(move |span| pattern.matches(text, span))
+    }
+
     fn path(&self) -> &'a ProjectPath {
         self.file.path()
     }
@@ -183,53 +251,19 @@ fn text_span(span: &Range<u64>) -> Range<usize> {
     offset(span.start)..offset(span.end)
 }
 
-/// The hits of one verification pass.
-struct Verification {
-    target: SearchParamsTarget,
-    payloads: HitPayloads,
-    results: Vec<SearchHit>,
+/// Verified ranges awaiting the combined project and package match count.
+pub struct PatternMatches {
+    selected: Box<SelectedPaths>,
+    files: Vec<(ProjectPath, Vec<Range<usize>>)>,
+    bounds: PatternBounds,
+    file_count: u64,
 }
 
-impl Verification {
-    fn new(target: SearchParamsTarget, payloads: HitPayloads) -> Self {
-        Self {
-            target,
-            payloads,
-            results: Vec::new(),
-        }
-    }
-
-    /// Records the matches `found` in one candidate, in their order.
-    fn verified(
-        &mut self,
-        candidate: &Candidate<'_>,
-        found: &[Range<usize>],
-    ) -> Result<(), RiftError> {
-        let mut file = FileMatches::new(candidate);
-        for matched in found {
-            self.record(&mut file, matched)?;
-        }
-        Ok(())
-    }
-
-    /// Records one match: a symbol hit the first time a declaration holds a match, and a
-    /// file hit for the match itself.
-    fn record(
-        &mut self,
-        file: &mut FileMatches<'_>,
-        matched: &Range<usize>,
-    ) -> Result<(), RiftError> {
-        let start = u64::try_from(matched.start).unwrap_or(u64::MAX);
-        let end = u64::try_from(matched.end).unwrap_or(u64::MAX);
-        if self.target != SearchParamsTarget::File
-            && let Some(hit) = file.declaration_hit(start, end, self.payloads)?
-        {
-            self.results.push(hit);
-        }
-        if self.target != SearchParamsTarget::Symbol {
-            self.results.push(file.match_hit(start..end, self.payloads));
-        }
-        Ok(())
+impl PatternMatches {
+    /// The project matches that count against the package search limit.
+    #[must_use]
+    pub const fn file_count(&self) -> u64 {
+        self.file_count
     }
 }
 
@@ -266,13 +300,17 @@ pub(super) fn matching_threads(
 ///
 /// # Errors
 ///
-/// Returns `read_cancelled` once `stopped` answers true, which is asked before each candidate.
+/// Returns `read_cancelled` once `stopped` answers true before a candidate, or
+/// `invalid_request` when the workers exceed the shared file match limit.
 fn matches_in(
     candidates: &[Candidate<'_>],
     pattern: &Pattern,
+    target: SearchParamsTarget,
+    bounds: PatternBounds,
     stopped: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<CandidateMatches>, RiftError> {
     let next = AtomicUsize::new(0);
+    let count = AtomicUsize::new(0);
     let (threads, several) = matching_threads(&SEVERAL_THREADS, candidates.len());
     let found = (0..threads)
         .into_par_iter()
@@ -283,15 +321,22 @@ fn matches_in(
                 let Some(candidate) = candidates.get(position) else {
                     return Ok(found);
                 };
+                bounds.check_matches(count.load(Ordering::Relaxed) as u64)?;
                 if stopped() {
                     return errors::server::read_cancelled().fail();
                 }
-                let text = candidate.file.content();
-                let matches = candidate
-                    .spans()
-                    .into_iter()
-                    .flat_map(|span| pattern.matches(text, span))
-                    .collect::<Vec<_>>();
+                let mut matches = Vec::new();
+                let mut declared = BTreeSet::new();
+                for matched in candidate.matches(pattern) {
+                    if target == SearchParamsTarget::Symbol
+                        && !candidate.first_declaration(&matched, &mut declared)
+                    {
+                        continue;
+                    }
+                    let previous = count.fetch_add(1, Ordering::Relaxed);
+                    bounds.check_matches(previous as u64 + 1)?;
+                    matches.push(matched);
+                }
                 if !matches.is_empty() {
                     found.push((position, matches));
                 }
@@ -311,41 +356,32 @@ fn matches_in(
 /// match, in a project and in a package alike. A symbol declared in several files, a type
 /// and its `impl` blocks, answers once per declaration, and repeated matches of one
 /// declaration collapse.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct PatternDeclaration<'a> {
-    file: DeclarationFile<'a>,
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct PatternDeclaration {
+    file: DeclarationFile,
     start: u64,
     end: u64,
 }
 
 /// The file a declaration sits in: a project path, or the source unit of a package file.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum DeclarationFile<'a> {
-    Path(&'a str),
-    Unit(&'a str),
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum DeclarationFile {
+    Path(String),
+    Unit(String),
 }
 
-impl<'a> PatternDeclaration<'a> {
-    /// The declaration spanning `start..end` in the project file at `path`.
-    fn in_project(path: &'a ProjectPath, start: u64, end: u64) -> Self {
-        Self {
-            file: DeclarationFile::Path(path.as_str()),
-            start,
-            end,
-        }
-    }
-
+impl PatternDeclaration {
     /// The declaration a symbol hit answers for, or `None` for another hit or a symbol hit
     /// that carries no file or no range.
     #[must_use]
-    pub fn of(hit: &'a SearchHit) -> Option<Self> {
+    pub fn of(hit: &SearchHit) -> Option<Self> {
         let SearchHitTarget::Symbol { .. } = &hit.hit else {
             return None;
         };
         let range = hit.range.as_ref()?;
         let file = match (&hit.path, &hit.unit) {
-            (Some(path), _) => DeclarationFile::Path(path.0.as_str()),
-            (None, Some(unit)) => DeclarationFile::Unit(unit.as_str()),
+            (Some(path), _) => DeclarationFile::Path(path.0.clone()),
+            (None, Some(unit)) => DeclarationFile::Unit(unit.to_string()),
             (None, None) => return None,
         };
         Some(Self {
@@ -356,66 +392,98 @@ impl<'a> PatternDeclaration<'a> {
     }
 }
 
-/// One candidate's matches as they are recorded: the declarations already answered, and
-/// the file's line starts once a file hit needs them.
-struct FileMatches<'a> {
-    candidate: &'a Candidate<'a>,
-    declared: BTreeSet<PatternDeclaration<'a>>,
-    starts: Option<Vec<usize>>,
-}
-
-impl<'a> FileMatches<'a> {
-    fn new(candidate: &'a Candidate<'a>) -> Self {
-        Self {
-            candidate,
-            declared: BTreeSet::new(),
-            starts: None,
-        }
+impl Candidate<'_> {
+    /// A symbol search retains one range per declaration, even when a pattern
+    /// matches every character of its body.
+    fn first_declaration(
+        &self,
+        matched: &Range<usize>,
+        declared: &mut BTreeSet<(u64, u64)>,
+    ) -> bool {
+        self.owner
+            .file(self.path())
+            .and_then(|parsed| parsed.enclosing_symbol(matched.start as u64, matched.end as u64))
+            .is_some_and(|symbol| declared.insert((symbol.range.start, symbol.range.end)))
     }
 
-    /// The hit for the smallest declaration holding `start..end`, when the file is parsed
-    /// and that declaration has not answered yet.
-    fn declaration_hit(
-        &mut self,
-        start: u64,
-        end: u64,
-        payloads: HitPayloads,
-    ) -> Result<Option<SearchHit>, RiftError> {
-        let owner = self.candidate.owner;
-        let Some(parsed) = owner.file(self.candidate.path()) else {
-            return Ok(None);
-        };
-        let Some(symbol) = parsed.enclosing_symbol(start, end) else {
-            return Ok(None);
-        };
-        let declaration = PatternDeclaration::in_project(
-            self.candidate.path(),
-            symbol.range.start,
-            symbol.range.end,
-        );
-        if !self.declared.insert(declaration) {
-            return Ok(None);
+    fn verified(
+        &self,
+        found: &[Range<usize>],
+        target: SearchParamsTarget,
+        results: &mut Vec<SearchHit>,
+    ) -> Result<(), RiftError> {
+        let mut declared = BTreeSet::new();
+        for matched in found {
+            let start = matched.start as u64;
+            let end = matched.end as u64;
+            if target != SearchParamsTarget::File
+                && let Some(parsed) = self.owner.file(self.path())
+                && let Some(symbol) = parsed.enclosing_symbol(start, end)
+                && (target == SearchParamsTarget::Symbol
+                    || declared.insert((symbol.range.start, symbol.range.end)))
+            {
+                let matched = SymbolMatch {
+                    file: parsed,
+                    symbol,
+                    // A pattern hit carries no score, so the identifier rank no reader weighs is
+                    // the one class a text match reaches a declaration through.
+                    rank: IdentifierMatchClass::Substring.into(),
+                };
+                results.push(build_symbol_hit(
+                    self.owner,
+                    matched,
+                    None,
+                    vec![MatchedField::Content],
+                    HitPayloads::default(),
+                )?);
+            }
+            if target != SearchParamsTarget::Symbol {
+                results.push(self.match_hit(start..end));
+            }
         }
-        let matched = SymbolMatch {
-            file: parsed,
-            symbol,
-            // A pattern hit carries no score, so the identifier rank no reader weighs is
-            // the one class a text match reaches a declaration through.
-            rank: IdentifierMatchClass::Substring.into(),
-        };
-        build_symbol_hit(owner, matched, None, vec![MatchedField::Content], payloads).map(Some)
+        Ok(())
     }
 
-    /// The file hit for one match: its byte range, its line, and the line itself when
-    /// the request asked for `source`.
-    fn match_hit(&mut self, matched: Range<u64>, payloads: HitPayloads) -> SearchHit {
-        let file = self.candidate.file;
-        let text = file.content();
-        let starts = self.starts.get_or_insert_with(|| line_starts(text));
-        let line = line_of(starts, matched.start);
-        let hit = match self.candidate.owner.file(file.path()) {
+    /// Attaches line numbers and the requested source to this file's selected hits.
+    fn populate(
+        &self,
+        hits: Vec<&mut SearchHit>,
+        source: bool,
+        bounds: &mut PatternBounds,
+    ) -> Result<(), RiftError> {
+        let mut file_lines = None;
+        let mut symbol_lines = None;
+        for hit in hits {
+            let Some(range) = &hit.range else { continue };
+            let (line, text) = if matches!(hit.hit, SearchHitTarget::Symbol { .. })
+                && let Some(parsed) = self.owner.file(self.path())
+            {
+                let starts = symbol_lines.get_or_insert_with(|| line_starts(parsed.source()));
+                let range = ByteRange {
+                    start: range.start,
+                    end: range.end,
+                };
+                (line_of(starts, range.start), excerpt(parsed, range))
+            } else {
+                let text = self.file.content();
+                let starts = file_lines.get_or_insert_with(|| line_starts(text));
+                let line = line_of(starts, range.start);
+                (line, matched_line(text, starts, line))
+            };
+            hit.line = Some(line);
+            if source {
+                bounds.retain_source(text.len())?;
+                hit.source = Some(text.to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    fn match_hit(&self, matched: Range<u64>) -> SearchHit {
+        let file = self.file;
+        let hit = match self.owner.file(file.path()) {
             Some(parsed) => SearchHitTarget::File {
-                size: u64::try_from(text.len()).unwrap_or(u64::MAX),
+                size: file.content().len() as u64,
                 languages: vec![parsed.syntax().language().clone()],
             },
             None => text_file_hit_target(file),
@@ -424,14 +492,12 @@ impl<'a> FileMatches<'a> {
             hit,
             score: None,
             matched_by: vec![MatchedField::Content],
-            source: payloads
-                .source
-                .then(|| matched_line(text, starts, line).to_owned()),
+            source: None,
             range: Some(TextRange {
                 start: matched.start,
                 end: matched.end,
             }),
-            line: Some(line),
+            line: None,
             path: Some(project_path(file.path())),
             unit: None,
             traversal_path: None,
@@ -451,63 +517,162 @@ fn matched_line<'t>(text: &'t str, starts: &[usize], line: u64) -> &'t str {
 }
 
 impl ReadService {
-    /// Answers the project side of a `pattern` search.
+    /// Verifies project files without building hits, so a package count can
+    /// refuse the whole search before either side builds rows.
     ///
-    /// The store's candidates name the files and rows to verify; a notebook and a file
-    /// holding a line longer than one chunk join them whole, and so does every
-    /// `paths.force_include` file. A pattern with no prefilter verifies every held file
-    /// whole under the same bounds. The hits carry no
-    /// score, so `relevance` keeps them in path order, then by offset, a declaration at
-    /// its first match. A `global` scope verifies no project file: its matches come from
-    /// the packages alone, which the caller adds.
+    /// # Errors
     ///
-    /// The caller waits for trigram readiness before selecting the store's rows. An answer
-    /// that carries no selection verifies every held file whole too, and gives the same hits.
-    ///
-    /// The search ends with `read_cancelled` once `stopped` answers true, which it asks
-    /// before each file.
-    pub(super) fn search_pattern(
+    /// Returns the validation, matching, or cancellation failure.
+    pub fn prepare_pattern(
         &self,
-        (params, rows): (&SearchParams, SearchRows),
+        params: &SearchParams,
+        store: &StoreAnswer,
+        references: &EngineReferences,
+        stopped: &(dyn Fn() -> bool + Sync),
+    ) -> Result<PatternMatches, RiftError> {
+        self.validate_dependency_scope(
+            &params.scope,
+            crate::read::is_git_revision(params.revision.as_ref()),
+        )?;
+        let Some(pattern) = self.validated_pattern(params, store, references)? else {
+            return errors::server::read_invalid()
+                .field("pattern")
+                .violation("missing pattern")
+                .fail();
+        };
+        self.match_pattern(params, &pattern, store, stopped)
+    }
+
+    pub(super) fn match_pattern(
+        &self,
+        params: &SearchParams,
         pattern: &Pattern,
         store: &StoreAnswer,
         stopped: &(dyn Fn() -> bool + Sync),
-    ) -> Result<SearchResult, RiftError> {
+    ) -> Result<PatternMatches, RiftError> {
         self.accept_search_revision(params)?;
-        let limit = rows.limit(params)?;
         let selected = self.selected_paths(params.paths.as_ref())?;
         let candidates = if params.scope == SearchScope::Global {
             Vec::new()
         } else {
             self.pattern_candidates(pattern, store.pattern_candidates(), &selected)?
         };
-        let mut verification = Verification::new(params.target, HitPayloads::requested(params));
-        for (position, found) in matches_in(&candidates, pattern, stopped)? {
+        let bounds = store.pattern_bounds();
+        let found = matches_in(&candidates, pattern, params.target, bounds, stopped)?;
+        let file_count = found.iter().map(|(_, ranges)| ranges.len() as u64).sum();
+        let files = found
+            .into_iter()
+            .map(|(position, ranges)| (candidates[position].path().clone(), ranges))
+            .collect();
+        Ok(PatternMatches {
+            selected: Box::new(selected),
+            files,
+            bounds,
+            file_count,
+        })
+    }
+
+    fn pattern_candidate<'a>(
+        &'a self,
+        selected: &'a SelectedPaths,
+        path: &ProjectPath,
+    ) -> Result<Candidate<'a>, RiftError> {
+        let (owner, file) = selected
+            .force_include
+            .as_ref()
+            .and_then(|extra| extra.text_file(path).map(|file| (extra, file)))
+            .or_else(|| {
+                self.index()
+                    .text_file(path)
+                    .map(|file| (self.index(), file))
+            })
+            .ok_or_else(|| errors::server::read_not_found().path(path.as_str()).error())?;
+        Ok(Candidate::whole(owner, file))
+    }
+
+    /// Build hits only after the combined count is accepted. A package read
+    /// that needs another page of source uses these hits to find that page.
+    ///
+    /// # Errors
+    ///
+    /// Returns cancellation or a hit assembly failure.
+    pub fn pattern_hits(
+        &self,
+        target: SearchParamsTarget,
+        matches: &PatternMatches,
+        stopped: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Vec<SearchHit>, RiftError> {
+        let mut results = Vec::new();
+        for (path, found) in &matches.files {
             if stopped() {
                 return errors::server::read_cancelled().fail();
             }
-            verification.verified(&candidates[position], &found)?;
+            self.pattern_candidate(&matches.selected, path)?.verified(
+                found,
+                target,
+                &mut results,
+            )?;
         }
-        let mut results = verification.results;
+        Ok(results)
+    }
+
+    /// Builds the accepted hits on the same publication, then attaches lines and
+    /// source only to the window selected by `select`, including a package merge.
+    ///
+    /// # Errors
+    ///
+    /// Returns a cancellation, a hit assembly failure or a source size refusal.
+    pub fn finish_pattern(
+        &self,
+        (params, rows): (&SearchParams, SearchRows),
+        matches: &PatternMatches,
+        stopped: &(dyn Fn() -> bool + Sync),
+        select: impl FnOnce(SearchResult) -> SearchResult,
+    ) -> Result<SearchResult, RiftError> {
+        let limit = rows.limit(params)?;
+        let mut results = self.pattern_hits(params.target, matches, stopped)?;
+        let mut bounds = matches.bounds;
+        let selected = &matches.selected;
         let mut warnings = self.warnings();
         warnings.extend(selected.warnings());
         if params.order != ResultOrder::Relevance {
             order_hits(&mut results, params.order);
         }
-        let (mut results, pagination) = page(results, params.page, limit);
-        populate_symbol_lines(
-            &mut results,
-            self.index(),
-            selected.force_include.as_ref(),
-            &mut FileLines::default(),
-        )?;
-        Ok(SearchResult {
+        let (results, pagination) = page(results, params.page, limit);
+        let mut answer = select(SearchResult {
             view: None,
             revision: Some(self.served_revision()?),
             results,
             pagination,
             warnings,
-        })
+        });
+        // A file can appear throughout an identity-ordered page. Group its hits
+        // without changing their order so only one file's line starts are held.
+        let mut by_path = BTreeMap::new();
+        for hit in &mut answer.results {
+            if let Some(path) = &hit.path {
+                by_path
+                    .entry(path.0.clone())
+                    .or_insert_with(Vec::new)
+                    .push(hit);
+            } else if let Some(source) = &hit.source {
+                bounds.retain_source(source.len())?;
+            }
+        }
+        for (path, hits) in by_path {
+            let path = ProjectPath::new(path).map_err(|error| {
+                errors::server::read_invalid()
+                    .field("path")
+                    .violation(error.to_string())
+                    .error()
+            })?;
+            self.pattern_candidate(selected, &path)?.populate(
+                hits,
+                params.include.source,
+                &mut bounds,
+            )?;
+        }
+        Ok(answer)
     }
 
     /// The store's selected rows in path order, screened by the request's `paths`, with
@@ -522,8 +687,7 @@ impl ReadService {
         let Some(selection) = selection.filter(|_| pattern.prefilter().is_some()) else {
             let every = index
                 .searched_text_files()
-                .map(|file| Candidate::whole(index, file))
-                .collect();
+                .map(|file| Candidate::whole(index, file));
             return Ok(self.screened(every, selected));
         };
         if let Some(unindexed) = selection.unindexed() {
@@ -543,12 +707,11 @@ impl ReadService {
     /// whole, in path order. A file named twice is verified as its later entry names it.
     fn screened<'a>(
         &'a self,
-        chosen: Vec<Candidate<'a>>,
+        chosen: impl Iterator<Item = Candidate<'a>>,
         selected: &'a SelectedPaths,
     ) -> Vec<Candidate<'a>> {
         let index = self.index();
         let mut files: BTreeMap<&'a ProjectPath, Candidate<'a>> = chosen
-            .into_iter()
             .filter(|candidate| includes(selected.matcher.as_ref(), index.root(), candidate.path()))
             .map(|candidate| (candidate.path(), candidate))
             .collect();
@@ -565,9 +728,12 @@ impl ReadService {
     /// `rows` as the files to verify, and every file the trigram index cannot rule out,
     /// whole: its whole-file candidates follow the selected rows, so a file both name is
     /// verified whole.
-    fn selected_candidates<'a>(&'a self, rows: &'a [PatternCandidate]) -> Vec<Candidate<'a>> {
+    fn selected_candidates<'a>(
+        &'a self,
+        rows: &'a [PatternCandidate],
+    ) -> impl Iterator<Item = Candidate<'a>> {
         let index = self.index();
-        let rows = rows.iter().filter_map(|chosen| {
+        let rows = rows.iter().filter_map(move |chosen| {
             let file = index.text_file(chosen.path())?;
             let spans = chosen.spans().iter().map(text_span).collect();
             Some(Candidate {
@@ -578,7 +744,7 @@ impl ReadService {
         });
         let whole = index
             .whole_file_candidates()
-            .map(|file| Candidate::whole(index, file));
-        rows.chain(whole).collect()
+            .map(move |file| Candidate::whole(index, file));
+        rows.chain(whole)
     }
 }

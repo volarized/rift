@@ -20,6 +20,12 @@ pub(crate) struct ObjectBytes {
 }
 
 impl WorkspaceContentCache {
+    /// Releases cached Git objects. Readers keep the objects they still use.
+    pub fn clear_objects(&self) {
+        let previous = std::mem::take(&mut *lock(&self.object_bytes));
+        drop(previous);
+    }
+
     /// Reads a resolved Git file or shares its immutable object bytes.
     ///
     /// The caller resolves access and entry modes before this lookup. Entry and retained-byte
@@ -603,6 +609,10 @@ mod tests {
             .clone()
             .git_source_bytes(&file(root, "first"), limits)?;
         assert!(Arc::ptr_eq(&first, &again));
+        cache.clear_objects();
+        assert_eq!(lock(&cache.object_bytes).bytes, 0);
+        assert!(lock(&cache.object_bytes).entries.is_empty());
+        assert_eq!(&**first, b"first");
         let second = cache.git_source_bytes(&file(root, "second"), limits)?;
         assert!(!Arc::ptr_eq(&first, &second));
         assert_eq!(&**first, b"first");

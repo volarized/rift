@@ -10,14 +10,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-_STATS = (
-    Path(__file__).resolve().parents[3] / "test-support/global-empty-stats.json"
-).read_bytes()
-_PAGE = json.loads(
-    (
-        Path(__file__).resolve().parents[3] / "test-support/global-empty-page.json"
-    ).read_bytes()
-)
+_ANSWERS = Path(__file__).resolve().parents[3] / "crates/rift-mcp/tests/fixtures/global"
+_STATS = (_ANSWERS / "empty-stats.json").read_bytes()
+_PAGE = json.loads((_ANSWERS / "empty-page.json").read_bytes())
 _LOCK = threading.Lock()
 
 

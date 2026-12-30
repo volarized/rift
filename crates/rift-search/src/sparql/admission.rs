@@ -41,6 +41,8 @@ pub(super) struct Admission {
     pub(super) symbol_only: bool,
     /// The names of all symbols whose facts a query of symbols alone reads, while it states them.
     pub(super) symbol_names: Option<BTreeSet<String>>,
+    /// The addresses that cover every symbol pattern, when the query lists them.
+    pub(super) symbol_addresses: Option<BTreeSet<String>>,
     pub(super) history: super::requirements::HistoryRequirements,
     pub(super) named_local: bool,
     pub(super) embedded_patterns: usize,
@@ -48,7 +50,7 @@ pub(super) struct Admission {
     /// What kept `semantics` from being selected, as a refusal names it.
     pub(super) unserved: Option<String>,
     /// The constant names that select every fact the patterns read, while they do.
-    pub(super) names: Option<BTreeSet<String>>,
+    pub(super) selection: Option<super::inventory::NamedSelection>,
     pub(super) reification: EdgeReification,
     /// The predicates of the facts outside retrieval services that can take part in the answer,
     /// or `None` when every fact can. Whether the local graph has a fact at all is no part of it.
@@ -128,12 +130,16 @@ pub(super) fn admit(query: &mut Query, limits: &GraphLimits) -> Result<Admission
         },
         symbol_only: !describes,
         symbol_names: Some(BTreeSet::new()),
+        symbol_addresses: Some(BTreeSet::new()),
         history: super::requirements::HistoryRequirements {
             supported: !describes,
             ..Default::default()
         },
         semantics: (!describes).then(SemanticInventory::default),
-        names: Some(BTreeSet::new()),
+        selection: (!describes).then_some(super::inventory::NamedSelection {
+            names: BTreeSet::new(),
+            calls_only: true,
+        }),
         predicates: (!describes).then(BTreeSet::new),
         named_local,
         ..Admission::default()
@@ -184,6 +190,7 @@ pub(super) fn admit(query: &mut Query, limits: &GraphLimits) -> Result<Admission
     if named_local && !admission.retrieval.is_empty() {
         return refused("explicit FROM with a retrieval service");
     }
+    retrieval::select_files(root, &mut admission.retrieval)?;
     Ok(admission)
 }
 
@@ -365,18 +372,17 @@ fn admit_pattern<'a>(
         }
         QueryExpression::Graph { name, .. } if !pending.in_retrieval => {
             admission.base.any = true;
+            // Any symbol can keep the graph from being empty.
+            admission.symbol_names = None;
+            admission.symbol_addresses = None;
             if matches!(name, NamedNodePattern::NamedNode(name) if name.as_str() == super::LOCAL_GRAPH)
             {
                 admission.named_local = true;
-                // `GRAPH` answers nothing when the graph is empty, and a symbol of any name
-                // can keep it from being so.
-                admission.symbol_names = None;
             } else {
                 admission.symbol_only = false;
                 admission.history.supported = false;
                 admission.refuse_inventory(format!("GRAPH {name}"));
                 admission.read_predicates(None);
-                admission.symbol_names = None;
             }
         }
         QueryExpression::Path { path, .. } if !pending.in_retrieval => {
@@ -386,7 +392,7 @@ fn admit_pattern<'a>(
             admission.history.supported = false;
             admission.include(|required, _| required.include_path(path));
             admission.read_predicates(path_predicates(path));
-            admission.names = None;
+            admission.selection = None;
         }
         QueryExpression::Bgp { patterns } if !pending.in_retrieval && !patterns.is_empty() => {
             admission.base.any = true;
@@ -394,6 +400,11 @@ fn admit_pattern<'a>(
             admission.reify_predicates(patterns);
             let symbols = SymbolTerms::within(patterns, &pending.symbols);
             admission.history.include_patterns(patterns, &symbols);
+            admission.symbol_addresses =
+                admission.symbol_addresses.take().and_then(|mut addresses| {
+                    addresses.extend(symbols.addresses()?);
+                    Some(addresses)
+                });
             admission.symbol_names = admission.symbol_names.take().and_then(|mut names| {
                 names.extend(symbols.names()?);
                 Some(names)
@@ -410,9 +421,11 @@ fn admit_pattern<'a>(
             admission.include(|required, reifier| {
                 required.include_patterns(patterns, &pending.symbols, &mut reifier.required)
             });
-            admission.names = admission.names.take().and_then(|mut names| {
-                names.extend(super::inventory::constant_names(patterns)?);
-                Some(names)
+            admission.selection = admission.selection.take().and_then(|mut selection| {
+                let pattern = super::inventory::constant_names(patterns)?;
+                selection.names.extend(pattern.names);
+                selection.calls_only &= pattern.calls_only;
+                Some(selection)
             });
             admission.symbol_only &= super::requirements::symbol_patterns(patterns, &symbols)
                 .is_some_and(|selection| {

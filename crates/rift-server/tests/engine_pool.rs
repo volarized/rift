@@ -299,6 +299,13 @@ async fn a_request_held_in_one_slot_leaves_other_engines_serving() {
     references_through(&pool, "python")
         .await
         .expect("the second engine serves while the first slot is held");
+    let idle = LspProcessKey::named("free");
+    assert_ne!(pool.state_for_key(&idle), Some(LspState::Stopped));
+    pool.shutdown_idle().await;
+    assert_eq!(pool.state_for_key(&idle), Some(LspState::Stopped));
+    references_through(&pool, "python")
+        .await
+        .expect("a new request reopens the idle engine");
     tokio::task::spawn_blocking(move || std::fs::write(&gate, b"go\n"))
         .await
         .expect("the gate writer joins")

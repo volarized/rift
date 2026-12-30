@@ -441,7 +441,7 @@ pub(crate) struct PublishedWorkspace {
     /// Visible files left out by the per-file bound, keyed for observation comparisons.
     visible_refused: Arc<BTreeMap<ProjectPath, rift_index::WorkspaceIndexWarning>>,
     /// Workspace orientation computed on the first `rift://map` read of this publication.
-    pub(crate) map: Arc<tokio::sync::OnceCell<WorkspaceMap>>,
+    pub(crate) map: Arc<tokio::sync::OnceCell<crate::resource::CachedMap>>,
     pub(crate) epoch: u64,
 }
 
@@ -547,14 +547,14 @@ impl PublishedWorkspace {
         let map = if self.configuration.file_state == configuration.file_state {
             Arc::clone(&self.map)
         } else if let Some(map) = self.map.get() {
-            let mut map = map.clone();
+            let mut cached = map.clone();
             update_map_configuration(
-                &mut map,
+                &mut cached.map,
                 &self.reads,
                 self.preparation.as_ref(),
                 &configuration,
             );
-            Arc::new(tokio::sync::OnceCell::from(map))
+            Arc::new(tokio::sync::OnceCell::from(cached))
         } else {
             Arc::default()
         };
@@ -1668,6 +1668,19 @@ impl ConfigurationFileState {
 }
 
 impl IndexValidation {
+    pub(crate) fn release_answer(&self) -> bool {
+        self.local_views
+            .get()
+            .and_then(|views| views.get())
+            .is_some_and(rift_server::LocalSymbolViews::release_oldest)
+    }
+
+    pub(crate) async fn stop_idle_engines(&self) {
+        if let Some(engines) = self.engines.get() {
+            engines.shutdown_idle().await;
+        }
+    }
+
     /// Creates one bounded invalidation stream and its receiver.
     pub(crate) fn new(paths_max: usize) -> (Arc<Self>, mpsc::Receiver<()>) {
         Self::with_read_preparation(paths_max, true)
@@ -1794,8 +1807,13 @@ impl IndexValidation {
     fn bound_local_views(&self, published: &PublishedWorkspace) {
         if let Some(views) = self.local_views.get().and_then(|views| views.get()) {
             let limits = published.configuration.is_accepted().then(|| {
-                rift_server::RetainedViewLimits::from(
+                let limits = self.server_settings().map_or_else(
+                    || published.configuration.server_configuration().limits,
+                    |settings| settings.current().limits,
+                );
+                rift_server::RetainedViewLimits::for_server(
                     &published.configuration.search_configuration().query,
+                    limits.memory.bytes(),
                 )
             });
             views.accept_limits(limits);
@@ -3041,7 +3059,7 @@ impl PendingWatcher {
         let permit = loop {
             match lanes
                 .collection
-                .admit("workspace watch", &validation.cancellation)
+                .admit_blocking("workspace watch", &validation.cancellation)
                 .await
             {
                 Ok(permit) => break permit,
@@ -4698,15 +4716,19 @@ async fn prepare_behind(
     let retired = Arc::downgrade(&published);
     drop(published);
     if !(whole.edits_prepared() && whole.uses_prepared() && whole.counts_prepared()) {
-        drop(tokio::task::spawn_blocking(move || prepare_tables(&whole)));
+        drop(tokio::task::spawn_blocking(move || {
+            whole.content_cache().on_workers(|| prepare_tables(&whole));
+        }));
     }
     if index.view_prepared() {
         return;
     }
     let _ = tokio::task::spawn_blocking(move || {
         rift_tracing::traced!(component = "index", operation = "index.prepare_view", {
-            index.prepare_view(&|| {
-                observed.load(Ordering::SeqCst) > epoch || retired.strong_count() == 0
+            index.content_cache().on_workers(|| {
+                index.prepare_view(&|| {
+                    observed.load(Ordering::SeqCst) > epoch || retired.strong_count() == 0
+                });
             });
         });
     })
@@ -5608,11 +5630,16 @@ type CountedPublication =
 
 /// Counts the symbols and edges of `reads` on the blocking pool, beside the write that
 /// commits them.
-fn count_published(target: IndexCountsTarget, reads: Arc<ReadService>) -> CountedPublication {
+fn count_published(
+    target: IndexCountsTarget,
+    reads: Arc<ReadService>,
+    lane: crate::blocking::CollectionLane,
+) -> CountedPublication {
     tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         target.wait_while_held();
-        let counts = crate::index_management::IndexCounts::capture(&reads);
+        let counts =
+            lane.blocking_analysis(|| crate::index_management::IndexCounts::capture(&reads));
         (target, counts)
     })
 }
@@ -5705,11 +5732,13 @@ impl<Store: LexicalStore> LexicalTask<Store> {
             phase = "start",
             "lexical commit committing"
         );
-        let counted = self
-            .queue
-            .counts_target
-            .get()
-            .map(|target| count_published(target.clone(), Arc::clone(&commit.published.reads)));
+        let counted = self.queue.counts_target.get().map(|target| {
+            count_published(
+                target.clone(),
+                Arc::clone(&commit.published.reads),
+                self.collection.clone(),
+            )
+        });
         let outcome = self.transaction(commit, whole_owed, repository_base).await;
         let next_base = outcome.is_ok().then_some(revision);
         // A refused commit already recorded its cause, which the store is now owed.
@@ -7134,11 +7163,9 @@ fn awaits_same_context(current: &PublishedWorkspace, pending: &PublishedWorkspac
 /// Reads the dependency context the complete publication `pending` awaits and publishes it
 /// as a second publication over the same index.
 ///
-/// The read runs on the runtime's blocking pool and holds no worker lane permit:
-/// that executor's permits bound requests and rebuilds together, so a version probe that
-/// hangs there would keep one of them from every rebuild. Here it holds one pool thread
-/// and nothing a rebuild waits for. No rebuild reads the context, so this task is the one
-/// owner of the version probes, for the first read and for every later one.
+/// The read runs on the runtime's blocking pool, outside the CPU pool shared by requests
+/// and rebuilds. A version probe waiting for a child must leave the CPU workers available.
+/// This task alone runs the version probes for the first read and every later one.
 ///
 /// The read holds the validation weakly: a server dropped without a stop drops its
 /// validation, whose drop cancels the read, and the read then publishes nothing.
@@ -7570,7 +7597,6 @@ impl CommitPreparer<'_> {
             );
         }
         let taken = current.reads.begin_preparation(commit)?;
-        let threads = self.lanes.read.rayon_pool.current_num_threads();
         let validation = Arc::downgrade(self.validation);
         let found = whole_index_beneath(&current);
         let work = crate::peers::Yielding {
@@ -7592,7 +7618,6 @@ impl CommitPreparer<'_> {
             let awaited = Arc::clone(&reads);
             let prepared = work
                 .run_awaited(
-                    threads,
                     move || awaited.is_comparison_waiting(),
                     move |gives_way| reads.prepare_commit(gives_way),
                 )
@@ -8713,8 +8738,17 @@ pub(crate) mod lexical_double {
     /// 2.4 s from start to end on the slowest CI runner, macos-15-intel, so a runner three
     /// times slower still ends every wait inside half of it.
     pub(crate) const LANE_WAIT_MAX: Duration = Duration::from_secs(15);
-    /// Wait between two reads of a store the lane has not stamped yet.
-    pub(crate) const LANE_POLL: Duration = Duration::from_millis(50);
+    /// Time between checks for work on another thread.
+    const LANE_POLL: Duration = Duration::from_millis(50);
+
+    /// A paused Tokio clock can run through every attempt before the worker gets a turn.
+    /// A blocking task keeps that clock still while the worker gets real time to run.
+    pub(super) async fn wait_for_lane_poll() {
+        tokio::task::spawn_blocking(|| std::thread::sleep(LANE_POLL))
+            .await
+            .expect("the wait between lane polls must finish");
+    }
+
     /// Bounds that never leave a unit out and never split a write into parts.
     pub(crate) const UNBOUNDED: LexicalLaneBounds = LexicalLaneBounds {
         unit_bytes_max: usize::MAX,
@@ -8945,7 +8979,7 @@ pub(crate) mod lexical_double {
                 if calls.len() >= count {
                     return Ok(calls);
                 }
-                tokio::time::sleep(LANE_POLL).await;
+                wait_for_lane_poll().await;
             }
             Err(format!("the store never saw {count} writes: {:?}", self.calls()).into())
         }
@@ -9231,7 +9265,9 @@ pub(crate) mod tests {
     use tokio::sync::{Barrier as AsyncBarrier, RwLock};
     use tokio_util::sync::CancellationToken;
 
-    use super::lexical_double::{LANE_ATTEMPTS_MAX, LANE_POLL, LANE_WAIT_MAX, StoreDouble};
+    use super::lexical_double::{
+        LANE_ATTEMPTS_MAX, LANE_WAIT_MAX, StoreDouble, wait_for_lane_poll,
+    };
     use super::{
         ChangeSet, ConfigurationFileState, IndexState, IndexValidation, LEXICAL_COMMIT_TIMEOUT,
         LEXICAL_COMMIT_TIMEOUT_MAX, LEXICAL_HELD_PATHS_MAX, LEXICAL_HELD_REVISIONS_MAX,
@@ -10302,7 +10338,7 @@ pub(crate) mod tests {
 
         fs::write(
             fixture.root().join("rift.toml"),
-            "[server]\nnum_workers = 2\n",
+            "[server]\nlimits.cpu = 2\n",
         )?;
         let (moved, other) = capture()?;
         assert_eq!(
@@ -13345,15 +13381,15 @@ pub(crate) mod tests {
         for root in [&project, &registered] {
             let mut previous = stable_candidate(root, 0)?;
             for (step, text, is_accepted) in [
-                ("added", Some("[server]\nnum_workers = 2\n"), true),
-                ("changed", Some("[server]\nnum_workers = 16\n"), true),
+                ("added", Some("[server]\nlimits.cpu = 2\n"), true),
+                ("changed", Some("[server]\nlimits.cpu = 16\n"), true),
                 (
                     "commented",
-                    Some("# harbor\n[server]\nnum_workers = 16\n"),
+                    Some("# harbor\n[server]\nlimits.cpu = 16\n"),
                     true,
                 ),
-                ("broken", Some("[server\nnum_workers = 16\n"), false),
-                ("repaired", Some("[server]\nnum_workers = 3\n"), true),
+                ("broken", Some("[server\nlimits.cpu = 16\n"), false),
+                ("repaired", Some("[server]\nlimits.cpu = 3\n"), true),
                 ("removed", None, true),
             ] {
                 let case = format!("{}: {step}", root.display());
@@ -13412,7 +13448,7 @@ pub(crate) mod tests {
         fs::write(root.join(path.as_str()), hidden)?;
         let mut previous = stable_candidate(root, 0)?;
         for workers in [2, 16] {
-            let text = format!("{hidden}[server]\nnum_workers = {workers}\n");
+            let text = format!("{hidden}[server]\nlimits.cpu = {workers}\n");
             fs::write(root.join(path.as_str()), text)?;
             let (published, change_set) = rebuilt_naming(root, &previous, &path)?;
             assert_eq!(changed_paths(&change_set), Some(Vec::new()), "{workers}");
@@ -13436,7 +13472,7 @@ pub(crate) mod tests {
         fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
         fs::write(root.join("gone.rs"), "pub fn gone() {}\n")?;
         let previous = stable_candidate(root, 0)?;
-        fs::write(root.join("rift.toml"), "[server]\nnum_workers = 2\n")?;
+        fs::write(root.join("rift.toml"), "[server]\nlimits.cpu = 2\n")?;
         fs::write(root.join("lib.rs"), "pub fn lantern() {}\n")?;
         fs::write(root.join("added.rs"), "pub fn added() {}\n")?;
         fs::remove_file(root.join("gone.rs"))?;
@@ -14236,7 +14272,9 @@ pub(crate) mod tests {
     /// Files keep changing: every capture meets a later observation of a file the
     /// publication does not hold. The capture that started still publishes what it read,
     /// under its own epoch, and the later file reaches the following publication.
-    #[tokio::test(start_paused = true)]
+    // A Rayon capture runs outside Tokio. A paused clock can jump to the
+    // deadline while the first capture is still running.
+    #[tokio::test]
     async fn supervisor_publishes_each_capture_while_files_keep_changing() -> TestResult {
         let directory = pinned_workspace()?;
         fs::write(directory.path().join("lib.rs"), "pub fn before() {}\n")?;
@@ -14396,7 +14434,9 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
+    // A Rayon capture runs outside Tokio. A paused clock can jump to the
+    // deadline while the first capture is still running.
+    #[tokio::test]
     async fn supervisor_records_a_superseded_rebuild_with_both_epochs() -> TestResult {
         let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
         let directory = pinned_workspace()?;
@@ -14569,7 +14609,7 @@ pub(crate) mod tests {
         const TRIES_MAX: usize = 600;
         for number in 0..TRIES_MAX {
             fs::write(path, format!("pub fn change_{epoch}_{number}() {{}}\n"))?;
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            wait_for_lane_poll().await;
             let observed = validation.observed_epoch.load(Ordering::Acquire);
             if observed > epoch {
                 return Ok(observed);
@@ -16643,7 +16683,7 @@ pub(crate) mod tests {
             if rows_lacking_trigrams(index, tree_revision).await? == 0 {
                 return Ok(());
             }
-            tokio::time::sleep(LANE_POLL).await;
+            wait_for_lane_poll().await;
         }
         Err("the lane never caught the trigram index up".into())
     }
@@ -17196,7 +17236,7 @@ pub(crate) mod tests {
             if index.tree_revision().await?.as_deref() == Some(tree_revision) {
                 return Ok(());
             }
-            tokio::time::sleep(LANE_POLL).await;
+            wait_for_lane_poll().await;
         }
         Err(format!("the lane never stamped {tree_revision}").into())
     }
@@ -17211,7 +17251,7 @@ pub(crate) mod tests {
             if lane.commit_state(tree_revision) == state {
                 return Ok(());
             }
-            tokio::time::sleep(LANE_POLL).await;
+            wait_for_lane_poll().await;
         }
         Err(format!(
             "the lane never reported {tree_revision} as {state:?}: {:?}",
@@ -17230,7 +17270,7 @@ pub(crate) mod tests {
             if lane.commit_report(tree_revision).write == Some("running") {
                 return Ok(());
             }
-            tokio::time::sleep(LANE_POLL).await;
+            wait_for_lane_poll().await;
         }
         Err(format!(
             "the lane never ran the write for {tree_revision}: {:?}",
@@ -17249,7 +17289,7 @@ pub(crate) mod tests {
             if let LexicalCommitState::Owed { cause } = lane.commit_state(tree_revision) {
                 return Ok(cause);
             }
-            tokio::time::sleep(LANE_POLL).await;
+            wait_for_lane_poll().await;
         }
         Err(format!(
             "the lane never reported {tree_revision} as owed: {:?}",
@@ -17264,7 +17304,7 @@ pub(crate) mod tests {
             if lane.has_ended() {
                 return Ok(());
             }
-            tokio::time::sleep(LANE_POLL).await;
+            wait_for_lane_poll().await;
         }
         Err("the lane never ended".into())
     }
@@ -18340,7 +18380,7 @@ pub(crate) mod tests {
             );
         }
         for table in [
-            "[server]\nnum_workers = 2\n",
+            "[server]\nlimits.cpu = 2\n",
             "[dependencies]\nresolution = \"static\"\n",
             "[source]\nfiles = 1000\n",
             "[source]\nexclude = [\"generated/**\"]\n",
@@ -18678,7 +18718,7 @@ pub(crate) mod tests {
             if taken {
                 return true;
             }
-            tokio::time::sleep(LANE_POLL).await;
+            wait_for_lane_poll().await;
         }
         false
     }
@@ -18832,7 +18872,7 @@ pub(crate) mod tests {
                 attempts
                     .next()
                     .ok_or_else(|| format!("the lane still holds publication {epoch}"))?;
-                tokio::time::sleep(LANE_POLL).await;
+                wait_for_lane_poll().await;
             }
         }
         cancellation.cancel();
@@ -18859,7 +18899,7 @@ pub(crate) mod tests {
             attempts
                 .next()
                 .ok_or("the lane prepares no edit over the publication")?;
-            tokio::time::sleep(LANE_POLL).await;
+            wait_for_lane_poll().await;
         }
         // The lane was the last to hold the publication, so no query can ask for its view.
         assert!(!index.view_prepared());
@@ -18883,7 +18923,7 @@ pub(crate) mod tests {
             attempts
                 .next()
                 .ok_or("the lane prepares no edges over the publication")?;
-            tokio::time::sleep(LANE_POLL).await;
+            wait_for_lane_poll().await;
         }
         Ok(())
     }
@@ -18932,7 +18972,7 @@ pub(crate) mod tests {
         let mut attempts = 0..LANE_ATTEMPTS_MAX;
         while !index.edits_prepared() {
             attempts.next().ok_or("the lane runs no pass")?;
-            tokio::time::sleep(LANE_POLL).await;
+            wait_for_lane_poll().await;
         }
         assert!(!index.view_prepared(), "an edit is already observed");
 
@@ -18943,7 +18983,7 @@ pub(crate) mod tests {
             attempts
                 .next()
                 .ok_or("the lane builds no view of the current state")?;
-            tokio::time::sleep(LANE_POLL).await;
+            wait_for_lane_poll().await;
         }
         Ok(())
     }
@@ -19060,7 +19100,7 @@ pub(crate) mod tests {
     ///
     /// The release is a rendezvous: it succeeds only while the capture still waits in
     /// it, so a successful release proves the capture was blocking at that moment.
-    fn held_capture() -> (
+    pub(crate) fn held_capture() -> (
         impl super::CaptureWorkspace + Clone + Send + 'static,
         tokio::sync::mpsc::UnboundedReceiver<()>,
         std::sync::mpsc::SyncSender<()>,
@@ -19782,7 +19822,7 @@ pub(crate) mod tests {
             {
                 return Ok(current);
             }
-            tokio::time::sleep(LANE_POLL).await;
+            wait_for_lane_poll().await;
         }
         let state = published.read().await;
         let observed = state.current.reads.workspace_index().held_bytes();

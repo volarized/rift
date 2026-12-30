@@ -201,6 +201,12 @@ impl PeerIndexes {
         );
     }
 
+    /// Indexed places in the repository, including those whose workspace is closed.
+    pub(crate) async fn indexed_places(&self) -> Option<BTreeSet<PathBuf>> {
+        let registry = self.registry.get()?.upgrade()?;
+        Some(registry.indexed_places().await)
+    }
+
     /// Worktrees whose complete index this serving process holds now.
     pub(crate) async fn indexed_roots(&self) -> std::collections::BTreeSet<PathBuf> {
         let mut indexed = std::collections::BTreeSet::new();
@@ -783,7 +789,7 @@ pub(crate) struct Yielding {
 }
 
 impl Yielding {
-    /// Runs `work` on one thread of its own. Between two of its phases it waits while a
+    /// Runs `work` on the shared server pool. Between two of its phases it waits while a
     /// build or a read waits or runs, for reads as long as `reads` allows. It stops once the
     /// checkout does or its publication lies over another index. The thread belongs to no
     /// runtime, so a stopping server does not wait for the phase it is in.
@@ -793,14 +799,13 @@ impl Yielding {
         + Send
         + 'static,
     ) -> Result<Answer, rift_error::RiftError> {
-        self.run_awaited(1, || false, work).await
+        self.run_awaited(|| false, work).await
     }
 
-    /// As [`Self::run`] on a pool of `threads` threads, and gives way no longer while
+    /// As [`Self::run`] on the server pool, and gives way no longer while
     /// `is_awaited` answers that a request waits for the work itself.
     pub(crate) async fn run_awaited<Answer: Send + 'static>(
         self,
-        threads: usize,
         is_awaited: impl Fn() -> bool + Send + Sync + 'static,
         work: impl FnOnce(&(dyn Fn() -> bool + Sync)) -> Result<Answer, rift_error::RiftError>
         + Send
@@ -812,27 +817,34 @@ impl Yielding {
                 .detail(detail)
                 .error()
         };
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|_| "rift-fold".to_owned())
-            .stack_size(crate::blocking::WORKER_STACK_BYTES)
-            // Without a handler a panic in the pool ends the process. The dropped sender
-            // answers for it here.
-            .panic_handler(|_| {})
-            .build()
-            .map_err(|error| failed(error.to_string()))?;
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        pool.spawn(move || {
+        let pool = self
+            .gate
+            .pool()
+            .ok_or_else(|| failed("no worker pool".to_owned()))?;
+        // A worker waiting for the parallel part of a read can take this job
+        // itself. Waiting for that read inside the pool then waits for the
+        // worker's own return. Give way before submitting the job, until a
+        // comparison asks for this very commit.
+        {
+            let free = self.gate.give_way(&self.reads, &self.cancellation);
+            tokio::pin!(free);
+            while !is_awaited() {
+                tokio::select! {
+                    _ = &mut free => break,
+                    () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+                }
+            }
+        }
+        crate::blocking::on_pool(&pool, move || {
             let gives_way = || {
                 let ends = || self.cancellation.is_cancelled() || is_awaited();
                 self.gate.blocking_give_way(&self.reads, &ends);
                 self.cancellation.is_cancelled() || !lies_over(&self.validation, &self.found)
             };
-            let _ = sender.send(work(&gives_way));
-        });
-        receiver
-            .await
-            .map_err(|_| failed("the fold ended without an answer".to_owned()))?
+            work(&gives_way)
+        })
+        .await
+        .map_err(|_| failed("the fold ended without an answer".to_owned()))?
     }
 }
 
@@ -935,7 +947,7 @@ mod tests {
     use super::*;
     use crate::blocking::{CollectionLane, WorkerLanes};
     use crate::validation::tests::{
-        commit_state_within_bound, compare_with_head, initial_preparation_context,
+        commit_state_within_bound, compare_with_head, held_capture, initial_preparation_context,
         owed_within_bound, published_facts, running_within_bound, stable_candidate,
         with_read_context,
     };
@@ -1645,7 +1657,7 @@ mod tests {
         // The worktree holds its own `lib.rs` beside the edited file.
         for (context, own_files, settings) in [(&main, 1, [2, 16]), (&linked, 2, [3, 8])] {
             for workers in settings {
-                let text = format!("{committed}[server]\nnum_workers = {workers}\n");
+                let text = format!("{committed}[server]\nlimits.cpu = {workers}\n");
                 let before = held(context).await;
                 edit(context, path.as_str(), &text).await?;
                 let after = held(context).await;
@@ -2702,28 +2714,7 @@ mod tests {
             Ok(repository.resolve("HEAD")?.commit_id())
         };
 
-        // The first build waits until a commit and a save are there, so the next turn finds
-        // both. The build of that turn waits until the commit is read.
-        let moved = Arc::new(std::sync::OnceLock::<(Arc<rift_server::ReadService>, String)>::new());
-        let (begins, mut begun) = mpsc::channel(1);
-        let (reports, mut read_meanwhile) = mpsc::channel(1);
-        let awaited = Arc::clone(&moved);
-        let capture = move |root: &Path, limits, request: &RebuildRequest| {
-            let until = std::time::Instant::now() + COMMIT_READ_MAX;
-            let holds = |held: &dyn Fn() -> bool| {
-                while held() && std::time::Instant::now() < until {
-                    std::thread::sleep(FOLD_PAUSE);
-                }
-            };
-            if let Some((reads, commit)) = awaited.get() {
-                holds(&|| reads.owes_commit(commit));
-                let _ = reports.try_send(!reads.owes_commit(commit));
-            } else {
-                let _ = begins.try_send(());
-                holds(&|| awaited.get().is_none());
-            }
-            build_workspace_candidate(root, limits, request)
-        };
+        let (capture, mut begun, release) = held_capture();
         let watcher = unwatched(&root, &validation)?;
         let supervisor = tokio::spawn(run_index_supervisor_with(
             watcher,
@@ -2738,14 +2729,17 @@ mod tests {
                 if current.preparation.is_none() && current.reads.holds_commit(&first) {
                     return;
                 }
-                tokio::time::sleep(FOLD_PAUSE).await;
+                tokio::task::yield_now().await;
             }
         };
         tokio::time::timeout(COMMIT_READ_MAX, started).await?;
         std::fs::write(root.join("wide.rs"), "pub fn maple() {}\n")?;
         validation.observe_paths([ProjectPath::new("wide.rs")?])?;
-        tokio::time::timeout(COMMIT_READ_MAX, begun.recv()).await?;
+        tokio::time::timeout(COMMIT_READ_MAX, begun.recv())
+            .await?
+            .ok_or("the first build starts")?;
 
+        // Hold the first build until the next turn has both the commit and the save.
         commit_all(&root, "main moves");
         validation.observe_git_control()?;
         std::fs::write(root.join("lib.rs"), "pub fn birch() {}\n")?;
@@ -2754,16 +2748,25 @@ mod tests {
         let _awaited = reads.await_commit();
         let second = head(&root)?;
         assert!(reads.owes_commit(&second));
-        assert!(moved.set((reads, second)).is_ok());
 
-        let read = tokio::time::timeout(COMMIT_READ_MAX * 2, read_meanwhile.recv()).await;
+        // A worker joining the parallel parts of the commit can take the save itself.
+        // Keep the commit behind a comparison until the save occupies its own worker.
+        let comparing = reads.comparing().await;
+        release.send(())?;
+        tokio::time::timeout(COMMIT_READ_MAX, begun.recv())
+            .await?
+            .ok_or("the save starts")?;
+        drop(comparing);
+        let read = tokio::time::timeout(COMMIT_READ_MAX, async {
+            while !reads.holds_commit(&second) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
         validation.cancellation.cancel();
+        release.send(())?;
         supervisor.await?;
-        assert_eq!(
-            read?,
-            Some(true),
-            "the commit is read before the save is built"
-        );
+        read.map_err(|_| "the commit is read before the save is built")?;
         Ok(())
     }
 
@@ -2794,7 +2797,6 @@ mod tests {
             found: held(&main).await,
         };
         let work = tokio::spawn(work.run_awaited(
-            2,
             move || awaited.load(Ordering::SeqCst),
             |gives_way| Ok(gives_way()),
         ));
@@ -2904,12 +2906,16 @@ mod tests {
             validation: Arc::downgrade(&main.validation),
             found,
         };
-        let work = tokio::spawn(work.run(|gives_way| {
+        // Start the work before the fold can take it while joining its parallel tasks.
+        let (begun, running) = tokio::sync::oneshot::channel();
+        let work = tokio::spawn(work.run(move |gives_way| {
+            let _ = begun.send(());
             while !gives_way() {
                 std::thread::sleep(FOLD_PAUSE);
             }
             Ok(())
         }));
+        tokio::time::timeout(std::time::Duration::from_secs(30), running).await??;
         assert!(!work.is_finished());
         fold(&main).await?;
         rebuilt(&main, build_workspace_candidate).await?;

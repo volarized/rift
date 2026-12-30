@@ -1,14 +1,9 @@
-//! Bounded parallel path selection with deterministic refusal order.
+//! Bounded path selection with deterministic refusal order.
 
+use ignore::{DirEntry, WalkBuilder};
+use rift_error::{RiftError, errors};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-};
-
-use ignore::{DirEntry, WalkBuilder, WalkState};
-use rift_error::{RiftError, errors};
 
 use super::names::into_served_path;
 use super::{SOURCE_FILES_FIELD, check_cancelled, denied_below, walked_entry};
@@ -21,12 +16,11 @@ static DIRECTORY_WALKS: rift_tracing::Counter<0> =
 /// Selects at most `files_max` paths, including `held` paths from an earlier walk, and adds
 /// the folders this process has no permission to list to `denied`.
 ///
-/// Successful walks sort at the join. A refusal repeats the serial traversal so the
-/// first error and the path crossing a bound stay independent of worker scheduling.
+/// The walk runs on its calling worker and sorts accepted paths before publication.
 /// Each selected path is the one that serves its file.
 pub(super) fn selected_walk<T: Send>(
     root: &Path,
-    builder: WalkBuilder,
+    builder: &WalkBuilder,
     files_max: usize,
     held: usize,
     denied: &mut BTreeSet<PathBuf>,
@@ -44,11 +38,11 @@ pub(super) fn selected_walk<T: Send>(
     )
 }
 
-/// Projects selected entries after admission; refusal replay preserves that operation order.
+/// Projects each selected entry once after admission.
 /// Adds the folders this process has no permission to list to `denied`.
 pub(super) fn projected_walk<Selected: Send, Value: Send>(
     root: &Path,
-    builder: WalkBuilder,
+    builder: &WalkBuilder,
     (files_max, held): (usize, usize),
     denied: &mut BTreeSet<PathBuf>,
     cancelled: &(dyn Fn() -> bool + Sync),
@@ -68,7 +62,7 @@ pub(super) fn projected_walk<Selected: Send, Value: Send>(
 
 fn walk<Selected: Send, Value: Send>(
     root: &Path,
-    mut builder: WalkBuilder,
+    builder: &WalkBuilder,
     (files_max, held): (usize, usize),
     denied: &mut BTreeSet<PathBuf>,
     cancelled: &(dyn Fn() -> bool + Sync),
@@ -77,77 +71,36 @@ fn walk<Selected: Send, Value: Send>(
 ) -> Result<Vec<(PathBuf, Value)>, RiftError> {
     check_cancelled(cancelled)?;
     DIRECTORY_WALKS.add(1);
-    let selected = Mutex::new(Vec::new());
-    let closed = Mutex::new(BTreeSet::new());
-    let reserved = AtomicUsize::new(held);
-    let refused = AtomicBool::new(false);
-    builder.threads(rayon::current_num_threads());
-    builder.build_parallel().run(|| {
-        Box::new(|entry| {
-            if cancelled() {
-                return WalkState::Quit;
-            }
-            let projected = (|| {
-                if let Some(path) = entry
-                    .as_ref()
-                    .err()
-                    .and_then(|error| denied_below(root, error))
-                {
-                    closed
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(path);
-                    return Ok(None);
-                }
-                let Some(entry) = walked_entry(root, entry)? else {
-                    return Ok(None);
-                };
-                let Some(value) = select(&entry)? else {
-                    return Ok(None);
-                };
-                if reserved
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                        count.checked_add(1).filter(|next| *next <= files_max)
-                    })
-                    .is_err()
-                {
-                    return errors::index::workspace_too_many_files()
-                        .path(entry.path())
-                        .field(SOURCE_FILES_FIELD)
-                        .observed(files_max.saturating_add(1))
-                        .maximum(files_max)
-                        .fail();
-                }
-                let path = into_served_path(root, entry);
-                let value = project(&path, value)?;
-                Ok(Some((path, value)))
-            })();
-            match projected {
-                Ok(Some(value)) => selected
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(value),
-                Ok(None) => {}
-                Err(_) => {
-                    refused.store(true, Ordering::Relaxed);
-                    return WalkState::Quit;
-                }
-            }
-            WalkState::Continue
-        })
-    });
-    denied.append(
-        &mut closed
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
-    check_cancelled(cancelled)?;
-    if refused.load(Ordering::Relaxed) {
-        return serial_projected_walk(root, &builder, files_max, held, cancelled, select, project);
+    let mut selected = Vec::new();
+    for entry in builder.build() {
+        check_cancelled(cancelled)?;
+        if let Some(path) = entry
+            .as_ref()
+            .err()
+            .and_then(|error| denied_below(root, error))
+        {
+            denied.insert(path);
+            continue;
+        }
+        let Some(entry) = walked_entry(root, entry)? else {
+            continue;
+        };
+        let Some(value) = select(&entry)? else {
+            continue;
+        };
+        if selected.len() >= files_max.saturating_sub(held) {
+            return errors::index::workspace_too_many_files()
+                .path(entry.path())
+                .field(SOURCE_FILES_FIELD)
+                .observed(files_max.saturating_add(1))
+                .maximum(files_max)
+                .fail();
+        }
+        let path = into_served_path(root, entry);
+        let value = project(&path, value)?;
+        selected.push((path, value));
     }
-    let selected = selected
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    check_cancelled(cancelled)?;
     Ok(in_path_order(selected))
 }
 
@@ -178,6 +131,7 @@ fn serial_selected_walk<T>(
     )
 }
 
+#[cfg(test)]
 fn serial_projected_walk<Selected, Value>(
     root: &Path,
     builder: &WalkBuilder,
@@ -280,7 +234,7 @@ mod tests {
         };
         let parallel = selected_walk(
             root,
-            builder.clone(),
+            &builder,
             100,
             0,
             &mut BTreeSet::new(),
@@ -378,7 +332,7 @@ mod tests {
         };
         let parallel = selected_walk(
             root,
-            builder.clone(),
+            &builder,
             100,
             0,
             &mut BTreeSet::new(),
@@ -413,7 +367,7 @@ mod tests {
             let builder = source_walk_builder(root, 4, None, None, None);
             let error = projected_walk(
                 root,
-                builder,
+                &builder,
                 (maximum, 0),
                 &mut BTreeSet::new(),
                 &|| false,
@@ -437,7 +391,7 @@ mod tests {
             };
             let parallel = selected_walk(
                 root,
-                builder.clone(),
+                &builder,
                 maximum,
                 0,
                 &mut BTreeSet::new(),
@@ -453,7 +407,7 @@ mod tests {
         let builder = source_walk_builder(root, 8, None, None, None);
         let error = selected_walk(
             root,
-            builder,
+            &builder,
             WorkspaceIndexLimits::default().files_max(),
             0,
             &mut BTreeSet::new(),

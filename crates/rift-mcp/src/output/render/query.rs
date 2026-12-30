@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use unicode_width::UnicodeWidthStr as _;
 
 use super::facts::cut_hash;
+use super::layout::COLUMN_WIDTH_MAX;
 use super::{Render, TextError, TextWriter};
 use crate::output::text::visible;
 
@@ -283,7 +284,7 @@ fn render_table(
         let mut cells = Vec::with_capacity(columns);
         for (value, column_width) in row.into_iter().zip(&mut widths) {
             let cell = table_cell(&value);
-            *column_width = (*column_width).max(cell.width);
+            *column_width = (*column_width).max(cell.width.min(COLUMN_WIDTH_MAX));
             cells.push(cell);
         }
         table_rows.push(cells);
@@ -631,6 +632,27 @@ mod tests {
             assert_eq!(text.lines().next(), Some(heading));
             assert_eq!(text.lines().count(), 4 + rows);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn long_query_cells_keep_their_text_and_limit_only_column_padding() -> Result<(), TextError> {
+        let source = "x".repeat(1_000);
+        let mut out = TextWriter::new();
+        render_table(
+            &mut out,
+            ["?source"],
+            [Ok(vec![source.clone()]), Ok(vec!["short".to_owned()])],
+        )?;
+        assert_eq!(
+            out.finish(),
+            format!(
+                "| {:<200} |\n| {} |\n| {source} |\n| {:<200} |\n",
+                "?source",
+                "-".repeat(200),
+                "short"
+            )
+        );
         Ok(())
     }
 

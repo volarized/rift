@@ -4271,6 +4271,7 @@ fn another_worktree_reads_no_manifest_the_source_policy_leaves_out() -> TestResu
 
 #[test]
 fn history_compares_binding_dependents_of_a_changed_cargo_manifest() -> TestResult {
+    super::EXPANDED_COMPARISONS.with(|count| count.set(0));
     let fixture = Fixture::revisions(
         &[
             (
@@ -4302,6 +4303,7 @@ fn history_compares_binding_dependents_of_a_changed_cargo_manifest() -> TestResu
         &rift_index::WorkspaceContentCache::default(),
         &|| false,
     )?;
+    super::EXPANDED_COMPARISONS.with(|count| assert_eq!(count.get(), 1));
     assert!(covered);
     assert!(changes.iter().any(|change| matches!((&change.before, &change.after), (Some(before), Some(after)) if before != after && before.to_string().contains("beacon") && after.to_string().contains("beacon"))));
     Ok(())

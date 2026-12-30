@@ -806,6 +806,7 @@ pub(crate) mod tests {
     #[test]
     fn timeline_over_a_whole_history_classifies_each_change() -> TestResult {
         let (directory, service) = shared_path_fixture()?;
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
         let timeline =
             beacon_timeline(directory.path(), &service, &HistoryConfiguration::default())?;
         assert_eq!(
@@ -815,6 +816,14 @@ pub(crate) mod tests {
                 .filter(|edge| edge_commit(edge).is_some())
                 .count(),
             2
+        );
+        let records = drain.queued_records();
+        assert!(
+            !records
+                .iter()
+                .any(|record| record.operation() == "history.read"
+                    && record.message() == "selected history evidence ended the timeline"),
+            "{records:?}"
         );
         Ok(())
     }

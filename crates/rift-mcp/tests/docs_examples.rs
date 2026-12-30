@@ -849,6 +849,9 @@ fn answer_addresses(example: &Value) -> BTreeSet<String> {
 }
 
 fn symbol_address_failure(address: &str, answer: &Value, text: &str) -> Option<String> {
+    if answer.is_null() && !text.is_empty() {
+        return Some(format!("symbols refused {address}\n{text}"));
+    }
     let entry = answer["symbols"]
         .as_array()
         .and_then(|symbols| symbols.iter().find(|entry| entry["symbol"] == address));
@@ -898,6 +901,7 @@ async fn check_addresses(
             // Read the project's context first, then the releases selected by the search.
             let contexts = std::iter::once(example["arguments"].get("context"))
                 .chain(package_contexts.iter().map(Some));
+            let mut refusal = None;
             let mut failure = None;
             for context in contexts {
                 let mut arguments = json!({"symbol": address});
@@ -914,12 +918,15 @@ async fn check_addresses(
                     .map_or("", |content| content.text.as_str());
                 let answer = response.structured_content.as_ref().unwrap_or(&Value::Null);
                 failure = symbol_address_failure(&address, answer, text);
+                if response.is_error == Some(true) && refusal.is_none() {
+                    refusal.clone_from(&failure);
+                }
                 if failure.is_none() {
                     break;
                 }
             }
             if let Some(failure) = failure {
-                failures.push(failure);
+                failures.push(refusal.unwrap_or(failure));
             }
         } else {
             match client
@@ -2019,6 +2026,17 @@ fn docs_checker_reports_address_and_content_failures_together() {
     }
     assert!(
         failure.ends_with("1 of 2 examples failed. Run `just generate` to repeat this check."),
+        "{failure}"
+    );
+}
+
+#[test]
+fn docs_checker_reports_the_symbols_refusal() {
+    let address = "rift://symbol/rust/example_project#current";
+    let refusal = "temporarily_unavailable\nThe read timed out.";
+    let failure = symbol_address_failure(address, &Value::Null, refusal).expect("refused");
+    assert!(
+        failure.contains(address) && failure.contains(refusal),
         "{failure}"
     );
 }

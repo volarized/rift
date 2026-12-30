@@ -101,7 +101,9 @@ impl QueryRoutes {
         if !self.retain(answer, limits, SystemTime::now()) && continued {
             return errors::server::read_invalid()
                 .field("query")
-                .violation("the answer is too large to page; narrow the query")
+                .violation(
+                    "the answer is too large to page within server.limits.memory. Narrow the query",
+                )
                 .fail();
         }
         Ok(())
@@ -174,10 +176,10 @@ impl RiftProxy {
         let root = Arc::clone(&self.root);
         self.query_routes
             .work(move || {
-                Ok(RetainedViewLimits::from(
-                    &ConfigurationState::accept(&root)
-                        .search_configuration()
-                        .query,
+                let accepted = ConfigurationState::accept(&root);
+                Ok(RetainedViewLimits::for_server(
+                    &accepted.search_configuration().query,
+                    accepted.server_configuration().limits.memory.bytes(),
                 ))
             })
             .await
@@ -468,21 +470,21 @@ impl RiftProxy {
         let (mut answer, retained, retention) = self
             .query_routes
             .work(move || {
-                let configuration = ConfigurationState::accept(&root)
-                    .search_configuration()
-                    .query;
+                let accepted = ConfigurationState::accept(&root);
+                let memory = accepted.server_configuration().limits.memory.bytes();
+                let configuration = accepted.search_configuration().query;
                 let limits = limits.with_resolutions_max(configuration.resolutions);
                 let (dataset, warnings) =
                     retrieval_dataset(&query, &selected, limits, &cancellation)?;
                 let mut answer: QueryAnswer = match dataset.evaluate(&query, &cancellation)? {
                     Ok(answer) => answer.into(),
                     Err(reason) => {
-                        let limits = RetainedViewLimits::from(&configuration);
+                        let limits = RetainedViewLimits::for_server(&configuration, memory);
                         return Ok((unavailable(reason).into(), None, limits));
                     }
                 };
                 dataset.annotate_providers(&mut answer)?;
-                let retention = RetainedViewLimits::from(&configuration);
+                let retention = RetainedViewLimits::for_server(&configuration, memory);
                 let options = QueryPageOptions {
                     include: params.include,
                     configuration: &configuration,
@@ -602,10 +604,11 @@ impl RiftProxy {
             };
             let producer = async {
                 if request.pattern.is_some() && request.scope == SearchScope::All {
-                    reader.combined_pattern(&request).await
+                    reader.combined_pattern(service, &request).await
                 } else {
+                    service.restrict_files(&mut request);
                     let collection =
-                        collect_retrieval(request.clone(), ProducerFailure::from, |request| {
+                        collect_retrieval(request.clone(), 0, ProducerFailure::from, |request| {
                             reader.query_producer(request)
                         });
                     let backends = reader.candidate_backends(&request)?;
@@ -726,6 +729,7 @@ impl RiftProxy {
 
     async fn combined_pattern(
         &self,
+        service: &RetrievalSelection,
         request: &SearchParams,
     ) -> Result<Result<(Box<SearchResult>, PublicationAgreement), SearchUnavailable>, ProducerFailure>
     {
@@ -733,6 +737,8 @@ impl RiftProxy {
             return Ok(Err(unavailable_read(SymbolUnavailableReason::ViewContext)));
         }
         let mut results = Vec::new();
+        let mut matches = 0;
+        let mut bounds = rift_server::PatternBounds::default();
         let mut publication = PublicationAgreement::default();
         let mut warnings = Vec::new();
         let mut views = Vec::new();
@@ -745,9 +751,11 @@ impl RiftProxy {
                 dispatched.scope = SearchScope::Local;
                 dispatched.packages.clear();
             }
+            service.restrict_files(&mut dispatched);
             let collected = backend
                 .producer_answer(collect_retrieval(
                     dispatched,
+                    matches,
                     ProducerFailure::from,
                     |page| backend.direct_producer(page),
                 ))
@@ -758,6 +766,10 @@ impl RiftProxy {
             };
             if let Err(reason) = publication.join(&observed) {
                 return Ok(Err(unavailable_read(reason.reason())));
+            }
+            matches += crate::global::file_matches(&result.results);
+            for source in result.results.iter().filter_map(|hit| hit.source.as_ref()) {
+                bounds.retain_source(source.len())?;
             }
             results.append(&mut result.results);
             for warning in result.warnings {

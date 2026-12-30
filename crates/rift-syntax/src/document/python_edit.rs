@@ -627,7 +627,7 @@ impl Moves {
             && *signatures == new.signatures
             && (is_edited || *documentation == new.documentation)
             && *module_path == new.module_path
-            && self.overload(python_overload.as_ref(), new.python_overload.as_ref())
+            && self.overload(python_overload.as_deref(), new.python_overload.as_deref())
     }
 
     /// Whether every row another file can read stands as before.

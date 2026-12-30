@@ -10,6 +10,15 @@ use spargebra::{
     term::{GroundTerm, NamedNodePattern, TermPattern, TermTemplate},
 };
 
+/// Where a query names an IRI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Place {
+    /// Any position whose IRI the query itself needs.
+    Pattern,
+    /// One alternative of a `VALUES` table or an `IN` list.
+    List,
+}
+
 enum Visit<'a> {
     Pattern(&'a mut QueryExpression),
     Expression(&'a mut Expression),
@@ -18,13 +27,22 @@ enum Visit<'a> {
     Ground(&'a mut GroundTerm),
     Path(&'a mut PropertyPathExpression),
     Node(&'a mut NamedNode),
+    Listed(&'a mut NamedNode),
     Name(&'a mut NamedNodePattern),
 }
 
-/// Admission bounds this iterative walk. Aggregate implementations and literal values stay intact.
+/// Replaces every symbol IRI of `query`, see [`rewrite_placed`].
 pub(super) fn rewrite(
     query: &mut Query,
     mut replace: impl FnMut(&str) -> Result<String, RiftError>,
+) -> Result<(), RiftError> {
+    rewrite_placed(query, |iri, _| replace(iri))
+}
+
+/// Admission bounds this iterative walk. Aggregate implementations and literal values stay intact.
+pub(super) fn rewrite_placed(
+    query: &mut Query,
+    mut replace: impl FnMut(&str, Place) -> Result<String, RiftError>,
 ) -> Result<(), RiftError> {
     let mut pending = Vec::new();
     let root = match query {
@@ -45,11 +63,8 @@ pub(super) fn rewrite(
     pending.push(Visit::Pattern(root));
     while let Some(visit) = pending.pop() {
         match visit {
-            Visit::Node(node) => {
-                if node.as_str().starts_with("rift://symbol/") {
-                    *node = NamedNode::new_unchecked(replace(node.as_str())?);
-                }
-            }
+            Visit::Node(node) => replace_symbol(node, Place::Pattern, &mut replace)?,
+            Visit::Listed(node) => replace_symbol(node, Place::List, &mut replace)?,
             Visit::Name(NamedNodePattern::NamedNode(node)) => pending.push(Visit::Node(node)),
             Visit::Name(NamedNodePattern::Variable(_)) => {}
             Visit::Term(term) => match term {
@@ -73,7 +88,7 @@ pub(super) fn rewrite(
                 | TermTemplate::BlankNode(_) => {}
             },
             Visit::Ground(term) => match term {
-                GroundTerm::NamedNode(node) => pending.push(Visit::Node(node)),
+                GroundTerm::NamedNode(node) => pending.push(Visit::Listed(node)),
                 GroundTerm::Triple(triple) => pending.extend([
                     Visit::Node(&mut triple.subject),
                     Visit::Node(&mut triple.predicate),
@@ -102,7 +117,10 @@ pub(super) fn rewrite(
                 }
                 Expression::In(first, rest) => {
                     pending.push(Visit::Expression(first));
-                    pending.extend(rest.iter_mut().map(Visit::Expression));
+                    pending.extend(rest.iter_mut().map(|listed| match listed {
+                        Expression::NamedNode(node) => Visit::Listed(node),
+                        other => Visit::Expression(other),
+                    }));
                 }
                 Expression::If(test, yes, no) => pending.extend([
                     Visit::Expression(test),
@@ -121,6 +139,17 @@ pub(super) fn rewrite(
             },
             Visit::Pattern(pattern) => pattern_children(pattern, &mut pending),
         }
+    }
+    Ok(())
+}
+
+fn replace_symbol(
+    node: &mut NamedNode,
+    place: Place,
+    replace: &mut impl FnMut(&str, Place) -> Result<String, RiftError>,
+) -> Result<(), RiftError> {
+    if node.as_str().starts_with("rift://symbol/") {
+        *node = NamedNode::new_unchecked(replace(node.as_str(), place)?);
     }
     Ok(())
 }

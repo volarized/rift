@@ -940,6 +940,35 @@ async fn disabled_local_symbol_inventory_keeps_an_exact_local_symbol() -> TestRe
 }
 
 #[tokio::test]
+async fn listed_symbol_addresses_read_only_their_own_facts() -> TestResult {
+    let (_directory, client, _server_task) = served_workspace(
+        &[
+            ("pyproject.toml", METADATA),
+            (
+                "graph.py",
+                "def first(): pass\ndef second(): pass\ndef other(): pass\n",
+            ),
+        ],
+        Some("[search.query]\nlocal_symbol_inventory = false\n".to_owned()),
+    )
+    .await?;
+    let answer = statement(
+        &client,
+        "SELECT ?name { VALUES ?s { <rift://symbol/python/graph#second> \
+         <rift://symbol/python/graph#missing> <rift://symbol/python/graph#first> } \
+         ?s :name ?name } ORDER BY ?name",
+    )
+    .await?;
+    let [first, second] = query::rows(&answer)? else {
+        return Err(format!("expected both declared symbols: {answer}").into());
+    };
+    assert_eq!(query::literal(first, "name")?, "first");
+    assert_eq!(query::literal(second, "name")?, "second");
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn default_local_symbol_inventory_answers_complete_empty_and_populated_captures() -> TestResult
 {
     let configuration = "[source]\ninclude = ['**/*.rs']\n\n[search]\ndefault_scope = 'global'\n";

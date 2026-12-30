@@ -427,21 +427,20 @@ impl WorkspaceSymbolView {
             hidden.push(under.shadowed.as_ref());
             under.base.unestablished(hidden)
         });
-        let own =
-            self.declarations
-                .own_provider()
-                .iter()
-                .filter(move |(_, bindings)| {
-                    bindings.iter().any(|(path, position)| {
-                        self.declarations.address(path, *position).is_none()
-                    }) && !bindings
-                        .iter()
-                        .any(|(path, _)| hidden.iter().any(|paths| paths.contains(path)))
-                })
-                .map(|(provider, _)| {
-                    ReadableSymbol::assembled_by(&self.semantics, provider)
-                        .ok_or_else(|| errors::index::workspace_provider().error())
-                });
+        let own = self
+            .declarations
+            .own_provider()
+            .filter(move |rows| {
+                rows.iter().any(|(_, (path, position))| {
+                    self.declarations.address(path, *position).is_none()
+                }) && !rows
+                    .iter()
+                    .any(|(_, (path, _))| hidden.iter().any(|paths| paths.contains(path)))
+            })
+            .map(|rows| {
+                ReadableSymbol::assembled_by(&self.semantics, rows[0].0.as_str())
+                    .ok_or_else(|| errors::index::workspace_provider().error())
+            });
         Box::new(own.chain(below.into_iter().flatten()))
     }
 

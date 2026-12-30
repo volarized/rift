@@ -68,7 +68,7 @@ INDEX_PUBLISHED = "index snapshot published"
 
 
 def map_paths(answer: JsonObject) -> set[str]:
-    """Read exact paths from the map's named fields and escaped symbol FQDNs."""
+    """Read map paths and the module portion of logical symbol addresses."""
     string_value(answer.get("revision"), "map revision")
     found = {
         string_value(value, "map documentation path")
@@ -97,22 +97,15 @@ def map_paths(answer: JsonObject) -> set[str]:
     )
     for value in symbols:
         identity = string_value(value, "map symbol FQDN")
-        prefix = "rift://symbol/"
-        require(identity.startswith(prefix), f"invalid map symbol FQDN: {identity}")
-        language, separator, tail = identity.removeprefix(prefix).partition("/")
-        require(
-            bool(language and separator), f"map symbol lost its language: {identity}"
+        # The fragment names members, including nested members separated
+        # by slashes. Only the module can name a path in the project.
+        match = re.fullmatch(
+            r"rift://symbol/[a-z][a-z0-9._-]*(?:/([^#]+))?(?:#[^#]*)?", identity
         )
-        encoded, separator, name = tail.rpartition("/")
-        require(
-            bool(encoded and separator and name),
-            f"map symbol lost its path or name: {identity}",
-        )
-        require(
-            re.search(r"%(?![0-9A-Fa-f]{2})", encoded) is None,
-            f"map symbol path has an invalid percent escape: {identity}",
-        )
-        found.add(unquote(encoded, errors="strict"))
+        if match is None or re.search(r"%(?![0-9A-Fa-f]{2})", identity):
+            raise AssertionError(f"invalid map symbol address: {identity}")
+        if module := match.group(1):
+            found.add(unquote(module, errors="strict"))
     return found
 
 
@@ -370,57 +363,9 @@ def build_records(found: list[Line], path: str) -> list[str]:
     ]
 
 
-def lexical_breach(records: list[Line], maximum: int) -> int:
-    """Require the failed lexical commit to log the exact bound and observed count."""
-    found = [
-        record.label("error")
-        for record in records
-        if record.operation == "search.commit" and record.label("outcome") == "error"
-    ]
-    require(len(found) == 1, "lexical overflow must log exactly one failed commit")
-    detail = found[0]
-    matched = re.search(
-        rf"lexical index received more units than its accepted limit of {maximum}: "
-        r"field units_max, observed ([0-9]+); "
-        # The workspace lane wraps the refusal in its retry; the repository lane reports it.
-        rf"(?:resend the same request after a short delay|reduce indexed units below {maximum} and retry)",
-        detail,
-    )
-    if matched is None:
-        raise AssertionError(f"lexical commit record lost its exact bound: {detail}")
-    observed = int(matched.group(1))
-    require(observed > maximum, f"lexical observed {observed} did not exceed {maximum}")
-    return observed
-
-
 def no_failed_builds(found: list[Line]) -> None:
     failures = [record for record in found if record.is_message("index rebuild failed")]
     require(not failures, f"index build failed: {failures}")
-
-
-def exact_degradation(found: list[Line], expected: str | None) -> None:
-    reasons = [
-        (
-            string_value(
-                record.fields(CONTEXT_DEGRADED).get("resolver"), "dependency resolver"
-            ),
-            string_value(
-                record.fields(CONTEXT_DEGRADED).get("reason"), "dependency reason"
-            ),
-        )
-        for record in found
-        if record.is_message(CONTEXT_DEGRADED)
-    ]
-    drops = sorted(
-        (resolver, reason)
-        for resolver, reason in reasons
-        if "package.json manifests were not read" in reason
-    )
-    required = [] if expected is None else [("bun", expected), ("npm", expected)]
-    require(
-        drops == required,
-        f"manifest degradation: expected {required!r}, observed {drops!r}",
-    )
 
 
 def active_stdout(output: str, operation: str, epoch: str | None) -> str:
@@ -570,6 +515,20 @@ def checkout_generation(connection: sqlite3.Connection, root: Path) -> int:
 
 def _read_only(database: Path) -> sqlite3.Connection:
     return sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True, timeout=5.0)
+
+
+def lexical_unit_count(root: Path, path: str | None = None) -> int:
+    """Count all lexical units the current checkout generation serves."""
+    with closing(_read_only(index_database(root))) as connection:
+        connection.execute("BEGIN")
+        generation = checkout_generation(connection, root)
+        row = connection.execute(
+            f"{REPOSITORY_LIVE} SELECT count(*) FROM live "
+            "JOIN repo_lexical_documents d ON d.projection = live.lexical "
+            "WHERE ?2 IS NULL OR live.path = ?2",
+            (generation, path),
+        ).fetchone()
+        return int(row[0])
 
 
 def lexical_content(root: Path) -> LexicalContent:

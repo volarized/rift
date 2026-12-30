@@ -980,7 +980,7 @@ impl RiftMcp {
     /// The current publication once its dependency context is known: the second publication
     /// of a startup, which shares the index of the first. Waits on the publication change
     /// notification.
-    async fn known_dependency_context(&self) -> Arc<PublishedWorkspace> {
+    pub(crate) async fn known_dependency_context(&self) -> Arc<PublishedWorkspace> {
         loop {
             let changed = self.validation.changed.notified();
             tokio::pin!(changed);
@@ -1056,6 +1056,18 @@ impl RiftMcp {
                     "the lexical write did not land",
                 )
             })?
+    }
+
+    /// Waits for the current lexical commit and its trigram batches before a fixture reads.
+    async fn search_index_ready(&self) -> Result<(), RiftError> {
+        self.lexical_committed().await?;
+        loop {
+            let landed = self.lexical.landed();
+            if self.lexical.trigrams_ready() {
+                return Ok(());
+            }
+            landed.await;
+        }
     }
 
     /// Builds a storage-backed fixture after production preparation completes.
@@ -1881,8 +1893,8 @@ impl From<RiftError> for StoreReadFailure {
     }
 }
 
-/// Proves the path matcher can select at most one physical path for lexical ranking.
-fn exact_lexical_path(params: &SearchParams) -> Option<rift_core::ProjectPath> {
+/// Proves the path matcher can select at most one physical path.
+fn exact_search_path(params: &SearchParams) -> Option<rift_core::ProjectPath> {
     let paths = params.paths.as_ref()?;
     let [include] = paths.include.as_slice() else {
         return None;
@@ -2166,7 +2178,6 @@ impl RiftMcp {
     }
 
     /// The process's collection gate.
-    #[cfg(test)]
     pub(crate) fn collection_gate(&self) -> &crate::collection_gate::CollectionGate {
         &self.lanes.gate
     }
@@ -2544,6 +2555,7 @@ impl RiftMcp {
         let (definitions, bindings) = startup_configuration.lsp_runtime_configuration();
         let engines = Arc::new(EngineHold::new(root.clone(), definitions, bindings));
         validation.feed_engines(Arc::clone(&engines));
+        lanes.memory.workspace(&validation);
         let streams = ListenStreams::new(CheckoutWatch::of(&root).await);
         let server = Self {
             root: root.clone(),
@@ -3117,6 +3129,9 @@ impl RiftMcp {
             return None;
         }
         let (current, _) = read_published(&self.published).await.snapshot();
+        // A comparison can already be waiting behind the preparation of HEAD
+        // in the shared pool. Let that preparation proceed during discovery.
+        let awaited = current.reads.await_commit();
         let (reads, named) = (Arc::clone(&current.reads), change.clone());
         let head = self
             .lanes
@@ -3127,7 +3142,6 @@ impl RiftMcp {
             .await
             .ok()
             .flatten()?;
-        let awaited = current.reads.await_commit();
         self.note_question();
         let preparer = CommitPreparer {
             root: &self.root,
@@ -3636,7 +3650,13 @@ impl RiftMcp {
             PublicationAgreement::Unread
         };
         let remote_warnings = std::mem::take(&mut remote.candidates.warnings);
-        let mut answer = merge_search(&params, limit, local, remote.candidates)
+        let mut answer = self
+            .lanes
+            .read
+            .analyze("merge search hits", move || {
+                merge_search(&params, limit, local, remote.candidates)
+            })
+            .await
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
         answer.warnings.extend(remote_warnings);
         answer.warnings.extend(route.warnings());
@@ -3645,7 +3665,7 @@ impl RiftMcp {
 
     /// Routes one current-tree `pattern` search whose `scope` reaches packages: the
     /// project's matches come from the published snapshot, `global` verifying no project
-    /// file, and the package matches from one page of the global API's pattern search. The
+    /// file, and the package matches from the global API's pattern search. The
     /// page arguments are accepted and the project side reads first, so a pattern the
     /// server refuses spends no global request.
     async fn route_pattern_search(
@@ -3662,12 +3682,11 @@ impl RiftMcp {
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
         let mut collected = params.clone();
         collected.page = 1;
-        let collected = (collected, SearchRows::Every);
-        let mut local = self
-            .current_tree_search_selected(&resolved, collected, answer, references)
-            .await?
-            .0;
-        local.warnings.extend(warnings);
+        let local = self
+            .awaited_tree_operation(&resolved, move |reads, awaited| {
+                reads.prepare_pattern(&collected, &answer, &references, &|| awaited.is_cancelled())
+            })
+            .await?;
         let configuration = resolved.published.configuration.global_configuration();
         let read_context = ReadContext::accepted(
             &resolved.published.reads,
@@ -3677,11 +3696,27 @@ impl RiftMcp {
             &configuration.registries,
         )
         .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
+        let local = Arc::new(local);
+        let held = Arc::clone(&local);
+        let reads = Arc::clone(&resolved.published.reads);
+        let target = params.target;
+        let local_matches = (local.file_count(), limit, move || {
+            self.lanes
+                .read
+                .run_while_awaited("select pattern source", move |token| {
+                    reads.pattern_hits(target, &held, &|| token.is_cancelled())
+                })
+        });
         let requested = &params;
         let (route, remote) = self
-            .global_read(deadline, &configuration, &read_context, |client, packages| async move {
-                package_patterns(&client, requested, &packages).await
-            })
+            .global_read(
+                deadline,
+                &configuration,
+                &read_context,
+                |client, packages| async move {
+                    package_patterns(&client, requested, &packages, local_matches).await
+                },
+            )
             .await?;
         let publication = if route.client.is_some() && route.has_remote_owners {
             remote
@@ -3691,9 +3726,23 @@ impl RiftMcp {
         } else {
             PublicationAgreement::Unread
         };
-        let mut answer = merge_patterns(&params, limit, local, remote);
-        answer.warnings.extend(route.warnings());
-        Ok((Json(answer), publication))
+        let mut answer = self
+            .awaited_tree_read(&resolved, move |reads, awaited| {
+                let mut collected = params.clone();
+                collected.page = 1;
+                reads.finish_pattern(
+                    (&collected, SearchRows::Every),
+                    &local,
+                    &|| awaited.is_cancelled(),
+                    |mut project| {
+                        project.warnings.extend(warnings);
+                        merge_patterns(&params, limit, project, remote)
+                    },
+                )
+            })
+            .await?;
+        answer.0.warnings.extend(route.warnings());
+        Ok((answer, publication))
     }
 
     /// Resolves the package context and reads every selected package within one deadline.
@@ -4017,7 +4066,7 @@ impl RiftMcp {
             return Ok(Some(SearchRanking::default()));
         };
         let tree_revision = published.reads.tree_revision();
-        let path = exact_lexical_path(params);
+        let path = exact_search_path(params);
         let generation = self
             .repository_read(published)
             .await
@@ -4097,7 +4146,8 @@ impl RiftMcp {
         published: &PublishedWorkspace,
     ) -> Result<Option<SearchRanking>, ToolFailure> {
         let answer = StoreAnswer::identifier_only().with_pattern_bounds(self.pattern_bounds);
-        if params.scope == SearchScope::Global {
+        // An exact path can be verified directly against the held text.
+        if params.scope == SearchScope::Global || exact_search_path(params).is_some() {
             return Ok(Some(SearchRanking::unranked(answer)));
         }
         let index = &self.search_index;
@@ -4679,6 +4729,24 @@ impl RiftMcp {
     where
         Answer: ReadAnswer + Send + 'static,
     {
+        let mut answer = self.awaited_tree_operation(resolved, operation).await?;
+        if let Some(stale) = resolved.stale.clone() {
+            answer.warnings_mut().push(stale);
+        }
+        if let Some(pending) = resolved.context_pending.clone() {
+            answer.warnings_mut().push(pending);
+        }
+        Ok(Json(answer))
+    }
+
+    /// Runs one step on the pinned tree. Only the completed read carries warnings.
+    async fn awaited_tree_operation<Answer: Send + 'static>(
+        &self,
+        resolved: &ResolvedWorkspace,
+        operation: impl FnOnce(&ReadService, &CancellationToken) -> Result<Answer, RiftError>
+        + Send
+        + 'static,
+    ) -> Result<Answer, ToolFailure> {
         resolved
             .published
             .configuration
@@ -4687,21 +4755,13 @@ impl RiftMcp {
         if let Some(history) = &self.history {
             reads.attach_history_store(history.stored());
         }
-        let mut answer = self
-            .lanes
+        self.lanes
             .read
             .run_while_awaited("current workspace read", move |awaited| {
                 operation(&reads, awaited)
             })
             .await
-            .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
-        if let Some(stale) = resolved.stale.clone() {
-            answer.warnings_mut().push(stale);
-        }
-        if let Some(pending) = resolved.context_pending.clone() {
-            answer.warnings_mut().push(pending);
-        }
-        Ok(Json(answer))
+            .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))
     }
 
     /// Resolves the publication one search attempt reads.
@@ -6036,6 +6096,7 @@ fn map_worktree_rows(
     worktrees: Vec<rift_history::GitWorktree>,
     stored: Vec<crate::index_management::WorktreeEntry>,
     indexed: &std::collections::BTreeSet<PathBuf>,
+    places: Option<&std::collections::BTreeSet<PathBuf>>,
 ) -> Vec<rift_protocol::map::MapWorktree> {
     let mut worktrees = worktrees
         .into_iter()
@@ -6046,6 +6107,13 @@ fn map_worktree_rows(
         .filter_map(|entry| {
             let worktree = worktrees.remove(&entry.root)?;
             let state = map_worktree_state(&entry.state, indexed.contains(&entry.root));
+            let state = if state == rift_protocol::map::MapWorktreeState::Indexed
+                && places.is_some_and(|places| !places.contains(&entry.root))
+            {
+                rift_protocol::map::MapWorktreeState::NotIndexed
+            } else {
+                state
+            };
             Some(rift_protocol::map::MapWorktree {
                 context: rift_protocol::context::ReadContext::default()
                     .with_worktree(
@@ -6094,19 +6162,25 @@ impl RiftMcp {
             .published;
         // A cancelled build leaves the cell empty. Another reader can then build
         // the complete map under its own deadline.
-        let mut map = current
+        let page = resource::map_page(uri)?;
+        let cached = current
             .map
             .get_or_try_init(|| {
                 let published = Arc::clone(&current);
                 self.lanes
                     .read
                     .run_while_awaited("workspace map", move |ended| {
-                        published.workspace_map(&|| ended.is_cancelled())
+                        published
+                            .workspace_map(&|| ended.is_cancelled())
+                            .map(resource::CachedMap::from)
                     })
             })
             .await
-            .map_err(|error| error.mcp().tool_error(wire::ErrorPhase::Read))?
-            .clone();
+            .map_err(|error| error.mcp().tool_error(wire::ErrorPhase::Read))?;
+        if page > 1 {
+            return cached.continuation(uri, page, output);
+        }
+        let mut map = cached.map.clone();
         let root = self.root.clone();
         let (worktrees, stored) = self
             .lanes
@@ -6130,7 +6204,11 @@ impl RiftMcp {
                 .filter(|_| current.preparation.is_none())
                 .collect(),
         };
-        map.worktrees = map_worktree_rows(worktrees, stored, &indexed);
+        let places = match &self.peers {
+            Some(peers) => peers.indexed_places().await,
+            None => None,
+        };
+        map.worktrees = map_worktree_rows(worktrees, stored, &indexed, places.as_ref());
         if !map.worktrees.is_empty() {
             let server = match self.validation.server_settings() {
                 Some(settings) => settings.current(),
@@ -6139,7 +6217,7 @@ impl RiftMcp {
             map.worktree_limit = u32::try_from(server.workspaces).ok();
         }
         if !map.languages.iter().any(|language| language.lsp.is_some()) {
-            return resource::map_answer(uri, &map, output);
+            return resource::map_answer(uri, map, output, cached.max_results);
         }
         let pool = self.engine_pool_for(&current).await;
         for language in &mut map.languages {
@@ -6150,7 +6228,7 @@ impl RiftMcp {
                     .unwrap_or(LspState::Stopped);
             }
         }
-        resource::map_answer(uri, &map, output)
+        resource::map_answer(uri, map, output, cached.max_results)
     }
     /// Refuses cached workspace resources after their root disappears.
     async fn ensure_workspace_root(&self) -> Result<(), ErrorData> {
@@ -6506,7 +6584,7 @@ impl ServerHandler for RiftMcp {
                     self.timed_request(arrived, "sources", source)
                         .await
                         .map_err(ErrorData::from)?
-                } else if request.uri == resource::MAP_URI {
+                } else if resource::is_map_uri(&request.uri) {
                     let output = OutputPolicy::requested(&context.extensions);
                     self.timed_request(arrived, "map", self.read_map(&request.uri, output))
                         .await
@@ -6653,6 +6731,11 @@ pub(crate) struct EngineHold {
 }
 
 impl EngineHold {
+    pub(crate) async fn shutdown_idle(&self) {
+        let pool = Arc::clone(&self.held());
+        pool.shutdown_idle().await;
+    }
+
     /// Builds the hold with a pool for startup LSP configuration.
     pub(crate) fn new(
         root: PathBuf,
@@ -7396,14 +7479,8 @@ done
         initial: crate::validation::InitialWorkspacePreparation,
     ) -> TestResult {
         crate::validation::prepare_initial_workspace_from(&assembled.context, initial).await?;
-        assembled.server.lexical_committed().await?;
-        loop {
-            let landed = assembled.server.lexical.landed();
-            if assembled.server.lexical.trigrams_ready() {
-                return Ok(());
-            }
-            landed.await;
-        }
+        assembled.server.search_index_ready().await?;
+        Ok(())
     }
 
     async fn preparation_resource(
@@ -7606,7 +7683,7 @@ done
             "{answer}"
         );
 
-        let invalid = "[server]\nnum_workers = 0\n";
+        let invalid = "[server]\nlimits.cpu = 0\n";
         fs::write(directory.path().join("rift.toml"), invalid)?;
         let result = assembled.server.sources(Parameters(request)).await;
         let Err(crate::output::ToolFailure::Registered(failure, _)) = result else {
@@ -8782,7 +8859,7 @@ done
     async fn server_table_sizes_blocking_pool() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        let configured = "[server]\nnum_workers = 2\n";
+        let configured = "[server]\nlimits.cpu = 2\n";
         super::hermetic_workspace(directory.path(), configured)?;
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
@@ -8804,7 +8881,7 @@ done
         let default_table = rift_protocol::configuration::ServerConfiguration::default();
         assert_eq!(
             server.lanes.read.rayon_pool.current_num_threads() as u64,
-            default_table.num_workers
+            default_table.limits.cpu
         );
         Ok(())
     }
@@ -8815,14 +8892,14 @@ done
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         fs::write(
             directory.path().join("rift.toml"),
-            "[server]\nnum_workers = 0\n",
+            "[server]\nlimits.cpu = 0\n",
         )?;
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
         let default_table = rift_protocol::configuration::ServerConfiguration::default();
         assert_eq!(
             server.lanes.read.rayon_pool.current_num_threads() as u64,
-            default_table.num_workers
+            default_table.limits.cpu
         );
         Ok(())
     }
@@ -9943,7 +10020,7 @@ done
         let directory = tempfile::tempdir()?;
         super::hermetic_workspace(
             directory.path(),
-            "[server]\nnum_workers=1\n[server.timeouts]\nindex='1s'\nsearch='100ms'\n",
+            "[server]\nlimits.cpu=1\n[server.timeouts]\nindex='1s'\nsearch='100ms'\n",
         )?;
         let assembled = unsupervised_server(directory.path()).await?;
         let server = &assembled.server;
@@ -9986,7 +10063,7 @@ done
         fs::write(directory.path().join("file"), vec![b'x'; 256 * 1024])?;
         super::hermetic_workspace(
             directory.path(),
-            "[server]\nnum_workers=1\n[server.timeouts]\nsources='100ms'\n",
+            "[server]\nlimits.cpu=1\n[server.timeouts]\nsources='100ms'\n",
         )?;
         let assembled = unsupervised_server(directory.path()).await?;
         let server = &assembled.server;
@@ -10034,7 +10111,7 @@ done
             directory.path(),
             r#"
 [server]
-num_workers = 1
+limits.cpu = 1
 [server.timeouts]
 index = "1s"
 symbols = "41ms"
@@ -15190,7 +15267,7 @@ done
     async fn stop_index_work(server: &RiftMcp) -> TestResult {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         server.index_supervisor().shutdown(deadline).await?;
-        let workers = u32::try_from(server.server_configuration().await.num_workers)?;
+        let workers = u32::try_from(server.server_configuration().await.limits.cpu)?;
         let reads = server.lanes.read.operations.acquire_many(workers);
         drop(tokio::time::timeout_at(deadline, reads).await??);
         let collection = server.lanes.collection.operations.acquire_many(workers);
@@ -16391,7 +16468,10 @@ done
             let first = first.lock().expect("no ask panics").take();
             if let Some((started, held)) = first {
                 let _ = started.send(());
-                let _ = held.recv();
+                while matches!(held.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                    rayon::yield_now();
+                    std::thread::yield_now();
+                }
             }
         };
         HeldSearch {

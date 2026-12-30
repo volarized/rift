@@ -1475,16 +1475,16 @@ async fn proxy_retention_uses_the_primary_project_configuration() -> TestResult 
     let registered = tempfile::tempdir()?;
     std::fs::write(
         primary.path().join("rift.toml"),
-        "[search.query]\nretained_views = 2\nretained_size = '32mb'\n",
+        "[search.query]\nretained_views = 2\n[server.limits]\nmemory = '2gb'\n",
     )?;
     std::fs::write(
         registered.path().join("rift.toml"),
-        "[search.query]\nretained_views = 1\nretained_size = '1mb'\n",
+        "[search.query]\nretained_views = 1\n[server.limits]\nmemory = '512mb'\n",
     )?;
     let proxy = proxy_with_api(primary.path(), registered.path())?;
     assert_eq!(
         proxy.retention_limits().await?,
-        rift_server::RetainedViewLimits::new(2, 32 << 20)
+        rift_server::RetainedViewLimits::new(2, 2 << 30)
     );
     Ok(())
 }
@@ -1497,7 +1497,7 @@ async fn combined_query_reads_a_later_page_after_another_query() -> TestResult {
     let registered = tempfile::tempdir()?;
     std::fs::write(
         primary.path().join("rift.toml"),
-        "[search]\ndefault_scope = 'all'\n[search.query]\nretained_views = 2\nretained_size = '1mb'\n",
+        "[search]\ndefault_scope = 'all'\n[search.query]\nretained_views = 2\n[server.limits]\nmemory = '512mb'\n",
     )?;
     let proxy = proxy_with_api(primary.path(), registered.path())?;
     let revised = |digit: &str| RecordingUpstream {
@@ -1545,7 +1545,7 @@ async fn combined_query_refuses_a_later_page_of_a_released_answer() -> TestResul
     let registered = tempfile::tempdir()?;
     std::fs::write(
         primary.path().join("rift.toml"),
-        "[search]\ndefault_scope = 'all'\n[search.query]\nretained_views = 1\nretained_size = '1mb'\n",
+        "[search]\ndefault_scope = 'all'\n[search.query]\nretained_views = 1\n[server.limits]\nmemory = '512mb'\n",
     )?;
     let proxy = proxy_with_api(primary.path(), registered.path())?;
     let revised = |digit: &str| RecordingUpstream {

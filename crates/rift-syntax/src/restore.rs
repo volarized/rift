@@ -476,7 +476,7 @@ fn validate_python_overload(
     language: &Language,
     symbol: &SyntaxSymbol,
 ) -> Result<(), RiftError> {
-    let Some(state) = &symbol.python_overload else {
+    let Some(state) = symbol.python_overload.as_deref() else {
         return Ok(());
     };
     if language != &ShippedLanguage::Python.language()

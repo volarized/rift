@@ -15,8 +15,8 @@ pub struct EnclosingDefinitions<T> {
     /// reversed, so the last span at one start is the smallest and, among equal spans,
     /// the first inserted.
     spans: Vec<(u64, u64, T)>,
-    /// For each span, the nearest earlier span containing it.
-    parents: Vec<Option<usize>>,
+    /// One-based position of the nearest container, or zero at the root.
+    parents: Vec<usize>,
     /// Whether every two spans nest or stay apart, so the climb answers exactly.
     nested: bool,
 }
@@ -37,14 +37,16 @@ impl<T> EnclosingDefinitions<T> {
                 .then(right.1.cmp(&left.1))
                 .then(right_order.cmp(left_order))
         });
-        let spans: Vec<(u64, u64, T)> = ordered.into_iter().map(|(_, span)| span).collect();
+        // Collecting in place would keep the temporary sort keys and spare slots.
+        let mut spans = Vec::with_capacity(ordered.len());
+        spans.extend(ordered.into_iter().map(|(_, span)| span));
         let mut parents = Vec::with_capacity(spans.len());
         let mut open: Vec<usize> = Vec::new();
         let mut nested = true;
         for (index, (start, end, _)) in spans.iter().enumerate() {
             let (parent, contains) = nearest_open_container(&spans, &mut open, *start, *end);
             nested &= contains;
-            parents.push(parent);
+            parents.push(parent.map_or(0, |index| index + 1));
             open.push(index);
         }
         Self {
@@ -75,7 +77,7 @@ impl<T> EnclosingDefinitions<T> {
             if end <= *span_end {
                 return Some(value);
             }
-            candidate = self.parents[index];
+            candidate = self.parents[index].checked_sub(1);
         }
         None
     }
@@ -97,7 +99,7 @@ impl<T> EnclosingDefinitions<T> {
             .checked_sub(1);
         Some(std::iter::from_fn(move || {
             while let Some(index) = candidate {
-                candidate = self.parents[index];
+                candidate = self.parents[index].checked_sub(1);
                 let (_, span_end, value) = &self.spans[index];
                 if end <= *span_end {
                     return Some(value);
@@ -167,6 +169,14 @@ impl<T: get_size2::GetSize> get_size2::GetSize for EnclosingDefinitions<T> {
 #[cfg(test)]
 mod tests {
     use super::EnclosingDefinitions;
+
+    #[test]
+    fn each_definition_needs_only_its_span_value_and_one_parent_word() {
+        let count = 257;
+        let definitions = EnclosingDefinitions::new((0..count).map(|i| (0, 1, i)));
+        let row = std::mem::size_of::<(u64, u64, usize)>() + std::mem::size_of::<usize>();
+        assert_eq!(get_size2::GetSize::get_heap_size(&definitions), count * row);
+    }
 
     /// The smallest containing span by a scan over every span, ties to the first inserted.
     fn scanned(spans: &[(u64, u64, usize)], start: u64, end: u64) -> Option<usize> {

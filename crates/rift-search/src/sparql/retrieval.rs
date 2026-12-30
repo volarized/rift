@@ -1,5 +1,7 @@
 //! Selects existing retrieval producers from explicit local SERVICE patterns.
 
+use std::collections::BTreeSet;
+
 use oxrdf::{
     NamedNode,
     vocab::{rdf, xsd},
@@ -8,7 +10,8 @@ use rift_error::{RiftError, errors};
 use rift_protocol::context::ReadContext;
 use rift_protocol::query::RetrievalInclude;
 use rift_protocol::read::{
-    PAGE_LIMIT_MAX, SearchInclude, SearchParams, SearchParamsTarget, SearchScope,
+    PAGE_LIMIT_MAX, PathPattern, PathSelector, SearchInclude, SearchParams, SearchParamsTarget,
+    SearchScope,
 };
 use serde_json::{Map, Value};
 use spargebra::algebra::QueryExpression;
@@ -57,9 +60,30 @@ pub struct RetrievalSelection {
     /// Displayed flow page; seed retrieval always starts at its first page.
     pub flow_page: u64,
     scope_choice: ScopeChoice,
+    /// Every possible hit requires a project file, even when the scope includes packages.
+    project_files_only: bool,
 }
 
 impl RetrievalSelection {
+    /// Apply the path proof after resolving the workspace scope and choosing
+    /// projects. Package hits have a unit and cannot satisfy a project path.
+    pub fn restrict_files(&self, request: &mut SearchParams) {
+        if !self.project_files_only || request.scope.is_project() {
+            return;
+        }
+        if request.scope == SearchScope::Global {
+            // A package-only search has no project files to contribute.
+            request.paths = Some(PathSelector {
+                include: vec![PathPattern("!**".to_owned())],
+                exclude: Vec::new(),
+                force_include: Vec::new(),
+            });
+        }
+        request.scope = SearchScope::Local;
+        request.packages.clear();
+        request.registry = None;
+    }
+
     /// Whether the service selects its scope itself, rather than the workspace for it.
     #[must_use]
     pub fn names_scope(&self) -> bool {
@@ -133,6 +157,7 @@ pub(super) fn rewrite(
         flow_limit,
         flow_page,
         scope_choice,
+        project_files_only: false,
     })
 }
 
@@ -164,6 +189,170 @@ fn prepare_flow_request(request: &mut SearchParams) -> Result<usize, RiftError> 
 /// The context a service names, and whether it needs a worktree and names none.
 type ServiceContext = (ReadContext, bool);
 
+/// Narrow only a single search graph of ordinary hit triples. Projection and the
+/// outer page leave those triples intact. A hit can also name its symbol.
+pub(super) fn select_files(
+    mut root: &QueryExpression,
+    selections: &mut [RetrievalSelection],
+) -> Result<(), RiftError> {
+    let [selection] = selections else {
+        return Ok(());
+    };
+    if selection.request.pattern.is_none()
+        || selection.request.view.is_some()
+        || selection.flow_limit.is_some()
+    {
+        return Ok(());
+    }
+    while let QueryExpression::Project { inner, .. }
+    | QueryExpression::Slice { inner, .. }
+    | QueryExpression::Distinct { inner }
+    | QueryExpression::Reduced { inner } = root
+    {
+        root = inner;
+    }
+    let QueryExpression::Graph { inner, .. } = root else {
+        return Ok(());
+    };
+    let Some(files) = required_files(inner) else {
+        return Ok(());
+    };
+    let selector = selection.request.paths.get_or_insert_with(|| PathSelector {
+        include: Vec::new(),
+        exclude: Vec::new(),
+        force_include: Vec::new(),
+    });
+    // The server reports invalid selectors before it starts a search.
+    if selector
+        .include
+        .iter()
+        .chain(&selector.force_include)
+        .any(|p| p.violation().is_some())
+    {
+        return Ok(());
+    }
+    selector.include = exact_files(&files, &selector.include, Some(&mut selector.exclude))?;
+    if !selector.force_include.is_empty() {
+        selector.force_include = exact_files(&files, &selector.force_include, None)?;
+    }
+    selection.project_files_only = true;
+    Ok(())
+}
+
+/// Every subject needs a required literal path, except a symbol reached directly
+/// from a hit. Optional triples can read a hit, but cannot constrain its file.
+fn required_files(inner: &QueryExpression) -> Option<BTreeSet<String>> {
+    let mut subjects = BTreeSet::new();
+    let mut constrained = BTreeSet::new();
+    let mut files = BTreeSet::new();
+    let mut symbols = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    let mut pending = vec![(inner, true)];
+    while let Some((pattern, required)) = pending.pop() {
+        match pattern {
+            QueryExpression::Join { left, right } => {
+                pending.extend([(left.as_ref(), required), (right.as_ref(), required)]);
+            }
+            QueryExpression::LeftJoin {
+                left,
+                right,
+                expression: None,
+            } => pending.extend([(left.as_ref(), required), (right.as_ref(), false)]),
+            QueryExpression::Bgp { patterns } => {
+                for triple in patterns {
+                    let TermPattern::Variable(subject) = &triple.subject else {
+                        return None;
+                    };
+                    let NamedNodePattern::NamedNode(predicate) = &triple.predicate else {
+                        return None;
+                    };
+                    if *predicate == rdf::TYPE {
+                        subjects.insert(subject);
+                        continue;
+                    }
+                    match predicate.as_str().strip_prefix(VOCABULARY_NAMESPACE)? {
+                        "path" => {
+                            if required
+                                && let TermPattern::Literal(path) = &triple.object
+                                && *path.datatype() == xsd::STRING
+                            {
+                                constrained.insert(subject);
+                                files.insert(path.value().to_owned());
+                            }
+                        }
+                        "symbol" => {
+                            if required && let TermPattern::Variable(symbol) = &triple.object {
+                                symbols.insert(symbol);
+                            }
+                        }
+                        "name" => {
+                            names.insert(subject);
+                            continue;
+                        }
+                        "line" | "source" | "start" | "end" | "score" | "unit" | "target" => {}
+                        _ => return None,
+                    }
+                    subjects.insert(subject);
+                }
+            }
+            _ => return None,
+        }
+    }
+    (!files.is_empty() && constrained == subjects && names.is_subset(&symbols)).then_some(files)
+}
+
+/// Intersects the literal files with an explicit selection. A basename glob also
+/// matches nested files, so exclude those before adding the selected nested paths.
+fn exact_files(
+    files: &BTreeSet<String>,
+    patterns: &[PathPattern],
+    exclude: Option<&mut Vec<PathPattern>>,
+) -> Result<Vec<PathPattern>, RiftError> {
+    let root = std::path::Path::new("");
+    let include: Vec<_> = patterns.iter().map(|pattern| pattern.0.clone()).collect();
+    let matcher = rift_index::PathMatcher::build(root, &include, &[])?;
+    let mut names = Vec::new();
+    let mut nested = Vec::new();
+    for file in files {
+        if file.is_empty()
+            || rift_core::ProjectPath::new(file).is_err()
+            || !matcher.includes(std::path::Path::new(file))
+        {
+            continue;
+        }
+        let mut literal = globset::escape(file);
+        // The glob reader also treats leading ! and # and trailing whitespace specially.
+        if file.starts_with(['!', '#']) {
+            literal.insert(0, '{');
+            literal.insert(2, '}');
+        }
+        if file.ends_with(char::is_whitespace)
+            && let Some(last) = literal.pop()
+        {
+            literal.extend(['[', last, ']']);
+        }
+        if file.contains('/') {
+            nested.push(PathPattern(literal));
+        } else {
+            names.push(PathPattern(literal));
+        }
+    }
+    if !names.is_empty() {
+        if nested.is_empty()
+            && let Some(exclude) = exclude
+        {
+            exclude.push(PathPattern("*/**".to_owned()));
+        } else {
+            names.push(PathPattern("!*/**".to_owned()));
+        }
+    } else if nested.is_empty() {
+        // An empty include list would select every file.
+        names.push(PathPattern("!**".to_owned()));
+    }
+    names.extend(nested);
+    Ok(names)
+}
+
 fn request(
     inner: &mut QueryExpression,
     flows: bool,
@@ -175,10 +364,13 @@ fn request(
         match pattern {
             QueryExpression::Bgp { patterns } => {
                 for triple in patterns {
-                    let NamedNodePattern::NamedNode(predicate) = &triple.predicate else {
-                        continue;
+                    let key = match &triple.predicate {
+                        NamedNodePattern::NamedNode(predicate) => {
+                            predicate.as_str().strip_prefix(VOCABULARY_NAMESPACE)
+                        }
+                        NamedNodePattern::Variable(_) => None,
                     };
-                    let Some(key) = predicate.as_str().strip_prefix(VOCABULARY_NAMESPACE) else {
+                    let Some(key) = key else {
                         continue;
                     };
                     inferred.source |= key == "source";
@@ -245,7 +437,7 @@ fn request(
             | QueryExpression::Reduced { inner, .. }
             | QueryExpression::Slice { inner, .. }
             | QueryExpression::Group { inner, .. } => pending.push((inner, required)),
-            QueryExpression::Values { .. } | QueryExpression::Path { .. } => {}
+            QueryExpression::Path { .. } | QueryExpression::Values { .. } => {}
             _ => {
                 return Err(invalid(
                     "retrieval service cannot acquire another graph or service",
@@ -673,6 +865,168 @@ mod tests {
         assert!(parsed(
             "SELECT ?hit { SERVICE :search { ?hit :query 'parse'; :scope 'local'; :registry 'npmjs.org' } }",
         ).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn required_hit_paths_select_exact_files_together() -> Result<(), rift_error::RiftError> {
+        let query = parsed(
+            "SELECT * { SERVICE :search {
+                ?first :line ?line; :pattern 'x'; :path 'main.rs' .
+                ?second :line ?line; :path 'src/[test]*?.rs'; :target 'file' .
+                ?third :line ?line; :path 'src/main.rs' .
+                ?comment :line ?line; :path '#notes.txt' .
+                ?special :line ?line; :path '!other.txt' .
+                ?space :line ?line; :path 'trailing ' .
+            } } LIMIT 1",
+        )?;
+        let selector = query.retrieval_requests()[0]
+            .request
+            .paths
+            .as_ref()
+            .expect("exact files");
+        let strings = |patterns: &[rift_protocol::read::PathPattern]| {
+            patterns
+                .iter()
+                .map(|pattern| pattern.0.clone())
+                .collect::<Vec<_>>()
+        };
+        let root = std::path::Path::new("/work/example-project");
+        let matcher = rift_index::PathMatcher::build(
+            root,
+            &strings(&selector.include),
+            &strings(&selector.exclude),
+        )?;
+        for path in [
+            "main.rs",
+            "src/main.rs",
+            "src/[test]*?.rs",
+            "#notes.txt",
+            "!other.txt",
+            "trailing ",
+        ] {
+            assert!(matcher.includes(&root.join(path)), "{path}");
+        }
+        for path in [
+            "other/main.rs",
+            "src/test.rs",
+            "src/lib.rs",
+            "trailing",
+            "other.txt",
+        ] {
+            assert!(!matcher.includes(&root.join(path)), "{path}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn required_hit_paths_intersect_explicit_globs_and_keep_symbol_fields()
+    -> Result<(), rift_error::RiftError> {
+        let query = parsed(
+            r#"SELECT * { SERVICE :search {
+                ?hit :line ?line; :pattern 'x'; :path 'src/main.rs'; :symbol ?symbol;
+                    :paths '{"include":["src/**"],"exclude":["src/generated/**"],"force_include":["tests/**"]}'^^rdf:JSON .
+                ?symbol :name ?name .
+                ?other :line ?line; :path 'tests/main.rs' .
+                OPTIONAL { ?hit :line ?line; :path 'src/lib.rs' }
+            } }"#,
+        )?;
+        let selector = query.retrieval_requests()[0]
+            .request
+            .paths
+            .as_ref()
+            .expect("exact files");
+        assert_eq!(
+            serde_json::to_value(selector).expect("paths serialize"),
+            serde_json::json!({
+                "include": ["src/main.rs"], "exclude": ["src/generated/**"], "force_include": ["tests/main.rs"]
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn one_hit_without_a_required_path_keeps_every_file() -> Result<(), rift_error::RiftError> {
+        for other in [
+            "?other :line ?line; :target 'file'",
+            "?other :line ?line; :target 'file' . OPTIONAL { ?hit :line ?line; :symbol ?other }",
+            "?other :line ?line; :path ?path",
+            "OPTIONAL { ?other :line ?line; :path 'lib.rs' }",
+            "?other :line ?line; :start ?start . MINUS { ?other :line ?line; :path 'lib.rs' }",
+            "{ ?other :line ?line; :path 'a.rs' } UNION { ?other :line ?line; :path 'b.rs' }",
+        ] {
+            let query = parsed(&format!(
+                "SELECT * {{ SERVICE :search {{ ?hit :line ?line; :pattern 'x'; :path 'main.rs' . {other} }} }}"
+            ))?;
+            assert!(
+                query.retrieval_requests()[0].request.paths.is_none(),
+                "{other}"
+            );
+        }
+        let required = parsed(
+            "SELECT * { SERVICE :search {
+            ?hit :line ?line; :pattern 'x'; :path 'main.rs' .
+            ?other :line ?line; :path 'lib.rs'
+        } }",
+        )?;
+        let selector = required.retrieval_requests()[0]
+            .request
+            .paths
+            .as_ref()
+            .expect("two required files");
+        assert_eq!(
+            serde_json::to_value(&selector.include).expect("files"),
+            serde_json::json!(["lib.rs", "main.rs"])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pattern_files_include_hits_in_filter_expressions() -> Result<(), rift_error::RiftError> {
+        let query = parsed(
+            "SELECT ?line { SERVICE :search {
+            ?hit :pattern 'x'; :path 'a.txt'; :line ?line .
+            FILTER NOT EXISTS { ?other :line ?line; :path 'b.txt' }
+        } }",
+        )?;
+        assert!(query.retrieval_requests()[0].request.paths.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn pattern_files_include_hits_reached_by_a_property_path() -> Result<(), rift_error::RiftError>
+    {
+        let query = parsed(
+            "SELECT ?p { SERVICE :search {
+            ?hit :pattern 'x'; :path 'a.txt'; :line ?line .
+            ?hit (:line/^:line)+ ?other . ?other :path ?p
+        } }",
+        )?;
+        assert!(query.retrieval_requests()[0].request.paths.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn pattern_files_preserve_producer_indices() -> Result<(), rift_error::RiftError> {
+        for (index, tail) in [
+            ("; :index ?i", ""),
+            (
+                "; :index ?i",
+                "SERVICE :search { ?other :pattern 'x'; :index ?i; :path ?p } FILTER(?p = 'b.txt')",
+            ),
+            ("", "SERVICE :search { ?other :pattern 'x'; :line ?line }"),
+        ] {
+            let query = parsed(&format!(
+                "SELECT * {{
+                SERVICE :search {{ ?hit :pattern 'x'; :path 'b.txt'; :line ?line{index} }}
+                {tail}
+            }}"
+            ))?;
+            assert!(
+                query.retrieval_requests()[0].request.paths.is_none(),
+                "{index} {tail}"
+            );
+        }
         Ok(())
     }
 

@@ -13,15 +13,11 @@ from rift_dev.commands import REPOSITORY, Command, CommandFailed
 from rift_dev.nextest_run import (
     CONSOLE_BYTES_MAX,
     CONSOLE_EVIDENCE_MAX,
-    EVIDENCE,
     EXIT_WAIT_SECONDS,
     RUN_LOG_BYTES_MAX,
     RUN_SECONDS_MAX,
     ArtifactStore,
     CollectionSummary,
-    LogEvidence,
-    MetricEvidence,
-    SpanEvidence,
     still_open,
     success_line,
     timeline,
@@ -60,22 +56,21 @@ class DoctestSummary(CollectionSummary):
 
 
 def telemetry_of(path: Path) -> CaseTelemetry:
-    """Read the suite's original JSONL records through the shared Pydantic model."""
+    """Read the suite's original records through the shared artifact reader."""
     telemetry = CaseTelemetry()
-    for line in ArtifactStore.read(path):
-        row = EVIDENCE.validate_json(line)
-        if isinstance(row, LogEvidence):
+    for row in ArtifactStore.read(path):
+        if isinstance(row, LogEntry):
             if len(telemetry.logs) == telemetry.logs.maxlen:
                 telemetry.dropped.logs += 1
-            telemetry.logs.append(row.record)
-        elif isinstance(row, SpanEvidence):
+            telemetry.logs.append(row)
+        elif isinstance(row, SpanRecord):
             if len(telemetry.spans) == telemetry.spans.maxlen:
                 telemetry.dropped.spans += 1
-            telemetry.spans.append(row.record)
-        elif isinstance(row, MetricEvidence):
+            telemetry.spans.append(row)
+        elif isinstance(row, MetricPoint):
             if len(telemetry.points) == telemetry.points.maxlen:
                 telemetry.dropped.points += 1
-            telemetry.points.append(row.record)
+            telemetry.points.append(row)
     return telemetry
 
 

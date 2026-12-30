@@ -1648,12 +1648,15 @@ pub(crate) fn committed_changes(
     };
     let after_selection = side(after)?;
     let before_selection = before.map(side).transpose()?;
-    let mut after_side =
-        after_selection.read_with(limits, &paths, false, None, cache, cancelled)?;
-    let mut before_side = before_selection
-        .as_ref()
-        .map(|side| side.read_with(limits, &paths, false, None, cache, cancelled))
-        .transpose()?;
+    let read_sides = |paths: &std::collections::BTreeSet<String>| {
+        let after = after_selection.read_with(limits, paths, false, None, cache, cancelled)?;
+        let before = before_selection
+            .as_ref()
+            .map(|side| side.read_with(limits, paths, false, None, cache, cancelled))
+            .transpose()?;
+        Ok::<_, RiftError>((before, after))
+    };
+    let (before_side, after_side) = read_sides(&paths)?;
     let mut expanded = paths.clone();
     expanded.extend(
         after_side
@@ -1662,17 +1665,15 @@ pub(crate) fn committed_changes(
             .chain(before_side.iter().flat_map(|side| side.paths.iter()))
             .cloned(),
     );
-    if expanded != paths {
-        after_side = after_selection.read_with(limits, &expanded, false, None, cache, cancelled)?;
-        before_side = before_selection
-            .as_ref()
-            .map(|side| side.read_with(limits, &expanded, false, None, cache, cancelled))
-            .transpose()?;
-    }
-    if cancelled() {
-        return errors::index::workspace_cancelled().fail();
-    }
-    let compared = compare_sides(before_side.as_ref(), &after_side, &|| false)?;
+    let (before_side, after_side) = if expanded == paths {
+        (before_side, after_side)
+    } else {
+        drop((before_side, after_side));
+        #[cfg(test)]
+        check_expansion(&after_selection, before_selection.as_ref());
+        read_sides(&expanded)?
+    };
+    let compared = compare_sides(before_side.as_ref(), &after_side, cancelled)?;
     let complete = compared.settle(None);
     let bytes = after_side
         .index
@@ -1839,6 +1840,23 @@ pub fn search_change(
 fn in_file_order<Change>(mut changes: Vec<((&ProjectPath, u64), Change)>) -> Vec<Change> {
     changes.sort_by_key(|(place, _)| *place);
     changes.into_iter().map(|(_, change)| change).collect()
+}
+
+#[cfg(test)]
+fn check_expansion(after: &SelectedSide, before: Option<&SelectedSide>) {
+    for selection in std::iter::once(after).chain(before) {
+        assert_eq!(
+            std::rc::Rc::strong_count(&selection.files),
+            1,
+            "release both initial sides before reading the expanded paths"
+        );
+    }
+    EXPANDED_COMPARISONS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(test)]
+thread_local! {
+    static EXPANDED_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

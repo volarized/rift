@@ -203,7 +203,8 @@ fn test_config_cli_sets_each_value_type_from_the_schema() -> TestResult {
     )?;
     for arguments in [
         ["telemetry.disabled", "true"],
-        ["server.num_workers", "3"],
+        ["server.limits.cpu", "3"],
+        ["server.limits.memory", "8gb"],
         ["languages.rust.include", "['src/**/*.rs']"],
         ["languages.rust.lsp", "{ command = ['rust-analyzer'] }"],
         ["languages.rust.lsp", "{ package_manager = 'cargo' }"],
@@ -240,7 +241,8 @@ fn test_config_cli_sets_each_value_type_from_the_schema() -> TestResult {
     assert!(!changed.contains("old-server"), "{changed}");
     let configuration = rift_server::load_configuration(root.path())?;
     assert!(configuration.telemetry.disabled);
-    assert_eq!(configuration.server.num_workers, 3);
+    assert_eq!(configuration.server.limits.cpu, 3);
+    assert_eq!(configuration.server.limits.memory.bytes(), 8 << 30);
     assert!(changed.contains("package_manager = 'cargo'"), "{changed}");
     assert!(!changed.contains("rust-analyzer"), "{changed}");
     assert!(changed.contains("src/**/*.rs"), "{changed}");
@@ -305,10 +307,10 @@ fn test_config_cli_refusals_name_the_property_and_keep_the_file() -> TestResult 
             "field profiles",
         ),
         (&["profiles.docs.root", "true"], "field profiles"),
-        (&["server.num_workers", "-1"], "num_workers"),
+        (&["server.limits.cpu", "-1"], "cpu"),
         (&["telemetry.disable", "true"], "telemetry.disabled"),
         (&["telemetry.disabled", "1"], "boolean"),
-        (&["server.num_workers", "many"], "integer"),
+        (&["server.limits.cpu", "many"], "integer"),
         (&["languages.rust.lsp.package_manager", "pip"], "cargo"),
         (&["--telemetry.disabled=true"], "--telemetry.disabled"),
         (
@@ -330,7 +332,7 @@ fn test_config_cli_refusals_name_the_property_and_keep_the_file() -> TestResult 
     let output = run(
         root.path(),
         home.path(),
-        &["config", "set", "--user", "server.num_workers", "3"],
+        &["config", "set", "--user", "server.limits.cpu", "3"],
     )?;
     assert!(!output.status.success());
     assert!(!home.path().join(".rift/config.toml").exists());
@@ -671,11 +673,13 @@ fn test_config_cli_running_server_restarts_skips_and_applies_live() -> TestResul
     let started = rift_in(root, &["server", "start"])?;
     assert!(started.status.success(), "{started:?}");
     let first = serving_pid(root)?;
-    let started_with = rift_protocol::configuration::ServerConfiguration::default().num_workers;
+    let started_with = rift_protocol::configuration::ServerConfiguration::default()
+        .limits
+        .cpu;
 
     let skipped = rift_in(
         root,
-        &["config", "set", "server.num_workers", "5", "--no-restart"],
+        &["config", "set", "server.limits.cpu", "5", "--no-restart"],
     )?;
     assert!(skipped.status.success(), "{skipped:?}");
     // Every output names the file by its canonical folder, from inside it and through `--path`.
@@ -683,19 +687,19 @@ fn test_config_cli_running_server_restarts_skips_and_applies_live() -> TestResul
     assert_eq!(
         said(&skipped),
         harness::status_text(&format!(
-            "✨ configuration written: {file}\n💡 The running server keeps server.num_workers = {started_with} until it restarts:\n\n    rift server restart"
+            "✨ configuration written: {file}\n💡 The running server keeps server.limits.cpu = {started_with} until it restarts:\n\n    rift server restart"
         ))
     );
     assert_eq!(serving_pid(root)?, first, "--no-restart keeps the server");
     // A second write names the value the server started with, not the one the file held.
     let again = rift_in(
         root,
-        &["config", "set", "server.num_workers", "6", "--no-restart"],
+        &["config", "set", "server.limits.cpu", "6", "--no-restart"],
     )?;
     assert!(again.status.success(), "{again:?}");
     assert!(
         said(&again).ends_with(&harness::status_text(&format!(
-            "💡 The running server keeps server.num_workers = {started_with} until it restarts:\n\n    rift server restart"
+            "💡 The running server keeps server.limits.cpu = {started_with} until it restarts:\n\n    rift server restart"
         ))),
         "{}",
         said(&again)
@@ -706,7 +710,7 @@ fn test_config_cli_running_server_restarts_skips_and_applies_live() -> TestResul
             "--json",
             "config",
             "set",
-            "server.num_workers",
+            "server.limits.cpu",
             "7",
             "--no-restart",
         ],
@@ -750,7 +754,7 @@ fn test_config_cli_running_server_restarts_skips_and_applies_live() -> TestResul
     loop {
         let serving = server_cli::serving_document(root).ok_or("the server still serves")?;
         assert_eq!(serving.pid, first, "the same process takes the limit over");
-        assert_eq!(serving.server.num_workers, started_with, "the held value");
+        assert_eq!(serving.server.limits.cpu, started_with, "the held value");
         if serving.server.workspaces == 18 {
             break;
         }
@@ -769,7 +773,7 @@ fn test_config_cli_running_server_restarts_skips_and_applies_live() -> TestResul
         "a live property written after a held one keeps the server"
     );
 
-    let restarted = rift_in(root, &["config", "set", "server.num_workers", "5"])?;
+    let restarted = rift_in(root, &["config", "set", "server.limits.cpu", "5"])?;
     assert!(restarted.status.success(), "{restarted:?}");
     // The live exclude above starts a rebuild, which the restart may still find running.
     let stopped_build = harness::status_text("✋ Index build stopped");
@@ -782,7 +786,7 @@ fn test_config_cli_running_server_restarts_skips_and_applies_live() -> TestResul
     assert_ne!(second, first, "the restart starts a new server");
     assert!(
         text.starts_with(&harness::status_text(&format!(
-            "✨ configuration written: {file}\n⏳ Restarting the rift server, so that it uses server.num_workers = 5\n🛑 rift server stopped\n🚀 rift server listening on 127.0.0.1:"
+            "✨ configuration written: {file}\n⏳ Restarting the rift server, so that it uses server.limits.cpu = 5\n🛑 rift server stopped\n🚀 rift server listening on 127.0.0.1:"
         ))),
         "{text}"
     );
@@ -798,7 +802,7 @@ fn test_config_cli_running_server_restarts_skips_and_applies_live() -> TestResul
             "set",
             "--path",
             folder,
-            "server.num_workers",
+            "server.limits.cpu",
             "7",
         ],
     )?)?;
@@ -813,7 +817,7 @@ fn test_config_cli_running_server_restarts_skips_and_applies_live() -> TestResul
     );
     assert_eq!(restarted["server"]["started"]["outcome"], "listening");
     assert_eq!(restarted["server"]["started"]["pid"], third);
-    assert!(fs::read_to_string(&file)?.contains("num_workers = 7"));
+    assert_eq!(rift_server::load_configuration(root)?.server.limits.cpu, 7);
 
     failure_window.passed();
     Ok(())
@@ -835,18 +839,18 @@ fn test_config_cli_held_values_end_with_the_server_they_were_held_for() -> TestR
     assert!(started.status.success(), "{started:?}");
     let held = rift_in(
         &root,
-        &["config", "set", "server.num_workers", "5", "--no-restart"],
+        &["config", "set", "server.limits.cpu", "5", "--no-restart"],
     )?;
     assert!(held.status.success(), "{held:?}");
     let restarted = rift_in(&root, &["server", "restart"])?;
     assert!(restarted.status.success(), "{restarted:?}");
-    let (pid, num_workers) = repository_server(&root)?;
-    assert_eq!(num_workers, 5, "the restart applies the held value");
+    let (pid, cpu) = repository_server(&root)?;
+    assert_eq!(cpu, 5, "the restart applies the held value");
 
     let file = root.join("rift.toml");
-    let pid = edited_and_restarted(&root, &file, ("num_workers = 5", "num_workers = 6"), pid)?;
+    let pid = edited_and_restarted(&root, &file, ("cpu = 5", "cpu = 6"), pid)?;
     assert_eq!(repository_server(&root)?.1, 6);
-    edited_and_restarted(&root, &file, ("num_workers = 6", "num_workers = 5"), pid)?;
+    edited_and_restarted(&root, &file, ("cpu = 6", "cpu = 5"), pid)?;
     assert_eq!(
         repository_server(&root)?.1,
         5,
@@ -856,13 +860,13 @@ fn test_config_cli_held_values_end_with_the_server_they_were_held_for() -> TestR
     Ok(())
 }
 
-/// The pid and `server.num_workers` of the server of the Git repository at `root`, from its
+/// The pid and `server.limits.cpu` of the server of the Git repository at `root`, from its
 /// lock document.
 fn repository_server(root: &Path) -> Result<(u32, u64), Box<dyn std::error::Error>> {
     let document: rift_protocol::lock::ServerLock = serde_json::from_slice(&fs::read(
         rift_mcp::repository::serving_state_directory(root).join("server.json"),
     )?)?;
-    Ok((document.pid, document.server.num_workers))
+    Ok((document.pid, document.server.limits.cpu))
 }
 
 /// Replaces `edit.0` with `edit.1` in `file` and waits for the watch of the server of the
@@ -896,7 +900,7 @@ fn test_config_cli_uncommitted_main_edit_restarts_but_linked_edit_keeps_the_serv
     let directory = harness::workspace()?;
     let root = fs::canonicalize(directory.path())?;
     let file = root.join("rift.toml");
-    let original = fs::read_to_string(&file)?.replace("[server]\n", "[server]\nnum_workers = 5\n");
+    let original = fs::read_to_string(&file)?.replace("[server]\n", "[server]\nlimits.cpu = 5\n");
     fs::write(&file, &original)?;
     rift_history::fixture::init(&root);
     rift_history::fixture::commit_all(&root, "add the workspace");
@@ -919,7 +923,7 @@ fn test_config_cli_uncommitted_main_edit_restarts_but_linked_edit_keeps_the_serv
     let started = rift_in(&linked, &["server", "start"])?;
     assert!(started.status.success(), "{started:?}");
     let first = server_cli::serving_document(&root).ok_or("the started server serves")?;
-    assert_eq!(first.server.num_workers, 5);
+    assert_eq!(first.server.limits.cpu, 5);
     assert_eq!(
         server_cli::serving_document(&linked)
             .ok_or("the linked worktree shares the server")?
@@ -927,26 +931,26 @@ fn test_config_cli_uncommitted_main_edit_restarts_but_linked_edit_keeps_the_serv
         first.pid
     );
 
-    let changed = original.replace("num_workers = 5", "num_workers = 6");
+    let changed = original.replace("limits.cpu = 5", "limits.cpu = 6");
     fs::write(linked.join("rift.toml"), &changed)?;
     // Keep checking past the configuration watch's tick and settle.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
     while std::time::Instant::now() < deadline {
         let serving = server_cli::serving_document(&root).ok_or("the main server still serves")?;
         assert_eq!(serving.pid, first.pid, "the linked edit keeps the process");
-        assert_eq!(serving.server.num_workers, 5);
+        assert_eq!(serving.server.limits.cpu, 5);
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let next = edited_and_restarted(
         &root,
         &file,
-        ("num_workers = 5", "num_workers = 6"),
+        ("limits.cpu = 5", "limits.cpu = 6"),
         first.pid,
     )?;
     let second = server_cli::serving_document(&root).ok_or("the replacement serves")?;
     assert_eq!(second.pid, next);
     assert_eq!(
-        second.server.num_workers, 6,
+        second.server.limits.cpu, 6,
         "the main edit applies without a commit"
     );
     assert_eq!(
@@ -1297,7 +1301,7 @@ fn test_config_cli_failed_hold_writes_nothing_and_keeps_the_server() -> TestResu
 
     let refused = rift_in(
         &root,
-        &["config", "set", "server.num_workers", "5", "--no-restart"],
+        &["config", "set", "server.limits.cpu", "5", "--no-restart"],
     )?;
     assert_eq!(refused.status.code(), Some(1), "{refused:?}");
     let stderr = String::from_utf8_lossy(&refused.stderr);
@@ -1328,7 +1332,7 @@ fn test_config_cli_failed_write_restores_the_previous_hold() -> TestResult {
     let first = serving_pid(&root)?;
     let held = rift_in(
         &root,
-        &["config", "set", "server.num_workers", "5", "--no-restart"],
+        &["config", "set", "server.limits.cpu", "5", "--no-restart"],
     )?;
     assert!(held.status.success(), "{held:?}");
     let hold_file = rift_mcp::repository::serving_state_directory(&root)
@@ -1340,7 +1344,7 @@ fn test_config_cli_failed_write_restores_the_previous_hold() -> TestResult {
     fs::set_permissions(&root, fs::Permissions::from_mode(0o555))?;
     let refused = rift_in(
         &root,
-        &["config", "set", "server.num_workers", "6", "--no-restart"],
+        &["config", "set", "server.limits.cpu", "6", "--no-restart"],
     );
     // Restore directory access before any assertion or error returns to fixture cleanup.
     fs::set_permissions(&root, permissions)?;

@@ -463,6 +463,18 @@ async fn the_map_resource_answers_compact_text_then_json() -> TestResult {
     Ok(())
 }
 
+fn assert_single_map_page(body: &Value) {
+    let hubs = body["hubs"].as_array().expect("map lists its symbols");
+    assert!(!hubs.is_empty());
+    assert_eq!(
+        body["pagination"],
+        serde_json::json!({
+            "page": 1, "pages": 1, "total": hubs.len(),
+            "max_results": rift_protocol::read::PAGE_LIMIT_MAX,
+        })
+    );
+}
+
 #[tokio::test]
 async fn the_map_resource_answers_revision_languages_modules_and_entry_points() -> TestResult {
     let (_directory, client, server_task) = served_workspace(
@@ -529,7 +541,7 @@ async fn the_map_resource_answers_revision_languages_modules_and_entry_points() 
         serde_json::json!(["docs/guide.md"]),
         "{body:#}"
     );
-    assert!(body.get("pagination").is_none());
+    assert_single_map_page(&body);
 
     client.cancel().await?;
     server_task.await?;
@@ -537,7 +549,7 @@ async fn the_map_resource_answers_revision_languages_modules_and_entry_points() 
 }
 
 #[tokio::test]
-async fn an_unknown_query_string_on_the_map_uri_is_refused() -> TestResult {
+async fn page_zero_on_the_map_uri_is_refused() -> TestResult {
     let (_directory, client, server_task) =
         served_workspace(&[("lib.rs", "pub fn beacon() {}\n")], None).await?;
 
@@ -546,7 +558,7 @@ async fn an_unknown_query_string_on_the_map_uri_is_refused() -> TestResult {
             "rift://map?page=0".to_owned(),
         ))
         .await
-        .expect_err("a query string on rift://map names no resource");
+        .expect_err("map pages start at one");
     assert!(error.to_string().contains("rift://map?page=0"), "{error}");
 
     client.cancel().await?;
@@ -1157,7 +1169,7 @@ async fn map_answers_both_formats_with_totals_and_effective_settings() -> TestRe
     )));
     assert!(!compact.contains("source"), "{compact}");
     assert!(body.get("source").is_none(), "{body}");
-    assert!(body.get("pagination").is_none(), "{body}");
+    assert_single_map_page(&body);
 
     client.cancel().await?;
     server_task.await?;

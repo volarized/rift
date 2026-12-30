@@ -1638,7 +1638,7 @@ mod tests {
 
     #[test]
     fn test_config_edit_keeps_interleaved_dotted_keys_and_adds_missing_setting() {
-        let original = "source.respect_gitignore = false\nserver.num_workers = 4\nsource.excludes = ['skip']\ntelemetry.disabled = false";
+        let original = "source.respect_gitignore = false\nserver.limits.cpu = 4\nsource.excludes = ['skip']\ntelemetry.disabled = false";
         assert_eq!(
             splice(original, true).expect("accepted document"),
             original.replacen("disabled = false", "disabled = true", 1)

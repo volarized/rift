@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -116,32 +117,21 @@ impl Default for Comparison {
     }
 }
 
-/// What a running check gives way to, and what is left of its pauses.
-struct CheckPause {
-    gate: CollectionGate,
-    left: Mutex<Duration>,
-    cancellation: CancellationToken,
+/// A worker can take this check while waiting for part of a read on another
+/// worker. Return to that read as soon as the check sees it.
+struct CheckPause<'a> {
+    gate: &'a CollectionGate,
+    can_pause: bool,
+    yielded: AtomicBool,
+    cancellation: &'a CancellationToken,
 }
 
-impl CheckPause {
-    /// Pauses while the gate names urgent work. The threads of one check pause together.
-    fn give_way(&self) {
-        if !self.gate.is_urgent() {
-            return;
-        }
-        let mut left = self
-            .left
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.gate.is_urgent() {
-            *left = self.gate.blocking_calm(*left, &self.cancellation);
-        }
-    }
-
-    /// Whether the check ends, asked between two of its steps: it pauses here first.
+impl CheckPause<'_> {
     fn is_cancelled(&self) -> bool {
-        self.give_way();
-        self.cancellation.is_cancelled()
+        if self.can_pause && self.gate.is_urgent() && !self.gate.memory.under_pressure() {
+            self.yielded.store(true, Ordering::Relaxed);
+        }
+        self.cancellation.is_cancelled() || self.yielded.load(Ordering::Relaxed)
     }
 }
 
@@ -221,7 +211,7 @@ impl Found {
         (root, limits): (&Path, rift_index::WorkspaceIndexLimits),
         last: &Mutex<LastCapture>,
         current: Arc<PublishedWorkspace>,
-        pause: &CheckPause,
+        pause: &CheckPause<'_>,
     ) -> Result<Self, RiftError> {
         if configuration_file_state(root) != current.configuration.file_state {
             return Ok(Self {
@@ -487,35 +477,60 @@ impl Comparison {
     /// Captures the tree beside the publication in force once the lane has room and nothing
     /// urgent runs: a check that waits for either holds no publication.
     async fn compare(&self, context: &IndexSupervisorContext) -> Result<Found, CheckFailure> {
-        let root = context.root.clone();
-        let limits = context.limits;
-        let last = Arc::clone(&self.last);
-        let published = Arc::clone(&context.published);
-        let validation = Arc::clone(&context.validation);
-        let gate = context.lanes.gate.clone();
-        let left = Mutex::new(self.pause_max);
-        let compared = context
-            .lanes
-            .validation
-            .run_unawaited(
-                "background workspace validation",
-                context.validation.cancellation.clone(),
-                move |cancellation| {
-                    let pause = CheckPause {
-                        gate,
-                        left,
-                        cancellation: cancellation.clone(),
-                    };
-                    pause.give_way();
-                    let observed = validation.observed_epoch();
-                    let current = published.blocking_read().snapshot().0;
-                    let settled = (current.epoch == observed).then_some(observed);
-                    Ok(Found::capture((&root, limits), &last, current, &pause)
-                        .map_err(|error| CheckFailure::new(settled, error)))
-                },
-            )
-            .await;
-        compared.unwrap_or_else(|error| Err(CheckFailure::new(None, error)))
+        let cancellation = &context.validation.cancellation;
+        let gate = &context.lanes.gate;
+        let mut left = self.pause_max;
+        let mut wait = gate.is_urgent();
+        loop {
+            if wait && !left.is_zero() && !gate.memory.under_pressure() {
+                let started = Instant::now();
+                tokio::select! {
+                    () = cancellation.cancelled() => return Err(CheckFailure::new(None, errors::server::read_cancelled().error())),
+                    _ = tokio::time::timeout(left, gate.calm()) => {}
+                }
+                left = left.saturating_sub(started.elapsed());
+            }
+            let root = context.root.clone();
+            let limits = context.limits;
+            let last = Arc::clone(&self.last);
+            let published = Arc::clone(&context.published);
+            let validation = Arc::clone(&context.validation);
+            let worker_gate = gate.clone();
+            let compared = context
+                .lanes
+                .validation
+                .run_unawaited(
+                    "background workspace validation",
+                    cancellation.clone(),
+                    move |token| {
+                        let pause = CheckPause {
+                            gate: &worker_gate,
+                            can_pause: !left.is_zero(),
+                            yielded: AtomicBool::new(false),
+                            cancellation: token,
+                        };
+                        if pause.is_cancelled() {
+                            if token.is_cancelled() {
+                                return errors::server::read_cancelled().fail();
+                            }
+                            return Ok(None);
+                        }
+                        let observed = validation.observed_epoch();
+                        let current = published.blocking_read().snapshot().0;
+                        let settled = (current.epoch == observed).then_some(observed);
+                        let found = Found::capture((&root, limits), &last, current, &pause);
+                        Ok((!pause.yielded.into_inner())
+                            .then(|| found.map_err(|error| CheckFailure::new(settled, error))))
+                    },
+                )
+                .await
+                .map_err(|error| CheckFailure::new(None, error))?;
+            if let Some(found) = compared {
+                return found;
+            }
+            // The lane released both the worker and its memory reservation.
+            wait = true;
+        }
     }
 
     /// Observes what `found` still owes the publication in force. An unchanged capture
@@ -1056,6 +1071,112 @@ mod tests {
     use super::*;
     use crate::validation::tests::{initial_preparation_context, pinned_workspace};
 
+    #[tokio::test]
+    async fn a_read_can_run_the_queued_check_and_return_while_it_waits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = pinned_workspace()?;
+        std::fs::write(directory.path().join("lib.rs"), "pub fn current() {}\n")?;
+        let (mut context, _invalidations) = stable_context(directory.path())?;
+        context.lanes = crate::blocking::WorkerLanes::isolated(2);
+        let current = context.published.read().await.snapshot().0;
+        let lane = context.lanes.read.clone();
+        let root = context.root.clone();
+        let limits = context.limits;
+        let (ready, held) = tokio::sync::oneshot::channel();
+        let (start, queued) = std::sync::mpsc::channel();
+        let read = tokio::spawn(async move {
+            lane.run_with_cancellation("workspace capture", CancellationToken::new(), move |_| {
+                // Both workers belong to this read. Only its first branch can take
+                // the check, just as a worker waiting for the other branch can.
+                let barrier = std::sync::Barrier::new(2);
+                let (release, other) = std::sync::mpsc::channel::<()>();
+                let first = &barrier;
+                let second = &barrier;
+                rayon::join(
+                    move || {
+                        first.wait();
+                        ready.send(()).expect("reader started");
+                        queued.recv().expect("check queued");
+                        assert_eq!(rayon::yield_now(), Some(rayon::Yield::Executed));
+                        drop(release);
+                    },
+                    move || {
+                        second.wait();
+                        let _ = other.recv();
+                    },
+                );
+                let index = current.reads.workspace_index();
+                let configuration = &current.configuration;
+                let (tree, _) = rift_index::capture_changes_with_languages_cancellable(
+                    &root,
+                    configuration.index_limits(limits)?,
+                    &configuration.source_visibility(),
+                    (
+                        &configuration.text_inclusion(),
+                        &configuration.language_file_selections(),
+                    ),
+                    (index, &LastCapture::default()),
+                    &|| false,
+                )?;
+                assert!(tree.is_current());
+                assert!(!index.symbols("current")?.is_empty());
+                Ok(index.source_matches("current", 1)?.remove(0).2)
+            })
+            .await
+        });
+        held.await?;
+        let comparison = Comparison::default();
+        let mut check = std::pin::pin!(comparison.found(&context));
+        tokio::select! {
+            biased;
+            _ = &mut check => return Err("workers held by the read".into()),
+            () = tokio::task::yield_now() => {}
+        }
+        assert_eq!(context.lanes.validation.operations.available_permits(), 0);
+        let comparing = context.lanes.gate.comparing();
+        start.send(())?;
+        let source = tokio::time::timeout(Duration::from_secs(2), read).await???;
+        assert_eq!(source.trim(), "pub fn current() {}");
+        std::fs::write(directory.path().join("missed.rs"), "pub fn missed() {}\n")?;
+        drop(comparing);
+        assert!(check.await?.paths.contains(&ProjectPath::new("missed.rs")?));
+        Ok(())
+    }
+
+    #[test]
+    fn all_parts_of_a_check_give_way_together() {
+        let gate = CollectionGate::new(None);
+        let pause = CheckPause {
+            gate: &gate,
+            can_pause: true,
+            yielded: AtomicBool::new(false),
+            cancellation: &CancellationToken::new(),
+        };
+        let comparison = gate.comparing();
+        rayon::join(
+            || assert!(pause.is_cancelled()),
+            || assert!(pause.is_cancelled()),
+        );
+        drop(comparison);
+        assert!(pause.is_cancelled());
+        assert!(!pause.cancellation.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn validation_does_not_pause_with_the_last_memory_reservation() {
+        let gate = CollectionGate::new(None).with_memory(1);
+        let _validation = gate.memory.admit(1, true).await.expect("validation");
+        let _request = gate.memory.admit(1, false).await.expect("request");
+        let _comparison = gate.comparing();
+        let pause = CheckPause {
+            gate: &gate,
+            can_pause: true,
+            yielded: AtomicBool::new(false),
+            cancellation: &CancellationToken::new(),
+        };
+        assert!(!pause.is_cancelled());
+    }
+
     fn denied(_: &Path) -> std::io::Result<()> {
         Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
     }
@@ -1278,7 +1399,7 @@ mod tests {
         .await?
     }
 
-    /// A check that holds its worker keeps no edit waiting, also in a process with one
+    /// A check that gives way keeps no edit waiting, also in a process with one
     /// collection worker. The file no event named is published once the check goes on, and
     /// the edit published meanwhile is not named again.
     #[tokio::test]
@@ -1295,11 +1416,8 @@ mod tests {
         let published = Arc::clone(&context.published);
         let validation = Arc::clone(&context.validation);
         let lane = context.lanes.validation.clone();
-        // The one thread of the lane waits here, and the check behind it.
-        let (release, held) = std::sync::mpsc::channel::<()>();
-        lane.rayon_pool.spawn(move || {
-            let _ = held.recv();
-        });
+        let gate = context.lanes.gate.clone();
+        let release = context.lanes.gate.comparing();
         let asked = Arc::new(Mutex::new(Vec::new()));
         let captures = Arc::clone(&asked);
         let watcher = super::super::unwatched(root, &validation)?;
@@ -1324,7 +1442,7 @@ mod tests {
             },
         ));
         tokio::time::timeout(Duration::from_secs(10), async {
-            while lane.operations.available_permits() > 0 {
+            while !gate.waiting_for_calm() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -1334,11 +1452,11 @@ mod tests {
         std::fs::write(root.join("lib.rs"), "pub fn edited() {}\n")?;
         validation.observe_paths([ProjectPath::new("lib.rs")?])?;
         let current = declares(&published, &validation, "edited").await?;
-        assert_eq!(
-            lane.operations.available_permits(),
-            0,
-            "the edit is published while the check runs"
+        assert!(
+            gate.waiting_for_calm(),
+            "the edit is published while the check waits"
         );
+        assert_eq!(lane.operations.available_permits(), 1);
         assert!(
             current
                 .reads

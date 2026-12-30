@@ -77,10 +77,10 @@ impl GetSize for Contribution {
                 let (binding, tracker) = material
                     .candidate_binding
                     .get_heap_size_with_tracker(tracker);
-                let (equivalence, tracker) =
-                    material.equivalence.get_heap_size_with_tracker(tracker);
-                let (references, tracker) = material.references.get_heap_size_with_tracker(tracker);
-                let (edges, tracker) = material.edges.get_heap_size_with_tracker(tracker);
+                let extra = material.additional();
+                let (equivalence, tracker) = extra.equivalence.get_heap_size_with_tracker(tracker);
+                let (references, tracker) = extra.references.get_heap_size_with_tracker(tracker);
+                let (edges, tracker) = extra.edges.get_heap_size_with_tracker(tracker);
                 let total = [
                     facts,
                     origin,
@@ -90,7 +90,11 @@ impl GetSize for Contribution {
                     equivalence,
                     references,
                     edges,
-                    material.namespaced_material_bytes,
+                    material
+                        .additional
+                        .as_deref()
+                        .map_or(0, std::mem::size_of_val),
+                    extra.namespaced_material_bytes,
                 ]
                 .into_iter()
                 .fold(0usize, usize::saturating_add);
@@ -112,27 +116,31 @@ impl GetSize for PortableSymbolFacts {
 
     fn get_heap_size_with_tracker<T: GetSizeTracker>(&self, mut tracker: T) -> (usize, T) {
         let mut bytes = 4 * std::mem::size_of::<usize>();
-        macro_rules! field {
-            ($field:ident) => {
-                let (field, next) = self.$field.get_heap_size_with_tracker(tracker);
-                bytes = bytes.saturating_add(field);
-                tracker = next;
-            };
-        }
-        field!(language);
-        field!(kind);
-        field!(container);
+        let (container, next) = self.container.get_heap_size_with_tracker(tracker);
+        let (class, next) =
+            rift_protocol::retained_arc_material(&self.class, next, |class, tracker| {
+                let (language, tracker) = class.language.get_heap_size_with_tracker(tracker);
+                let (kind, tracker) = class.kind.get_heap_size_with_tracker(tracker);
+                let (kinds, tracker) = class.kinds.get_heap_size_with_tracker(tracker);
+                let (modifiers, tracker) = class.modifiers.get_heap_size_with_tracker(tracker);
+                let (types, tracker) =
+                    rift_protocol::retained_vector_material(&class.types, tracker);
+                (
+                    [language, kind, kinds, modifiers, types]
+                        .into_iter()
+                        .fold(0usize, usize::saturating_add),
+                    tracker,
+                )
+            });
+        bytes = bytes.saturating_add(container).saturating_add(class);
+        tracker = next;
         let (field, next) =
             rift_protocol::retained_arc_material(&self.material, tracker, |material, tracker| {
                 let (name, tracker) = material.name.get_heap_size_with_tracker(tracker);
                 let (qualified, tracker) =
                     material.qualified_name.get_heap_size_with_tracker(tracker);
-                let (kinds, tracker) = material.kinds.get_heap_size_with_tracker(tracker);
-                let (modifiers, tracker) = material.modifiers.get_heap_size_with_tracker(tracker);
                 let (visibility, tracker) = material.visibility.get_heap_size_with_tracker(tracker);
-                let (types, tracker) =
-                    rift_protocol::retained_vector_material(&material.types, tracker);
-                let total = [name, qualified, kinds, modifiers, visibility, types]
+                let total = [name, qualified, visibility]
                     .into_iter()
                     .fold(0usize, usize::saturating_add);
                 (total, tracker)

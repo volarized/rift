@@ -388,13 +388,6 @@ pub enum QueryReadResult {
 pub const QUERY_RETAINED_VIEWS_DEFAULT: u64 = 256;
 /// Most views `[search.query] retained_views` accepts.
 pub const QUERY_RETAINED_VIEWS_MAX: u64 = 4096;
-/// Retained view material when `[search.query] retained_size` is omitted: 8 GiB.
-pub const QUERY_RETAINED_BYTES_DEFAULT: u64 = 8 << 30;
-/// Least retained view material `[search.query] retained_size` accepts: 1 MiB.
-pub const QUERY_RETAINED_BYTES_MIN: u64 = 1 << 20;
-/// Most retained view material `[search.query] retained_size` accepts: 64 GiB.
-pub const QUERY_RETAINED_BYTES_MAX: u64 = 64 << 30;
-
 /// Candidate resolutions one graph query evaluates when `[search.query] resolutions` is omitted.
 pub const QUERY_RESOLUTIONS_DEFAULT: u64 = 64;
 /// Most candidate resolutions `[search.query] resolutions` accepts.
@@ -403,7 +396,6 @@ pub const QUERY_RESOLUTIONS_MAX: u64 = 4096;
 /// Local symbol inventory selection and bounds on query results and retained views.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
-#[schemars(transform = crate::schema::declare_query_ranges)]
 pub struct QueryConfiguration {
     /// Whether graph queries can read the captured local symbol inventory. Defaults to true.
     pub local_symbol_inventory: bool,
@@ -413,10 +405,6 @@ pub struct QueryConfiguration {
     /// the bound releases the least recently used one.
     #[schemars(range(min = 1, max = QUERY_RETAINED_VIEWS_MAX))]
     pub retained_views: u64,
-    /// Most bytes the retained views hold, 1mb to 64gb. Counts the encoded query results.
-    /// A capture or publication past the bound releases the least recently used views.
-    /// A new view whose own bytes exceed the bound is refused.
-    pub retained_size: crate::configuration::ByteSize,
     /// Most candidate resolutions one graph query evaluates, 1 to 4096. A query whose symbols
     /// have more is refused with `result_bound`; no answer comes from a subset of them.
     #[schemars(range(min = 1, max = QUERY_RESOLUTIONS_MAX))]
@@ -429,7 +417,6 @@ impl Default for QueryConfiguration {
             local_symbol_inventory: true,
             page_limit: crate::configuration::ByteSize::from_bytes(4 * 1024 * 1024),
             retained_views: QUERY_RETAINED_VIEWS_DEFAULT,
-            retained_size: crate::configuration::ByteSize::from_bytes(QUERY_RETAINED_BYTES_DEFAULT),
             resolutions: QUERY_RESOLUTIONS_DEFAULT,
         }
     }
@@ -449,12 +436,6 @@ impl QueryConfiguration {
                 self.retained_views,
                 1,
                 QUERY_RETAINED_VIEWS_MAX,
-            ),
-            (
-                "search.query.retained_size",
-                self.retained_size.bytes(),
-                QUERY_RETAINED_BYTES_MIN,
-                QUERY_RETAINED_BYTES_MAX,
             ),
             (
                 "search.query.resolutions",

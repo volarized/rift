@@ -22,9 +22,6 @@ use serde::{Deserialize, Serialize};
 use super::{ReadAnswer, RiftMcp, ToolFailure, wire};
 
 const BYTES_MAX: usize = crate::global::candidates::CANDIDATE_BYTES_MAX;
-/// Most bytes of an answer to `search_candidates`. The proxy reads the answer as one message,
-/// and 64 KiB of that message stay free for its envelope and the metadata of this server.
-const ANSWER_BYTES_MAX: usize = crate::transport::INBOUND_FRAME_BYTES_MAX - (64 << 10);
 /// Publication agreement carried by an internal retrieval producer, including empty pages.
 pub(crate) const RETRIEVAL_PUBLICATION_KEY: &str = "rift/retrieval-publication";
 
@@ -447,8 +444,11 @@ impl RiftMcp {
                     error.mcp().tool_error(wire::ErrorPhase::Read)
                 })?;
                 let result = CallToolResult::structured(value);
-                let bounded =
-                    crate::global::candidates::bounded_hits(&result, ANSWER_BYTES_MAX, &searched);
+                let bounded = crate::global::candidates::bounded_hits(
+                    &result,
+                    crate::transport::ANSWER_BYTES_MAX,
+                    &searched,
+                );
                 if let Err(error) = bounded {
                     operation.record("error.type", error.slug().as_str());
                     return error
@@ -531,7 +531,10 @@ impl RiftMcp {
             .served_revision()
             .map_err(read_failure)?;
         let mut response = None;
-        let limits = rift_server::RetainedViewLimits::from(&configuration.query);
+        let limits = rift_server::RetainedViewLimits::for_server(
+            &configuration.query,
+            self.lanes.memory.limit(),
+        );
         refuse_late_search().map_err(read_failure)?;
         views
             .capture_with(material, limits, |view| {
@@ -552,7 +555,7 @@ impl RiftMcp {
             .map_err(read_failure)?;
         response
             .map(|response| SearchCandidateResult::Captured(Box::new(response)))
-            .ok_or_else(|| unavailable("retained read material exceeds the byte bound"))
+            .ok_or_else(|| read_failure(errors::core::server_memory_limit().error()))
     }
 
     async fn package_candidate_pool(
@@ -1074,7 +1077,9 @@ mod captured_search_startup_tests {
         std::fs::write(directory.join("lib.rs"), modules.concat())?;
         let root = directory.canonicalize()?;
         let limits = super::super::WorkspaceIndexLimits::default();
-        Ok(RiftMcp::build_settled(&root, limits).await?)
+        let server = RiftMcp::build_settled(&root, limits).await?;
+        server.search_index_ready().await?;
+        Ok(server)
     }
 
     /// A proxy reads the hits of one project as one message. Hits that do not fit it are

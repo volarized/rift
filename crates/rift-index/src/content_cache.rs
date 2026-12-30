@@ -74,6 +74,9 @@ struct BuildPathRequests {
 #[derive(Debug, Clone)]
 pub struct WorkspaceContentCache {
     state: Arc<RwLock<ContentCacheState>>,
+    workers: Option<Arc<rayon::ThreadPool>>,
+    pub(crate) memory_limit: Option<u64>,
+    pressure: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) object_bytes: Arc<Mutex<crate::source_bytes::ObjectBytes>>,
     held_trees: Arc<Mutex<HeldTrees>>,
     held_size: HeldSizeReading,
@@ -87,6 +90,8 @@ pub struct WorkspaceContentCache {
     /// Set at most once and shared by every clone, so a repository created after the
     /// server started is attached by one publication and read by every later one.
     repository: Arc<OnceLock<AttachedRepository>>,
+    #[cfg(feature = "fixtures")]
+    restored: Arc<AtomicU64>,
     replay: Option<crate::repository_generation::RepositoryView>,
 }
 
@@ -106,6 +111,9 @@ impl Default for WorkspaceContentCache {
             .map(Arc::new);
         Self {
             state: Arc::new(RwLock::new(ContentCacheState::default())),
+            workers: None,
+            memory_limit: None,
+            pressure: Arc::default(),
             object_bytes: Arc::default(),
             held_trees: Arc::default(),
             held_size: HeldSizeReading::default(),
@@ -116,6 +124,8 @@ impl Default for WorkspaceContentCache {
             _entry_count_reading: entry_count_reading,
             repositories: Arc::default(),
             repository: Arc::default(),
+            #[cfg(feature = "fixtures")]
+            restored: Arc::default(),
             replay: None,
         }
     }
@@ -129,6 +139,39 @@ struct AttachedRepository {
 }
 
 impl WorkspaceContentCache {
+    /// Shares the server pool with work scheduled after publication.
+    #[must_use]
+    pub fn with_workers(
+        mut self,
+        workers: Arc<rayon::ThreadPool>,
+        memory_limit: u64,
+        pressure: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        self.pressure = pressure;
+        self.memory_limit = Some(memory_limit);
+        self.workers = Some(workers);
+        self
+    }
+
+    pub(crate) fn under_pressure(&self) -> bool {
+        self.pressure.load(Ordering::Acquire) > 0
+            || self
+                .memory_limit
+                .is_some_and(|limit| rift_tracing::server_memory_bytes() >= limit)
+    }
+
+    pub(crate) fn batch_size(&self, usual: usize) -> usize {
+        if self.under_pressure() { 1 } else { usual }
+    }
+
+    /// Runs on the attached server pool, or on the caller for standalone indexes.
+    pub fn on_workers<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
+        match &self.workers {
+            Some(pool) => pool.install(work),
+            None => work(),
+        }
+    }
+
     /// What the build manifest at `path` requests of the file system, parsed again only
     /// when `source` is another text than the one it was read from.
     pub(crate) fn build_path_request(
@@ -352,9 +395,20 @@ impl WorkspaceContentCache {
         context: (SyntaxLimits, u8),
         provider: &dyn SyntaxProvider,
     ) -> Option<Arc<SyntaxFacts>> {
-        self.content()
+        let facts = self
+            .content()
             .filter(|_| is_registered_provider(provider))?
-            .restore(identity, source, context, provider)
+            .restore(identity, source, context, provider)?;
+        #[cfg(feature = "fixtures")]
+        self.restored.fetch_add(1, Ordering::Relaxed);
+        Some(facts)
+    }
+
+    /// File facts this cache read from the repository database.
+    #[cfg(feature = "fixtures")]
+    #[must_use]
+    pub fn restored_files(&self) -> u64 {
+        self.restored.load(Ordering::Relaxed)
     }
 
     /// The first key from `key` on, over the contents found under its stat record, that names

@@ -96,6 +96,7 @@ impl RepositoryDatabases {
         &self,
         root: &Path,
         database: &Arc<WorkspaceDatabase>,
+        registration: Option<&Arc<()>>,
         deadline: tokio::time::Instant,
     ) -> Result<(), rift_error::RiftError> {
         let mut databases = self.databases.lock().await;
@@ -105,6 +106,14 @@ impl RepositoryDatabases {
         }) else {
             return Ok(());
         };
+        if let Some(registration) = registration
+            && shared
+                .workspaces
+                .get(root)
+                .is_some_and(|user| !user.ptr_eq(&Arc::downgrade(registration)))
+        {
+            return Ok(());
+        }
         shared.workspaces.retain(|_, user| user.strong_count() > 0);
         if shared.workspaces.len() > 1 {
             shared.workspaces.remove(root);
@@ -544,7 +553,9 @@ mod tests {
         }
         for (position, (root, storage)) in roots.iter().zip(stores).enumerate() {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-            databases.release(root, &database, deadline).await?;
+            databases
+                .release(root, &database, storage.database_use().as_ref(), deadline)
+                .await?;
             crate::http::close_logs(Some(&*storage.logs()), deadline).await?;
             drop(storage);
             let _lease = crate::claim(root).expect("the stopped workspace releases its election");

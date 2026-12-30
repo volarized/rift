@@ -114,6 +114,8 @@ pub(crate) enum CollectionPriority {
 #[derive(Clone)]
 pub(crate) struct CollectionGate {
     inner: Arc<GateInner>,
+    pool: Option<Arc<rayon::ThreadPool>>,
+    pub(crate) memory: Arc<crate::memory::MemoryBudget>,
 }
 
 struct GateInner {
@@ -491,6 +493,10 @@ impl CollectionGate {
     /// root does.
     pub(crate) fn new(main: Option<PathBuf>) -> Self {
         Self {
+            pool: None,
+            memory: Arc::new(crate::memory::MemoryBudget::new(
+                rift_protocol::configuration::SERVER_MEMORY_DEFAULT,
+            )),
             inner: Arc::new(GateInner {
                 state: Mutex::new(GateState::default()),
                 #[cfg(not(any(test, feature = "fixtures")))]
@@ -507,6 +513,20 @@ impl CollectionGate {
     pub(crate) fn beside_with(self, workers: usize) -> Self {
         self.state().side_slot = workers > 1;
         self
+    }
+
+    pub(crate) fn with_memory(mut self, bytes: u64) -> Self {
+        self.memory = Arc::new(crate::memory::MemoryBudget::new(bytes));
+        self
+    }
+
+    pub(crate) fn with_pool(mut self, pool: Arc<rayon::ThreadPool>) -> Self {
+        self.pool = Some(pool);
+        self
+    }
+
+    pub(crate) fn pool(&self) -> Option<Arc<rayon::ThreadPool>> {
+        self.pool.clone()
     }
 
     fn state(&self) -> MutexGuard<'_, GateState> {
@@ -741,6 +761,7 @@ impl CollectionGate {
             match self.occupant() {
                 None => return,
                 Some(Occupant::Read) if reads.is_spent() => return,
+                Some(_) if matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) => {}
                 Some(Occupant::Read) => {
                     std::thread::sleep(CALM_POLL);
                     reads.spend(started.elapsed());
@@ -829,25 +850,9 @@ impl CollectionGate {
         }
     }
 
-    /// Blocks this thread until [`Self::is_urgent`] did not hold for [`CALM_TIME`], for
-    /// `left` at most and until `cancellation`. Answers what is left of `left`. Not for a
-    /// thread that runs async tasks.
-    pub(crate) fn blocking_calm(
-        &self,
-        left: Duration,
-        cancellation: &CancellationToken,
-    ) -> Duration {
-        let started = Instant::now();
-        let mut urgent_at = started;
-        while !cancellation.is_cancelled() && started.elapsed() < left {
-            if self.is_urgent() {
-                urgent_at = Instant::now();
-            } else if urgent_at.elapsed() >= CALM_TIME {
-                break;
-            }
-            std::thread::sleep(CALM_POLL);
-        }
-        left.saturating_sub(started.elapsed())
+    #[cfg(test)]
+    pub(crate) fn waiting_for_calm(&self) -> bool {
+        self.inner.urgent.receiver_count() > 0
     }
 
     /// Records one read lane run waiting for a permit until the answer drops; meanwhile a
@@ -1653,7 +1658,9 @@ mod tests {
     /// it or not, while the whole rebuild of another worktree runs in either one.
     #[tokio::test]
     async fn an_edit_waits_for_no_whole_rebuild_while_a_place_is_free() -> TestResult {
-        let workers = rift_protocol::configuration::ServerConfiguration::default().num_workers;
+        let workers = rift_protocol::configuration::ServerConfiguration::default()
+            .limits
+            .cpu;
         let gate = CollectionGate::new(None).beside_with(usize::try_from(workers)?);
         let cancellation = CancellationToken::new();
         let edited = Path::new("/work/example-project");

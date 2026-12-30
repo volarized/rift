@@ -611,6 +611,102 @@ async fn unindexed_rows_refuse_until_the_trigram_index_catches_up() -> TestResul
     Ok(())
 }
 
+#[test]
+fn pattern_source_window_charges_only_the_selected_lines() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    fs::write(directory.path().join("a.txt"), "xxxxxxxx")?;
+    let service = service_over(directory.path())?;
+    let bounds = PatternBounds::default().with_source_bytes(8);
+    let store = StoreAnswer::identifier_only().with_pattern_bounds(bounds);
+    let request = params(
+        json!({"pattern":"x", "target":"file", "include":{"source":true}, "max_results":1}),
+    )?;
+    let page = service.search_with_references(&request, &store, &EngineReferences::default())?;
+    assert_eq!(page.pagination.total, 8);
+    assert_eq!(page.results[0].source.as_deref(), Some("xxxxxxxx"));
+    let error = service
+        .search_until(
+            &request,
+            SearchRows::Every,
+            &store,
+            &EngineReferences::default(),
+            &|| false,
+        )
+        .expect_err("the second copy exceeds the source limit");
+    assert_eq!(error.slug(), errors::server::read_invalid::SLUG);
+    assert!(error.to_string().contains("source"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn pattern_combined_count_precedes_project_rows() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    fs::write(directory.path().join("a.txt"), "xx")?;
+    let service = service_over(directory.path())?;
+    let request = params(json!({"pattern":"x", "target":"file", "scope":"all"}))?;
+    let bounds = PatternBounds::default().with_matches_max(2);
+    let store = StoreAnswer::identifier_only().with_pattern_bounds(bounds);
+    let checks = AtomicUsize::new(0);
+    let stopped = || {
+        checks.fetch_add(1, Ordering::Relaxed);
+        false
+    };
+    let local =
+        service.prepare_pattern(&request, &store, &EngineReferences::default(), &stopped)?;
+    let error = bounds
+        .check_matches(local.file_count() + 1)
+        .expect_err("one more package match");
+    assert_eq!(error.slug(), errors::server::read_invalid::SLUG);
+    assert_eq!(
+        checks.load(Ordering::Relaxed),
+        1,
+        "scan the candidate once and never start building hits"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_pattern_limit_counts_file_matches_before_building_hits() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    fs::write(directory.path().join("a.rs"), "fn xxx() {}")?;
+    fs::write(directory.path().join("b.txt"), "xx")?;
+    let service = service_over(directory.path())?;
+    let search = |target, matches_max, rows, stopped: &(dyn Fn() -> bool + Sync)| {
+        let request = params(json!({"pattern": "x", "target": target, "max_results": 1}))
+            .expect("pattern request");
+        let bounds = PatternBounds::default().with_matches_max(matches_max);
+        service.search_until(
+            &request,
+            rows,
+            &StoreAnswer::identifier_only().with_pattern_bounds(bounds),
+            &EngineReferences::default(),
+            stopped,
+        )
+    };
+    for rows in [SearchRows::Every, SearchRows::Page] {
+        for target in ["file", "all"] {
+            for maximum in [1, 4] {
+                let checks = AtomicUsize::new(0);
+                let error = search(target, maximum, rows, &|| {
+                    checks.fetch_add(1, Ordering::Relaxed);
+                    false
+                })
+                .expect_err("the next match exceeds the limit");
+                assert_eq!(error.slug(), errors::server::read_invalid::SLUG);
+                assert!(error.to_string().contains("narrow the pattern"), "{error}");
+                assert!(
+                    checks.load(Ordering::Relaxed) <= 2,
+                    "verification never starts"
+                );
+            }
+        }
+        assert_eq!(search("file", 5, rows, &|| false)?.pagination.total, 5);
+        assert_eq!(search("all", 5, rows, &|| false)?.pagination.total, 6);
+        assert_eq!(search("symbol", 1, rows, &|| false)?.pagination.total, 1);
+    }
+    Ok(())
+}
+
 /// A caller that reads every hit gets those past the largest page too, in one answer.
 #[test]
 fn every_row_of_a_pattern_answers_as_one_page() -> TestResult {

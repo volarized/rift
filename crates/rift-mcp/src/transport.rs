@@ -33,6 +33,10 @@ use crate::failure::{McpErrorExt as _, WireFailure as _};
 /// "a big but bounded blob" elsewhere in the protocol.
 pub(crate) const INBOUND_FRAME_BYTES_MAX: usize = 16 << 20;
 
+/// The proxy reads an answer as one message. Leave 64 KiB of the frame
+/// free for its envelope and the metadata of this server.
+pub(crate) const ANSWER_BYTES_MAX: usize = INBOUND_FRAME_BYTES_MAX - (64 << 10);
+
 /// Bytes relayed per read from the internal duplex feeding rmcp's own
 /// output back to the real writer.
 const OUTBOUND_RELAY_BYTES: usize = 8 << 10;

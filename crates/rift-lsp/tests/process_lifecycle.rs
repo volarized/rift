@@ -120,3 +120,33 @@ pub(crate) fn reports_environment() -> EngineLaunch {
         initialize_answer_frame()
     ))
 }
+
+#[tokio::test]
+async fn shutdown_closes_a_descendant_holding_stderr() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let launch = shell_launch(format!(
+        "printf '%s' '{}'; sleep 0.2; printf '%s' '{}'; sleep 12 </dev/null >/dev/null & echo $! > child",
+        initialize_answer_frame(),
+        shutdown_answer_frame()
+    ));
+    let session = rift_lsp::session::EngineSession::start(launch, workspace.path())
+        .await
+        .expect("handshake");
+    tokio::time::timeout(Duration::from_secs(7), session.shutdown())
+        .await
+        .expect("bounded drain");
+    let child = std::fs::read_to_string(workspace.path().join("child")).expect("descendant");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while std::process::Command::new("kill")
+            .args(["-0", child.trim()])
+            .output()
+            .expect("probe")
+            .status
+            .success()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("descendant exited");
+}

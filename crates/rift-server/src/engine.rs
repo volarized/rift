@@ -283,6 +283,25 @@ impl EnginePool {
         Some(*slot.reported_state.borrow())
     }
 
+    /// Stops idle language servers. An exchange or start keeps its session.
+    pub async fn shutdown_idle(&self) {
+        let mut ending = JoinSet::new();
+        for slot in self.engines.values() {
+            let slot = Arc::clone(slot);
+            ending.spawn(async move {
+                let Ok(mut held) = slot.state.try_lock() else {
+                    return;
+                };
+                if held.starting.is_none()
+                    && let Some(session) = held.session.take()
+                {
+                    slot.shutdown_session(session).await;
+                }
+            });
+        }
+        while ending.join_next().await.is_some() {}
+    }
+
     /// Ends every running engine at once, each with the session's own bounded shutdown.
     ///
     /// Each engine ends under its own slot's lock, so a request in flight on
@@ -901,6 +920,10 @@ impl EngineSlot {
         let Some(session) = held.session.take() else {
             return;
         };
+        self.shutdown_session(session).await;
+    }
+
+    async fn shutdown_session(&self, session: EngineSession) {
         let engine = self.name().to_owned();
         let program = self.program().to_owned();
         let stderr = Box::pin(rift_tracing::traced!(

@@ -1479,7 +1479,7 @@ async fn proxy_session_answers_while_settings_edits_replace_the_server() -> Test
     let file = root.join("rift.toml");
     let original = fs::read_to_string(&file)?;
     let edit = |workers: u32| {
-        let table = format!("[server]\nnum_workers = {workers}\n");
+        let table = format!("[server]\nlimits.cpu = {workers}\n");
         fs::write(&file, original.replacen("[server]\n", &table, 1))
     };
     let replacement = |pid: u32| move |lock: ServerLock| (lock.pid != pid).then_some(lock.pid);

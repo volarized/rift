@@ -239,7 +239,7 @@ impl<'source> Index<'source> {
             work.charge();
             if file.enclosing_callable(read).is_some_and(|caller| {
                 matches!(
-                    caller.symbol.python_overload,
+                    caller.symbol.python_overload.as_deref(),
                     Some(
                         rift_syntax::PythonOverload::Ordinary
                             | rift_syntax::PythonOverload::GuardedImplementation

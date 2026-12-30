@@ -961,17 +961,23 @@ pub(crate) struct ChangedPathRecorder<'a> {
     /// The Git folder of the compared repository.
     folder: &'a Path,
     workspace: &'a WorkspaceFolder,
+    cancelled: &'a dyn Fn() -> bool,
     includes: &'a dyn Fn(&str) -> bool,
     changes: Vec<RecordedChange>,
 }
 
 impl<'a> ChangedPathRecorder<'a> {
-    pub(crate) fn new(repository: &'a Repository, includes: &'a dyn Fn(&str) -> bool) -> Self {
+    pub(crate) fn new(
+        repository: &'a Repository,
+        includes: &'a dyn Fn(&str) -> bool,
+        cancelled: &'a dyn Fn() -> bool,
+    ) -> Self {
         Self {
             inner: gix::diff::tree::Recorder::default(),
             folder: repository.common_directory(),
             workspace: &repository.workspace,
             includes,
+            cancelled,
             changes: Vec::new(),
         }
     }
@@ -1025,6 +1031,9 @@ impl gix::diff::tree::Visit for ChangedPathRecorder<'_> {
     }
 
     fn visit(&mut self, change: gix::diff::tree::visit::Change) -> ChangeVisitAction {
+        if (self.cancelled)() {
+            return std::ops::ControlFlow::Break(());
+        }
         let (old, new) = RecordedChange::blob_sides(&change);
         if old.is_none() && new.is_none() {
             // Neither side holds a file: a tree added or deleted whole is

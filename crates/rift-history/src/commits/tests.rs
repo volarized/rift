@@ -746,3 +746,24 @@ fn checkouts_read_a_locked_worktree_without_its_folder_and_refuse_its_unreadable
     assert_eq!(error.slug(), errors::history::storage::SLUG);
     assert_eq!(repository.live_heads().expect("lenient heads").len(), 1);
 }
+
+#[test]
+fn cancellation_stops_the_tree_walk_before_the_next_changed_path() {
+    let directory = three_commits();
+    let repository = Repository::open(directory.path()).expect("repository");
+    let head = head_of(&repository);
+    let visited = std::cell::Cell::new(0);
+    let result = repository
+        .changed_blobs_until(
+            None,
+            &head,
+            &|_| {
+                visited.set(visited.get() + 1);
+                true
+            },
+            &|| visited.get() > 0,
+        )
+        .expect("comparison");
+    assert!(result.is_none());
+    assert_eq!(visited.get(), 1);
+}

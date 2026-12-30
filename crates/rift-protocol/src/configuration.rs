@@ -41,8 +41,16 @@ use serde::{Deserialize, Serialize};
 /// bounded tables and entries; one this large is not configuration.
 pub const CONFIGURATION_FILE_BYTES_MAX: u64 = 256 << 10;
 
-/// Workers each of the server's two worker lanes may hold, at most.
-pub const SERVER_NUM_WORKERS_MAX: u64 = 64;
+/// Default CPU budget of one server.
+pub const SERVER_CPU_DEFAULT: u64 = 2;
+/// Default memory budget of one server, 4 GiB.
+pub const SERVER_MEMORY_DEFAULT: u64 = 4 << 30;
+/// Smallest memory budget, 512 MiB.
+pub const SERVER_MEMORY_MIN: u64 = 512 << 20;
+/// Largest memory budget, 1024 GiB.
+pub const SERVER_MEMORY_MAX: u64 = 1024 << 30;
+/// Maximum CPU budget of one server.
+pub const SERVER_CPU_MAX: u64 = 64;
 /// Maximum workspaces one repository process may retain.
 pub const SERVER_WORKSPACES_MAX: u64 = 64;
 /// Default retained workspace limit for one repository process.
@@ -133,9 +141,6 @@ pub const HISTORY_BATCH_BYTES_DEFAULT: u64 = 1_000_000;
 pub const HISTORY_BATCH_BYTES_MIN: u64 = 1 << 10;
 /// Parsed bytes `providers.history.batch_size` may allow, at most: one gigabyte.
 pub const HISTORY_BATCH_BYTES_MAX: u64 = 1 << 30;
-/// The share of one core the history task parses at when `providers.history.cpu_share`
-/// is absent.
-pub const HISTORY_CPU_SHARE_DEFAULT: f64 = 0.25;
 /// Bytes one `providers.history.releases` pattern may hold, at most.
 pub const HISTORY_RELEASE_PATTERN_BYTES_MAX: usize = 256;
 /// Bytes of one source a syntax provider parses when `providers.syntax.max_file` is absent.
@@ -897,6 +902,27 @@ pub struct ResolvedLspConfiguration<'configuration> {
     pub configuration: &'configuration LspConfiguration,
 }
 
+/// The `[server.limits]` table applies to all worktrees of one server.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(transform = crate::schema::declare_limit_ranges)]
+pub struct ServerLimits {
+    /// CPUs the server can use at once, 1 to 64. Defaults to 2.
+    #[schemars(range(min = 1, max = SERVER_CPU_MAX))]
+    pub cpu: u64,
+    /// Memory for the server and its language servers, 512mb to 1024gb. Defaults to 4gb.
+    pub memory: ByteSize,
+}
+
+impl Default for ServerLimits {
+    fn default() -> Self {
+        Self {
+            cpu: SERVER_CPU_DEFAULT,
+            memory: ByteSize::from_bytes(SERVER_MEMORY_DEFAULT),
+        }
+    }
+}
+
 /// Timeouts for the index, tools, the Git index lock and idle shutdown.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -965,16 +991,14 @@ impl Default for ServerTimeouts {
 /// worker pool; this table sets the worker count, bounds the queue wait,
 /// sets how long the server serves with no request before it stops, and
 /// selects the loopback port. The running server applies an edit of the
-/// table; `num_workers`, `port` and `port_range` apply when the server
+/// table; `limits`, `port` and `port_range` apply when the server
 /// starts.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(transform = crate::schema::declare_server_ranges)]
 pub struct ServerConfiguration {
-    /// Workers of each lane, reads and collection, running blocking filesystem and parser
-    /// operations at once, 1 to 64.
-    #[schemars(range(min = 1, max = 64))]
-    pub num_workers: u64,
+    /// CPU and memory budgets shared by all worktrees.
+    pub limits: ServerLimits,
     /// Workspaces one repository process may retain, 1 to 64.
     #[schemars(range(min = 1, max = 64))]
     pub workspaces: u64,
@@ -996,7 +1020,7 @@ pub struct ServerConfiguration {
 impl Default for ServerConfiguration {
     fn default() -> Self {
         Self {
-            num_workers: 4,
+            limits: ServerLimits::default(),
             workspaces: SERVER_WORKSPACES_DEFAULT,
             timeouts: ServerTimeouts::default(),
             validation_interval: Duration::from_millis(30_000),
@@ -1023,11 +1047,12 @@ impl ServerConfiguration {
     /// The table's bounds in key order.
     fn violation(&self) -> Option<ConfigurationViolation> {
         first_out_of_range([
+            ("server.limits.cpu", self.limits.cpu, 1, SERVER_CPU_MAX),
             (
-                "server.num_workers",
-                self.num_workers,
-                1,
-                SERVER_NUM_WORKERS_MAX,
+                "server.limits.memory",
+                self.limits.memory.bytes(),
+                SERVER_MEMORY_MIN,
+                SERVER_MEMORY_MAX,
             ),
             (
                 "server.workspaces",
@@ -1384,10 +1409,6 @@ pub struct HistoryConfiguration {
     /// Parsed bytes one history store batch holds past its first commit, 1kb to 1gb. A
     /// commit that parses more is a batch of its own.
     pub batch_size: ByteSize,
-    /// The share of one core the history task parses at, above 0.0 up to 1.0: after each
-    /// commit it pauses long enough to hold the share.
-    #[schemars(range(min = 0.0, max = 1.0))]
-    pub cpu_share: f64,
 }
 
 impl Default for HistoryConfiguration {
@@ -1399,7 +1420,6 @@ impl Default for HistoryConfiguration {
             releases: Vec::new(),
             batch_commits: HISTORY_BATCH_COMMITS_DEFAULT,
             batch_size: ByteSize::from_bytes(HISTORY_BATCH_BYTES_DEFAULT),
-            cpu_share: HISTORY_CPU_SHARE_DEFAULT,
         }
     }
 }
@@ -1446,15 +1466,7 @@ impl HistoryConfiguration {
                 HISTORY_BATCH_BYTES_MAX,
             ),
         ])
-        .or_else(|| self.cpu_share_violation())
         .or_else(|| self.releases_violation())
-    }
-
-    /// The CPU share's rule: finite, above 0, and at most 1.
-    fn cpu_share_violation(&self) -> Option<ConfigurationViolation> {
-        let share = self.cpu_share;
-        let accepted = share.is_finite() && share > 0.0 && share <= 1.0;
-        (!accepted).then_some(ConfigurationViolation::HistoryCpuShareInvalid { share })
     }
 
     /// The release rules: `selective` names at least one release, only `selective` names
@@ -2582,12 +2594,6 @@ pub enum ConfigurationViolation {
         /// The configured upper end, below `min`.
         max: u16,
     },
-    /// `providers.history.cpu_share` is not a share of one core: it must lie above 0.0
-    /// and at most 1.0.
-    HistoryCpuShareInvalid {
-        /// The configured share.
-        share: f64,
-    },
     /// `providers.history.strategy` is `selective` and `releases` names no release, so
     /// the strategy selects nothing.
     HistoryReleasesMissing,
@@ -2696,10 +2702,6 @@ impl ConfigurationViolation {
             Self::PortRangeInverted { min, max } => {
                 vec![("min", min.to_string()), ("max", max.to_string())]
             }
-            Self::HistoryCpuShareInvalid { share } => vec![
-                ("field", "providers.history.cpu_share".to_owned()),
-                ("share", share.to_string()),
-            ],
             Self::HistoryReleasesMissing | Self::HistoryReleasesOutsideSelective => vec![(
                 "fields",
                 "providers.history.strategy, providers.history.releases".to_owned(),
@@ -3493,9 +3495,33 @@ mod tests {
     }
 
     #[test]
-    fn test_server_defaults_state_four_workers_and_thirty_seconds() {
+    fn server_memory_bounds_apply_to_the_file_and_schema() {
+        let mut configuration = WorkspaceConfiguration::default();
+        assert_eq!(configuration.server.limits.memory.bytes(), 4 << 30);
+        for bytes in [
+            SERVER_MEMORY_MIN - 1,
+            SERVER_MEMORY_MIN,
+            SERVER_MEMORY_MAX,
+            SERVER_MEMORY_MAX + 1,
+        ] {
+            configuration.server.limits.memory = ByteSize::from_bytes(bytes);
+            assert_eq!(
+                configuration.validate().is_ok(),
+                (SERVER_MEMORY_MIN..=SERVER_MEMORY_MAX).contains(&bytes)
+            );
+        }
+        let schema =
+            serde_json::to_value(schemars::schema_for!(WorkspaceConfiguration)).expect("schema");
+        assert_eq!(
+            schema["$defs"]["ServerLimits"]["properties"]["memory"]["rift:range"],
+            json!({"min":"512mb","max":ByteSize::from_bytes(SERVER_MEMORY_MAX)})
+        );
+    }
+
+    #[test]
+    fn test_server_defaults_state_two_cpus_and_thirty_seconds() {
         let table = ServerConfiguration::default();
-        assert_eq!(table.num_workers, 4);
+        assert_eq!(table.limits.cpu, 2);
         assert_eq!(table.timeouts.idle, Duration::from_millis(1_800_000));
         assert_eq!(table.timeouts.index, Duration::from_millis(10_000));
         assert_eq!(table.validation_interval, Duration::from_millis(30_000));
@@ -3910,20 +3936,20 @@ mod tests {
     #[test]
     fn test_server_bounds_are_enforced() {
         let mut configuration = WorkspaceConfiguration::default();
-        for workers in [0, SERVER_NUM_WORKERS_MAX + 1] {
-            configuration.server.num_workers = workers;
+        for workers in [0, SERVER_CPU_MAX + 1] {
+            configuration.server.limits.cpu = workers;
             assert!(
                 matches!(
                     configuration.validate(),
                     Err(ConfigurationViolation::LimitOutOfRange {
-                        field: "server.num_workers",
+                        field: "server.limits.cpu",
                         ..
                     })
                 ),
-                "num_workers {workers} must be refused"
+                "limits.cpu {workers} must be refused"
             );
         }
-        configuration.server.num_workers = SERVER_NUM_WORKERS_MAX;
+        configuration.server.limits.cpu = SERVER_CPU_MAX;
         for timeout_ms in [
             SERVER_IDLE_TIMEOUT_MS_MIN - 1,
             SERVER_IDLE_TIMEOUT_MS_MAX + 1,
@@ -4109,8 +4135,7 @@ mod tests {
                 "releases": ["v1.*", "1.80.0"],
                 "max_revisions": 7,
                 "batch_commits": 5,
-                "batch_size": "2mb",
-                "cpu_share": 0.5
+                "batch_size": "2mb"
             }}
         }))
         .expect("the table deserializes");
@@ -4120,7 +4145,6 @@ mod tests {
         assert_eq!(history.max_revisions, 7);
         assert_eq!(history.batch_commits, 5);
         assert_eq!(history.batch_size, ByteSize::from_bytes(2 << 20));
-        assert!(is_weight(history.cpu_share, 0.5));
         assert_eq!(configuration.validate(), Ok(()));
     }
 
@@ -4211,28 +4235,6 @@ mod tests {
     }
 
     #[test]
-    fn test_history_cpu_share_lies_above_zero_up_to_one() {
-        for (share, accepted) in [
-            (0.0, false),
-            (-0.25, false),
-            (1.5, false),
-            (f64::NAN, false),
-            (f64::INFINITY, false),
-            (0.01, true),
-            (1.0, true),
-        ] {
-            let mut configuration = WorkspaceConfiguration::default();
-            configuration.providers.history.cpu_share = share;
-            let verdict = configuration.validate();
-            assert_eq!(
-                verdict.is_ok(),
-                accepted,
-                "share {share} answered {verdict:?}"
-            );
-        }
-    }
-
-    #[test]
     fn test_history_batch_bounds_are_enforced_at_their_edges() {
         let rows = [
             (
@@ -4289,7 +4291,6 @@ mod tests {
             properties["batch_size"]["rift:range"],
             json!({"min": "1kb", "max": "1gb"})
         );
-        assert_eq!(properties["cpu_share"]["maximum"], json!(1.0));
         let validator = jsonschema::validator_for(&schema).expect("the schema compiles");
         let selective_without_releases =
             json!({"providers": {"history": {"strategy": "selective"}}});
@@ -4647,15 +4648,10 @@ mod tests {
     #[test]
     fn test_query_retained_views_default_bound_and_advertise_their_ranges() {
         use crate::query::{
-            QUERY_RETAINED_BYTES_DEFAULT, QUERY_RETAINED_BYTES_MAX, QUERY_RETAINED_BYTES_MIN,
             QUERY_RETAINED_VIEWS_DEFAULT, QUERY_RETAINED_VIEWS_MAX, QueryConfiguration,
         };
         let defaults = QueryConfiguration::default();
         assert_eq!(defaults.retained_views, QUERY_RETAINED_VIEWS_DEFAULT);
-        assert_eq!(
-            defaults.retained_size,
-            ByteSize::from_bytes(QUERY_RETAINED_BYTES_DEFAULT)
-        );
         let schema =
             serde_json::to_value(schemars::schema_for!(WorkspaceConfiguration)).expect("schema");
         let table = &schema["$defs"]["QueryConfiguration"]["properties"];
@@ -4668,14 +4664,7 @@ mod tests {
             table["retained_views"]["default"],
             json!(QUERY_RETAINED_VIEWS_DEFAULT)
         );
-        assert_eq!(
-            table["retained_size"]["rift:range"],
-            json!({
-                "min": ByteSize::from_bytes(QUERY_RETAINED_BYTES_MIN),
-                "max": ByteSize::from_bytes(QUERY_RETAINED_BYTES_MAX),
-            })
-        );
-        let cases: [(&str, PatternSetter, [u64; 2]); 3] = [
+        let cases: [(&str, PatternSetter, [u64; 2]); 2] = [
             (
                 "search.query.resolutions",
                 |search, value| search.query.resolutions = value,
@@ -4685,11 +4674,6 @@ mod tests {
                 "search.query.retained_views",
                 |search, value| search.query.retained_views = value,
                 [1, QUERY_RETAINED_VIEWS_MAX],
-            ),
-            (
-                "search.query.retained_size",
-                |search, value| search.query.retained_size = ByteSize::from_bytes(value),
-                [QUERY_RETAINED_BYTES_MIN, QUERY_RETAINED_BYTES_MAX],
             ),
         ];
         for (field, set, [min, max]) in cases {
@@ -4712,14 +4696,10 @@ mod tests {
             }
         }
         let accepted: WorkspaceConfiguration = serde_json::from_value(json!({
-            "search": { "query": { "retained_views": 8, "retained_size": "64mb" } }
+            "search": { "query": { "retained_views": 8 } }
         }))
         .expect("retained view keys");
         assert_eq!(accepted.search.query.retained_views, 8);
-        assert_eq!(
-            accepted.search.query.retained_size,
-            ByteSize::from_bytes(64 << 20)
-        );
     }
 
     #[test]
@@ -4978,14 +4958,14 @@ mod tests {
         let documentation = &definitions["DocumentationConfiguration"]["properties"];
         let cases = [
             (
-                "num workers min",
-                &server["num_workers"]["minimum"],
+                "cpu min",
+                &definitions["ServerLimits"]["properties"]["cpu"]["minimum"],
                 json!(1),
             ),
             (
-                "num workers max",
-                &server["num_workers"]["maximum"],
-                json!(SERVER_NUM_WORKERS_MAX),
+                "cpu max",
+                &definitions["ServerLimits"]["properties"]["cpu"]["maximum"],
+                json!(SERVER_CPU_MAX),
             ),
             ("workspaces min", &server["workspaces"]["minimum"], json!(1)),
             (
@@ -5503,7 +5483,6 @@ mod tests {
                 lexical: 0.0,
                 history: 0.0,
             },
-            ConfigurationViolation::HistoryCpuShareInvalid { share: 0.0 },
             ConfigurationViolation::HistoryReleasesMissing,
             ConfigurationViolation::HistoryReleasesOutsideSelective,
             ConfigurationViolation::HistoryReleasePatternInvalid {

@@ -403,6 +403,8 @@ pub(crate) fn read_workspace_context(
     let span = rift_tracing::info_span!(
         "dependency.context",
         component = "dependency",
+        operation = "dependency.context",
+        package_manifests = rift_tracing::empty!(),
         entries = rift_tracing::empty!(),
         degraded = rift_tracing::empty!(),
     );
@@ -447,6 +449,13 @@ pub(crate) fn read_workspace_context(
         if cancelled() {
             return errors::server::read_cancelled().fail();
         }
+        // Count visible package manifests held as inputs, including those
+        // that could not be parsed. Several resolvers can claim the same path.
+        let package_manifests = visible
+            .iter()
+            .filter(|path| Path::new(&path.0).ends_with("package.json") && context.depends_on(path))
+            .count();
+        span.record("package_manifests", package_manifests);
         span.record("entries", context.entries().len());
         span.record("degraded", context.is_degraded());
         for degradation in context.degradations() {
@@ -848,8 +857,8 @@ mod tests {
         assert!(failure.reason.starts_with("failed to launch"), "{failure}");
     }
 
-    /// The fields of every closed `dependency.probe` operation `run` leaves, in order.
-    fn probes_recorded(run: impl FnOnce()) -> Vec<serde_json::Value> {
+    /// The fields of every close record for `operation`, in order.
+    fn closed_operations(operation: &str, run: impl FnOnce()) -> Vec<serde_json::Value> {
         let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
             .install()
             .expect("the default filter parses");
@@ -858,11 +867,49 @@ mod tests {
         drain
             .queued_records()
             .iter()
-            .filter(|record| record.operation() == "dependency.probe")
+            .filter(|record| record.operation() == operation)
             .map(|record| serde_json::from_str::<serde_json::Value>(record.fields()))
             .map(|fields| fields.expect("fields are JSON"))
             .filter(|fields| fields["span"] == "closed")
             .collect()
+    }
+
+    fn probes_recorded(run: impl FnOnce()) -> Vec<serde_json::Value> {
+        closed_operations("dependency.probe", run)
+    }
+
+    #[test]
+    fn dependency_context_counts_all_package_manifests_once() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path();
+        let visible = (0..257)
+            .map(|i| {
+                let folder = format!("p{i}");
+                std::fs::create_dir(root.join(&folder)).expect("package folder");
+                let path = format!("{folder}/package.json");
+                std::fs::write(root.join(&path), "{}").expect("manifest");
+                ProjectPath(path)
+            })
+            .collect::<Vec<_>>();
+        let records = closed_operations("dependency.context", || {
+            read_workspace_context(root, &visible, &[], static_policy(), &[], &|| false)
+                .expect("dependency context");
+        });
+        assert_eq!(records[0]["package_manifests"], "257");
+    }
+
+    #[test]
+    fn dependency_context_records_its_operation_without_a_parent_span() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path();
+        let visible = write_locked_project(root);
+        let records = closed_operations("dependency.context", || {
+            read_workspace_context(root, &visible, &[], static_policy(), &[], &|| false)
+                .expect("dependency context");
+        });
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["entries"], "1");
+        assert_eq!(records[0]["degraded"], "false");
     }
 
     /// The process identifier a probe record names; the store keeps every field as text.

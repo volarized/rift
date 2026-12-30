@@ -40,7 +40,8 @@ pub use engine_read::{
 };
 pub use history::{FillCounts, FillProgress, StoredHistory};
 pub use history_fill::{
-    AnalyzedCommit, FillPlan, HistoryAnalysis, PendingCommit, UnversionedTag, release_version,
+    AnalysisTurn, AnalyzedCommit, FillPlan, HistoryAnalysis, PendingCommit, UnversionedTag,
+    release_version,
 };
 pub use read::{
     AddressEdges, AddressUses, AwaitedCommit, CandidateEdgeProjection, CapturedEdge, CapturedEdges,
@@ -55,7 +56,7 @@ pub use rift_core::CapturedStream;
 pub use rift_error::RiftError;
 pub use rift_lsp::capabilities::PositionEncoding;
 pub use search::{
-    PatternBounds, PatternDeclaration, SearchCandidateInput, SearchCandidateInputs,
+    PatternBounds, PatternDeclaration, PatternMatches, SearchCandidateInput, SearchCandidateInputs,
     SearchCandidateItem, SearchCandidateMatches, SearchRows, StoreAnswer, accepted_pattern,
     matched_fields, search_page_limit,
 };

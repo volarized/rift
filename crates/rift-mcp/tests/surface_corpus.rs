@@ -616,7 +616,6 @@ impl SurfaceFixture {
         let configuration = format!(
             "{}\n[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\n\
              [[dependencies.packages]]\nmanager = \"cargo\"\nregistry = \"crates.io\"\nname = \"demo\"\nversion = \"1.0.0\"\n\n\
-             [providers.history]\ncpu_share = 1.0\n\n\
              {ENGINE}",
             hermetic_search::HERMETIC_TABLES,
             fixture.global.endpoint

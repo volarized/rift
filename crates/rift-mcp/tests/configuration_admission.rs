@@ -24,10 +24,10 @@ use serde_json::json;
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 /// A server table whose worker count breaks its documented bound.
-const INVALID_CONFIGURATION: &str = "[server]\nnum_workers = 0\n";
+const INVALID_CONFIGURATION: &str = "[server]\nlimits.cpu = 0\n";
 
 /// The same table with its worker count inside the bound.
-const VALID_CONFIGURATION: &str = "[server]\nnum_workers = 4\n";
+const VALID_CONFIGURATION: &str = "[server]\nlimits.cpu = 4\n";
 
 /// A `[search.text]` block whose `max_chunk` breaks its documented 1kb..16mb bound.
 const INVALID_TEXT_CONFIGURATION: &str = r#"
