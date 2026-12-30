@@ -362,13 +362,16 @@ impl RiftMcp {
             .await?;
         let mut resolved = self.with_known_dependency_context(resolved, deadline).await;
         if let Some(files) = files {
+            // A query over the tree alone can share the commit index with symbols and edges.
+            // Searches inside a query need the documentation of the same snapshot.
+            let documentation = match read {
+                StoreRead::Unread => rift_index::SnapshotDocumentation::LeftOut,
+                StoreRead::Rows | StoreRead::Text | StoreRead::History => {
+                    rift_index::SnapshotDocumentation::Collected
+                }
+            };
             let reads = self
-                .source_state_snapshot(
-                    &resolved,
-                    files,
-                    // The searches of the query read the same snapshot.
-                    rift_index::SnapshotDocumentation::Collected,
-                )
+                .source_state_snapshot(&resolved, files, documentation)
                 .await?;
             resolved.published = Arc::new(resolved.published.at_reads(reads));
             resolved.stale = None;
@@ -1239,11 +1242,12 @@ fn project_semantic_inventory(
     Ok(())
 }
 
-/// Whether a symbol selection reads the captured inventory rather than one identity.
+/// Whether a symbol selection needs the captured inventory beyond direct lookups.
 const fn reads_inventory(selection: rift_search::sparql::SymbolSelection<'_>) -> bool {
     !matches!(
         selection,
         rift_search::sparql::SymbolSelection::Identified(_)
+            | rift_search::sparql::SymbolSelection::AnyIdentified(_)
     )
 }
 
@@ -2146,6 +2150,53 @@ mod tests {
             "{:?}",
             output.result
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_values_query_shares_the_commit_snapshot_of_edges() -> TestResult {
+        use crate::parameters::Parameters;
+        use crate::server::{SOURCE_STATE_BUILDS, one_source_state};
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        rift_history::fixture::init(root);
+        crate::server::hermetic_workspace(root, "[global]\nenabled = false\n")?;
+        let source = root.join("index.ts");
+        std::fs::write(
+            &source,
+            "export function leaf() {}\nexport function caller() { leaf(); }\n",
+        )?;
+        rift_history::fixture::commit_all(root, "call leaf");
+        let commit = rift_history::Repository::open(root)?
+            .resolve("HEAD")?
+            .commit_id();
+        std::fs::write(source, "export function other() {}\n")?;
+        let server =
+            RiftMcp::build_settled(root, rift_index::WorkspaceIndexLimits::default()).await?;
+        let leaf = "rift://symbol/typescript/index#leaf";
+        let request =
+            serde_json::from_value(json!({"symbol": [leaf], "context": "revision=HEAD"}))?;
+        let before = SOURCE_STATE_BUILDS.get();
+        // Keep the first answer alive while a separate request reads the same commit.
+        let (edges, _held) = Box::pin(one_source_state(async {
+            let edges = server.edges(Parameters(request)).await;
+            (edges, crate::server::SOURCE_STATE.with(Arc::clone))
+        }))
+        .await;
+        assert!(serde_json::to_string(&edges?.0)?.contains("index#caller"));
+        let query = QueryParams {
+            context: SymbolNamespace::Local,
+            revision: Some(rift_protocol::revision::Revision::commit(&commit)?),
+            query: format!("SELECT DISTINCT ?s {{ VALUES ?s {{ <{leaf}> }} ?s :name ?name }}"),
+            ..Default::default()
+        };
+        let Json(output) = Box::pin(one_source_state(server.graph_query(query))).await?;
+        assert!(matches!(output.result, QueryReadResult::Results(answer)
+            if matches!(&answer.answer, QueryAnswer::Bindings { bindings, .. }
+                if bindings.len() == 1 && matches!(&bindings[0]["s"],
+                    rift_protocol::query::RdfTerm::Iri { value } if value == leaf))));
+        assert_eq!(SOURCE_STATE_BUILDS.get() - before, 1);
         Ok(())
     }
 

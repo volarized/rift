@@ -41,6 +41,8 @@ pub(super) struct Admission {
     pub(super) symbol_only: bool,
     /// The names of all symbols whose facts a query of symbols alone reads, while it states them.
     pub(super) symbol_names: Option<BTreeSet<String>>,
+    /// The addresses that cover every symbol pattern, when the query lists them.
+    pub(super) symbol_addresses: Option<BTreeSet<String>>,
     pub(super) history: super::requirements::HistoryRequirements,
     pub(super) named_local: bool,
     pub(super) embedded_patterns: usize,
@@ -128,6 +130,7 @@ pub(super) fn admit(query: &mut Query, limits: &GraphLimits) -> Result<Admission
         },
         symbol_only: !describes,
         symbol_names: Some(BTreeSet::new()),
+        symbol_addresses: Some(BTreeSet::new()),
         history: super::requirements::HistoryRequirements {
             supported: !describes,
             ..Default::default()
@@ -369,18 +372,17 @@ fn admit_pattern<'a>(
         }
         QueryExpression::Graph { name, .. } if !pending.in_retrieval => {
             admission.base.any = true;
+            // Any symbol can keep the graph from being empty.
+            admission.symbol_names = None;
+            admission.symbol_addresses = None;
             if matches!(name, NamedNodePattern::NamedNode(name) if name.as_str() == super::LOCAL_GRAPH)
             {
                 admission.named_local = true;
-                // `GRAPH` answers nothing when the graph is empty, and a symbol of any name
-                // can keep it from being so.
-                admission.symbol_names = None;
             } else {
                 admission.symbol_only = false;
                 admission.history.supported = false;
                 admission.refuse_inventory(format!("GRAPH {name}"));
                 admission.read_predicates(None);
-                admission.symbol_names = None;
             }
         }
         QueryExpression::Path { path, .. } if !pending.in_retrieval => {
@@ -398,6 +400,11 @@ fn admit_pattern<'a>(
             admission.reify_predicates(patterns);
             let symbols = SymbolTerms::within(patterns, &pending.symbols);
             admission.history.include_patterns(patterns, &symbols);
+            admission.symbol_addresses =
+                admission.symbol_addresses.take().and_then(|mut addresses| {
+                    addresses.extend(symbols.addresses()?);
+                    Some(addresses)
+                });
             admission.symbol_names = admission.symbol_names.take().and_then(|mut names| {
                 names.extend(symbols.names()?);
                 Some(names)

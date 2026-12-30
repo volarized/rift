@@ -27,6 +27,8 @@ const HIT_SYMBOL: &str = "symbol";
 pub(super) struct SymbolVariables {
     /// Variables bound to a symbol.
     symbols: BTreeSet<Variable>,
+    /// Variables whose values are confined to these symbol addresses.
+    addresses: BTreeMap<Variable, BTreeSet<String>>,
     /// Variables bound to a symbol that has one of these names.
     named: BTreeMap<Variable, BTreeSet<String>>,
     /// Variables bound to one of these strings.
@@ -40,6 +42,7 @@ impl SymbolVariables {
     pub(super) fn join(mut self, other: &Self) -> Self {
         self.symbols.extend(other.symbols.iter().cloned());
         for (own, others) in [
+            (&mut self.addresses, &other.addresses),
             (&mut self.named, &other.named),
             (&mut self.strings, &other.strings),
         ] {
@@ -71,6 +74,7 @@ impl SymbolVariables {
         self.symbols
             .retain(|variable| other.symbols.contains(variable));
         for (own, others) in [
+            (&mut self.addresses, &other.addresses),
             (&mut self.named, &other.named),
             (&mut self.strings, &other.strings),
         ] {
@@ -100,6 +104,7 @@ impl SymbolVariables {
     fn keeping(&self, keep: impl Fn(&Variable) -> bool) -> Self {
         let mut kept = self.clone();
         kept.symbols.retain(&keep);
+        kept.addresses.retain(|variable, _| keep(variable));
         kept.named.retain(|variable, _| keep(variable));
         kept.strings.retain(|variable, _| keep(variable));
         kept.name_of
@@ -132,6 +137,9 @@ impl SymbolVariables {
 
     fn one_of(value: &Expression, values: &[Expression]) -> Self {
         let mut found = Self::default();
+        let Expression::Variable(variable) = value else {
+            return found;
+        };
         let strings = values
             .iter()
             .map(|value| match value {
@@ -139,10 +147,36 @@ impl SymbolVariables {
                 _ => None,
             })
             .collect::<Option<BTreeSet<_>>>();
-        if let (Expression::Variable(variable), Some(strings)) = (value, strings) {
+        if let Some(strings) = strings {
             found.strings.insert(variable.clone(), strings);
+        } else {
+            found.listed_addresses(
+                variable,
+                values.iter().map(|value| match value {
+                    Expression::NamedNode(iri) => Some(iri.as_str()),
+                    _ => None,
+                }),
+            );
         }
         found
+    }
+
+    fn listed_addresses<'a>(
+        &mut self,
+        variable: &Variable,
+        values: impl Iterator<Item = Option<&'a str>>,
+    ) {
+        let addresses = values
+            .map(|value| {
+                let iri = value?;
+                SymbolAddress::parse(iri).ok()?;
+                Some(iri.to_owned())
+            })
+            .collect::<Option<BTreeSet<_>>>();
+        if let Some(addresses) = addresses {
+            self.insert(variable);
+            self.addresses.insert(variable.clone(), addresses);
+        }
     }
 
     fn insert(&mut self, variable: &Variable) {
@@ -167,6 +201,7 @@ impl<'query> SymbolTerms<'query> {
     pub(super) fn of(patterns: &'query [TriplePattern]) -> Self {
         const NONE: &SymbolVariables = &SymbolVariables {
             symbols: BTreeSet::new(),
+            addresses: BTreeMap::new(),
             named: BTreeMap::new(),
             strings: BTreeMap::new(),
             name_of: BTreeMap::new(),
@@ -194,6 +229,18 @@ impl<'query> SymbolTerms<'query> {
             }
             TermPattern::Literal(_) | TermPattern::Triple(_) => false,
         }
+    }
+
+    /// The listed addresses suffice only when they cover every subject.
+    pub(super) fn addresses(&self) -> Option<BTreeSet<String>> {
+        let mut addresses = BTreeSet::new();
+        for pattern in self.patterns {
+            let TermPattern::Variable(variable) = &pattern.subject else {
+                return None;
+            };
+            addresses.extend(self.bound.addresses.get(variable)?.iter().cloned());
+        }
+        Some(addresses)
     }
 
     /// Every name a symbol can have whose facts the patterns read, or `None` when they read
@@ -509,12 +556,13 @@ fn listed_symbols(variables: &[Variable], bindings: &[Vec<Option<GroundTerm>>]) 
     let mut bound = SymbolVariables::default();
     for (column, variable) in variables.iter().enumerate() {
         let mut values = bindings.iter().map(|row| row.get(column)?.as_ref());
-        if values.clone().all(|value| {
-            matches!(value, Some(GroundTerm::NamedNode(iri))
-                if SymbolAddress::parse(iri.as_str()).is_ok())
-        }) {
-            bound.insert(variable);
-        }
+        bound.listed_addresses(
+            variable,
+            values.clone().map(|value| match value {
+                Some(GroundTerm::NamedNode(iri)) => Some(iri.as_str()),
+                _ => None,
+            }),
+        );
         let strings = values.try_fold(BTreeSet::new(), |mut strings, value| match value {
             Some(GroundTerm::Literal(value)) => {
                 strings.insert(plain_string(value)?);

@@ -1911,6 +1911,38 @@ fn contribution_syntax_renumbers_parents_from_the_item_and_slices_read_bytes()
 }
 
 #[test]
+fn address_lists_must_cover_every_symbol_pattern() -> Result<(), RiftError> {
+    let limits = GraphLimits::default();
+    let addresses = std::collections::BTreeSet::from([PARSE.to_owned(), LOAD.to_owned()]);
+    for pattern in [
+        format!("VALUES ?s {{ <{PARSE}> <{LOAD}> <{PARSE}> }} ?s :name ?n"),
+        format!("?s :name ?n FILTER(?s IN (<{PARSE}>, <{LOAD}>))"),
+        format!("{{ VALUES ?s {{ <{PARSE}> }} }} UNION {{ VALUES ?s {{ <{LOAD}> }} }} ?s :name ?n"),
+    ] {
+        let query = GraphQuery::parse(&format!("SELECT ?s {{ {pattern} }}"), &limits)?;
+        assert_eq!(
+            query.symbol_selection(),
+            Some(SymbolSelection::AnyIdentified(&addresses)),
+            "{pattern}"
+        );
+    }
+    for pattern in [
+        format!("VALUES ?s {{ <{PARSE}> UNDEF }} ?s :name ?n"),
+        format!("VALUES ?s {{ <{PARSE}> }} ?s :name ?n . ?other :name ?n"),
+        format!("{{ VALUES ?s {{ <{PARSE}> }} ?s :name ?n }} UNION {{ ?s :name ?n }}"),
+        format!("VALUES ?s {{ <{PARSE}> }} {{ SELECT ?s {{ ?s :name ?n }} LIMIT 1 }}"),
+    ] {
+        let query = GraphQuery::parse(&format!("SELECT ?s {{ {pattern} }}"), &limits)?;
+        assert_eq!(
+            query.symbol_selection(),
+            Some(SymbolSelection::All),
+            "{pattern}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn an_unresolved_address_in_values_keeps_the_other_exports() -> Result<(), RiftError> {
     let export = symbol("rift://symbol/python/pkg#X");
     let mut graph = GraphDataset::builder(GraphLimits::default());

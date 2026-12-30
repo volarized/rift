@@ -142,7 +142,8 @@ impl LocalSymbolViewInput {
                 rift_search::sparql::SymbolSelection::AnyNamed(names) => {
                     names.contains(symbol?.facts().name())
                 }
-                rift_search::sparql::SymbolSelection::Identified(_) => false,
+                rift_search::sparql::SymbolSelection::Identified(_)
+                | rift_search::sparql::SymbolSelection::AnyIdentified(_) => false,
             };
             if selected {
                 return errors::server::search_coverage_unavailable()
@@ -415,7 +416,7 @@ impl LocalSymbolViewInput {
             Ok::<_, RiftError>(())
         };
 
-        if let SymbolSelection::Identified(selected) = selection {
+        let mut identified = |selected: &str| {
             let identity = rift_protocol::identity::SymbolAddress::parse(selected)?;
             // The module of a JavaScript or TypeScript file can have no declaration of its own.
             let module = identity.path().declarations().is_empty();
@@ -429,8 +430,20 @@ impl LocalSymbolViewInput {
                     "no declaration found, and declarations of this language lack identity"
                 );
             }
-            check()?;
-            return Ok(InventoryCoverage::Complete);
+            check()
+        };
+        match selection {
+            SymbolSelection::Identified(selected) => {
+                identified(selected)?;
+                return Ok(InventoryCoverage::Complete);
+            }
+            SymbolSelection::AnyIdentified(addresses) => {
+                for address in addresses {
+                    identified(address)?;
+                }
+                return Ok(InventoryCoverage::Complete);
+            }
+            _ => {}
         }
         let coverage = if index.objects_complete() {
             InventoryCoverage::Complete
@@ -1110,6 +1123,9 @@ fn matches_symbol(
         SymbolSelection::AnyNamed(selected) => named(&|name| selected.contains(name)),
         SymbolSelection::Identified(selected) => {
             matches!(address, SymbolNode::Established(id) if selected == id.as_str())
+        }
+        SymbolSelection::AnyIdentified(selected) => {
+            matches!(address, SymbolNode::Established(id) if selected.contains(id.as_str()))
         }
     }
 }

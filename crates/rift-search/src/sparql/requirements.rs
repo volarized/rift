@@ -22,6 +22,8 @@ pub enum SymbolSelection<'query> {
     AnyNamed(&'query BTreeSet<String>),
     /// One established canonical identity.
     Identified(&'query str),
+    /// Every established identity in a list of symbol addresses.
+    AnyIdentified(&'query BTreeSet<String>),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -168,6 +170,12 @@ impl GraphQuery {
             _ => None,
         };
         let selection = selection.or_else(|| self.symbol_only().then_some(SymbolSelection::All));
+        // A list of addresses permits direct lookups even when the names are unknown.
+        if self.symbol_only()
+            && let Some(addresses) = &self.admission().symbol_addresses
+        {
+            return Some(SymbolSelection::AnyIdentified(addresses));
+        }
         // `VALUES`, `FILTER` and a pattern around an `OPTIONAL` can state the names as well.
         match (selection, &self.admission().symbol_names) {
             (Some(SymbolSelection::All), Some(names)) if self.symbol_only() => {
