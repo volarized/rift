@@ -1301,6 +1301,187 @@ fn stop_ends_a_server_that_holds_the_election_and_published_nothing() -> TestRes
     Ok(())
 }
 
+/// `server.json` of a server that hangs is deleted, alone and with `server.pid`, so nothing
+/// writes it again. A stop finds the process through `server.pid` or its machine registration,
+/// and the next start serves again.
+#[cfg(unix)]
+#[test]
+fn stop_ends_a_hanging_server_whose_files_were_deleted() -> TestResult {
+    for deleted in [&["server.json"][..], &["server.json", "server.pid"]] {
+        stop_ends_a_server_without(deleted)?;
+    }
+    Ok(())
+}
+
+/// A server the test stops with SIGSTOP. Dropping this kills it: no stop finds it once its
+/// files are gone, and it never reaches its idle limit.
+#[cfg(unix)]
+struct HangingServer(Child);
+
+#[cfg(unix)]
+impl Drop for HangingServer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Stops a hanging server that lost the `deleted` files, then starts and stops the next one.
+#[cfg(unix)]
+fn stop_ends_a_server_without(deleted: &[&str]) -> TestResult {
+    use nix::sys::signal::{Signal, kill};
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let home = tempfile::tempdir()?;
+    let variables = [(
+        "HOME",
+        home.path().to_str().ok_or("temporary home is UTF-8")?,
+    )];
+    let directory = workspace()?;
+    let root = directory.path();
+    let _cleanup = StopOnDrop::new(root);
+    let failure_window = harness::FailureWindow::begin(root);
+    let (serving, _, stderr) = start_foreground_server_with(root, &variables)?;
+    let mut serving = HangingServer(serving);
+    wait_for(GONE_POLL_ATTEMPT_COUNT, "the server to register", || {
+        listed(root, home.path())
+            .ok()
+            .filter(|listing| !listed_paths(listing).is_empty())
+    })?;
+    let process = nix::unistd::Pid::from_raw(i32::try_from(serving.0.id())?);
+    kill(process, Signal::SIGSTOP)?;
+    for file in deleted {
+        fs::remove_file(root.join(".rift").join(file))?;
+    }
+
+    let stopped = rift_with_variables(root, &["server", "stop"], &variables)?;
+    require_success(&stopped, "stop of a server whose files were deleted")?;
+    assert!(reports_stopped(&stopped), "{:?}", stdout_of(&stopped));
+    let status = wait_for(
+        GONE_POLL_ATTEMPT_COUNT,
+        "the server's process to exit",
+        || exited(&mut serving.0),
+    )?;
+    assert_eq!(
+        status.signal(),
+        Some(Signal::SIGKILL as i32),
+        "a process that hangs is killed: {status:?}"
+    );
+    stderr.finished()?;
+
+    let started = rift_with_variables(root, &["server", "start"], &variables)?;
+    require_success(&started, "start after the stop")?;
+    let stopped = rift_with_variables(root, &["server", "stop"], &variables)?;
+    require_success(&stopped, "stop")?;
+    failure_window.passed();
+    Ok(())
+}
+
+/// `git init` runs in the folder of a running server, and a stop follows at once. The stop
+/// ends that server, and none comes up in the repository.
+#[test]
+fn a_stop_after_git_init_ends_the_server_of_the_folder() -> TestResult {
+    let directory = workspace()?;
+    let root = directory.path();
+    let _cleanup = StopOnDrop::new(root);
+    let failure_window = harness::FailureWindow::begin(root);
+    let (mut serving, _, stderr) = start_foreground_server_with(root, &[])?;
+
+    rift_history::fixture::init(root);
+    let stopped = rift(root, &["server", "stop"])?;
+    require_success(&stopped, "stop after git init")?;
+    let status = wait_for(
+        GONE_POLL_ATTEMPT_COUNT,
+        "the server's process to exit",
+        || exited(&mut serving),
+    )?;
+    assert!(status.success(), "the server stops cleanly: {status:?}");
+    stderr.finished()?;
+
+    // A replacement already on its way finds the mark of the stop and ends.
+    std::thread::sleep(Duration::from_secs(3));
+    wait_for(START_POLL_ATTEMPT_COUNT, "no server to come up", || {
+        (!probe(root).election_held()).then_some(())
+    })?;
+    failure_window.passed();
+    Ok(())
+}
+
+/// The `--json` document of `rift server status` in `root`.
+fn status_document(root: &Path) -> TestResult<serde_json::Value> {
+    let status = rift(root, &["server", "status", "--json"])?;
+    require_success(&status, "status")?;
+    Ok(serde_json::from_slice(&status.stdout)?)
+}
+
+/// `server.json` of a repository's running server is deleted. The server writes it again, so a
+/// start answers with that server, and `status` and `list` name it.
+#[test]
+fn a_server_whose_lock_document_was_deleted_is_found_again() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let home_path = home.path().to_str().ok_or("temporary home is UTF-8")?;
+    let variables = [("HOME", home_path), ("USERPROFILE", home_path)];
+    let directory = workspace()?;
+    let root = directory.path();
+    rift_history::fixture::init(root);
+    rift_history::fixture::commit_all(root, "add the workspace");
+    let _cleanup = StopOnDrop::new(root);
+    let failure_window = harness::FailureWindow::begin(root);
+    let started = rift_with_variables(root, &["server", "start"], &variables)?;
+    require_success(&started, "start")?;
+    let serving = listening_facts(&stdout_of(&started))?;
+
+    let document = root.join(".git").join(".rift").join(SERVER_LOCK_FILE_NAME);
+    let published = fs::read(&document)?;
+    fs::remove_file(&document)?;
+    let found = rift_with_variables(root, &["server", "start"], &variables)?;
+    require_success(&found, "start beside the server without its file")?;
+    assert_eq!(listening_facts(&stdout_of(&found))?, serving);
+    assert_eq!(fs::read(&document)?, published);
+    let status = status_document(root)?;
+    assert_eq!(status["outcome"], "serving", "{status}");
+    assert_eq!(status["pid"], serving.1, "{status}");
+    let listing = listed(root, home.path())?;
+    assert_eq!(listed_paths(&listing), [root.canonicalize()?], "{listing}");
+
+    let stopped = rift_with_variables(root, &["server", "stop"], &variables)?;
+    require_success(&stopped, "stop")?;
+    assert!(!document.exists(), "a stopped server writes no document");
+    failure_window.passed();
+    Ok(())
+}
+
+/// The whole state folder of a repository's running server is gone. The server leaves, and
+/// `status` names the one that replaces it, although no client asks for a server.
+///
+/// Windows keeps the folder of an open file in place.
+#[cfg(unix)]
+#[test]
+fn a_server_whose_state_folder_is_gone_is_replaced() -> TestResult {
+    let directory = workspace()?;
+    let root = directory.path();
+    rift_history::fixture::init(root);
+    rift_history::fixture::commit_all(root, "add the workspace");
+    let _cleanup = StopOnDrop::new(root);
+    let failure_window = harness::FailureWindow::begin(root);
+    let started = rift(root, &["server", "start"])?;
+    require_success(&started, "start")?;
+    let (_, first) = listening_facts(&stdout_of(&started))?;
+
+    let git = root.join(".git");
+    fs::rename(git.join(".rift"), git.join("aside"))?;
+    let replaced = wait_for(START_POLL_ATTEMPT_COUNT, "another server to serve", || {
+        status_document(root)
+            .ok()
+            .filter(|status| status["outcome"] == "serving")
+    })?;
+    assert_ne!(replaced["pid"], first, "{replaced}");
+
+    require_success(&rift(root, &["server", "stop"])?, "stop")?;
+    failure_window.passed();
+    Ok(())
+}
+
 /// A repository fixture: the [`workspace`] committed in a main worktree, and a linked
 /// worktree of it below the second folder, whose `lib.rs` declares two more functions.
 fn repository_with_linked_worktree() -> TestResult<(tempfile::TempDir, tempfile::TempDir, PathBuf)>

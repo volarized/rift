@@ -157,11 +157,12 @@ Git. `rift server logs` reads the metrics database alone, with or without a runn
 answers while the index database is locked, missing, or refused.
 
 `rift server status` reports which of these states the workspace is in - a serving server with
-its port, pid, and version, a server still indexing, a stale `.rift/server.json`, or no server
-- and changes nothing. After taking its election and opening storage, a server that fails to
-start, or panics, records why under `rift server logs --level error` before it exits. A start
-refused by the election reports its error on standard error. A server `rift server start`
-spawned writes its standard error to `.rift/server.stderr`, truncated at each start.
+its port, pid, and version, a process that holds the workspace and has not written
+`.rift/server.json`, a stale `.rift/server.json`, or no server - and changes nothing. After
+taking its election and opening storage, a server that fails to start, or panics, records why
+under `rift server logs --level error` before it exits. A start refused by the election reports
+its error on standard error. A server `rift server start` spawned writes its standard error to
+`.rift/server.stderr`, truncated at each start.
 
 ## Source discovery
 

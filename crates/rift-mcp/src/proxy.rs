@@ -11,14 +11,10 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use axum::http::{HeaderName, HeaderValue};
 use rift_core::CapturedStream;
-use rift_core::constants::{
-    INDEX_DATABASE_FILE_NAME, METRICS_DATABASE_FILE_NAME, RIFT_STATE_DIRECTORY,
-    WRITE_AHEAD_LOG_SUFFIX,
-};
 use rift_error::{RiftError, errors};
 use rift_protocol::configuration::ServerConfiguration;
 use rift_protocol::error as wire;
@@ -1347,9 +1343,8 @@ fn reuse_current(current_generation: u64, observed: Option<u64>) -> bool {
 /// election spawns again, at most
 /// [`START_SPAWN_COUNT_MAX`](crate::spawn::START_SPAWN_COUNT_MAX) spawns in
 /// all, and any other exit refuses with the server's captured stderr.
-/// When the window closes on a holder of the election that is still building
-/// its first index and wrote the index or the metrics database during the window,
-/// the refusal is one the caller resends; any other exhaustion refuses with
+/// When the window closes on a holder of the election without a lock document,
+/// the refusal says so and the caller resends; any other exhaustion refuses with
 /// the operator's next step.
 ///
 /// A workspace inside a Git repository reads the election of its repository's
@@ -1388,14 +1383,14 @@ async fn connect_upstream_for_owner(
     {
         return Ok(running);
     }
-    // A server another starter elected is still building: a spawn now would
+    // Another process holds the election without a document: a spawn now would
     // only lose the election, so the poll below waits for that server's
     // document instead. Otherwise a lost spawn race is fine - this
     // process's own spawned server finds the workspace already served, exits
     // on its own, and the poll adopts the winner once it finishes binding. A
     // spawn that cannot launch at all is reported, and the poll still gives
     // a concurrently started server its chance.
-    let mut spawns = StartSpawns::<StartupCapture>::default();
+    let mut spawns = StartSpawns::<StartupCapture>::behind_holder();
     let mut awaiting_release = replacement.is_asked();
     if !awaiting_release
         && !matches!(
@@ -1405,18 +1400,17 @@ async fn connect_upstream_for_owner(
     {
         spawn_for_owner(&mut spawns, root, owner)?;
     }
-    let opened = DatabaseActivity::observed_for_owner(root, owner).await?;
-    let mut building = false;
+    let mut unpublished = false;
     let mut still_serving = None;
     let mut probe_reads = None;
     let deadline = tokio::time::Instant::now() + START_WAIT_MAX;
     for _ in 0..START_POLL_ATTEMPT_COUNT {
-        let observation = observed_for_owner(root, owner).await?;
+        let observation = observed_for_owner(root, owner).await?.for_proxy();
         observation.report_change(&mut probe_reads);
         let presence = observation.presence;
         closing.rounds += 1;
         closing.presence = presence_field(&presence);
-        building = matches!(presence, ServerPresence::Starting);
+        unpublished = matches!(presence, ServerPresence::Starting);
         let election_held = presence.election_held();
         still_serving = replacement.refusal_while_serving(&presence, identity);
         let adopted =
@@ -1445,15 +1439,12 @@ async fn connect_upstream_for_owner(
         }
         tokio::time::sleep(PRESENCE_POLL_INTERVAL).await;
     }
-    closing.building = building;
     if let Some(refusal) = still_serving {
-        closing.record(started.elapsed(), None, &refusal);
+        closing.record(started.elapsed(), &refusal);
         return Err(refusal);
     }
-    let closed = DatabaseActivity::observed_for_owner(root, owner).await?;
-    let wrote = opened != closed;
-    let refusal = start_window_refusal(building && wrote);
-    closing.record(started.elapsed(), Some(wrote), &refusal);
+    let refusal = start_window_refusal(unpublished);
+    closing.record(started.elapsed(), &refusal);
     Err(refusal)
 }
 
@@ -1522,22 +1513,16 @@ struct StartWindowClose {
     rounds: u32,
     /// The workspace election's presence at the last round.
     presence: String,
-    /// Whether the last round found the election held with no document.
-    building: bool,
 }
 
 impl StartWindowClose {
-    /// Logs the window's close after `elapsed`, with `wrote` naming whether
-    /// a database file changed during the window when the close read it, and
-    /// the `refusal` the request gets.
-    fn record(&self, elapsed: Duration, wrote: Option<bool>, refusal: &RiftError) {
+    /// Logs the window's close after `elapsed`, with the `refusal` the request gets.
+    fn record(&self, elapsed: Duration, refusal: &RiftError) {
         rift_tracing::info!(
             component = "mcp",
             rounds = self.rounds,
             elapsed_ms = elapsed.as_millis(),
             presence = %self.presence,
-            building = self.building,
-            wrote,
             refusal = %refusal,
             "start window closed without a server that answers"
         );
@@ -1557,74 +1542,18 @@ impl StartWindowClose {
     }
 }
 
-/// What the index and metrics databases' files looked like at one instant: each
-/// file's length and modification time, or nothing for an absent file.
-///
-/// A server writes `.rift/index` while it builds its first index and records its
-/// diagnostics into `.rift/metrics`, and `SQLite` in WAL mode appends each commit to
-/// the database's write-ahead log. Two readings that differ in any of the four files
-/// therefore show that a process wrote between them.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct DatabaseActivity {
-    files: [Option<(u64, SystemTime)>; 4],
-}
-
-impl DatabaseActivity {
-    async fn observed_for_owner(root: &Path, owner: &SymbolNamespace) -> Result<Self, RiftError> {
-        if matches!(owner, SymbolNamespace::Local) {
-            return Ok(Self::observed(root).await);
-        }
-        let state = crate::storage::workspace_state_directory(root, owner)?;
-        tokio::task::spawn_blocking(move || Self::read_state(&state))
-            .await
-            .map_err(|error| errors::mcp::proxy_task_failed().source(error).error())
-    }
-
-    /// Reads each database file and its write-ahead log below `root`, and none
-    /// of their bytes, on the blocking pool. A reading the pool could not
-    /// finish names no file.
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping this future abandons the reading; it changes nothing.
-    async fn observed(root: &Path) -> Self {
-        let root = root.to_path_buf();
-        tokio::task::spawn_blocking(move || Self::read(&root))
-            .await
-            .unwrap_or(Self { files: [None; 4] })
-    }
-
-    /// Reads the index and metrics database files and their write-ahead logs below
-    /// `root`.
-    fn read(root: &Path) -> Self {
-        let state = root.join(RIFT_STATE_DIRECTORY);
-        Self::read_state(&state)
-    }
-
-    fn read_state(state: &Path) -> Self {
-        let log = |database: &str| state.join(format!("{database}{WRITE_AHEAD_LOG_SUFFIX}"));
-        let paths = [
-            state.join(INDEX_DATABASE_FILE_NAME),
-            log(INDEX_DATABASE_FILE_NAME),
-            state.join(METRICS_DATABASE_FILE_NAME),
-            log(METRICS_DATABASE_FILE_NAME),
-        ];
-        Self {
-            files: paths.map(|path| {
-                let metadata = std::fs::metadata(path).ok()?;
-                Some((metadata.len(), metadata.modified().ok()?))
-            }),
-        }
-    }
-}
-
 /// The refusal a request gets when the start window closed without a server
-/// that answers: one the caller resends while the holder of the election is
-/// `building` its first index and wrote during the window, and the
-/// operator's next step otherwise.
-fn start_window_refusal(building: bool) -> RiftError {
-    if building {
-        return errors::mcp::start_building().waited(START_WAIT_MAX).error();
+/// that answers: one the caller resends while the election is held `unpublished`,
+/// with no lock document, and the operator's next step otherwise.
+///
+/// A holder without a document is starting, builds an index offline, or serves although
+/// its document was deleted. Nothing outside that process tells the three apart, so the
+/// refusal names them all.
+fn start_window_refusal(unpublished: bool) -> RiftError {
+    if unpublished {
+        return errors::mcp::start_unpublished()
+            .waited(START_WAIT_MAX)
+            .error();
     }
     errors::mcp::start_unreachable()
         .waited(START_WAIT_MAX)
@@ -1691,9 +1620,24 @@ async fn probed(root: &Path) -> ServerPresence {
 async fn observed(root: &Path) -> ElectionObservation {
     let root = root.to_path_buf();
     let fallback = ElectionObservation::unobservable(&root);
-    tokio::task::spawn_blocking(move || observe(&root))
-        .await
-        .unwrap_or(fallback)
+    tokio::task::spawn_blocking(move || {
+        let mut observation = observe(&root);
+        // After git init the folder server still holds the port until it restarts.
+        if !observation.presence.election_held() {
+            let folder = root.join(rift_core::constants::RIFT_STATE_DIRECTORY);
+            if serving_state_directory(&root) != folder
+                && matches!(
+                    crate::election::probe_state_directory(&folder),
+                    ServerPresence::Serving(_)
+                )
+            {
+                observation.presence = ServerPresence::Starting;
+            }
+        }
+        observation
+    })
+    .await
+    .unwrap_or(fallback)
 }
 
 /// [`probed`] over any probe, so a test can hold one probe open.
@@ -2512,6 +2456,27 @@ mod tests {
         .expect("registered refusal carries the served error model");
         assert_eq!(data.code, wire::ErrorCode::InternalError);
         assert_eq!(data.retry, wire::RetryDirective::OperatorAction);
+    }
+
+    /// Checks the whole refusal of a client beside a holder without a lock document.
+    fn assert_unpublished_refusal(refusal: &ErrorData) {
+        assert_eq!(
+            refusal.message,
+            "a rift process holds this project, but 30s passed without a readable server.json, \
+             the file that says how to reach its server: the process is still starting or \
+             indexing, or the file was deleted; try again after a short delay; if this repeats \
+             and no `rift index sync` is running, run `rift server stop` in the project folder, \
+             and the next request starts a new server"
+        );
+        let data: wire::ErrorData = serde_json::from_value(
+            refusal
+                .data
+                .clone()
+                .expect("registered refusal carries wire data"),
+        )
+        .expect("registered refusal carries the served error model");
+        assert_eq!(data.code, wire::ErrorCode::TemporarilyUnavailable);
+        assert_eq!(data.retry, wire::RetryDirective::SameRequest);
     }
 
     /// One build of 0.0.11, and another build of the same version.
@@ -4715,7 +4680,7 @@ mod tests {
         Ok(())
     }
 
-    /// A server another starter elected is still building: the connect spawns nothing
+    /// Another starter holds the election without a document: the connect spawns nothing
     /// and waits for that holder's document, refusing once the start window closes.
     #[tokio::test(start_paused = true)]
     async fn connect_spawns_nothing_while_another_starter_holds_the_election() -> TestResult {
@@ -4726,127 +4691,44 @@ mod tests {
             .expect_err("a holder that never publishes must exhaust the start window")
             .mcp()
             .tool_error(wire::ErrorPhase::Read);
-        assert_operator_refusal(&refusal);
-        assert!(
-            refusal
-                .message
-                .contains("no rift server answered for this workspace within 30s"),
-            "{}",
-            refusal.message
-        );
+        assert_unpublished_refusal(&refusal);
         Ok(())
     }
 
-    /// A holder of the election that publishes nothing but writes the
-    /// index database's or the metrics database's write-ahead log alone during
-    /// the start window is still building: the connect refuses with a refusal
-    /// the caller resends, naming the build.
+    /// A server whose `server.json` was deleted is not reported as building, with its
+    /// `server.pid` in place and without it, although it writes its databases meanwhile. The
+    /// refusal says what is known, and the caller resends before it stops the server.
     #[tokio::test(start_paused = true)]
-    async fn a_building_holder_refuses_with_a_retryable_refusal() -> TestResult {
-        for written_log in ["index-wal", "metrics-wal"] {
-            building_holder_refuses_after_writing(written_log).await?;
+    async fn a_holder_without_its_document_refuses_with_what_is_known() -> TestResult {
+        for deleted in [&["server.json"][..], &["server.json", "server.pid"]] {
+            holder_refuses_without(deleted).await?;
         }
         Ok(())
     }
 
-    /// One start window whose election holder writes `written_log` below `.rift`.
-    async fn building_holder_refuses_after_writing(written_log: &str) -> TestResult {
+    /// One start window beside a holder that published and lost the `deleted` files.
+    async fn holder_refuses_without(deleted: &[&str]) -> TestResult {
         let directory = tempfile::tempdir()?;
-        let _guard = claim(directory.path())?;
-        let log = directory.path().join(".rift").join(written_log);
+        let guard = claim(directory.path())?;
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        guard.publish(&recorded_lock(listener.local_addr()?.port()))?;
+        let state = directory.path().join(".rift");
+        for file in deleted {
+            std::fs::remove_file(state.join(file))?;
+        }
         let writing = async {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            std::fs::write(&log, b"a commit the building server wrote")
+            std::fs::write(state.join("metrics-wal"), b"a record the server wrote")
         };
         let identity = test_identity();
         let (refusal, written) =
             tokio::join!(connect_upstream(directory.path(), &identity), writing);
         written?;
         let refusal = refusal
-            .expect_err("a holder that never publishes exhausts the window")
+            .expect_err("a server no document names is not reached")
             .mcp()
             .tool_error(wire::ErrorPhase::Read);
-        let data = refusal
-            .data
-            .ok_or("the refusal carries its classification")?;
-        assert_eq!(data["code"], json!("temporarily_unavailable"), "{data}");
-        assert!(
-            refusal
-                .message
-                .contains("did not finish building its first index within 30s"),
-            "{}",
-            refusal.message
-        );
-        assert!(
-            refusal
-                .message
-                .contains("resend the same request after a short delay"),
-            "{}",
-            refusal.message
-        );
-        Ok(())
-    }
-
-    /// Only a holder still building, together with a database that moved,
-    /// selects the retryable refusal.
-    #[test]
-    fn the_start_window_refusal_follows_the_evidence() {
-        let building = super::start_window_refusal(true)
-            .mcp()
-            .tool_error(wire::ErrorPhase::Read);
-        assert!(
-            building
-                .message
-                .contains("did not finish building its first index within 30s"),
-            "{}",
-            building.message
-        );
-        let data: wire::ErrorData = serde_json::from_value(
-            building
-                .data
-                .clone()
-                .expect("wire failure data must be present"),
-        )
-        .expect("wire failure data must match schema");
-        assert_eq!(data.code, wire::ErrorCode::TemporarilyUnavailable);
-        assert_eq!(data.retry, wire::RetryDirective::SameRequest);
-        assert!(
-            building
-                .message
-                .contains("resend the same request after a short delay"),
-            "{}",
-            building.message
-        );
-        let wedged = super::start_window_refusal(false)
-            .mcp()
-            .tool_error(wire::ErrorPhase::Read);
-        assert_operator_refusal(&wedged);
-        assert!(
-            wedged.message.contains("operator action on this host"),
-            "{}",
-            wedged.message
-        );
-    }
-
-    /// Database activity reads each file's length and modification time, and
-    /// moves when any one of the four files is written alone.
-    #[test]
-    fn database_activity_moves_when_any_database_file_is_written() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        let before = super::DatabaseActivity::read(directory.path());
-        assert_eq!(before.files, [None; 4]);
-        let state = directory.path().join(".rift");
-        std::fs::create_dir_all(&state)?;
-        let mut previous = before;
-        for file in ["index", "index-wal", "metrics", "metrics-wal"] {
-            std::fs::write(state.join(file), b"a commit")?;
-            let written = super::DatabaseActivity::read(directory.path());
-            assert_ne!(
-                written, previous,
-                "writing {file} alone must move the reading"
-            );
-            previous = written;
-        }
+        assert_unpublished_refusal(&refusal);
         Ok(())
     }
 
@@ -7361,8 +7243,6 @@ mod tests {
             "{fields}"
         );
         assert_eq!(fields["presence"], "Starting");
-        assert_eq!(fields["building"], "true");
-        assert_eq!(fields["wrote"], "false");
         assert_eq!(fields["refusal"], refusal.message.as_ref());
         Ok(())
     }

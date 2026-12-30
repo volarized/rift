@@ -458,6 +458,13 @@ async fn repository_workspace_facts(
     Ok(Some((client, revision)))
 }
 
+/// The refusal of a client beside a server that holds the election without a document.
+const UNPUBLISHED_HOLDER: &str = "a rift process holds this project, but 30s passed without a \
+    readable server.json, the file that says how to reach its server: the process is still \
+    starting or indexing, or the file was deleted; try again after a short delay; if this \
+    repeats and no `rift index sync` is running, run `rift server stop` in the project folder, \
+    and the next request starts a new server";
+
 fn windows_indigo_first_index_failure(
     windows: bool,
     name: &str,
@@ -467,7 +474,7 @@ fn windows_indigo_first_index_failure(
     else {
         return false;
     };
-    let message = "workspace server did not finish building its first index within 30s; resend the same request after a short delay";
+    let message = UNPUBLISHED_HOLDER;
     windows
         && name == "indigo"
         && error.code == rmcp::model::ErrorCode::INTERNAL_ERROR
@@ -483,7 +490,7 @@ fn windows_indigo_first_index_failure(
 
 #[test]
 fn windows_indigo_first_index_xfail_matches_only_the_recorded_refusal() {
-    let message = "workspace server did not finish building its first index within 30s; resend the same request after a short delay";
+    let message = UNPUBLISHED_HOLDER;
     let refusal = rmcp::model::ErrorData::new(
         rmcp::model::ErrorCode::INTERNAL_ERROR,
         message,
@@ -1498,6 +1505,65 @@ async fn proxy_session_answers_while_settings_edits_replace_the_server() -> Test
 
     client.cancel().await?;
     failure_window.passed();
+    Ok(())
+}
+
+/// `git init` runs in the folder of a running server. A client that starts then is answered,
+/// the open one goes on, and one server of the repository serves both.
+#[tokio::test]
+async fn a_folder_that_becomes_a_repository_serves_new_and_open_clients() -> TestResult {
+    let directory = workspace()?;
+    let root = fs::canonicalize(directory.path())?;
+    let _cleanup = StopOnDrop::new(&root);
+    let failure_window = FailureWindow::begin(&root);
+    let open = proxy_client(&root).await?;
+    assert_beacon(&beacon_lookup(&open).await?);
+    let first = serving_document(&root).ok_or("the folder's server must serve")?;
+
+    fixture_git(&root, &["init", "-q"])?;
+    assert_one_other_server_answers(&root, open, &first).await?;
+    failure_window.passed();
+    Ok(())
+}
+
+/// The opposite: the repository's `.git` goes, and the folder's own server serves both.
+///
+/// Windows moves no folder that holds an open file, so `.git` stays while the server runs.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_repository_without_its_git_folder_serves_new_and_open_clients() -> TestResult {
+    let directory = workspace()?;
+    let root = fs::canonicalize(directory.path())?;
+    let aside = tempfile::tempdir()?;
+    fixture_git(&root, &["init", "-q"])?;
+    let _cleanup = StopOnDrop::new(&root);
+    let failure_window = FailureWindow::begin(&root);
+    let open = proxy_client(&root).await?;
+    assert_beacon(&beacon_lookup(&open).await?);
+    let first = serving_document(&root).ok_or("the repository's server must serve")?;
+
+    fs::rename(root.join(".git"), aside.path().join("git"))?;
+    assert_one_other_server_answers(&root, open, &first).await?;
+    failure_window.passed();
+    Ok(())
+}
+
+/// Requires that a client started now and the `open` one are answered, by one server other
+/// than `first`.
+async fn assert_one_other_server_answers(
+    root: &Path,
+    open: rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
+    first: &ServerLock,
+) -> TestResult {
+    let started = proxy_client(root).await?;
+    assert_beacon(&beacon_lookup(&started).await?);
+    let second = serving_document(root).ok_or("a server must serve the new client")?;
+    assert_ne!(second.pid, first.pid, "the earlier server handed over");
+    assert_beacon(&beacon_lookup(&open).await?);
+    let last = serving_document(root).ok_or("a server must serve the open client")?;
+    assert_eq!(last.pid, second.pid, "one server answers both clients");
+    started.cancel().await?;
+    open.cancel().await?;
     Ok(())
 }
 

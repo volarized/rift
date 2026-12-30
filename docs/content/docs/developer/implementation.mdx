@@ -51,12 +51,17 @@ meets any other lock. When that leaves no process holding the election - on Wind
 shared lock can outlive the probe for a moment - the starter starts another within the same
 30-second window.
 
-When the window closes on a server that holds the election but has not published
-`.rift/server.json`, the proxy weighs the index and metrics databases. A server writes `.rift/index`
-while it builds its first index and records its diagnostics into `.rift/metrics`, so when either file
-or its write-ahead log changed during the window, the request gets a `temporarily_unavailable` refusal saying the server is still
-building, and the agent resends it. A holder that wrote nothing keeps the refusal that names an
-operator action.
+When the window closes on a process that holds the election without a readable
+`.rift/server.json`, the request gets a `temporarily_unavailable` refusal. The process may be
+starting, may run `rift index sync` in a folder outside Git, or may serve but be unable to write
+the file. The proxy cannot tell these apart, so the refusal names them, and the agent resends the
+request. If that repeats and no sync is running, `rift server stop` ends the process. It reads the
+process id from `.rift/server.pid`. If that file is gone too, it takes the server's registration in
+`~/.rift/servers/`.
+
+A repository can be deleted and made again at the same path while its server still runs. A server
+writes or removes `.rift/server.json` and `.rift/server.pid` only while `.rift/server.lock` is still
+the file it locked, so the earlier server leaves the files of the new folder's server in place.
 
 Each forwarded request waits at most the proxy's forward budget: the
 [`[server]`](/docs/developer/configuration#server) `readiness_timeout` and `worker_queue_timeout`
@@ -160,12 +165,13 @@ Startup runs one cycle:
 
 `rift server start` runs that cycle detached, with the child's standard error on
 `.rift/server.stderr`, and waits for `.rift/server.json` to appear. Detached startup and
-`rift mcp` each allow 30 seconds for publication. A start whose child is still indexing when
-that window closes reports the server as starting rather than failing, and a start that finds
-the election held by a server still indexing spawns nothing and waits the same window for that
-server's file. `rift server stop` sends the authorized stop request and waits for that process
-to exit or release its election. A server that refuses the request, outlives the wait, or keeps
-its election after its port closed is ended through its process: a terminate signal, then a
+`rift mcp` each allow 30 seconds for publication. A start that finds the election held by a
+process without that file spawns nothing and waits the same window for it. When the window
+closes without the file, a start whose own child still runs reports it as starting. Any other
+start fails, because no server can be reached. `rift server stop` sends the authorized stop
+request and waits for that process to exit or release its election. A server that refuses the
+request, outlives the wait, or keeps its election after its port closed is ended through its
+process: a terminate signal, then a
 kill 5 s later on unix, and `taskkill /F` on Windows. The stop then reports it stopped. The
 CLI signals the process only while the election is held, `.rift/server.json` still names the
 same pid, port, and token, and the process started no later than that file was written. Before
@@ -419,8 +425,13 @@ A build keys each file it reads by its identity: the blob id the Git index recor
 file's stat equals its index entry and the entry is not racy, otherwise the stat the read
 observed - length and modification time, and on Unix status change time, device, inode, and
 mode. A clean tracked file therefore keys the same in every worktree. The build reads a
-timestamp from a temporary file on the workspace filesystem before it reads any file, and
-records whether each file's stat precedes it.
+timestamp from the workspace filesystem before it reads any file, and records whether each file's
+stat precedes it. It sets the times of the workspace's `.rift` folder and reads them back. The
+server makes that folder when it opens the workspace. Builds and captures never make it and add no
+file to it, so Git can delete a worktree beside them. When the folder is gone, as after
+`git clean -fdx`, they use the `.rift` folder under the common Git directory. With neither folder on
+the workspace's filesystem, for example in a project outside Git whose `.rift` was deleted, they
+read every file until the restarted server makes the folder again.
 
 A file without a proven clean Git index entry keeps its captured path and stat record as its
 identity. A capture compares that identity with the publication's record before reading a path
@@ -515,6 +526,17 @@ A workspace inside a Git repository is served by the repository's process. `rift
 `rift server start` in any worktree start that process when none serves, and `rift server
 status`, `rift server stop`, and `rift index sync` in any worktree reach it. A workspace outside
 Git has a process of its own, with its election under `<root>/.rift`.
+
+A server looks every 2 seconds whether clients still find it. When its `server.json` is gone or
+changed, it writes the file again, but not once it stops. `git init` in its folder or in a
+folder above it moves the election into the repository. Removing `.git`, or a part of it that Git
+needs, moves it back to `<root>/.rift`. A state directory that was deleted or made again holds
+another election, or none. In each case the server restarts: it releases its databases, and a new
+server starts where clients look. A new client can start that server first; it waits inside its
+30-second window until the old one has left. Open clients connect to the new server with their next
+request. The new server builds its first index there, because the index of a repository lies under
+the common Git directory. In the old server's own folder, `rift server stop` ends it too, before or
+during this restart.
 
 The repository process reads its server settings from the main worktree, as the
 [`[server]` configuration](/docs/developer/configuration#server) describes. It watches that
@@ -742,10 +764,18 @@ through [rusqlite](https://github.com/rusqlite/rusqlite) directly, as the histor
 An elected server opens the metrics database first, then the index database, so the index
 database's open lands as a record.
 
-A database that cannot open refuses startup with `index.database_failed`, which names the
-database, its path, and the source error, and leaves the file in place. A metrics database
-failure refuses before the index database opens; an index database failure closes the metrics
-writer before the refusal answers.
+When SQLite reports the metrics file as corrupt or not a database, the writer closes the
+failed connection and moves the file to `.rift/metrics.damaged`. Its `-wal` and `-shm` files
+move beside it, replacing the previous copy. The writer creates a new database and records
+one warning with the original path, the kept path in `saved_path`, and the source error.
+
+If the new database cannot open, the error names where the old file was moved.
+The metrics database holds only logs.
+
+Other metrics open failures refuse storage with `index.database_failed`, which names the
+database, its path, and the source error. A metrics database failure refuses before the
+index database opens; an index database failure closes the metrics writer before the
+refusal answers.
 
 <VersionBadge version="v0.0.47" />
 

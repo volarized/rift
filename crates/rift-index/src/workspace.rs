@@ -20113,11 +20113,12 @@ mod tests {
         }
     }
 
-    /// A two-file workspace, `src/lib.rs` and `notes.txt`, and the modification time
-    /// `src/lib.rs` holds.
+    /// A two-file workspace a server has claimed, `src/lib.rs` and `notes.txt`, and the
+    /// modification time `src/lib.rs` holds.
     fn two_file_workspace() -> (tempfile::TempDir, std::time::SystemTime) {
         let directory = tempfile::tempdir().expect("workspace");
         let root = directory.path();
+        fs::create_dir(root.join(".rift")).expect("state directory");
         fs::create_dir_all(root.join("src")).expect("fixture directory");
         fs::write(root.join("src/lib.rs"), "pub fn kept() {}\n").expect("source");
         fs::write(root.join("notes.txt"), "plain notes\n").expect("text");
@@ -20562,6 +20563,53 @@ mod tests {
         .expect_err("a removed root refuses capture");
         assert_eq!(error.slug(), errors::index::workspace_invalid_root::SLUG);
         assert!(!root.exists(), "capture must not recreate a removed root");
+    }
+
+    /// `git clean -fdx` deletes `.rift` under a running server. The captures after it reuse
+    /// their records as before, and leave the folder gone.
+    #[test]
+    fn test_captures_reuse_their_records_after_the_state_directory_is_deleted() {
+        let (directory, _) = two_file_workspace();
+        let root = directory.path();
+        if !crate::capture::supports_stat_reuse(root) {
+            eprintln!("skipped: filesystem does not verify stat identities");
+            return;
+        }
+        rift_history::fixture::init(root);
+        fs::create_dir(root.join(".git/.rift")).expect("shared state directory");
+        advance_capture_clock(root, &[root.join("src/lib.rs"), root.join("notes.txt")]);
+        let (_, last) = captured_after(root, &LastCapture::default());
+
+        fs::remove_dir_all(root.join(".rift")).expect("delete the state directory");
+        let (_, next) = captured_after(root, &last);
+        assert_eq!(next.read_paths(), 0, "unchanged files are not read again");
+        assert!(!root.join(".rift").exists());
+        assert_eq!(
+            fs::read_dir(root.join(".git/.rift"))
+                .expect("entries")
+                .count(),
+            0,
+            "a capture adds nothing to the shared state directory"
+        );
+    }
+
+    /// Git deletes the entries of a worktree it removes, then the folder. The folder a server
+    /// still captures at that moment gains no `.rift` again, so Git can delete it.
+    #[test]
+    fn test_a_capture_beside_a_removal_leaves_the_folder_empty() {
+        let (directory, _) = two_file_workspace();
+        let root = directory.path();
+        let state = root.join(rift_core::constants::RIFT_STATE_DIRECTORY);
+        let (_, last) = captured_after(root, &LastCapture::default());
+
+        fs::remove_dir_all(&state).expect("remove the state directory");
+        let (_, next) = captured_after(root, &last);
+        assert_eq!(next.read_paths(), 2, "no boundary proves an earlier read");
+        fs::remove_dir_all(root.join("src")).expect("remove the source folder");
+        fs::remove_file(root.join("notes.txt")).expect("remove the text file");
+        let (_, _) = captured_after(root, &next);
+
+        fs::remove_dir(root).expect("the folder is empty");
     }
 
     #[cfg(unix)]
@@ -21104,6 +21152,7 @@ mod tests {
         let parent = tempfile::tempdir().expect("workspace parent");
         let root = parent.path().join("workspace");
         fs::create_dir_all(root.join("src")).expect("source directory");
+        fs::create_dir(root.join(".rift")).expect("state directory");
         fs::write(root.join("src/lib.rs"), "pub fn kept() {}\n").expect("source file");
         fs::write(root.join("notes.txt"), "plain notes\n").expect("text file");
         let index = indexed(&root, &TextFileInclusion::default());
@@ -21113,6 +21162,7 @@ mod tests {
         fs::rename(&root, &displaced).expect("move captured root aside");
         fs::create_dir(&root).expect("replace root directory");
         fs::create_dir(root.join("src")).expect("replacement source directory");
+        fs::create_dir(root.join(".rift")).expect("replacement state directory");
         fs::write(root.join("src/lib.rs"), "pub fn kept() {}\n").expect("replacement source");
         fs::write(root.join("notes.txt"), "plain notes\n").expect("replacement notes");
 
@@ -22013,6 +22063,9 @@ mod tests {
     #[test]
     fn test_a_prepared_overlay_keeps_its_complete_capture_selection() {
         let (first, _parent, second) = main_and_linked_checkouts();
+        // A server creates its state directory before the first capture.
+        fs::create_dir_all(second.join(rift_core::constants::RIFT_STATE_DIRECTORY))
+            .expect("server state directory");
         let peer = Arc::new(indexed(first.path(), &TextFileInclusion::default()));
         // A page that sorts after the sources moves ahead of them when pages are read first.
         fs::write(second.join("z.md"), "# Guide\n").expect("page");

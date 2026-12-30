@@ -1473,3 +1473,178 @@ fn sqlite_error_type_names_busy_and_locked_by_result_code_and_every_other_failur
         "_OTHER"
     );
 }
+
+/// #2066: text and a truncated database are preserved, then a fresh store accepts logs.
+#[tokio::test]
+async fn damaged_metrics_are_set_aside_and_replaced() -> TestResult {
+    for truncated in [false, true] {
+        let directory = tempfile::tempdir()?;
+        let path = metrics_path(&directory);
+        if truncated {
+            let connection = rusqlite::Connection::open(&path)?;
+            connection.execute_batch(
+                "CREATE TABLE sample(payload BLOB); INSERT INTO sample VALUES (zeroblob(32768));",
+            )?;
+            drop(connection);
+            let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+            file.set_len(file.metadata()?.len() / 2)?;
+        } else {
+            std::fs::write(&path, b"this file holds no SQLite database")?;
+        }
+        let damaged = std::fs::read(&path)?;
+        let (_recorder, mut drain) = crate::ScopedRecorder::builder().capture("warn").install()?;
+        let store = LogStore::open(&path, None).await?;
+        assert_eq!(std::fs::read(super::appended(&path, ".damaged"))?, damaged);
+        store.append([record("after recovery")], KEEP_EVERY).await?;
+        let saved = reads(&store)?.recent(&LogQuery::newest(10))?;
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].record().message(), "after recovery");
+        let warnings: Vec<_> = drain
+            .queued_records()
+            .into_iter()
+            .filter(|record| {
+                record.message() == "damaged metrics database set aside and created again"
+            })
+            .collect();
+        assert_eq!(warnings.len(), 1);
+        let fields: serde_json::Value = serde_json::from_str(warnings[0].fields())?;
+        assert_eq!(fields["path"], path.to_string_lossy().as_ref());
+        let saved_path = super::appended(&path, ".damaged");
+        assert_eq!(fields["saved_path"], saved_path.to_string_lossy().as_ref());
+        assert!(
+            fields["source"]
+                .as_str()
+                .ok_or("source error")?
+                .contains("metrics database operation failed")
+        );
+        closed(&store).await?;
+    }
+    Ok(())
+}
+
+/// #2066: a refusal after the move names the kept file and retains the open failure.
+#[test]
+fn a_failed_metrics_replacement_names_the_kept_file() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = metrics_path(&directory);
+    let database: Arc<Path> = Arc::from(path.as_path());
+    let bytes = b"not a database";
+    std::fs::write(&path, bytes)?;
+    let mut opens = 0;
+    let opened = super::MetricsWriter::open_with_recovery_with(&database, |path| {
+        opens += 1;
+        if opens == 2 {
+            std::fs::create_dir(path)
+                .map_err(|source| super::store_failure("hold the database path", path, source))?;
+        }
+        super::MetricsWriter::open(path)
+    });
+    let refusal = opened.err().ok_or("a folder must refuse the second open")?;
+    assert_eq!(opens, 2);
+    assert_eq!(
+        refusal.slug(),
+        rift_error::errors::tracing::log_store_failed::SLUG
+    );
+    let saved_path = super::appended(&path, ".damaged");
+    assert_eq!(std::fs::read(&saved_path)?, bytes);
+    let message = refusal.to_string();
+    assert!(message.contains("old file was moved to"), "{message}");
+    assert!(
+        message.contains(saved_path.to_string_lossy().as_ref()),
+        "{message}"
+    );
+    let source = std::error::Error::source(&refusal)
+        .and_then(|source| source.downcast_ref::<rift_error::RiftError>())
+        .ok_or("the second open's error")?;
+    let sqlite = std::error::Error::source(source)
+        .and_then(|source| source.downcast_ref::<rusqlite::Error>())
+        .ok_or("SQLite's open error")?;
+    assert_eq!(
+        sqlite.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::CannotOpen)
+    );
+    Ok(())
+}
+
+#[test]
+fn only_sqlite_corruption_allows_metrics_replacement() {
+    for (code, damaged) in [
+        (rusqlite::ffi::SQLITE_CORRUPT, true),
+        (rusqlite::ffi::SQLITE_NOTADB, true),
+        (rusqlite::ffi::SQLITE_PERM, false),
+        (rusqlite::ffi::SQLITE_READONLY, false),
+        (rusqlite::ffi::SQLITE_CANTOPEN, false),
+        (rusqlite::ffi::SQLITE_FULL, false),
+        (rusqlite::ffi::SQLITE_IOERR, false),
+        (rusqlite::ffi::SQLITE_BUSY, false),
+    ] {
+        let source = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+        let error = super::store_failure("open", Path::new("metrics"), source);
+        assert_eq!(super::damaged_database(&error), damaged, "{code}");
+    }
+}
+
+#[test]
+fn a_damaged_metrics_copy_and_its_sidecars_replace_the_previous_copy() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = metrics_path(&directory);
+    for contents in [b"first".as_slice(), b"second".as_slice()] {
+        for suffix in ["", "-wal", "-shm"] {
+            std::fs::write(super::appended(&path, suffix), contents)?;
+        }
+        super::set_aside_database(&path)?;
+        for suffix in [".damaged", ".damaged-wal", ".damaged-shm"] {
+            assert_eq!(std::fs::read(super::appended(&path, suffix))?, contents);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_metrics_copy_that_cannot_be_replaced_refuses_the_open() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = metrics_path(&directory);
+    let bytes = b"not a database";
+    std::fs::write(&path, bytes)?;
+    std::fs::create_dir(super::appended(&path, ".damaged"))?;
+    let refusal = LogStore::open(&path, None)
+        .await
+        .expect_err("a folder cannot be replaced");
+    assert_eq!(
+        refusal.slug(),
+        rift_error::errors::tracing::log_store_failed::SLUG
+    );
+    assert!(
+        refusal
+            .to_string()
+            .contains(path.to_string_lossy().as_ref())
+    );
+    assert_eq!(std::fs::read(&path)?, bytes);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn damaged_metrics_do_not_bypass_file_permissions() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+    let directory = tempfile::tempdir()?;
+    let path = metrics_path(&directory);
+    let bytes = b"not a database";
+    std::fs::write(&path, bytes)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444))?;
+    let writable = std::fs::OpenOptions::new().write(true).open(&path).is_ok();
+    let opened = LogStore::open(&path, None).await;
+    if writable {
+        let store = opened?;
+        assert_eq!(std::fs::read(super::appended(&path, ".damaged"))?, bytes);
+        closed(&store).await?;
+    } else {
+        let refusal = opened.expect_err("write access is refused");
+        assert_eq!(
+            refusal.slug(),
+            rift_error::errors::tracing::log_store_failed::SLUG
+        );
+        assert_eq!(std::fs::read(&path)?, bytes);
+    }
+    Ok(())
+}

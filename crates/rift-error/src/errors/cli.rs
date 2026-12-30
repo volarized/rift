@@ -241,6 +241,14 @@ error_namespace! {
         },
     }
 
+    server_start_unpublished {
+        message = "no rift server can be reached: a rift process holds this project, but {waited} passed without a readable server.json, the file that says how to reach its server",
+        action = "run `rift server status` after a short delay; if it still says starting and no `rift index sync` is running, run `rift server stop`, then `rift server start`",
+        fields = {
+            waited: required(duration),
+        },
+    }
+
     server_stop_refused {
         message = "the server refused the stop request with status {status}",
         action = "retry `rift server stop`; if the refusal repeats, end the reported pid manually",

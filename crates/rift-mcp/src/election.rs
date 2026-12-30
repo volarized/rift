@@ -40,9 +40,8 @@ use crate::storage::WorkspaceStorage;
 
 /// The zero-byte election file's name under the `.rift` state directory.
 ///
-/// The protocol crate owns only `server.json`'s name; the election file is
-/// this module's implementation detail.
-const SERVER_ELECTION_FILE_NAME: &str = "server.lock";
+/// The claim that makes the file sets its modification time, and nothing writes to it later.
+pub const SERVER_ELECTION_FILE_NAME: &str = "server.lock";
 /// The election record's name under the `.rift` state directory: the holder's process id,
 /// written when the election is claimed, so a stop reaches a server that has published no
 /// document yet.
@@ -187,9 +186,12 @@ fn claim_with_lock(
                 election_file,
                 document_path: document_path_in(&state_directory),
                 state_directory,
-                published: std::sync::Mutex::new(false),
+                published: std::sync::Mutex::new(None),
                 workspace: None,
             };
+            // The folder can be made again between the open and the lock, and claimed there.
+            // The files in it are that claimer's then, so this claim must touch none of them.
+            guard.require_state_directory("lock election file")?;
             // The free election proves any leftover document stale. Scrub it
             // now, before serving starts, so a concurrent probe cannot pair
             // the previous holder's document with this holder's lock.
@@ -285,9 +287,9 @@ pub struct ElectionGuard {
     election_file: rift_tracing::Held<std::fs::File>,
     state_directory: PathBuf,
     document_path: PathBuf,
-    /// Whether the document stands: a later version of it never follows its retirement.
-    /// Held across each write of the document.
-    published: std::sync::Mutex<bool>,
+    /// The document as last written, and `None` before it is published and once it is
+    /// retired: nothing writes it again after that. Held across each write of the document.
+    published: std::sync::Mutex<Option<Vec<u8>>>,
     workspace: Option<(PathBuf, rift_protocol::identity::SymbolNamespace)>,
 }
 
@@ -348,42 +350,138 @@ impl ElectionGuard {
     /// The document is validated, staged in a temp file inside `.rift`, and
     /// renamed over `server.json`, so a concurrent [`probe`] reads either
     /// the previous complete document or this one - never a partial write.
-    /// Only the election holder can call this, which keeps `server.json`
-    /// single-writer by construction.
+    /// Only the election holder can call this, and only while `.rift` still
+    /// holds its election file, which keeps `server.json` single-writer.
     ///
     /// # Errors
     ///
     /// Returns a registered error when the document breaks the [`ServerLock`]
-    /// contract or staging or renaming fails.
+    /// contract, the state directory was replaced, or staging or renaming fails.
     pub fn publish(&self, lock: &ServerLock) -> Result<(), RiftError> {
         let mut published = self.published();
-        self.write_document(lock)?;
-        *published = true;
+        self.require_state_directory("publish lock document")?;
+        *published = Some(self.write_document(lock)?);
         Ok(())
     }
 
     /// Replaces the published document by `lock`, this process's later version of it. A
-    /// document already retired stays retired.
+    /// document already retired stays retired, and a state directory another server took
+    /// over keeps that server's document.
     ///
     /// # Errors
     ///
     /// Returns the errors of [`Self::publish`].
     fn publish_again(&self, lock: &ServerLock) -> Result<(), RiftError> {
-        let published = self.published();
-        if *published {
-            self.write_document(lock)?;
+        let mut published = self.published();
+        if published.is_some() && self.holds_state_directory() {
+            *published = Some(self.write_document(lock)?);
         }
         Ok(())
     }
 
-    fn published(&self) -> std::sync::MutexGuard<'_, bool> {
+    /// Writes the published document again when it is gone or no longer says what this
+    /// server published, and answers whether it did.
+    ///
+    /// Nothing is written once `stop` is cancelled or the document is retired, so it never
+    /// comes back for a server that leaves, nor in a state directory another server took
+    /// over.
+    ///
+    /// # Errors
+    ///
+    /// Returns a registered error when staging or renaming fails.
+    fn restore_document(&self, stop: &CancellationToken) -> Result<bool, RiftError> {
+        let published = self.published();
+        let Some(document) = published.as_deref() else {
+            return Ok(false);
+        };
+        if stop.is_cancelled()
+            || !self.holds_state_directory()
+            || read_document_in(&self.state_directory).is_ok_and(|found| found == document)
+        {
+            return Ok(false);
+        }
+        self.stage_and_rename(document)?;
+        Ok(true)
+    }
+
+    /// Whether `state_directory` still holds the election file this guard locked.
+    ///
+    /// A folder deleted and made again at the same path has another election file, or none,
+    /// and a server that claims it writes its own `server.json` and `server.pid` there. The
+    /// held handle keeps the locked file's identity from being given to another file.
+    fn holds_state_directory(&self) -> bool {
+        matches!(self.state_directory_replaced(), Ok(false))
+    }
+
+    /// Whether the election file this guard locked is gone from `state_directory`, or another
+    /// file is in its place.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failure to read either file, which says nothing about the folder.
+    fn state_directory_replaced(&self) -> io::Result<bool> {
+        let locked = same_file::Handle::from_file(self.election_file.try_clone()?)?;
+        let path = self.state_directory.join(SERVER_ELECTION_FILE_NAME);
+        match same_file::Handle::from_path(path) {
+            Ok(named) => Ok(named != locked),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Refuses `operation` once [`Self::holds_state_directory`] no longer holds.
+    fn require_state_directory(&self, operation: &'static str) -> Result<(), RiftError> {
+        if self.holds_state_directory() {
+            return Ok(());
+        }
+        errors::mcp::election_storage_failed()
+            .operation(operation)
+            .path(self.state_directory.join(SERVER_ELECTION_FILE_NAME))
+            .source(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the election file this process locked is gone from the state directory",
+            ))
+            .fail()
+    }
+
+    /// Whether the way a client of `root` takes to its server, [`probe`], leads to the server
+    /// that holds this election and answers to `token`.
+    ///
+    /// While the folder a client looks in still holds the locked election file, the way leads
+    /// here, whatever the document there says. Otherwise the probe decides, so a file system
+    /// that gives the election file another identity over time moves nothing. A probe that
+    /// could not read or reach something proves no other way, and counts as leading here.
+    fn found_by_clients(&self, root: &Path, token: &str) -> bool {
+        if serving_state_directory(root) == self.state_directory
+            && !matches!(self.state_directory_replaced(), Ok(true))
+        {
+            return true;
+        }
+        match probe(root) {
+            ServerPresence::Serving(lock) => lock.token == token,
+            ServerPresence::Stale(
+                StaleReason::DocumentUnreadable
+                | StaleReason::ElectionUnobservable
+                | StaleReason::PortUnreachable { .. },
+            ) => true,
+            ServerPresence::Stale(
+                StaleReason::DocumentMalformed
+                | StaleReason::DocumentInvalid(_)
+                | StaleReason::ElectionUnheld,
+            )
+            | ServerPresence::Starting
+            | ServerPresence::Absent => false,
+        }
+    }
+
+    fn published(&self) -> std::sync::MutexGuard<'_, Option<Vec<u8>>> {
         self.published
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Validates `lock` and writes it as the document.
-    fn write_document(&self, lock: &ServerLock) -> Result<(), RiftError> {
+    /// Validates `lock`, writes it as the document, and answers the bytes written.
+    fn write_document(&self, lock: &ServerLock) -> Result<Vec<u8>, RiftError> {
         if let Some((root, owner)) = &self.workspace {
             validate_workspace_lock(root, owner, lock)?;
         }
@@ -396,7 +494,8 @@ impl ElectionGuard {
                 .source(io::Error::other(error))
                 .error()
         })?;
-        self.stage_and_rename(&bytes)
+        self.stage_and_rename(&bytes)?;
+        Ok(bytes)
     }
 
     /// Writes `bytes` to a fresh temp file in `.rift` and renames it over
@@ -419,9 +518,15 @@ impl ElectionGuard {
     /// A document that cannot be emptied either is reported, not raised:
     /// once the election lock releases with this guard, [`probe`] classifies
     /// the leftover as stale and the next starter replaces it.
+    ///
+    /// The document in a state directory made again at the same path belongs to
+    /// the server that claimed it there, and stays.
     pub fn retire(&self) {
         let mut published = self.published();
-        *published = false;
+        *published = None;
+        if !self.holds_state_directory() {
+            return;
+        }
         match std::fs::remove_file(&self.document_path) {
             Ok(()) => return,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return,
@@ -463,8 +568,11 @@ impl ElectionGuard {
     }
 
     /// Removes the election record, best effort: a leftover record beside a free election
-    /// is never read.
+    /// is never read. As with [`Self::retire`], another server's record stays.
     fn retire_record(&self) {
+        if !self.holds_state_directory() {
+            return;
+        }
         let path = self.state_directory.join(ELECTION_RECORD_FILE_NAME);
         match std::fs::remove_file(&path) {
             Ok(()) => {}
@@ -995,6 +1103,12 @@ impl ElectionObservation {
         }
     }
 
+    /// The proxy writes the probe to the client's stderr. Keep the workspace path private.
+    pub(crate) fn for_proxy(mut self) -> Self {
+        self.document_path = PathBuf::from(SERVER_LOCK_FILE_NAME);
+        self
+    }
+
     /// Logs the reads that failed when they differ from the reads `reported`
     /// holds, so a poll of repeated probes logs each change once, not once
     /// per poll round. Reads that all succeeded log nothing.
@@ -1410,6 +1524,7 @@ pub async fn serve_repository_elected(
     checkout: BuildCheckout,
 ) -> Result<ElectedServer, RiftError> {
     let state_directory = serving.common_directory.join(RIFT_STATE_DIRECTORY);
+    let root = serving.authority_root.clone();
     let guard = Arc::new(claim_repository_election(&state_directory, &shutdown).await?);
     let serving_stop = shutdown.child_token();
     let server =
@@ -1423,6 +1538,7 @@ pub async fn serve_repository_elected(
     match guard.publish(&document) {
         Ok(()) => {
             follow_settings(&server, &guard, document);
+            follow_election(root, &server, &guard);
             Ok(ElectedServer { server, guard })
         }
         Err(error) => shut_down_unpublished(server, &serving_stop, error)
@@ -1572,11 +1688,15 @@ async fn elect_and_serve_with_owner(
         server.product_identity().clone(),
         server.server_configuration(),
     );
+    let local = matches!(owner, rift_protocol::identity::SymbolNamespace::Local);
     document.root = Some(canonical_root);
     document.namespace = Some(owner);
     match guard.publish(&document) {
         Ok(()) => {
             follow_settings(&server, &guard, document);
+            if local {
+                follow_election(root.to_path_buf(), &server, &guard);
+            }
             Ok(ElectedServer { server, guard })
         }
         Err(error) => shut_down_unpublished(server, &serving_stop, error)
@@ -1620,6 +1740,129 @@ fn follow_settings(server: &HttpServer, guard: &Arc<ElectionGuard>, mut document
                 },
             }
         }
+    }));
+}
+
+/// How often a server looks whether its clients still find it, see [`follow_election`].
+const ELECTION_LOOK_INTERVAL: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(2)
+};
+
+/// The looks of one server at whether its clients still find it, see [`follow_election`].
+struct ElectionLooks {
+    root: PathBuf,
+    guard: std::sync::Weak<ElectionGuard>,
+    token: String,
+    /// The server's stop. The document of a server that stops is not written again.
+    stop: CancellationToken,
+    /// Whether the look before this one found that clients go elsewhere.
+    moved_before: bool,
+    /// Whether the last attempt to write the document again failed, so that a disk without
+    /// space leaves one record and not one for each look.
+    write_failed: bool,
+}
+
+impl ElectionLooks {
+    /// Looks once, and answers whether the server restarts: this look and the one before it
+    /// found that clients go elsewhere. `None` once the election is released.
+    ///
+    /// Clients that still look here read `server.json`, so a look that finds them here puts
+    /// a missing one back.
+    fn look(&mut self) -> Option<bool> {
+        let guard = self.guard.upgrade()?;
+        let moved = self.root.is_dir() && !guard.found_by_clients(&self.root, &self.token);
+        if !moved {
+            self.restore_document(&guard);
+        }
+        Some(std::mem::replace(&mut self.moved_before, moved) && moved)
+    }
+
+    /// Writes the document of `guard` again when it is gone or changed, and records it.
+    fn restore_document(&mut self, guard: &ElectionGuard) {
+        let restored = guard.restore_document(&self.stop);
+        let failed_before = std::mem::replace(&mut self.write_failed, restored.is_err());
+        match restored {
+            Ok(false) => {}
+            Ok(true) => rift_tracing::info!(
+                component = "mcp",
+                operation = "server.document",
+                path = %guard.document_path.display(),
+                "the server lock document was gone or changed; the server wrote it again"
+            ),
+            Err(_) if failed_before => {}
+            Err(error) => rift_tracing::warn!(
+                component = "mcp",
+                operation = "server.document",
+                path = %guard.document_path.display(),
+                %error,
+                "the server lock document is gone or changed and could not be written again; \
+                 new clients cannot reach this server"
+            ),
+        }
+    }
+}
+
+/// Starts the task that restarts `server` once the clients of `root` look for their server in
+/// another election than the one `guard` holds.
+///
+/// Clients choose the election by the folder: `git init` moves it from `<root>/.rift` to the
+/// common Git directory, removing `.git` moves it back, and a state directory that was deleted
+/// or made again holds none, or another one. The old server would keep the databases below
+/// `<root>/.rift` that the next one needs. Its restart releases them and starts a server where
+/// the clients look; clients of the old one connect to that server at their next request.
+///
+/// Each look compares with the election chosen at the start, so a change while the server
+/// started counts too. Two looks in a row must agree, so a folder that is being replaced
+/// restarts nothing. Nothing starts in a `root` that is gone, so its server goes on until it
+/// is idle.
+///
+/// While clients still look here, each look also puts back a `server.json` that is gone: no
+/// client can find the server without it.
+fn follow_election(root: PathBuf, server: &HttpServer, guard: &Arc<ElectionGuard>) {
+    let (stop, restart) = (server.stop.clone(), server.restart());
+    let mut looks = ElectionLooks {
+        root: root.clone(),
+        guard: Arc::downgrade(guard),
+        token: server.token().to_owned(),
+        stop: stop.clone(),
+        moved_before: false,
+        write_failed: false,
+    };
+    drop(tokio::spawn(async move {
+        let mut interval = tokio::time::interval(ELECTION_LOOK_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                _ = interval.tick() => {}
+            }
+            let looked = tokio::task::spawn_blocking(move || {
+                let restarts = looks.look();
+                (looks, restarts)
+            })
+            .await;
+            let Ok((after, Some(restarts))) = looked else {
+                return;
+            };
+            looks = after;
+            if restarts {
+                break;
+            }
+        }
+        if stop.is_cancelled() {
+            return;
+        }
+        rift_tracing::info!(
+            component = "mcp",
+            operation = "server.restart",
+            root = %root.display(),
+            "the folder became or left a Git repository, or its state directory was replaced; \
+             the server restarts where clients look for it"
+        );
+        restart.request();
+        stop.cancel();
     }));
 }
 
@@ -2579,6 +2822,72 @@ mod tests {
         Ok(())
     }
 
+    /// A repository is deleted and made again at the same path while its server still runs.
+    /// The server that claims the new folder keeps its document and its record when the
+    /// earlier server writes its settings again and stops.
+    ///
+    /// Windows keeps the folder of an open election file in place, so it cannot be made again.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopping_server_leaves_the_files_of_the_server_that_replaced_its_folder() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("repository");
+        let state_directory = root.join(RIFT_STATE_DIRECTORY);
+        let earlier = claim(&root)?;
+        earlier.publish(&valid_document())?;
+
+        fs::remove_dir_all(&root)?;
+        let later = claim(&root)?;
+        let mut document = valid_document();
+        document.port += 1;
+        later.publish(&document)?;
+
+        earlier.publish_again(&valid_document())?;
+        assert!(earlier.publish(&valid_document()).is_err());
+        drop(earlier);
+
+        let published = super::published_document_in(&state_directory)
+            .map_err(|_| "the later server's document must still read")?;
+        assert_eq!(published.port, document.port);
+        assert!(
+            election_record(&state_directory).is_some(),
+            "a stop still finds the later server's process"
+        );
+        drop(later);
+        assert!(!state_directory.join(SERVER_LOCK_FILE_NAME).exists());
+        assert!(!state_directory.join(ELECTION_RECORD_FILE_NAME).exists());
+        Ok(())
+    }
+
+    /// The folder is made again and claimed after a claim opened its election file and before
+    /// it locks that file. The late claim is refused, and the holder's record stays.
+    ///
+    /// Windows keeps the folder of an open election file in place, so it cannot be made again.
+    #[cfg(unix)]
+    #[test]
+    fn a_claim_whose_folder_was_replaced_before_its_lock_is_refused() -> TestResult {
+        const HOLDER_RECORD: &str = "77\n";
+
+        let directory = tempfile::tempdir()?;
+        let state_directory = directory.path().join(RIFT_STATE_DIRECTORY);
+        let record = state_directory.join(ELECTION_RECORD_FILE_NAME);
+        let mut holder = None;
+        let refused = super::claim_with_lock(&state_directory, |election_file| {
+            fs::remove_dir_all(&state_directory).expect("the first folder is deleted");
+            holder = Some(claim(directory.path()).expect("the new folder is claimed"));
+            fs::write(&record, HOLDER_RECORD).expect("the holder's record");
+            election_file.try_lock()
+        })
+        .err()
+        .ok_or("a claim of a replaced folder is refused")?;
+
+        assert_eq!(refused.slug(), errors::mcp::election_storage_failed::SLUG);
+        assert_eq!(fs::read_to_string(&record)?, HOLDER_RECORD);
+        assert!(probe_state_directory(&state_directory).election_held());
+        drop(holder);
+        Ok(())
+    }
+
     /// A link planted in the record's place is replaced by the record, and the file it
     /// named keeps its bytes.
     #[cfg(unix)]
@@ -3059,6 +3368,7 @@ mod tests {
             search_index: None,
             logs: None,
             repository_workspaces: None,
+            restart: crate::ServerRestart::default(),
         };
         let failure = errors::mcp::election_already_serving().error();
         let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
@@ -3107,6 +3417,201 @@ mod tests {
                 "{name}"
             );
         }
+        Ok(())
+    }
+
+    /// The longest a server may take to stop. No measure of speed.
+    const STOP_MAX: std::time::Duration = std::time::Duration::from_secs(20);
+
+    /// Requires `elected` to go on serving through several looks at its election.
+    async fn keeps_serving(elected: &super::ElectedServer) {
+        let stop = &elected.server.stop;
+        let quiet = tokio::time::timeout(super::ELECTION_LOOK_INTERVAL * 6, stop.cancelled());
+        assert!(quiet.await.is_err(), "clients still find this server");
+    }
+
+    /// Requires `elected` to stop by itself for a restart.
+    async fn restarts(elected: super::ElectedServer) -> TestResult {
+        tokio::time::timeout(STOP_MAX, elected.server.stop.cancelled())
+            .await
+            .map_err(|_| "the server that clients no longer find goes on serving")?;
+        assert!(
+            elected.restart().requested(),
+            "a server starts where clients look"
+        );
+        let (guard, _deadline, stopped) = elected.stopped(STOP_MAX).await;
+        stopped?;
+        drop(guard);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_server_restarts_when_its_folder_becomes_a_repository() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(directory.path(), "")?;
+        let elected = serve_elected(directory.path(), CancellationToken::new()).await?;
+        keeps_serving(&elected).await;
+
+        rift_history::fixture::init(directory.path());
+        restarts(elected).await
+    }
+
+    /// `git init` runs after the server chose the folder's own election and before it serves.
+    #[tokio::test]
+    async fn a_server_restarts_when_its_folder_became_a_repository_while_it_started() -> TestResult
+    {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        crate::server::hermetic_workspace(root, "")?;
+        let guard = Arc::new(claim(root)?);
+        let storage = crate::WorkspaceStorage::open_elected(root, Arc::clone(&guard)).await?;
+        rift_history::fixture::init(root);
+
+        let elected = super::serve_elected_with_storage(
+            root,
+            guard,
+            CancellationToken::new(),
+            storage,
+            TokenCheck::Required,
+            crate::BuildCheckout::Unversioned,
+        )
+        .await?;
+        restarts(elected).await
+    }
+
+    /// A folder that is being replaced can lead clients elsewhere for one look. Only two such
+    /// looks in a row restart the server.
+    #[test]
+    fn one_look_that_leads_elsewhere_restarts_nothing() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let guard = Arc::new(claim(root)?);
+        let mut looks = super::ElectionLooks {
+            root: root.to_path_buf(),
+            guard: Arc::downgrade(&guard),
+            token: valid_document().token,
+            stop: CancellationToken::new(),
+            moved_before: false,
+            write_failed: false,
+        };
+        let (git, aside) = (root.join(".git"), root.join("aside"));
+
+        rift_history::fixture::init(root);
+        assert_eq!(looks.look(), Some(false), "the first look into Git");
+        fs::rename(&git, &aside)?;
+        assert_eq!(looks.look(), Some(false), "clients find the server again");
+        fs::rename(&aside, &git)?;
+        assert_eq!(looks.look(), Some(false), "the count starts again");
+        assert_eq!(looks.look(), Some(true), "two looks in a row agree");
+        Ok(())
+    }
+
+    /// The document of a serving server comes back with the bytes it published, whether it is
+    /// gone or holds something else. A server that stops writes none, and neither does one that
+    /// retired its document.
+    #[test]
+    fn a_look_writes_the_document_again_only_while_the_server_serves() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let guard = Arc::new(claim(root)?);
+        guard.publish(&valid_document())?;
+        let path = &guard.document_path;
+        let published = fs::read(path)?;
+        let mut looks = super::ElectionLooks {
+            root: root.to_path_buf(),
+            guard: Arc::downgrade(&guard),
+            token: valid_document().token,
+            stop: CancellationToken::new(),
+            moved_before: false,
+            write_failed: false,
+        };
+
+        fs::remove_file(path)?;
+        assert_eq!(looks.look(), Some(false));
+        assert_eq!(fs::read(path)?, published, "a missing document comes back");
+        fs::write(path, b"not json")?;
+        assert_eq!(looks.look(), Some(false));
+        assert_eq!(fs::read(path)?, published, "a changed document is replaced");
+
+        let serving = std::mem::replace(&mut looks.stop, CancellationToken::new());
+        looks.stop.cancel();
+        fs::remove_file(path)?;
+        assert_eq!(looks.look(), Some(false));
+        assert!(!path.exists(), "the server stops");
+
+        looks.stop = serving;
+        guard.retire();
+        assert_eq!(looks.look(), Some(false));
+        assert!(!path.exists(), "the document is retired");
+        Ok(())
+    }
+
+    /// A `.git` deleted in part is no repository to a client, whichever part is gone, although
+    /// the server's own files are still there.
+    #[tokio::test]
+    async fn a_repository_server_restarts_when_git_is_deleted_in_part() -> TestResult {
+        for part in ["HEAD", "objects"] {
+            repository_server_restarts_without(part).await?;
+        }
+        Ok(())
+    }
+
+    /// Serves a repository, moves `part` out of its `.git`, and requires a restart.
+    async fn repository_server_restarts_without(part: &str) -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        crate::server::hermetic_workspace(&root, "")?;
+        rift_history::fixture::init(&root);
+        let serving = crate::repository::repository_serving(&root).ok_or("a repository")?;
+        let elected = super::serve_repository_elected(
+            serving,
+            CancellationToken::new(),
+            rift_index::WorkspaceIndexLimits::default(),
+            TokenCheck::Required,
+            crate::BuildCheckout::Unversioned,
+        )
+        .await?;
+        keeps_serving(&elected).await;
+
+        fs::rename(root.join(".git").join(part), root.join("aside"))?;
+        restarts(elected).await
+    }
+
+    /// Windows keeps the folder of an open election file in place.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_restarts_when_its_state_directory_is_moved_away() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        crate::server::hermetic_workspace(root, "")?;
+        let elected = serve_elected(root, CancellationToken::new()).await?;
+
+        fs::rename(root.join(RIFT_STATE_DIRECTORY), root.join("aside"))?;
+        restarts(elected).await
+    }
+
+    /// Some file systems give a file another identity over time. The server stays while a
+    /// client that probes the election still reaches it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_that_clients_still_reach_outlives_another_file_identity() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        crate::server::hermetic_workspace(root, "")?;
+        let shutdown = CancellationToken::new();
+        let elected = serve_elected(root, shutdown.clone()).await?;
+
+        let state_directory = root.join(RIFT_STATE_DIRECTORY);
+        let other = state_directory.join("other.lock");
+        let held = fs::File::create(&other)?;
+        held.try_lock()?;
+        fs::rename(&other, state_directory.join(SERVER_ELECTION_FILE_NAME))?;
+        keeps_serving(&elected).await;
+
+        shutdown.cancel();
+        let (guard, _deadline, stopped) = elected.stopped(STOP_MAX).await;
+        stopped?;
+        drop(guard);
         Ok(())
     }
 

@@ -38,6 +38,8 @@ const METRICS_JOURNAL_SIZE_LIMIT_BYTES: i64 = 4 << 20;
 const WRITER_THREAD_NAME: &str = "rift-db-metrics";
 /// Commands the writer's queue holds while the thread runs one.
 const WRITER_QUEUE_COMMANDS: usize = 1;
+/// One replaced copy of a damaged database, beside the file the writer opens.
+const DAMAGED_DATABASE_SUFFIX: &str = ".damaged";
 /// The stages one close runs through, in order: the command waits in the writer's queue,
 /// then the thread reads the log's frames and closes the connection without a checkpoint.
 /// The thread stage carries the operation its failure names.
@@ -514,8 +516,12 @@ impl LogStore {
     /// Opens the metrics database at `path` on a writer thread of its own.
     ///
     /// The thread creates the file when it is absent, switches it to WAL, and prepares its
-    /// schema before it answers. `owner` stays with the thread from its entry until it
-    /// exits, so whatever it guards is released only after the last write.
+    /// schema before it answers. A corrupt file or one that is not a database is moved
+    /// to the same path with `.damaged` appended, replacing the previous copy, and a
+    /// new database is created. Its WAL and shared-memory files move beside that copy.
+    /// One warning names both paths and the source error. Other open failures refuse.
+    /// `owner` stays with the thread from its entry until it exits, so whatever it guards
+    /// is released only after the last write.
     ///
     /// # Errors
     ///
@@ -539,13 +545,23 @@ impl LogStore {
                 MetricsWriter::run(&thread_path, owner, receiver, ready, &thread_progress);
             })
             .map_err(|source| store_failure("start the writer thread", path, source))?;
-        answer.await.map_err(|_| {
+        let recovered = answer.await.map_err(|_| {
             store_failure(
                 "open",
                 path,
                 std::io::Error::other("the writer thread stopped before it answered"),
             )
         })??;
+        if let Some(error) = recovered {
+            crate::warn!(
+                component = "storage",
+                operation = "database.open",
+                path = %path.display(),
+                saved_path = %appended(path, DAMAGED_DATABASE_SUFFIX).display(),
+                source = %error,
+                "damaged metrics database set aside and created again"
+            );
+        }
         let queue = sender.downgrade();
         let sizes: PathBuf = database.to_path_buf();
         let pages: PathBuf = database.to_path_buf();
@@ -744,18 +760,18 @@ impl MetricsWriter {
         path: &Arc<Path>,
         owner: Option<Arc<dyn Send + Sync>>,
         mut receiver: mpsc::Receiver<Command>,
-        ready: oneshot::Sender<Result<(), RiftError>>,
+        ready: oneshot::Sender<Result<Option<RiftError>, RiftError>>,
         progress: &CloseProgress,
     ) {
-        let mut writer = match Self::open(path) {
-            Ok(writer) => writer,
+        let (mut writer, recovered) = match Self::open_with_recovery(path) {
+            Ok(opened) => opened,
             Err(error) => {
                 drop(owner);
                 let _ = ready.send(Err(error));
                 return;
             }
         };
-        if ready.send(Ok(())).is_err() {
+        if ready.send(Ok(recovered)).is_err() {
             return;
         }
         while let Some(command) = receiver.blocking_recv() {
@@ -780,6 +796,35 @@ impl MetricsWriter {
                     return;
                 }
             }
+        }
+    }
+
+    /// Replaces only a file SQLite identifies as corrupt or not a database. The failed
+    /// connection has closed before any file moves, and the owner stays on this thread.
+    fn open_with_recovery(path: &Arc<Path>) -> Result<(Self, Option<RiftError>), RiftError> {
+        Self::open_with_recovery_with(path, Self::open)
+    }
+
+    fn open_with_recovery_with(
+        path: &Arc<Path>,
+        mut open: impl FnMut(&Arc<Path>) -> Result<Self, RiftError>,
+    ) -> Result<(Self, Option<RiftError>), RiftError> {
+        match open(path) {
+            Ok(writer) => Ok((writer, None)),
+            Err(error) if damaged_database(&error) => {
+                set_aside_database(path)?;
+                open(path)
+                    .map(|writer| (writer, Some(error)))
+                    .map_err(|source| {
+                        let saved = appended(path, DAMAGED_DATABASE_SUFFIX);
+                        let operation = format!(
+                            "create a new database after the old file was moved to {}",
+                            saved.display()
+                        );
+                        store_failure(&operation, path, source)
+                    })
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -956,6 +1001,58 @@ impl Drop for TransactionEnd {
             .labeled([DB_NAMESPACE])
             .record(self.statements);
     }
+}
+
+/// Classification uses SQLite's result code, never its rendered error text.
+fn damaged_database(error: &RiftError) -> bool {
+    matches!(
+        error
+            .source()
+            .and_then(|source| source.downcast_ref::<rusqlite::Error>())
+            .and_then(rusqlite::Error::sqlite_error_code),
+        Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+    )
+}
+
+/// Appends a suffix to the whole filename, including any existing extension.
+fn appended(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Keeps the database and its sidecars under one fixed name. A sidecar absent from this
+/// database removes the previous copy's sidecar, so inspection never combines two stores.
+fn set_aside_database(path: &Path) -> Result<(), RiftError> {
+    let failed = |source| store_failure("set aside the damaged database", path, source);
+    if !std::fs::symlink_metadata(path).map_err(failed)?.is_file() {
+        return Err(failed(std::io::Error::other(
+            "the metrics database is not a regular file",
+        )));
+    }
+    // Replacing a damaged file must not bypass a refusal of write access to that file.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(failed)?;
+    let saved = appended(path, DAMAGED_DATABASE_SUFFIX);
+    std::fs::rename(path, &saved).map_err(failed)?;
+    for suffix in ["-wal", "-shm"] {
+        let source = appended(path, suffix);
+        let target = appended(&saved, suffix);
+        match std::fs::rename(&source, &target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::remove_file(&target) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(failed(error)),
+                }
+            }
+            Err(error) => return Err(failed(error)),
+        }
+    }
+    Ok(())
 }
 
 /// Creates the record table and indexes, discarding a table whose definition differs.
