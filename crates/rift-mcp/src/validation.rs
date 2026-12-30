@@ -5338,6 +5338,8 @@ struct LexicalQueue {
     backlog: SyncMutex<LexicalBacklog>,
     /// Written once before assembly hands the lane a publication.
     counts_target: OnceLock<IndexCountsTarget>,
+    /// Requests that can start as soon as the first write lands.
+    activity: OnceLock<Arc<crate::http::IdleTracker>>,
     /// Wakes the task when a write lands.
     handed: Notify,
     /// Wakes every waiter when a commit lands: a write ended, success or failure, or a
@@ -5387,6 +5389,24 @@ pub(crate) struct LexicalLane {
 }
 
 impl LexicalLane {
+    pub(crate) fn track_reads(&self, activity: Arc<crate::http::IdleTracker>) {
+        self.queue
+            .activity
+            .set(activity)
+            .expect("one workspace per lane");
+    }
+
+    /// Give requests woken by the commit a turn before either background
+    /// task takes the writer. Count the whole request, including the gaps
+    /// between its workers. Continuous traffic cannot postpone work forever.
+    async fn first_reads(&self) {
+        if let Some(activity) = self.queue.activity.get() {
+            let calm = crate::collection_gate::CALM_TIME;
+            tokio::time::sleep(calm).await;
+            activity.settled(READS_WAIT_MAX.saturating_sub(calm)).await;
+        }
+    }
+
     /// Spawns the lane's task over `index` and returns the handle a publication hands its
     /// write to. `analyzer_revision` names the build deriving the rows.
     ///
@@ -6828,6 +6848,7 @@ impl FirstIndex {
                     .lexical
                     .write_finished(&revision, "start history")
                     .await;
+                self.lexical.first_reads().await;
                 return;
             }
             if state.failure.is_some() {
@@ -6853,7 +6874,10 @@ fn flush_initial_syntax(context: &IndexSupervisorContext, current: &PublishedWor
         tokio::select! {
             () = stop.cancelled() => {}
             // Even a missed write frees the writer for the syntax cache.
-            _ = lane.write_finished(&revision, "save syntax") => cache.schedule_repository_flush(),
+            () = async {
+                let _ = lane.write_finished(&revision, "save syntax").await;
+                lane.first_reads().await;
+            } => cache.schedule_repository_flush(),
         }
     });
 }

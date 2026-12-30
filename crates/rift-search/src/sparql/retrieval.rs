@@ -51,6 +51,8 @@ pub struct RetrievalSelection {
     pub(super) graph: NamedNode,
     /// Predicates read inside this service. A variable or an unrestricted path needs every fact.
     pub(super) predicates: Option<BTreeSet<NamedNode>>,
+    /// Every subject is a hit or the symbol reached directly from one.
+    pub(super) direct: bool,
     /// Producer parameters selected by the service's constant input triples.
     pub request: SearchParams,
     /// What this service reads; absent, the search argument supplies it.
@@ -141,6 +143,7 @@ pub(super) fn rewrite(
         .then(|| prepare_flow_request(&mut request))
         .transpose()?;
     let graph = NamedNode::new_unchecked(format!("{SEARCH_GRAPH_PREFIX}{index}"));
+    let direct = !flows && direct_subjects(inner);
     let inner = std::mem::replace(
         inner,
         Box::new(QueryExpression::Bgp {
@@ -154,6 +157,7 @@ pub(super) fn rewrite(
     Ok(RetrievalSelection {
         graph,
         predicates: Some(BTreeSet::new()),
+        direct,
         request,
         context,
         context_lacks_worktree,
@@ -162,6 +166,75 @@ pub(super) fn rewrite(
         scope_choice,
         project_files_only: false,
     })
+}
+
+/// A required hit type anchors its subject. OPTIONAL can read that hit or
+/// its symbol, but a binding introduced by one OPTIONAL need not exist in
+/// the next. Keep nested facts whenever a subject can range over them.
+fn direct_subjects(inner: &QueryExpression) -> bool {
+    let mut pending = vec![(inner, BTreeSet::new(), BTreeSet::new())];
+    while let Some((mut pattern, mut hits, mut symbols)) = pending.pop() {
+        let mut optional = Vec::new();
+        while let QueryExpression::LeftJoin {
+            left,
+            right,
+            expression: None,
+        } = pattern
+        {
+            optional.push(right.as_ref());
+            pattern = left;
+        }
+        let QueryExpression::Bgp { patterns } = pattern else {
+            return false;
+        };
+        let mut subjects = BTreeSet::new();
+        let mut bound = BTreeSet::new();
+        for triple in patterns {
+            let NamedNodePattern::NamedNode(predicate) = &triple.predicate else {
+                return false;
+            };
+            let TermPattern::Variable(subject) = &triple.subject else {
+                return false;
+            };
+            subjects.insert(subject);
+            bound.insert(subject);
+            if let TermPattern::Variable(object) = &triple.object {
+                bound.insert(object);
+            }
+            if *predicate == rdf::TYPE
+                && matches!(&triple.object, TermPattern::NamedNode(class)
+                    if class.as_str().strip_prefix(VOCABULARY_NAMESPACE) == Some("SearchHit"))
+            {
+                hits.insert(subject);
+            }
+        }
+        for triple in patterns {
+            if let (
+                TermPattern::Variable(subject),
+                NamedNodePattern::NamedNode(predicate),
+                TermPattern::Variable(symbol),
+            ) = (&triple.subject, &triple.predicate, &triple.object)
+                && hits.contains(subject)
+                && predicate.as_str().strip_prefix(VOCABULARY_NAMESPACE) == Some("symbol")
+            {
+                symbols.insert(symbol);
+            }
+        }
+        if !subjects
+            .difference(&hits)
+            .all(|subject| symbols.contains(subject))
+        {
+            return false;
+        }
+        // A nested OPTIONAL joins its own left side before it meets
+        // the outer one. Pass only subjects that left side binds.
+        hits.retain(|subject| bound.contains(subject));
+        symbols.retain(|subject| bound.contains(subject));
+        for right in optional {
+            pending.push((right, hits.clone(), symbols.clone()));
+        }
+    }
+    true
 }
 
 fn prepare_flow_request(request: &mut SearchParams) -> Result<usize, RiftError> {

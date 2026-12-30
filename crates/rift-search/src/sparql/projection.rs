@@ -33,10 +33,24 @@ impl super::GraphDataset {
         let subject = oxrdf::BlankNode::new(value.to_owned()).map_err(|_| projection_failure())?;
         let property = super::VocabularyProperty::Provider.iri();
         let mut providers = std::collections::BTreeSet::new();
-        for quad in self.triples().quads_for_subject(&subject) {
-            if quad.predicate != property {
-                continue;
-            }
+        let graphs = self.graphs(self.triples());
+        let subject = oxrdf::Term::from(subject);
+        let property = oxrdf::Term::from(property);
+        for quad in spareval::QueryableDataset::internal_quads_for_pattern(
+            &graphs,
+            Some(&subject),
+            Some(&property),
+            None,
+            None,
+        )
+        .chain(spareval::QueryableDataset::internal_quads_for_pattern(
+            &graphs,
+            Some(&subject),
+            Some(&property),
+            None,
+            Some(None),
+        )) {
+            let Ok(quad) = quad;
             if let oxrdf::Term::Literal(value) = quad.object {
                 providers.extend(
                     [

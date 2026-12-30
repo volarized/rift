@@ -1164,7 +1164,12 @@ fn project_retrievals(
             let flows = flows.finish(warnings);
             dataset.insert_flows(selection, &flows)?;
         } else {
-            dataset.insert_retrieval(selection, &entry.result)?;
+            rift_tracing::traced!(
+                component = "search",
+                operation = "search.retrieval.project",
+                ranked_rows = entry.result.results.len(),
+                { dataset.insert_retrieval(selection, &entry.result) }
+            )?;
         }
         // From here on the facts stand for the hits, and only the view of the result is read.
         entry.result.results = Vec::new();
@@ -1443,14 +1448,17 @@ impl AcquiredGraph {
             all_acquired.push(acquired);
             all_retrieved.extend(retrieved);
         }
-        let answer = match evaluate_acquired_query(
-            &dataset.build_cancellable(cancellation)?,
-            &query,
-            cancellation,
+        let dataset = dataset.build_cancellable(cancellation)?;
+        let answer = match rift_tracing::traced!(
+            component = "search",
+            operation = "search.graph.evaluate",
+            triples = dataset.triple_count(),
+            { evaluate_acquired_query(&dataset, &query, cancellation) }
         )? {
             Ok(answer) => answer,
             Err(reason) => return Ok(query_unavailable(reason).into()),
         };
+        drop(dataset);
         let no_rows =
             matches!(&answer, QueryAnswer::Bindings { bindings, .. } if bindings.is_empty());
         if no_rows && all_acquired.iter().any(AcquiredAdjacency::left_out_steps) {

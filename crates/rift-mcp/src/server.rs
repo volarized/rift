@@ -2513,6 +2513,7 @@ impl RiftMcp {
                     cancellation,
                     analyzer_revision,
                 );
+                lane.track_reads(Arc::clone(&activity));
                 lane.record_counts_in(state_directory, storage.election());
                 lane
             },
@@ -11034,12 +11035,22 @@ done
         tokio::time::sleep(Duration::from_secs(3)).await;
         let analysis = held.reached.as_ref().ok_or("the analysis gate")?.try_recv();
         let before = saved()?;
+        let activity = server.request_activity();
+        let reading = activity.begin();
         double.release_one();
         assert_eq!(
             (analysis, before),
             (Err(std::sync::mpsc::TryRecvError::Empty), 0)
         );
         server.lexical_committed().await?;
+        // A request woken by that commit can outlast the fill's ordinary idle wait.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let analysis = held.reached.as_ref().ok_or("the analysis gate")?.try_recv();
+        assert_eq!(
+            (analysis, saved()?),
+            (Err(std::sync::mpsc::TryRecvError::Empty), 0)
+        );
+        drop(reading);
         held.reached().await?;
         held.release();
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -14936,8 +14947,7 @@ done
         let (server, double) = server_over_gated_store(directory.path(), "").await?;
         assert!(server.index_status().await.indexing);
         double.release_one();
-        let map = server.read_map("rift://map", OutputPolicy::All).await?;
-        assert!(!map.contents.is_empty());
+        server.search_index_ready().await?;
         assert!(!server.index_status().await.indexing);
         Ok(())
     }

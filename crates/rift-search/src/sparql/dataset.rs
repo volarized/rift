@@ -20,6 +20,7 @@ mod flows;
 mod occurrences;
 mod reified_edges;
 mod retrieval;
+mod services;
 
 pub use flows::QueryFlows;
 pub use occurrences::{occurrence_candidates, occurrence_edge};
@@ -293,6 +294,7 @@ pub enum GraphFact<'a> {
 #[derive(Debug)]
 pub struct GraphDataset {
     dataset: Dataset,
+    services: std::collections::HashMap<Term, services::Facts>,
     limits: GraphLimits,
     choices: ChoiceGraphs,
 }
@@ -302,6 +304,7 @@ impl GraphDataset {
     pub fn builder(limits: GraphLimits) -> GraphDatasetBuilder {
         GraphDatasetBuilder {
             dataset: Dataset::new(),
+            services: std::collections::HashMap::new(),
             limits,
             edge_reifiers: std::collections::BTreeMap::new(),
             choices: ChoiceGraphs::new(),
@@ -314,6 +317,18 @@ impl GraphDataset {
     #[must_use]
     pub fn triple_count(&self) -> usize {
         self.dataset.len()
+            + self
+                .services
+                .values()
+                .map(services::Facts::len)
+                .sum::<usize>()
+    }
+
+    pub(super) fn graphs<'a>(&'a self, dataset: &'a Dataset) -> services::Graphs<'a> {
+        services::Graphs {
+            dataset,
+            services: &self.services,
+        }
     }
 
     /// The bounds this dataset is evaluated within.
@@ -344,6 +359,7 @@ impl GraphDataset {
             .collect();
         Self {
             dataset,
+            services: std::collections::HashMap::new(),
             limits,
             choices: ChoiceGraphs::new(),
         }
@@ -355,6 +371,7 @@ impl GraphDataset {
 #[must_use]
 pub struct GraphDatasetBuilder {
     dataset: Dataset,
+    services: std::collections::HashMap<Term, services::Facts>,
     limits: GraphLimits,
     edge_reifiers: std::collections::BTreeMap<reified_edges::EdgeEvidence, usize>,
     choices: ChoiceGraphs,
@@ -365,6 +382,16 @@ pub struct GraphDatasetBuilder {
 }
 
 impl GraphDatasetBuilder {
+    #[cfg(test)]
+    fn triple_count(&self) -> usize {
+        self.dataset.len()
+            + self
+                .services
+                .values()
+                .map(services::Facts::len)
+                .sum::<usize>()
+    }
+
     /// Refuses every fact with `query_cancelled` once `cancellation` was cancelled, so that
     /// writing many of them ends soon after the request that asked for them.
     pub fn cancelled_by(self, cancellation: &QueryCancellation) -> Self {
@@ -703,6 +730,7 @@ impl GraphDatasetBuilder {
     fn settled(self) -> GraphDataset {
         GraphDataset {
             dataset: self.dataset,
+            services: self.services,
             limits: self.limits,
             choices: self.choices,
         }

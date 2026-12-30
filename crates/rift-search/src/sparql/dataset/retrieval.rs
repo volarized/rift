@@ -35,7 +35,7 @@ impl GraphDatasetBuilder {
                 object.remove(field);
             }
             triples.push(class);
-            project_fields(id.clone().into(), fields, &mut triples)?;
+            project_fields(id.clone().into(), fields, None, &mut triples)?;
         }
         for provider in &edge.providers {
             triples.push(Triple::new(
@@ -63,6 +63,11 @@ impl GraphDatasetBuilder {
             .saturating_sub(1)
             .checked_mul(selection.request.max_results.unwrap_or(0))
             .ok_or_else(projection_failure)?;
+        let direct = selection.predicates.as_ref().filter(|_| selection.direct);
+        let graph = self
+            .services
+            .entry(selection.graph.clone().into())
+            .or_default();
         for (index, hit) in result.results.iter().enumerate() {
             let index = offset
                 .checked_add(u64::try_from(index).map_err(|_| projection_failure())?)
@@ -72,8 +77,11 @@ impl GraphDatasetBuilder {
                 Triple::new(id.clone(), rdf::TYPE, vocabulary("SearchHit")),
                 Triple::new(id.clone(), vocabulary("index"), Literal::from(index)),
             ];
-            let fields = serde_json::to_value(hit).map_err(|_| projection_failure())?;
-            project_fields(id.clone().into(), fields, &mut triples)?;
+            let mut fields = serde_json::to_value(hit).map_err(|_| projection_failure())?;
+            // A direct read needs the symbol once, under its shared identity.
+            let symbol_fields =
+                direct.and_then(|_| fields.get_mut("hit")?.get_mut("symbol").map(Value::take));
+            project_fields(id.clone().into(), fields, direct, &mut triples)?;
             if let Some(view) = &result.view {
                 let view_syntax_element = child(&id.clone().into(), "view", 0);
                 triples.push(Triple::new(
@@ -110,7 +118,9 @@ impl GraphDatasetBuilder {
                         (Some(identity), Some(registry)) => {
                             structural_blank_node(&[identity.as_str(), registry.as_str()]).into()
                         }
-                        (Some(identity), None) => named(identity.as_str())?.into(),
+                        (Some(identity), None) => {
+                            super::identity_iri(identity.as_str(), super::SYMBOL_PREFIX)?.into()
+                        }
                         (None, _) => structural_blank_node(&[id.as_str(), "symbol"]).into(),
                     };
                     triples.push(Triple::new(id, vocabulary("symbol"), symbol_fqdn.clone()));
@@ -119,15 +129,18 @@ impl GraphDatasetBuilder {
                         rdf::TYPE,
                         vocabulary("Symbol"),
                     ));
-                    let fields = serde_json::to_value(symbol).map_err(|_| projection_failure())?;
-                    project_fields(symbol_fqdn, fields, &mut triples)?;
+                    let fields = match symbol_fields {
+                        Some(fields) => fields,
+                        None => serde_json::to_value(symbol).map_err(|_| projection_failure())?,
+                    };
+                    project_fields(symbol_fqdn, fields, direct, &mut triples)?;
                 }
                 SearchHitTarget::Commit { commit } => {
                     let commit_id =
                         named(&format!("{}{}", super::COMMIT_PREFIX, commit.revision.0))?;
                     triples.push(Triple::new(id, vocabulary("commit"), commit_id.clone()));
                     let fields = serde_json::to_value(commit).map_err(|_| projection_failure())?;
-                    project_fields(commit_id.into(), fields, &mut triples)?;
+                    project_fields(commit_id.into(), fields, direct, &mut triples)?;
                 }
                 _ => {}
             }
@@ -136,7 +149,12 @@ impl GraphDatasetBuilder {
             if let Some(predicates) = &selection.predicates {
                 triples.retain(|triple| predicates.contains(&triple.predicate));
             }
-            self.insert_fact(triples, (&selection.graph).into())?;
+            if self.cancellation.is_cancelled() {
+                return errors::search::query_cancelled().fail();
+            }
+            for triple in triples {
+                graph.insert(triple);
+            }
         }
         Ok(())
     }
@@ -145,6 +163,7 @@ impl GraphDatasetBuilder {
 fn project_fields(
     subject: NamedOrBlankNode,
     fields: Value,
+    direct: Option<&std::collections::BTreeSet<NamedNode>>,
     triples: &mut Vec<Triple>,
 ) -> Result<(), RiftError> {
     let mut pending = vec![(subject, fields)];
@@ -153,6 +172,9 @@ fn project_fields(
             continue;
         };
         for (key, value) in fields {
+            if direct.is_some_and(|read| !read.contains(&vocabulary(&key))) {
+                continue;
+            }
             match value {
                 Value::Array(values) => {
                     for (index, value) in values.into_iter().enumerate() {
@@ -195,6 +217,9 @@ fn project_fields(
                     )?;
                 }
             }
+        }
+        if direct.is_some() {
+            break;
         }
     }
     Ok(())
@@ -318,9 +343,9 @@ mod tests {
         let mut builder = GraphDataset::builder(limits);
         builder.insert_retrieval(ranks, &result)?;
         // The input becomes a SearchHit type constraint alongside the index.
-        assert_eq!(builder.dataset.len(), 2);
+        assert_eq!(builder.triple_count(), 2);
         builder.insert_retrieval(all, &result)?;
-        assert!(builder.dataset.len() > 4);
+        assert!(builder.triple_count() > 4);
         Ok(())
     }
 
@@ -401,7 +426,7 @@ mod tests {
         let cancellation = QueryCancellation::new();
         let mut builder = GraphDataset::builder(limits).cancelled_by(&cancellation);
         builder.insert_retrieval(selection, &result)?;
-        let written = builder.dataset.len();
+        let written = builder.triple_count();
         assert!(written > 0);
 
         cancellation.cancel();
@@ -418,7 +443,7 @@ mod tests {
             let error = refused.expect_err("nobody waits for the query");
             assert_eq!(error.slug(), errors::search::query_cancelled::SLUG);
         }
-        assert_eq!(builder.dataset.len(), written);
+        assert_eq!(builder.triple_count(), written);
         Ok(())
     }
 
@@ -452,6 +477,117 @@ mod tests {
             .map(|label| &label[..WIDTH])
             .collect::<BTreeSet<_>>();
         assert_eq!(cut.len(), labels.len(), "{labels:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn service_patterns_match_the_same_set_as_the_rdf_dataset() {
+        use oxrdf::{Dataset, NamedNode, Term, Triple};
+        use spareval::QueryableDataset;
+
+        let mut builder = GraphDataset::builder(GraphLimits::default());
+        let graph = NamedNode::new_unchecked("urn:example:graph");
+        let facts = builder.services.entry(graph.clone().into()).or_default();
+        let mut reference = Dataset::new();
+        let a = NamedNode::new_unchecked("urn:example:a");
+        let b = NamedNode::new_unchecked("urn:example:b");
+        for (s, p, o) in [(&a, &a, &b), (&b, &a, &a), (&a, &a, &a), (&a, &a, &b)] {
+            let triple = Triple::new(s.clone(), p.clone(), o.clone());
+            reference.insert(triple.clone().in_graph(graph.clone()));
+            facts.insert(triple);
+        }
+        let dataset = builder.build();
+        assert_eq!(dataset.triple_count(), reference.len());
+        let actual = dataset.graphs(dataset.triples());
+        let graph = Term::from(graph);
+        let a = Term::from(a);
+        let b = Term::from(b);
+        let terms = [None, Some(&a), Some(&b), Some(&graph)];
+        for name in [None, Some(None), Some(Some(&graph)), Some(Some(&a))] {
+            for s in terms {
+                for p in terms {
+                    for o in terms {
+                        let rows = |quad: spareval::InternalQuad<Term>| {
+                            (quad.subject, quad.predicate, quad.object, quad.graph_name)
+                        };
+                        let expected = (&reference)
+                            .internal_quads_for_pattern(s, p, o, name)
+                            .flatten()
+                            .map(rows)
+                            .collect::<std::collections::HashSet<_>>();
+                        let found = actual
+                            .internal_quads_for_pattern(s, p, o, name)
+                            .flatten()
+                            .map(rows)
+                            .collect::<Vec<_>>();
+                        assert_eq!(found.len(), expected.len());
+                        assert_eq!(
+                            found.into_iter().collect::<std::collections::HashSet<_>>(),
+                            expected
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ranked_hits_project_the_subjects_each_optional_can_read()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let limits = GraphLimits::default();
+        let query = GraphQuery::parse(
+            "SELECT ?name ?path { SERVICE :search { ?hit :query 'start'; :max_results 1; :index ?index .
+             OPTIONAL { ?hit :symbol ?s . OPTIONAL { ?s :name ?name } }
+             OPTIONAL { ?hit :path ?path } } } ORDER BY ?index",
+            &limits,
+        )?;
+        let symbol = json!({"target":"symbol","symbol":{
+            "fqdn":"rift://symbol/python/main#start","name":"start",
+            "kind":"function","language":"python"
+        }});
+        let result: SearchResult = serde_json::from_value(json!({
+            "results":[{"hit":symbol,"path":"a.py"},{"hit":symbol,"path":"b.py"},
+                       {"hit":{"target":"file","size":1},"path":"c.py"}],
+            "pagination":{"page":1,"pages":1,"max_results":3,"total":3}
+        }))?;
+        let mut builder = GraphDataset::builder(limits);
+        builder.insert_retrieval(&query.retrieval_requests()[0], &result)?;
+        let graph = builder.build();
+        // Type, rank and path per hit, two links and the shared symbol's type and name.
+        assert_eq!(graph.triple_count(), 13);
+        let QueryAnswer::Bindings { bindings, .. } = QueryAnswer::from(
+            graph
+                .evaluate(&query, &QueryCancellation::new())?
+                .expect("ranked hits"),
+        ) else {
+            return Err("name and path bindings".into());
+        };
+        let rows = serde_json::to_value(bindings)?;
+        assert_eq!(rows.as_array().ok_or("three hits")?.len(), 3);
+        assert_eq!(rows[0]["name"]["value"], "start");
+        assert_eq!(rows[1]["path"]["value"], "b.py");
+        assert_eq!(rows[2]["path"]["value"], "c.py");
+        assert!(rows[2].get("name").is_none());
+
+        // The second OPTIONAL is independent when the first one misses.
+        // Its name can belong to a nested node as well as a shared symbol.
+        let query = GraphQuery::parse(
+            "SELECT ?s { SERVICE :search { ?hit :query 'start' .
+             OPTIONAL { ?hit :symbol ?s } OPTIONAL { ?s :name ?name } } }",
+            &limits,
+        )?;
+        let mut builder = GraphDataset::builder(limits);
+        builder.insert_retrieval(&query.retrieval_requests()[0], &result)?;
+        let QueryAnswer::Bindings { bindings, .. } = QueryAnswer::from(
+            builder
+                .build()
+                .evaluate(&query, &QueryCancellation::new())?
+                .expect("nested names"),
+        ) else {
+            return Err("symbol bindings".into());
+        };
+        // Two hits share a symbol. The file can join all three names.
+        assert_eq!(bindings.len(), 5);
         Ok(())
     }
 

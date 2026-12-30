@@ -596,9 +596,8 @@ async fn a_late_read_of_edges_names_what_it_was_doing()
     crate::server::hermetic_workspace(&root, "[global]\nenabled=false\n")?;
     std::fs::write(root.join("main.mjs"), "export function caller() {}\n")?;
     let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
-    // The map waits for the text index, whose progress is the reason until it is written.
-    let output = crate::output::OutputPolicy::All;
-    server.read_map("rift://map", output).await?;
+    // The progress of the text index is the reason until it is written.
+    server.search_index_ready().await?;
     assert!(!server.index_status().await.indexing);
 
     let spent = RequestDeadline::starting(std::time::Duration::ZERO);
