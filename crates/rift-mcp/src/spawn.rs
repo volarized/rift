@@ -25,7 +25,7 @@ use rift_error::{RiftError, errors};
 const STARTUP_STDERR_CAPTURE_BYTES: usize = 8 << 10;
 
 /// The file under `.rift`, beside `server.json`, that holds the standard
-/// error of the server `rift server start` spawns. Each start truncates it.
+/// error of the server `rift server start` spawns. Each start replaces it.
 pub const SERVER_STDERR_FILE_NAME: &str = "server.stderr";
 /// Pause between presence probes while waiting on a workspace's server.
 pub const PRESENCE_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -89,7 +89,7 @@ fn detached_command_with_owner(
 /// The child runs this same binary with `root` as its working directory and
 /// inherits this process's environment - it serves the workspace the caller
 /// addressed - with stdin and stdout null, stderr on the file this start
-/// truncates, and its own process group, so it survives the caller's exit
+/// creates, and its own process group, so it survives the caller's exit
 /// and its terminal. The returned handle is this process's view of its own
 /// child: the caller polls the published lock document for the server, and
 /// asks the handle whether the child is still running when that document
@@ -153,7 +153,7 @@ pub fn spawn_detached_server_with_owner(
     let command = detached_command_with_owner(root, owner)?;
     let state = crate::storage::workspace_state_directory(root, owner)?;
     let path = state.join(SERVER_STDERR_FILE_NAME);
-    let destination = std::fs::create_dir_all(&state).and_then(|()| File::create(&path));
+    let destination = stderr_file_in(&state);
     let destination = stderr_destination_result(destination, &path);
     spawn_with_stderr_output(command, destination, path).map_err(|source| {
         errors::cli::server_spawn_failed()
@@ -211,7 +211,7 @@ pub fn stderr_file_path(root: &Path) -> PathBuf {
 }
 
 /// Where a detached server's standard error goes: the workspace's stderr
-/// file, truncated for this start, or nowhere when it cannot be created.
+/// file, created for this start, or nowhere when it cannot be created.
 fn stderr_destination(root: &Path) -> Option<File> {
     stderr_destination_result(stderr_file(root), &stderr_file_path(root))
 }
@@ -232,10 +232,20 @@ fn stderr_destination_result(result: io::Result<File>, path: &Path) -> Option<Fi
     }
 }
 
-/// Creates or truncates the stderr file, creating `.rift` when absent.
 fn stderr_file(root: &Path) -> io::Result<File> {
-    std::fs::create_dir_all(root.join(RIFT_STATE_DIRECTORY))?;
-    File::create(stderr_file_path(root))
+    stderr_file_in(&root.join(RIFT_STATE_DIRECTORY))
+}
+
+/// The previous server can still write after releasing the election. Replace the file
+/// so its last write at the old offset cannot push the new server's error out of the tail.
+fn stderr_file_in(state: &Path) -> io::Result<File> {
+    std::fs::create_dir_all(state)?;
+    let (file, staged) = tempfile::NamedTempFile::new_in(state)?.keep()?;
+    // As in the election, use rename so Windows can replace an open file.
+    std::fs::rename(&staged, state.join(SERVER_STDERR_FILE_NAME)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&staged);
+    })?;
+    Ok(file)
 }
 
 /// One detached server this process spawned.
@@ -243,7 +253,7 @@ fn stderr_file(root: &Path) -> io::Result<File> {
 #[must_use = "a spawned server is watched through `is_running`"]
 pub struct SpawnedServer {
     child: Child,
-    /// The stderr file this start truncated for the child, when it could.
+    /// The stderr file this start created for the child, when it could.
     stderr: Option<PathBuf>,
 }
 
@@ -478,7 +488,7 @@ impl StartedServer for SpawnedServer {
     type Failure = ExitedServer;
 
     /// The child's exit status is the exit, and the tail of the stderr file
-    /// this start truncated for it names the cause.
+    /// this start created for it names the cause.
     fn observed_exit(&mut self) -> Option<StartExit<ExitedServer>> {
         let exit_code = match self.child.try_wait() {
             Ok(None) => return None,
@@ -844,8 +854,31 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(stderr_file_path(directory.path()))?,
             "second start\n",
-            "each start truncates the file"
+            "each start replaces the file"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_restart_reports_its_error_when_the_previous_server_writes_late() -> TestResult {
+        use std::io::Write as _;
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let mut previous = super::stderr_file(root)?;
+        previous.write_all(&vec![b'x'; usize::try_from(EXIT_STDERR_TAIL_BYTES)? * 2])?;
+
+        // The stop can return when the election is released, before the final exit record.
+        let mut replacement = super::stderr_file(root)?;
+        writeln!(previous, "status=0  process exits")?;
+        writeln!(replacement, "[error] port 6 is in use")?;
+
+        let tail = stderr_tail(&stderr_file_path(root));
+        assert_eq!(
+            super::reported_failure(&tail).as_deref(),
+            Some("port 6 is in use")
+        );
+        assert_eq!(tail, "[error] port 6 is in use\n");
         Ok(())
     }
 
@@ -1226,7 +1259,7 @@ mod tests {
     }
 
     /// A detached server's exit is read from its status, and the stderr file this start
-    /// truncated for it names why: the refusal it exits on is the last thing it writes.
+    /// created for it names why: the refusal it exits on is the last thing it writes.
     #[cfg(unix)]
     #[test]
     fn a_detached_exit_is_classified_from_the_tail_of_its_stderr_file() -> TestResult {
