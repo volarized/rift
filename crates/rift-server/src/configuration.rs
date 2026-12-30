@@ -411,16 +411,22 @@ fn accept_workspace(
 pub fn local_source_root(
     root: &Path,
     selector: &rift_protocol::change::LocalState,
-) -> Result<
-    (
-        PathBuf,
-        rift_protocol::configuration::WorkspaceConfiguration,
-    ),
-    RiftError,
-> {
+) -> Result<(PathBuf, WorkspaceConfiguration), RiftError> {
+    captured_source_root(root, selector, &|_| None)
+}
+
+/// As [`local_source_root`], with the configuration `captured` holds for a checkout. The file of
+/// a checkout is read where it holds none.
+pub(crate) fn captured_source_root(
+    root: &Path,
+    selector: &rift_protocol::change::LocalState,
+    captured: &dyn Fn(&Path) -> Option<WorkspaceConfiguration>,
+) -> Result<(PathBuf, WorkspaceConfiguration), RiftError> {
+    let configured =
+        |root: &Path| captured(root).map_or_else(|| crate::load_configuration(root), Ok);
     let unavailable = |path: &str| errors::server::read_source_unavailable().path(path).error();
     let mut selected = root.to_path_buf();
-    let primary = crate::load_configuration(root)?;
+    let primary = configured(root)?;
     if let Some(project) = selector
         .project
         .as_deref()
@@ -460,7 +466,7 @@ pub fn local_source_root(
             worktree.join(relative)
         };
     }
-    let mut configuration = crate::load_configuration(&selected)?;
+    let mut configuration = configured(&selected)?;
     if let Some(profile) = &selector.profile {
         selected = crate::profile_roots(&selected, &configuration)?
             .remove(profile)

@@ -29,7 +29,9 @@ use rift_ranking::{
 
 use crate::chunk::text_chunks;
 use crate::semantic::WorkspaceSemantics;
-use crate::workspace::{IndexedFile, LeftOut, TextSourceFile, document, file_name};
+use crate::workspace::{
+    IndexedFile, LeftOut, TextSourceFile, check_cancelled, document, file_name,
+};
 
 /// Held notebook cell content, keyed by its canonical owner.
 pub(crate) type NotebookFiles = BTreeMap<CoreProjectPath, HeldNotebook>;
@@ -590,7 +592,8 @@ fn has_documentation_dependency(
 }
 
 /// Builds a validated documentation collection and decoded notebook cells from the text
-/// files `selection` collects as documentation.
+/// files `selection` collects as documentation. `cancelled` is asked at each text file and
+/// around the step over the attached comments.
 pub(crate) fn build<'source>(
     files: &'source BTreeMap<CoreProjectPath, Arc<IndexedFile>>,
     text_files: &'source BTreeMap<CoreProjectPath, Arc<TextSourceFile>>,
@@ -598,6 +601,7 @@ pub(crate) fn build<'source>(
     selection: &DocumentationSelection,
     chunk_bytes_max: usize,
     previous: Option<(&DocumentationCollection, &NotebookFiles)>,
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(DocumentationCollection, NotebookFiles), RiftError> {
     rift_tracing::traced!(
         component = "documentation",
@@ -619,6 +623,7 @@ pub(crate) fn build<'source>(
                 reused_inputs: 0,
             };
             for (path, file) in text_files {
+                check_cancelled(cancelled)?;
                 let Some(source_format) = selection.format(path.as_str()) else {
                     continue;
                 };
@@ -645,7 +650,9 @@ pub(crate) fn build<'source>(
                 );
             }
 
+            check_cancelled(cancelled)?;
             append_attached_inputs(files, &declarations, &mut collected);
+            check_cancelled(cancelled)?;
 
             rift_tracing::debug!(
                 component = "documentation",
@@ -1320,6 +1327,7 @@ mod tests {
             &default_selection(),
             1_024,
             None,
+            &|| false,
         )
         .expect("malformed notebook remains a bounded omission");
 
@@ -1435,6 +1443,7 @@ mod tests {
             &default_selection(),
             1_024,
             None,
+            &|| false,
         )
         .expect("canonical attached documentation");
         let block = collection

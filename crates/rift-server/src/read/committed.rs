@@ -8,6 +8,7 @@ use rift_core::{LanguageFileSelections, SourceVisibility, TextFileInclusion};
 use rift_error::errors;
 use rift_history::{GitSourceSelection, GitSourceState, Repository, TreeFile};
 use rift_index::{EarlierTree, RiftError, WorkspaceIndex, WorkspaceIndexLimits};
+use rift_protocol::change::ChangeSelection;
 use rift_protocol::configuration::HistoryConfiguration;
 use rift_protocol::dependencies::DependenciesConfiguration;
 use rift_protocol::read::RevisionId;
@@ -27,18 +28,44 @@ pub(crate) struct CommitRules {
     pub(crate) languages: LanguageFileSelections,
 }
 
+/// The rules the next comparison of a checkout is expected to read a commit under.
+#[derive(Debug, Default)]
+struct ExpectedRules {
+    /// The ones of the checkout itself, recorded before a comparison read a commit there.
+    own: Option<CommitRules>,
+    /// The ones the last comparison read a commit under, until those of the checkout change.
+    compared: Option<CommitRules>,
+}
+
+impl ExpectedRules {
+    /// The rules in force, none while no comparison is expected.
+    fn in_force(&self) -> Option<&CommitRules> {
+        self.compared.as_ref().or(self.own.as_ref())
+    }
+
+    /// Records `rules` as the ones of the checkout itself.
+    fn follow_checkout(&mut self, rules: CommitRules) {
+        let earlier = self.own.replace(rules);
+        if earlier.is_some() && earlier != self.own {
+            self.compared = None;
+        }
+    }
+}
+
 /// The commits a checkout and its main checkout stand on, each held over the one whole index
 /// the publications of the checkout lie over. The publications of one base share them, and
 /// they go with the base.
 #[derive(Debug, Default)]
 pub(super) struct CommitTrees {
     held: Mutex<Vec<CommitTree>>,
-    /// The rules the last comparison read a commit of this checkout under, and none before the
-    /// first one. The bases of a checkout share them.
-    expected: Arc<Mutex<Option<CommitRules>>>,
+    /// The rules the next comparison is expected to read a commit under. The bases of a
+    /// checkout share them.
+    expected: Arc<Mutex<ExpectedRules>>,
+    /// The commit whose preparation failed last, and the rules it was read under.
+    failed: Mutex<Option<(String, CommitRules)>>,
     /// Held for reading by each comparison, and for writing while a commit is prepared.
     comparisons: Arc<RwLock<()>>,
-    /// The comparisons that wait for a preparation to end.
+    /// The comparisons that wait for a commit, or for a publication they compare it with.
     awaiting: AtomicUsize,
     /// Set while a preparation waits for the comparisons or builds.
     is_preparing: Arc<AtomicBool>,
@@ -62,19 +89,13 @@ pub struct ComparisonInProgress {
     _comparisons: OwnedRwLockReadGuard<()>,
 }
 
-/// One comparison counted among those that wait, until it drops.
-struct Awaiting<'a>(&'a AtomicUsize);
+/// One comparison counted among those that wait for a commit, until it drops.
+#[derive(Debug)]
+pub struct AwaitedCommit(Arc<CommitTrees>);
 
-impl<'a> Awaiting<'a> {
-    fn counted(waiting: &'a AtomicUsize) -> Self {
-        waiting.fetch_add(1, Ordering::SeqCst);
-        Self(waiting)
-    }
-}
-
-impl Drop for Awaiting<'_> {
+impl Drop for AwaitedCommit {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.0.awaiting.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -109,8 +130,25 @@ impl CommitTrees {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn locked_expected(&self) -> MutexGuard<'_, Option<CommitRules>> {
+    fn locked_expected(&self) -> MutexGuard<'_, ExpectedRules> {
         self.expected.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The rules the next comparison is expected to read a commit under.
+    fn expected_rules(&self) -> Option<CommitRules> {
+        self.locked_expected().in_force().cloned()
+    }
+
+    fn locked_failed(&self) -> MutexGuard<'_, Option<(String, CommitRules)>> {
+        self.failed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the preparation of `commit` failed under the rules in force.
+    fn failed_on(&self, commit: &str) -> bool {
+        let expected = self.expected_rules();
+        self.locked_failed()
+            .as_ref()
+            .is_some_and(|(failed, rules)| failed == commit && Some(rules) == expected.as_ref())
     }
 
     /// The tree of `commit` under `rules`, once a read built it.
@@ -198,18 +236,7 @@ impl ReadService {
     /// `None` for a commit neither this checkout nor its main checkout stands on, for one read
     /// under other rules than the index in memory was, and when the checkout of that index is
     /// gone.
-    pub(crate) fn commit_index(
-        &self,
-        selected: &GitSourceSelection,
-        commit: &str,
-        rules: &CommitRules,
-        files: &dyn Fn() -> Result<Vec<TreeFile>, RiftError>,
-    ) -> Result<Option<Arc<WorkspaceIndex>>, RiftError> {
-        self.commit_index_until((selected, commit), rules, files, &|| false)
-    }
-
-    /// As [`Self::commit_index`], and asks `cancelled` between the phases of a build.
-    fn commit_index_until(
+    pub(crate) fn commit_index_until(
         &self,
         (selected, commit): (&GitSourceSelection, &str),
         rules: &CommitRules,
@@ -258,7 +285,7 @@ impl ReadService {
         Ok(self.commit_trees.keep(built, &commits))
     }
 
-    /// The index of the commit `revision` names, as [`Self::commit_index`] answers it, with
+    /// The index of the commit `revision` names, as [`Self::commit_index_until`] answers it, with
     /// the id of that commit.
     fn named_commit_index(
         &self,
@@ -280,7 +307,58 @@ impl ReadService {
     /// Records that comparisons read the commits of this checkout under `rules`, so the next
     /// one is worth preparing; see [`Self::prepare_commit`].
     pub(crate) fn expect_comparisons(&self, rules: CommitRules) {
-        *self.commit_trees.locked_expected() = Some(rules);
+        self.commit_trees.locked_expected().compared = Some(rules);
+    }
+
+    /// Counts one comparison among those that wait for a commit, before it waits for the
+    /// publication of a save: a preparation then reads the commit beside that build.
+    #[must_use]
+    pub fn await_commit(&self) -> AwaitedCommit {
+        self.commit_trees.awaiting.fetch_add(1, Ordering::SeqCst);
+        AwaitedCommit(Arc::clone(&self.commit_trees))
+    }
+
+    /// Records that a comparison is worth preparing for before the first one: one of this
+    /// checkout with its commit, under the rules its files are read under. The rules the last
+    /// comparison read under stay in force until those of the checkout change.
+    pub fn expect_first_comparison(
+        &self,
+        visibility: SourceVisibility,
+        inclusion: TextFileInclusion,
+        languages: LanguageFileSelections,
+    ) {
+        let rules = CommitRules {
+            limits: self.index.limits(),
+            visibility,
+            inclusion,
+            languages,
+        };
+        self.commit_trees.locked_expected().follow_checkout(rules);
+    }
+
+    /// The commit this checkout stands on, when a side of `change` names it: the one commit
+    /// that is prepared, so the one a comparison waits for. A name that resolves to nothing is
+    /// left to the comparison, which refuses it.
+    #[must_use]
+    pub fn compared_head(&self, change: &ChangeSelection) -> Option<String> {
+        let sides = [&change.from, &change.to];
+        let named = sides
+            .iter()
+            .filter(|side| side.submodule.is_none())
+            .filter_map(|side| Some((side.worktree.as_deref(), side.revision.clone()?)))
+            .collect::<Vec<_>>();
+        if named.is_empty() {
+            return None;
+        }
+        let served = Repository::open(self.index.root()).ok()?;
+        let head = served.resolve("HEAD").ok()?.commit_id();
+        let names_head = named.into_iter().any(|(worktree, revision)| {
+            let elsewhere = worktree.and_then(|root| Repository::open(Path::new(root)).ok());
+            let repository = elsewhere.as_ref().unwrap_or(&served);
+            super::resolved_commit(repository, &RevisionId(revision))
+                .is_ok_and(|commit| commit.commit_id() == head)
+        });
+        names_head.then_some(head)
     }
 
     /// Starts one comparison: waits until a commit under preparation is held, and keeps
@@ -290,33 +368,50 @@ impl ReadService {
     ///
     /// Dropping this future ends the wait; it changes no state.
     pub async fn comparing(&self) -> ComparisonInProgress {
-        let _awaiting = Awaiting::counted(&self.commit_trees.awaiting);
+        let _awaiting = self.await_commit();
         let comparisons = Arc::clone(&self.commit_trees.comparisons);
         ComparisonInProgress {
             _comparisons: comparisons.read_owned().await,
         }
     }
 
-    /// Whether a comparison waits for [`Self::prepare_commit`] to end.
+    /// Whether a comparison waits for [`Self::prepare_commit`]; see [`Self::await_commit`].
     #[must_use]
     pub fn is_comparison_waiting(&self) -> bool {
         self.commit_trees.awaiting.load(Ordering::SeqCst) > 0
     }
 
     /// Whether [`Self::prepare_commit`] has `commit`, the one the checkout stands on, to
-    /// build: a comparison read a commit before, and this one is not held.
+    /// build: a comparison read a commit before or is expected, and this one is not held.
     #[must_use]
     pub fn owes_commit(&self, commit: &str) -> bool {
-        let expected = self.commit_trees.locked_expected().clone();
-        expected.is_some_and(|rules| self.commit_trees.find(commit, &rules).is_none())
+        self.commit_trees
+            .expected_rules()
+            .is_some_and(|rules| self.commit_trees.find(commit, &rules).is_none())
     }
 
-    /// Takes on the preparation of `commit`, or answers none when it is not owed or another
-    /// preparation is under way: whoever holds that one asks again when it ends.
+    /// Whether `commit` is prepared for the next comparison.
+    #[must_use]
+    pub fn holds_commit(&self, commit: &str) -> bool {
+        let expected = self.commit_trees.expected_rules();
+        expected.is_some_and(|rules| self.commit_trees.find(commit, &rules).is_some())
+    }
+
+    /// Records that the preparation of `commit` failed: over this base it begins again only
+    /// for a comparison that waits for it.
+    pub fn note_failed_preparation(&self, commit: &str) {
+        let rules = self.commit_trees.expected_rules();
+        *self.commit_trees.locked_failed() = rules.map(|rules| (commit.to_owned(), rules));
+    }
+
+    /// Takes on the preparation of `commit`, or answers none when it is not owed, when it
+    /// failed before and no comparison waits, or when another preparation is under way:
+    /// whoever holds that one asks again when it ends.
     #[must_use]
     pub fn begin_preparation(&self, commit: &str) -> Option<CommitPreparation> {
         let is_preparing = &self.commit_trees.is_preparing;
-        if !self.owes_commit(commit) || is_preparing.swap(true, Ordering::SeqCst) {
+        let is_futile = self.commit_trees.failed_on(commit) && !self.is_comparison_waiting();
+        if !self.owes_commit(commit) || is_futile || is_preparing.swap(true, Ordering::SeqCst) {
             return None;
         }
         Some(CommitPreparation {
@@ -325,7 +420,7 @@ impl ReadService {
     }
 
     /// Reads the commit the checkout stands on over the index in memory, as the next
-    /// comparison would, and holds it for that one. Does nothing before the first comparison.
+    /// comparison would, and holds it for that one. Does nothing while none is expected.
     /// Waits until no comparison reads, for one builds what it needs itself. `cancelled` is
     /// asked while it waits and between the phases of the build. Not for a thread that runs
     /// async tasks.
@@ -346,12 +441,22 @@ impl ReadService {
             }
             std::thread::sleep(COMPARISON_PAUSE);
         };
+        // Before the first phase as well: the build of a save can have begun meanwhile.
+        if cancelled() {
+            return errors::server::read_cancelled().fail();
+        }
         // The comparison that just ended can have read the commit under other rules.
-        let Some(rules) = self.commit_trees.locked_expected().clone() else {
+        let Some(rules) = self.commit_trees.expected_rules() else {
             return Ok(());
         };
         let head = RevisionId("HEAD".to_owned());
-        self.named_commit_index(&head, &rules, cancelled).map(drop)
+        self.named_commit_index(&head, &rules, cancelled)?;
+        // A comparison that began to wait meanwhile can name a commit made meanwhile. The same
+        // one is found held.
+        if self.is_comparison_waiting() {
+            self.named_commit_index(&head, &rules, cancelled)?;
+        }
+        Ok(())
     }
 
     /// How many commits this snapshot reads from the index in memory.

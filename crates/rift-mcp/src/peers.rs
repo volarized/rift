@@ -48,12 +48,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
+use futures_util::future::BoxFuture;
+use rift_error::RiftError;
 use tokio::sync::{OwnedMutexGuard, RwLock};
 use tokio_util::sync::CancellationToken;
 
+use crate::RiftMcp;
 use crate::collection_gate::{CollectionGate, READS_WAIT_MAX, ReadsWait};
+use crate::repository_http::{RepositoryRequestActivity, RepositoryWorkspaceRegistry};
 use crate::validation::{
     IndexState, IndexValidation, takes_files_of_another_checkout, whole_index_beneath,
 };
@@ -100,6 +104,8 @@ pub(crate) struct PeerIndexes {
     folding: Arc<tokio::sync::Mutex<()>>,
     /// The checkouts whose fold waits for that turn, each with one task.
     awaiting_fold: Arc<Mutex<BTreeSet<PathBuf>>>,
+    /// The registry that opens a checkout nobody asked about yet.
+    registry: Arc<OnceLock<Weak<RepositoryWorkspaceRegistry>>>,
 }
 
 /// The commits the main checkout's `HEAD` named as two of its captures started.
@@ -141,7 +147,37 @@ impl PeerIndexes {
             whole: Arc::default(),
             folding: Arc::default(),
             awaiting_fold: Arc::default(),
+            registry: Arc::default(),
         }
+    }
+
+    /// Opens the checkouts of the repository through `registry` from now on.
+    pub(crate) fn open_through(&self, registry: &Arc<RepositoryWorkspaceRegistry>) {
+        // One registry owns these checkouts, and it calls this once.
+        let _ = self.registry.set(Arc::downgrade(registry));
+    }
+
+    /// The server of the checkout at `root`, opened on its first request, with the activity
+    /// that keeps it from idle release. None when no registry serves the repository, or it has
+    /// no place for that checkout.
+    ///
+    /// The future is boxed: a server is opened by code that builds servers.
+    pub(crate) fn opened(
+        &self,
+        root: PathBuf,
+    ) -> BoxFuture<'static, Result<Option<(RiftMcp, RepositoryRequestActivity)>, RiftError>> {
+        let registry = self.registry.get().and_then(Weak::upgrade);
+        Box::pin(async move {
+            match registry {
+                Some(registry) => registry.server_for(&root).await,
+                None => Ok(None),
+            }
+        })
+    }
+
+    /// Whether the checkout at `root` is the main one.
+    pub(crate) fn is_main(&self, root: &Path) -> bool {
+        root == &*self.authority_root
     }
 
     /// Records the index state the checkout at `root` publishes.
@@ -908,7 +944,7 @@ mod tests {
         PublishedWorkspace, RebuildOutcome, RebuildRequest, WorkspaceCandidate,
         build_workspace_candidate, compare_commits, configuration_file_state, derivation_revision,
         discover_initial_workspace, prepare_commit_behind, prepare_discovered_workspace,
-        prepare_initial_workspace, rebuild_workspace,
+        prepare_initial_workspace, rebuild_workspace, run_index_supervisor_with, unwatched,
     };
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -2509,8 +2545,119 @@ mod tests {
         Ok(())
     }
 
-    /// Once a comparison read `HEAD`, the commit is prepared for the next one: after a commit
-    /// that moved no file, and after the checkout took its fold as its base.
+    /// Compares the files of `context` with `HEAD`, and answers whether that read the commit
+    /// over the index in memory. It does not when the commit was prepared.
+    async fn comparison_reads_the_commit(context: &IndexSupervisorContext) -> TestResult<bool> {
+        let reads = Arc::clone(&context.published.read().await.current.reads);
+        let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+            .capture("rift_index=info,rift_server=info")
+            .install()?;
+        compare_with_head(&context.root, &reads)?;
+        drop(recorder);
+        let records = drain.queued_records();
+        Ok(records
+            .iter()
+            .any(|record| record.operation() == "index.commit_over"))
+    }
+
+    /// The main checkout prepares `HEAD` before a comparison asked for it. A linked worktree
+    /// nobody asked about does after its first one.
+    #[tokio::test]
+    async fn head_is_prepared_for_the_first_comparison_of_the_main_checkout() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&main).await?;
+        prepares_its_commit(&main).await?;
+        std::fs::write(main.root.join("lib.rs"), "pub fn birch() {}\n")?;
+        main.validation
+            .observe_paths([ProjectPath::new("lib.rs")?])?;
+        rebuilt(&main, build_workspace_candidate).await?;
+        assert!(
+            !comparison_reads_the_commit(&main).await?,
+            "the first comparison finds the commit prepared"
+        );
+
+        prepare_initial_workspace(&linked).await?;
+        assert!(prepare_commit_behind(&linked).await.is_none());
+        assert!(comparison_reads_the_commit(&linked).await?);
+        commit_all(&linked.root, "the worktree moves");
+        linked.validation.observe_git_control()?;
+        compare_commits(&linked).await?;
+        prepares_its_commit(&linked).await
+    }
+
+    /// The first question about a linked worktree wakes its supervisor, and the commit is
+    /// prepared before the first comparison there. Later questions wake nobody.
+    #[tokio::test]
+    async fn head_of_a_worktree_is_prepared_after_its_first_question() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations: [_main_invalidations, mut invalidations],
+            main,
+            linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&main).await?;
+        prepare_initial_workspace(&linked).await?;
+        assert!(prepare_commit_behind(&linked).await.is_none());
+        while invalidations.try_recv().is_ok() {}
+
+        linked.validation.note_question();
+        assert!(invalidations.try_recv().is_ok(), "the supervisor is woken");
+        prepares_its_commit(&linked).await?;
+        assert!(!comparison_reads_the_commit(&linked).await?);
+        linked.validation.note_question();
+        assert!(invalidations.try_recv().is_err());
+        Ok(())
+    }
+
+    /// A commit that cannot be read is tried once, and not again after an edit. A comparison
+    /// that waits for it has it tried again.
+    #[tokio::test]
+    async fn a_commit_that_cannot_be_read_is_tried_again_for_a_comparison_alone() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked: _linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&main).await?;
+        prepares_its_commit(&main).await?;
+        rift_history::fixture::commit_missing_blob(&main.root, "lib.rs", "refs/heads/main");
+        main.validation.observe_git_control()?;
+        compare_commits(&main).await?;
+
+        let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+            .capture("rift_mcp=warn")
+            .install()?;
+        let trying = prepare_commit_behind(&main).await.ok_or("it is owed")?;
+        tokio::time::timeout(std::time::Duration::from_secs(30), trying).await??;
+        drop(recorder);
+        let failures = drain.queued_records();
+        let failures = failures
+            .iter()
+            .filter(|record| record.operation() == "index.prepare_commit");
+        assert_eq!(failures.count(), 1);
+
+        edit(&main, "wide.rs", "pub fn maple() {}\n").await?;
+        assert!(prepare_commit_behind(&main).await.is_none());
+        let reads = Arc::clone(&main.published.read().await.current.reads);
+        let awaited = reads.await_commit();
+        let trying = prepare_commit_behind(&main).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            trying.ok_or("a comparison waits")?,
+        )
+        .await??;
+        drop(awaited);
+        Ok(())
+    }
+
+    /// The commit is prepared for the next comparison after a commit that moved no file, and
+    /// after the checkout took its fold as its base.
     #[tokio::test]
     async fn head_is_prepared_after_a_commit_and_after_a_fold() -> TestResult {
         let Checkouts {
@@ -2521,11 +2668,6 @@ mod tests {
         } = Checkouts::served()?;
         prepare_initial_workspace(&main).await?;
         edit(&main, "wide.rs", "pub fn maple() {}\n").await?;
-        assert!(
-            prepare_commit_behind(&main).await.is_none(),
-            "not asked for"
-        );
-
         let reads = Arc::clone(&main.published.read().await.current.reads);
         compare_with_head(&main.root, &reads)?;
         assert!(prepare_commit_behind(&main).await.is_none(), "it is held");
@@ -2539,6 +2681,89 @@ mod tests {
         fold(&main).await?;
         rebuilt(&main, build_workspace_candidate).await?;
         prepares_its_commit(&main).await
+    }
+
+    /// A file saved right after a commit is built while the commit is read: a comparison that
+    /// waits for both waits for the longer one, not for one after the other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_commit_is_read_beside_the_build_of_the_save_after_it() -> TestResult {
+        const COMMIT_READ_MAX: std::time::Duration = std::time::Duration::from_secs(20);
+        let Checkouts {
+            _folders,
+            _invalidations: [invalidations, _linked_invalidations],
+            main,
+            linked: _linked,
+        } = Checkouts::served()?;
+        let (root, published) = (main.root.clone(), Arc::clone(&main.published));
+        let validation = Arc::clone(&main.validation);
+        let head = |root: &Path| -> TestResult<String> {
+            let repository = rift_history::Repository::open(root)?;
+            Ok(repository.resolve("HEAD")?.commit_id())
+        };
+
+        // The first build waits until a commit and a save are there, so the next turn finds
+        // both. The build of that turn waits until the commit is read.
+        let moved = Arc::new(std::sync::OnceLock::<(Arc<rift_server::ReadService>, String)>::new());
+        let (begins, mut begun) = mpsc::channel(1);
+        let (reports, mut read_meanwhile) = mpsc::channel(1);
+        let awaited = Arc::clone(&moved);
+        let capture = move |root: &Path, limits, request: &RebuildRequest| {
+            let until = std::time::Instant::now() + COMMIT_READ_MAX;
+            let holds = |held: &dyn Fn() -> bool| {
+                while held() && std::time::Instant::now() < until {
+                    std::thread::sleep(FOLD_PAUSE);
+                }
+            };
+            if let Some((reads, commit)) = awaited.get() {
+                holds(&|| reads.owes_commit(commit));
+                let _ = reports.try_send(!reads.owes_commit(commit));
+            } else {
+                let _ = begins.try_send(());
+                holds(&|| awaited.get().is_none());
+            }
+            build_workspace_candidate(root, limits, request)
+        };
+        let watcher = unwatched(&root, &validation)?;
+        let supervisor = tokio::spawn(run_index_supervisor_with(
+            watcher,
+            invalidations,
+            main,
+            capture,
+        ));
+        let first = head(&root)?;
+        let started = async {
+            loop {
+                let current = Arc::clone(&published.read().await.current);
+                if current.preparation.is_none() && current.reads.holds_commit(&first) {
+                    return;
+                }
+                tokio::time::sleep(FOLD_PAUSE).await;
+            }
+        };
+        tokio::time::timeout(COMMIT_READ_MAX, started).await?;
+        std::fs::write(root.join("wide.rs"), "pub fn maple() {}\n")?;
+        validation.observe_paths([ProjectPath::new("wide.rs")?])?;
+        tokio::time::timeout(COMMIT_READ_MAX, begun.recv()).await?;
+
+        commit_all(&root, "main moves");
+        validation.observe_git_control()?;
+        std::fs::write(root.join("lib.rs"), "pub fn birch() {}\n")?;
+        validation.observe_paths([ProjectPath::new("lib.rs")?])?;
+        let reads = Arc::clone(&published.read().await.current.reads);
+        let _awaited = reads.await_commit();
+        let second = head(&root)?;
+        assert!(reads.owes_commit(&second));
+        assert!(moved.set((reads, second)).is_ok());
+
+        let read = tokio::time::timeout(COMMIT_READ_MAX * 2, read_meanwhile.recv()).await;
+        validation.cancellation.cancel();
+        supervisor.await?;
+        assert_eq!(
+            read?,
+            Some(true),
+            "the commit is read before the save is built"
+        );
+        Ok(())
     }
 
     /// Work a request waits for goes on while the gate is busy, and other work does not.

@@ -23,7 +23,7 @@ mod search;
 mod traversal;
 
 pub use callee::{CalleeDeclaration, CalleePackage, CalleeRoots, PackageCallee};
-pub use change::{local_change, search_change};
+pub use change::{ComparedCheckout, ComparedReads, local_change, search_change};
 pub use configuration::{
     CONFIGURATION_FILE_BYTES_MAX, ProjectOrigin, accept_root_document, configuration_file,
     home_relative, load_configuration, load_configuration_document, load_configuration_within,
@@ -43,7 +43,7 @@ pub use history_fill::{
     AnalyzedCommit, FillPlan, HistoryAnalysis, PendingCommit, UnversionedTag, release_version,
 };
 pub use read::{
-    AddressEdges, AddressUses, CandidateEdgeProjection, CapturedEdge, CapturedEdges,
+    AddressEdges, AddressUses, AwaitedCommit, CandidateEdgeProjection, CapturedEdge, CapturedEdges,
     CommitPreparation, ComparisonInProgress, DependencyContextState, DependencyHolders,
     InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, NamedFacts, ProjectUse, ReadService,
     ReadServiceBuild, RetainedViewLimits, SourceFiles, SourceStateSelection, SymbolPresence,

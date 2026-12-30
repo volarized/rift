@@ -192,6 +192,7 @@ async fn serve_repository(
         stopped_readings: std::sync::Mutex::default(),
         restart: ServerRestart::default(),
     });
+    registry.peers.open_through(&registry);
     registry.route_server_records();
     start_worktree_activity(&registry, &stop).await;
     start_background_indexing(&registry, indexing);
@@ -305,7 +306,7 @@ struct RepositoryWorkspace {
 }
 
 /// One request holds workspace activity until the service returns.
-struct RepositoryRequestActivity {
+pub(crate) struct RepositoryRequestActivity {
     activity: Arc<IdleTracker>,
 }
 
@@ -606,6 +607,38 @@ impl RepositoryWorkspaceRegistry {
             .await
             .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "workspace build failed"))??;
         self.active_workspace(&root, &cell, select).await
+    }
+
+    /// The server of the worktree at `root`, for a comparison that reads its live files. None
+    /// when it cannot be opened, as when this process has no place for it or another one serves
+    /// it: the comparison then reads the files itself, and the log names the reason.
+    ///
+    /// # Errors
+    ///
+    /// Returns `read_unavailable` once this process stops.
+    pub(crate) async fn server_for(
+        self: &Arc<Self>,
+        root: &Path,
+    ) -> Result<Option<(RiftMcp, RepositoryRequestActivity)>, RiftError> {
+        let opened = self
+            .workspace_for(root, |workspace| workspace.server.clone())
+            .await;
+        match opened {
+            Ok(opened) => Ok(Some(opened)),
+            Err((_, reason)) if self.stop.is_cancelled() => errors::server::read_unavailable()
+                .operation("worktree opening")
+                .detail(reason)
+                .fail(),
+            Err((_, reason)) => {
+                rift_tracing::warn!(
+                    component = "mcp",
+                    root = %root.display(),
+                    refusal = reason,
+                    "a comparison reads the files of a worktree this process does not serve"
+                );
+                Ok(None)
+            }
+        }
     }
 
     /// The cell of the workspace at `root`, admitted and built for a read. A refused build
@@ -4710,6 +4743,177 @@ mod tests {
             !linked_index.symbols("cedar")?.is_empty(),
             "the worktree admitted first keeps its own edit"
         );
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// The first question about a linked worktree has its commit prepared, whatever it asks,
+    /// so its first comparison finds the commit.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn the_first_question_about_a_worktree_prepares_its_commit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _log = diagnostic_log()?;
+        let (_directory, _linked_parent, main, linked) = main_and_edited_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        let _ = repository_symbol(&server, &linked, "cedar").await?;
+        let registry = server
+            .repository_workspaces
+            .as_ref()
+            .ok_or("repository server must retain its workspace registry")?;
+        let cell = registry
+            .workspaces
+            .lock()
+            .await
+            .get(&linked)
+            .cloned()
+            .ok_or("the linked worktree stays retained")?;
+        let workspace = cell.get().ok_or("the linked worktree is built")?;
+        let head = rift_history::Repository::open(&linked)?
+            .resolve("HEAD")?
+            .commit_id();
+        let prepared = async {
+            while !workspace.server.published_reads().await.holds_commit(&head) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), prepared).await?;
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// The answer of `change` between the live files of `linked` and those of `main`, asked of
+    /// the server of `main`.
+    async fn changes_between(
+        server: &HttpServer,
+        (linked, main): (&Path, &Path),
+    ) -> Result<rmcp::model::CallToolResult, Box<dyn std::error::Error>> {
+        let mut config = StreamableHttpClientTransportConfig::with_uri(format!(
+            "http://127.0.0.1:{}/api/mcp",
+            server.port()
+        ));
+        config.auth_header = Some(server.token().to_owned());
+        config.custom_headers.insert(
+            HeaderName::from_static(WORKSPACE_ROOT_HEADER),
+            HeaderValue::from_str(&main.to_string_lossy())?,
+        );
+        let service = ().serve(StreamableHttpClientTransport::from_config(config)).await?;
+        let arguments = serde_json::json!({
+            "from": worktree_context(main)?,
+            "to": worktree_context(linked)?,
+        });
+        let arguments = arguments.as_object().cloned().ok_or("an object")?;
+        let request = CallToolRequestParams::new("change").with_arguments(arguments);
+        Ok(service.call_tool(request).await?)
+    }
+
+    /// A comparison with a worktree nobody asked about opens it, as a question that names it
+    /// does, and reads its published state.
+    #[tokio::test]
+    async fn a_comparison_opens_the_other_worktree() -> Result<(), Box<dyn std::error::Error>> {
+        let _log = diagnostic_log()?;
+        let (_directory, _linked_parent, main, linked) = main_and_edited_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        let answer = changes_between(&server, (&linked, &main)).await?;
+        assert_ne!(answer.is_error, Some(true), "{answer:?}");
+        let content = answer.structured_content.ok_or("an answer")?;
+        assert!(content.to_string().contains("cedar"), "{content}");
+        let registry = server
+            .repository_workspaces
+            .as_ref()
+            .ok_or("repository server must retain its workspace registry")?;
+        let (roots, _states) = retained_workspaces(registry).await;
+        assert!(roots.contains(&linked), "{roots:?}");
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// The server of the other worktree is in use until the comparison ends, so no other
+    /// worktree takes its place meanwhile.
+    #[tokio::test]
+    async fn a_comparison_keeps_the_other_worktree_in_use() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let _log = diagnostic_log()?;
+        let (_directory, _linked_parent, main, linked) = main_and_edited_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        let _ = repository_symbol(&server, &main, "amber").await?;
+        let registry = server
+            .repository_workspaces
+            .as_ref()
+            .ok_or("repository server must retain its workspace registry")?;
+        let opened = registry.server_for(&main).await?;
+        let (asked, _activity) = opened.ok_or("the main worktree is served")?;
+        let change = serde_json::from_value(serde_json::json!({"to": {"worktree": linked}}))?;
+        let held = asked.held_checkouts(&change).await;
+        let held = held.map_err(|failure| format!("{failure:?}"))?;
+        let cell = registry.workspaces.lock().await.get(&linked).cloned();
+        let cell = cell.ok_or("the linked worktree is open")?;
+        let workspace = cell.get().ok_or("the linked worktree is built")?;
+        assert!(workspace.activity.is_reading());
+        drop(held);
+        assert!(!workspace.activity.is_reading());
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// A worktree whose own server cannot be built is compared by its files, and the log says
+    /// why.
+    #[tokio::test]
+    async fn a_comparison_reads_the_files_of_a_worktree_that_cannot_be_opened()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _log = diagnostic_log()?;
+        let (_directory, _linked_parent, main, linked) = main_and_edited_linked_worktree()?;
+        let state = linked.join(rift_core::constants::RIFT_STATE_DIRECTORY);
+        std::fs::create_dir_all(&state)?;
+        let metrics = state.join(rift_core::constants::METRICS_DATABASE_FILE_NAME);
+        std::fs::create_dir(metrics)?;
+        let server = repository_server(&main).await?;
+        let answer = changes_between(&server, (&linked, &main)).await?;
+        assert_ne!(answer.is_error, Some(true), "{answer:?}");
+        let content = answer.structured_content.ok_or("an answer")?;
+        assert!(content.to_string().contains("cedar"), "{content}");
+        let registry = server
+            .repository_workspaces
+            .as_ref()
+            .ok_or("repository server must retain its workspace registry")?;
+        let (roots, _states) = retained_workspaces(registry).await;
+        assert!(!roots.contains(&linked), "{roots:?}");
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// A comparison whose other worktree is not opened within `[server] readiness_timeout` is
+    /// refused with that reason.
+    #[tokio::test]
+    async fn a_comparison_names_the_worktree_it_waited_for()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _log = diagnostic_log()?;
+        let (_directory, _linked_parent, main, linked) = main_and_edited_linked_worktree()?;
+        let mut configuration = std::fs::read_to_string(main.join("rift.toml"))?;
+        configuration.push_str("\n[server]\nreadiness_timeout = \"2s\"\n");
+        std::fs::write(main.join("rift.toml"), configuration)?;
+        let server = repository_server(&main).await?;
+        let _ = repository_symbol(&server, &main, "amber").await?;
+        let registry = server
+            .repository_workspaces
+            .as_ref()
+            .ok_or("repository server must retain its workspace registry")?;
+        let turn = registry.build_gate.lock().await;
+        let answer = changes_between(&server, (&linked, &main)).await?;
+        drop(turn);
+        assert_eq!(answer.is_error, Some(true));
+        let text = format!("{answer:?}");
+        assert!(text.contains("is still being opened after"), "{text}");
         server.stop.cancel();
         let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
         stopped?;

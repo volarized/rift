@@ -3524,24 +3524,13 @@ pub(super) fn module_source_paths(
         }
     }
     let mut children = ModuleFiles::new();
-    for document in documents {
-        if ShippedLanguage::of(document.syntax().language()) != Some(ShippedLanguage::Rust) {
-            continue;
-        }
-        let path = document.path().as_str();
-        let directory = if let Some(directory) = path.strip_suffix("/mod.rs") {
-            directory
-        } else if root_paths.contains(path) {
-            path.rsplit_once('/').map_or("", |(directory, _)| directory)
-        } else {
-            path.strip_suffix(".rs").unwrap_or(path)
-        };
+    let mut add_modules = |document: &crate::IndexedFile, directory: &str| {
         for (path, local, _) in module_paths(
             &selected_file(document),
             directory,
             contains,
             input.syntax(),
-            &configurations.file(path),
+            &configurations.file(document.path().as_str()),
         ) {
             let directory = path
                 .strip_suffix("/mod.rs")
@@ -3554,6 +3543,21 @@ pub(super) fn module_source_paths(
             if reaches(&path, directory) {
                 insert(path)?;
             }
+        }
+        Ok::<_, rift_error::RiftError>(())
+    };
+    for document in documents {
+        if ShippedLanguage::of(document.syntax().language()) != Some(ShippedLanguage::Rust) {
+            continue;
+        }
+        let path = document.path().as_str();
+        let directory = module_directory(path, &root_paths);
+        add_modules(document, directory)?;
+        // A test of its own that another one declares as a module has the files of its modules
+        // in two folders: beside it as a crate root, and in the folder named after it.
+        let below = path.strip_suffix(".rs").unwrap_or(path);
+        if directory != below && !path.ends_with("/mod.rs") && reaches(path, below) {
+            add_modules(document, below)?;
         }
     }
     let mut pending = affected.iter().cloned().collect::<Vec<_>>();
@@ -3571,6 +3575,21 @@ pub(super) fn module_source_paths(
         paths.extend(sources);
     }
     Ok(paths)
+}
+
+/// The folder that holds the modules of the Rust file at `path`, where `root_paths` are the crate
+/// roots.
+fn module_directory<'path>(
+    path: &'path str,
+    root_paths: &std::collections::BTreeSet<&str>,
+) -> &'path str {
+    if let Some(directory) = path.strip_suffix("/mod.rs") {
+        directory
+    } else if root_paths.contains(path) {
+        path.rsplit_once('/').map_or("", |(directory, _)| directory)
+    } else {
+        path.strip_suffix(".rs").unwrap_or(path)
+    }
 }
 
 /// Whether one of the `selected` files is a Cargo manifest of `input`.

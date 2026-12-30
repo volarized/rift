@@ -741,10 +741,11 @@ fn head_built_with(current: &ReadService, during: &dyn Fn()) -> TestResult<Arc<W
         languages: LanguageFileSelections::default(),
     };
     let visible = RevisionPaths::build(root, &rules.visibility)?;
-    let index = current.commit_index(&selected, &commit, &rules, &|| {
+    let files = || {
         during();
         selected.files(&|path| visible.includes(path))
-    })?;
+    };
+    let index = current.commit_index_until((&selected, &commit), &rules, &files, &|| false)?;
     Ok(index.ok_or("the checkout stands on the commit")?)
 }
 

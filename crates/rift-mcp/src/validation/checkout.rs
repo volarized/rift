@@ -12,7 +12,7 @@ use std::time::SystemTime;
 use rift_error::RiftError;
 use rift_history::Repository;
 
-use super::background::lock_is_present;
+use super::background::{LockSight, lock_stat};
 
 /// Most files one look reads.
 const LOOK_FILES_MAX: usize = 1024;
@@ -23,9 +23,15 @@ const LOOK_FILES_MAX: usize = 1024;
 /// That command keeps a file `locked` beside the lock from its start to its end, and writes
 /// the index before it removes that file; the two are read in that order. A worktree that
 /// `git worktree lock` locked is `locked` too, and has an index.
-pub(super) fn is_written(lock: &Path) -> Result<bool, RiftError> {
-    Ok(lock_is_present(lock)?
-        || (lock.with_file_name("locked").exists() && !lock.with_file_name("index").exists()))
+pub(super) fn written_sight(lock: &Path) -> Result<LockSight, RiftError> {
+    if let Some(stat) = lock_stat(lock)? {
+        return Ok(LockSight::Held(Some(stat)));
+    }
+    let is_started = lock.with_file_name("locked").exists();
+    if is_started && !lock.with_file_name("index").exists() {
+        return Ok(LockSight::Held(None));
+    }
+    Ok(LockSight::Absent)
 }
 
 /// When files of a checkout were written last.
@@ -96,13 +102,13 @@ mod tests {
         );
         let lock = Repository::open(&linked)?.index_lock_path();
         assert!(!lock.exists());
-        assert!(is_written(&lock)?);
+        assert_eq!(written_sight(&lock)?, LockSight::Held(None));
         let before = CheckoutLook::first(&linked).ok_or("HEAD names the commit")?;
         assert_eq!(before, before.again(), "Git wrote nothing");
 
         git(&linked, &["reset", "--quiet", "--hard"]);
         assert!(lock.with_file_name("locked").exists());
-        assert!(!is_written(&lock)?);
+        assert_eq!(written_sight(&lock)?, LockSight::Absent);
         assert_ne!(before, before.again(), "Git wrote the source");
         Ok(())
     }

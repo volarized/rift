@@ -56,6 +56,10 @@ const SEED_BATCH_FILES: usize = 32;
 /// for other reads, and the build asks whether it stops.
 const PARSE_BATCH_FILES: usize = 32;
 
+/// What ends a build of committed files: the signal asked on the calling thread, and the one
+/// asked on many.
+pub type BuildSignals<'a> = (&'a dyn Fn() -> bool, &'a (dyn Fn() -> bool + Sync));
+
 mod generations;
 
 pub use generations::HistoryFill;
@@ -345,7 +349,7 @@ impl WorkspaceIndex {
             (&listed, None, None, false),
             limits,
             (text_inclusion, languages),
-            (selection, &|| false),
+            (selection, (&|| false, &|| false)),
             read,
             (cache, documentation),
         )
@@ -353,8 +357,12 @@ impl WorkspaceIndex {
 
     /// Builds one selected Git index or commit through the shared source selection.
     ///
+    /// The first signal is asked on the calling thread, before each file, so a caller can also
+    /// pause there. The second is asked on many threads, by the work after the last file.
+    ///
     /// # Errors
-    /// Refuses incomplete inventories, invalid paths, configuration or analysis bounds.
+    /// Refuses incomplete inventories, invalid paths, configuration or analysis bounds, and a
+    /// build that either signal cancelled.
     pub fn at_source_selection(
         selected: &rift_history::GitSourceSelection,
         limits: WorkspaceIndexLimits,
@@ -365,7 +373,7 @@ impl WorkspaceIndex {
         ),
         cache: crate::WorkspaceContentCache,
         selection: &dyn Fn(&str) -> bool,
-        cancelled: &dyn Fn() -> bool,
+        signals: BuildSignals<'_>,
     ) -> Result<Self, RiftError> {
         let repository = selected.repository();
         let visible = RevisionPaths::build(repository.root(), visibility)?;
@@ -387,7 +395,7 @@ impl WorkspaceIndex {
             ),
             limits,
             (text_inclusion, languages),
-            (selection, cancelled),
+            (selection, signals),
             &mut |file, limit| repository.blob_bytes(file, limit).map(Some),
             (cache, crate::SnapshotDocumentation::Collected),
         )
@@ -406,7 +414,7 @@ impl WorkspaceIndex {
             &rift_core::TextFileInclusion,
             &rift_core::LanguageFileSelections,
         ),
-        (selection, cancelled): (&PathSelection<'_>, &dyn Fn() -> bool),
+        (selection, (cancelled, ended)): (&PathSelection<'_>, BuildSignals<'_>),
         read: &mut CommittedBytes<'_>,
         (cache, documentation): (crate::WorkspaceContentCache, crate::SnapshotDocumentation),
     ) -> Result<Self, RiftError> {
@@ -504,7 +512,7 @@ impl WorkspaceIndex {
                 crate::workspace::IndexLineage::detached(),
                 crate::workspace::ReadProof::default(),
             ),
-            (None, documentation, &|| false),
+            (None, documentation, ended),
         )
     }
 }
@@ -1154,7 +1162,7 @@ path = "src/lib.rs"
                 ),
                 crate::WorkspaceContentCache::default(),
                 &|path| path == "src/from.rs",
-                cancelled,
+                (cancelled, &|| false),
             )
         };
         let asked = std::cell::Cell::new(0_usize);
@@ -1177,6 +1185,78 @@ path = "src/lib.rs"
             .expect_err("a cancelled build");
             assert_eq!(error.slug(), errors::index::workspace_cancelled::SLUG);
         }
+    }
+
+    /// The work after the last file asks the second signal, and ends once it cancels.
+    #[test]
+    fn a_selected_build_ends_in_the_work_after_its_files() {
+        let directory = committed_module_workspace();
+        let (repository, head) = open_head(directory.path());
+        let selected = repository
+            .select_source(rift_history::GitSourceState::Commit(head), None)
+            .expect("selected commit");
+        let listed = selected.files(&|_| true).expect("every file");
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let count = std::sync::atomic::Ordering::SeqCst;
+        let build = |last: usize| {
+            asked.store(0, count);
+            WorkspaceIndex::at_source_selection(
+                &selected,
+                WorkspaceIndexLimits::default(),
+                (&listed, &SourceVisibility::default()),
+                (
+                    &rift_core::TextFileInclusion::default(),
+                    &rift_core::LanguageFileSelections::default(),
+                ),
+                crate::WorkspaceContentCache::default(),
+                &|_| true,
+                (&|| false, &|| asked.fetch_add(1, count) >= last),
+            )
+        };
+        build(usize::MAX).expect("a build nobody cancels");
+        let steps = asked.load(count);
+        assert!(steps >= 2, "between the steps of the work: {steps}");
+        for last in [0, 1] {
+            let error = build(last).expect_err("a cancelled build");
+            assert_eq!(error.slug(), errors::index::workspace_cancelled::SLUG);
+        }
+    }
+
+    /// The documentation of a commit asks the second signal at each file it can come from.
+    #[test]
+    fn the_documentation_of_a_commit_ends_with_its_build() {
+        let directory = committed_module_workspace();
+        let (repository, head) = open_head(directory.path());
+        let listed = repository.tree_files(&head, &|_| true).expect("every file");
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let count = std::sync::atomic::Ordering::SeqCst;
+        let questions = |documentation: crate::SnapshotDocumentation| {
+            asked.store(0, count);
+            WorkspaceIndex::from_git_files(
+                (&repository, rift_protocol::identity::SymbolNamespace::Local),
+                (&listed, None, None, false),
+                WorkspaceIndexLimits::default(),
+                (
+                    &rift_core::TextFileInclusion::default(),
+                    &rift_core::LanguageFileSelections::default(),
+                ),
+                (
+                    &|_| true,
+                    (&|| false, &|| {
+                        asked.fetch_add(1, count);
+                        false
+                    }),
+                ),
+                &mut |file, bytes_max| repository.blob_bytes(file, bytes_max).map(Some),
+                (crate::WorkspaceContentCache::default(), documentation),
+            )
+            .expect("a build nobody cancels");
+            asked.load(count)
+        };
+        let without = questions(crate::SnapshotDocumentation::LeftOut);
+        let with = questions(crate::SnapshotDocumentation::Collected);
+        assert!(listed.len() >= 3, "{listed:?}");
+        assert!(with >= without + listed.len(), "{with} after {without}");
     }
 
     /// Runs `build` on a pool where a build parses two files at once.
@@ -1259,10 +1339,13 @@ path = "src/lib.rs"
                 ),
                 crate::WorkspaceContentCache::default(),
                 &|_| true,
-                &|| {
-                    asked.set(asked.get() + 1);
-                    asked.get() > last
-                },
+                (
+                    &|| {
+                        asked.set(asked.get() + 1);
+                        asked.get() > last
+                    },
+                    &|| false,
+                ),
             );
             (asked.get(), built.err().map(|error| error.slug()))
         };

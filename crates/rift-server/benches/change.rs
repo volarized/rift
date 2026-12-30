@@ -50,8 +50,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             to: LocalState::default(),
             ..Default::default()
         },
-        &current,
+        (&current).into(),
         limits,
+        &|| false,
     )?;
     eprintln!(
         "one-file change in 1000-file repository: {:?}",
