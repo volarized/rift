@@ -1077,7 +1077,9 @@ mod captured_search_startup_tests {
         std::fs::write(directory.join("lib.rs"), modules.concat())?;
         let root = directory.canonicalize()?;
         let limits = super::super::WorkspaceIndexLimits::default();
-        Ok(RiftMcp::build_settled(&root, limits).await?)
+        let server = RiftMcp::build_settled(&root, limits).await?;
+        server.search_index_ready().await?;
+        Ok(server)
     }
 
     /// A proxy reads the hits of one project as one message. Hits that do not fit it are

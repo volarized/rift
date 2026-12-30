@@ -1058,6 +1058,18 @@ impl RiftMcp {
             })?
     }
 
+    /// Waits for the current lexical commit and its trigram batches before a fixture reads.
+    async fn search_index_ready(&self) -> Result<(), RiftError> {
+        self.lexical_committed().await?;
+        loop {
+            let landed = self.lexical.landed();
+            if self.lexical.trigrams_ready() {
+                return Ok(());
+            }
+            landed.await;
+        }
+    }
+
     /// Builds a storage-backed fixture after production preparation completes.
     async fn build_settled_with_storage(
         root: &Path,
@@ -7467,14 +7479,8 @@ done
         initial: crate::validation::InitialWorkspacePreparation,
     ) -> TestResult {
         crate::validation::prepare_initial_workspace_from(&assembled.context, initial).await?;
-        assembled.server.lexical_committed().await?;
-        loop {
-            let landed = assembled.server.lexical.landed();
-            if assembled.server.lexical.trigrams_ready() {
-                return Ok(());
-            }
-            landed.await;
-        }
+        assembled.server.search_index_ready().await?;
+        Ok(())
     }
 
     async fn preparation_resource(
