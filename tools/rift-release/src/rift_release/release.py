@@ -31,10 +31,9 @@ WINDOWS_TARGETS: Final = frozenset(
 )
 SOURCE_DATE_EPOCH: Final = 0
 ZIP_DATE: Final = (1980, 1, 1, 0, 0, 0)
-# Versions up to v0.0.127 refuse an update above these bounds. Later versions accept
-# archives and programs up to 200 MiB.
-UPDATE_ARCHIVE_BYTES_MAX: Final = 128 * 1024 * 1024
-UPDATE_BINARY_BYTES_MAX: Final = 128 * 1024 * 1024
+# The updater accepts no larger archive or program since v0.0.128.
+UPDATE_ARCHIVE_BYTES_MAX: Final = 200 * 1024 * 1024
+UPDATE_BINARY_BYTES_MAX: Final = 200 * 1024 * 1024
 UPDATE_DOCUMENT_BYTES_MAX: Final = 4 * 1024 * 1024
 # Third-party notices follow Rift's own license inside the archive's LICENSE.md member, so the
 # updater's three-member archive layout stays unchanged.

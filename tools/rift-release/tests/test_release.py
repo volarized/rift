@@ -114,11 +114,11 @@ def test_packaging_refuses_binary_above_installed_updater_bound(
 ) -> None:
     binary = tmp_path / release.binary_name(target)
     with binary.open("wb") as stream:
-        stream.truncate(128 * 1024 * 1024 + 1)
+        stream.truncate(200 * 1024 * 1024 + 1)
     binary.chmod(0o755)
     output = tmp_path / "dist"
 
-    with pytest.raises(ValueError, match=r"134217729 bytes, expected 1 to 134217728"):
+    with pytest.raises(ValueError, match=r"209715201 bytes, expected 1 to 209715200"):
         release.package_release(
             tmp_path, "v1.2.3", target, binary, notices_file(tmp_path), output
         )
