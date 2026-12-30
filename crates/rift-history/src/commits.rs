@@ -11,8 +11,10 @@ use gix::bstr::{BStr, BString, ByteSlice as _, ByteVec as _};
 use rift_error::{RiftError, errors};
 
 use crate::repository::{
-    ChangedPathRecorder, Repository, ResolvedRevision, TreeFile, commit_author, tree_entries,
+    ChangedPathRecorder, NamedTree, RecordedChange, Repository, ResolvedRevision, TreeFile,
+    commit_author, tree_entries,
 };
+use crate::spelling::FolderNames;
 
 /// One first-parent commit a window holds, with the parent it is compared
 /// with.
@@ -553,9 +555,9 @@ impl Repository {
         })
     }
 
-    /// Lists the committed regular files `base` and `head` hold differently,
+    /// Lists the committed regular files `base` and `head` serve differently,
     /// workspace-relative, passing `includes`, sorted, with the blob each
-    /// side holds. A `base` of `None` compares against the empty tree, so
+    /// side serves. A `base` of `None` compares against the empty tree, so
     /// every file `head` holds is an addition.
     ///
     /// The comparison is by blob object id alone and tracks no rename.
@@ -593,24 +595,51 @@ impl Repository {
                     .fail();
             }
         }
-        let blobs = recorder
-            .into_changes()
-            .into_iter()
-            .map(|change| ChangedBlob {
-                old: change.old.map(|(blob, executable)| TreeFile {
-                    executable,
-                    path: change.path.clone(),
-                    blob,
-                }),
-                new: change.new.map(|(blob, executable)| TreeFile {
-                    executable,
-                    path: change.path.clone(),
-                    blob,
-                }),
-                path: change.path,
-            })
-            .collect();
+        let (base_names, head_names) = (FolderNames::default(), FolderNames::default());
+        let base = base_tree.as_ref().map(|tree| (tree, &base_names));
+        let mut blobs = Vec::new();
+        for change in recorder.into_changes() {
+            blobs.extend(self.changed_blob(change, (base, (&head_tree, &head_names)))?);
+        }
         Ok(ChangedBlobs { blobs })
+    }
+
+    /// The files `base` and `head` serve at the path of `change`, or `None` when they are the
+    /// same file under two spellings.
+    fn changed_blob(
+        &self,
+        change: RecordedChange,
+        (base, head): (Option<NamedTree<'_, '_>>, NamedTree<'_, '_>),
+    ) -> Result<Option<ChangedBlob>, RiftError> {
+        let (old, new) = if self.needs_lookup(&change, base.is_some()) {
+            let old = match base {
+                Some(base) => self.served_file(base, &change.path)?,
+                None => None,
+            };
+            (old, self.served_file(head, &change.path)?)
+        } else {
+            let file = |(blob, executable)| TreeFile {
+                path: change.path.clone(),
+                stored: None,
+                blob,
+                executable,
+            };
+            (change.old.map(file), change.new.map(file))
+        };
+        let state = |file: &TreeFile| (file.blob, file.executable);
+        let is_same = old.as_ref().map(state) == new.as_ref().map(state);
+        Ok((!is_same).then_some(ChangedBlob {
+            path: change.path,
+            old,
+            new,
+        }))
+    }
+
+    /// Whether a side can serve another file at the path of `change` than the comparison of
+    /// stored names tells: one spelling of a name can come or go while the other stays.
+    fn needs_lookup(&self, change: &RecordedChange, has_base: bool) -> bool {
+        let is_one_sided = has_base && (change.old.is_none() || change.new.is_none());
+        change.respelled || (is_one_sided && self.workspace.can_respell(&change.path))
     }
 }
 

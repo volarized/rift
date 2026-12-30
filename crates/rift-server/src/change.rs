@@ -184,16 +184,40 @@ impl SelectedSide {
         })
     }
 
-    /// Whether the rules of this checkout leave out the saved file at `path`. A file that is
-    /// gone from the checkout is not left out: it was removed.
-    fn ignores(&self, path: &str) -> bool {
+    /// Whether the rules of this checkout leave out the saved file at `path`, or the one with
+    /// the name `other` stores for it. A file that is gone from the checkout is not left out:
+    /// it was removed.
+    fn ignores(&self, path: &str, other: &Self) -> bool {
         let Some(policy) = &self.policy else {
             return false;
         };
-        let file = self.root.join(path);
         !self.identities.contains_key(path)
-            && !policy.visible(&file)
-            && std::fs::symlink_metadata(&file).is_ok()
+            && ignored_saved_file(
+                path,
+                other.stored_name(path),
+                policy.visible(&self.root.join(path)),
+                |name| {
+                    std::fs::symlink_metadata(self.root.join(name))
+                        .ok()
+                        .map(|m| m.file_type())
+                },
+            )
+    }
+
+    /// The name this side stores the file at `path` under.
+    fn stored_name<'path>(&'path self, path: &'path str) -> &'path str {
+        let file = self.files.get(path);
+        file.map_or(path, rift_history::TreeFile::stored_path)
+    }
+
+    /// Whether this side holds a file stored as `name` that is another one than its file at
+    /// `path`. Where the file system finds one file by both names, there is no other.
+    fn holds_beside(&self, name: &str, path: &str) -> Result<bool, RiftError> {
+        if let Some(selected) = &self.selected {
+            return selected.holds(name);
+        }
+        let found = |name: &str| std::fs::canonicalize(self.root.join(name)).ok();
+        Ok(found(name).is_some_and(|file| found(path) != Some(file)))
     }
 
     /// Whether the saved file at `path` holds what `other` holds there. Git's index tells that
@@ -202,9 +226,10 @@ impl SelectedSide {
         let Some(snapshot) = &self.snapshot else {
             return false;
         };
-        std::fs::File::open(self.root.join(path))
+        let name = other.stored_name(path);
+        std::fs::File::open(self.root.join(name))
             .ok()
-            .and_then(|file| snapshot.blob(path, &file))
+            .and_then(|file| snapshot.blob(name, &file))
             .is_some_and(|proven| other.identities.get(path) == Some(&Stamp::from(proven)))
     }
 
@@ -1152,6 +1177,7 @@ impl<'a> Comparison<'a> {
         }
         let mut edited = std::collections::BTreeSet::new();
         leave_out_ignored(&mut paths, (&before, &after), &mut edited);
+        let [left_kept, right_kept] = kept_under_another_name(&paths, (&before, &after))?;
         // A commit in memory is placed by what the checkout holds beside its files, build
         // outputs for one, as saved files are. One built from the repository is not, so two
         // commits are both read from memory or both built. Without a file to compare, neither
@@ -1177,6 +1203,8 @@ impl<'a> Comparison<'a> {
                 // A compared file can bring in an ignored one that depends on it.
                 leave_out_ignored(&mut left.paths, (&before, &after), &mut edited);
                 right.paths.clone_from(&left.paths);
+                left.paths.retain(|path| !left_kept.contains(path));
+                right.paths.retain(|path| !right_kept.contains(path));
                 warn_ignored(&edited);
                 if same_repository && selection.from.profile == selection.to.profile {
                     left.leave_out_shared(&mut right);
@@ -1469,6 +1497,23 @@ pub fn search_change(
 #[cfg(test)]
 mod tests;
 
+/// The policy checks the composed path even when the checkout keeps the two spellings
+/// apart. A file still present only under its stored spelling has no live address.
+fn ignored_saved_file(
+    path: &str,
+    stored: &str,
+    visible: bool,
+    entry: impl Fn(&str) -> Option<std::fs::FileType>,
+) -> bool {
+    if path == stored {
+        return !visible && entry(path).is_some();
+    }
+    if entry(path).is_some() {
+        return !visible;
+    }
+    entry(stored).is_some_and(|kind| kind.is_file())
+}
+
 /// Takes out of `paths` what the rules of a checkout ignore: what it has there is not known, so
 /// there is nothing to compare it with. Adds to `edited` the files that are not proven to hold
 /// what the other side holds.
@@ -1478,9 +1523,9 @@ fn leave_out_ignored(
     edited: &mut std::collections::BTreeSet<String>,
 ) {
     paths.retain(|path| {
-        let (ignoring, other) = if before.ignores(path) {
+        let (ignoring, other) = if before.ignores(path, after) {
             (before, after)
-        } else if after.ignores(path) {
+        } else if after.ignores(path, before) {
             (after, before)
         } else {
             return true;
@@ -1490,6 +1535,35 @@ fn leave_out_ignored(
         }
         false
     });
+}
+
+/// The paths at which one side alone is compared, for `before` and for `after` those where the
+/// other side holds the same file under its stored name.
+///
+/// Two spellings stand for one file, unless a side holds both: they are two files then, and the
+/// one that both sides hold is not compared with the other, which came or went. Where the other
+/// is served, an edit of the first has no address to be listed at.
+fn kept_under_another_name(
+    paths: &std::collections::BTreeSet<String>,
+    (before, after): (&SelectedSide, &SelectedSide),
+) -> Result<[std::collections::BTreeSet<String>; 2], RiftError> {
+    let [mut left_kept, mut right_kept] = [const { std::collections::BTreeSet::new() }; 2];
+    let on_both = |path: &&String| {
+        before.identities.contains_key(*path) && after.identities.contains_key(*path)
+    };
+    for path in paths.iter().filter(on_both) {
+        let (was, is) = (before.stored_name(path), after.stored_name(path));
+        if was == is {
+            continue;
+        }
+        if after.holds_beside(was, path)? {
+            left_kept.insert(path.clone());
+        }
+        if before.holds_beside(is, path)? {
+            right_kept.insert(path.clone());
+        }
+    }
+    Ok([left_kept, right_kept])
 }
 
 /// Names the edited files that [`leave_out_ignored`] took out: the answer says nothing of them.

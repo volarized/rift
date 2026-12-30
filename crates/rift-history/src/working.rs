@@ -116,7 +116,7 @@ impl WorkingForms<'_> {
     /// Returns [`RiftError`] for a blob past `bytes_max`, an unreadable
     /// object store or attribute file, or a conversion that fails.
     pub fn form(&mut self, file: &TreeFile, bytes_max: usize) -> Result<WorkingForm, RiftError> {
-        self.convert(&file.path, Conversion::ToWorktree(file, bytes_max))
+        self.convert(file.stored_path(), Conversion::ToWorktree(file, bytes_max))
     }
 
     /// Converts captured worktree bytes to repository form using Git's index and attributes.
@@ -255,7 +255,7 @@ fn attribute_value(selected: &gix::attrs::search::Outcome, name: &str) -> Option
 }
 
 /// The repository-relative spelling of a workspace-relative `path`.
-fn repository_path(prefix: &str, path: &str) -> String {
+pub(crate) fn repository_path(prefix: &str, path: &str) -> String {
     if prefix.is_empty() {
         path.to_owned()
     } else {

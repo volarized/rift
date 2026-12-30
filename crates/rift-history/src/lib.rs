@@ -14,6 +14,7 @@ mod git_index;
 mod names;
 mod repository;
 mod source;
+mod spelling;
 mod status;
 mod working;
 mod worktrees;

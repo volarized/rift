@@ -941,6 +941,64 @@ mod tests {
         Ok(())
     }
 
+    /// Two files of a commit can have one path, and the commit serves one of them. When that
+    /// one goes, the generation holds the other, as the commit does.
+    #[test]
+    fn seeded_generations_hold_the_file_a_commit_serves_under_two_spellings()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const DECOMPOSED: &str = "cafe\u{301}.rs";
+        const COMPOSED: &str = "caf\u{e9}.rs";
+        let states: [&[(&str, &str)]; 5] = [
+            &[(DECOMPOSED, "one.rs")],
+            &[(DECOMPOSED, "one.rs"), (COMPOSED, "two.rs")],
+            &[(DECOMPOSED, "one.rs")],
+            &[(DECOMPOSED, "one.rs"), (COMPOSED, "two.rs")],
+            &[(DECOMPOSED, "two.rs")],
+        ];
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        init(root);
+        git(root, &["config", "core.precomposeUnicode", "false"]);
+        std::fs::write(root.join("one.rs"), "pub fn one() {}\n")?;
+        std::fs::write(root.join("two.rs"), "pub fn two() {}\n")?;
+        commit_all(root, "base");
+        let repository = Repository::open(root)?;
+        for files in states {
+            for name in [DECOMPOSED, COMPOSED] {
+                git(root, &["update-index", "--force-remove", name]);
+            }
+            for (name, text) in files {
+                let blob = rift_history::fixture::hash_object(root, text);
+                let entry = format!("100644,{blob},{name}");
+                git(root, &["update-index", "--add", "--cacheinfo", &entry]);
+            }
+            git(root, &["commit", "-q", "-m", "change the spellings"]);
+        }
+        let visibility = SourceVisibility::default();
+        let index = WorkspaceIndex::build(
+            root,
+            WorkspaceIndexLimits::default(),
+            &visibility,
+            &rift_core::TextFileInclusion::default(),
+        )?;
+        let view = WorkspaceContentCache::default()
+            .for_workspace(root)?
+            .repository_view(&SymbolNamespace::Local, "policy")?
+            .expect("versioned root");
+        index.seed_repository_generations(&visibility, states.len(), &view, &|| false)?;
+        for back in 0..states.len() {
+            let revision = repository.resolve(&format!("HEAD~{back}"))?;
+            let seeded = view.commit(&revision.commit_id())?.expect("seeded commit");
+            let served = repository
+                .tree_file(&revision, COMPOSED)?
+                .expect("the commit serves one of the two");
+            let held = view.file(seeded.id, &ProjectPath::new(COMPOSED)?)?;
+            let held = held.map(|file| file.source.as_bytes().to_vec());
+            assert_eq!(held, Some(repository.blob_bytes(&served, 1_024)?), "{back}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn default_commit_generations_track_mode_changes_removals_and_cancellation()
     -> Result<(), Box<dyn std::error::Error>> {

@@ -670,3 +670,32 @@ fn source_projection_rows(
         .collect::<Vec<_>>();
     Ok(actual)
 }
+
+/// #2069: the path an index lists reads the same saved bytes through the sources reader.
+#[test]
+fn saved_sources_read_the_composed_path_the_index_lists() -> TestResult {
+    for stored in ["caf\u{e9}.rs", "cafe\u{301}.rs"] {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let bytes = b"pub fn accent() {}\r\n";
+        fs::write(root.join(stored), bytes)?;
+        let index = rift_index::WorkspaceIndex::build(
+            root,
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+        )?;
+        let (policy, cache) = reader(root);
+        for file in index.files() {
+            assert_eq!(file.path().as_str(), "caf\u{e9}.rs");
+            let uri = address(&[], file.path().as_str());
+            let source = super::local_source_bytes(&uri, &policy, &cache)?;
+            assert_eq!(source.bytes(), bytes);
+        }
+        assert_eq!(
+            index.files().count(),
+            usize::from(root.join("caf\u{e9}.rs").exists())
+        );
+    }
+    Ok(())
+}

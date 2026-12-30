@@ -1142,6 +1142,122 @@ fn change_answers_the_rest_when_a_commit_holds_a_name_no_project_path_spells() -
     Ok(())
 }
 
+/// A commit can hold a name in decomposed Unicode. Its file is compared under the composed one.
+#[test]
+fn change_names_a_file_with_a_decomposed_name_by_its_composed_path() -> TestResult {
+    let fixture = Fixture::baseline(&[("src/lib.rs", "pub fn kept() {}\n")])?;
+    let root = fixture.directory.path();
+    for (branch, source) in [
+        ("before", "pub fn beacon() {}\n"),
+        ("after", "pub fn beacon() {}\npub fn maple() {}\n"),
+    ] {
+        let files = [("cafe\u{301}.rs".as_bytes(), source)];
+        let branch = format!("refs/heads/{branch}");
+        rift_history::fixture::commit_raw_paths(root, &files, &branch);
+    }
+
+    let answer = fixture.search(&json!({
+        "change": {"from": {"revision": "before"}, "to": {"revision": "after"}}
+    }))?;
+
+    assert_eq!(
+        changes(&answer),
+        [(
+            "maple".to_owned(),
+            "added".to_owned(),
+            None,
+            Some("caf\u{e9}.rs".to_owned())
+        )]
+    );
+    Ok(())
+}
+
+/// A commit can hold two files whose names differ in their Unicode form alone. The one that
+/// the other commit holds too is the same file there, and the other came or went.
+#[test]
+fn change_takes_no_file_for_another_one_with_the_same_name_in_another_form() -> TestResult {
+    let fixture = Fixture::baseline(&[("src/lib.rs", "pub fn kept() {}\n")])?;
+    let root = fixture.directory.path();
+    let decomposed = ("cafe\u{301}.rs".as_bytes(), "pub fn beacon() {}\n");
+    let composed = ("caf\u{e9}.rs".as_bytes(), "pub fn maple() {}\n");
+    let commit = rift_history::fixture::commit_raw_paths;
+    commit(root, &[decomposed], "refs/heads/one");
+    commit(root, &[decomposed, composed], "refs/heads/both");
+
+    for (from, to, kind) in [("one", "both", "added"), ("both", "one", "removed")] {
+        let answer = fixture.search(&json!({
+            "change": {"from": {"revision": from}, "to": {"revision": to}}
+        }))?;
+        let changes = changes(&answer);
+        let named: Vec<_> = changes
+            .iter()
+            .map(|change| (&*change.0, &*change.1))
+            .collect();
+        assert_eq!(named, [("maple", kind)], "{from} to {to}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_stored_name_is_ignored_only_while_the_unserved_file_is_there() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let file = tempfile::NamedTempFile::new_in(directory.path())?;
+    let regular = file.as_file().metadata()?.file_type();
+    let folder = directory.path().metadata()?.file_type();
+    let path = "caf\u{e9}.rs";
+    let stored = "cafe\u{301}.rs";
+    for (names, ignored) in [
+        (vec![stored], true),
+        (vec![path, stored], false),
+        (vec![path], false),
+        (vec![], false),
+    ] {
+        assert_eq!(
+            ignored_saved_file(path, stored, true, |name| names
+                .contains(&name)
+                .then_some(regular)),
+            ignored,
+            "{names:?}"
+        );
+    }
+    let directory_entry = |name: &str| (name == stored).then_some(folder);
+    assert!(!ignored_saved_file(path, stored, true, directory_entry));
+    Ok(())
+}
+
+/// Linux and Windows keep the two Unicode forms of a name apart and do not serve the decomposed
+/// one from a working tree. An unedited file with such a name is no change there either.
+#[test]
+fn change_finds_no_change_in_a_clean_checkout_with_a_decomposed_name() -> TestResult {
+    let fixture = Fixture::baseline(&[("src/lib.rs", "pub fn kept() {}\n")])?;
+    let root = fixture.directory.path();
+    rift_history::fixture::git(root, &["config", "core.precomposeUnicode", "false"]);
+    fs::write(root.join("cafe\u{301}.rs"), "pub fn beacon() {}\n")?;
+    commit_all(root, "add a file with a decomposed name");
+
+    let answer = fixture.search(&json!({
+        "change": {"from": {"revision": "HEAD"}, "to": {}}
+    }))?;
+
+    assert!(changes(&answer).is_empty(), "{answer:?}");
+    let saved = root.join("cafe\u{301}.rs");
+    fs::remove_file(&saved)?;
+    fs::create_dir(saved)?;
+    let removed = fixture.search(&json!({
+        "change": {"from": {"revision": "HEAD"}, "to": {}}
+    }))?;
+    assert_eq!(
+        changes(&removed),
+        [(
+            "beacon".to_owned(),
+            "removed".to_owned(),
+            Some("caf\u{e9}.rs".to_owned()),
+            None
+        )]
+    );
+    Ok(())
+}
+
 /// `paths` narrows which changed paths are compared, through the same glob
 /// engine every other selector uses.
 #[test]
