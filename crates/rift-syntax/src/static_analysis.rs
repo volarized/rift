@@ -2477,7 +2477,7 @@ impl StaticFacts {
         ];
         if lengths
             .into_iter()
-            .any(|length| length > limits.syntax_elements_max())
+            .any(|length| !limits.accepts_rows(length))
         {
             return errors::syntax::facts_count_exceeded().fail();
         }
@@ -2490,7 +2490,7 @@ impl StaticFacts {
             .rust_uses()
             .iter()
             .try_fold(0_usize, |count, row| count.checked_add(row.path.len()));
-        if components.is_none_or(|count| count > limits.syntax_elements_max()) {
+        if components.is_none_or(|count| !limits.accepts_rows(count)) {
             return errors::syntax::facts_count_exceeded().fail();
         }
         Ok(())
@@ -2504,7 +2504,7 @@ impl StaticFacts {
                 && Self::scope_valid(row.scope, valid)
                 && row.scope.encloses(row.range)
                 && !row.path.is_empty()
-                && row.path.len() <= limits.syntax_depth_max()
+                && limits.accepts_depth(row.path.len())
                 && row
                     .path
                     .iter()
@@ -2525,7 +2525,7 @@ impl StaticFacts {
                 .chain(&self.0.rust_branch_values)
                 .all(|(call, arguments)| {
                     valid(*call)
-                        && arguments.len() <= limits.syntax_elements_max()
+                        && limits.accepts_rows(arguments.len())
                         && arguments
                             .iter()
                             .all(|argument| valid(*argument) && contains(*call, *argument))
@@ -2913,7 +2913,7 @@ impl StaticFacts {
                 && initializer
                     .base
                     .is_none_or(|base| valid(base) && initializer.class.encloses(base))
-                && initializer.fields.len() <= limits.syntax_elements_max()
+                && limits.accepts_rows(initializer.fields.len())
                 && initializer.fields.iter().all(|field| {
                     valid(field.name)
                         && valid(field.annotation)
@@ -3105,7 +3105,7 @@ enum Grammar<'source> {
     /// With the places the parser could not read.
     Rust(
         &'static rust::Kinds,
-        rift_core::LoopBudget,
+        crate::provider::RowBudget,
         Vec<ByteRange>,
         rust::Macros<'source>,
     ),
@@ -3142,8 +3142,17 @@ enum GrammarRows {
     JavaScript(javascript::ModuleRows),
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static ANCESTOR_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) struct Capture<'source> {
     grammar: Grammar<'source>,
+    /// Outermost opaque Rust node or JavaScript ancestor that excludes value references.
+    opaque: Option<usize>,
+    unions: Vec<(usize, ByteRange, Option<ByteRange>)>,
+    functions: Vec<(usize, usize)>,
     source: &'source str,
     facts: StaticFacts,
     edge_heritage: &'static heritage_edges::EdgeHeritageKinds,
@@ -3152,6 +3161,9 @@ pub(crate) struct Capture<'source> {
 impl<'source> Capture<'source> {
     pub(crate) fn for_javascript(source: &'source str) -> Self {
         Self {
+            opaque: None,
+            unions: Vec::new(),
+            functions: Vec::new(),
             grammar: Grammar::JavaScript(
                 javascript::kinds(),
                 javascript::Documentation::default(),
@@ -3168,6 +3180,9 @@ impl<'source> Capture<'source> {
         dialect: crate::typescript::TypeScriptDialect,
     ) -> Self {
         Self {
+            opaque: None,
+            unions: Vec::new(),
+            functions: Vec::new(),
             grammar: Grammar::JavaScript(
                 javascript::edge_typescript_kinds(dialect),
                 javascript::Documentation::default(),
@@ -3181,6 +3196,9 @@ impl<'source> Capture<'source> {
 
     pub(crate) fn for_edge_python(source: &'source str) -> Self {
         Self {
+            opaque: None,
+            unions: Vec::new(),
+            functions: Vec::new(),
             grammar: Grammar::Python(
                 python_edges::edge_python_kinds(),
                 python_edges::Names::default(),
@@ -3193,9 +3211,12 @@ impl<'source> Capture<'source> {
 
     pub(crate) fn for_rust(source: &'source str, limits: SyntaxLimits) -> Self {
         Self {
+            opaque: None,
+            unions: Vec::new(),
+            functions: Vec::new(),
             grammar: Grammar::Rust(
                 rust::kinds(),
-                rift_core::LoopBudget::new(limits.syntax_elements_max()),
+                crate::provider::RowBudget::new(limits),
                 Vec::new(),
                 rust::Macros::default(),
             ),
@@ -3208,8 +3229,39 @@ impl<'source> Capture<'source> {
     pub(crate) fn record(
         &mut self,
         visited: crate::extract::Visited<'_, '_>,
+        depth: usize,
     ) -> Result<(), RiftError> {
         let syntax_element = visited.syntax_element();
+        // A recovery node can be extra and still have named children. End
+        // the preceding sibling's exclusion before any early return.
+        self.opaque = self.opaque.filter(|start| *start < depth);
+        let mut blocked = self.opaque.is_some();
+        match &mut self.grammar {
+            Grammar::Python(kinds, names) => kinds.enter(visited, depth, self.source, names),
+            Grammar::Rust(kinds, ..) => {
+                #[cfg(test)]
+                ANCESTOR_VISITS.set(ANCESTOR_VISITS.get() + 1);
+                blocked |= syntax_element.is_error() || syntax_element.is_missing();
+                if blocked || kinds.opaque(syntax_element) {
+                    self.opaque.get_or_insert(depth);
+                }
+            }
+            Grammar::JavaScript(kinds, ..) => {
+                if kinds.excludes_values(syntax_element) {
+                    self.opaque.get_or_insert(depth);
+                }
+                while self
+                    .functions
+                    .last()
+                    .is_some_and(|(level, _)| *level >= depth)
+                {
+                    self.functions.pop();
+                }
+                if kinds.function_scopes.contains(&syntax_element.kind_id()) {
+                    self.functions.push((depth, visited.position()));
+                }
+            }
+        }
         if (syntax_element.is_error() || syntax_element.is_missing())
             && let Grammar::Rust(kinds, _, unread, _) = &mut self.grammar
         {
@@ -3230,11 +3282,27 @@ impl<'source> Capture<'source> {
                 kinds.record_edge(visited, self.source, &mut self.facts.0, names)
             }
             Grammar::JavaScript(kinds, documentation, modules) => {
-                kinds.record(visited, self.source, documentation, &mut self.facts.0)?;
+                kinds.record_type_union_branch(
+                    visited,
+                    depth,
+                    &mut self.unions,
+                    &mut self.facts.0,
+                )?;
+                kinds.record(
+                    visited,
+                    self.source,
+                    documentation,
+                    &mut self.facts.0,
+                    blocked,
+                    self.functions.last().map(|&(_, at)| visited.enclosing(at)),
+                )?;
                 modules.take(&mut self.facts.0);
                 Ok(())
             }
             Grammar::Rust(kinds, budget, _, macros) => {
+                if blocked {
+                    return Ok(());
+                }
                 kinds.record(visited, self.source, &mut self.facts.0, budget, macros)
             }
         }
@@ -3577,6 +3645,194 @@ mod rust_local_read_tests {
 mod typescript_union_branch_tests {
     use super::{StaticFacts, StaticFactsParts};
     use crate::{ByteRange, SyntaxLimits, SyntaxProvider, SyntaxSource, TypeScriptDialect};
+
+    #[test]
+    fn nested_expressions_keep_parent_visits_linear_across_languages() {
+        let n = 600;
+        let mut counts = Vec::new();
+        for (extension, opening, item, closing, suffix) in [
+            ("js", "const value = ", "{a:", "}", ";"),
+            ("js", "", "eval(", ")", ";"),
+            ("ts", "", "await ", "", ";"),
+            ("js", "var ", "[x,", "]", " = items;"),
+            ("ts", "var ", "[x,", "]", " = items;"),
+            ("py", "", "[x,", "]", " = items\n"),
+            ("py", "", "x = ", "", "\n"),
+            ("rs", "fn read() {", "f(x,", ")", ";}"),
+            ("java", "class Read {int run(){return ", "f(x,", ")", ";}}"),
+            ("c", "int run(){return ", "f(x,", ")", ";}"),
+        ] {
+            let text = format!("{opening}{}x{}{suffix}", item.repeat(n), closing.repeat(n));
+            let path = rift_core::ProjectPath::new(format!("sample.{extension}")).expect("path");
+            let provider = crate::registry::provider_for_extension(extension).expect("provider");
+            crate::extract::PARENT_STEPS.set(0);
+            let doc = provider
+                .analyze(
+                    SyntaxSource {
+                        path: &path,
+                        text: &text,
+                        identity: None,
+                    },
+                    SyntaxLimits::DEFAULT.for_index(),
+                )
+                .expect("nested expression");
+            let steps = crate::extract::PARENT_STEPS.get();
+            let elements = doc.syntax_elements().len();
+            counts.push((extension, item, steps, elements, doc.has_errors()));
+        }
+        assert!(
+            counts
+                .iter()
+                .all(|(_, _, steps, elements, errors)| !errors && *steps <= 32 * elements),
+            "{counts:?}"
+        );
+    }
+
+    #[test]
+    fn python_lists_and_calls_keep_parent_visits_linear() {
+        let path = rift_core::ProjectPath::new("sample.py").expect("path");
+        let provider = crate::registry::provider_for_extension("py").expect("Python");
+        for (start, end) in [("[x,", "]"), ("f(x,", ")")] {
+            let text = format!(
+                "def read(x):\n    return {}0{}\n",
+                start.repeat(1200),
+                end.repeat(1200)
+            );
+            crate::extract::PARENT_STEPS.set(0);
+            let doc = provider
+                .analyze(
+                    SyntaxSource {
+                        path: &path,
+                        text: &text,
+                        identity: None,
+                    },
+                    SyntaxLimits::DEFAULT.for_index(),
+                )
+                .expect("nested expression");
+            assert!(!doc.has_errors());
+            let steps = crate::extract::PARENT_STEPS.get();
+            let elements = doc.syntax_elements().len();
+            assert!(
+                steps <= 32 * elements,
+                "{steps} parent visits for {elements} elements"
+            );
+            let facts = doc.facts().static_facts().expect("facts");
+            assert_eq!(facts.python_local_reads().len(), 1200);
+            assert_eq!(facts.calls().len(), if end == ")" { 1200 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn deep_expressions_and_union_chains_visit_ancestors_once() {
+        let nested = format!("fn f() {{ {}1{}; }}", "(".repeat(1500), ")".repeat(1500));
+        let union = format!("type U = Promise<{}{{a:0}}>;", "{a:1} | ".repeat(1500));
+        for (extension, text) in [("ts", union), ("rs", nested)] {
+            let path = rift_core::ProjectPath::new(format!("sample.{extension}")).expect("path");
+            let provider = crate::registry::provider_for_extension(extension).expect("provider");
+            super::ANCESTOR_VISITS.set(0);
+            crate::extract::PARENT_STEPS.set(0);
+            let doc = provider
+                .analyze(
+                    SyntaxSource {
+                        path: &path,
+                        text: &text,
+                        identity: None,
+                    },
+                    SyntaxLimits::DEFAULT.for_index(),
+                )
+                .expect("deep expression");
+            assert!(!doc.has_errors());
+            let visits = super::ANCESTOR_VISITS.get();
+            assert!(crate::extract::PARENT_STEPS.get() <= 32 * doc.syntax_elements().len());
+            assert!((1500..=doc.syntax_elements().len()).contains(&visits));
+            if extension == "ts" {
+                assert_eq!(
+                    doc.facts()
+                        .static_facts()
+                        .expect("facts")
+                        .typescript_union_branches()
+                        .len(),
+                    1501
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nested_loops_check_each_identifier_without_rewalking_the_tree() {
+        let text = format!(
+            "function read({{item}}) {{ {} use(item); }}",
+            "for (let i = 0; i < 1; i++) ".repeat(1500)
+        );
+        let path = rift_core::ProjectPath::new("sample.js").expect("path");
+        let provider = crate::registry::provider_for_extension("js").expect("JavaScript");
+        crate::extract::PARENT_STEPS.set(0);
+        let document = provider
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text: &text,
+                    identity: None,
+                },
+                SyntaxLimits::DEFAULT.for_index(),
+            )
+            .expect("loop declarations");
+        let steps = crate::extract::PARENT_STEPS.get();
+        let elements = document.syntax_elements().len();
+        assert!(
+            steps <= 32 * elements,
+            "{steps} parent visits for {elements} elements"
+        );
+        assert!(
+            document
+                .symbols()
+                .iter()
+                .any(|symbol| symbol.name == "item")
+        );
+        assert_eq!(
+            document
+                .symbols()
+                .iter()
+                .filter(|symbol| symbol.name == "i")
+                .count(),
+            1500
+        );
+        assert!(
+            document
+                .facts()
+                .static_facts()
+                .expect("facts")
+                .references()
+                .iter()
+                .any(|reference| reference.target.start == text.rfind("item").expect("use") as u64)
+        );
+    }
+
+    #[test]
+    fn a_deep_rust_import_materializes_one_path() {
+        super::rust::IMPORT_STEPS.set(0);
+        let text = format!(
+            "pub fn kept() {{}} use {}b{};",
+            "a::{".repeat(4200),
+            "}".repeat(4200)
+        );
+        let path = rift_core::ProjectPath::new("sample.rs").expect("path");
+        let doc = crate::RustSyntaxProvider::default()
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text: &text,
+                    identity: None,
+                },
+                SyntaxLimits::DEFAULT.for_index(),
+            )
+            .expect("one leaf");
+        assert!(doc.symbols().iter().any(|symbol| symbol.name == "kept"));
+        let uses = doc.facts().static_facts().expect("facts").rust_uses();
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].path.len(), 4201);
+        assert_eq!(super::rust::IMPORT_STEPS.get(), 4200 * 3 + 1);
+    }
 
     #[test]
     fn test_typescript_union_branch_facts_restore_written_owner_union_and_branch() {

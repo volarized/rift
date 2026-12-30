@@ -232,15 +232,15 @@ pub(crate) fn check(
     let kinds = Kinds::resolve(grammar);
     let mut cursor = root.walk();
     let mut pending = vec![(root, 0)];
-    let mut left = limits.syntax_elements_max();
+    let mut visited = 0;
     let mut selected = Vec::new();
     while let Some((node, depth)) = pending.pop() {
-        if depth > limits.syntax_depth_max()
-            || left <= pending.len().saturating_add(node.named_child_count())
+        visited += 1;
+        if !limits.accepts_depth(depth)
+            || !limits.accepts_rows(visited + pending.len() + node.named_child_count())
         {
             return Ok(Vec::new());
         }
-        left -= 1;
         if node.kind_id() == kinds.indexed
             && let Some((owner, selector, member)) = kinds.indexed(node)
         {
@@ -255,7 +255,7 @@ pub(crate) fn check(
                     selector,
                     member,
                     source.text,
-                    limits.syntax_depth_max(),
+                    limits.ancestor_steps(root),
                 )?);
             }
         } else if kinds.parameters.declarations.contains(&node.kind_id()) {
@@ -288,7 +288,6 @@ fn parse(
 ) -> Result<Tree, RiftError> {
     limits.admit_source(source)?;
     let mut parser = parser_for_ranges(grammar, &[])?;
-    parser
-        .parse(source.text, None)
+    crate::held_tree::parse(&mut parser, source.text, limits, None)
         .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())
 }

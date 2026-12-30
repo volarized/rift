@@ -3998,13 +3998,8 @@ impl Tower {
         Ok(())
     }
 
-    /// A committed file the syntax provider refuses under its depth bound is held as text in
-    /// the revision index, so a revision search answers from the file beside it and from no
-    /// declaration of the refused one. A bound left those out, so the answer carries nothing
-    /// for them (D37) and the revision index keeps the omission.
     #[test]
-    fn search_at_a_revision_holds_a_file_past_a_syntax_bound_as_text_and_serves_the_rest()
-    -> TestResult {
+    fn revision_search_includes_declarations_across_depth_bands() -> TestResult {
         let directory = tempfile::tempdir()?;
         rift_history::fixture::init(directory.path());
         let committed = "pub fn committed_probe() {}\n";
@@ -4017,7 +4012,7 @@ impl Tower {
         fs::write(directory.path().join("deep.rs"), deep)?;
         rift_history::fixture::commit_all(
             directory.path(),
-            "introduce a probe beside a refused file",
+            "introduce a probe beside the deep file",
         );
         let root = directory.path();
         let revision = rift_protocol::read::RevisionId("HEAD".to_owned());
@@ -4043,21 +4038,16 @@ impl Tower {
         });
         assert!(!names_deep, "{value:#}");
         let deep_path = rift_core::ProjectPath::new("deep.rs")?;
-        assert!(
-            service
-                .file_warning(&deep_path)
-                .is_some_and(rift_index::WorkspaceIndexWarning::is_left_out_by_bound),
-            "the revision index keeps the omission"
-        );
+        assert!(service.file_warning(&deep_path).is_none());
         assert!(service.index().text_file(&deep_path).is_some());
-        let refused: SearchParams =
+        let deep: SearchParams =
             serde_json::from_value(json!({"query": "deep_probe", "revision": "HEAD"}))?;
-        let refused_answer = service.search(&refused, &StoreAnswer::identifier_only())?;
-        let refused_value = serde_json::to_value(refused_answer)?;
+        let deep_answer = service.search(&deep, &StoreAnswer::identifier_only())?;
+        let deep_value = serde_json::to_value(deep_answer)?;
         assert_eq!(
-            refused_value["results"].as_array().map(Vec::len),
-            Some(0),
-            "{refused_value:#}"
+            deep_value["results"].as_array().map(Vec::len),
+            Some(1),
+            "{deep_value:#}"
         );
         Ok(())
     }

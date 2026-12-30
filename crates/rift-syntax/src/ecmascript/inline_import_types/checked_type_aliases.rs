@@ -19,7 +19,8 @@ pub(in crate::ecmascript) fn recover(
     symbols: &mut [SyntaxSymbol],
 ) -> Result<(), RiftError> {
     let candidates = bounded_candidates(source, limits, |_| true)?;
-    let Some((compared, candidates)) = comparison_tree(parser, root, source, candidates)? else {
+    let Some((compared, candidates)) = comparison_tree(parser, root, source, limits, candidates)?
+    else {
         return Ok(());
     };
     let aliases = unique_aliases(symbols);
@@ -29,7 +30,7 @@ pub(in crate::ecmascript) fn recover(
             compared.root_node(),
             candidate,
             source.text,
-            limits.syntax_depth_max(),
+            limits.ancestor_steps(compared.root_node()),
         ) else {
             continue;
         };

@@ -191,12 +191,18 @@ pub fn accepted_pattern(
         .map_err(|error| error.with(ErrorContext::new("field", ErrorValue::display("pattern"))))
 }
 
-/// One file to verify: the index holding it, and the spans of it the trigram index
-/// selected, or `None` for the whole file.
+enum Verification {
+    Whole,
+    Rows(Vec<Range<usize>>),
+    /// A declaration remains searchable when text search skips the file.
+    Names,
+}
+
+/// One file and the portions of it the pattern may read.
 struct Candidate<'a> {
     owner: &'a WorkspaceIndex,
     file: &'a TextSourceFile,
-    spans: Option<Vec<Range<usize>>>,
+    verify: Verification,
 }
 
 impl<'a> Candidate<'a> {
@@ -205,7 +211,7 @@ impl<'a> Candidate<'a> {
         Self {
             owner,
             file,
-            spans: None,
+            verify: Verification::Whole,
         }
     }
 
@@ -215,8 +221,20 @@ impl<'a> Candidate<'a> {
     fn spans(&self) -> Vec<Range<usize>> {
         let text = self.file.content();
         let whole = || std::iter::once(0..text.len()).collect();
-        let Some(spans) = self.spans.as_ref() else {
-            return whole();
+        let spans = match &self.verify {
+            Verification::Whole => return whole(),
+            Verification::Rows(spans) => spans,
+            Verification::Names => {
+                return self
+                    .owner
+                    .file(self.path())
+                    .into_iter()
+                    .flat_map(|parsed| parsed.syntax().symbols())
+                    .filter_map(|symbol| symbol.name_range)
+                    .map(|name| text_span(&(name.start..name.end)))
+                    .filter(|span| text.get(span.clone()).is_some())
+                    .collect();
+            }
         };
         let fits = |span: &Range<usize>| {
             span.start <= span.end
@@ -254,9 +272,15 @@ fn text_span(span: &Range<u64>) -> Range<usize> {
 /// Verified ranges awaiting the combined project and package match count.
 pub struct PatternMatches {
     selected: Box<SelectedPaths>,
-    files: Vec<(ProjectPath, Vec<Range<usize>>)>,
+    files: Vec<FileMatches>,
     bounds: PatternBounds,
     file_count: u64,
+}
+
+struct FileMatches {
+    path: ProjectPath,
+    ranges: Vec<Range<usize>>,
+    names_only: bool,
 }
 
 impl PatternMatches {
@@ -328,7 +352,8 @@ fn matches_in(
                 let mut matches = Vec::new();
                 let mut declared = BTreeSet::new();
                 for matched in candidate.matches(pattern) {
-                    if target == SearchParamsTarget::Symbol
+                    if (target == SearchParamsTarget::Symbol
+                        || matches!(candidate.verify, Verification::Names))
                         && !candidate.first_declaration(&matched, &mut declared)
                     {
                         continue;
@@ -555,14 +580,23 @@ impl ReadService {
         let candidates = if params.scope == SearchScope::Global {
             Vec::new()
         } else {
-            self.pattern_candidates(pattern, store.pattern_candidates(), &selected)?
+            self.pattern_candidates(
+                pattern,
+                store.pattern_candidates(),
+                &selected,
+                params.target,
+            )?
         };
         let bounds = store.pattern_bounds();
         let found = matches_in(&candidates, pattern, params.target, bounds, stopped)?;
         let file_count = found.iter().map(|(_, ranges)| ranges.len() as u64).sum();
         let files = found
             .into_iter()
-            .map(|(position, ranges)| (candidates[position].path().clone(), ranges))
+            .map(|(position, ranges)| FileMatches {
+                path: candidates[position].path().clone(),
+                ranges,
+                names_only: matches!(candidates[position].verify, Verification::Names),
+            })
             .collect();
         Ok(PatternMatches {
             selected: Box::new(selected),
@@ -603,15 +637,20 @@ impl ReadService {
         stopped: &(dyn Fn() -> bool + Sync),
     ) -> Result<Vec<SearchHit>, RiftError> {
         let mut results = Vec::new();
-        for (path, found) in &matches.files {
+        for file in &matches.files {
             if stopped() {
                 return errors::server::read_cancelled().fail();
             }
-            self.pattern_candidate(&matches.selected, path)?.verified(
-                found,
-                target,
-                &mut results,
-            )?;
+            self.pattern_candidate(&matches.selected, &file.path)?
+                .verified(
+                    &file.ranges,
+                    if file.names_only {
+                        SearchParamsTarget::Symbol
+                    } else {
+                        target
+                    },
+                    &mut results,
+                )?;
         }
         Ok(results)
     }
@@ -682,13 +721,24 @@ impl ReadService {
         pattern: &Pattern,
         selection: Option<&'a PatternCandidates>,
         selected: &'a SelectedPaths,
+        target: SearchParamsTarget,
     ) -> Result<Vec<Candidate<'a>>, RiftError> {
         let index = self.index();
+        let names = (selected.skipped > 0
+            && matches!(target, SearchParamsTarget::Symbol | SearchParamsTarget::All))
+        .then(|| index.skipped_text_files())
+        .into_iter()
+        .flatten()
+        .map(|file| Candidate {
+            owner: index,
+            file,
+            verify: Verification::Names,
+        });
         let Some(selection) = selection.filter(|_| pattern.prefilter().is_some()) else {
             let every = index
                 .searched_text_files()
                 .map(|file| Candidate::whole(index, file));
-            return Ok(self.screened(every, selected));
+            return Ok(self.screened(every.chain(names), selected));
         };
         if let Some(unindexed) = selection.unindexed() {
             return errors::server::read_unavailable()
@@ -700,7 +750,11 @@ impl ReadService {
                 ))
                 .fail();
         }
-        Ok(self.screened(self.selected_candidates(selection.candidates()), selected))
+        Ok(self.screened(
+            self.selected_candidates(selection.candidates())
+                .chain(names),
+            selected,
+        ))
     }
 
     /// `chosen`, screened by the request's `paths`, with every `paths.force_include` file
@@ -739,7 +793,7 @@ impl ReadService {
             Some(Candidate {
                 owner: index,
                 file,
-                spans: Some(spans),
+                verify: Verification::Rows(spans),
             })
         });
         let whole = index

@@ -5,7 +5,6 @@
 //! argument or the arm token; no generated body is attributed to an authored span.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
 
 use rift_protocol::identity::{SymbolAddress, SymbolPath};
 use rift_syntax::{
@@ -350,7 +349,7 @@ fn visibilities(
 fn invocation<'a>(
     file: &SelectedFile<'a>,
     range: ByteRange,
-    definitions: &BTreeMap<&str, Option<Rc<Rule<'a>>>>,
+    definitions: &Rules<'a>,
     module: &[&str],
     limits: SyntaxLimits,
     budget: &mut usize,
@@ -457,7 +456,7 @@ pub(super) fn collect(
         budget: limits.syntax_elements_max(),
         result: Vec::new(),
     };
-    scan.items(0, &mut Vec::new(), BTreeMap::new());
+    scan.items();
     let mut seen = BTreeSet::new();
     if scan
         .result
@@ -490,17 +489,64 @@ struct Scan<'a, 'file> {
     result: Vec<Generated>,
 }
 
-impl<'a> Scan<'a, '_> {
-    /// Visits the items of one module body; an inline module sees the definitions before it.
-    fn items(
-        &mut self,
-        list: usize,
-        module: &mut Vec<&'a str>,
-        mut definitions: BTreeMap<&'a str, Option<Rc<Rule<'a>>>>,
-    ) {
+type Rules<'a> = BTreeMap<&'a str, Option<Rule<'a>>>;
+
+enum Undo<'a> {
+    Set(&'a str, Option<Rule<'a>>),
+    Remove(&'a str),
+    Clear(Rules<'a>),
+}
+
+#[derive(Default)]
+struct Definitions<'a> {
+    visible: Rules<'a>,
+    undo: Vec<Undo<'a>>,
+}
+
+impl<'a> Definitions<'a> {
+    fn insert(&mut self, name: &'a str, rule: Option<Rule<'a>>) {
+        self.undo.push(match self.visible.insert(name, rule) {
+            Some(old) => Undo::Set(name, old),
+            None => Undo::Remove(name),
+        });
+    }
+
+    fn clear(&mut self) {
+        self.undo
+            .push(Undo::Clear(std::mem::take(&mut self.visible)));
+    }
+
+    fn restore(&mut self, start: usize) {
+        for change in self.undo.drain(start..).rev() {
+            match change {
+                Undo::Set(name, old) => {
+                    self.visible.insert(name, old);
+                }
+                Undo::Remove(name) => {
+                    self.visible.remove(name);
+                }
+                Undo::Clear(old) => self.visible = old,
+            }
+        }
+    }
+}
+
+impl Scan<'_, '_> {
+    /// An inline module sees earlier definitions and undoes only its own changes.
+    fn items(&mut self) {
         let (file, rows, children) = (self.file, self.rows, self.children);
         let mut attributes = Vec::new();
-        for &index in &children[list] {
+        let mut module = Vec::new();
+        let mut definitions = Definitions::default();
+        let mut frames = vec![(children[0].iter(), 0)];
+        while let Some((items, start)) = frames.last_mut() {
+            let Some(&index) = items.next() else {
+                definitions.restore(*start);
+                frames.pop();
+                module.pop();
+                attributes.clear();
+                continue;
+            };
             let row = &rows[index];
             if matches!(row.kind, K::LINE_COMMENT | K::BLOCK_COMMENT) {
                 continue;
@@ -527,8 +573,7 @@ impl<'a> Scan<'a, '_> {
                         continue;
                     };
                     module.push(name);
-                    self.items(body, module, definitions.clone());
-                    module.pop();
+                    frames.push((children[body].iter(), definitions.undo.len()));
                 }
             } else if row.kind == K::MACRO_DEFINITION {
                 self.symbols = &self.symbols[self
@@ -547,31 +592,22 @@ impl<'a> Scan<'a, '_> {
                     .then(|| {
                         tokens(file.source, row.range, self.limits)
                             .and_then(|tokens| rule(&tokens, name, definition))
-                            .map(Rc::new)
                     })
                     .flatten();
                 definitions.insert(name, checked);
             } else if matches!(row.kind, K::MACRO_INVOCATION | K::EXPRESSION_STATEMENT) {
-                if definitions.is_empty() {
+                if definitions.visible.is_empty() {
                     continue;
                 }
-                let site = if row.kind == K::MACRO_INVOCATION {
-                    Some(row.range)
-                } else {
-                    children[index]
-                        .iter()
-                        .map(|&child| &rows[child])
-                        .find(|child| child.kind == K::MACRO_INVOCATION)
-                        .map(|child| child.range)
-                };
-                let generated = site
+                let generated = self
+                    .invocation_site(index)
                     .filter(|range| plain && self.admitted(*range))
                     .and_then(|range| {
                         let (definition, symbols) = invocation(
                             file,
                             range,
-                            &definitions,
-                            module,
+                            &definitions.visible,
+                            &module,
                             self.limits,
                             &mut self.budget,
                         )?;
@@ -590,6 +626,19 @@ impl<'a> Scan<'a, '_> {
                     definitions.clear();
                 }
             }
+        }
+    }
+
+    fn invocation_site(&self, index: usize) -> Option<ByteRange> {
+        let row = &self.rows[index];
+        if row.kind == K::MACRO_INVOCATION {
+            Some(row.range)
+        } else {
+            self.children[index]
+                .iter()
+                .map(|&child| &self.rows[child])
+                .find(|child| child.kind == K::MACRO_INVOCATION)
+                .map(|child| child.range)
         }
     }
 
@@ -668,6 +717,81 @@ mod tests {
     use rift_syntax::{RustSyntaxProvider, SyntaxLimits, SyntaxProvider, SyntaxSource};
 
     use super::{SelectedFile, defines_rule};
+
+    #[test]
+    fn a_deep_module_inherits_the_rule_and_restores_it_for_the_next_item() {
+        let path = ProjectPath::new("src/lib.rs").expect("path");
+        let manifest = ProjectPath::new("Cargo.toml").expect("manifest");
+        let key = rift_core::FileKey::released("fixture".into(), "1".into(), path.as_str().into());
+        let source = format!(
+            "macro_rules! make {{ ($i:ident) => {{ struct $i; }} }} {} make!(Deep); macro_rules! make {{ () => {{}} }} {} make!(After);",
+            "mod m { ".repeat(600),
+            " }".repeat(600)
+        );
+        let limits = SyntaxLimits::DEFAULT.for_index();
+        let syntax = RustSyntaxProvider::default()
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text: &source,
+                    identity: Some(&key),
+                },
+                limits,
+            )
+            .expect("deep modules")
+            .into_facts();
+        let file = SelectedFile {
+            path: &path,
+            source: &source,
+            syntax: &syntax,
+            identity: key,
+        };
+        let files = [crate::PackageSource::new(&path, &source)];
+        let context = [crate::PackageSource::new(
+            &manifest,
+            "[package]\nname='fixture'\nversion='0.1.0'\n",
+        )];
+        let language = rift_syntax::ShippedLanguage::Rust.language();
+        let input = crate::ModulePlacementInput::project(
+            &rift_protocol::identity::SymbolNamespace::Local,
+            &language,
+            &files,
+            &context,
+            &[],
+            crate::ExactPackageLimits::new(10, 65_536),
+        )
+        .expect("package");
+        let configurations = super::super::configuration::Configurations::new(&input);
+        let rows = super::collect(&file, &configurations.file(path.as_str()), limits);
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.depth, row.symbol.name.as_str()))
+                .collect::<Vec<_>>(),
+            [(600, "Deep"), (0, "After")]
+        );
+    }
+
+    #[test]
+    fn nested_modules_undo_only_local_definitions() {
+        let names = (0..4096).map(|i| format!("name{i}")).collect::<Vec<_>>();
+        let mut definitions = super::Definitions::default();
+        for name in &names {
+            definitions.insert(name, None);
+        }
+        let mut frames = Vec::new();
+        for _ in &names {
+            frames.push(definitions.undo.len());
+            definitions.insert("local", None);
+        }
+        assert_eq!(definitions.undo.len(), 2 * names.len());
+        definitions.clear();
+        for start in frames.into_iter().rev() {
+            definitions.restore(start);
+            assert_eq!(definitions.undo.len(), start);
+        }
+        assert_eq!(definitions.visible.len(), names.len());
+        assert!(definitions.visible.contains_key("name0"));
+    }
 
     #[test]
     fn only_a_macro_that_takes_identifiers_defines_a_rule() {

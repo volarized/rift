@@ -251,7 +251,10 @@ async fn search_change_against_the_working_tree_answers_uncommitted_edits() -> T
     let directory = tempfile::tempdir()?;
     fs::write(
         directory.path().join("rift.toml"),
-        hermetic_search::HERMETIC_TABLES,
+        format!(
+            "{}\n[providers.syntax]\nmax_file = '16b'\nmax_syntax_elements = 8\nmax_depth = 2\n",
+            hermetic_search::HERMETIC_TABLES
+        ),
     )?;
     write_all(directory.path(), BASELINE)?;
     init(directory.path());

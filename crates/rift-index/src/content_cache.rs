@@ -30,9 +30,7 @@ struct ContentKey {
     identity: FileKey,
     language_identity: usize,
     path_mode: u8,
-    source_bytes_max: usize,
-    syntax_elements_max: usize,
-    syntax_depth_max: usize,
+    limits: SyntaxLimits,
     analyzer: usize,
 }
 
@@ -77,6 +75,7 @@ pub struct WorkspaceContentCache {
     state: Arc<RwLock<ContentCacheState>>,
     workers: Option<Arc<rayon::ThreadPool>>,
     pub(crate) memory_limit: Option<u64>,
+    pub(crate) syntax_memory: crate::syntax_memory::SyntaxMemory,
     pressure: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) object_bytes: Arc<Mutex<crate::source_bytes::ObjectBytes>>,
     held_trees: Arc<Mutex<HeldTrees>>,
@@ -115,6 +114,7 @@ impl Default for WorkspaceContentCache {
             state: Arc::new(RwLock::new(ContentCacheState::default())),
             workers: None,
             memory_limit: None,
+            syntax_memory: crate::syntax_memory::SyntaxMemory::default(),
             pressure: Arc::default(),
             object_bytes: Arc::default(),
             held_trees: Arc::default(),
@@ -161,7 +161,23 @@ impl WorkspaceContentCache {
         workers: Arc<rayon::ThreadPool>,
         memory_limit: u64,
         pressure: Arc<std::sync::atomic::AtomicUsize>,
+        reserve: impl Fn(u64) -> Option<Box<dyn Send>> + Send + Sync + 'static,
+        competing: impl Fn() -> bool + Send + Sync + 'static,
+        alone: impl Fn() -> Option<Box<dyn Send>> + Send + Sync + 'static,
     ) -> Self {
+        let cache = self.clone();
+        self.syntax_memory = crate::syntax_memory::SyntaxMemory::new(memory_limit, move |bytes| {
+            let reservation = reserve(bytes);
+            if reservation.is_none() {
+                cache.clear_objects();
+                let mut trees = cache.held_trees();
+                trees.release_ahead();
+                cache.held_size.record(&trees);
+            }
+            reservation
+        })
+        .with_competition(competing)
+        .with_exclusive(alone);
         self.pressure = pressure;
         self.memory_limit = Some(memory_limit);
         self.workers = Some(workers);
@@ -493,61 +509,148 @@ impl WorkspaceContentCache {
         }
     }
 
-    /// Analyzes an edited file. A large one is parsed through the tree its last edit left,
-    /// and leaves its own for the next.
-    ///
-    /// # Errors
-    /// Returns the provider's refusal of `source` under `limits`.
+    /// Evict optional walks before assembling a large graph. The graph and
+    /// its read tables take about 3 KiB per declaration alongside the files.
+    pub(crate) fn make_room_for_graph(&self, declarations: u64) {
+        if self.under_pressure()
+            || self
+                .memory_limit
+                .is_some_and(|limit| declarations.saturating_mul(3 << 10) > limit / 2)
+        {
+            let mut trees = self.held_trees();
+            trees.release_ahead();
+            self.held_size.record(&trees);
+        }
+    }
+
+    /// Keep a small share of the server for incremental parsing. A tree
+    /// duplicates the source and walk already in the index, and outlives
+    /// the parser reservation. All worktrees share this allowance.
+    fn tree_budget(&self) -> u64 {
+        self.memory_limit
+            .map_or(self.syntax_memory.limit(), |limit| limit / 16)
+    }
+
+    /// Avoid building an optional walk when even the estimated parser
+    /// storage would fill the pool. Check actual retained bytes on insertion.
+    fn room_ahead(&self, source: &str) -> bool {
+        let needed = crate::syntax_memory::parser_allowance(source)
+            .saturating_sub(u64::try_from(source.len()).unwrap_or(u64::MAX));
+        self.held_trees().total().saturating_add(needed) <= self.tree_budget()
+    }
+
+    /// Every large parse reserves working space, even if the pool cannot keep the result.
     pub(crate) fn analyze_edited(
         &self,
         source: SyntaxSource<'_>,
         provider: &dyn SyntaxProvider,
         limits: SyntaxLimits,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        edited: bool,
     ) -> Result<SyntaxDocument, RiftError> {
-        if source.text.len() < HELD_FILE_BYTES_MIN || !is_registered_provider(provider) {
+        if source.text.len() < HELD_FILE_BYTES_MIN {
             return provider.analyze(source, limits);
         }
-        let mut held = self.held_trees().take(source.path, provider);
+        let keep = is_registered_provider(provider)
+            && (edited
+                || (source.text.len() >= crate::held_trees::HELD_ON_BUILD_BYTES_MIN
+                    && self.room_ahead(source.text)));
+        if !keep {
+            return self.syntax_memory.for_publication().analyze(
+                source,
+                cancelled,
+                &mut HeldTree::default(),
+                |_| provider.analyze(source, limits),
+            );
+        }
+        self.analyze_held(
+            source,
+            provider,
+            limits,
+            cancelled,
+            edited,
+            &self.syntax_memory.for_publication(),
+        )
+        .0
+    }
+
+    fn analyze_held(
+        &self,
+        source: SyntaxSource<'_>,
+        provider: &dyn SyntaxProvider,
+        limits: SyntaxLimits,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        edited: bool,
+        memory: &crate::syntax_memory::SyntaxMemory,
+    ) -> (Result<SyntaxDocument, RiftError>, bool) {
+        let mut held = if edited {
+            let mut trees = self.held_trees();
+            let held = trees.take(source.path, provider);
+            self.held_size.record(&trees);
+            held
+        } else {
+            HeldTree::default()
+        };
         #[cfg(test)]
         if !held.is_empty() {
             self.edits_through_a_tree.fetch_add(1, Ordering::Relaxed);
         }
-        // A file refused under a bound of its facts has a tree too, and the next edit of it
-        // parses only what it changes.
         let document = rift_tracing::traced!(
             component = "index",
             operation = "index.analyze_edited",
             bytes = source.text.len(),
-            { provider.analyze_held(source, limits, &mut held) }
+            {
+                memory.analyze(source, cancelled, &mut held, |held| {
+                    provider.analyze_held(source, limits, held)
+                })
+            }
         );
+        if document.as_ref().is_err_and(|error| {
+            matches!(
+                error.slug(),
+                errors::core::server_memory_limit::SLUG | errors::index::workspace_cancelled::SLUG
+            )
+        }) {
+            return (document, false);
+        }
+        let limit = self.tree_budget();
         let mut trees = self.held_trees();
-        trees.hold(source.path, provider, source.text.len(), held);
+        let kept = if edited {
+            trees.hold(source.path, provider, limit, held);
+            trees.contains(source.path, provider)
+        } else {
+            trees.hold_ahead(source.path, provider, limit, held)
+        };
         self.held_size.record(&trees);
-        drop(trees);
-        document
+        (document, kept)
     }
 
-    /// Parses a large file nobody edited yet and leaves its tree for the first edit, when no
-    /// tree of it is held and there is room without dropping another. Answers whether it is held.
+    /// Idle preparation never displaces a tree kept for an edited file.
     pub(crate) fn hold_ahead(
         &self,
         source: SyntaxSource<'_>,
         provider: &dyn SyntaxProvider,
         limits: SyntaxLimits,
     ) -> bool {
-        let bytes = source.text.len();
-        if !is_registered_provider(provider)
-            || !self.held_trees().has_room(source.path, provider, bytes)
+        if self.under_pressure()
+            || self
+                .memory_limit
+                .is_some_and(|limit| rift_tracing::server_memory_bytes() >= limit / 2)
+            || !is_registered_provider(provider)
+            || self.held_trees().contains(source.path, provider)
+            || !self.room_ahead(source.text)
         {
             return false;
         }
-        let mut held = HeldTree::default();
-        // The index holds the facts of this text already, and named a refusal.
-        let _ = provider.analyze_held(source, limits, &mut held);
-        let mut trees = self.held_trees();
-        let is_held = trees.hold_ahead(source.path, provider, bytes, held);
-        self.held_size.record(&trees);
-        is_held
+        self.analyze_held(
+            source,
+            provider,
+            limits,
+            &|| false,
+            false,
+            &self.syntax_memory,
+        )
+        .1
     }
 
     fn held_trees(&self) -> MutexGuard<'_, HeldTrees> {
@@ -667,9 +770,7 @@ fn content_key(
         identity: identity.clone(),
         language_identity: std::ptr::from_ref(provider.language()).cast::<()>() as usize,
         path_mode,
-        source_bytes_max: limits.source_bytes_max(),
-        syntax_elements_max: limits.syntax_elements_max(),
-        syntax_depth_max: limits.syntax_depth_max(),
+        limits,
         analyzer: std::ptr::from_ref(provider).cast::<()>() as usize,
     }
 }
@@ -754,6 +855,12 @@ mod tests {
         for (key, source) in sources {
             let (retained, _) = cache.get(&key, (limits, 0), provider);
             assert!(Arc::ptr_eq(&retained.expect("captured source"), &source));
+            assert!(
+                cache
+                    .get(&key, (limits.for_index(), 0), provider)
+                    .0
+                    .is_none()
+            );
         }
         Ok(())
     }
@@ -807,14 +914,158 @@ mod tests {
             };
             assert_eq!(
                 cache
-                    .analyze_edited(source, provider, limits)
+                    .analyze_edited(source, provider, limits, &|| false, true)
                     .expect("facts"),
                 provider.analyze(source, limits).expect("facts"),
             );
             let held = cache.held_trees().take(&path, provider);
             assert!(!held.is_empty(), "the edit left its tree");
-            cache.held_trees().hold(&path, provider, text.len(), held);
+            cache
+                .held_trees()
+                .hold(&path, provider, cache.syntax_memory.limit(), held);
         }
+    }
+
+    #[test]
+    fn trees_for_future_edits_leave_room_for_the_graph() {
+        let provider = registry::provider_for_extension("rs").expect("Rust");
+        let cache = WorkspaceContentCache {
+            memory_limit: Some(64 << 20),
+            ..WorkspaceContentCache::default()
+        };
+        let limits = SyntaxLimits::DEFAULT.for_index();
+        let text = format!("fn beacon() {{}}{}", " ".repeat(3 << 19));
+        let paths =
+            ["first.rs", "second.rs", "third.rs"].map(|name| ProjectPath::new(name).expect("path"));
+        for path in &paths {
+            let source = SyntaxSource {
+                path,
+                text: &text,
+                identity: None,
+            };
+            let document = cache
+                .analyze_edited(source, provider, limits, &|| false, false)
+                .expect("syntax");
+            assert_eq!(document.symbols()[0].name, "beacon");
+        }
+        let held = |path| cache.held_trees().contains(path, provider);
+        assert!(held(&paths[0]));
+        assert!(held(&paths[1]));
+        assert!(
+            !held(&paths[2]),
+            "initial parse spent the graph's share on trees"
+        );
+        let source = SyntaxSource {
+            path: &paths[2],
+            text: &text,
+            identity: None,
+        };
+        assert!(!cache.hold_ahead(source, provider, limits));
+        cache
+            .analyze_edited(source, provider, limits, &|| false, true)
+            .expect("edit");
+        assert!(held(&paths[2]), "an edit takes priority over an idle tree");
+        assert!(held(&paths[0]));
+        assert!(!held(&paths[1]), "most recent speculative parse goes first");
+        assert!(cache.held_trees().total() <= cache.tree_budget());
+    }
+
+    #[test]
+    fn trees_for_future_edits_leave_room_under_pressure() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let cache = WorkspaceContentCache::default();
+        let root = tempfile::tempdir()?;
+        let text = format!("fn beacon() {{}}{}", " ".repeat(1 << 20));
+        let provider = registry::provider_for_extension("rs").expect("Rust");
+        let edited = ProjectPath::new("edited.rs")?;
+        let ahead = ProjectPath::new("ahead.rs")?;
+        for (path, changed) in [(&edited, true), (&ahead, false)] {
+            cache.analyze_edited(
+                SyntaxSource {
+                    path,
+                    text: &text,
+                    identity: None,
+                },
+                provider,
+                SyntaxLimits::DEFAULT.for_index(),
+                &|| false,
+                changed,
+            )?;
+            assert!(cache.held_trees().contains(path, provider));
+        }
+        std::fs::write(root.path().join("lib.rs"), "pub fn visible() {}")?;
+        let mut build = crate::WorkspaceIndexPreparation::new(
+            root.path(),
+            crate::WorkspaceIndexLimits::default(),
+            &rift_core::TextFileInclusion::default(),
+            &rift_core::LanguageFileSelections::default(),
+        )?
+        .with_content_cache(cache.clone());
+        let total = build.discover(&rift_core::SourceVisibility::default(), &|| false)?;
+        cache.pressure.store(1, Ordering::Release);
+        let index = build.advance_to(total, &|| false)?;
+        assert_eq!(index.symbols("visible")?.len(), 1);
+        assert!(cache.held_trees().contains(&edited, provider));
+        assert!(!cache.held_trees().contains(&ahead, provider));
+        Ok(())
+    }
+
+    #[test]
+    fn alternating_five_mib_edits_take_both_trees() {
+        let provider = registry::provider_for_extension("rs").expect("Rust");
+        let paths = ["first.rs", "second.rs"].map(|path| ProjectPath::new(path).expect("path"));
+        let cache = WorkspaceContentCache::default();
+        let padding = " ".repeat(5 << 20);
+        for (round, name) in ["one", "two", "one"].into_iter().enumerate() {
+            let text = format!("fn {name}() {{}}{padding}");
+            for path in &paths {
+                let source = SyntaxSource {
+                    path,
+                    text: &text,
+                    identity: None,
+                };
+                cache
+                    .analyze_edited(
+                        source,
+                        provider,
+                        SyntaxLimits::DEFAULT.for_index(),
+                        &|| false,
+                        round != 0,
+                    )
+                    .expect("document");
+            }
+            assert_eq!(
+                cache.edits_through_a_tree.load(Ordering::Relaxed),
+                u64::try_from(round * 2).expect("round")
+            );
+        }
+    }
+
+    #[test]
+    fn a_cancelled_parser_does_not_leave_a_tree() {
+        let provider = registry::provider_for_extension("rs").expect("Rust");
+        let path = ProjectPath::new("source.rs").expect("path");
+        let cache = WorkspaceContentCache::default();
+        let text = "fn kept() {}\n".repeat(25_000);
+        let source = SyntaxSource {
+            path: &path,
+            text: &text,
+            identity: None,
+        };
+        let polls = AtomicU64::new(0);
+        let result = cache.analyze_edited(
+            source,
+            provider,
+            SyntaxLimits::DEFAULT.for_index(),
+            &|| polls.fetch_add(1, Ordering::Relaxed) != 0,
+            true,
+        );
+        assert_eq!(
+            result.expect_err("cancelled").slug(),
+            errors::index::workspace_cancelled::SLUG
+        );
+        assert!(polls.load(Ordering::Relaxed) >= 2);
+        assert!(!cache.held_trees().contains(&path, provider));
     }
 
     #[test]
@@ -836,7 +1087,13 @@ mod tests {
             let root = directory.path().join(name);
             std::fs::create_dir(&root)?;
             let worktree = cache.for_workspace(&root)?;
-            worktree.analyze_edited(source, provider, SyntaxLimits::new(1 << 22, 1 << 20, 512)?)?;
+            worktree.analyze_edited(
+                source,
+                provider,
+                SyntaxLimits::new(1 << 22, 1 << 20, 512)?,
+                &|| false,
+                true,
+            )?;
         }
         let metrics = recorder.metrics();
         let size = |name| {
@@ -850,6 +1107,7 @@ mod tests {
             rift_tracing::SeriesValue::Sum(f64::from(bytes)),
             "both worktrees hold the file once",
         );
+        assert_ne!(size("HeldTrees"), rift_tracing::SeriesValue::Sum(0.0));
         assert_ne!(size("HeldRows"), rift_tracing::SeriesValue::Sum(0.0));
         Ok(())
     }
@@ -916,6 +1174,7 @@ mod tests {
             "a linked worktree finds the saved facts without reading them"
         );
         assert!(!cache.holds_syntax(&file_key, (limits, 1), provider));
+        assert!(!cache.holds_syntax(&file_key, (limits.for_index(), 0), provider));
         assert!(!cache.holds_syntax(&identity(9, source.len()), (limits, 0), provider));
         assert!(
             cache

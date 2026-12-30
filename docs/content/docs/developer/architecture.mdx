@@ -602,15 +602,14 @@ restart.
 
 <VersionBadge version="v0.0.46" />
 
-Under the default [`[search.text]`](/docs/developer/configuration#search)
-`large_files = "split"`, a file past [`[providers.syntax]`](/docs/developer/configuration#providers)
-`max_file` stays in the index as text the syntax provider does not parse: search reads it in
-chunks, its declarations are absent, and the index build records it in `rift server logs`. A
-file past `max_syntax_elements` or `max_depth` keeps its text the same way.
-Symbol enumeration answers over the declarations the index holds, as if the source policy had
-excluded the file. Under `skip` the per-file byte bound is `max_file`, so such a file is left out as above,
-and a file past `max_chunk` keeps no text in search. When a read's `paths` reach a skipped file,
-the server counts it in a `large_file_skipped` record.
+Rift reads large sources in parts. [`[providers.syntax]`](/docs/developer/configuration#providers)
+sets the byte, syntax element and nesting limits for each part. A call near the start of a
+file can still lead you to a declaration at the end.
+
+Use [`[search.text]`](/docs/developer/configuration#search) to control text search separately.
+The default `large_files = "split"` searches large files in chunks. With `skip`, a file past
+`max_chunk` keeps its declarations and references but leaves text search. When a read's
+`paths` reach a skipped file, the server counts it in a `large_file_skipped` record.
 
 ### Search
 

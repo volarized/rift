@@ -29,6 +29,7 @@ mod text;
 mod toml;
 mod typescript;
 mod web_component;
+mod work;
 mod yaml;
 
 pub use angular::{AngularComponent, AngularTemplate, angular_components};
@@ -97,6 +98,7 @@ pub use web_component::{
     AngularSyntaxProvider, SvelteSyntaxProvider, VueSyntaxProvider, analyze_angular_included,
     append_angular_templates,
 };
+pub use work::{SyntaxProgress, with_syntax_work};
 pub use yaml::YamlSyntaxProvider;
 
 /// Compile-time marker for syntax-layer ownership.

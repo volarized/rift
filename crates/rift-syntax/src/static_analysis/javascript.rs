@@ -124,7 +124,7 @@ pub(super) struct Kinds {
     with: u16,
     catch: u16,
     scopes: [u16; 8],
-    function_scopes: [u16; 8],
+    pub(super) function_scopes: [u16; 8],
     /// TypeScript namespace declarations, whose bodies are `var` scopes; empty in JavaScript.
     namespaces: Vec<u16>,
     name: u16,
@@ -245,7 +245,7 @@ pub(super) fn checked_argument_require_ranges(
     if ranges.is_empty() {
         return true;
     }
-    if source.len() > limits.source_bytes_max() {
+    if !limits.accepts_bytes(source.len()) {
         return false;
     }
     let mut parser = tree_sitter::Parser::new();
@@ -255,7 +255,7 @@ pub(super) fn checked_argument_require_ranges(
     {
         return false;
     }
-    let Some(tree) = parser.parse(source, None) else {
+    let Some(tree) = crate::held_tree::parse(&mut parser, source, limits, None) else {
         return false;
     };
     let root = tree.root_node();
@@ -265,11 +265,8 @@ pub(super) fn checked_argument_require_ranges(
     let mut visited = 0_usize;
     while let Some((node, depth)) = pending.pop() {
         visited += 1;
-        if depth > limits.syntax_depth_max()
-            || visited
-                .saturating_add(pending.len())
-                .saturating_add(node.named_child_count())
-                > limits.syntax_elements_max()
+        if !limits.accepts_depth(depth)
+            || !limits.accepts_rows(visited + pending.len() + node.named_child_count())
         {
             return false;
         }
@@ -530,27 +527,32 @@ impl Kinds {
 }
 
 impl Kinds {
+    pub(super) fn excludes_values(&self, node: Node<'_>) -> bool {
+        self.excluded_values.contains(&node.kind_id())
+    }
+
     pub(super) fn record(
         &self,
         visited: Visited<'_, '_>,
         source: &str,
         documentation: &mut Documentation,
         facts: &mut StaticFactsParts,
+        excluded: bool,
+        function: Option<Visited<'_, '_>>,
     ) -> Result<(), RiftError> {
         let syntax_element = visited.syntax_element();
         let id = syntax_element.kind_id();
         self.record_documented_function(syntax_element, source, documentation, facts)?;
         self.record_object_member(visited, facts)?;
         self.record_body_member(visited, facts)?;
-        self.record_type_union_branch(syntax_element, facts)?;
         self.record_returned_value(visited, facts)?;
         self.record_spread_value(syntax_element, facts)?;
         self.record_constructed_member(visited, facts)?;
         self.record_module_statement(visited, source, facts)?;
-        self.record_module_syntax(visited, source, facts);
+        self.record_module_syntax(syntax_element, source, facts, function);
         self.record_commonjs_write(visited, source, facts)?;
-        self.record_skippable(visited, facts)?;
-        self.record_reference(visited, source, facts)?;
+        self.record_skippable(syntax_element, facts, function)?;
+        self.record_reference(visited, source, facts, excluded)?;
         self.record_member(syntax_element, source, facts)?;
         self.record_value(syntax_element, source, facts)?;
         self.record_promise(syntax_element, source, facts)?;
@@ -944,33 +946,40 @@ impl Kinds {
         Ok(())
     }
 
-    fn record_type_union_branch(
+    pub(super) fn record_type_union_branch(
         &self,
-        branch: Node<'_>,
+        visited: Visited<'_, '_>,
+        depth: usize,
+        stack: &mut Vec<(usize, crate::ByteRange, Option<crate::ByteRange>)>,
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
         let Some(shapes) = &self.type_shapes else {
             return Ok(());
         };
-        if branch.kind_id() != shapes.signature_holders[1] {
-            return Ok(());
+        while stack.last().is_some_and(|(level, ..)| *level >= depth) {
+            stack.pop();
         }
-        let Some(mut union) = branch
+        let branch = visited.syntax_element();
+        #[cfg(test)]
+        super::ANCESTOR_VISITS.set(super::ANCESTOR_VISITS.get() + 1);
+        let under_union = visited
             .parent()
-            .filter(|node| node.kind_id() == shapes.union)
-        else {
-            return Ok(());
-        };
-        // Nested union nodes represent the written chain of branches.
-        while let Some(outer) = union.parent().filter(|node| node.kind_id() == shapes.union) {
-            union = outer;
-        }
-        if let Some(owner) = self.type_union_owner(union, shapes) {
+            .is_some_and(|parent| parent.syntax_element().kind_id() == shapes.union);
+        if branch.kind_id() == shapes.union && !under_union {
+            let owner = self
+                .type_union_owner(visited, shapes)
+                .map(byte_range)
+                .transpose()?;
+            stack.push((depth, byte_range(branch)?, owner));
+        } else if branch.kind_id() == shapes.signature_holders[1]
+            && under_union
+            && let Some(&(_, union, Some(owner))) = stack.last()
+        {
             facts
                 .typescript_union_branches
                 .push(crate::StaticTypeUnionBranch {
-                    owner: byte_range(owner)?,
-                    union: byte_range(union)?,
+                    owner,
+                    union,
                     branch: byte_range(branch)?,
                 });
         }
@@ -979,29 +988,33 @@ impl Kinds {
 
     fn type_union_owner<'tree>(
         &self,
-        union: Node<'tree>,
+        union: Visited<'_, 'tree>,
         shapes: &TypeShapeKinds,
     ) -> Option<Node<'tree>> {
         let mut expression = union;
         loop {
             let parent = expression.parent()?;
-            match EcmaScriptNodeKind::parse(parent.kind()) {
+            match EcmaScriptNodeKind::parse(parent.syntax_element().kind()) {
                 Some(EcmaScriptNodeKind::ParenthesizedType) => expression = parent,
                 Some(EcmaScriptNodeKind::TypeArguments) => {
                     expression = parent
                         .parent()
-                        .filter(|node| Some(node.kind_id()) == self.generic)?;
+                        .filter(|node| Some(node.syntax_element().kind_id()) == self.generic)?;
                 }
                 Some(EcmaScriptNodeKind::TypeAliasDeclaration) => {
                     // Existing direct unions keep their original placement proof.
-                    return (expression != union
-                        && parent.child_by_field_id(self.value) == Some(expression))
-                    .then_some(parent);
+                    return (expression.syntax_element() != union.syntax_element()
+                        && parent.syntax_element().child_by_field_id(self.value)
+                            == Some(expression.syntax_element()))
+                    .then_some(parent.syntax_element());
                 }
                 Some(EcmaScriptNodeKind::TypeAnnotation) => {
                     let callable = parent.parent()?;
-                    return (callable.child_by_field_id(shapes.return_type) == Some(parent))
-                        .then_some(callable);
+                    return (callable
+                        .syntax_element()
+                        .child_by_field_id(shapes.return_type)
+                        == Some(parent.syntax_element()))
+                    .then_some(callable.syntax_element());
                 }
                 _ => return None,
             }
@@ -1152,25 +1165,14 @@ impl Kinds {
     /// skip. Only the first one of each stays when the walk is finished.
     fn record_skippable(
         &self,
-        visited: Visited<'_, '_>,
+        element: Node<'_>,
         facts: &mut StaticFactsParts,
+        function: Option<Visited<'_, '_>>,
     ) -> Result<(), RiftError> {
-        let element = visited.syntax_element();
         if element.kind_id() != self.return_statement {
             return Ok(());
         }
-        // The syntax walk has admitted every enclosing element's depth.
-        let mut parent = visited.parent();
-        while let Some(candidate) = parent {
-            if self
-                .function_scopes
-                .contains(&candidate.syntax_element().kind_id())
-            {
-                break;
-            }
-            parent = candidate.parent();
-        }
-        let Some(function) = parent.filter(|function| {
+        let Some(function) = function.filter(|function| {
             function.syntax_element().kind_id() == self.scopes[0]
                 || self.immediately_called(*function)
         }) else {
@@ -1251,11 +1253,11 @@ impl Kinds {
 
     fn record_module_syntax(
         &self,
-        visited: Visited<'_, '_>,
+        element: Node<'_>,
         source: &str,
         facts: &mut StaticFactsParts,
+        function: Option<Visited<'_, '_>>,
     ) {
-        let element = visited.syntax_element();
         let id = element.kind_id();
         if [self.import, self.export].contains(&id)
             || (id == self.module_syntax.meta_property
@@ -1273,7 +1275,7 @@ impl Kinds {
                 .any(|child| child.kind_id() == self.module_syntax.await_token)
         };
         if (id == self.module_syntax.await_expression || await_loop)
-            && enclosing(visited, &self.function_scopes)
+            && function
                 .is_some_and(|scope| scope.syntax_element().kind_id() == self.function_scopes[0])
         {
             facts.javascript_module_syntax = true;
@@ -2268,8 +2270,7 @@ impl Kinds {
         }
         let shape = if callee.kind_id() == self.identifier {
             if text(callee, source) == Some(EcmaScriptWellKnownName::Eval.as_str()) {
-                let root = enclosing(visited, &self.scopes[..1])
-                    .map_or(syntax_element, Visited::syntax_element);
+                let root = visited.enclosing(0).syntax_element();
                 facts.unsupported_bindings.push(byte_range(root)?);
             }
             StaticCallee::Direct
@@ -2364,16 +2365,18 @@ impl Kinds {
         visited: Visited<'_, '_>,
         source: &str,
         facts: &mut StaticFactsParts,
+        excluded: bool,
     ) -> Result<(), RiftError> {
         let element = visited.syntax_element();
         let id = element.kind_id();
-        let lexical = [self.identifier, self.shorthand, self.shorthand_pattern].contains(&id)
+        let lexical = !excluded
+            && [self.identifier, self.shorthand, self.shorthand_pattern].contains(&id)
             && self.value_reference(visited);
         if id == self.member
             || lexical
             || (id == self.subscript && self.literal_subscript(element, source).is_some())
         {
-            let access = self.access_target(visited);
+            let access = visited.outer().unwrap_or(visited);
             let parent = access.parent().map(Visited::syntax_element);
             let access = access.syntax_element();
             let assigned = parent.is_some_and(|parent| {
@@ -2417,11 +2420,9 @@ impl Kinds {
         Ok(())
     }
 
-    fn value_reference(&self, mut visited: Visited<'_, '_>) -> bool {
-        if enclosing(visited, &self.excluded_values).is_some() {
-            return false;
-        }
-        while let Some(recorded) = visited.parent() {
+    fn value_reference(&self, visited: Visited<'_, '_>) -> bool {
+        let visited = visited.outer().unwrap_or(visited);
+        if let Some(recorded) = visited.parent() {
             let (current, parent) = (visited.syntax_element(), recorded.syntax_element());
             let id = parent.kind_id();
             if parent.child_by_field_id(self.name) == Some(current)
@@ -2439,31 +2440,8 @@ impl Kinds {
             {
                 return false;
             }
-            if !self.pattern_parent(current, parent) {
-                break;
-            }
-            visited = recorded;
         }
         true
-    }
-
-    fn pattern_parent(&self, child: Node<'_>, parent: Node<'_>) -> bool {
-        let id = parent.kind_id();
-        self.patterns.contains(&id)
-            || (id == self.pair_pattern && parent.child_by_field_id(self.value) == Some(child))
-            || (self.default_patterns.contains(&id)
-                && parent.child_by_field_id(self.left) == Some(child))
-    }
-
-    fn access_target<'walk, 'tree>(&self, visited: Visited<'walk, 'tree>) -> Visited<'walk, 'tree> {
-        let mut current = visited;
-        while let Some(parent) = current.parent() {
-            if !self.pattern_parent(current.syntax_element(), parent.syntax_element()) {
-                break;
-            }
-            current = parent;
-        }
-        current
     }
 
     fn record_declared_type(

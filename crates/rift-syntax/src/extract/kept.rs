@@ -22,7 +22,7 @@ use tree_sitter::Node;
 
 use super::moved::{Bounds, Part, SPINE_MAX};
 use super::{
-    Extraction, GrammarRules, Join, Moved, Place, Queued, RepeatedNames, Visits, Walk, byte_range,
+    Extraction, GrammarRules, Join, Moved, Place, RepeatedNames, Visits, Walk, byte_range,
 };
 use crate::document::{ByteRange, SyntaxElement, SyntaxExportBinding, SyntaxSymbol};
 use crate::failure::RiftError;
@@ -453,15 +453,13 @@ impl<'tree> Marks<'tree> {
         }
     }
 
-    /// Notes that the children of `element` are queued last in `pending`, and leaves only those
-    /// to walk there. `index` is the visit index of `element`.
-    pub(super) fn queued(
+    /// Select children before descent so unvisited siblings never enter a queue.
+    pub(super) fn window(
         &mut self,
         element: Node<'tree>,
         index: usize,
-        pending: &mut Vec<Queued<'tree>>,
         lengths: impl Fn() -> Vec<usize>,
-    ) {
+    ) -> Range<usize> {
         let division = if index == 0 {
             &mut self.statements
         } else if let Some(large) = self.large.get_mut(self.entered)
@@ -471,15 +469,10 @@ impl<'tree> Marks<'tree> {
             self.body = Some(index);
             &mut large.division
         } else {
-            return;
+            return 0..element.named_child_count();
         };
         division.root = lengths();
-        // The first child is the last entry.
-        let children = element.named_child_count();
-        let first = pending.len().saturating_sub(children);
-        let behind = children.saturating_sub(division.window.end);
-        pending.truncate(pending.len().saturating_sub(division.window.start));
-        pending.drain(first..first + behind);
+        division.window.clone()
     }
 
     /// Notes the end of the walk.
@@ -565,10 +558,8 @@ struct Kept<'tree> {
 }
 
 /// The rows of one walk, before the checks over the whole file.
-struct Walked<'source, 'tree> {
+struct Walked<'source> {
     extraction: Extraction,
-    /// The links of a walk over the whole file.
-    visits: Option<Visits<'tree>>,
     capture: Capture<'source>,
     /// Elements, blocks and divided bodies to keep; `None` for a source with positions too
     /// large for them.
@@ -581,8 +572,7 @@ struct Walked<'source, 'tree> {
 /// Collects the rows of the tree `held` keeps for the source, from its last walk where the edit
 /// since then left them unchanged. Without such a walk the whole file is walked.
 ///
-/// `capture` starts an empty capture of the source. The links of the walk come back too when it
-/// covered the whole file.
+/// `capture` starts an empty capture of the source.
 ///
 /// # Errors
 ///
@@ -591,13 +581,13 @@ pub(crate) fn extract_held<'source, 'tree>(
     walk: Walk<'_, 'tree>,
     capture: impl Fn() -> Capture<'source>,
     held: Option<&mut HeldTree>,
-) -> Result<(Extraction, Capture<'source>, Option<Visits<'tree>>), RiftError> {
+) -> Result<(Extraction, Capture<'source>), RiftError> {
     let walks = held.and_then(HeldTree::walks);
     let Some((walks, context)) = walks.and_then(|walks| Some((walks, walk.rules.walk_context()?)))
     else {
         let mut capture = capture();
-        let (extraction, visits) = walk.run(Some(&mut capture), None)?;
-        return Ok((extraction, capture, Some(visits)));
+        let (extraction, _) = walk.run(Some(&mut capture), None, false)?;
+        return Ok((extraction, capture));
     };
     let edited = walks.edited;
     let followed = edited.and_then(|edited| walk.follow(edited, &context, capture()));
@@ -605,6 +595,7 @@ pub(crate) fn extract_held<'source, 'tree>(
     {
         *walks.followed = followed.is_some();
     }
+    crate::work::check(0)?;
     let walked = match followed {
         Some(walked) => walked,
         None => walk.whole(capture())?,
@@ -627,20 +618,16 @@ pub(crate) fn extract_held<'source, 'tree>(
             })
         });
     }
-    Ok((walked.extraction, walked.capture, walked.visits))
+    Ok((walked.extraction, walked.capture))
 }
 
 impl<'tree> Walk<'_, 'tree> {
-    fn whole<'source>(
-        self,
-        mut capture: Capture<'source>,
-    ) -> Result<Walked<'source, 'tree>, RiftError> {
+    fn whole(self, mut capture: Capture<'_>) -> Result<Walked<'_>, RiftError> {
         let Some(statements) = Siblings::of(self.root) else {
-            let (extraction, visits) = self.run(Some(&mut capture), None)?;
+            let (extraction, visits) = self.run(Some(&mut capture), None, false)?;
             return Ok(Walked {
                 extraction,
                 repeated_name_bytes: visits.repeated_name_bytes,
-                visits: Some(visits),
                 capture,
                 kept: None,
             });
@@ -648,7 +635,7 @@ impl<'tree> Walk<'_, 'tree> {
         let count = statements.nodes.len();
         let large = self.large_statements(&statements.nodes, 0..count);
         let mut marks = Marks::new(Division::new(count, BLOCKS), large);
-        let (extraction, visits) = self.run(Some(&mut capture), Some(&mut marks))?;
+        let (extraction, visits) = self.run(Some(&mut capture), Some(&mut marks), false)?;
         let kept = kept_elements(&extraction.0, &visits).map(|elements| {
             let bodies = marks.large.into_iter().map(|large| Body {
                 statement: large.position,
@@ -662,7 +649,6 @@ impl<'tree> Walk<'_, 'tree> {
         Ok(Walked {
             extraction,
             repeated_name_bytes: visits.repeated_name_bytes,
-            visits: Some(visits),
             capture,
             kept,
         })
@@ -675,7 +661,7 @@ impl<'tree> Walk<'_, 'tree> {
         edited: EditedWalk,
         context: &WalkContext,
         mut capture: Capture<'source>,
-    ) -> Option<Walked<'source, 'tree>> {
+    ) -> Option<Walked<'source>> {
         let EditedWalk { change, walk: old } = edited;
         if old.limits != self.limits {
             return None;
@@ -690,7 +676,7 @@ impl<'tree> Walk<'_, 'tree> {
             division.within(kept.statements.walked.clone()),
             std::mem::take(&mut kept.large),
         );
-        let (extraction, visits) = self.run(Some(&mut capture), Some(&mut marks)).ok()?;
+        let (extraction, visits) = self.run(Some(&mut capture), Some(&mut marks), false).ok()?;
         // Past the bound the whole walk decides: it counts only the names that are left.
         let mut repeated = RepeatedNames::within(self.limits);
         repeated.count(old.repeated_name_bytes, 1).ok()?;
@@ -700,7 +686,7 @@ impl<'tree> Walk<'_, 'tree> {
 
         let bounds = joined_bounds(&old, &kept, &marks)?;
         let elements = joined_elements(walked, &old.elements, *bounds.first()?, kept.place)?;
-        if elements.len() > self.limits.syntax_elements_max() {
+        if !self.limits.accepts_rows(elements.len()) {
             return None;
         }
         let bodies = joined_bodies(&old.blocks, old.bodies, &kept, marks.large, &bounds)?;
@@ -726,7 +712,6 @@ impl<'tree> Walk<'_, 'tree> {
                 symbols,
                 export_bindings,
             ),
-            visits: None,
             capture,
             kept: Some((elements, blocks, bodies)),
             repeated_name_bytes: repeated.bytes,
@@ -1091,13 +1076,15 @@ fn joined_bodies(
 fn kept_elements(elements: &[SyntaxElement], visits: &Visits<'_>) -> Option<Vec<KeptElement>> {
     elements
         .iter()
-        .zip(&visits.syntax_elements)
-        .map(|(element, node)| {
+        .zip(&visits.kinds)
+        .enumerate()
+        .map(|(index, (element, &kind))| {
+            crate::work::check(index).ok()?;
             Some(KeptElement {
                 start: u32::try_from(element.range.start).ok()?,
                 end: u32::try_from(element.range.end).ok()?,
                 parent: u32::try_from(element.parent.unwrap_or(0)).ok()?,
-                kind: node.kind_id(),
+                kind,
                 has_error: element.has_error,
             })
         })
@@ -1123,6 +1110,7 @@ fn joined_elements(
         let rows = bounds.rows(part);
         if let Part::Walked(_) = part {
             for element in walked.by_ref().take(rows.len()) {
+                crate::work::joining(elements.len())?;
                 elements.push(KeptElement {
                     parent: under(element.parent, Bounds::walked_row)?,
                     ..element
@@ -1130,11 +1118,34 @@ fn joined_elements(
             }
             continue;
         }
-        for element in old.get(rows)? {
+        let first = elements.len();
+        let kept = old.get(rows.clone())?;
+        // A run of whole statements has no parents outside the run except
+        // the file root. With both offsets unchanged the rows are identical.
+        if first == rows.start
+            && place.start.0 == place.start.1
+            && (matches!(part, Part::Kept(0))
+                || (matches!(part, Part::Kept(3))
+                    && place.back.is_some_and(|(old, new)| old == new)))
+        {
+            for batch in kept.chunks(1024) {
+                crate::work::joining(0)?;
+                elements.extend_from_slice(batch);
+            }
+            continue;
+        }
+        for element in kept {
+            crate::work::joining(elements.len())?;
+            let parent = usize::try_from(element.parent).ok()?;
+            let parent = if rows.contains(&parent) {
+                u32::try_from(first + (parent - rows.start)).ok()?
+            } else {
+                under(element.parent, Bounds::kept_element)?
+            };
             elements.push(KeptElement {
                 start: position(element.start)?,
                 end: position(element.end)?,
-                parent: under(element.parent, Bounds::kept_element)?,
+                parent,
                 ..*element
             });
         }
@@ -1149,6 +1160,7 @@ fn document_elements(elements: &[KeptElement], language: &Language) -> Option<Ve
         .iter()
         .enumerate()
         .map(|(index, element)| {
+            crate::work::joining(index)?;
             Some(SyntaxElement {
                 kind: grammar.node_kind_for_id(element.kind)?,
                 range: ByteRange {

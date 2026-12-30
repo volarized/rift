@@ -1269,8 +1269,8 @@ commit; the error names `max_revisions` and its value. Raise it to read the hist
 
 <VersionBadge version="v0.0.44" />
 
-A syntax provider's cost grows with the source it parses, so `[providers.syntax]` bounds each
-source every syntax provider takes:
+Use `[providers.syntax]` to control how much of a source file Rift reads at a time.
+The defaults let you index large generated files without changing your configuration.
 
 ```toml
 [providers.syntax]
@@ -1279,17 +1279,17 @@ max_syntax_elements = 250000
 max_depth = 512
 ```
 
-- `max_file` bounds the bytes of one source, 1b to 64mb
-- `max_syntax_elements` bounds the syntax elements one source produces, 1 to 100000000
-- `max_depth` bounds how deep one source's syntax tree nests, 1 to 65536
+- `max_file` sets the bytes per part, 1b to 64mb
+- `max_syntax_elements` sets the syntax elements per part, 1 to 100000000
+- `max_depth` sets the nesting levels per part, 1 to 65536
 
-A source past `max_syntax_elements` or `max_depth`, such as a generated file of deeply nested
-literals, keeps its text and leaves out its declarations:
-[`search`](/docs/mcp#tool-search) finds it by its text alone, and every other file answers in full.
-[`large_files`](#search) decides what stays of a source past `max_file`. To see such files and the
-bound each one crossed, run `rift server logs --component index`: a warning names the first eight.
-If the bound is one of these keys, raise it to index the file in full. The parser's other limits
-are fixed.
+When a file reaches any of these limits, Rift continues in another part. You can still
+find declarations and follow calls across parts. The entire file counts towards
+[`[source] workspace_size`](#source).
+
+When memory is busy, Rift waits before indexing the file so that you can still
+find its declarations and follow calls after the save.
+Rift cannot read declarations in files of 4 GiB or more because the parser uses 32-bit byte offsets.
 
 <VersionBadge version="v0.0.66" languages={["Angular"]} />
 
@@ -1423,13 +1423,10 @@ large_files = "split"
 excluded_lockfiles = ["Cargo.lock", "uv.lock", "package-lock.json", "bun.lock"]
 ```
 
-- `large_files` is `split`, the default, or `skip`. Under `split` the file is indexed as
-  whole-line chunks of at most `max_chunk`, and a file past [`[providers.syntax]`](#providers)
-  `max_file` is held as text the syntax provider does not parse, up to [`[source]`](#source)
-  `workspace_size`. The index build records such files in `rift server logs`, and symbol answers
-  cover the declarations the index holds. Under
-  `skip` the file leaves the text index and a file past `max_file` leaves the index entirely. The
-  server logs a `large_file_skipped` count for files a read's `paths` reach
+- `large_files` controls text search for files larger than `max_chunk`. The default `split`
+  indexes the text in whole-line chunks of at most `max_chunk` bytes. Choose `skip` to
+  leave those files out of text search. The `large_file_skipped` warning counts skipped
+  files in the requested paths. Both settings keep declarations and references
 - `excluded_lockfiles` names the lockfiles search leaves out, matched against each visible file's
   final path segment, at most 64 names of up to 255 bytes. The default lists `Cargo.lock`,
   `uv.lock`, `package-lock.json`, `bun.lock`, `pnpm-lock.yaml`, `yarn.lock`, `poetry.lock`,

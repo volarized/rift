@@ -725,7 +725,7 @@ impl PythonRules {
         &self,
         assignment: Visited<'walk, 'tree>,
     ) -> Option<Visited<'walk, 'tree>> {
-        let mut current = assignment;
+        let mut current = assignment.outer().unwrap_or(assignment);
         loop {
             let parent = current.parent()?;
             let id = parent.syntax_element().kind_id();
@@ -762,25 +762,15 @@ impl PythonRules {
         statement: u16,
         through_pattern: bool,
     ) -> Option<Visited<'walk, 'tree>> {
-        let mut child = target;
-        let mut patterned = false;
-        loop {
-            let parent = child.parent()?;
-            let id = parent.syntax_element().kind_id();
-            if id == statement {
-                let binds = parent
-                    .syntax_element()
-                    .child_by_field_id(self.kinds.left.get())
-                    == Some(child.syntax_element())
-                    && (patterned || !through_pattern);
-                return binds.then_some(parent);
-            }
-            if !self.kinds.target_patterns.contains(&id) {
-                return None;
-            }
-            patterned = true;
-            child = parent;
-        }
+        let child = target.outer().unwrap_or(target);
+        let parent = child.parent()?;
+        (parent.syntax_element().kind_id() == statement
+            && (!through_pattern || target.outer().is_some())
+            && parent
+                .syntax_element()
+                .child_by_field_id(self.kinds.left.get())
+                == Some(child.syntax_element()))
+        .then_some(parent)
     }
 
     /// A variable declared by a statement in `scope`.
@@ -1230,6 +1220,15 @@ fn next_around_suites(kinds: &PythonKinds, cursor: &mut tree_sitter::TreeCursor<
 }
 
 impl GrammarRules for PythonRules {
+    fn continues_binding(&self, parent: Node<'_>, child: Node<'_>) -> bool {
+        let kinds = self.kinds;
+        kinds.target_patterns.contains(&parent.kind_id())
+            || scoped_aliases::holds_target(parent.kind_id())
+            || (parent.kind_id() == kinds.assignment
+                && child.kind_id() == kinds.assignment
+                && parent.child_by_field_id(kinds.right.get()) == Some(child))
+    }
+
     /// A module-level `from module import name as name`, which re-exports
     /// `name` by the typing convention, binds `local` to the imported name,
     /// `exported` to the alias, and `source` to the module as written.
@@ -1494,7 +1493,7 @@ impl PythonSyntaxProvider {
     ) -> Result<SyntaxDocument, RiftError> {
         limits.admit_source(source)?;
         let mut parser = python_parser()?;
-        let tree = crate::held_tree::parse(&mut parser, source.text, held.as_deref_mut())
+        let tree = crate::held_tree::parse(&mut parser, source.text, limits, held.as_deref_mut())
             .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
         let mut rules = PythonRules {
             kinds: python_kinds(),
@@ -1519,7 +1518,7 @@ impl PythonSyntaxProvider {
             rules: &rules,
         };
         let capture = || crate::static_analysis::Capture::for_edge_python(source.text);
-        let ((syntax_elements, mut symbols, mut export_bindings), capture, _) =
+        let ((syntax_elements, mut symbols, mut export_bindings), capture) =
             extract::extract_held(walk, capture, held)?;
         if let Some(module) = symbols
             .first_mut()

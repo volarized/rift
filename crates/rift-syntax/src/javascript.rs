@@ -167,17 +167,14 @@ fn module_object_members(
         &str,
     ) -> bool,
 ) -> BTreeSet<ByteRange> {
-    if selected == 0
-        || selected > limits.syntax_elements_max()
-        || source.len() > limits.source_bytes_max()
-    {
+    if selected == 0 || !limits.accepts_rows(selected) || !limits.accepts_bytes(source.len()) {
         return BTreeSet::new();
     }
     let mut parser = tree_sitter::Parser::new();
     if parser.set_language(&javascript_grammar()).is_err() {
         return BTreeSet::new();
     }
-    let Some(tree) = parser.parse(source, None) else {
+    let Some(tree) = crate::held_tree::parse(&mut parser, source, limits, None) else {
         return BTreeSet::new();
     };
     let root = tree.root_node();
@@ -190,11 +187,8 @@ fn module_object_members(
     let mut accepted = BTreeSet::new();
     while let Some((node, depth)) = pending.pop() {
         visited += 1;
-        if depth > limits.syntax_depth_max()
-            || visited
-                .saturating_add(pending.len())
-                .saturating_add(node.named_child_count())
-                > limits.syntax_elements_max()
+        if !limits.accepts_depth(depth)
+            || !limits.accepts_rows(visited + pending.len() + node.named_child_count())
         {
             return BTreeSet::new();
         }

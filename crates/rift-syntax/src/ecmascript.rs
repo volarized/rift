@@ -724,46 +724,31 @@ impl EcmaScriptKinds {
                     .is_some_and(|token| EcmaScriptRules::has_token(syntax_element, &[token])))
     }
 
-    /// Whether a signature lacks a member body or belongs to a type written in executable code.
-    /// Named interfaces and aliases retain their type members, including nested literals.
-    fn is_type_literal_member(&self, visited: Visited<'_, '_>) -> bool {
-        if !self
-            .member_signatures
-            .contains(&visited.syntax_element().kind_id())
+    /// A named interface or alias starts its own type scope. A type annotation
+    /// inside executable code belongs to its value instead.
+    fn child_type_scope(&self, node: Node<'_>, parent: TypeScope) -> TypeScope {
+        if matches!(
+            self.symbol_kind(node),
+            Some(EcmaScriptSymbolKind::Interface | EcmaScriptSymbolKind::TypeAlias)
+        ) {
+            return TypeScope::Named;
+        }
+        let id = node.kind_id();
+        if parent == TypeScope::Literal
+            || parent == TypeScope::Value
+                && (self.type_annotation == Some(id) || self.value_type_positions.contains(&id))
         {
-            return false;
+            TypeScope::Literal
+        } else if id == self.variable_declarator
+            || id == self.function_declaration
+            || id == self.method_definition
+            || self.function_values.contains(&id)
+            || self.receiver_resets.contains(&id)
+        {
+            TypeScope::Value
+        } else {
+            parent
         }
-        if !visited.parent().is_some_and(|parent| {
-            self.member_bodies
-                .contains(&parent.syntax_element().kind_id())
-        }) {
-            return true;
-        }
-        let mut annotation = false;
-        let mut ancestor = visited.parent();
-        while let Some(parent) = ancestor {
-            let element = parent.syntax_element();
-            if matches!(
-                self.symbol_kind(element),
-                Some(EcmaScriptSymbolKind::Interface | EcmaScriptSymbolKind::TypeAlias)
-            ) {
-                return false;
-            }
-            let id = element.kind_id();
-            annotation |=
-                self.type_annotation == Some(id) || self.value_type_positions.contains(&id);
-            if annotation
-                && (id == self.variable_declarator
-                    || id == self.function_declaration
-                    || id == self.method_definition
-                    || self.function_values.contains(&id)
-                    || self.receiver_resets.contains(&id))
-            {
-                return true;
-            }
-            ancestor = parent.parent();
-        }
-        false
     }
 
     /// The symbol kind `syntax element` declares; `None` for a kind outside the table.
@@ -1021,9 +1006,6 @@ impl EcmaScriptKinds {
 
     /// The declaration binding a name through a destructuring pattern, a loop
     /// binding, or a catch parameter. Keys and default values bind no names.
-    ///
-    /// Each step reads one recorded parent, so the work is bounded by the
-    /// tree's depth.
     fn pattern_declaration<'walk, 'tree>(
         &self,
         visited: Visited<'walk, 'tree>,
@@ -1032,82 +1014,21 @@ impl EcmaScriptKinds {
         if id != self.identifier && id != self.shorthand_property_identifier_pattern {
             return None;
         }
-        let mut child = visited;
-        let mut through_pattern = false;
-        while let Some(parent) = child.parent() {
-            let id = parent.syntax_element().kind_id();
-            if id == self.for_in {
-                return (parent
-                    .syntax_element()
-                    .child_by_field_id(self.loop_kind.get())
-                    .is_some()
-                    && self.child(parent.syntax_element(), EcmaScriptGrammarField::Left)
-                        == Some(child.syntax_element()))
-                .then_some(parent);
-            }
-            if id == self.catch_clause {
-                return (parent
-                    .syntax_element()
-                    .child_by_field_id(self.parameter.get())
-                    == Some(child.syntax_element()))
-                .then_some(parent);
-            }
-            if id == self.variable_declarator {
-                let binds = through_pattern
-                    && self.child(parent.syntax_element(), EcmaScriptGrammarField::Name)
-                        == Some(child.syntax_element());
-                return binds.then_some(parent);
-            }
-            let binds = if self.binding_patterns.contains(&id) {
-                true
-            } else if id == self.pair_pattern {
-                self.child(parent.syntax_element(), EcmaScriptGrammarField::Value)
-                    == Some(child.syntax_element())
-            } else if self.default_patterns.contains(&id) {
-                self.child(parent.syntax_element(), EcmaScriptGrammarField::Left)
-                    == Some(child.syntax_element())
-            } else {
-                false
-            };
-            if !binds {
-                return None;
-            }
-            through_pattern = true;
-            child = parent;
-        }
-        None
-    }
-
-    /// Whether an object literal property or method is written in a parameter's default value,
-    /// where it names no member of the function: `value` in `({ value } = { value: 1 })`. The walk stops
-    /// at the nearest function or declaration, so it is bounded by the literal's depth.
-    fn is_default_value_property(&self, visited: Visited<'_, '_>) -> bool {
-        let id = visited.syntax_element().kind_id();
-        if id != self.pair
-            && id != self.shorthand_property_identifier
-            && id != self.method_definition
-        {
-            return false;
-        }
-        let mut ancestor = visited.parent();
-        while let Some(parent) = ancestor {
-            let element = parent.syntax_element();
-            let id = element.kind_id();
-            if id == self.formal_parameters {
-                return true;
-            }
-            if self.function_values.contains(&id)
-                || self.receiver_resets.contains(&id)
-                || id == self.expression_statement
-                || self
-                    .symbol_kind(element)
-                    .is_some_and(|kind| kind != EcmaScriptSymbolKind::Property)
-            {
-                return false;
-            }
-            ancestor = parent.parent();
-        }
-        false
+        let child = visited.outer().unwrap_or(visited);
+        let parent = child.parent()?;
+        let node = parent.syntax_element();
+        let id = node.kind_id();
+        let binds = if id == self.for_in {
+            node.child_by_field_id(self.loop_kind.get()).is_some()
+                && self.child(node, EcmaScriptGrammarField::Left) == Some(child.syntax_element())
+        } else if id == self.catch_clause {
+            node.child_by_field_id(self.parameter.get()) == Some(child.syntax_element())
+        } else {
+            id == self.variable_declarator
+                && visited.outer().is_some()
+                && self.child(node, EcmaScriptGrammarField::Name) == Some(child.syntax_element())
+        };
+        binds.then_some(parent)
     }
 
     /// The pattern a TypeScript formal parameter writes, through a rest
@@ -1576,6 +1497,24 @@ fn field_id(language: &tree_sitter::Language, field: &str) -> NonZeroU16 {
     })
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum TypeScope {
+    #[default]
+    Named,
+    Value,
+    Literal,
+}
+
+/// Keep one entry per enclosing node. Members of a long union share the
+/// enclosing type and module without walking back up the union each time.
+#[derive(Debug, Clone, Copy, Default)]
+struct DeclarationScope {
+    types: TypeScope,
+    ambient: bool,
+    implicit_export: bool,
+    in_parameters: bool,
+}
+
 /// One pinned grammar's decisions for the shared bounded walk over one
 /// source.
 #[derive(Debug)]
@@ -1584,6 +1523,7 @@ pub(crate) struct EcmaScriptRules<'text> {
     text: &'text str,
     declaration_file: bool,
     exports: ModuleExports<'text>,
+    scopes: std::cell::RefCell<Vec<DeclarationScope>>,
     limits: SyntaxLimits,
 }
 
@@ -1608,6 +1548,28 @@ pub(crate) fn literal_property_fragment<'tree>(
 }
 
 impl EcmaScriptRules<'_> {
+    fn enclosing_scope(&self) -> DeclarationScope {
+        self.scopes
+            .borrow()
+            .iter()
+            .rev()
+            .nth(1)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn is_type_literal_member(&self, visited: Visited<'_, '_>) -> bool {
+        self.kinds
+            .member_signatures
+            .contains(&visited.syntax_element().kind_id())
+            && (self.enclosing_scope().types == TypeScope::Literal
+                || !visited.parent().is_some_and(|parent| {
+                    self.kinds
+                        .member_bodies
+                        .contains(&parent.syntax_element().kind_id())
+                }))
+    }
+
     /// Whether no documentation comment in or before `statement` can describe a function after
     /// it: the statement ends with a character that parts the two.
     fn parts_documentation(&self, statement: Node<'_>) -> bool {
@@ -1958,11 +1920,11 @@ impl EcmaScriptRules<'_> {
                                 .map(|name| (name, Kind::ArrowWrappedParameter.as_str()))
                         })
                         .or_else(|| {
-                            wrapped_parameters::destructured_name(written, false)
+                            wrapped_parameters::destructured_name(visited, false)
                                 .map(|name| (name, Kind::DestructuredParameter.as_str()))
                         })
                 } else {
-                    wrapped_parameters::destructured_name(visited.syntax_element(), true)
+                    wrapped_parameters::destructured_name(visited, true)
                         .map(|name| (name, Kind::TypedDestructuredParameter.as_str()))
                 }
             })
@@ -2248,37 +2210,55 @@ impl EcmaScriptRules<'_> {
 }
 
 impl GrammarRules for EcmaScriptRules<'_> {
-    /// The nearest file, namespace or module body exports the declaration implicitly when
-    /// the file or an enclosing declaration is ambient and the body states no export list,
-    /// export assignment, or other export without a declaration.
-    fn ecmascript_implicit_export(&self, visited: Visited<'_, '_>) -> bool {
-        let (Some(ambient), Some(modules)) =
-            (self.kinds.ambient_declaration, &self.kinds.module_scopes)
-        else {
-            return false;
-        };
-        let mut ancestors = std::iter::successors(visited.parent(), |node| node.parent());
-        let Some(body) = ancestors.find(|node| {
-            let body = node.syntax_element();
-            body.kind_id() == self.kinds.program
-                || node.parent().is_some_and(|parent| {
-                    let scope = parent.syntax_element();
-                    modules.declarations.contains(&scope.kind_id())
-                        && self.kinds.child(scope, EcmaScriptGrammarField::Body) == Some(body)
-                })
-        }) else {
-            return false;
-        };
-        if !self.declaration_file
-            && !std::iter::successors(Some(body), |node| node.parent())
-                .any(|node| node.syntax_element().kind_id() == ambient)
+    fn continues_binding(&self, parent: Node<'_>, child: Node<'_>) -> bool {
+        let id = parent.kind_id();
+        self.kinds.binding_patterns.contains(&id)
+            || (id == self.kinds.pair_pattern
+                && self.kinds.child(parent, EcmaScriptGrammarField::Value) == Some(child))
+            || (self.kinds.default_patterns.contains(&id)
+                && self.kinds.child(parent, EcmaScriptGrammarField::Left) == Some(child))
+    }
+
+    fn enter(&self, visited: Visited<'_, '_>, depth: usize) {
+        let mut scopes = self.scopes.borrow_mut();
+        scopes.truncate(depth);
+        let mut scope = scopes.last().copied().unwrap_or_default();
+        let node = visited.syntax_element();
+        let id = node.kind_id();
+        if id == self.kinds.formal_parameters {
+            scope.in_parameters = true;
+        } else if scope.in_parameters
+            && (self.kinds.function_values.contains(&id)
+                || self.kinds.receiver_resets.contains(&id)
+                || id == self.kinds.expression_statement
+                || self
+                    .kinds
+                    .symbol_kind(node)
+                    .is_some_and(|kind| kind != EcmaScriptSymbolKind::Property))
         {
-            return false;
+            scope.in_parameters = false;
         }
-        !self
-            .exports
-            .closed_bodies
-            .contains(&body.syntax_element().id())
+        let Some(modules) = &self.kinds.module_scopes else {
+            scopes.push(scope);
+            return;
+        };
+        scope.types = self.kinds.child_type_scope(node, scope.types);
+        scope.ambient |= self.kinds.ambient_declaration == Some(node.kind_id());
+        if node.kind_id() == self.kinds.program
+            || visited.parent().is_some_and(|parent| {
+                let owner = parent.syntax_element();
+                modules.declarations.contains(&owner.kind_id())
+                    && self.kinds.child(owner, EcmaScriptGrammarField::Body) == Some(node)
+            })
+        {
+            scope.implicit_export = (self.declaration_file || scope.ambient)
+                && !self.exports.closed_bodies.contains(&node.id());
+        }
+        scopes.push(scope);
+    }
+
+    fn ecmascript_implicit_export(&self, _visited: Visited<'_, '_>) -> bool {
+        self.enclosing_scope().implicit_export
     }
 
     fn export_binding(
@@ -2373,8 +2353,14 @@ impl GrammarRules for EcmaScriptRules<'_> {
         let Some(kind) = self.kinds.symbol_kind(syntax_element) else {
             return self.bound_declaration(visited, text);
         };
-        if self.kinds.is_type_literal_member(visited)
-            || self.kinds.is_default_value_property(visited)
+        if self.is_type_literal_member(visited)
+            || ([
+                self.kinds.pair,
+                self.kinds.shorthand_property_identifier,
+                self.kinds.method_definition,
+            ]
+            .contains(&syntax_element.kind_id())
+                && self.enclosing_scope().in_parameters)
         {
             return Ok(None);
         }
@@ -2594,7 +2580,7 @@ pub(crate) fn global_export_ranges(
     parser
         .set_language(&grammar)
         .map_err(|_| errors::syntax::facts_kind_invalid().error())?;
-    let (tree, _) = recovery::parse(&mut parser, source, None)
+    let (tree, _) = recovery::parse(&mut parser, source, limits, None)
         .ok_or_else(|| errors::syntax::facts_structure_invalid().error())?;
     let root = tree.root_node();
     let mut ranges = BTreeSet::new();
@@ -2604,12 +2590,10 @@ pub(crate) fn global_export_ranges(
     while let Some((syntax_element, depth, parent_is_global, parent_is_global_body)) = pending.pop()
     {
         visited += 1;
-        if depth > limits.syntax_depth_max() {
+        if !limits.accepts_depth(depth) {
             return errors::syntax::facts_depth_exceeded().fail();
         }
-        if visited + pending.len() + syntax_element.named_child_count()
-            > limits.syntax_elements_max()
-        {
+        if !limits.accepts_rows(visited + pending.len() + syntax_element.named_child_count()) {
             return errors::syntax::facts_count_exceeded().fail();
         }
         if parent_is_global_body && syntax_element.kind_id() == kinds.export_statement {
@@ -2709,6 +2693,7 @@ fn analyze_ranges(
             DECLARATION_TS | DECLARATION_MTS_CTS
         ),
         exports: ModuleExports::read(tree.root_node(), source.text, kinds)?,
+        scopes: std::cell::RefCell::default(),
         limits,
     };
     let commonjs = commonjs::record(
@@ -2791,12 +2776,12 @@ fn parse(
 ) -> Option<(tree_sitter::Tree, bool)> {
     if !ranges.is_empty() {
         // A host grammar's ranges already select what this parser reads.
-        return parser.parse(text, None).map(|tree| (tree, false));
+        return crate::held_tree::parse(parser, text, limits, None).map(|tree| (tree, false));
     }
     if ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_typescript) {
         return recovery::parse_typescript(parser, text, limits, held);
     }
-    recovery::parse(parser, text, held)
+    recovery::parse(parser, text, limits, held)
 }
 
 /// Walks one source and links its syntax elements for the passes after the walk. Only a source
@@ -2826,16 +2811,12 @@ fn collect<'source, 'tree>(
         return Ok((extraction, None, visits));
     }
     let capture = || package_capture(language, source.text);
-    let (extraction, capture, visits) = extract::extract_held(walk, capture, held)?;
-    let visits = match visits {
-        Some(visits) => visits,
-        // TypeScript reads the links of member assignments only.
-        None if !is_javascript(language)
-            && !members::written(root, source.text, capture.facts()) =>
-        {
-            extract::Visits::default()
-        }
-        None => extract::Visits::of(root),
+    let (extraction, capture) = extract::extract_held(walk, capture, held)?;
+    let visits = if is_javascript(language) || members::written(root, source.text, capture.facts())
+    {
+        extract::Visits::of(root)?
+    } else {
+        extract::Visits::default()
     };
     Ok((extraction, Some(capture), visits))
 }
@@ -2929,15 +2910,14 @@ pub(crate) fn checked_local_export_selectors(
     candidates: &[(&SyntaxExportBinding, &crate::SyntaxSymbol)],
 ) -> Result<BTreeSet<ByteRange>, RiftError> {
     limits.admit_source(source)?;
-    if candidates.len() > limits.syntax_elements_max() {
+    if !limits.accepts_rows(candidates.len()) {
         return errors::syntax::too_many_syntax_elements()
             .path(source.path)
             .syntax_elements_max(limits.syntax_elements_max())
             .fail();
     }
     let mut parser = parser_for_ranges(grammar, &[])?;
-    let tree = parser
-        .parse(source.text, None)
+    let tree = crate::held_tree::parse(&mut parser, source.text, limits, None)
         .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
     let root = tree.root_node();
     if root.kind() != EcmaScriptNodeKind::Program.as_str() || root.is_error() {

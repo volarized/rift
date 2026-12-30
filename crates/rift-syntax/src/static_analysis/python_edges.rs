@@ -204,7 +204,96 @@ pub(super) fn edge_python_kinds() -> &'static EdgePythonKinds {
     })
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ReferenceContext {
+    #[default]
+    Value,
+    Annotation,
+    Call,
+}
+
+/// Links on the current path, including across parts of one expression.
+#[derive(Clone, Copy, Default)]
+struct Enclosing {
+    scope: Option<usize>,
+    /// Assignment expressions bind outside comprehensions.
+    outer: Option<usize>,
+    block: Option<usize>,
+    container: Option<usize>,
+    pattern: Option<usize>,
+    reference: ReferenceContext,
+    literal: bool,
+    assigns_none: bool,
+}
+
 impl EdgePythonKinds {
+    pub(super) fn enter(
+        &self,
+        visited: Visited<'_, '_>,
+        depth: usize,
+        source: &str,
+        names: &mut Names<'_>,
+    ) {
+        names.path.truncate(depth);
+        let mut context = names.path.last().copied().unwrap_or_default();
+        if let Some(parent) = visited.parent() {
+            let node = parent.syntax_element();
+            let id = node.kind_id();
+            let at = parent.position();
+            if self.scopes.contains(&id) {
+                context.scope = Some(at);
+                if self.scopes[..4].contains(&id) {
+                    context.outer = Some(at);
+                }
+                context.reference = if id == self.definitions[1]
+                    && node
+                        .child_by_field_id(self.superclasses)
+                        .is_some_and(|bases| {
+                            bases
+                                .byte_range()
+                                .contains(&visited.syntax_element().start_byte())
+                        }) {
+                    ReferenceContext::Annotation
+                } else {
+                    ReferenceContext::Value
+                };
+                context.literal = false;
+            } else if id == self.call {
+                context.reference = ReferenceContext::Call;
+                context.literal = false;
+            } else if id == self.annotation && context.reference != ReferenceContext::Call {
+                context.reference = ReferenceContext::Annotation;
+            }
+            if id == self.block {
+                context.block = Some(at);
+            }
+            context.literal |= node
+                .named_child(0)
+                .and_then(|base| source.get(base.byte_range()))
+                .and_then(|name| name.strip_suffix(PythonKeyword::Literal.as_str()))
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'));
+            context.container = self
+                .names
+                .containers
+                .contains(&id)
+                .then(|| context.container.unwrap_or(at));
+            context.pattern = self
+                .patterns
+                .contains(&id)
+                .then(|| context.pattern.unwrap_or(at));
+        }
+        let element = visited.syntax_element();
+        if element.kind_id() == self.assignment[0] && visited.outer().is_none() {
+            let mut value = element.child_by_field_id(self.right);
+            while let Some(next) = value.filter(|value| value.kind_id() == self.assignment[0]) {
+                value = next.child_by_field_id(self.right);
+            }
+            context.assigns_none =
+                value.is_some_and(|value| value.kind_id() == self.none && !value.is_missing());
+        }
+        names.path.push(context);
+    }
+
     pub(super) fn record_edge<'source>(
         &self,
         visited: Visited<'_, '_>,
@@ -214,6 +303,11 @@ impl EdgePythonKinds {
     ) -> Result<(), RiftError> {
         let syntax_element = visited.syntax_element();
         let id = syntax_element.kind_id();
+        let owner = names
+            .path
+            .last()
+            .and_then(|path| path.scope)
+            .map(|at| visited.enclosing(at).syntax_element());
         if self.loops.contains(&id) {
             self.edge_loop(syntax_element, facts)?;
         } else if self.scopes[3..].contains(&id) {
@@ -249,9 +343,9 @@ impl EdgePythonKinds {
                 names.class(byte_range(syntax_element)?);
                 self.edge_initializer(visited, source, facts)?;
             }
-            self.edge_definition(visited, source, facts)?;
+            self.edge_definition(visited, owner, source, facts)?;
         } else if self.imports.contains(&id) {
-            self.edge_import(visited, facts)?;
+            self.edge_import(syntax_element, owner, facts)?;
         } else if self.parameters.contains(&id) {
             self.edge_parameters(visited, source, facts, names)?;
         } else if self.assignment.contains(&id) {
@@ -262,11 +356,11 @@ impl EdgePythonKinds {
         } else if id == self.named {
             self.edge_named_expression(visited, source, facts, names)?;
         } else if id == self.names.type_alias {
-            self.edge_type_alias(visited, facts)?;
+            self.edge_type_alias(syntax_element, owner, facts)?;
         } else if id == self.type_parameter_default {
             self.edge_type_parameter_default(syntax_element, source, facts, names)?;
         } else if (id == self.global || id == self.nonlocal)
-            && let Some(scope) = edge_enclosing(visited, &self.scopes)
+            && let Some(scope) = owner
         {
             if scope.kind_id() != self.scopes[0] {
                 let kind = if id == self.global {
@@ -288,7 +382,7 @@ impl EdgePythonKinds {
                 }
             }
         } else if id == self.unsupported
-            && let Some(scope) = edge_enclosing(visited, &self.scopes)
+            && let Some(scope) = owner
         {
             self.edge_star_import(visited, scope, facts)?;
         }
@@ -521,12 +615,12 @@ impl EdgePythonKinds {
     fn edge_definition(
         &self,
         visited: Visited<'_, '_>,
+        scope: Option<Node<'_>>,
         source: &str,
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
         let syntax_element = visited.syntax_element();
         let name = syntax_element.child_by_field_id(self.name.get());
-        let scope = edge_enclosing(visited, &self.scopes);
         if let Some((name, scope)) = name.zip(scope) {
             let annotation = syntax_element.child_by_field_id(self.return_type);
             let is_decorated = visited
@@ -607,11 +701,11 @@ impl EdgePythonKinds {
 
     fn edge_import(
         &self,
-        visited: Visited<'_, '_>,
+        syntax_element: Node<'_>,
+        scope: Option<Node<'_>>,
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
-        let syntax_element = visited.syntax_element();
-        let Some(scope) = edge_enclosing(visited, &self.scopes) else {
+        let Some(scope) = scope else {
             return Ok(());
         };
         let module = syntax_element.child_by_field_id(self.module);
@@ -817,41 +911,12 @@ impl EdgePythonKinds {
         {
             return Ok(());
         }
-        let mut ancestor = visited.parent();
-        let mut annotation = false;
-        while let Some(current) = ancestor {
-            let item = current.syntax_element();
-            if item.kind_id() == self.annotation {
-                annotation = true;
-            }
-            if id == self.string_content
-                && let Some(base) = item.named_child(0)
-                && source.get(base.byte_range()).is_some_and(|name| {
-                    name.rsplit('.')
-                        .next()
-                        .is_some_and(|text| PythonKeyword::Literal.matches(text))
-                })
-            {
-                return Ok(());
-            }
-            if item.kind_id() == self.definitions[1]
-                && item
-                    .child_by_field_id(self.superclasses)
-                    .is_some_and(|bases| bases.byte_range().contains(&element.start_byte()))
-            {
-                annotation = true;
-            }
-            if item.kind_id() == self.call {
-                annotation = false;
-                break;
-            }
-            if self.scopes.contains(&item.kind_id()) {
-                break;
-            }
-            ancestor = current.parent();
+        let context = names.path.last().expect("entered reference");
+        if id == self.string_content && context.literal {
+            return Ok(());
         }
         let range = byte_range(element)?;
-        if annotation {
+        if context.reference == ReferenceContext::Annotation {
             if !in_path {
                 facts.references.push(StaticReference {
                     target: range,
@@ -861,7 +926,7 @@ impl EdgePythonKinds {
         } else if id == self.identifier {
             self.edge_name(visited, source, facts, names)?;
         } else if id == self.attribute {
-            self.edge_member_access(visited, facts)?;
+            self.edge_member_access(visited, context.pattern, facts)?;
         }
         Ok(())
     }
@@ -870,21 +935,15 @@ impl EdgePythonKinds {
     fn edge_member_access(
         &self,
         visited: Visited<'_, '_>,
+        pattern: Option<usize>,
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
         use rift_core::ReferenceRole;
-        let element = visited.syntax_element();
-        let range = byte_range(element)?;
-        let mut target_element = element;
-        let mut ancestor = visited.parent();
-        while let Some(current) = ancestor {
-            if !self.patterns.contains(&current.syntax_element().kind_id()) {
-                break;
-            }
-            target_element = current.syntax_element();
-            ancestor = current.parent();
-        }
-        let assignment = ancestor
+        let range = byte_range(visited.syntax_element())?;
+        let target = pattern.map_or(visited, |at| visited.enclosing(at));
+        let target_element = target.syntax_element();
+        let assignment = target
+            .parent()
             .map(Visited::syntax_element)
             .filter(|parent| self.assignment.contains(&parent.kind_id()));
         let target = assignment.and_then(|parent| parent.child_by_field_id(self.left));
@@ -959,12 +1018,14 @@ impl EdgePythonKinds {
         facts: &mut StaticFactsParts,
         names: &mut Names<'source>,
     ) -> Result<(), RiftError> {
-        let scopes = if visited.syntax_element().kind_id() == self.named {
-            &self.scopes[..4]
+        let context = names.path.last().expect("entered assignment");
+        let assigns_none = context.assigns_none;
+        let owner = if visited.syntax_element().kind_id() == self.named {
+            context.outer
         } else {
-            &self.scopes
+            context.scope
         };
-        let Some(scope) = edge_enclosing(visited, scopes) else {
+        let Some(scope) = owner.map(|at| visited.enclosing(at).syntax_element()) else {
             return Ok(());
         };
         let statement = visited.syntax_element();
@@ -988,7 +1049,8 @@ impl EdgePythonKinds {
                         names::BodyBindingKind::Local,
                     );
                 }
-                let kind = self.edge_assignment_kind(visited, target, place, facts)?;
+                let kind =
+                    self.edge_assignment_kind(visited, target, place, facts, assigns_none)?;
                 let available = self.edge_available(statement, scope, place, kind)?;
                 facts
                     .bindings
@@ -1008,7 +1070,8 @@ impl EdgePythonKinds {
                         },
                     )?);
                 }
-                let kind = self.edge_assignment_kind(visited, target, place, facts)?;
+                let kind =
+                    self.edge_assignment_kind(visited, target, place, facts, assigns_none)?;
                 if kind != StaticBindingKind::Shadow {
                     facts.bindings.push(self.scoped_binding(
                         target,
@@ -1092,6 +1155,7 @@ impl EdgePythonKinds {
         target: Node<'_>,
         place: TargetPlace,
         facts: &mut StaticFactsParts,
+        assigns_none: bool,
     ) -> Result<StaticBindingKind, RiftError> {
         let assignment = visited.syntax_element();
         let position = match place {
@@ -1141,13 +1205,8 @@ impl EdgePythonKinds {
                 annotation: byte_range(annotation)?,
             });
         }
-        let mut assigned = assignment.child_by_field_id(self.right);
-        // Chained assignments have one value. Each step descends within the admitted tree.
-        while let Some(next) = assigned.filter(|value| value.kind_id() == self.assignment[0]) {
-            assigned = next.child_by_field_id(self.right);
-        }
-        if assigned.is_some_and(|value| value.kind_id() == self.none && !value.is_missing()) {
-            let branch = self.edge_branch(visited)?;
+        if assigns_none {
+            let branch = self.edge_branch(visited.outer().unwrap_or(visited))?;
             return Ok(StaticBindingKind::PythonNone { branch });
         }
         let chained = visited
@@ -1220,16 +1279,4 @@ impl EdgePythonKinds {
         }
         Ok(None)
     }
-}
-
-fn edge_enclosing<'tree>(visited: Visited<'_, 'tree>, kinds: &[u16]) -> Option<Node<'tree>> {
-    let mut parent = visited.parent();
-    while let Some(candidate) = parent {
-        let syntax_element = candidate.syntax_element();
-        if kinds.contains(&syntax_element.kind_id()) {
-            return Some(syntax_element);
-        }
-        parent = candidate.parent();
-    }
-    None
 }

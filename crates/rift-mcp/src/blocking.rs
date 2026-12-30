@@ -914,10 +914,16 @@ impl WorkerLanes {
         let read = ReadLane::new(workers, Some(gate.clone()), &pool, &gate.memory);
         let collection = CollectionLane::new(workers, None, &pool, &gate.memory);
         let validation = ValidationLane::new(1, None, &pool, &gate.memory);
+        let memory = Arc::clone(&gate.memory);
+        let admissions = Arc::clone(&gate.memory);
+        let parsers = Arc::clone(&gate.memory);
         let content_cache = rift_index::WorkspaceContentCache::default().with_workers(
             pool,
             gate.memory.limit(),
             Arc::clone(&gate.memory.pressure),
+            move |bytes| memory.syntax(bytes),
+            move || admissions.has_competing_work(),
+            move || parsers.syntax_alone(),
         );
         Ok(Self {
             memory: Arc::clone(&gate.memory),
@@ -1868,6 +1874,169 @@ mod tests {
             result??;
             Ok(())
         })
+    }
+
+    const PARSER_LIMIT: u64 = 1 << 30;
+
+    fn parser_lanes(workers: usize, used: fn() -> u64) -> Result<WorkerLanes, super::RiftError> {
+        let mut gate = super::CollectionGate::new(None);
+        gate.memory = Arc::new(crate::memory::MemoryBudget::new(PARSER_LIMIT).with_usage(used));
+        WorkerLanes::sized(workers, gate)
+    }
+
+    fn publish_sources(
+        root: &std::path::Path,
+        cache: &rift_index::WorkspaceContentCache,
+    ) -> Result<rift_index::WorkspaceIndex, super::RiftError> {
+        rift_index::WorkspaceIndex::build_with_languages_cancellable_and_cache(
+            root,
+            rift_index::WorkspaceIndexLimits::default(),
+            &rift_core::SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+            &rift_core::LanguageFileSelections::default(),
+            cache,
+            &|| false,
+        )
+    }
+
+    fn large_source(name: &str) -> String {
+        let mut text = format!("pub fn {name}() {{}}\n");
+        let tail = "pub fn tail() {}\n";
+        text.push_str(&" ".repeat((2 << 20) - text.len() - tail.len()));
+        text.push_str(tail);
+        text
+    }
+
+    #[tokio::test]
+    async fn a_single_worker_rechecks_its_parser_budget_after_eviction() -> TestResult {
+        use std::sync::atomic::AtomicUsize;
+        static SAMPLES: AtomicUsize = AtomicUsize::new(0);
+        let lanes = parser_lanes(1, || {
+            SAMPLES.fetch_add(1, Ordering::Relaxed);
+            PARSER_LIMIT + 1
+        })?;
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        std::fs::write(root.join("lib.rs"), "pub fn beacon() {}")?;
+        std::fs::write(root.join("large.rs"), large_source("original"))?;
+        let cache = lanes.content_cache();
+        let _admission = lanes.memory.admit(PARSER_LIMIT, true).await?;
+        SAMPLES.store(0, Ordering::Relaxed);
+        let index = Arc::new(publish_sources(root, &cache)?);
+        assert!(SAMPLES.load(Ordering::Relaxed) >= 3);
+        for name in ["beacon", "original", "tail"] {
+            assert_eq!(index.symbols(name)?.len(), 1);
+        }
+        assert!(index.warnings().is_empty());
+        std::fs::write(root.join("large.rs"), large_source("updated"))?;
+        let mut changes = rift_index::PathChanges::default();
+        changes.record(
+            rift_core::ProjectPath::new("large.rs")?,
+            rift_index::PathChange::Modified,
+        );
+        let edited = index.edited_cancellable(&changes, &|| false)?;
+        for name in ["beacon", "updated", "tail"] {
+            assert_eq!(edited.symbols(name)?.len(), 1);
+        }
+        assert!(edited.warnings().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn two_publications_take_turns_at_the_parser_budget() -> TestResult {
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        let lanes = parser_lanes(2, || {
+            if BUSY.load(Ordering::Acquire) {
+                PARSER_LIMIT + 1
+            } else {
+                0
+            }
+        })?;
+        let first = lanes.memory.admit(1, true).await?;
+        let second = lanes.memory.admit(1, true).await?;
+        BUSY.store(true, Ordering::Release);
+        let ready = Arc::new(std::sync::Barrier::new(2));
+        let mut jobs = Vec::new();
+        for name in ["amber", "green"] {
+            let cache = lanes.content_cache();
+            let ready = Arc::clone(&ready);
+            let dir = tempfile::tempdir()?;
+            std::fs::write(dir.path().join("lib.rs"), large_source(name))?;
+            jobs.push(tokio::task::spawn_blocking(move || {
+                ready.wait();
+                let index = publish_sources(dir.path(), &cache)?;
+                assert_eq!(index.symbols(name)?.len(), 1);
+                assert_eq!(index.symbols("tail")?.len(), 1);
+                Ok::<_, super::RiftError>(())
+            }));
+        }
+        for job in jobs {
+            tokio::time::timeout(STEP_MAX, job).await???;
+        }
+        assert_eq!(lanes.memory.peak_reservations(), 3);
+        drop((first, second));
+        assert!(!lanes.memory.has_competing_work());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_fills_a_version_only_after_its_declarations_are_ready() -> TestResult {
+        let lanes = parser_lanes(1, || PARSER_LIMIT + 1)?;
+        let cache = lanes.content_cache();
+        tokio::task::spawn_blocking(move || {
+            use rift_history::fixture::{commit_all, init, settle_worktree};
+            use rift_index::repository_generation::RepositoryLexicalBounds;
+            use rift_ranking::{ParsedQuery, QueryPhase};
+            let dir = tempfile::tempdir().expect("workspace");
+            let root = dir.path();
+            init(root);
+            std::fs::write(root.join("lib.rs"), large_source("previous_beacon")).expect("source");
+            commit_all(root, "first declaration");
+            std::fs::write(root.join("lib.rs"), "pub fn current() {}").expect("edit");
+            commit_all(root, "next declaration");
+            settle_worktree(root, ["lib.rs"]);
+            let cache = cache.for_workspace(root)?;
+            let index = publish_sources(root, &cache)?;
+            let visibility = rift_core::SourceVisibility::default();
+            assert!(index.publish_repository_generation(
+                "policy",
+                RepositoryLexicalBounds {
+                    unit_bytes_max: 65_536
+                },
+                false,
+                None,
+                (&visibility, 2),
+                &|| false,
+            )?);
+            let view = cache
+                .repository_view(&rift_protocol::identity::SymbolNamespace::Local, "policy")?
+                .expect("history");
+            let fill = || index.fill_commit_history(&visibility, &view, (65_536, None), &|| false);
+            lanes.memory.pressure.store(1, Ordering::Release);
+            let paused = fill()?;
+            assert_eq!(paused.paths, 0);
+            assert_eq!(paused.unfilled, ["lib.rs"]);
+            lanes.memory.pressure.store(0, Ordering::Release);
+            let filled = fill()?;
+            assert_eq!(filled.paths, 1);
+            assert!(filled.unfilled.is_empty());
+            let read = view
+                .pin_revision(&index.tree_revision())?
+                .expect("published");
+            let hits = read.search_history(
+                &ParsedQuery::parse("previous_beacon")?,
+                QueryPhase::Broad,
+                None,
+            )?;
+            assert!(
+                hits.iter()
+                    .any(|hit| hit.declaration().name() == "previous_beacon")
+            );
+            assert_eq!(fill()?.paths, 0);
+            Ok::<_, super::RiftError>(())
+        })
+        .await??;
+        Ok(())
     }
 
     #[tokio::test]

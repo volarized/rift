@@ -61,11 +61,12 @@ fn checked_declarations(
     })?;
     // Validation reads the tree extraction read: a recovered ECMAScript document.
     let tree = if is_ecmascript(language) {
-        crate::ecmascript::recovery::parse(&mut parser, source.text, None).map(|(tree, _)| tree)
+        crate::ecmascript::recovery::parse(&mut parser, source.text, limits, None)
+            .map(|(tree, _)| tree)
     } else if ShippedLanguage::Rust.language() == *language {
         crate::rust::parse_tree(&mut parser, source.text, limits, None)
     } else {
-        parser.parse(source.text, None)
+        crate::held_tree::parse(&mut parser, source.text, limits, None)
     }
     .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
     declarations_with_errors(
@@ -83,7 +84,7 @@ fn admit_declarations(
     limits: SyntaxLimits,
     declarations: &[ByteRange],
 ) -> Result<(), RiftError> {
-    if declarations.len() > limits.syntax_elements_max() {
+    if !limits.accepts_rows(declarations.len()) {
         return errors::syntax::too_many_syntax_elements()
             .path(source.path)
             .syntax_elements_max(limits.syntax_elements_max())
@@ -198,15 +199,13 @@ fn invalid_ranges(
     let mut cursor = root.walk();
     while let Some((syntax_element, depth, in_error)) = pending.pop() {
         visited += 1;
-        if depth > limits.syntax_depth_max() {
+        if !limits.accepts_depth(depth) {
             return errors::syntax::too_deep()
                 .path(source.path)
                 .syntax_depth_max(limits.syntax_depth_max())
                 .fail();
         }
-        if visited + pending.len() + syntax_element.named_child_count()
-            > limits.syntax_elements_max()
-        {
+        if !limits.accepts_rows(visited + pending.len() + syntax_element.named_child_count()) {
             return errors::syntax::too_many_syntax_elements()
                 .path(source.path)
                 .syntax_elements_max(limits.syntax_elements_max())

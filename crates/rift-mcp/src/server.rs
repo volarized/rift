@@ -8106,12 +8106,9 @@ done
         Ok(())
     }
 
-    /// A file past `[providers.syntax] max_file` extracts no declaration. Under the default
-    /// `[search.text] large_files = "split"` its text stays in the index, and under `skip` it
-    /// leaves the index; either way a bound left it out, so no answer names it (D37) and the
-    /// omission the build logs names the file, the bound, and the measured size.
+    /// Even a one-byte part keeps declarations under both text strategies.
     #[tokio::test]
-    async fn build_logs_a_file_past_max_file_under_each_strategy() -> TestResult {
+    async fn build_parses_a_file_past_max_file_under_each_strategy() -> TestResult {
         let directory = tempfile::tempdir()?;
         let wide = "pub fn wide() {}\n";
         let max_file_bytes = 1_usize;
@@ -8123,7 +8120,7 @@ done
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
         wait_for_complete_publication(&server).await?;
         let result = search_symbols(&server, "wide").await?;
-        assert!(result.results.is_empty());
+        assert_eq!(result.results.len(), 1);
         let omission = |warning: &ReadWarning| {
             matches!(
                 warning,
@@ -8146,19 +8143,12 @@ done
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
         wait_for_complete_publication(&server).await?;
         let result = search_symbols(&server, "wide").await?;
-        assert!(result.results.is_empty());
+        assert_eq!(result.results.len(), 1);
         assert!(
             !result.warnings.iter().any(omission),
             "{:?}",
             result.warnings
         );
-        // The build's record carries `path` and `reason` from the omission the publication
-        // keeps; the record itself is asserted where the build runs on the test's thread
-        // (`a_build_names_the_files_a_bound_left_out_up_to_a_bound_and_counts_the_rest`), so
-        // this test needs no process-wide log capture.
-        let expected_limit =
-            format!("source file exceeds its accepted byte limit of {max_file_bytes}");
-        let expected_observed = format!("observed {}", max_file_bytes + 1);
         let (published, _) = crate::validation::read_published(&server.published)
             .await
             .snapshot();
@@ -8167,16 +8157,7 @@ done
             .file_warning(&rift_core::ProjectPath::new("wide.rs")?)
             .cloned();
         drop(published);
-        assert!(
-            retained.as_ref().is_some_and(|warning| {
-                let reason = warning.reason();
-                warning.is_left_out_by_bound()
-                    && reason.contains(expected_limit.as_str())
-                    && reason.contains("field source.file_bytes")
-                    && reason.contains(expected_observed.as_str())
-            }),
-            "the omission names the file, the bound, and the measured size: {retained:?}"
-        );
+        assert!(retained.is_none(), "{retained:?}");
         Ok(())
     }
 
@@ -8343,8 +8324,8 @@ done
             "[providers.syntax]\nmax_file = \"{max_file_bytes}b\"\n\n[search.text]\nlarge_files = \"skip\"\n"
         );
         super::hermetic_workspace(directory.path(), &configuration)?;
-        let server =
-            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
+        let limits = WorkspaceIndexLimits::new(100, max_file_bytes, 1 << 20, 32)?;
+        let server = RiftMcp::build_settled(directory.path(), limits).await?;
 
         let oversized = format!("pub fn oversized() {{}}\n{}", " ".repeat(80));
         assert!(oversized.len() > max_file_bytes);
@@ -14619,7 +14600,7 @@ done
     }
 
     /// The stored rows of a repository and the text in memory answer a pattern alike, over a
-    /// parsed file, a file split into chunks, one past the parse bound, one held as text
+    /// parsed file, a file split into chunks, one spanning syntax parts, one held as text
     /// alone and one that is no text, and again after an edit, a new and a removed file.
     #[tokio::test]
     async fn a_pattern_answers_alike_from_memory_and_from_the_stored_rows() -> TestResult {
@@ -15355,7 +15336,7 @@ done
     /// Parenthesis nesting past the shipped syntax depth bound of 512.
     const DEEP_NESTING: usize = 600;
 
-    /// A Rust source whose syntax tree runs deeper than the provider accepts.
+    /// A Rust source whose syntax tree spans two depth bands.
     fn deep_source() -> String {
         format!(
             "pub fn deep() -> i32 {{ {open}1{close} }}\n",
@@ -15377,7 +15358,7 @@ done
     /// The build runs on the blocking pool, so only a process-wide subscriber sees its
     /// records.
     #[tokio::test]
-    async fn a_file_past_a_syntax_bound_is_named_in_the_logs_and_the_rest_serves() -> TestResult {
+    async fn a_deep_file_serves_its_declarations_without_an_omission() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::create_dir_all(directory.path().join("src"))?;
         fs::write(directory.path().join("src/lib.rs"), "pub fn beacon() {}\n")?;
@@ -15416,6 +15397,7 @@ done
             "the deep file's text answers search: {held:#}"
         );
 
+        assert_eq!(search_symbols(&server, "deep").await?.results.len(), 1);
         cancellation.cancel();
         drain_task.await?;
         let records = store
@@ -15423,11 +15405,10 @@ done
             .connect()?
             .recent(&rift_tracing::LogQuery::newest(500))?;
         let text = format!("{records:?}");
+        assert!(!text.contains("file held unparsed in the index"), "{text}");
         assert!(
-            text.contains("file held unparsed in the index")
-                && text.contains("src/deep.rs")
-                && text.contains("syntax tree depth exceeds accepted limit 512"),
-            "the logs must name the unparsed file and its bound: {text}"
+            !text.contains("syntax tree depth exceeds accepted limit"),
+            "{text}"
         );
         Ok(())
     }
@@ -15514,20 +15495,13 @@ done
         Ok(())
     }
 
-    /// A file past `[providers.syntax] max_file` stays in the index as text under the
-    /// default `[search.text] large_files = "split"`, so every record naming it says it is
-    /// held unparsed, with the fields a left-out file's record carries, and no record calls
-    /// it left out.
-    ///
-    /// The startup preparation records the file once. Its configuration file stays below
-    /// the same bound, so only the requested source path receives the warning.
     #[tokio::test]
-    async fn a_file_past_max_file_is_logged_as_held_unparsed() -> TestResult {
+    async fn a_file_past_max_file_answers_without_a_warning() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::create_dir_all(directory.path().join("src"))?;
         fs::write(directory.path().join("src/lib.rs"), "pub fn beacon() {}\n")?;
         let wide = format!("pub fn wide() {{}}\n{}", "// wide_marker\n".repeat(8));
-        let wide_bytes = wide.len();
+        assert!(wide.len() > 128);
         fs::write(directory.path().join("src/wide.rs"), wide)?;
         super::hermetic_workspace(
             directory.path(),
@@ -15564,6 +15538,7 @@ done
             "the held file's text answers search: {held:#}"
         );
 
+        assert_eq!(search_symbols(&server, "wide").await?.results.len(), 1);
         stop_index_work(&server).await?;
         cancellation.cancel();
         drain_task.await?;
@@ -15572,35 +15547,7 @@ done
             .connect()?
             .recent(&rift_tracing::LogQuery::newest(500).for_component("index"))?;
         let text = format!("{records:?}");
-        let named: Vec<&rift_tracing::StoredLogRecord> = records
-            .iter()
-            .filter(|stored| {
-                serde_json::from_str::<serde_json::Value>(stored.record().fields())
-                    .is_ok_and(|fields| fields["path"] == "src/wide.rs")
-            })
-            .collect();
-        assert_eq!(
-            named.len(),
-            1,
-            "preparation records the held file once: {text}"
-        );
-        for record in named {
-            assert_eq!(
-                record.record().message(),
-                "file held unparsed in the index",
-                "{record:#?}"
-            );
-            assert_eq!(record.record().level(), "info", "{record:#?}");
-            assert_eq!(record.record().operation(), "index.build", "{record:#?}");
-            let fields: serde_json::Value = serde_json::from_str(record.record().fields())?;
-            let reason = fields["reason"].as_str().unwrap_or_default();
-            assert!(
-                reason.contains(&format!(
-                    "source bytes {wide_bytes} exceed accepted limit 128"
-                )),
-                "the record names the bound the file crossed: {record:#?}"
-            );
-        }
+        assert!(!text.contains("file held unparsed in the index"), "{text}");
         assert!(
             !text.contains("file left out of the index"),
             "no file in this workspace is left out: {text}"
@@ -15743,11 +15690,7 @@ done
             .collect()
     }
 
-    /// Under `[search.text] large_files = "split"`, the default, a file past `max_chunk`
-    /// answers search from its chunk rows and its declaration answers `symbols`, and a
-    /// file past `[providers.syntax] max_file` is held as text the provider does not parse:
-    /// its text answers a `pattern`, and no answer names it (D37): the index build records it
-    /// in the log, as a file the source policy excludes is outside every answer.
+    /// Files past either boundary answer by text and declaration.
     /// The store takes every row a `max_chunk` the configuration accepts can derive, so no
     /// row of either file is left out of the lexical index, and the capture agrees with
     /// the index on the held text.
@@ -15772,15 +15715,12 @@ done
                 warning,
                 ReadWarning::LargeFileUnparsed { .. } | ReadWarning::SourceUnavailable { .. }
             )),
-            "a file a bound left unparsed reaches no answer: {:?}",
+            "both files parse: {:?}",
             answer.warnings
         );
         assert_eq!(search_symbols(&server, "BLOB").await?.results.len(), 1);
         let huge = search_symbols(&server, "HUGE").await?;
-        assert!(
-            huge.results.is_empty(),
-            "no declaration of huge.rs was extracted"
-        );
+        assert_eq!(huge.results.len(), 1);
         assert!(
             !huge.warnings.iter().any(|warning| matches!(
                 warning,
@@ -15852,7 +15792,7 @@ done
 
     /// Under `large_files = "skip"`, a file past `max_chunk` leaves text search and an
     /// answer whose `paths` reach it counts it in `large_file_skipped`, while its
-    /// declaration still answers `symbols`; a file past `max_file` leaves the index.
+    /// declarations still answer `symbols` across syntax parts.
     #[tokio::test]
     async fn skip_answers_with_the_count_of_the_files_it_leaves_out() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -15910,7 +15850,15 @@ done
             matches!(uri.target(), rift_protocol::identity::SourceTarget::Path(path) if path == "src/blob.rs")
         );
         assert!(text.contains("BLOB"), "{text}");
-        assert!(search_symbols(&server, "HUGE").await?.results.is_empty());
+        assert_eq!(search_symbols(&server, "HUGE").await?.results.len(), 1);
+        assert!(search_symbols(&server, "hhhh").await?.results.is_empty());
+        let params = serde_json::from_value(json!({"pattern": "H.GE", "target": "all"}))?;
+        let answer = server.answered_search(Parameters(params)).await?.0;
+        assert_eq!(answer.results.len(), 1, "{answer:?}");
+        assert!(matches!(
+            answer.results[0].hit,
+            rift_protocol::read::SearchHitTarget::Symbol { .. }
+        ));
         Ok(())
     }
 

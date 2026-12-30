@@ -1484,11 +1484,9 @@ impl ConfigurationState {
             usize::try_from(source.workspace_size.bytes()).unwrap_or(usize::MAX);
         let directory_depth_max = usize::try_from(source.directory_depth).unwrap_or(usize::MAX);
         let syntax = self.syntax_configuration();
-        let large_files = self.text_inclusion().large_files();
         base.with_workspace_bounds(files_max, workspace_bytes_max)
             .and_then(|limits| limits.with_read_bounds(directory_depth_max))
             .and_then(|limits| limits.with_syntax_configuration(&syntax))
-            .map(|limits| limits.with_large_files(large_files))
     }
 
     /// Whether a comparison with a commit is answered: `rift.toml` is valid and
@@ -12007,15 +12005,10 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A per-file byte bound small enough that [`LEFT_OUT_FILES`]'s oversized file passes it.
-    ///
-    /// Under the default `[search.text] large_files = "split"` a file past the bound is held
-    /// as unparsed text with a file key; `"skip"` leaves it out before its bytes are read.
-    const SMALL_MAX_FILE: &str =
-        "[providers.syntax]\nmax_file = \"60b\"\n\n[search.text]\nlarge_files = \"skip\"\n";
+    /// The fixture sets an explicit 60-byte file bound in addition to the text policy.
+    const SKIP_TEXT: &str = "[search.text]\nlarge_files = \"skip\"\n";
 
-    /// Files the catalog leaves out before it holds their bytes: one past
-    /// [`SMALL_MAX_FILE`], and one holding a NUL byte.
+    /// The catalog refuses one oversized file and one containing a NUL byte.
     const LEFT_OUT_FILES: [(&str, &[u8]); 2] = [
         (
             "oversized.rs",
@@ -12025,16 +12018,17 @@ pub(crate) mod tests {
     ];
 
     /// A publication over a workspace holding `lib.rs` and the left-out file `name`,
-    /// under [`SMALL_MAX_FILE`].
+    /// under [`SKIP_TEXT`].
     fn left_out_publication(
         root: &std::path::Path,
         name: &str,
         bytes: &[u8],
     ) -> TestResult<Arc<PublishedWorkspace>> {
-        fs::write(root.join("rift.toml"), SMALL_MAX_FILE)?;
+        fs::write(root.join("rift.toml"), SKIP_TEXT)?;
         fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
         fs::write(root.join(name), bytes)?;
-        let previous = stable_candidate(root, 0)?;
+        let previous =
+            candidate_with_limits(root, 0, WorkspaceIndexLimits::new(4, 60, 1 << 20, 32)?)?;
         let path = rift_core::ProjectPath::new(name)?;
         assert!(
             previous.reads.file_key(&path).is_none()
@@ -12057,7 +12051,7 @@ pub(crate) mod tests {
             cancellation: CancellationToken::new(),
             observation: None,
         };
-        match build_workspace_candidate(root, WorkspaceIndexLimits::default(), &request)? {
+        match build_workspace_candidate(root, previous.reads.workspace_limits(), &request)? {
             WorkspaceCandidate::Stable {
                 published,
                 change_set,
@@ -12073,7 +12067,7 @@ pub(crate) mod tests {
     #[test]
     fn visible_keys_track_unclassified_add_change_and_delete() -> TestResult {
         let directory = tempfile::tempdir()?;
-        fs::write(directory.path().join("rift.toml"), SMALL_MAX_FILE)?;
+        fs::write(directory.path().join("rift.toml"), SKIP_TEXT)?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         let path = rift_core::ProjectPath::new("opaque.unknown")?;
         let previous = stable_candidate(directory.path(), 0)?;
@@ -13342,14 +13336,15 @@ pub(crate) mod tests {
             directory.path().join("rift.toml"),
             "[providers.syntax]\nmax_file = \"1kb\"\n[search.text]\nlarge_files = \"skip\"\n",
         )?;
-        let previous = stable_candidate(directory.path(), 0)?;
+        let limits = WorkspaceIndexLimits::new(100, 1024, 1 << 20, 32)?;
+        let previous = candidate_with_limits(directory.path(), 0, limits)?;
         fs::write(directory.path().join("large.rs"), vec![b'x'; 2048])?;
         let request = RebuildRequest {
             previous: Some(Arc::clone(&previous)),
             ..RebuildRequest::initial(1)
         };
         let WorkspaceCandidate::Stable { published, .. } =
-            build_workspace_candidate(directory.path(), WorkspaceIndexLimits::default(), &request)?
+            build_workspace_candidate(directory.path(), limits, &request)?
         else {
             return Err("a stable full capture must publish its refusal".into());
         };
@@ -13372,11 +13367,8 @@ pub(crate) mod tests {
             previous: Some(published),
             ..RebuildRequest::initial(2)
         };
-        let WorkspaceCandidate::Stable { published, .. } = build_workspace_candidate(
-            directory.path(),
-            WorkspaceIndexLimits::default(),
-            &repeated,
-        )?
+        let WorkspaceCandidate::Stable { published, .. } =
+            build_workspace_candidate(directory.path(), limits, &repeated)?
         else {
             return Err("a repeated full capture must retain the refused file".into());
         };
@@ -13387,11 +13379,8 @@ pub(crate) mod tests {
             previous: Some(published),
             ..RebuildRequest::initial(3)
         };
-        let WorkspaceCandidate::Stable { published, .. } = build_workspace_candidate(
-            directory.path(),
-            WorkspaceIndexLimits::default(),
-            &repaired,
-        )?
+        let WorkspaceCandidate::Stable { published, .. } =
+            build_workspace_candidate(directory.path(), limits, &repaired)?
         else {
             return Err("removing the refused file must publish the repaired tree".into());
         };
@@ -19186,10 +19175,8 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// The one warning of a serving process names the file whose declarations are missing and
-    /// the limit it is past, and no file that is parsed.
     #[tokio::test]
-    async fn the_warning_names_a_file_past_a_limit_and_that_limit() -> TestResult {
+    async fn generated_declarations_span_parts_without_a_warning() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         fs::write(
@@ -19208,15 +19195,9 @@ pub(crate) mod tests {
             .iter()
             .filter(|record| record.level() == "warn" && record.component() == "index")
             .collect::<Vec<_>>();
-        let [warning] = warnings.as_slice() else {
-            return Err(format!("one warning counts the files: {records:?}").into());
-        };
-        let fields: serde_json::Value = serde_json::from_str(warning.fields())?;
-        assert_eq!(fields["held_unparsed"], "1", "{warning:?}");
-        assert_eq!(
-            fields["past_limit"], "generated.rs: past [providers.syntax] max_syntax_elements",
-            "{warning:?}"
-        );
+        assert!(warnings.is_empty(), "{records:?}");
+        assert_eq!(declarations_named(&published, "wide")?, 100);
+        assert!(published.reads.workspace_index().warnings().is_empty());
         Ok(())
     }
 

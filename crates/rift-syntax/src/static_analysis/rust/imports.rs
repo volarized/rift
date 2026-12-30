@@ -1,7 +1,7 @@
 //! Rust imports retain each leaf and its enclosing path components.
 
-use rift_core::LoopBudget;
-use rift_error::{RiftError, errors};
+use crate::provider::RowBudget;
+use rift_error::RiftError;
 use tree_sitter::Node;
 
 use super::{Kinds, Macros};
@@ -55,7 +55,7 @@ impl Kinds {
         visited: Visited<'_, '_>,
         source: &str,
         facts: &mut StaticFactsParts,
-        budget: &mut LoopBudget,
+        budget: &mut RowBudget,
         macros: &mut Macros<'_>,
     ) -> Result<(), RiftError> {
         let element = visited.syntax_element();
@@ -72,16 +72,18 @@ impl Kinds {
             .map(byte_range)
             .transpose()?;
         // Resolve the first group root once, shared by every leaf below it.
-        let mut pending = vec![(argument, Vec::new(), None)];
+        let mut prefix = Vec::new();
+        let mut pending = vec![(argument, 0, None)];
         let mut cursor = element.walk();
-        while let Some((element, mut prefix, root)) = pending.pop() {
+        while let Some((element, length, root)) = pending.pop() {
+            prefix.truncate(length);
             if element.kind_id() == self.use_list[0] {
                 for child in element
                     .named_children(&mut cursor)
                     .filter(|child| !child.is_extra())
                 {
-                    charge(budget, prefix.len().saturating_add(1))?;
-                    pending.push((child, prefix.clone(), root));
+                    charge(budget, 1)?;
+                    pending.push((child, prefix.len(), root));
                 }
             } else if element.kind_id() == self.use_list[1] {
                 let path = element.child_by_field_id(self.path);
@@ -94,7 +96,7 @@ impl Kinds {
                     .find(|child| child.kind_id() == self.use_list[0])
                 {
                     let root = root.or_else(|| path.and_then(|path| self.import_root(path)));
-                    pending.push((list, prefix, root));
+                    pending.push((list, prefix.len(), root));
                 }
             } else {
                 let leaf = Leaf {
@@ -103,7 +105,8 @@ impl Kinds {
                     root,
                     visibility,
                 };
-                self.import_leaf(leaf, prefix, source, facts, budget, macros)?;
+                charge(budget, prefix.len())?;
+                self.import_leaf(leaf, prefix.clone(), source, facts, budget, macros)?;
             }
         }
         Ok(())
@@ -120,7 +123,7 @@ impl Kinds {
         mut prefix: Vec<crate::ByteRange>,
         source: &str,
         facts: &mut StaticFactsParts,
-        budget: &mut LoopBudget,
+        budget: &mut RowBudget,
         macros: &mut Macros<'_>,
     ) -> Result<(), RiftError> {
         let glob = element.kind_id() == self.use_list[2];
@@ -236,11 +239,16 @@ impl Kinds {
     }
 }
 
-fn charge(budget: &mut LoopBudget, count: usize) -> Result<(), RiftError> {
+#[cfg(test)]
+std::thread_local! {
+    pub(in crate::static_analysis) static IMPORT_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn charge(budget: &mut RowBudget, count: usize) -> Result<(), RiftError> {
+    #[cfg(test)]
+    IMPORT_STEPS.set(IMPORT_STEPS.get() + count);
     for _ in 0..count {
-        budget
-            .consume()
-            .map_err(|_| errors::syntax::facts_count_exceeded().error())?;
+        budget.consume()?;
     }
     Ok(())
 }

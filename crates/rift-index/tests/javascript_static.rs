@@ -3925,12 +3925,24 @@ fn test_npm_entries_outside_the_index_leave_the_package_index_its_own_path() {
         std::fs::write(path, text).expect("file");
     };
     std::fs::create_dir(directory.path().join(".git")).expect("repository");
-    write(".gitignore", "dist/\n");
     write("index.js", "exports.load = function () {};\n");
     write("dist/a.js", "exports.load = function () {};\n");
     let large = format!("exports.load = function () {{}};\n//{}\n", "x".repeat(4096));
     write("big.js", &large);
-    for (main, limited) in [("dist/a.js", false), ("./dist/a", false), ("./big", true)] {
+    for (main, limited, excluded) in [
+        ("dist/a.js", false, false),
+        ("./dist/a", false, false),
+        ("./big", true, true),
+        ("./big", true, false),
+    ] {
+        write(
+            ".gitignore",
+            if excluded {
+                "dist/\nbig.js\n"
+            } else {
+                "dist/\n"
+            },
+        );
         write(
             "package.json",
             &format!(r#"{{"name":"beacon","version":"1.0.0","main":"{main}"}}"#),
@@ -3963,16 +3975,21 @@ fn test_npm_entries_outside_the_index_leave_the_package_index_its_own_path() {
             .map(|identity| identity.as_str().to_owned())
             .filter(|identity| identity.ends_with("#load"))
             .collect::<Vec<_>>();
-        let expected = ["big.js", "index.js"]
-            .into_iter()
-            .filter(|path| !limited || *path == "index.js")
-            .map(|path| {
-                format!(
-                    "rift://symbol/javascript/{}#load",
-                    path.trim_end_matches(".js")
-                )
-            })
-            .collect::<Vec<_>>();
+        // A part boundary keeps the entry and its package address. An ignored
+        // entry leaves index.js at its own address without taking its place.
+        let expected = if excluded {
+            vec!["rift://symbol/javascript/index#load"]
+        } else if limited {
+            vec![
+                "rift://symbol/javascript/beacon#load",
+                "rift://symbol/javascript/index#load",
+            ]
+        } else {
+            vec![
+                "rift://symbol/javascript/big#load",
+                "rift://symbol/javascript/index#load",
+            ]
+        };
         assert_eq!(identities, expected, "{main}");
     }
 }

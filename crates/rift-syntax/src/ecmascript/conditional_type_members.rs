@@ -17,7 +17,7 @@ pub(crate) fn check(
     candidates: &[(ByteRange, StaticBodyMember)],
 ) -> Result<BTreeSet<ByteRange>, RiftError> {
     limits.admit_source(source)?;
-    if candidates.len() > limits.syntax_elements_max() {
+    if !limits.accepts_rows(candidates.len()) {
         return errors::syntax::too_many_syntax_elements()
             .path(source.path)
             .syntax_elements_max(limits.syntax_elements_max())
@@ -26,9 +26,13 @@ pub(crate) fn check(
     if candidates.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let tree = parser_for_ranges(grammar, &[])?
-        .parse(source.text, None)
-        .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
+    let tree = crate::held_tree::parse(
+        &mut parser_for_ranges(grammar, &[])?,
+        source.text,
+        limits,
+        None,
+    )
+    .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
     let root = tree.root_node();
     if root.kind() != EcmaScriptNodeKind::Program.as_str() || root.has_error() {
         return Ok(BTreeSet::new());
@@ -36,7 +40,7 @@ pub(crate) fn check(
     Ok(candidates
         .iter()
         .filter_map(|&(alias, candidate)| {
-            checked_member(root, alias, candidate, limits.syntax_depth_max())
+            checked_member(root, alias, candidate, limits.ancestor_steps(root))
         })
         .collect())
 }

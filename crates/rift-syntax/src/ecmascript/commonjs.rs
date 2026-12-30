@@ -20,8 +20,8 @@ pub(crate) fn commonjs_class_export_initializations(
     initializations: &BTreeMap<ByteRange, ByteRange>,
 ) -> BTreeSet<ByteRange> {
     if initializations.is_empty()
-        || initializations.len() > limits.syntax_elements_max()
-        || source.len() > limits.source_bytes_max()
+        || !limits.accepts_rows(initializations.len())
+        || !limits.accepts_bytes(source.len())
     {
         return BTreeSet::new();
     }
@@ -32,7 +32,7 @@ pub(crate) fn commonjs_class_export_initializations(
     {
         return BTreeSet::new();
     }
-    let Some(tree) = parser.parse(source, None) else {
+    let Some(tree) = crate::held_tree::parse(&mut parser, source, limits, None) else {
         return BTreeSet::new();
     };
     let root = tree.root_node();
@@ -86,7 +86,7 @@ impl EcmaScriptKinds {
         assignment: ByteRange,
         literal: ByteRange,
     ) -> bool {
-        if source.len() > limits.source_bytes_max() {
+        if !limits.accepts_bytes(source.len()) {
             return false;
         }
         let language = crate::javascript::javascript_grammar();
@@ -95,7 +95,7 @@ impl EcmaScriptKinds {
         if parser.set_language(&language).is_err() {
             return false;
         }
-        let Some(tree) = parser.parse(source, None) else {
+        let Some(tree) = crate::held_tree::parse(&mut parser, source, limits, None) else {
             return false;
         };
         let root = tree.root_node();
@@ -171,11 +171,8 @@ fn checked_placeholder_wrapper(root: Node<'_>, source: &str, limits: SyntaxLimit
     let mut visited = 0_usize;
     while let Some((node, depth)) = pending.pop() {
         visited += 1;
-        if depth > limits.syntax_depth_max()
-            || visited
-                .saturating_add(pending.len())
-                .saturating_add(node.named_child_count())
-                > limits.syntax_elements_max()
+        if !limits.accepts_depth(depth)
+            || !limits.accepts_rows(visited + pending.len() + node.named_child_count())
         {
             return false;
         }
@@ -1157,13 +1154,13 @@ fn capture_assignments<'tree>(
     let mut cursor = root.walk();
     while let Some((syntax_element, depth, module_scope)) = pending.pop() {
         visited += 1;
-        if depth > limits.syntax_depth_max() {
+        if !limits.accepts_depth(depth) {
             return errors::syntax::too_deep()
                 .path(source.path)
                 .syntax_depth_max(limits.syntax_depth_max())
                 .fail();
         }
-        if visited + pending.len() > limits.syntax_elements_max() {
+        if !limits.accepts_rows(visited + pending.len()) {
             return errors::syntax::too_many_syntax_elements()
                 .path(source.path)
                 .syntax_elements_max(limits.syntax_elements_max())
@@ -1171,11 +1168,7 @@ fn capture_assignments<'tree>(
         }
         captured.add(syntax_element, root, source.text, kinds);
         captured.rebind(syntax_element, source.text);
-        if visited
-            .saturating_add(pending.len())
-            .saturating_add(syntax_element.named_child_count())
-            > limits.syntax_elements_max()
-        {
+        if !limits.accepts_rows(visited + pending.len() + syntax_element.named_child_count()) {
             return errors::syntax::too_many_syntax_elements()
                 .path(source.path)
                 .syntax_elements_max(limits.syntax_elements_max())

@@ -34,6 +34,7 @@ pub struct WorkspaceSymbolView {
     declarations: Arc<SymbolDeclarations>,
     documentation: Arc<DocumentationCollection>,
     limits: WorkspaceIndexLimits,
+    memory: crate::syntax_memory::SyntaxMemory,
     identity_complete: bool,
     /// The base's view an overlay reads for every path it does not shadow. The maps above
     /// then hold the overlay's own files alone.
@@ -91,6 +92,7 @@ impl WorkspaceIndex {
             declarations: Arc::clone(declarations),
             documentation: Arc::clone(&self.documentation),
             limits: self.limits,
+            memory: self.content_cache.syntax_memory.clone(),
             identity_complete: !self.inventory_partial(),
             under,
         })
@@ -274,7 +276,14 @@ impl WorkspaceSymbolView {
             text: file.source(),
             identity: Some(file.file_key()),
         };
-        let mut syntax = super::analyze_source(source, &absolute, provider, self.limits.syntax())?;
+        let mut syntax = super::analyze_source(
+            source,
+            &absolute,
+            provider,
+            self.limits.syntax(),
+            &self.memory,
+            &|| false,
+        )?;
         if let Some(context) = self.framework(path) {
             let (interpreted, _, _) = context
                 .apply(source, self.limits.syntax(), syntax)

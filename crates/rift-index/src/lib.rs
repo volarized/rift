@@ -19,6 +19,7 @@ pub mod repository_generation;
 pub(crate) mod repository_lexical;
 mod semantic;
 mod source_bytes;
+mod syntax_memory;
 mod trigram_store;
 
 mod edge;

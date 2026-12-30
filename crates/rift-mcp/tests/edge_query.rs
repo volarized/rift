@@ -16,7 +16,10 @@ async fn public_symbol_constants_join_and_replay_through_symbols() -> TestResult
             "entry.ts",
             "export function leaf() {}\nexport function root() { leaf(); }\n",
         )],
-        None,
+        Some(
+            "[providers.syntax]\nmax_file = '28b'\nmax_syntax_elements = 10\nmax_depth = 3\n"
+                .to_owned(),
+        ),
     )
     .await?;
     let answer = query_after_population(

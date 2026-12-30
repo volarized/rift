@@ -366,8 +366,7 @@ impl SyntaxProvider for TomlSyntaxProvider {
                 .runtime_abi_max(tree_sitter::LANGUAGE_VERSION)
                 .error()
         })?;
-        let tree = parser
-            .parse(source.text, None)
+        let tree = crate::held_tree::parse(&mut parser, source.text, limits, None)
             .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
         let rules = TomlRules {
             kinds: toml_kinds(),

@@ -15,6 +15,8 @@ use crate::validation::IndexValidation;
 struct Reservations {
     last: u64,
     next: u64,
+    #[cfg(test)]
+    peak: usize,
     pending: Vec<(u64, u64)>,
 }
 
@@ -39,6 +41,7 @@ pub(crate) struct MemoryBudget {
     reserved: Mutex<Reservations>,
     pub(crate) pressure: Arc<AtomicUsize>,
     large: Arc<RwLock<()>>,
+    parsers: Arc<RwLock<()>>,
     repository: OnceLock<Weak<RepositoryWorkspaceRegistry>>,
     history: Mutex<Vec<Weak<rift_server::HistoryAnalysis>>>,
     workspaces: Mutex<Vec<Weak<IndexValidation>>>,
@@ -68,6 +71,7 @@ impl MemoryBudget {
             reserved: Mutex::default(),
             pressure: Arc::default(),
             large: Arc::default(),
+            parsers: Arc::default(),
             repository: OnceLock::new(),
             history: Mutex::default(),
             workspaces: Mutex::default(),
@@ -116,6 +120,17 @@ impl MemoryBudget {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Called after returning the parser's reservations. The running operation
+    /// keeps its own admission until it finishes.
+    pub(crate) fn has_competing_work(&self) -> bool {
+        self.reservations().pending.len() > 1
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peak_reservations(&self) -> usize {
+        self.reservations().peak
+    }
+
     fn fits_with(&self, bytes: u64) -> bool {
         let mut held = self.reservations();
         let used = (self.used)();
@@ -133,7 +148,38 @@ impl MemoryBudget {
         held.next += 1;
         let id = held.next;
         held.pending.push((id, bytes));
+        #[cfg(test)]
+        {
+            held.peak = held.peak.max(held.pending.len());
+        }
         Some(id)
+    }
+
+    /// A parser already runs within an admitted operation. Reserve its additional
+    /// working set atomically without waiting for the enclosing operation's lock.
+    pub(crate) fn syntax(self: &Arc<Self>, bytes: u64) -> Option<Box<dyn Send>> {
+        let shared = Arc::clone(&self.parsers).try_read_owned().ok()?;
+        let id = self.reserve(bytes, true)?;
+        Some(Box::new(Reservation {
+            budget: Arc::clone(self),
+            id: Some(id),
+            pressure: false,
+            shared: Some(shared),
+            exclusive: None,
+        }))
+    }
+
+    /// The caller already holds its operation admission. Give one parser
+    /// the entire allowance until it finishes checking the file's actual size.
+    pub(crate) fn syntax_alone(self: &Arc<Self>) -> Option<Box<dyn Send>> {
+        let exclusive = Arc::clone(&self.parsers).try_write_owned().ok()?;
+        Some(Box::new(Reservation {
+            budget: Arc::clone(self),
+            id: self.reserve(self.limit, false),
+            pressure: false,
+            shared: None,
+            exclusive: Some(exclusive),
+        }))
     }
 
     /// Check while cleanup runs. A release continues after this read can proceed.
@@ -286,6 +332,39 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
 
+    #[test]
+    fn parser_reservations_compete_with_other_sources_and_recheck_growth() {
+        static LIVE: AtomicU64 = AtomicU64::new(5);
+        let budget = Arc::new(MemoryBudget::new(100).with_usage(|| LIVE.load(Ordering::Acquire)));
+        let reserved = || {
+            budget
+                .reservations()
+                .pending
+                .iter()
+                .map(|(_, bytes)| *bytes)
+                .sum::<u64>()
+        };
+        let first = budget.syntax(70).expect("first source");
+        assert_eq!(reserved(), 70);
+        assert!(budget.syntax(26).is_none());
+        let second = budget.syntax(25).expect("remaining room");
+        assert_eq!(reserved(), 95);
+        LIVE.store(101, Ordering::Release);
+        assert!(budget.syntax(0).is_none());
+        assert!(budget.syntax_alone().is_none());
+        drop((first, second));
+        assert_eq!(reserved(), 0);
+        let turn = budget.syntax_alone().expect("single parser");
+        assert_eq!(reserved(), budget.limit());
+        assert!(budget.syntax_alone().is_none());
+        LIVE.store(0, Ordering::Release);
+        assert!(budget.syntax(0).is_none());
+        drop(turn);
+        drop(budget.syntax(100).expect("shared parsing resumes"));
+        assert_eq!(reserved(), 0);
+        assert!(budget.reservations().pending.is_empty());
+    }
+
     #[tokio::test]
     async fn materialized_bytes_leave_the_reservation_once() -> Result<(), RiftError> {
         static LIVE: AtomicU64 = AtomicU64::new(40);
@@ -293,8 +372,10 @@ mod tests {
         budget.used = || LIVE.load(Ordering::Acquire);
         let budget = Arc::new(budget);
         let first = budget.admit(40, true).await?;
+        assert!(!budget.has_competing_work());
         LIVE.store(70, Ordering::Release);
         let second = budget.admit(20, false).await?;
+        assert!(budget.has_competing_work());
         assert!(
             budget.fits(),
             "only ten bytes of the first forty are outstanding"

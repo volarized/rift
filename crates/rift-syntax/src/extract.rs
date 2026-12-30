@@ -92,58 +92,61 @@ impl RepeatedNames {
 /// order, and records both as it goes, so each step is one lookup.
 #[derive(Debug, Default)]
 pub(crate) struct Visits<'tree> {
-    /// Every visited syntax element, by visit index.
-    syntax_elements: Vec<Node<'tree>>,
-    /// Each visited syntax element's parent.
-    parents: Vec<Option<usize>>,
-    /// Each visited syntax element's previous sibling, when that sibling is named.
-    previous_siblings: Vec<Option<usize>>,
-    /// Each visited syntax element's most recently visited child.
-    last_children: Vec<Option<usize>>,
-    /// Bytes of container names the walk wrote for the visited syntax elements.
+    links: Vec<Link<'tree>>,
+    kinds: Vec<u16>,
     repeated_name_bytes: usize,
 }
 
+#[derive(Debug)]
+struct Link<'tree> {
+    node: Node<'tree>,
+    parent: u32,
+    previous: u32,
+}
+
+const NONE: u32 = u32::MAX;
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static PARENT_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<'tree> Visits<'tree> {
-    /// The links of every named syntax element under `root`, as a walk of the whole tree
-    /// records them.
-    pub(crate) fn of(root: Node<'tree>) -> Self {
+    /// Only grammars needing a second pass request the full table.
+    pub(crate) fn of(root: Node<'tree>) -> Result<Self, RiftError> {
         let mut visits = Self::default();
-        let mut pending = vec![Queued::root(root)];
-        let mut cursor = root.walk();
-        while let Some(queued) = pending.pop() {
-            let element = queued.syntax_element;
-            let index = visits.visit(element, queued.parent, queued.follows_named_sibling);
-            queue_children(
-                &mut pending,
-                &mut cursor,
-                element,
+        let mut cursor = Descent::new(root);
+        let empty = Rc::<str>::from("");
+        loop {
+            let node = cursor.tree.node();
+            let index = visits.links.len();
+            crate::work::check(index)?;
+            let link = visits.visit(node, &cursor, true);
+            if !cursor.advance(
                 index,
-                &queued.qualification,
-                0,
-            );
+                (link, NONE),
+                0..node.named_child_count(),
+                Rc::clone(&empty),
+            ) {
+                return Ok(visits);
+            }
         }
-        visits
     }
 
-    /// Records one visited syntax element and returns its visit index.
-    ///
-    /// A syntax element's parent is visited before it and its earlier siblings are
-    /// visited before it, so the parent's most recently visited child is the
-    /// previous named sibling whenever no anonymous token stands between.
-    fn visit(
-        &mut self,
-        syntax_element: Node<'tree>,
-        parent: Option<usize>,
-        follows_named_sibling: bool,
-    ) -> usize {
-        let index = self.syntax_elements.len();
-        let previous_child = parent.and_then(|parent| self.last_children[parent].replace(index));
-        self.syntax_elements.push(syntax_element);
-        self.parents.push(parent);
-        self.previous_siblings
-            .push(previous_child.filter(|_| follows_named_sibling));
-        self.last_children.push(None);
+    fn visit(&mut self, node: Node<'tree>, cursor: &Descent<'tree>, retain: bool) -> u32 {
+        let parent = cursor.frames.last().map_or(NONE, |frame| frame.link);
+        let previous = cursor.previous;
+        if !retain {
+            // No later rule can go down into a finished sibling's children.
+            let last = if previous == NONE { parent } else { previous };
+            self.links.truncate(last.wrapping_add(1) as usize);
+        }
+        let index = u32::try_from(self.links.len()).expect("links fit parser node count");
+        self.links.push(Link {
+            node,
+            parent,
+            previous,
+        });
         index
     }
 
@@ -156,29 +159,53 @@ impl<'tree> Visits<'tree> {
             return None;
         }
         let mut index = self
-            .syntax_elements
-            .partition_point(|element| element.start_byte() <= start)
+            .links
+            .partition_point(|link| link.node.start_byte() <= start)
             .checked_sub(1)?;
         loop {
-            let element = self.syntax_elements[index];
+            let element = self.links[index].node;
             if element.start_byte() <= start && end <= element.end_byte() {
                 return Some(self.visited(index));
             }
-            index = self.parents[index]?;
+            index = self.visited(index).parent()?.position();
         }
     }
 
     /// The visited syntax elements of one grammar kind, in source order.
     pub(crate) fn of_kind(&self, kind: u16) -> impl Iterator<Item = Node<'tree>> {
-        let elements = self.syntax_elements.iter().copied();
+        let elements = self.links.iter().map(|link| link.node);
         elements.filter(move |element| element.kind_id() == kind)
+    }
+
+    /// Carries the outer binding down the active path across part boundaries.
+    fn entering(
+        &self,
+        link: u32,
+        parent: Option<&Frame>,
+        rules: &dyn GrammarRules,
+    ) -> Visited<'_, 'tree> {
+        let mut visited = self.visited(link as usize);
+        if let Some(frame) = parent
+            && rules.continues_binding(
+                self.links[frame.link as usize].node,
+                visited.syntax_element(),
+            )
+        {
+            visited.outer = if frame.outer == NONE {
+                frame.link
+            } else {
+                frame.outer
+            };
+        }
+        visited
     }
 
     /// The visited syntax element at `index`.
     fn visited(&self, index: usize) -> Visited<'_, 'tree> {
         Visited {
             visits: self,
-            index,
+            index: u32::try_from(index).expect("links fit parser node count"),
+            outer: NONE,
         }
     }
 }
@@ -188,29 +215,58 @@ impl<'tree> Visits<'tree> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Visited<'walk, 'tree> {
     visits: &'walk Visits<'tree>,
-    index: usize,
+    index: u32,
+    outer: u32,
 }
 
 impl<'tree> Visited<'_, 'tree> {
     /// The visited syntax element.
     pub(crate) fn syntax_element(self) -> Node<'tree> {
-        self.visits.syntax_elements[self.index]
+        self.visits.links[self.index as usize].node
+    }
+
+    /// The outermost element of the binding pattern or assignment chain.
+    pub(crate) fn outer(self) -> Option<Self> {
+        (self.outer != NONE).then(|| self.enclosing(self.outer as usize))
+    }
+
+    /// The link remains valid while the walk is inside this element.
+    pub(crate) fn position(self) -> usize {
+        self.index as usize
+    }
+
+    /// Returns an enclosing element recorded on entry to the current path.
+    pub(crate) fn enclosing(self, position: usize) -> Self {
+        self.visits.visited(position)
     }
 
     /// The syntax element's parent; `None` for the root.
     pub(crate) fn parent(self) -> Option<Self> {
-        self.visits.parents[self.index].map(|index| self.visits.visited(index))
+        #[cfg(test)]
+        PARENT_STEPS.set(PARENT_STEPS.get() + 1);
+        let index = self.visits.links[self.index as usize].parent;
+        (index != NONE).then(|| self.visits.visited(index as usize))
     }
 
     /// The sibling immediately before the syntax element, when that sibling is named;
     /// `None` when the syntax element comes first or an anonymous token precedes it.
     pub(crate) fn previous_sibling(self) -> Option<Self> {
-        self.visits.previous_siblings[self.index].map(|index| self.visits.visited(index))
+        let index = self.visits.links[self.index as usize].previous;
+        (index != NONE).then(|| self.visits.visited(index as usize))
     }
 }
 
 /// Per-grammar decisions the shared walk delegates.
 pub(crate) trait GrammarRules {
+    /// Whether this child continues the same binding as its parent.
+    fn continues_binding(&self, _parent: Node<'_>, _child: Node<'_>) -> bool {
+        false
+    }
+
+    /// Enter one node before reading its declarations. Earlier nodes at this
+    /// depth and below have left the current path.
+    fn enter(&self, _visited: Visited<'_, '_>, _depth: usize) {}
+
     /// Export binding recorded at this visited syntax element, when the grammar supplies one.
     fn export_binding(
         &self,
@@ -417,8 +473,15 @@ pub(crate) fn extract_with_capture(
     rules: &dyn GrammarRules,
     capture: Option<&mut crate::static_analysis::Capture<'_>>,
 ) -> Result<Extraction, RiftError> {
-    extract_with_visits(root, source, limits, language, rules, capture)
-        .map(|(extraction, _)| extraction)
+    Walk {
+        root,
+        source,
+        limits,
+        language,
+        rules,
+    }
+    .run(capture, None, false)
+    .map(|(extraction, _)| extraction)
 }
 
 /// Retains the bounded walk's links for a later grammar-specific collection pass.
@@ -437,7 +500,7 @@ pub(crate) fn extract_with_visits<'tree>(
         language,
         rules,
     };
-    walk.run(capture, None)
+    walk.run(capture, None, true)
 }
 
 /// What one walk reads.
@@ -450,12 +513,39 @@ pub(crate) struct Walk<'walk, 'tree> {
     pub(crate) rules: &'walk dyn GrammarRules,
 }
 
+/// A run of visits in one source window and one band of nesting levels.
+/// Parent and sibling indices always refer to the file, including across bands.
+#[derive(Default)]
+struct WalkPart {
+    first: usize,
+    byte_end: usize,
+    base: usize,
+}
+
+impl WalkPart {
+    fn full(&self, index: usize, start: usize, depth: usize, limits: SyntaxLimits) -> bool {
+        index - self.first == limits.syntax_elements_max()
+            || start >= self.byte_end
+            || depth < self.base
+            || depth - self.base > limits.syntax_depth_max()
+    }
+
+    fn starting(index: usize, start: usize, depth: usize, limits: SyntaxLimits) -> Self {
+        Self {
+            first: index,
+            byte_end: start.saturating_add(limits.source_bytes_max()),
+            base: depth,
+        }
+    }
+}
+
 impl<'tree> Walk<'_, 'tree> {
     /// Walks the tree, or the root and the top-level statements `marks` selects.
     fn run(
         self,
         mut capture: Option<&mut crate::static_analysis::Capture<'_>>,
         mut marks: Option<&mut kept::Marks<'tree>>,
+        retain: bool,
     ) -> Result<(Extraction, Visits<'tree>), RiftError> {
         let (text, rules) = (self.source.text, self.rules);
         let names =
@@ -469,42 +559,45 @@ impl<'tree> Walk<'_, 'tree> {
         let mut rows: Extraction = (Vec::new(), Vec::new(), Vec::new());
         let mut visits = Visits::default();
         let mut repeated = RepeatedNames::within(self.limits);
-        let mut pending = vec![Queued::root(self.root)];
-        let mut cursor = self.root.walk();
-        while let Some(queued) = pending.pop() {
-            let Queued {
-                syntax_element,
-                parent,
-                qualification,
-                depth,
-                follows_named_sibling,
-            } = queued;
-            self.admit_depth(depth)?;
-            assert!(
-                rows.0.len() < self.limits.syntax_elements_max(),
-                "the enqueue guard must keep the walker below the syntax_element bound: \
-                 syntax_elements={}, syntax_elements_max={}",
-                rows.0.len(),
-                self.limits.syntax_elements_max(),
-            );
+        let mut part = WalkPart::starting(0, 0, 0, self.limits);
+        let mut cursor = Descent::new(self.root);
+        loop {
+            let syntax_element = cursor.tree.node();
+            let depth = cursor.frames.len();
+            let parent = cursor.frames.last().map(|frame| frame.row);
+            let qualification = cursor
+                .frames
+                .last()
+                .map_or_else(|| Rc::from(""), |frame| Rc::clone(&frame.qualification));
+            let index = rows.0.len();
+            crate::work::check(index)?;
+            let start = syntax_element.start_byte();
+            if self.limits.by_part() && part.full(index, start, depth, self.limits) {
+                part = WalkPart::starting(index, start, depth, self.limits);
+            }
+            self.admit_depth(depth - part.base)?;
+            self.admit_count(index - part.first + 1)?;
             if let Some(marks) = marks.as_deref_mut() {
-                let lengths = || lengths(&rows, capture.as_deref());
+                let lengths = || lengths(&rows, rows.0.len(), capture.as_deref());
                 marks.enter(syntax_element, parent, rules, lengths);
             }
 
-            let syntax_element_index = visits.visit(syntax_element, parent, follows_named_sibling);
+            let link = visits.visit(syntax_element, &cursor, retain);
+            if marks.is_some() {
+                visits.kinds.push(syntax_element.kind_id());
+            }
+            let visited = visits.entering(link, cursor.frames.last(), rules);
+            rules.enter(visited, depth);
             rows.0.push(SyntaxElement {
                 kind: grammar
                     .node_kind_for_id(syntax_element.kind_id())
-                    .expect("a parsed syntax element kind belongs to its shipped grammar"),
+                    .expect("a parsed element belongs to its grammar"),
                 range: byte_range(syntax_element)?,
                 parent,
                 has_error: syntax_element.is_error() || syntax_element.is_missing(),
             });
-
-            let visited = visits.visited(syntax_element_index);
             if let Some(capture) = capture.as_deref_mut() {
-                capture.record(visited)?;
+                capture.record(visited, depth)?;
             }
             if let Some(binding) = rules.export_binding(visited, text, &qualification)? {
                 repeated.count(qualification.len(), 1)?;
@@ -533,22 +626,21 @@ impl<'tree> Walk<'_, 'tree> {
                     None => qualification,
                 };
 
-            self.admit_count(pending.len() + rows.0.len() + syntax_element.named_child_count())?;
-            queue_children(
-                &mut pending,
-                &mut cursor,
-                syntax_element,
-                syntax_element_index,
-                &child_qualification,
-                depth + 1,
-            );
-            if let Some(marks) = marks.as_deref_mut() {
-                let lengths = || lengths(&rows, capture.as_deref());
-                marks.queued(syntax_element, syntax_element_index, &mut pending, lengths);
+            let children = syntax_element.named_child_count();
+            if !self.limits.by_part() {
+                self.admit_count(index + 1 + children)?;
+            }
+            let window = marks.as_deref_mut().map_or(0..children, |marks| {
+                marks.window(syntax_element, index, || {
+                    lengths(&rows, rows.0.len(), capture.as_deref())
+                })
+            });
+            if !cursor.advance(index, (link, visited.outer), window, child_qualification) {
+                break;
             }
         }
         if let Some(marks) = marks {
-            marks.finish(|| lengths(&rows, capture.as_deref()));
+            marks.finish(|| lengths(&rows, rows.0.len(), capture.as_deref()));
         }
         visits.repeated_name_bytes = repeated.bytes;
         Ok((rows, visits))
@@ -577,67 +669,84 @@ impl<'tree> Walk<'_, 'tree> {
 
 /// Length of every row list, in the order a [`Join`] takes them.
 fn lengths(
-    (syntax_elements, symbols, export_bindings): &Extraction,
+    (_, symbols, export_bindings): &Extraction,
+    elements: usize,
     capture: Option<&crate::static_analysis::Capture<'_>>,
 ) -> Vec<usize> {
-    let mut lengths = vec![syntax_elements.len(), symbols.len(), export_bindings.len()];
+    let mut lengths = vec![elements, symbols.len(), export_bindings.len()];
     if let Some(capture) = capture {
         capture.lengths(&mut lengths);
     }
     lengths
 }
 
-/// One syntax element the walk has queued, with what its visit needs from its parent.
-struct Queued<'tree> {
-    syntax_element: Node<'tree>,
-    /// The parent's visit index; `None` for the root.
-    parent: Option<usize>,
-    /// The qualification declarations under this syntax element take, shared by all of
-    /// one scope.
+/// One cursor for the tree and one frame per open ancestor, regardless of fanout.
+struct Descent<'tree> {
+    tree: TreeCursor<'tree>,
+    frames: Vec<Frame>,
+    previous: u32,
+}
+
+struct Frame {
+    row: usize,
+    link: u32,
+    outer: u32,
     qualification: Rc<str>,
-    depth: usize,
-    /// Whether a named sibling immediately precedes this syntax element.
-    follows_named_sibling: bool,
+    window: std::ops::Range<usize>,
+    ordinal: usize,
 }
 
-impl<'tree> Queued<'tree> {
-    fn root(syntax_element: Node<'tree>) -> Self {
+impl<'tree> Descent<'tree> {
+    fn new(root: Node<'tree>) -> Self {
         Self {
-            syntax_element,
-            parent: None,
-            qualification: Rc::from(""),
-            depth: 0,
-            follows_named_sibling: false,
+            tree: root.walk(),
+            frames: Vec::new(),
+            previous: NONE,
         }
     }
-}
 
-/// Queues `syntax element`'s named children so they pop in source order, each marked
-/// with whether a named sibling immediately precedes it. The anonymous
-/// children are read only to set that mark.
-fn queue_children<'tree>(
-    pending: &mut Vec<Queued<'tree>>,
-    cursor: &mut TreeCursor<'tree>,
-    syntax_element: Node<'tree>,
-    parent: usize,
-    qualification: &Rc<str>,
-    depth: usize,
-) {
-    let first_child = pending.len();
-    let mut follows_named_sibling = false;
-    for child in syntax_element.children(cursor) {
-        if child.is_named() {
-            pending.push(Queued {
-                syntax_element: child,
-                parent: Some(parent),
-                qualification: Rc::clone(qualification),
-                depth,
-                follows_named_sibling,
+    fn advance(
+        &mut self,
+        row: usize,
+        (link, outer): (u32, u32),
+        window: std::ops::Range<usize>,
+        qualification: Rc<str>,
+    ) -> bool {
+        self.previous = link;
+        let mut next = if !window.is_empty() && self.tree.goto_first_child() {
+            self.frames.push(Frame {
+                row,
+                link,
+                outer,
+                qualification,
+                window,
+                ordinal: 0,
             });
+            self.previous = NONE;
+            true
+        } else {
+            self.tree.goto_next_sibling()
+        };
+        while let Some(frame) = self.frames.last_mut() {
+            while next && frame.ordinal < frame.window.end {
+                if self.tree.node().is_named() {
+                    frame.ordinal += 1;
+                    if frame.ordinal > frame.window.start {
+                        return true;
+                    }
+                }
+                self.previous = NONE;
+                next = self.tree.goto_next_sibling();
+            }
+            self.previous = frame.link;
+            self.frames.pop();
+            if !self.tree.goto_parent() {
+                break;
+            }
+            next = self.tree.goto_next_sibling();
         }
-        follows_named_sibling = child.is_named();
+        false
     }
-    pending[first_child..].reverse();
 }
 
 /// Places one rendered declaration in the file's symbol space: qualification,
@@ -777,6 +886,46 @@ mod tests {
     use crate::failure::RiftError;
     use crate::provider::{SyntaxLimits, SyntaxSource};
     use crate::{ShippedLanguage, SyntaxNames};
+
+    #[test]
+    fn a_wide_list_releases_finished_links() {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .expect("Python");
+        let tree = parser
+            .parse(format!("x = [{}]", "0,".repeat(10_000)), None)
+            .expect("list");
+        let mut cursor = super::Descent::new(tree.root_node());
+        let mut visits = super::Visits::default();
+        let mut count = 0;
+        loop {
+            let node = cursor.tree.node();
+            let link = visits.visit(node, &cursor, false);
+            assert!(visits.links.len() < 12);
+            count += 1;
+            if !cursor.advance(
+                count,
+                (link, super::NONE),
+                0..node.named_child_count(),
+                std::rc::Rc::from(""),
+            ) {
+                break;
+            }
+        }
+        assert!(count > 10_000);
+    }
+
+    #[test]
+    fn a_walk_part_ends_at_each_window_and_when_leaving_a_deep_band() {
+        let limits = SyntaxLimits::new(7, 3, 2).expect("bounds").for_index();
+        let part = super::WalkPart::starting(5, 11, 6, limits);
+        assert!(!part.full(7, 17, 8, limits));
+        assert!(part.full(8, 17, 8, limits));
+        assert!(part.full(7, 18, 8, limits));
+        assert!(part.full(7, 17, 9, limits));
+        assert!(part.full(7, 17, 5, limits));
+    }
 
     /// Rules that compare every visited syntax element's recorded parent and previous
     /// sibling with the ones tree-sitter computes itself, and declare nothing.

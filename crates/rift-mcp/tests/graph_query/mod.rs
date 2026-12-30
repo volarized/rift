@@ -1066,10 +1066,7 @@ async fn statement_page(
     .await
 }
 
-/// D37 (#717): a file past `[providers.syntax] max_file` is left out of the indexed set the
-/// way a file the source policy excludes is. Plain symbol enumeration, `LIMIT`, `COUNT`,
-/// `GROUP BY` and an absence all answer over the symbols the index holds, and no answer
-/// carries a warning for the left-out file. Sources below and at the bound answer.
+/// The inventory, counts and groups include symbols across syntax part boundaries.
 #[tokio::test]
 async fn an_oversized_file_leaves_symbol_enumeration_counts_and_groups_answering() -> TestResult {
     let bound = SOURCE.len() + 64;
@@ -1100,7 +1097,7 @@ async fn an_oversized_file_leaves_symbol_enumeration_counts_and_groups_answering
         names.contains("at_bound") && names.contains("graph_leaf"),
         "{enumeration}"
     );
-    assert!(!names.contains("above_bound"), "{enumeration}");
+    assert!(names.contains("above_bound"), "{enumeration}");
     let total = enumeration["total"].as_u64().ok_or("pagination total")?;
     assert_eq!(total, u64::try_from(names.len())?, "{enumeration}");
     let mut answers = vec![enumeration.clone()];
@@ -1139,7 +1136,14 @@ async fn an_oversized_file_leaves_symbol_enumeration_counts_and_groups_answering
     assert_eq!(grouped_total, total, "{grouped}");
     answers.push(grouped);
 
-    let absent = statement_page(&client, "ASK { ?s a :Symbol; :name 'above_bound' }", 10).await?;
+    let present = statement_page(&client, "ASK { ?s a :Symbol; :name 'above_bound' }", 10).await?;
+    assert_eq!(
+        present["answer"],
+        json!({"result":"boolean", "value":true}),
+        "{present}"
+    );
+    answers.push(present);
+    let absent = statement_page(&client, "ASK { ?s a :Symbol; :name 'not_declared' }", 10).await?;
     assert_eq!(
         absent["answer"],
         json!({"result":"boolean", "value":false}),

@@ -799,10 +799,16 @@ fn bounded_source(
 }
 
 #[test]
-fn a_blob_past_the_syntax_bound_answers_no_declaration() -> TestResult {
+fn a_blob_past_the_syntax_bound_keeps_declarations() -> TestResult {
     let record = bounded_source(250_000, 1_024)?;
     assert!(!record.boundary);
-    assert!(!record.complete);
+    assert!(record.complete);
+    assert!(
+        record
+            .contributions
+            .iter()
+            .any(|row| row.change.kind == ChangeKind::Modified)
+    );
     assert!(
         record
             .contributions
@@ -813,10 +819,16 @@ fn a_blob_past_the_syntax_bound_answers_no_declaration() -> TestResult {
 }
 
 #[test]
-fn a_blob_past_the_syntax_element_bound_keeps_coverage_incomplete() -> TestResult {
+fn a_blob_past_the_syntax_element_bound_keeps_coverage_complete() -> TestResult {
     let record = bounded_source(64, 65_536)?;
     assert!(!record.boundary);
-    assert!(!record.complete);
+    assert!(record.complete);
+    assert!(
+        record
+            .contributions
+            .iter()
+            .any(|row| row.change.kind == ChangeKind::Modified)
+    );
     assert!(
         record
             .contributions

@@ -858,14 +858,11 @@ pub enum ReadWarning {
         #[schemars(length(max = 4096))]
         detail: String,
     },
-    /// Files past `[providers.syntax] max_file`, `max_syntax_elements` or `max_depth`, or
-    /// past a fixed limit of the parser, are held as text: their text answers `search`, and
-    /// none of their declarations were extracted, so no symbol hit and no `symbols` answer
-    /// comes from them. `files` names them in project-path order, at most
-    /// `SOURCE_WARNINGS_MAX` of them. An answer carries it only for files the request names
-    /// through `paths.force_include` or a comparison; `rift server logs` records every other
-    /// such file with the bound it is past. A file past one of the three keys is parsed once
-    /// that key is raised above it.
+    /// Files the parser could only index as text. Their text answers `search` but
+    /// they contribute no declarations. `files` names up to `SOURCE_WARNINGS_MAX`
+    /// paths in project order. An answer carries the warning for files selected
+    /// through `paths.force_include` or a comparison. See `rift server logs` for
+    /// the other files and the reason each was left unparsed.
     LargeFileUnparsed {
         /// The files held as text alone.
         #[schemars(length(max = 8))]

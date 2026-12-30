@@ -1690,12 +1690,9 @@ fn change_pages_the_full_result_set() -> TestResult {
     Ok(())
 }
 
-/// A changed path the syntax provider refuses under a bound is held as text alone, so it
-/// contributes no declaration, the answer names it with the limit it is past, and every
-/// other changed path still answers.
 #[test]
-fn change_names_a_changed_path_the_provider_refused() -> TestResult {
-    let refused = format!(
+fn change_includes_declarations_across_depth_bands() -> TestResult {
+    let deep = format!(
         "pub fn deep() -> i32 {{ {open}1{close} }}\n",
         open = "(".repeat(600),
         close = ")".repeat(600),
@@ -1703,7 +1700,7 @@ fn change_names_a_changed_path_the_provider_refused() -> TestResult {
     let base = [("src/lib.rs", "pub fn kept() {}\n")];
     let head = [
         ("src/added.rs", "pub fn added() {}\n"),
-        ("src/deep.rs", refused.as_str()),
+        ("src/deep.rs", deep.as_str()),
     ];
     let fixture = Fixture::revisions(&base, &head, &[])?;
 
@@ -1711,22 +1708,22 @@ fn change_names_a_changed_path_the_provider_refused() -> TestResult {
 
     assert_eq!(
         changes(&answer),
-        [(
-            "added".to_owned(),
-            "added".to_owned(),
-            None,
-            Some("src/added.rs".to_owned())
-        )]
+        [
+            (
+                "added".to_owned(),
+                "added".to_owned(),
+                None,
+                Some("src/added.rs".to_owned())
+            ),
+            (
+                "deep".to_owned(),
+                "added".to_owned(),
+                None,
+                Some("src/deep.rs".to_owned())
+            )
+        ]
     );
-    assert!(
-        matches!(
-            answer.warnings.as_slice(),
-            [ReadWarning::LargeFileUnparsed { files, detail }]
-                if matches!(files.as_slice(), [file] if file.as_str().contains("deep.rs"))
-                    && detail.contains("1 past [providers.syntax] max_depth")
-        ),
-        "{answer:?}"
-    );
+    assert!(answer.warnings.is_empty(), "{answer:?}");
     Ok(())
 }
 

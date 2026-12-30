@@ -104,7 +104,7 @@ impl OverloadContext {
             {
                 self.visited += 1;
             }
-            if depth > limits.syntax_depth_max() {
+            if !limits.accepts_depth(depth) {
                 self.unknown = true;
                 break;
             }

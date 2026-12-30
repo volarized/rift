@@ -297,7 +297,7 @@ fn ordered(ranges: impl IntoIterator<Item = ByteRange>) -> Result<(), RiftError>
 }
 
 fn count(count: usize, limits: SyntaxLimits) -> Result<(), RiftError> {
-    if count > limits.syntax_elements_max() {
+    if !limits.accepts_rows(count) {
         return Err(errors::syntax::facts_count_exceeded().error());
     }
     Ok(())
@@ -308,7 +308,7 @@ pub(crate) fn validate_symbols(
     limits: SyntaxLimits,
     parts: &SyntaxFactsParts,
 ) -> Result<(), RiftError> {
-    if source.len() > limits.source_bytes_max() {
+    if !limits.accepts_bytes(source.len()) {
         return Err(errors::syntax::facts_source_too_large().error());
     }
     count(
@@ -365,7 +365,7 @@ fn declaration_positions<'facts>(
 
 fn retained_name(value: &str, limits: SyntaxLimits) -> Result<(), RiftError> {
     text(value, limits)?;
-    if !rift_protocol::read::symbol_name_is_retained(value, limits.source_bytes_max()) {
+    if !rift_protocol::read::symbol_name_is_retained(value, value.len()) {
         return errors::syntax::facts_name_invalid().fail();
     }
     Ok(())
@@ -391,7 +391,7 @@ fn validate_left_out_symbols(
 }
 
 fn text(value: &str, limits: SyntaxLimits) -> Result<(), RiftError> {
-    if value.len() > limits.source_bytes_max() {
+    if !limits.accepts_bytes(value.len()) {
         return Err(errors::syntax::facts_text_exceeded().error());
     }
     Ok(())
@@ -633,7 +633,7 @@ fn validate_symbol_parents(
             }
             // A chain longer than the bound exceeds it whatever its base, so a cycle of
             // owners ends here too.
-            if chain.len() >= limits.syntax_depth_max() {
+            if chain.len() >= symbols.len() || !limits.accepts_depth(chain.len() + 1) {
                 return Err(errors::syntax::facts_depth_exceeded().error());
             }
             chain.push(symbol);
@@ -643,7 +643,7 @@ fn validate_symbol_parents(
             base = base
                 .checked_add(1)
                 .ok_or_else(|| errors::syntax::facts_depth_exceeded().error())?;
-            if base > limits.syntax_depth_max() {
+            if !limits.accepts_depth(base) {
                 return Err(errors::syntax::facts_depth_exceeded().error());
             }
             depths[symbol] = base;
@@ -698,7 +698,7 @@ pub(crate) fn validate_markdown(
     limits: SyntaxLimits,
     parts: MarkdownFactsView<'_>,
 ) -> Result<(), RiftError> {
-    if source.len() > limits.source_bytes_max() {
+    if !limits.accepts_bytes(source.len()) {
         return Err(errors::syntax::facts_source_too_large().error());
     }
     for length in [
@@ -771,7 +771,7 @@ fn validate_headings(
                     .ok_or_else(|| errors::syntax::facts_depth_exceeded().error())?
             }
         };
-        if depth > limits.syntax_depth_max() {
+        if !limits.accepts_depth(depth) {
             return Err(errors::syntax::facts_depth_exceeded().error());
         }
         depths[position] = depth;
@@ -835,9 +835,9 @@ fn validate_links(
 impl SyntaxFacts {
     /// Validates and restores normalized facts for exact source bytes and syntax bounds.
     ///
-    /// Each collection is bounded by `limits.syntax_elements_max()`. Validation checks UTF-8
+    /// Indexed collections can span parts. Validation checks UTF-8
     /// ranges, source order, provider names, declaration ordinals, and parent references.
-    /// Decoded text fits the source byte bound. Signatures retain the source header and
+    /// Signatures retain the source header and
     /// language emitted by the syntax walk; semantic fields must remain empty.
     /// Resolved parents must precede their children, which rejects cycles in one bounded pass.
     /// Authored containers no declaration spells remain accepted.
@@ -1076,6 +1076,16 @@ fn grammar_syntax_element_kind(
     grammar.node_kind_for_id(id).filter(|kind| *kind == name)
 }
 
+/// The delimiter checker scans joined ranges, including complete nested groups.
+/// Every opening delimiter occupies at least one source byte.
+fn delimiter_depth(source: &str, limits: SyntaxLimits) -> usize {
+    if limits.by_part() {
+        source.len()
+    } else {
+        limits.syntax_depth_max()
+    }
+}
+
 fn validate_macro_invocations(
     source: &str,
     limits: SyntaxLimits,
@@ -1126,7 +1136,7 @@ fn validate_macro_invocations(
                 source,
                 *invocation,
                 direct,
-                limits.syntax_depth_max(),
+                delimiter_depth(source, limits),
             ) {
                 return errors::syntax::facts_range_invalid().fail();
             }
@@ -1186,8 +1196,19 @@ fn validate_scope(
         .map(|(place, _)| resolve(*place))
         .collect::<Result<Vec<_>, _>>()?;
     ordered(resolved.iter().copied())?;
+    let modules = parts
+        .symbols
+        .iter()
+        .chain(&parts.left_out_symbols)
+        .filter(|symbol| {
+            RustSymbolKind::Module.matches(symbol.kind)
+                && symbol.syntax_element_kind == Some(RustGrammarSyntaxKind::ModItem.as_str())
+        })
+        .filter_map(|symbol| symbol.body_range)
+        .collect::<std::collections::HashSet<_>>();
     let mut enclosing = Vec::<ByteRange>::new();
-    for (index, ((place, children), scope)) in scopes.iter().zip(resolved).enumerate() {
+    for (index, scope) in resolved.into_iter().enumerate() {
+        crate::work::check(index)?;
         range(source, scope)?;
         while enclosing
             .last()
@@ -1199,36 +1220,26 @@ fn validate_scope(
             && (enclosing
                 .last()
                 .is_none_or(|parent| scope.start <= parent.start || scope.end > parent.end)
-                || !parts
-                    .symbols
-                    .iter()
-                    .chain(&parts.left_out_symbols)
-                    .any(|symbol| {
-                        RustSymbolKind::Module.matches(symbol.kind)
-                            && symbol.syntax_element_kind
-                                == Some(RustGrammarSyntaxKind::ModItem.as_str())
-                            && symbol.body_range == Some(scope)
-                    }))
+                || !modules.contains(&scope))
         {
             return errors::syntax::facts_range_invalid().fail();
         }
+        enclosing.push(scope);
+        if !limits.accepts_depth(enclosing.len()) {
+            return errors::syntax::facts_count_exceeded().fail();
+        }
+    }
+    let mut groups = crate::document::rust_macros::ScopeGroups::default();
+    for (index, (place, children)) in scopes.iter().rev().enumerate() {
+        crate::work::check(index)?;
         if let Some(children) = children {
             if parts.has_errors {
                 return errors::syntax::facts_structure_invalid().fail();
             }
             ordered(children.iter().copied())?;
-            if !crate::document::rust_macros::scope_children_valid(
-                source,
-                *place,
-                children,
-                limits.syntax_depth_max(),
-            ) {
+            if !groups.children_valid(source, *place, children, delimiter_depth(source, limits)) {
                 return errors::syntax::facts_range_invalid().fail();
             }
-        }
-        enclosing.push(scope);
-        if enclosing.len() > limits.syntax_depth_max() {
-            return errors::syntax::facts_count_exceeded().fail();
         }
     }
     Ok(())

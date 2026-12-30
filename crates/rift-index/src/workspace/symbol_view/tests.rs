@@ -487,10 +487,48 @@ fn build_with(root: &std::path::Path, limits: WorkspaceIndexLimits) -> Workspace
     .expect("index")
 }
 
-/// D37: a file a bound left out is outside the indexed set, as a file the source policy
-/// excludes is. A source below and at `[providers.syntax] max_file` is parsed; one byte
-/// above it is left out, and the captured inventory stays complete over what the index
-/// holds, so enumerations, counts and absences answer rather than refuse.
+#[test]
+fn syntax_reads_share_the_publication_memory_budget() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let root = tempfile::tempdir().expect("workspace");
+    let path = rift_core::ProjectPath::new("lib.rs").expect("path");
+    fs::write(root.path().join("lib.rs"), rust_source_of("kept", 1 << 20)).expect("source");
+    let allowed = Arc::new(AtomicBool::new(true));
+    let check = Arc::clone(&allowed);
+    let mut cache = crate::WorkspaceContentCache::default();
+    cache.syntax_memory = crate::syntax_memory::SyntaxMemory::new(1 << 30, move |_| {
+        check
+            .load(Ordering::Acquire)
+            .then(|| Box::new(()) as Box<dyn Send>)
+    });
+    let index = WorkspaceIndex::build_with_languages_cancellable_and_cache(
+        root.path(),
+        WorkspaceIndexLimits::default(),
+        &SourceVisibility::default(),
+        &TextFileInclusion::default(),
+        &rift_core::LanguageFileSelections::default(),
+        &cache,
+        &|| false,
+    )
+    .expect("publication");
+    let view = index.symbol_view().expect("view");
+    allowed.store(false, Ordering::Release);
+    for result in [view.syntax(&path), index.syntax(&path)] {
+        assert_eq!(
+            result.expect_err("memory unavailable").slug(),
+            rift_error::errors::core::server_memory_limit::SLUG
+        );
+    }
+    assert_eq!(
+        view.file(&path).expect("retained").syntax().symbols()[0].name,
+        "kept"
+    );
+}
+
+/// The first byte in the next syntax part still belongs to the inventory.
 #[test]
 fn a_file_past_the_syntax_bound_leaves_the_object_inventory_complete() {
     const BOUND: usize = 96;
@@ -512,14 +550,7 @@ fn a_file_past_the_syntax_bound_leaves_the_object_inventory_complete() {
     let limits = WorkspaceIndexLimits::default()
         .with_syntax(rift_syntax::SyntaxLimits::new(BOUND, 250_000, 256).expect("bounds"));
     let index = build_with(root.path(), limits);
-    let left_out: Vec<&str> = index
-        .warnings()
-        .iter()
-        .map(|warning| warning.path().as_str())
-        .collect();
-    assert_eq!(left_out, ["above.rs"], "{:?}", index.warnings());
-    assert!(index.warnings()[0].is_left_out_by_bound());
-    assert!(!index.warnings()[0].leaves_inventory_partial());
+    assert!(index.warnings().is_empty());
     let view = index.symbol_view().expect("view");
     assert!(view.objects_complete());
     let language = index
@@ -537,7 +568,7 @@ fn a_file_past_the_syntax_bound_leaves_the_object_inventory_complete() {
     for (name, held) in [
         ("below_bound", true),
         ("at_bound", true),
-        ("above_bound", false),
+        ("above_bound", true),
     ] {
         assert_eq!(
             !index.symbols(name).expect("lookup").is_empty(),
@@ -559,7 +590,7 @@ fn a_file_past_the_source_byte_bound_leaves_the_object_inventory_complete() {
     )
     .expect("above");
     let limits = WorkspaceIndexLimits {
-        file_bytes_max: BOUND,
+        file_bytes_max: Some(BOUND),
         ..WorkspaceIndexLimits::default()
     };
     let index = build_with(root.path(), limits);
@@ -614,7 +645,7 @@ fn a_build_names_every_file_a_bound_left_out() {
         .expect("oversized");
     }
     let limits = WorkspaceIndexLimits {
-        file_bytes_max: BOUND,
+        file_bytes_max: Some(BOUND),
         ..WorkspaceIndexLimits::default()
     };
     let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
