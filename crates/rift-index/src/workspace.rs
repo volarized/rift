@@ -1,6 +1,8 @@
 use rift_core::FileState;
 mod committed;
+mod ignore_rules;
 mod layers;
+mod names;
 mod overlay;
 mod release;
 mod revision;
@@ -8,7 +10,10 @@ mod symbol_view;
 mod walk;
 mod widen;
 pub use committed::EarlierTree;
+use ignore_rules::{compiled_gitignore, ignore_files, project_rules};
 pub use layers::GraphLayer;
+pub use names::composed_below;
+use names::{is_representable, is_served, served_path};
 pub use overlay::WorkspaceBase;
 #[cfg(any(test, feature = "fixtures"))]
 pub use overlay::objects_assembled;
@@ -33,7 +38,7 @@ use rayon::prelude::{
     IntoParallelIterator, IntoParallelRefIterator, ParallelIterator, ParallelSlice,
 };
 
-use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use ignore::gitignore::Gitignore;
 use ignore::{DirEntry, Match, Walk, WalkBuilder};
 pub use rift_analysis::IndexedFile;
 use rift_analysis::documentation::{DocumentationCollection, DocumentationLayer};
@@ -799,7 +804,8 @@ impl WorkspaceSourcePolicy {
     }
 
     /// Whether `path` is visible to the workspace: above the hard floor, kept by the
-    /// `[source]` policy, and not excluded by the workspace's `.gitignore` chain.
+    /// `[source]` policy, not excluded by the workspace's `.gitignore` chain, and of a name
+    /// that a project path can spell.
     /// Visibility is what the change tools reach. Which lane an indexed path joins is a
     /// separate question the effective language table answers - see
     /// [`Self::language_for_path`].
@@ -858,7 +864,7 @@ impl WorkspaceSourcePolicy {
         let builder = source_walk_builder(
             &self.root,
             self.limits.directory_depth_max,
-            GitignorePolicy::Ignore,
+            None,
             Some(Arc::clone(&self.matcher)),
             None,
         );
@@ -869,13 +875,12 @@ impl WorkspaceSourcePolicy {
             0,
             cancelled,
             |entry| {
-                let Some(path) = walked_file(entry, self.limits.directory_depth_max)? else {
+                let depth_max = self.limits.directory_depth_max;
+                let Some(path) = walked_file(&self.root, entry, depth_max)? else {
                     return Ok(None);
                 };
-                if !self.visible_selection(path) {
-                    return Ok(None);
-                }
-                Ok(Some(()))
+                let selected = self.visible_selection(&path) && is_served(&self.root, &path);
+                Ok(selected.then_some(()))
             },
             |path, ()| project_path_below(&self.root, path),
         )?;
@@ -1062,7 +1067,7 @@ impl WorkspaceSourcePolicy {
         if !above_hard_floor {
             return false;
         }
-        self.visible_selection(path)
+        self.visible_selection(path) && is_representable(&self.root, path)
     }
 
     /// Applies source selection to a path whose traversal already checked the hard floor.
@@ -1078,7 +1083,7 @@ impl WorkspaceSourcePolicy {
         };
         let path = path.as_ref();
         let above_hard_floor = hard_floor_includes_path(&self.root, path);
-        if !above_hard_floor {
+        if !above_hard_floor || !is_representable(&self.root, path) {
             return false;
         }
         if !self.matcher.may_include_descendant(path) {
@@ -1139,15 +1144,17 @@ impl WorkspaceSourcePolicy {
         })
     }
 
-    /// Maps watched spelling onto canonical root without touching event path.
+    /// Maps watched spelling onto canonical root, in the spelling a project path has,
+    /// without touching event path.
     fn normalized_path<'a>(&self, path: &'a Path) -> Option<Cow<'a, Path>> {
         if path.strip_prefix(&self.root).is_ok() {
-            return Some(Cow::Borrowed(path));
+            return Some(composed_below(&self.root, path));
         }
         let relative = path.strip_prefix(&self.watched_root).ok().or_else(|| {
             (!path.is_absolute() && !self.watched_root.is_absolute()).then_some(path)
         })?;
-        Some(Cow::Owned(self.root.join(relative)))
+        let path = self.root.join(relative);
+        Some(Cow::Owned(composed_below(&self.root, &path).into_owned()))
     }
 }
 
@@ -3348,8 +3355,11 @@ impl IndexContents {
         denied: &BTreeSet<PathBuf>,
     ) -> Result<(), RiftError> {
         for folder in denied {
-            let folder = project_path_below(root, folder)?;
-            self.leave_out(WorkspaceIndexWarning::UnreadableFolder(folder));
+            let folder = served_path(root, folder);
+            if is_served(root, &folder) {
+                let folder = project_path_below(root, &folder)?;
+                self.leave_out(WorkspaceIndexWarning::UnreadableFolder(folder));
+            }
         }
         Ok(())
     }
@@ -7434,12 +7444,7 @@ impl WorkspaceIndex {
         let matcher = PathMatcher::build(&self.root, force_include, &[])?;
         let mut extra_bytes = 0_usize;
         let mut files = Vec::new();
-        let walker = source_walk(
-            &self.root,
-            self.limits.directory_depth_max,
-            GitignorePolicy::Ignore,
-            None,
-        );
+        let walker = source_walk(&self.root, self.limits.directory_depth_max, None);
         for entry in walker {
             let Some(entry) = walked_entry(&self.root, entry)? else {
                 continue;
@@ -7459,20 +7464,18 @@ impl WorkspaceIndex {
             if !file_type.is_some_and(|file_type| file_type.is_file()) {
                 continue;
             }
-            let path = entry.path();
+            let path = served_path(&self.root, entry.path());
+            let path = path.as_ref();
             if !matcher.includes(path) {
                 continue;
             }
             let Some(ClassifiedPath::Source(provider)) = self.language.classifies(path)? else {
                 continue;
             };
-            let relative = path.strip_prefix(&self.root).map_err(|error| {
-                errors::index::workspace_invalid_path()
-                    .path(path)
-                    .source(error)
-                    .error()
-            })?;
-            let project_path = relative_path(relative)?;
+            if !is_served(&self.root, path) {
+                continue;
+            }
+            let project_path = project_path_below(&self.root, path)?;
             if self.file(&project_path).is_some() {
                 continue;
             }
@@ -7513,12 +7516,7 @@ impl WorkspaceIndex {
         let mut contents = IndexContents::default();
         let mut match_count = 0_usize;
         let mut first_excess: Option<PathBuf> = None;
-        let walker = source_walk(
-            &self.root,
-            self.limits.directory_depth_max,
-            GitignorePolicy::Ignore,
-            None,
-        );
+        let walker = source_walk(&self.root, self.limits.directory_depth_max, None);
         for entry in walker {
             let Some(entry) = walked_entry(&self.root, entry)? else {
                 continue;
@@ -7538,8 +7536,9 @@ impl WorkspaceIndex {
             if !file_type.is_some_and(|file_type| file_type.is_file()) {
                 continue;
             }
-            let path = entry.path();
-            if !matcher.includes(path) {
+            let path = served_path(&self.root, entry.path());
+            let path = path.as_ref();
+            if !matcher.includes(path) || !is_served(&self.root, path) {
                 continue;
             }
             let project_path = project_path_below(&self.root, path)?;
@@ -8215,7 +8214,7 @@ fn leave_out_refused_contributions(
 struct DiscoveredPaths {
     inputs: Option<Arc<SelectionInputs>>,
     /// The `[source]` globs and the ignore files that selected the paths.
-    policy: Option<(Arc<PathMatcher>, Option<GitignoreChain>)>,
+    policy: Option<(Arc<PathMatcher>, Option<Arc<GitignoreChain>>)>,
     /// Each source path with the provider that claimed it, so the caller
     /// never asks the language table the same question twice.
     source: Vec<(PathBuf, &'static dyn SyntaxProvider)>,
@@ -8334,11 +8333,11 @@ fn discover_counted(
         visibility.exclude(),
         visibility.force_include(),
     )?);
-    let gitignore = GitignorePolicy::from_respecting(visibility.respect_gitignore());
     let ignore_chain = visibility
         .respect_gitignore()
         .then(|| GitignoreChain::build_cancellable(root, limits, Arc::clone(&matcher), cancelled))
-        .transpose()?;
+        .transpose()?
+        .map(Arc::new);
     let directory_inputs = Arc::new(DiscoveryInputs::new(
         limits.files_max.saturating_add(limits.directory_depth_max),
     ));
@@ -8346,7 +8345,7 @@ fn discover_counted(
     let builder = source_walk_builder(
         root,
         limits.directory_depth_max,
-        gitignore,
+        ignore_chain.clone(),
         Some(Arc::clone(&matcher)),
         ignore_chain
             .is_none()
@@ -8354,19 +8353,19 @@ fn discover_counted(
     );
     let select = |entry: &DirEntry| {
         if ignore_chain.is_none() && entry.file_type().is_some_and(|kind| kind.is_dir()) {
-            directory_inputs.directory(entry.path());
+            directory_inputs.directory(&served_path(root, entry.path()));
         }
-        let Some(path) = walked_file(entry, limits.directory_depth_max)? else {
+        let Some(path) = walked_file(root, entry, limits.directory_depth_max)? else {
             return Ok(None);
         };
-        if !selection_includes(&matcher, ignore_chain.as_ref(), path) {
+        if !selection_includes(&matcher, ignore_chain.as_deref(), &path) {
             return Ok(None);
         }
-        let class = language.classifies(path);
-        if matches!(class, Ok(Some(_))) {
+        let class = served_class(root, &path, language)?;
+        if class.is_some() {
             found.found_file();
         }
-        class
+        Ok(class)
     };
     let selected = selected_walk(
         root,
@@ -8432,19 +8431,31 @@ fn discover_forced(
         &mut discovered.denied,
         cancelled,
         |entry| {
-            let Some(path) = walked_file(entry, limits.directory_depth_max)? else {
+            let Some(path) = walked_file(root, entry, limits.directory_depth_max)? else {
                 return Ok(None);
             };
+            let path = path.as_ref();
             if matcher.verdict(path) != PathVerdict::ForceIncluded || recorded.contains(path) {
                 return Ok(None);
             }
-            language.classifies(path)
+            served_class(root, path, language)
         },
     )?;
     for (path, class) in selected {
         discovered.admit_classified(limits.files_max, &path, class, language)?;
     }
     Ok(())
+}
+
+/// The class `language` gives the selected file at `path`; `None` also for one whose name no
+/// project path can spell.
+fn served_class(
+    root: &Path,
+    path: &Path,
+    language: &WorkspaceLanguagePolicy,
+) -> Result<Option<ClassifiedPath>, RiftError> {
+    let class = language.classifies(path)?;
+    Ok(class.filter(|_| is_served(root, path)))
 }
 
 fn check_cancelled(cancelled: &(dyn Fn() -> bool + Sync)) -> Result<(), RiftError> {
@@ -8457,8 +8468,13 @@ fn check_cancelled(cancelled: &(dyn Fn() -> bool + Sync)) -> Result<(), RiftErro
 
 /// The file one walked entry names: `None` for a directory within `directory_depth_max` and
 /// for an entry that is neither file nor directory, and a [`errors::index::workspace_too_deep::SLUG`]
-/// refusal for a directory past that bound. Both walks report the bound the same way.
-fn walked_file(entry: &DirEntry, directory_depth_max: usize) -> Result<Option<&Path>, RiftError> {
+/// refusal for a directory past that bound. Both walks report the bound the same way. The
+/// file is named by its [`served_path`] below `root`.
+fn walked_file<'entry>(
+    root: &Path,
+    entry: &'entry DirEntry,
+    directory_depth_max: usize,
+) -> Result<Option<Cow<'entry, Path>>, RiftError> {
     let file_type = entry.file_type();
     if file_type.is_some_and(|file_type| file_type.is_dir()) {
         if entry.depth() > directory_depth_max {
@@ -8474,7 +8490,7 @@ fn walked_file(entry: &DirEntry, directory_depth_max: usize) -> Result<Option<&P
     if !file_type.is_some_and(|file_type| file_type.is_file()) {
         return Ok(None);
     }
-    Ok(Some(entry.path()))
+    Ok(Some(served_path(root, entry.path())))
 }
 
 /// Compiles bounded workspace `.gitignore` chain for direct event matching.
@@ -8492,6 +8508,7 @@ pub(crate) struct GitignoreChain {
     layers: BTreeMap<PathBuf, Vec<Gitignore>>,
     inputs: BTreeMap<PathBuf, Arc<[u8]>>,
     root: PathBuf,
+    ignore_case: bool,
     directory_depth_max: usize,
 }
 
@@ -8503,15 +8520,17 @@ impl GitignoreChain {
             layers: BTreeMap::new(),
             inputs: BTreeMap::new(),
             root: root.to_path_buf(),
+            ignore_case: false,
             directory_depth_max: limits.directory_depth_max(),
         };
         if let Ok(repository) = rift_history::Repository::open(root) {
+            chain.ignore_case = repository.ignores_case();
             let exclude = repository.exclude_path();
             if exclude.is_file() {
                 chain.insert_source_layer(&exclude, repository.worktree_root(), limits)?;
             }
         }
-        chain.source_layer(&root.join(VCS_IGNORE_FILE), root, limits)?;
+        chain.source_layers(root, limits)?;
         Ok(chain)
     }
 
@@ -8529,7 +8548,7 @@ impl GitignoreChain {
             directory.push(component);
             match fs::symlink_metadata(&directory) {
                 Ok(metadata) if metadata.is_dir() => {
-                    self.source_layer(&directory.join(VCS_IGNORE_FILE), &directory, limits)?;
+                    self.source_layers(&directory, limits)?;
                 }
                 Ok(_) => break,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
@@ -8539,21 +8558,18 @@ impl GitignoreChain {
         Ok(())
     }
 
-    fn source_layer(
+    /// Reads the ignore files of `folder` that this chain does not hold yet.
+    fn source_layers(
         &mut self,
-        path: &Path,
-        directory: &Path,
+        folder: &Path,
         limits: WorkspaceIndexLimits,
     ) -> Result<(), RiftError> {
-        if self.inputs.contains_key(path) {
-            return Ok(());
+        for path in ignore_files(folder) {
+            if !self.inputs.contains_key(&path) {
+                self.insert_source_layer(&path, folder, limits)?;
+            }
         }
-        match fs::symlink_metadata(path) {
-            Ok(metadata) if metadata.is_file() => self.insert_source_layer(path, directory, limits),
-            Ok(_) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(capture_io_error(path, error)),
-        }
+        Ok(())
     }
 
     fn insert_source_layer(
@@ -8562,7 +8578,9 @@ impl GitignoreChain {
         directory: &Path,
         limits: WorkspaceIndexLimits,
     ) -> Result<(), RiftError> {
-        let (layer, bytes) = compiled_gitignore(path, directory, limits)?;
+        let (layer, bytes) =
+            project_rules(&self.root, (path, directory), limits, self.ignore_case)?
+                .finish(path, directory);
         self.inputs.insert(path.to_path_buf(), bytes);
         self.layers
             .entry(directory.to_path_buf())
@@ -8571,9 +8589,11 @@ impl GitignoreChain {
         Ok(())
     }
 
-    /// Compiles every `.gitignore` below `root`, each against its own directory.
+    /// Compiles every ignore file below `root`, each against its own directory: `.gitignore`
+    /// files, and the exclusions of the repositories that begin there.
     ///
-    /// Work is bounded by [`WorkspaceIndexLimits::files_max`], counted over ignore files.
+    /// Work is bounded by [`WorkspaceIndexLimits::files_max`], counted over folders that hold
+    /// ignore files.
     fn build_cancellable(
         root: &Path,
         limits: WorkspaceIndexLimits,
@@ -8585,12 +8605,15 @@ impl GitignoreChain {
         ));
         let mut layers: BTreeMap<PathBuf, Vec<Gitignore>> = BTreeMap::new();
         let mut inputs = BTreeMap::new();
+        let mut ignore_case = false;
         if let Ok(repository) = rift_history::Repository::open(root) {
+            ignore_case = repository.ignores_case();
             let exclude = repository.exclude_path();
             observations.policy(&exclude);
             if exclude.is_file() {
                 let repository_root = repository.worktree_root();
-                let (layer, file_key) = compiled_gitignore(&exclude, repository_root, limits)?;
+                let (layer, file_key) =
+                    compiled_gitignore(&exclude, repository_root, limits, ignore_case)?;
                 observations.policy(&exclude);
                 inputs.insert(exclude, file_key);
                 layers
@@ -8602,51 +8625,53 @@ impl GitignoreChain {
         let builder = source_walk_builder(
             root,
             limits.directory_depth_max,
-            GitignorePolicy::Ignore,
+            None,
             Some(matcher),
             Some(Arc::clone(&observations)),
         );
-        let ignore_files = projected_walk(
+        let folders = projected_walk(
             root,
             builder,
             limits.files_max,
             inputs.len(),
             cancelled,
             |entry| {
-                if entry.file_type().is_some_and(|kind| kind.is_dir()) {
-                    observations.ignore_directory(entry.path());
+                if !entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                    return Ok(None);
                 }
-                let is_ignore = entry.file_type().is_some_and(|kind| kind.is_file())
-                    && entry.file_name() == OsStr::new(".gitignore");
-                Ok(is_ignore.then_some(()))
+                let folder = served_path(root, entry.path());
+                observations.ignore_directory(&folder);
+                // The repository exclusion file was read and counted above.
+                let files: Vec<_> = ignore_files(&folder)
+                    .filter(|path| !inputs.contains_key(path))
+                    .collect();
+                Ok((!files.is_empty()).then_some(files))
             },
-            |path, ()| {
-                observations.policy(path);
-                let compiled = compiled_gitignore(path, path.parent().unwrap_or(path), limits);
-                observations.policy(path);
-                match compiled {
-                    // No file beside this one is read either, so its rules decide nothing.
-                    Err(_) if in_closed_folder(path) => Ok(None),
-                    compiled => compiled.map(Some),
-                }
+            |folder, files| {
+                let compiled = files.into_iter().map(|path| {
+                    observations.policy(&path);
+                    let compiled = project_rules(root, (&path, folder), limits, ignore_case);
+                    observations.policy(&path);
+                    compiled.map(|compiled| (path, compiled))
+                });
+                compiled.collect::<Result<Vec<_>, _>>()
             },
         )?;
-        for (path, compiled) in ignore_files {
+        for (folder, compiled) in folders {
             check_cancelled(cancelled)?;
-            let Some((layer, file_key)) = compiled else {
-                continue;
-            };
-            inputs.insert(path, file_key);
-            layers
-                .entry(layer.path().to_path_buf())
-                .or_default()
-                .push(layer);
+            for (path, rules) in compiled {
+                let (layer, file_key) = rules.finish(&path, &folder);
+                if inputs.insert(path, file_key).is_none() {
+                    layers.entry(folder.clone()).or_default().push(layer);
+                }
+            }
         }
         Ok(Self {
             observations: observations.finish(),
             layers,
             inputs,
             root: root.to_path_buf(),
+            ignore_case,
             directory_depth_max: limits.directory_depth_max,
         })
     }
@@ -8701,56 +8726,6 @@ impl GitignoreChain {
         }
         false
     }
-}
-
-/// Compiles one `.gitignore` file against the directory that declares it.
-fn compiled_gitignore(
-    path: &Path,
-    directory: &Path,
-    limits: WorkspaceIndexLimits,
-) -> Result<(Gitignore, Arc<[u8]>), RiftError> {
-    const UTF8_BYTE_ORDER_MARK: char = '\u{feff}';
-
-    let file = fs::File::open(path).map_err(|error| capture_io_error(path, error))?;
-    let bytes = read_file_bytes(file, path, limits)?;
-    if bytes.len() > limits.file_bytes_max() {
-        return errors::index::workspace_file_too_large()
-            .path(path)
-            .field("source.file_bytes")
-            .observed(bytes.len())
-            .maximum(limits.file_bytes_max())
-            .fail();
-    }
-    let text = std::str::from_utf8(&bytes).map_err(|error| {
-        errors::index::workspace_filesystem()
-            .path(path)
-            .source(error)
-            .error()
-    })?;
-    let text = text.trim_start_matches(UTF8_BYTE_ORDER_MARK);
-    let mut builder = GitignoreBuilder::new(directory);
-    for line in rift_core::line::lines_inclusive(text) {
-        builder
-            .add_line(
-                Some(path.to_path_buf()),
-                rift_core::line::without_ending(line),
-            )
-            .map_err(|error| {
-                errors::index::workspace_filesystem()
-                    .path(path)
-                    .source(error)
-                    .error()
-            })?;
-    }
-    builder
-        .build()
-        .map(|layer| (layer, Arc::from(bytes)))
-        .map_err(|error| {
-            errors::index::workspace_filesystem()
-                .path(path)
-                .source(error)
-                .error()
-        })
 }
 
 /// What one request-time capture found ahead of the publication it compared against: the
@@ -9561,7 +9536,7 @@ fn recorded_capture_visible_attempt(
 #[derive(Debug)]
 pub(crate) struct SelectionRules {
     matcher: Arc<PathMatcher>,
-    ignore_chain: Option<GitignoreChain>,
+    ignore_chain: Option<Arc<GitignoreChain>>,
     language: Arc<WorkspaceLanguagePolicy>,
 }
 
@@ -9571,7 +9546,7 @@ impl SelectionRules {
     /// discovery takes, such as the file an editor stages a save in, changes nothing.
     fn lists_the_same(
         &self,
-        folder: &Path,
+        (root, folder): (&Path, &Path),
         inputs: &SelectionInputs,
         (selected, known): (&HashSet<&Path>, usize),
     ) -> bool {
@@ -9586,19 +9561,21 @@ impl SelectionRules {
             let Ok(kind) = entry.file_type() else {
                 return false;
             };
-            let (name, path) = (entry.file_name(), entry.path());
+            let (name, listed) = (entry.file_name(), entry.path());
+            let path = served_path(root, &listed);
+            let path = path.as_ref();
             let policy = name == VCS_IGNORE_FILE || name == ".git";
-            if policy && self.ignore_chain.is_some() && !inputs.observes(&path) {
+            if policy && self.ignore_chain.is_some() && !inputs.observes(path) {
                 return false;
             }
             let retained = if kind.is_dir() {
-                inputs.walked(&path)
+                inputs.walked(path)
             } else {
-                kind.is_file() && selected.contains(path.as_path())
+                kind.is_file() && selected.contains(path)
             };
             if retained {
                 met += 1;
-            } else if self.admits(&path, &name, kind, inputs) {
+            } else if self.admits((root, path), &name, kind, inputs) {
                 return false;
             }
         }
@@ -9609,7 +9586,7 @@ impl SelectionRules {
     /// does not observe. A path two languages claim counts as taken: the discovery reports it.
     fn admits(
         &self,
-        path: &Path,
+        (root, path): (&Path, &Path),
         name: &OsStr,
         kind: fs::FileType,
         inputs: &SelectionInputs,
@@ -9620,8 +9597,8 @@ impl SelectionRules {
             EntryReach::Taken if kind.is_dir() => true,
             EntryReach::Taken => {
                 kind.is_file()
-                    && selection_includes(&self.matcher, self.ignore_chain.as_ref(), path)
-                    && !matches!(self.language.classifies(path), Ok(None))
+                    && selection_includes(&self.matcher, self.ignore_chain.as_deref(), path)
+                    && !matches!(served_class(root, path, &self.language), Ok(None))
             }
         }
     }
@@ -9679,7 +9656,8 @@ fn relisted_inputs(
             // No discovery enters a folder that became the checkout of another worktree.
             let entered = *folder == selection.root.as_path()
                 || !rift_history::Repository::is_linked_worktree(folder);
-            !cancelled() && entered && rules.lists_the_same(folder, inputs, (&selected, *entries))
+            let place = (selection.root.as_path(), *folder);
+            !cancelled() && entered && rules.lists_the_same(place, inputs, (&selected, *entries))
         })
         .then(|| Arc::new(inputs.with_folders(moved)))
 }
@@ -9977,49 +9955,25 @@ fn keyed_states(
     )
 }
 
-/// Whether a workspace walk also consults the workspace's own `.gitignore` chain, on top of the
-/// hard floor it always applies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GitignorePolicy {
-    /// `.gitignore` files, root and nested, hide the paths they match.
-    Respect,
-    /// `.gitignore` is not consulted; only the hard floor stays unreachable.
-    Ignore,
-}
-
-impl GitignorePolicy {
-    /// The policy matching `SourceVisibility::respect_gitignore`'s configured value.
-    const fn from_respecting(respect_gitignore: bool) -> Self {
-        if respect_gitignore {
-            Self::Respect
-        } else {
-            Self::Ignore
-        }
-    }
-}
-
 /// One depth-bounded, hard-floor-filtered walk rooted at `root`, shared by the `[source]`-scoped
-/// scan and `force_include`'s on-demand walk. `gitignore` selects whether the workspace's own
-/// `.gitignore` chain also applies; the hard floor, depth bound, and file-name order are the
-/// same either way. `matcher` prunes directories whose descendants the source policy excludes.
-fn source_walk(
-    root: &Path,
-    directory_depth_max: usize,
-    gitignore: GitignorePolicy,
-    matcher: Option<Arc<PathMatcher>>,
-) -> Walk {
-    source_walk_builder(root, directory_depth_max, gitignore, matcher, None).build()
+/// scan and `force_include`'s on-demand walk. It enters folders the ignore files exclude.
+/// `matcher` prunes directories whose descendants the source policy excludes.
+fn source_walk(root: &Path, directory_depth_max: usize, matcher: Option<Arc<PathMatcher>>) -> Walk {
+    source_walk_builder(root, directory_depth_max, None, matcher, None).build()
 }
 
-/// The builder of [`source_walk`]. `inputs` observes what keeps the walk out of a folder.
+/// The builder of [`source_walk`]. `ignore_chain` keeps the walk out of the folders it
+/// excludes, and decides about files only where the caller asks it. `inputs` observes what
+/// keeps the walk out of a folder.
 fn source_walk_builder(
     root: &Path,
     directory_depth_max: usize,
-    gitignore: GitignorePolicy,
+    ignore_chain: Option<Arc<GitignoreChain>>,
     matcher: Option<Arc<PathMatcher>>,
     inputs: Option<Arc<DiscoveryInputs>>,
 ) -> WalkBuilder {
     let mut builder = WalkBuilder::new(root);
+    let root = root.to_path_buf();
     builder
         .standard_filters(false)
         .require_git(false)
@@ -10027,16 +9981,27 @@ fn source_walk_builder(
         .max_depth(Some(directory_depth_max.saturating_add(1)))
         .sort_by_file_name(OsStr::cmp)
         .filter_entry(move |entry| {
-            source_walk_includes(entry, matcher.as_deref(), inputs.as_deref())
-        })
-        .git_ignore(gitignore == GitignorePolicy::Respect)
-        .git_exclude(gitignore == GitignorePolicy::Respect);
+            source_walk_includes(&root, entry, matcher.as_deref(), inputs.as_deref())
+                && !ignored_folder(&root, entry, ignore_chain.as_deref())
+        });
     builder
+}
+
+/// Whether `entry` is a folder `ignore_chain` excludes. The walk enters no folder below an
+/// excluded one, so the entry alone decides.
+fn ignored_folder(root: &Path, entry: &DirEntry, ignore_chain: Option<&GitignoreChain>) -> bool {
+    let is_folder = entry.file_type().is_some_and(|kind| kind.is_dir());
+    ignore_chain.is_some_and(|chain| {
+        entry.depth() > 0
+            && is_folder
+            && chain.excludes_entry(&served_path(root, entry.path()), true)
+    })
 }
 
 /// Applies the hard floor and prunes only directories the source policy proves excluded.
 /// The `.git` file of a linked worktree it leaves out becomes one of `inputs`.
 fn source_walk_includes(
+    root: &Path,
     entry: &DirEntry,
     matcher: Option<&PathMatcher>,
     inputs: Option<&DiscoveryInputs>,
@@ -10044,11 +10009,12 @@ fn source_walk_includes(
     if entry.depth() == 0 {
         return true;
     }
-    let reach = EntryReach::of(entry.path(), entry.file_name(), entry.file_type(), matcher);
+    let path = served_path(root, entry.path());
+    let reach = EntryReach::of(&path, entry.file_name(), entry.file_type(), matcher);
     if reach == EntryReach::LinkedWorktree
         && let Some(inputs) = inputs
     {
-        inputs.linked_worktree(entry.path());
+        inputs.linked_worktree(&path);
     }
     reach == EntryReach::Taken
 }
@@ -10064,6 +10030,7 @@ fn forced_walk(
     matcher: Arc<PathMatcher>,
 ) -> WalkBuilder {
     let mut builder = WalkBuilder::new(root);
+    let root = root.to_path_buf();
     builder
         .standard_filters(false)
         .require_git(false)
@@ -10071,7 +10038,8 @@ fn forced_walk(
         .max_depth(Some(directory_depth_max.saturating_add(1)))
         .sort_by_file_name(OsStr::cmp)
         .filter_entry(move |entry| {
-            source_walk_includes(entry, Some(matcher.as_ref()), None) && reach.reaches(entry.path())
+            source_walk_includes(&root, entry, Some(matcher.as_ref()), None)
+                && reach.reaches(&served_path(&root, entry.path()))
         })
         .git_ignore(false);
     builder
@@ -10803,9 +10771,18 @@ pub(crate) fn read_file_bytes(
     path: &Path,
     limits: WorkspaceIndexLimits,
 ) -> Result<Vec<u8>, RiftError> {
+    read_bytes(reader, path, limits.file_bytes_max())
+}
+
+/// Reads at most one byte beyond `maximum`.
+fn read_bytes(
+    reader: impl std::io::Read,
+    path: &Path,
+    maximum: usize,
+) -> Result<Vec<u8>, RiftError> {
     let mut bytes = Vec::new();
     reader
-        .take(limits.file_bytes_max().saturating_add(1) as u64)
+        .take(maximum.saturating_add(1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|error| capture_io_error(path, error))?;
     Ok(bytes)
@@ -14504,18 +14481,13 @@ mod tests {
             .expect("canonical workspace");
         let path = root.join(".gitignore");
         let generated = root.join("generated.rs");
-        for text in [
-            "\u{feff}generated.rs\n",
-            "\u{feff}\u{feff}generated.rs\r\n",
-            "generated.rs\r\n",
-            "generated.rs",
-        ] {
+        for text in ["\u{feff}generated.rs\n", "generated.rs\r\n", "generated.rs"] {
             fs::write(&path, text).expect("ignore input");
-            let mut dependency = GitignoreBuilder::new(&root);
+            let mut dependency = ignore::gitignore::GitignoreBuilder::new(&root);
             assert!(dependency.add(&path).is_none());
             let dependency = dependency.build().expect("dependency matcher");
             let (captured, bytes) =
-                compiled_gitignore(&path, &root, WorkspaceIndexLimits::default())
+                compiled_gitignore(&path, &root, WorkspaceIndexLimits::default(), false)
                     .expect("captured matcher");
             assert_eq!(&*bytes, text.as_bytes());
             assert!(
@@ -14552,37 +14524,25 @@ mod tests {
             &TextFileInclusion::default(),
         )
         .expect("absent repository exclusion file permits source policy");
-        for (bytes, expected) in [
-            (
-                b"123456789".as_slice(),
-                errors::index::workspace_file_too_large::SLUG,
-            ),
-            (
-                b"\xff".as_slice(),
-                errors::index::workspace_filesystem::SLUG,
-            ),
-            (
-                b"[z-a]\n".as_slice(),
-                errors::index::workspace_filesystem::SLUG,
-            ),
-        ] {
-            fs::write(&path, bytes).expect("invalid ignore input");
-            let error = WorkspaceSourcePolicy::build(
-                &root,
-                limits,
-                &SourceVisibility::default(),
-                &TextFileInclusion::default(),
-            )
-            .expect_err("invalid ignore input refuses source policy");
-            assert_eq!(error.slug(), expected);
-            assert_eq!(
-                error
-                    .context()
-                    .find(|(key, _)| *key == "path")
-                    .map(|(_, value)| value),
-                Some(path.display().to_string()),
-            );
-        }
+        fs::write(&path, [b'#'; 81]).expect("ignore file past the bound");
+        let error = WorkspaceSourcePolicy::build(
+            &root,
+            limits,
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+        )
+        .expect_err("an ignore file past the bound refuses source policy");
+        assert_eq!(
+            error.slug(),
+            errors::index::workspace_ignore_file_too_large::SLUG
+        );
+        assert_eq!(
+            error
+                .context()
+                .find(|(key, _)| *key == "path")
+                .map(|(_, value)| value),
+            Some(path.display().to_string()),
+        );
     }
 
     #[test]
@@ -15639,21 +15599,30 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_unreadable_gitignore_is_a_filesystem_refusal() {
+    fn an_unreadable_gitignore_leaves_its_files_visible() {
         use std::os::unix::fs::PermissionsExt as _;
         let directory = fixture();
         let ignore = directory.path().join(".gitignore");
-        fs::write(&ignore, "target\n").expect("ignore fixture");
+        fs::write(&ignore, "hidden\n").expect("ignore fixture");
         fs::set_permissions(&ignore, fs::Permissions::from_mode(0o000)).expect("revoke read");
-        let error = WorkspaceSourcePolicy::build(
+        let policy = WorkspaceSourcePolicy::build(
             directory.path(),
             WorkspaceIndexLimits::default(),
             &SourceVisibility::default(),
             &rift_core::TextFileInclusion::default(),
         )
-        .expect_err("unreadable ignore file must be refused");
+        .expect("an unreadable ignore file supplies no rules");
         fs::set_permissions(&ignore, fs::Permissions::from_mode(0o644)).expect("restore read");
-        assert_eq!(error.slug(), errors::index::workspace_filesystem::SLUG);
+        let hidden = directory.path().join("hidden");
+        assert!(policy.visible(&hidden));
+        let readable = WorkspaceSourcePolicy::build(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+        )
+        .expect("readable ignore file");
+        assert!(!readable.visible(&hidden));
     }
 
     #[test]
@@ -20064,7 +20033,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn selected_capture_invalidates_a_symlinked_ignore_file_target() {
+    fn a_capture_reads_no_rules_behind_a_linked_ignore_file() {
         let directory = tempfile::tempdir().expect("workspace");
         let policy = tempfile::NamedTempFile::new().expect("external ignore policy");
         let root = directory.path().canonicalize().expect("canonical root");
@@ -20073,39 +20042,17 @@ mod tests {
         std::os::unix::fs::symlink(policy.path(), root.join(".gitignore")).expect("policy link");
         advance_capture_clock(&root, &[root.clone(), policy.path().to_path_buf()]);
         let (first, last) = captured_after(&root, &LastCapture::default());
-        if selection_needs_discovery(&root, &last) {
-            return;
-        }
         assert!(
             first
                 .get(&ProjectPath::new("lib.rs").expect("path"))
                 .is_some()
         );
-        assert!(
-            last.recapture_selected_cancellable(
-                &root,
-                WorkspaceIndexLimits::default(),
-                empty_publication(),
-                &|| false
-            )
-            .expect("unchanged selection")
-            .is_some()
-        );
         fs::write(policy.path(), "lib.rs\n").expect("changed linked policy");
+        let (second, _) = captured_after(&root, &last);
         assert!(
-            last.recapture_selected_cancellable(
-                &root,
-                WorkspaceIndexLimits::default(),
-                empty_publication(),
-                &|| false
-            )
-            .expect("changed policy")
-            .is_none()
-        );
-        let (cold, _) = captured_after(&root, &last);
-        assert!(
-            cold.get(&ProjectPath::new("lib.rs").expect("path"))
-                .is_none()
+            second
+                .get(&ProjectPath::new("lib.rs").expect("path"))
+                .is_some()
         );
     }
 

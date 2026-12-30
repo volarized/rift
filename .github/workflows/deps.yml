@@ -25,9 +25,10 @@ jobs:
           - name: linux
             os: ubuntu-24.04
             home: ~/.cargo
-          - name: macos
-            os: macos-15
-            home: ~/.cargo
+          # Off while the macOS test jobs of `ci`, which restore this cache, are off.
+          # - name: macos
+          #   os: macos-15
+          #   home: ~/.cargo
           - name: windows
             os: windows-2025
             home: D:/cargo-home

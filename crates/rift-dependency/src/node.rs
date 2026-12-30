@@ -204,6 +204,13 @@ enum Workspaces {
     },
 }
 
+/// The members the `workspaces` globs of one manifest name, and the globs that are not valid.
+#[derive(Debug)]
+pub(crate) struct WorkspaceGlobs {
+    pub(crate) matcher: Override,
+    pub(crate) invalid: Vec<ignore::Error>,
+}
+
 /// The glob npm leaves out of every `workspaces` match
 /// (`@npmcli/map-workspaces` 4.0.2 `lib/index.js:113`).
 const NODE_MODULES_GLOB: &str = "!**/node_modules/**";
@@ -247,15 +254,16 @@ impl PackageManifest {
     /// npm strips a leading `./` or `/`, reads an odd count of leading `!` as a negation,
     /// and never matches below `node_modules` (`@npmcli/map-workspaces` 4.0.2
     /// `lib/index.js:12-22`, `:113`). Each glob is anchored at `directory`, and a later
-    /// glob decides over an earlier one, as in `.gitignore`.
+    /// glob decides over an earlier one, as in `.gitignore`. A glob that is not valid names
+    /// no member, and the others hold.
     ///
     /// # Errors
     ///
-    /// Returns the matcher's error when a glob is not valid.
+    /// Returns the matcher's error when the valid globs do not compile together.
     pub(crate) fn workspace_globs(
         &self,
         directory: &Path,
-    ) -> Result<Option<Override>, ignore::Error> {
+    ) -> Result<Option<WorkspaceGlobs>, ignore::Error> {
         let Some(Workspaces::Globs(globs) | Workspaces::Table { packages: globs }) =
             &self.workspaces
         else {
@@ -265,6 +273,7 @@ impl PackageManifest {
             return Ok(None);
         }
         let mut builder = OverrideBuilder::new(directory);
+        let mut invalid = Vec::new();
         for glob in globs {
             let kept = glob.trim_start_matches('!');
             let negation = if (glob.len() - kept.len()) % 2 == 1 {
@@ -277,10 +286,13 @@ impl PackageManifest {
                 .filter(|rest| rest.starts_with('/'))
                 .unwrap_or(kept)
                 .trim_start_matches('/');
-            builder.add(&format!("{negation}/{relative}"))?;
+            if let Err(error) = builder.add(&format!("{negation}/{relative}")) {
+                invalid.push(error);
+            }
         }
         builder.add(NODE_MODULES_GLOB)?;
-        builder.build().map(Some)
+        let matcher = builder.build()?;
+        Ok(Some(WorkspaceGlobs { matcher, invalid }))
     }
 
     /// One entry per declared dependency, in map then key order. `availability` answers
@@ -318,13 +330,14 @@ pub(crate) fn parse_package_manifest(bytes: &[u8]) -> Result<PackageManifest, St
 }
 
 /// Reads the captured manifest's workspace globs under the npm matching rules.
-/// Returns no matcher for absent or invalid declarations.
+/// Returns no matcher for absent declarations. A glob that is not valid names no member.
 #[must_use]
 pub fn node_workspace_globs(directory: &Path, bytes: &[u8]) -> Option<Override> {
     parse_package_manifest(bytes)
         .ok()?
         .workspace_globs(directory)
         .ok()?
+        .map(|globs| globs.matcher)
 }
 
 /// The package name and version text one `package.json` dependency value declares. An

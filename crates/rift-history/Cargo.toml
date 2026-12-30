@@ -15,6 +15,7 @@ data-encoding.workspace = true
 gix.workspace = true
 rift-core.workspace = true
 rift-error.workspace = true
+rift-tracing.workspace = true
 serde_json.workspace = true
 
 [features]
@@ -22,4 +23,5 @@ serde_json.workspace = true
 fixtures = []
 
 [dev-dependencies]
+rift-tracing = { workspace = true, features = ["fixtures"] }
 tempfile.workspace = true

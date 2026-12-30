@@ -275,6 +275,9 @@ The four glob lists decide in one order:
 3. `respect_gitignore`, on by default, applies root and nested `.gitignore` files and the
    repository-local `.git/info/exclude` file. Linked worktrees share the repository-local
    exclusions. The server never reads global or parent-directory ignore sources.
+   As in Git, a line that is no pattern, such as one ending in a single backslash, decides nothing
+   and the other lines hold. The server log names it. `core.ignoreCase` of the repository decides
+   whether patterns tell upper from lower case. After a change of that setting, restart the server.
 4. `include`, when it is not empty, is what a remaining file has to match. Empty `include`
    includes every file the steps above leave standing.
 
@@ -307,7 +310,9 @@ any letter case, `target` only as written.
 
 `files` bounds how many files the index holds, 1000 to 5000000, and `workspace_size` bounds the
 bytes they hold together, 16mb to 64gb. The server refuses to index a workspace past either bound
-and names the key in the refusal. A change to either key reads the whole workspace again. A change
+and names the key in the refusal. `workspace_size` also bounds each ignore file. The server refuses
+a workspace whose own ignore file is larger. A larger one in a folder below leaves out that folder,
+and the server log names it. A change to either key reads the whole workspace again. A change
 to `include`, `exclude`, `force_include`, or `respect_gitignore` reads the files it hides or shows.
 
 `directory_depth` bounds the directory levels scanned

@@ -484,6 +484,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.index.lexical_unit_too_large",
                 "rift.index.workspace_documentation_limit",
                 "rift.index.workspace_file_too_large",
+                "rift.index.workspace_ignore_file_too_large",
                 "rift.index.workspace_result_limit",
                 "rift.index.workspace_too_deep",
                 "rift.index.workspace_too_many_files",
@@ -608,10 +609,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
         (
             Code::UnsupportedPath,
             Retry::Never,
-            &[
-                "rift.history.path_unrepresentable",
-                "rift.index.workspace_invalid_path",
-            ],
+            &["rift.index.workspace_invalid_path"],
         ),
     ]
 };

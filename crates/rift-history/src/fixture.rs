@@ -384,7 +384,8 @@ pub fn commit_symlink_in_place(root: &Path, path: &str, target: &str, branch: &s
     git(root, &["update-ref", branch, &commit]);
 }
 
-/// Commits one blob at a raw byte path, reachable as the ref `branch`.
+/// Commits a tree of `files`, each a raw byte path with its text, reachable as
+/// the ref `branch`. A path is one entry of the root tree, so it holds no `/`.
 ///
 /// The tree is built through git plumbing, so the path never touches the
 /// host filesystem - the way a spelling the platform forbids, or bytes that
@@ -393,16 +394,15 @@ pub fn commit_symlink_in_place(root: &Path, path: &str, target: &str, branch: &s
 /// # Panics
 ///
 /// Panics when git cannot run or exits nonzero.
-pub fn commit_raw_path(root: &Path, raw_path: &[u8], branch: &str) {
-    let blob = plumb(
-        root,
-        &["hash-object", "-w", "--stdin"],
-        b"pub fn raw() {}\n",
-    );
-    let mut entry = format!("100644 blob {blob}\t").into_bytes();
-    entry.extend_from_slice(raw_path);
-    entry.push(b'\n');
-    let tree = plumb(root, &["mktree"], &entry);
+pub fn commit_raw_paths(root: &Path, files: &[(&[u8], &str)], branch: &str) {
+    let mut entries = Vec::new();
+    for (raw_path, text) in files {
+        let blob = plumb(root, &["hash-object", "-w", "--stdin"], text.as_bytes());
+        entries.extend_from_slice(format!("100644 blob {blob}\t").as_bytes());
+        entries.extend_from_slice(raw_path);
+        entries.push(0);
+    }
+    let tree = plumb(root, &["mktree", "-z"], &entries);
     let commit = plumb(root, &["commit-tree", &tree, "-m", "raw path"], b"");
     git(root, &["update-ref", branch, &commit]);
 }

@@ -54,6 +54,7 @@ mod flight;
 mod identity;
 mod lock;
 mod measurement;
+mod mentions;
 mod metrics;
 mod otlp;
 mod pages;
@@ -84,6 +85,7 @@ pub use flight::{OPERATIONS_IN_FLIGHT_MAX, publish_in_flight, warn_in_flight};
 pub use identity::{ProcessIdentities, ProcessIdentity, ProcessUser, process_identities};
 pub use lock::{Acquire, Held, Lock, Refusal, lock};
 pub use measurement::{ClockRegression, PerformanceMeasurement};
+pub use mentions::Mentions;
 pub use metrics::{
     CARDINALITY_LIMIT, Counter, CounterSelection, DURATION_BOUNDARIES_SECONDS, Gauge,
     GaugeSelection, GaugeValue, Histogram, HistogramSelection, HistogramValue, InstrumentScope,

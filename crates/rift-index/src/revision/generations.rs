@@ -898,6 +898,49 @@ mod tests {
         Ok(())
     }
 
+    /// A name that no project path can spell is left out of its commit alone: the seeded
+    /// generations of that commit and of the next one hold every other file.
+    #[test]
+    fn seeded_generations_leave_out_a_name_no_project_path_spells()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        init(root);
+        rift_history::fixture::commit_raw_paths(
+            root,
+            &[
+                (b"bad\\name.rs", "pub fn odd() {}\n"),
+                (b"tab\there.txt", "odd\n"),
+                (b"kept.rs", "pub fn kept() {}\n"),
+            ],
+            "refs/heads/main",
+        );
+        std::fs::write(root.join("kept.rs"), "pub fn kept() {}\n")?;
+        std::fs::write(root.join("later.rs"), "pub fn later() {}\n")?;
+        commit_all(root, "remove the odd names");
+        let repository = Repository::open(root)?;
+        let visibility = SourceVisibility::default();
+        let index = WorkspaceIndex::build(
+            root,
+            WorkspaceIndexLimits::default(),
+            &visibility,
+            &rift_core::TextFileInclusion::default(),
+        )?;
+        let view = WorkspaceContentCache::default()
+            .for_workspace(root)?
+            .repository_view(&SymbolNamespace::Local, "policy")?
+            .expect("versioned root");
+        index.seed_repository_generations(&visibility, 2, &view, &|| false)?;
+        for (revision, files) in [("HEAD~1", 1), ("HEAD", 2)] {
+            let commit = repository.resolve(revision)?.commit_id();
+            let seeded = view.commit(&commit)?.expect("seeded commit");
+            assert_eq!(view.generation_size(seeded.id)?.0, files, "{revision}");
+            let kept = view.file(seeded.id, &ProjectPath::new("kept.rs")?)?;
+            assert!(kept.is_some(), "{revision}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn default_commit_generations_track_mode_changes_removals_and_cancellation()
     -> Result<(), Box<dyn std::error::Error>> {

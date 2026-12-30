@@ -2690,13 +2690,15 @@ impl WatchRoots {
         rift_index::relative_path(self.relative(path)?).ok()
     }
 
-    /// `path` under the canonical root, or nothing when it lies under neither spelling.
+    /// `path` under the canonical root, in the spelling a project path has, or nothing when
+    /// it lies under neither spelling.
     fn placed<'a>(&self, path: &'a Path) -> Option<std::borrow::Cow<'a, Path>> {
         if path.strip_prefix(&self.canonical).is_ok() {
-            return Some(std::borrow::Cow::Borrowed(path));
+            return Some(rift_index::composed_below(&self.canonical, path));
         }
-        let relative = path.strip_prefix(&self.watched).ok()?;
-        Some(std::borrow::Cow::Owned(self.canonical.join(relative)))
+        let path = self.canonical.join(path.strip_prefix(&self.watched).ok()?);
+        let placed = rift_index::composed_below(&self.canonical, &path).into_owned();
+        Some(std::borrow::Cow::Owned(placed))
     }
 }
 
@@ -9328,6 +9330,18 @@ pub(crate) mod tests {
                 "src/Cargo.lock",
                 source_path("src/Cargo.lock")?,
                 "a visible unclassified file names itself",
+            ),
+            (
+                EventKind::Create(CreateKind::File),
+                "src/tab\there.rs",
+                super::WatchImpact::None,
+                "a file no project path can spell is not in the index",
+            ),
+            (
+                EventKind::Modify(ModifyKind::Any),
+                "src/cafe\u{301}.rs",
+                source_path("src/caf\u{e9}.rs")?,
+                "a file is named in Unicode NFC, however the event spells it",
             ),
             (
                 EventKind::Modify(ModifyKind::Any),

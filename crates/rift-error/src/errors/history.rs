@@ -11,14 +11,6 @@ error_namespace! {
         },
     }
 
-    path_unrepresentable {
-        message = "committed path cannot be represented as UTF-8: {path}",
-        action = "rename the committed path to valid UTF-8 and retry",
-        fields = {
-            path: required(string),
-        },
-    }
-
     revision_not_commit {
         message = "revision {rev} resolves to {resolved_kind}, not a commit",
         action = "use a revision that names a commit",

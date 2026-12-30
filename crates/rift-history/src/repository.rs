@@ -8,6 +8,14 @@ use rift_error::{RiftError, ctx, errors};
 
 use crate::status::RacyFiles;
 
+const SUBMODULES_OPERATION: &str = "index.submodules";
+
+/// Most entries of `.gitmodules` one process writes to its log.
+const SUBMODULES_LOGGED_MAX: usize = 256;
+
+static SUBMODULES_LEFT_OUT: rift_tracing::Mentions =
+    rift_tracing::Mentions::new(SUBMODULES_OPERATION, SUBMODULES_LOGGED_MAX);
+
 /// The setting that reads the Git index without hashing the file to verify its checksum.
 const SKIP_INDEX_CHECKSUM: &str = "index.skipHash=true";
 /// Most files [`Repository::working_tree_rows`] answers.
@@ -280,6 +288,15 @@ impl Repository {
         self.common_directory().join("info/exclude")
     }
 
+    /// Whether Git compares the names of files without their case here (`core.ignoreCase`).
+    #[must_use]
+    pub fn ignores_case(&self) -> bool {
+        self.inner
+            .config_snapshot()
+            .boolean("core.ignoreCase")
+            .unwrap_or(false)
+    }
+
     /// The canonical worktree root that repository-relative exclusion patterns are matched against.
     #[must_use]
     pub fn worktree_root(&self) -> &Path {
@@ -301,29 +318,49 @@ impl Repository {
 
     /// The initialized submodule folders inside this workspace.
     ///
+    /// As for Git, an entry of `.gitmodules` without a path inside the repository names no
+    /// submodule. The log names it once.
+    ///
     /// # Errors
     /// Reports unreadable submodule configuration.
     pub fn submodule_paths(&self) -> Result<Vec<PathBuf>, RiftError> {
-        let failure = |error: &dyn std::fmt::Display| {
+        let modules = self.inner.submodules().map_err(|error| {
             errors::history::storage()
                 .operation("read submodules")
-                .detail(error)
+                .detail(&error)
                 .error()
-        };
-        let mut paths = Vec::new();
-        if let Some(modules) = self.inner.submodules().map_err(|error| failure(&error))? {
-            for module in modules {
-                let relative = module.path().map_err(|error| failure(&error))?;
-                let path = self
-                    .worktree_root
-                    .join(gix::path::from_bstr(&relative).map_err(|error| failure(&error))?);
-                if path.starts_with(&self.root) && path.join(".git").exists() {
-                    paths.push(path);
-                }
-            }
-        }
+        })?;
+        let mut paths: Vec<_> = modules
+            .into_iter()
+            .flatten()
+            .filter_map(|module| self.submodule_folder(&module))
+            .filter(|path| path.starts_with(&self.root) && path.join(".git").exists())
+            .collect();
         paths.sort();
         Ok(paths)
+    }
+
+    fn submodule_folder(&self, module: &gix::Submodule<'_>) -> Option<PathBuf> {
+        let reason = match module.path() {
+            Ok(path) => match gix::path::from_bstring(path) {
+                Ok(path) => return Some(self.worktree_root.join(path)),
+                Err(error) => error.to_string(),
+            },
+            Err(error) => error.to_string(),
+        };
+        let root = self.worktree_root.display();
+        let name = module.name();
+        if SUBMODULES_LEFT_OUT.first(&format!("{root}:{name}")) {
+            rift_tracing::warn!(
+                component = "index",
+                operation = SUBMODULES_OPERATION,
+                root = %root,
+                submodule = %name,
+                reason = reason,
+                "an entry of .gitmodules without a usable path is left out"
+            );
+        }
+        None
     }
 
     /// Resolves one revision spelling - a branch, tag, or commit id - to
@@ -360,12 +397,12 @@ impl Repository {
     /// Lists the revision's committed regular files inside the workspace
     /// whose workspace-relative path passes `includes`, sorted by path.
     ///
-    /// Symbolic links and submodules are never listed.
+    /// Symbolic links and submodules are never listed, and neither is a file whose name no
+    /// project path can spell.
     ///
     /// # Errors
     ///
-    /// Returns [`RiftError`] for an unreadable object store, a committed
-    /// non-UTF-8 path inside the workspace.
+    /// Returns [`RiftError`] for an unreadable object store.
     pub fn tree_files(
         &self,
         revision: &ResolvedRevision,
@@ -395,14 +432,11 @@ impl Repository {
             if !record.mode.is_blob() {
                 continue;
             }
-            let Some(path) = self.workspace_relative(record.filepath.as_ref())? else {
+            let Some(path) = self.selected_name(record.filepath.as_ref(), includes) else {
                 continue;
             };
-            if !includes(&path) {
-                continue;
-            }
             files.push(TreeFile {
-                path,
+                path: path.to_owned(),
                 blob: record.oid,
                 executable: record.mode.is_executable(),
             });
@@ -511,15 +545,33 @@ impl Repository {
             })
     }
 
-    /// The workspace-relative form of one repository-relative path: `None`
-    /// when the path lies outside the workspace, an error when its bytes
-    /// inside the workspace are not UTF-8.
-    pub(crate) fn workspace_relative(&self, filepath: &[u8]) -> Result<Option<String>, RiftError> {
-        let Some(relative) = strip_workspace_prefix(filepath, self.prefix.as_bytes()) else {
-            return Ok(None);
-        };
-        utf8_path(relative, filepath).map(Some)
+    /// The workspace-relative form of one repository-relative path that `includes` selects:
+    /// `None` when the path lies outside the workspace, or when no project path can spell it.
+    pub(crate) fn selected_name<'path>(
+        &self,
+        filepath: &'path [u8],
+        includes: &dyn Fn(&str) -> bool,
+    ) -> Option<&'path str> {
+        let folder = self.common_directory();
+        selected_name(folder, filepath, self.prefix.as_bytes(), includes)
     }
+}
+
+/// [`Repository::selected_name`] for the repository whose Git folder is `folder`.
+///
+/// `includes` decides first, so a file the workspace does not select is no matter for the
+/// log. It can't be asked about bytes that are not UTF-8.
+fn selected_name<'path>(
+    folder: &Path,
+    filepath: &'path [u8],
+    prefix: &[u8],
+    includes: &dyn Fn(&str) -> bool,
+) -> Option<&'path str> {
+    let relative = strip_workspace_prefix(filepath, prefix)?;
+    if std::str::from_utf8(relative).is_ok_and(|text| !includes(text)) {
+        return None;
+    }
+    crate::served_name(folder, relative)
 }
 
 /// The bytes of `filepath` below the workspace prefix, or `None` for a path
@@ -545,18 +597,6 @@ pub(crate) fn commit_author(commit: &gix::Commit<'_>) -> Result<(String, String)
         author.name.to_str_lossy().trim().to_owned(),
         author.email.to_str_lossy().trim().to_owned(),
     ))
-}
-
-/// One committed path's UTF-8 form. The refusal renders the full
-/// repository-relative spelling, so the reader sees the path git records.
-fn utf8_path(relative: &[u8], filepath: &[u8]) -> Result<String, RiftError> {
-    std::str::from_utf8(relative)
-        .map(str::to_owned)
-        .map_err(|_| {
-            errors::history::path_unrepresentable()
-                .path(String::from_utf8_lossy(filepath).into_owned())
-                .error()
-        })
 }
 
 /// One tree's entries, as the comparison reads them.
@@ -614,16 +654,19 @@ impl RecordedChange {
 /// Records every changed regular file accepted by the workspace policy.
 pub(crate) struct ChangedPathRecorder<'a> {
     inner: gix::diff::tree::Recorder,
+    /// The Git folder of the compared repository.
+    folder: &'a Path,
     prefix: &'a [u8],
     includes: &'a dyn Fn(&str) -> bool,
     changes: Vec<RecordedChange>,
 }
 
 impl<'a> ChangedPathRecorder<'a> {
-    pub(crate) fn new(prefix: &'a [u8], includes: &'a dyn Fn(&str) -> bool) -> Self {
+    pub(crate) fn new(repository: &'a Repository, includes: &'a dyn Fn(&str) -> bool) -> Self {
         Self {
             inner: gix::diff::tree::Recorder::default(),
-            prefix,
+            folder: repository.common_directory(),
+            prefix: repository.prefix.as_bytes(),
             includes,
             changes: Vec::new(),
         }
@@ -652,12 +695,10 @@ impl<'a> ChangedPathRecorder<'a> {
     }
 
     /// The workspace-relative path this change names, or `None` for a path
-    /// outside the workspace, one whose bytes are not UTF-8, or one the
+    /// outside the workspace, one no project path can spell, or one the
     /// caller's predicate drops.
     fn accepted(&self, filepath: &[u8]) -> Option<String> {
-        let relative = strip_workspace_prefix(filepath, self.prefix)?;
-        let relative = std::str::from_utf8(relative).ok()?;
-        (self.includes)(relative).then(|| relative.to_owned())
+        selected_name(self.folder, filepath, self.prefix, self.includes).map(str::to_owned)
     }
 }
 
@@ -762,6 +803,39 @@ mod tests {
             .expect("open")
             .working_tree_matches(rows)
             .expect("status")
+    }
+
+    #[test]
+    fn an_entry_without_a_usable_path_hides_no_other_submodule() {
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+            .capture("warn")
+            .install()
+            .expect("capture records");
+        let directory = repository_fixture();
+        let entry =
+            |name: &str, path: &str| format!("[submodule \"{name}\"]\n\turl = ../x\n{path}");
+        let entries = [
+            entry("missing", ""),
+            entry("first", "\tpath = vendor/first\n"),
+            entry("empty", "\tpath =\n"),
+            entry("absolute", "\tpath = /old\n"),
+            entry("outside", "\tpath = ../old\n"),
+            entry("last", "\tpath = vendor/last\n"),
+        ];
+        fs::write(directory.path().join(".gitmodules"), entries.concat()).expect("entries");
+        for name in ["first", "last"] {
+            fs::create_dir_all(directory.path().join("vendor").join(name).join(".git"))
+                .expect("submodule");
+        }
+        let repository = Repository::open(directory.path()).expect("open");
+        let vendor = repository.worktree_root().join("vendor");
+        for _ in 0..2 {
+            assert_eq!(
+                repository.submodule_paths().expect("submodules"),
+                [vendor.join("first"), vendor.join("last")]
+            );
+        }
+        assert_eq!(drain.queued_records().len(), 4);
     }
 
     #[test]
@@ -1418,13 +1492,6 @@ mod tests {
                 "bytes_max",
             ),
             (
-                errors::history::path_unrepresentable()
-                    .path("src/evil")
-                    .error(),
-                errors::history::path_unrepresentable::SLUG,
-                "path",
-            ),
-            (
                 errors::history::storage()
                     .operation("read blob")
                     .detail("object store gone")
@@ -1611,20 +1678,75 @@ mod tests {
         assert_missing_object(&error, "walk commit tree", object_id);
     }
 
+    /// Names Git stores and no project path can spell.
+    const ODD_NAMES: [&[u8]; 6] = [
+        b"evil-\xff.rs",
+        b"back\\slash.rs",
+        b"tab\there.rs",
+        b"line\nbreak.rs",
+        b"c:notes.rs",
+        "cafe\u{301}.rs".as_bytes(),
+    ];
+
     #[test]
-    fn test_tree_files_refuses_a_non_utf8_committed_path() {
+    fn test_listings_leave_out_a_name_no_project_path_spells_and_keep_the_others() {
         let directory = repository_fixture();
-        crate::fixture::commit_raw_path(directory.path(), b"evil-\xff.rs", "refs/heads/raw");
-        let repository = Repository::open(directory.path()).expect("repository");
+        let root = directory.path();
+        let raw = |text: &'static str| {
+            let odd = ODD_NAMES.map(|name| (name, text));
+            [&odd[..], &[(b"kept.rs".as_slice(), text)]].concat()
+        };
+        crate::fixture::commit_raw_paths(root, &raw("pub fn first() {}\n"), "refs/heads/first");
+        crate::fixture::commit_raw_paths(root, &raw("pub fn second() {}\n"), "refs/heads/second");
+        let repository = Repository::open(root).expect("repository");
+        let resolve = |name| repository.resolve(name).expect("raw branch resolves");
+        let (first, second) = (resolve("first"), resolve("second"));
+        let listed = repository
+            .tree_files(&first, &include_all)
+            .expect("the other files are listed");
+        let listed: Vec<_> = listed.iter().map(TreeFile::path).collect();
+        assert_eq!(listed, ["kept.rs"]);
+        let changed = repository
+            .changed_blobs(Some(&first), &second, &include_all)
+            .expect("the other files are compared");
+        let changed: Vec<_> = changed
+            .blobs()
+            .iter()
+            .map(crate::ChangedBlob::path)
+            .collect();
+        assert_eq!(changed, ["kept.rs"]);
+    }
+
+    #[test]
+    fn test_the_log_names_a_left_out_file_once_and_no_file_the_caller_excludes() {
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+            .capture("info")
+            .install()
+            .expect("capture records");
+        let directory = repository_fixture();
+        let root = directory.path();
+        crate::fixture::commit_raw_paths(
+            root,
+            &[(b"named\\once.rs", ""), (b"excluded\\name.rs", "")],
+            "refs/heads/raw",
+        );
+        let repository = Repository::open(root).expect("repository");
         let raw = repository.resolve("raw").expect("raw branch resolves");
-        let error = repository
-            .tree_files(&raw, &include_all)
-            .expect_err("a committed non-UTF-8 path must refuse");
-        assert_eq!(error.slug(), errors::history::path_unrepresentable::SLUG);
-        assert!(
-            error
-                .context()
-                .any(|(key, value)| key == "path" && value.contains("evil"))
+        for _ in 0..3 {
+            let files = repository.tree_files(&raw, &|path| !path.starts_with("excluded"));
+            assert!(files.expect("listing").is_empty());
+        }
+        let records = drain.queued_records();
+        let naming = |name: &str| {
+            let named = records
+                .iter()
+                .filter(|record| record.fields().contains(name));
+            named.count()
+        };
+        assert_eq!(
+            (naming("once.rs"), naming("excluded")),
+            (1, 0),
+            "{records:?}"
         );
     }
 }

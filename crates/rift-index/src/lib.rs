@@ -67,8 +67,8 @@ pub use workspace::{
     WorkspaceSourcePolicy, capture_changes, capture_changes_with_languages,
     capture_changes_with_languages_cancellable, capture_selected_paths_cancellable,
     capture_visible_file_states_retaining_with_languages_cancellable,
-    capture_visible_keys_with_languages_cancellable, declaration_identity, relative_path,
-    source_line_matches, symbol_matches, text_line_matches, validate_project_owner,
+    capture_visible_keys_with_languages_cancellable, composed_below, declaration_identity,
+    relative_path, source_line_matches, symbol_matches, text_line_matches, validate_project_owner,
 };
 
 /// Compile-time marker for index-layer ownership.
