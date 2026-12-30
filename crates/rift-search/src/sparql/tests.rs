@@ -778,11 +778,22 @@ fn test_graph_dataset_refuses_identity_outside_its_form() {
 }
 
 #[test]
+fn graph_evaluation_spends_only_the_time_left_after_preparation() {
+    let timeout = Duration::from_millis(20);
+    let limits = GraphLimits::default()
+        .with_evaluation_deadline(std::time::Instant::now() + timeout, timeout);
+    let dataset = model(limits).expect("model builds");
+    std::thread::sleep(timeout);
+    assert_eq!(
+        refusal(answer(&dataset, "ASK {}")),
+        errors::search::query_deadline_exceeded::SLUG
+    );
+}
+
+#[test]
 fn test_graph_dataset_evaluate_refuses_past_deadline_and_on_cancellation() {
-    let expired = GraphLimits::builder()
-        .evaluation_timeout(Duration::ZERO)
-        .build()
-        .expect("nonzero");
+    let expired =
+        GraphLimits::default().with_evaluation_deadline(std::time::Instant::now(), Duration::ZERO);
     let dataset = model(expired).expect("model builds");
     let reads = "SELECT ?s { ?s ?p ?o }";
     assert_eq!(
@@ -835,10 +846,8 @@ fn fan_in(callers: usize, limits: GraphLimits) -> GraphDataset {
 #[test]
 fn test_graph_dataset_evaluate_timer_stops_join_between_reads() {
     let timeout = Duration::from_millis(50);
-    let limits = GraphLimits::builder()
-        .evaluation_timeout(timeout)
-        .build()
-        .expect("nonzero");
+    let limits = GraphLimits::default()
+        .with_evaluation_deadline(std::time::Instant::now() + timeout, timeout);
     let dataset = fan_in(60, limits);
     let joined =
         "SELECT (COUNT(*) AS ?n) { ?a :calls ?t . ?b :calls ?t . ?c :calls ?t . ?d :calls ?t }";

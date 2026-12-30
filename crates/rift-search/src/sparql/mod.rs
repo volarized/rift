@@ -73,8 +73,8 @@ pub use inventory::{
     SemanticInventory, TypeSelection,
 };
 pub use limits::{
-    ALGEBRA_DEPTH_MAX, BRACKETS_MAX, COMPUTED_BYTES_MAX, EVALUATION_TIMEOUT, EXPRESSION_BYTES_MAX,
-    GraphLimits, GraphLimitsBuilder, OPERATORS_MAX, PATTERNS_MAX, QUERY_BYTES_MAX,
+    ALGEBRA_DEPTH_MAX, BRACKETS_MAX, COMPUTED_BYTES_MAX, EXPRESSION_BYTES_MAX, GraphLimits,
+    GraphLimitsBuilder, OPERATORS_MAX, PATTERNS_MAX, QUERY_BYTES_MAX,
 };
 pub use presentation::{QueryField, QueryPresentation};
 pub use query::GraphQuery;

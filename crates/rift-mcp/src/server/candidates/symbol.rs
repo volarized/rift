@@ -92,13 +92,13 @@ impl RiftMcp {
                 source.namespace() != rift_protocol::identity::SourceNamespace::Local
             });
             let answer = if let Some(selection) = git_state(params.source.as_ref(), git.as_ref()) {
-                self.read_in_source_state(selection, move |reads| {
-                    candidate_read(reads, &params, missing)
+                self.read_in_source_state(selection, move |reads, ended, _| {
+                    candidate_read(reads, &params, missing, ended)
                 })
                 .await?
             } else if let Some(git) = git.filter(|_| !remote_source) {
-                self.read_at((git, SNAPSHOT_DOCUMENTATION), move |reads| {
-                    candidate_read(reads, &params, missing)
+                self.read_at((git, SNAPSHOT_DOCUMENTATION), move |reads, ended, _| {
+                    candidate_read(reads, &params, missing, ended)
                 })
                 .await?
             } else {
@@ -300,9 +300,9 @@ impl RiftMcp {
             return Ok(Json(answer.value));
         }
         let mut answer = self
-            .current_tree_read(resolved, {
+            .awaited_tree_read(resolved, {
                 let params = params.clone();
-                move |reads| candidate_read(reads, &params, missing)
+                move |reads, ended| candidate_read(reads, &params, missing, ended)
             })
             .await?;
         if missing == MissingSymbols::WithLibraries {
@@ -358,13 +358,15 @@ impl RiftMcp {
                     .is_some_and(|revision| revision.release_version().is_some());
             if let Some(selection) = git_state(params.source.as_ref(), git.as_ref()) {
                 return self
-                    .read_in_source_state(selection, move |reads| edge_read(reads, &params, cut))
+                    .read_in_source_state(selection, move |reads, ended, _| {
+                        edge_read(reads, &params, cut, &|| ended.is_cancelled())
+                    })
                     .await;
             }
             if let Some(git) = git.filter(|_| !remote) {
                 return self
-                    .read_at((git, SNAPSHOT_DOCUMENTATION), move |reads| {
-                        edge_read(reads, &params, cut)
+                    .read_at((git, SNAPSHOT_DOCUMENTATION), move |reads, ended, _| {
+                        edge_read(reads, &params, cut, &|| ended.is_cancelled())
                     })
                     .await;
             }
@@ -479,7 +481,9 @@ impl RiftMcp {
         } else {
             let joined = standard.clone();
             let lane = &self.lanes.read;
-            let targets = lane.run("edge targets", move || join_targets(symbols, &joined));
+            let targets = lane.run_while_awaited("edge targets", move |ended| {
+                join_targets(symbols, &joined, ended)
+            });
             cut.read_by(deadline, Box::pin(targets))
                 .await?
                 .map_err(read_failure)?
@@ -644,13 +648,9 @@ impl RiftMcp {
             }
             let git = crate::server::git_files(params.revision.as_ref());
             if let Some(git) = git {
-                let ends_at = self
-                    .request_deadline()
-                    .await
-                    .walk_end(std::time::Duration::ZERO)
-                    .into_std();
                 return self
-                    .read_at((git, SNAPSHOT_DOCUMENTATION), move |reads| {
+                    .read_at((git, SNAPSHOT_DOCUMENTATION), move |reads, _, deadline| {
+                        let ends_at = deadline.walk_end(std::time::Duration::ZERO).into_std();
                         flow_read_of_files(reads, &params, ends_at)
                     })
                     .await;
@@ -879,12 +879,16 @@ fn candidate_read(
     reads: &rift_server::ReadService,
     params: &SymbolsRequest,
     missing: MissingSymbols,
+    ended: &tokio_util::sync::CancellationToken,
 ) -> Result<SymbolCandidateReads, RiftError> {
     let (served, context) = (reads.served_revision()?, reads.local_context()?);
     let mut symbols = params
         .fqdn
         .iter()
         .map(|fqdn| {
+            if ended.is_cancelled() {
+                return errors::server::read_cancelled().fail();
+            }
             let request = params.candidate(fqdn);
             match select_source(reads, &served, params.revision.as_ref(), request.clone())? {
                 Ok(request) => reads.held_symbol_candidates(&request, &context),
@@ -938,7 +942,7 @@ enum EdgeCut {
 impl EdgeCut {
     /// Waits for `read`, which computes a part of the edges. An answer of `edges` is refused at
     /// `deadline`, also while `read` still runs. The read of `symbols` is part of an answer that
-    /// has begun, so it ends whenever it ends.
+    /// has begun and shares the deadline of that answer.
     async fn read_by<T>(
         self,
         deadline: crate::server::RequestDeadline,
@@ -1020,10 +1024,14 @@ fn edge_publications(
 fn join_targets(
     symbols: Vec<SymbolPublication>,
     standard: &StandardTargets,
+    ended: &tokio_util::sync::CancellationToken,
 ) -> Result<Vec<SymbolPublication>, RiftError> {
     symbols
         .into_iter()
         .map(|(request, publication)| {
+            if ended.is_cancelled() {
+                return errors::server::read_cancelled().fail();
+            }
             let publication = publication
                 .map_records(|record| standard.write_as_project(record))
                 .map_err(|reason| {
@@ -1039,6 +1047,7 @@ fn edge_read(
     reads: &rift_server::ReadService,
     params: &EdgesRequest,
     cut: EdgeCut,
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<EdgesResult, RiftError> {
     let requests = params.fqdn.iter().map(|fqdn| params.candidate(fqdn));
     let symbols = edge_publications(
@@ -1047,10 +1056,10 @@ fn edge_read(
         &params.directions(),
         params.revision.as_ref(),
         (&ProviderClaims::default(), &WrittenNames::new()),
-        &|| false,
+        cancelled,
     )?;
     let standard = StandardTargets::default();
-    edge_pages(reads, params, &symbols, &standard, cut, &|| false)
+    edge_pages(reads, params, &symbols, &standard, cut, cancelled)
 }
 
 /// Every edge of each symbol of `params` that `held` has, as `cut` says. The read stops soon
@@ -1650,8 +1659,7 @@ mod tests {
         Ok(())
     }
 
-    /// Another reader takes the only worker again and again, each time for longer than the
-    /// queue timeout: the answer still has every edge and every place.
+    /// Another reader takes the only worker again and again: the answer still has every edge and every place.
     #[tokio::test]
     async fn an_answer_keeps_its_edges_while_the_workers_stay_busy() -> TestResult {
         let (_directory, mut server) = edge_server(
@@ -1668,7 +1676,7 @@ mod tests {
         assert!(outgoing.items.len() >= 2, "{outgoing:#?}");
         assert!(outgoing.items.iter().all(|edge| edge.path.is_some()));
 
-        server.lanes = WorkerLanes::isolated(1, 60_000);
+        server.lanes = WorkerLanes::isolated(1);
         let params: rift_protocol::mcp_symbol::SymbolsParams =
             serde_json::from_value(json!({"symbol": "rift://symbol/typescript/index#hub"}))?;
         let request = params.request(None)?;
@@ -1676,7 +1684,6 @@ mod tests {
             .under_one_deadline(Box::pin(async {
                 let Json(reads) = Box::pin(server.read_symbols(request.clone())).await?;
                 let mut result = rift_protocol::mcp_symbol::SymbolsResult::present(reads, &params);
-                server.lanes.set_queue_timeout(Duration::from_millis(50));
                 let workers = Arc::clone(&server.lanes.read.operations);
                 let mut held = Arc::clone(&workers).acquire_owned().await.ok();
                 let other = tokio::spawn(async move {
@@ -2935,7 +2942,7 @@ mod tests {
         assert!(whole.symbols[0].sources[0].edges.is_some(), "{whole:#?}");
         // The call gets `reads` reads of the one worker, and every later one fails.
         for reads in 0..32 {
-            server.lanes = WorkerLanes::isolated(1, 60_000);
+            server.lanes = WorkerLanes::isolated(1);
             let workers = Arc::clone(&server.lanes.read.operations);
             let mut held = Arc::clone(&workers).acquire_owned().await?;
             let asked = server.clone();
@@ -2971,7 +2978,7 @@ mod tests {
     #[tokio::test]
     async fn the_sources_after_the_first_are_read_at_once() -> TestResult {
         let (_directory, mut server) = edge_server(FAN).await?;
-        server.lanes = WorkerLanes::isolated(4, 60_000);
+        server.lanes = WorkerLanes::isolated(4);
         let names = ["hub", "a", "user", "b", "c"];
         let addresses = names.map(|name| format!("rift://symbol/typescript/index#{name}"));
         let params: rift_protocol::mcp_symbol::SymbolsParams =
@@ -3050,7 +3057,7 @@ mod tests {
         let refusals = async { tokio::join!(Box::pin(publications), Box::pin(pages), working) };
         let limit = Duration::from_secs(10);
         let (publications, pages, working) = tokio::time::timeout(limit, refusals).await?;
-        let queued = "edges was still waiting for a free worker after 100 ms";
+        let queued = "cannot complete edges now: detail waiting for a free worker did not finish within 100ms";
         let unfinished = "reading the edges did not finish within 100ms";
         for (refused, expected) in [
             (publications.err(), queued),
@@ -3981,7 +3988,7 @@ mod tests {
     #[tokio::test]
     async fn exact_symbol_waiting_for_capture_capacity_observes_cancellation() -> TestResult {
         let (_directory, mut server) = fixture().await?;
-        server.lanes = WorkerLanes::isolated(1, 60_000);
+        server.lanes = WorkerLanes::isolated(1);
         let pool = server.lanes.read.clone();
         let (started, admitted) = tokio::sync::oneshot::channel();
         let (release, held) = std::sync::mpsc::sync_channel(0);

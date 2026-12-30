@@ -34,6 +34,8 @@ pub(super) struct Registrations {
     saved: BTreeSet<String>,
     primary: Option<PathBuf>,
     refused: BTreeMap<String, RiftError>,
+    /// The table accepted with each project's profiles when this client connected.
+    servers: BTreeMap<String, rift_protocol::configuration::ServerConfiguration>,
 }
 
 impl Registrations {
@@ -84,6 +86,7 @@ impl Registrations {
             saved: saved_names,
             primary: Some(primary),
             refused: BTreeMap::new(),
+            servers: BTreeMap::new(),
         })
     }
 
@@ -145,13 +148,23 @@ impl Registrations {
                 workspace: root,
                 written: self.written.get(project).map_or("", String::as_str),
             };
-            let roots = match project_profile_roots(origin, project_root) {
+            let configuration = match rift_server::load_configuration_within(origin, project_root) {
+                Ok(configuration) => configuration,
+                Err(error) => {
+                    self.refused.insert(project.clone(), error);
+                    continue;
+                }
+            };
+            let roots = match rift_server::profile_roots(project_root, &configuration) {
                 Ok(roots) => roots,
                 Err(error) => {
                     self.refused.insert(project.clone(), error);
                     continue;
                 }
             };
+            let server = crate::repository::repository_serving(project_root)
+                .map_or(configuration.server, |serving| serving.server);
+            self.servers.insert(project.clone(), server);
             for (name, path) in roots {
                 profiles.push((
                     super::identity::project_profile_key(project, &name),
@@ -192,6 +205,14 @@ impl Registrations {
             .name(name)
             .detail(detail)
             .fail()
+    }
+
+    /// A profile and its project share one server.
+    pub(super) fn server(
+        &self,
+        name: &str,
+    ) -> Option<&rift_protocol::configuration::ServerConfiguration> {
+        self.servers.get(self.roots.get(name)?.scope.project()?)
     }
 
     pub(super) fn primary_root(&self) -> Option<&Path> {
@@ -388,16 +409,6 @@ fn overlapping_profile(primary: &BTreeMap<String, PathBuf>, others: &[&PathBuf])
         });
         overlaps.then(|| name.clone())
     })
-}
-
-/// The profile roots a registered project's own server serves, or that project's
-/// configuration refusal.
-fn project_profile_roots(
-    origin: rift_server::ProjectOrigin<'_>,
-    project_root: &Path,
-) -> Result<BTreeMap<String, PathBuf>, RiftError> {
-    let configuration = rift_server::load_configuration_within(origin, project_root)?;
-    rift_server::profile_roots(project_root, &configuration)
 }
 
 /// Why a CLI registration would leave source the primary project also serves, if it would.

@@ -132,7 +132,14 @@ run `rift server stop` before deleting `.git` because Windows keeps the files th
 
 ### rift server start
 
+Fix any configuration error in the selected worktree or the main worktree before starting
+the server. The error shows the file, line and column. Use `--verbose` for the accepted keys
+or `--json` for separate fields.
+
 <CliCommand path="server start" />
+
+To give a search more time, run `rift config set server.timeouts.search 20s`.
+Reconnect each MCP client after increasing a [timeout](/docs/developer/configuration#timeouts).
 
 ### rift server stop
 

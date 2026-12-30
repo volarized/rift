@@ -30,7 +30,16 @@ pub(crate) const CONFIGURATION_PARENTS_MAX: usize =
 /// variable naming a key is malformed or names no key; or when a value breaks
 /// a documented bound.
 pub fn load_configuration(root: &Path) -> Result<WorkspaceConfiguration, RiftError> {
-    load(None, root)
+    load(None, root, &ConfigurationEnvironment::from_process())
+}
+
+/// Checks the file itself before starting a server. A refused variable is
+/// reported by the running server on the requests it affects.
+///
+/// # Errors
+/// As [`load_configuration`], without environment overrides.
+pub fn validate_configuration_file(root: &Path) -> Result<(), RiftError> {
+    load(None, root, &ConfigurationEnvironment::default()).map(drop)
 }
 
 /// Where a workspace sees one project it loads: the workspace root, and the
@@ -55,7 +64,11 @@ pub fn load_configuration_within(
     origin: ProjectOrigin<'_>,
     root: &Path,
 ) -> Result<WorkspaceConfiguration, RiftError> {
-    load(Some(origin), root)
+    load(
+        Some(origin),
+        root,
+        &ConfigurationEnvironment::from_process(),
+    )
 }
 
 /// Loads the project at `root`; a refusal names its file as `origin` sees it,
@@ -63,6 +76,7 @@ pub fn load_configuration_within(
 fn load(
     origin: Option<ProjectOrigin<'_>>,
     root: &Path,
+    environment: &ConfigurationEnvironment,
 ) -> Result<WorkspaceConfiguration, RiftError> {
     let normalized = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let root = normalized.as_path();
@@ -73,19 +87,28 @@ fn load(
         |origin| configuration_file_name(origin, root, &file),
     );
     let document = read_document(configuration_root, &named)?;
+    let located = |error: RiftError| {
+        if error.slug() != errors::core::configuration_malformed::SLUG {
+            return error;
+        }
+        let error = error.with(ErrorContext::with_flags(
+            "path",
+            file.display().to_string(),
+            false,
+            false,
+        ));
+        if let Some(raw) = &document
+            && let Some(revision) = committed_configuration(configuration_root, raw)
+        {
+            return error.with(ErrorContext::with_flags("revision", revision, false, false));
+        }
+        error
+    };
     if configuration_root == root {
-        return accept_root(
-            root,
-            &named,
-            document.as_deref(),
-            &ConfigurationEnvironment::from_process(),
-        );
+        return accept_root(root, &named, document.as_deref(), environment).map_err(located);
     }
-    let configuration = accept_workspace(
-        &named,
-        document.as_deref(),
-        &ConfigurationEnvironment::from_process(),
-    )?;
+    let configuration =
+        accept_workspace(&named, document.as_deref(), environment).map_err(located)?;
     let selected =
         std::fs::canonicalize(root).map_err(|error| profile_invalid("", &error.to_string()))?;
     let profiles = profile_roots(configuration_root, &configuration)?;
@@ -93,10 +116,18 @@ fn load(
         .into_iter()
         .find(|(_, path)| *path == selected)
         .and_then(|(name, _)| configuration.for_profile(&name))
-        .map_or_else(
-            || accept_workspace(&named, None, &ConfigurationEnvironment::from_process()),
-            Ok,
-        )
+        .map_or_else(|| accept_workspace(&named, None, environment), Ok)
+}
+
+/// A working copy edit must never be attributed to the commit it replaced.
+fn committed_configuration(root: &Path, raw: &str) -> Option<String> {
+    let repository = rift_history::Repository::open(root).ok()?;
+    let head = repository.resolve("HEAD").ok()?;
+    let file = repository
+        .tree_file(&head, WORKSPACE_CONFIGURATION_FILE)
+        .ok()??;
+    let bytes = repository.blob_bytes(&file, raw.len()).ok()?;
+    (bytes == raw.as_bytes()).then(|| head.commit_id())
 }
 
 /// Accepts `document` as the `rift.toml` of the project at `root` with every check
@@ -353,10 +384,16 @@ fn accept_workspace(
         .map(|definition| definition.shipped().language().identity_segment())
         .collect();
     let languages: Vec<&str> = shipped.iter().map(String::as_str).collect();
-    let members = [NamedMembers {
-        table: "languages",
-        names: &languages,
-    }];
+    let members = [
+        NamedMembers::Listed {
+            table: "languages",
+            names: &languages,
+        },
+        NamedMembers::Document {
+            table: "lsp",
+            section: "timeouts",
+        },
+    ];
     let (configuration, variables) = accept_configuration_naming::<WorkspaceConfiguration>(
         file,
         document,
@@ -490,6 +527,141 @@ mod tests {
             Some(raw),
             &ConfigurationEnvironment::default(),
         )
+    }
+
+    #[test]
+    fn a_second_timeout_section_is_an_unknown_key_of_the_declared_process() {
+        let variable = "RIFT_LSP_SHARED_TIMEOUTS_UNKNOWN_TIMEOUTS_START";
+        let result = accept_workspace(
+            WORKSPACE_CONFIGURATION_FILE,
+            Some("[lsp.shared]\ncommand = ['engine']"),
+            &ConfigurationEnvironment::from_variables([(variable, "12s")]),
+        );
+        let error = result.expect_err("the setting belongs to shared");
+        assert_eq!(
+            error.slug(),
+            errors::core::configuration_variable_unknown::SLUG
+        );
+        assert!(error.to_string().contains(variable), "{error}");
+    }
+
+    #[test]
+    fn process_variables_belong_to_projects_that_define_the_process() {
+        let apply = |raw, variable| {
+            accept_workspace(
+                WORKSPACE_CONFIGURATION_FILE,
+                Some(raw),
+                &ConfigurationEnvironment::from_variables([(variable, "12s")]),
+            )
+        };
+        let variable = "RIFT_LSP_SHARED_TIMEOUTS_START";
+        let other = "[lsp.other]\ncommand = ['engine']";
+        assert!(apply(other, variable).is_ok());
+        let owner = "[lsp.shared]\ncommand = ['engine']";
+        assert!(apply(owner, "RIFT_LSP_SHARED_TIMEOUTS_UNKNOWN").is_err());
+        assert!(apply(owner, "RIFT_LSP_SHARED_ENGINE_TIMEOUTS_START").is_ok());
+        assert_eq!(
+            apply(owner, variable).expect("named").lsp["shared"]
+                .timeouts
+                .start
+                .milliseconds(),
+            12_000
+        );
+    }
+
+    #[test]
+    fn timeout_refusals_name_the_whole_process_setting() {
+        for path in ["languages.python.lsp", "lsp.shared"] {
+            for op in ["start", "request"] {
+                let key = format!("{path}.timeouts.{op}");
+                let error = accept(&format!(
+                    "[{path}]\ncommand = ['engine']\ntimeouts.{op} = '1ms'"
+                ))
+                .expect_err("short");
+                assert!(
+                    error
+                        .context()
+                        .any(|(name, value)| name == "field" && value == key),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lsp_timeout_variables_override_named_and_inline_processes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let settings = accept_workspace(
+            WORKSPACE_CONFIGURATION_FILE,
+            Some(
+                r#"
+                [lsp.shared_engine]
+                command = ["engine"]
+                timeouts.start = "10s"
+                [languages.python.lsp]
+                embedded = "ty"
+                timeouts.request = "11s"
+            "#,
+            ),
+            &ConfigurationEnvironment::from_variables([
+                ("RIFT_LSP_SHARED_ENGINE_TIMEOUTS_START", "12s"),
+                ("RIFT_LSP_SHARED_ENGINE_TIMEOUTS_REQUEST", "13s"),
+                ("RIFT_LANGUAGES_PYTHON_LSP_TIMEOUTS_START", "14s"),
+                ("RIFT_LANGUAGES_PYTHON_LSP_TIMEOUTS_REQUEST", "15s"),
+            ]),
+        )?;
+        let document = serde_json::to_value(settings)?;
+        assert_eq!(
+            document["lsp"]["shared_engine"]["timeouts"],
+            serde_json::json!({"start":"12s", "request":"13s"})
+        );
+        assert_eq!(
+            document["languages"]["python"]["lsp"]["timeouts"],
+            serde_json::json!({"start":"14s", "request":"15s"})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn misplaced_timeout_keys_are_unknown() {
+        for (table, key) in [
+            ("server", "readiness_timeout"),
+            ("server", "version_control_timeout"),
+            ("server", "idle_timeout"),
+            ("global", "connect_timeout"),
+            ("global", "request_timeout"),
+            ("dependencies", "command_timeout"),
+            ("execution", "max_timeout"),
+            ("search", "busy_timeout"),
+            ("lsp.ty", "startup_timeout"),
+            ("lsp.ty", "request_timeout"),
+            ("languages.python.lsp", "startup_timeout"),
+            ("languages.python.lsp", "request_timeout"),
+        ] {
+            let engine = if table.contains("lsp") {
+                "embedded = 'ty'\n"
+            } else {
+                ""
+            };
+            let raw = format!("[{table}]\n{engine}{key} = '5s'\n");
+            let error = accept(&raw).expect_err(&raw);
+            assert_eq!(
+                error.slug(),
+                errors::core::configuration_malformed::SLUG,
+                "{raw}"
+            );
+            assert!(
+                error.to_string().contains(&format!("key {table}.{key}")),
+                "{error}"
+            );
+            assert_eq!(
+                std::error::Error::source(&error)
+                    .expect("key refusal")
+                    .to_string(),
+                "not a documented key",
+                "{raw}"
+            );
+        }
     }
 
     #[test]
@@ -638,7 +810,7 @@ mod tests {
         let contents = r#"
 [execution]
 max_code = "16kb"
-max_timeout = "30s"
+timeouts.run = "30s"
 max_output = "8kb"
 max_concurrent = 2
 
@@ -684,7 +856,7 @@ lexical_weight = 0.6
             "the refusal names the table and the line the unknown key stands on: {message}"
         );
         assert!(
-            message.contains("accepted max_code, max_concurrent, max_output, max_timeout"),
+            message.contains("accepted max_code, max_concurrent, max_output, timeouts"),
             "the refusal names the keys that table accepts: {message}"
         );
         assert!(

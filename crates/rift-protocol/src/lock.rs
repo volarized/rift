@@ -242,6 +242,106 @@ pub struct IndexJobFailure {
     pub slug: String,
     /// The registry message with its evidence.
     pub message: String,
+    /// The configuration the server refused when the job got its turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<Box<ConfigurationFailure>>,
+}
+
+/// A configuration refusal as the job saw it. The file may change again
+/// before the client reads the result.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigurationFailure {
+    /// File the server read.
+    pub path: String,
+    /// Commit holding that exact file, when known.
+    pub revision: Option<String>,
+    /// Full path of the refused key.
+    pub key: Option<String>,
+    /// Documented keys beside it.
+    pub accepted: Option<String>,
+    /// Example of an accepted value.
+    pub example: Option<String>,
+    /// How to correct the file.
+    pub remedy: String,
+    /// What the parser found.
+    pub diagnostic: ConfigurationDiagnostic,
+}
+
+/// The parser's refusal and the lines as read.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigurationDiagnostic {
+    /// What went wrong.
+    pub problem: String,
+    /// One-based line of the refused key or value.
+    pub line: usize,
+    /// One-based character column.
+    pub column: usize,
+    /// The line and its immediate neighbors, each with its line number.
+    pub lines: Vec<(usize, String)>,
+}
+
+impl std::fmt::Display for ConfigurationDiagnostic {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.problem)
+    }
+}
+
+impl std::error::Error for ConfigurationDiagnostic {}
+
+impl ConfigurationFailure {
+    /// Keeps the parser's report through a job result or a command failure.
+    #[must_use]
+    pub fn read(error: &rift_error::RiftError) -> Option<Self> {
+        use std::error::Error as _;
+        let source = error.source()?;
+        if error.slug() != rift_error::errors::core::configuration_malformed::SLUG {
+            if error.slug() == rift_error::errors::cli::index_operation_incomplete::SLUG {
+                return None;
+            }
+            return Self::read(source.downcast_ref()?);
+        }
+        let field = |key| {
+            error.fields().iter().find_map(|field| match field.value() {
+                rift_error::ErrorValue::Display(value) if field.key() == key => Some(value.clone()),
+                _ => None,
+            })
+        };
+        Some(Self {
+            path: field("path").or_else(|| field("file"))?,
+            revision: field("revision"),
+            key: field("key"),
+            accepted: field("accepted"),
+            example: field("example"),
+            remedy: error.visible_action(),
+            diagnostic: source.downcast_ref::<ConfigurationDiagnostic>()?.clone(),
+        })
+    }
+
+    /// The same error a direct read of this configuration reported.
+    #[must_use]
+    pub fn into_error(self) -> rift_error::RiftError {
+        let location = format!(
+            "{}:{}:{}",
+            self.path, self.diagnostic.line, self.diagnostic.column
+        );
+        let mut error = rift_error::errors::core::configuration_malformed()
+            .diagnostic(self.diagnostic)
+            .file(self.path)
+            .location(location)
+            .maybe_key(self.key)
+            .maybe_accepted(self.accepted)
+            .maybe_example(self.example)
+            .remedy(self.remedy)
+            .error();
+        if let Some(revision) = self.revision {
+            error = error.with(rift_error::ErrorContext::with_flags(
+                "revision", revision, false, false,
+            ));
+        }
+        error
+    }
 }
 
 /// How far one of the server's index syncs has got: what `POST /api/index/sync` and `GET

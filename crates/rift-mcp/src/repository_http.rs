@@ -215,7 +215,6 @@ async fn serve_repository(
     let watched = WatchedConfiguration {
         root: registry.authority_root.clone(),
         settings: settings.clone(),
-        lanes: registry.lanes.clone(),
         moved: Arc::clone(&registry.configuration_moved),
         repository: Some(WatchedRepository {
             common_directory: registry.common_directory.clone(),
@@ -550,7 +549,10 @@ impl RepositoryWorkspaceRegistry {
     ) -> Result<(Selected, RepositoryRequestActivity), (StatusCode, &'static str)> {
         let workspace_root = self.requested_workspace_root(request)?;
         request.headers_mut().remove(WORKSPACE_ROOT_HEADER);
-        let workspace_root = self.normalize_workspace_root(workspace_root).await?;
+        let deadline = Instant::now() + self.settings.readiness_timeout();
+        let workspace_root = crate::blocking::OPERATION_END
+            .scope(deadline, self.normalize_workspace_root(workspace_root))
+            .await?;
         self.workspace_for(&workspace_root, select).await
     }
 
@@ -715,7 +717,11 @@ impl RepositoryWorkspaceRegistry {
                 operation = "repository.workspace",
                 workspace = named,
                 async {
-                    cell.get_or_try_init(|| self.build_read_workspace(root.clone()))
+                    crate::blocking::OPERATION_END
+                        .scope(
+                            deadline,
+                            cell.get_or_try_init(|| self.build_read_workspace(root.clone())),
+                        )
                         .await
                 }
             )
@@ -771,10 +777,6 @@ impl RepositoryWorkspaceRegistry {
     }
 
     /// Refuses a workspace outside the repository this process serves.
-    ///
-    /// The check is the request's admission: it waits for a read lane permit by `[server]
-    /// worker_queue_timeout`, so a first request is admitted while collection holds every
-    /// collection permit, and refused as a timed-out admission once that wait passes.
     async fn validate_membership(&self, root: PathBuf) -> Result<(), (StatusCode, &'static str)> {
         let common_directory = self
             .lanes
@@ -784,7 +786,7 @@ impl RepositoryWorkspaceRegistry {
             })
             .await
             .map_err(|error| {
-                if error.slug() == errors::server::read_capacity_timeout::SLUG {
+                if error.slug() == errors::server::read_unavailable::SLUG {
                     (
                         StatusCode::SERVICE_UNAVAILABLE,
                         "repository admission timed out",
@@ -812,7 +814,15 @@ impl RepositoryWorkspaceRegistry {
         root: &Path,
         admission: Admission,
     ) -> Result<Arc<OnceCell<RepositoryWorkspace>>, (StatusCode, &'static str)> {
-        self.validate_membership(root.to_path_buf()).await?;
+        let checking = self.validate_membership(root.to_path_buf());
+        match admission {
+            Admission::Read { deadline } => {
+                crate::blocking::OPERATION_END
+                    .scope(deadline, checking)
+                    .await?;
+            }
+            Admission::Background { .. } => checking.await?,
+        }
         self.workspace_cell(root, admission).await
     }
 
@@ -1066,7 +1076,7 @@ impl RepositoryWorkspaceRegistry {
         &self,
         root: PathBuf,
     ) -> Result<RepositoryWorkspace, (StatusCode, &'static str)> {
-        let timeout = self.settings.worker_queue_timeout();
+        let timeout = crate::storage::REFUSAL_CLOSE_BOUND;
         // The election claim runs under a read permit taken before the gate: the gate
         // orders the claim and the storage open of the workspaces built at once, never a
         // permit wait, and the server build after it starts no collection.
@@ -1804,7 +1814,6 @@ pub(crate) struct WatchedConfiguration {
     /// The folder whose `rift.toml` the server reads.
     root: PathBuf,
     settings: ServerSettings,
-    lanes: WorkerLanes,
     /// Fires when the folder's file watcher reports the file.
     moved: Arc<tokio::sync::Notify>,
     /// What a repository server does beyond taking values over; none for the server of a
@@ -1845,7 +1854,6 @@ impl WatchedConfiguration {
         Self {
             root: root.to_path_buf(),
             settings: settings.clone(),
-            lanes: server.worker_lanes(),
             moved,
             repository: None,
         }
@@ -1857,8 +1865,6 @@ impl WatchedConfiguration {
         if !self.settings.take_over(server) {
             return;
         }
-        self.lanes
-            .set_queue_timeout(self.settings.worker_queue_timeout());
         if let Some(repository) = &self.repository
             && self.settings.workspaces() > workspaces
         {
@@ -2551,7 +2557,7 @@ mod tests {
         fixtures: &[(&str, &str)],
     ) -> Result<Vec<std::path::PathBuf>, Box<dyn std::error::Error>> {
         use std::fmt::Write as _;
-        let mut configuration = "[server]\nidle_timeout = \"10s\"\n".to_owned();
+        let mut configuration = "[server]\ntimeouts.idle = \"10s\"\n".to_owned();
         let mut roots = Vec::new();
         for &(directory_name, symbol) in fixtures {
             let root = authority.join(directory_name);
@@ -3412,6 +3418,57 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_queued_sync_reports_the_configuration_it_found_on_its_turn()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use rift_protocol::lock::{IndexJobState, IndexSyncMode, IndexSyncRequest};
+
+        let _log = diagnostic_log()?;
+        let (_directory, _parent, main, linked) = main_and_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        let warm = changes_between(&server, (&linked, &main)).await?;
+        assert_ne!(warm.is_error, Some(true), "{warm:?}");
+        let lock = recorded_lock(&server);
+        let turn = crate::collection_gate::test_hold::hold(&main);
+        let request = IndexSyncRequest {
+            mode: IndexSyncMode::Initial,
+            max_revisions: Some(1),
+        };
+        let mut status = crate::request_index_sync(&lock, &main, request)
+            .await
+            .map_err(|failure| failure.to_string())?;
+        assert_eq!(status.state, IndexJobState::Queued, "{status:?}");
+        let file = main.join("rift.toml");
+        std::fs::write(&file, "[server]\nnum_worker = 2\n")?;
+        drop(turn);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !status.state.ended() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                status = crate::read_index_sync(&lock, &main, status.id)
+                    .await
+                    .map_err(|failure| failure.to_string())?;
+            }
+            Ok::<_, String>(())
+        })
+        .await??;
+        assert_eq!(status.state, IndexJobState::Failed, "{status:?}");
+        let failure = status.failure.ok_or("sync failure")?;
+        let problem = failure.configuration.ok_or("configuration diagnostic")?;
+        assert_eq!(problem.path, file.to_string_lossy());
+        assert_eq!(problem.key.as_deref(), Some("server.num_worker"));
+        assert_eq!((problem.diagnostic.line, problem.diagnostic.column), (2, 1));
+        assert!(
+            problem
+                .accepted
+                .as_deref()
+                .is_some_and(|keys| keys.contains("num_workers"))
+        );
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
     /// Three worktrees are synced at once while the main worktree's build, which takes
     /// several turns, keeps the collection lane: the two linked worktrees, which build as
     /// overlays of it, answer queued, the one asked last first, no request is refused, and
@@ -3820,22 +3877,25 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let (_main_directory, _linked_parent, main, _linked) = main_and_linked_worktree()?;
         let file = main.join("rift.toml");
-        std::fs::write(&file, "[server]\nnum_workers = 3\nidle_timeout = \"20m\"\n")?;
+        std::fs::write(
+            &file,
+            "[server]\nnum_workers = 3\ntimeouts.idle = \"20m\"\n",
+        )?;
         let server = repository_server(&main).await?;
         let quiet = super::CONFIGURATION_WATCH_TICK * 4 + super::CONFIGURATION_SETTLE * 2;
 
         for (case, text) in [
             (
                 "a comment and another order of the keys",
-                "# fewer workers\n[server]\nidle_timeout = \"20m\"\nnum_workers = 3\n",
+                "# fewer workers\n[server]\ntimeouts.idle = \"20m\"\nnum_workers = 3\n",
             ),
             (
                 "an equal duration in another unit",
-                "[server]\nidle_timeout = \"1200s\"\nnum_workers = 3\n",
+                "[server]\ntimeouts.idle = \"1200s\"\nnum_workers = 3\n",
             ),
             (
                 "a value the running server takes over",
-                "[server]\nidle_timeout = \"25m\"\nnum_workers = 3\n",
+                "[server]\ntimeouts.idle = \"25m\"\nnum_workers = 3\n",
             ),
         ] {
             std::fs::write(&file, text)?;
@@ -3875,10 +3935,14 @@ mod tests {
                 .as_ref()
                 .ok_or("a repository server holds its registry")?,
         );
-        let edited = "[server]\nworkspaces = 3\nidle_timeout = \"20m\"\n\
-                      readiness_timeout = \"7s\"\nworker_queue_timeout = \"1250ms\"\n";
+        let edited = "[server]\nworkspaces = 3\ntimeouts.idle = \"20m\"\n\
+                      timeouts.index = \"7s\"\ntimeouts.symbols = \"1250ms\"\n";
         let in_force = || {
             assert_eq!(registry.settings.workspaces(), 3);
+            assert_eq!(
+                registry.settings.current().timeouts.symbols.milliseconds(),
+                1_250
+            );
             assert_eq!(registry.settings.idle_timeout(), Duration::from_mins(20));
             assert_eq!(
                 registry.settings.readiness_timeout(),
@@ -3889,14 +3953,6 @@ mod tests {
         std::fs::write(&file, edited)?;
         settings_reach(&server, |now| now.workspaces == 3).await?;
         in_force();
-        let bound = Duration::from_millis(1_250);
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while Duration::from_millis(registry.lanes.collection.queue_timeout_ms()) != bound {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await?;
-
         let quiet = super::CONFIGURATION_WATCH_TICK * 4 + super::CONFIGURATION_SETTLE * 2;
         std::fs::write(&file, "[server\nworkspaces = 4\n")?;
         assert!(
@@ -3929,9 +3985,9 @@ mod tests {
 
         std::fs::write(
             root.join("rift.toml"),
-            "[server]\nidle_timeout = \"20m\"\nnum_workers = 3\n",
+            "[server]\ntimeouts.idle = \"20m\"\nnum_workers = 3\n",
         )?;
-        settings_reach(&server, |now| now.idle_timeout.milliseconds() == 1_200_000).await?;
+        settings_reach(&server, |now| now.timeouts.idle.milliseconds() == 1_200_000).await?;
         assert_ne!(
             server.server_configuration().num_workers,
             3,
@@ -3952,7 +4008,7 @@ mod tests {
         let (_main_directory, _linked_parent, main, _linked) = main_and_linked_worktree()?;
         let server = repository_server(&main).await?;
 
-        std::fs::write(main.join("rift.toml"), "[server]\nidle_timeout = \"1s\"\n")?;
+        std::fs::write(main.join("rift.toml"), "[server]\ntimeouts.idle = \"1s\"\n")?;
         assert!(
             stops_within(&server, Duration::from_secs(20)).await,
             "the new idle timeout ends the server"
@@ -4175,7 +4231,7 @@ mod tests {
         let (_main_directory, _linked_parent, main, linked) = main_and_linked_worktree()?;
         std::fs::write(
             linked.join("rift.toml"),
-            "[server]\nreadiness_timeout = \"3s\"\n",
+            "[server]\ntimeouts.index = \"3s\"\n",
         )?;
         let server = repository_server(&main).await?;
         repository_symbol(&server, &linked, "cedar").await?;
@@ -4200,9 +4256,9 @@ mod tests {
 
         std::fs::write(
             main.join("rift.toml"),
-            "[server]\nreadiness_timeout = \"7s\"\n",
+            "[server]\ntimeouts.index = \"7s\"\n",
         )?;
-        settings_reach(&server, |now| now.readiness_timeout.milliseconds() == 7_000).await?;
+        settings_reach(&server, |now| now.timeouts.index.milliseconds() == 7_000).await?;
         assert_eq!(
             worktree.server.readiness_timeout().await,
             Duration::from_secs(7)
@@ -4880,7 +4936,15 @@ mod tests {
     /// the server of `main`.
     async fn changes_between(
         server: &HttpServer,
+        roots: (&Path, &Path),
+    ) -> Result<rmcp::model::CallToolResult, Box<dyn std::error::Error>> {
+        comparison(server, roots, "change").await
+    }
+
+    async fn comparison(
+        server: &HttpServer,
         (linked, main): (&Path, &Path),
+        tool: &'static str,
     ) -> Result<rmcp::model::CallToolResult, Box<dyn std::error::Error>> {
         let mut config = StreamableHttpClientTransportConfig::with_uri(format!(
             "http://127.0.0.1:{}/api/mcp",
@@ -4892,13 +4956,44 @@ mod tests {
             HeaderValue::from_str(&main.to_string_lossy())?,
         );
         let service = ().serve(StreamableHttpClientTransport::from_config(config)).await?;
-        let arguments = serde_json::json!({
-            "from": worktree_context(main)?,
-            "to": worktree_context(linked)?,
-        });
+        let arguments = if tool == "change" {
+            serde_json::json!({
+                "from": worktree_context(main)?,
+                "to": worktree_context(linked)?,
+            })
+        } else {
+            serde_json::json!({"change": {"from": {"worktree": main}, "to": {"worktree": linked}}})
+        };
         let arguments = arguments.as_object().cloned().ok_or("an object")?;
-        let request = CallToolRequestParams::new("change").with_arguments(arguments);
+        let request = CallToolRequestParams::new(tool).with_arguments(arguments);
         Ok(service.call_tool(request).await?)
+    }
+
+    #[tokio::test]
+    async fn a_ready_peer_leaves_the_serving_index_its_whole_wait()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _log = diagnostic_log()?;
+        let (_directory, _parent, main, linked) = main_and_linked_worktree()?;
+        let file = main.join("rift.toml");
+        let mut settings = std::fs::read_to_string(&file)?;
+        settings.push_str("\n[server.timeouts]\nindex='5s'\nchange='300ms'\nsearch='300ms'\n");
+        std::fs::write(file, settings)?;
+        let server = repository_server(&main).await?;
+        let warm = changes_between(&server, (&linked, &main)).await?;
+        assert_ne!(warm.is_error, Some(true), "{warm:?}");
+        let registry = server.repository_workspaces.as_ref().ok_or("repository")?;
+        let (asked, _activity) = registry.server_for(&main).await?.ok_or("served")?;
+        asked.delay_capture(Duration::from_millis(450));
+        for tool in ["change", "search_retrieval"] {
+            let answer = comparison(&server, (&linked, &main), tool).await?;
+            assert_ne!(answer.is_error, Some(true), "{tool}: {answer:?}");
+            let content = answer.structured_content.ok_or("comparison")?;
+            assert!(content.to_string().contains("cedar"), "{tool}: {content}");
+        }
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
     }
 
     /// A comparison with a worktree nobody asked about opens it, as a question that names it
@@ -4988,7 +5083,7 @@ mod tests {
         Ok(())
     }
 
-    /// A comparison whose other worktree is not opened within `[server] readiness_timeout` is
+    /// A comparison whose other worktree is not opened within `server.timeouts.index` is
     /// refused with that reason.
     #[tokio::test]
     async fn a_comparison_names_the_worktree_it_waited_for()
@@ -4996,7 +5091,7 @@ mod tests {
         let _log = diagnostic_log()?;
         let (_directory, _linked_parent, main, linked) = main_and_edited_linked_worktree()?;
         let mut configuration = std::fs::read_to_string(main.join("rift.toml"))?;
-        configuration.push_str("\n[server]\nreadiness_timeout = \"2s\"\n");
+        configuration.push_str("\n[server]\ntimeouts.index = \"2s\"\n");
         std::fs::write(main.join("rift.toml"), configuration)?;
         let server = repository_server(&main).await?;
         let _ = repository_symbol(&server, &main, "amber").await?;
@@ -5008,8 +5103,20 @@ mod tests {
         let answer = changes_between(&server, (&linked, &main)).await?;
         drop(turn);
         assert_eq!(answer.is_error, Some(true));
-        let text = format!("{answer:?}");
-        assert!(text.contains("is still being opened after"), "{text}");
+        let text = &answer
+            .content
+            .first()
+            .and_then(|block| block.as_text())
+            .ok_or("the refusal names the worktree")?
+            .text;
+        assert!(
+            text.contains(&format!(
+                "the worktree {} is still being opened after 2000ms",
+                linked.display()
+            )),
+            "{text}"
+        );
+        assert!(text.contains("server.timeouts.index"), "{text}");
         server.stop.cancel();
         let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
         stopped?;
@@ -5166,13 +5273,14 @@ mod tests {
         Ok(())
     }
 
-    /// How long a read waits for the index before it refuses: the configured `[server]
-    /// readiness_timeout` of the fixture.
+    /// How long a read waits for the index before it refuses: the configured
+    /// `server.timeouts.index` of the fixture.
     fn readiness(main: &Path) -> Duration {
         Duration::from_millis(
             crate::validation::ConfigurationState::accept(main)
                 .server_configuration()
-                .readiness_timeout
+                .timeouts
+                .index
                 .milliseconds(),
         )
     }
@@ -6146,7 +6254,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(
             missed.is_empty(),
-            "failed, or a request took as long as readiness_timeout, {readiness:?}: {missed:?}\n{}",
+            "failed, or a request took as long as server.timeouts.index, {readiness:?}: {missed:?}\n{}",
             measured.join("\n")
         );
     }
@@ -6157,7 +6265,7 @@ mod tests {
     /// so while the fifteen are held as reading, the reads of the other three are refused.
     /// A worktree is observed building in the background, and it and main are read meanwhile.
     /// Each request of these seventeen reads is measured by itself against
-    /// `[server] readiness_timeout`: the connect, which opens the worktree, every `search`,
+    /// `server.timeouts.index`: the connect, which opens the worktree, every `search`,
     /// and `symbols`. Every held linked worktree then lays its index over main's one base
     /// generation, the held workspaces share one index pool, and the held worktrees own
     /// together no more than twice what main owns.
@@ -6175,12 +6283,8 @@ mod tests {
             rift_protocol::configuration::SERVER_WORKSPACES_DEFAULT,
             "the default limit is in force"
         );
-        let readiness = Duration::from_millis(
-            server
-                .server_configuration()
-                .readiness_timeout
-                .milliseconds(),
-        );
+        let readiness =
+            Duration::from_millis(server.server_configuration().timeouts.index.milliseconds());
         let _ = repository_symbol(&server, &main, "amber").await?;
         let registry = server
             .repository_workspaces
@@ -6238,18 +6342,14 @@ mod tests {
 
     /// Reads take their own slots (D22): with every build slot of the shared executor held,
     /// as when background indexing occupies them, a read of main and a read of an indexed
-    /// linked worktree each answer within `[server] readiness_timeout`.
+    /// linked worktree each answer within `server.timeouts.index`.
     #[tokio::test]
     async fn reads_answer_while_every_build_slot_is_held() -> Result<(), Box<dyn std::error::Error>>
     {
         let (_directory, _linked_parent, main, linked) = main_and_linked_worktree()?;
         let server = repository_server(&main).await?;
-        let readiness = Duration::from_millis(
-            server
-                .server_configuration()
-                .readiness_timeout
-                .milliseconds(),
-        );
+        let readiness =
+            Duration::from_millis(server.server_configuration().timeouts.index.milliseconds());
         let _ = repository_symbol(&server, &main, "amber").await?;
         let _ = repository_symbol(&server, &linked, "cedar").await?;
         let registry = server
@@ -6931,7 +7031,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let _log = diagnostic_log()?;
         let (_main_directory, linked_parent, main, linked) = main_and_linked_worktree()?;
-        crate::server::hermetic_workspace(&main, "[server]\nidle_timeout = \"3s\"\n")?;
+        crate::server::hermetic_workspace(&main, "[server]\ntimeouts.idle = \"3s\"\n")?;
         let unread_parent = tempfile::tempdir()?;
         let unread = unread_parent.path().join("unread");
         rift_history::fixture::git(
@@ -7554,11 +7654,9 @@ mod tests {
                 .contains("rift_mcp::validation::rebuild_observed")
     }
 
-    /// A first request that waits for a read lane permit past `[server]
-    /// worker_queue_timeout` ends its wait `timeout` and is refused as a timed-out
-    /// admission.
+    /// A first request gives up its place when its admission time ends.
     #[tokio::test(start_paused = true)]
-    async fn an_admission_wait_past_the_worker_queue_timeout_ends_timed_out_and_is_refused()
+    async fn an_admission_wait_past_the_index_deadline_ends_timed_out_and_is_refused()
     -> Result<(), Box<dyn std::error::Error>> {
         let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
         let directory = tempfile::tempdir()?;
@@ -7569,11 +7667,17 @@ mod tests {
             .await?;
         let refusal = rift_tracing::traced!(component = "mcp", operation = "tools/call", async {
             registry
-                .validate_membership(directory.path().to_path_buf())
+                .admitted_cell(
+                    directory.path(),
+                    super::Admission::Read {
+                        deadline: super::Instant::now() + Duration::from_millis(25),
+                    },
+                )
                 .await
         })
         .await
-        .expect_err("the holder keeps every read permit past the queue timeout");
+        .err()
+        .ok_or("the holder keeps every read permit past the admission deadline")?;
         drop(holder);
         drop(recorder);
 

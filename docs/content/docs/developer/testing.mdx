@@ -326,12 +326,14 @@ the action that ran long instead of tearing down whatever the next budget out wa
 | Budget | Seconds | What it bounds |
 | --- | ---: | --- |
 | Every read after a tool's first | 20 | A read that waits at most for the rebuild of the latest writes |
-| `[server] readiness_timeout` | 30 | The server's own waiting inside one read |
+| `server.timeouts.index` | 30 | The configured wait for the index in this test |
 | A tool's first read | 40 | The readiness budget, plus room for that answer to arrive |
 | Convergence after the writes stop | 80 | Resending both tools until the final source lands |
 | The reads and the writes | 610 | The case's actions less what convergence is owed |
 | The case's own actions | 690 | The 720-second case bound less what cleanup costs |
 
+The [tool time](/docs/developer/configuration#timeouts) starts when the index is ready.
+Tests that hold a worker use short configured times or advance the clock.
 A tool's first read waits for the index the workspace is still building. Every read after it waits
 at most for the rebuild of the latest writes, so a rebuild that takes longer than 20 seconds fails
 the case rather than hiding inside the first read's room. After writes stop, the check repeats each

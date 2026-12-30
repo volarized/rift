@@ -4,7 +4,7 @@ edition = "2024"
 
 [server]
 num_workers = 4
-worker_queue_timeout = "5s"
+timeouts.search = "5s"
 
 [server.tls]
 cert = "server.pem"

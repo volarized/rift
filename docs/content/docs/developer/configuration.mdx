@@ -31,17 +31,16 @@ The configuration allows you to describe settings read at different points:
 
 | Tables | When changes apply |
 | --- | --- |
-| `[server]` keys `workspaces`, `worker_queue_timeout`, `idle_timeout`, `readiness_timeout`, `validation_interval`, `version_control_timeout` | At once in the running server |
+| `[server]` keys `workspaces`, `validation_interval` and all of `[server.timeouts]` | At once in the running server |
 | `[server]` keys `num_workers`, `port`, `port_range`; `[logs]`, `[providers.history]` | On server start; `rift config set` restarts a running server |
-| `[search]` keys `pool_slots`, `busy_timeout`, `journal_size_limit`, `pattern_compiled_size`; `[search.lexical]`, `[search.ranking]` | On server start; the index database and search tier keep these settings while running |
+| `[search]` keys `pool_slots`, `search.timeouts.database`, `journal_size_limit`, `pattern_compiled_size`; `[search.lexical]`, `[search.ranking]` | On server start; the index database and search tier keep these settings while running |
 | `[projects]`, and the names and `root` folders in `[profiles]` | When `rift mcp` starts; reconnect each agent's MCP client |
 | `[telemetry]` and user-scope settings | Before each request |
 | Other workspace tables, and the other settings of an existing profile | On later requests after validation; indexing changes rebuild the index |
 
 Only `rift.toml` at the main worktree's root controls the repository server's `[server]` table
 and its restarts, including uncommitted edits. A change to the value of a startup setting there
-restarts the server. After you raise `readiness_timeout` or `worker_queue_timeout`, reconnect each
-agent's MCP client: `rift mcp` waits for an answer as long as these keys allowed when it started.
+restarts the server. After increasing a timeout, reconnect each MCP client.
 
 While the file is invalid, the running server keeps its `[server]` settings and records the cause
 in `rift server logs`. Reads fail with `configuration_invalid` until you fix it.
@@ -78,8 +77,6 @@ RIFT_PROVIDERS_SYNTAX_MAX_FILE=16mb \
 - a variable that starts with a table's prefix, such as `RIFT_PROVIDERS_`, and names none of its
   keys fails the same way, listing the variables that table accepts - a misspelled key can't be
   silently ignored
-- `[lsp.<name>]` entries have no variables, and neither does a `[languages.<name>]` entry for a
-  language Rift doesn't ship
 
 The server reads the variables from the environment of the `rift server start` or `rift mcp`
 that started it. A running server keeps that environment, so a changed variable applies after
@@ -93,6 +90,45 @@ A `[languages.<name>]` entry for a language Rift ships takes variables too, spel
 key of `[languages."typescript:tsx"]`, such as `RIFT_LANGUAGES_TYPESCRIPT_TSX_STDLIB`. A variable
 naming a language Rift doesn't ship fails with `configuration_invalid`, as a misspelled key does.
 
+## Timeouts
+
+Set only the times you want to change in `rift.toml`. To allow a longer search without
+changing how long a request waits for the index, run `rift config set server.timeouts.search 20s`.
+Reconnect each MCP client after increasing a timeout. Each client reads the times when it connects.
+
+The index wait starts when an open workspace receives the request. When the index is ready,
+the tool gets its own time. Waiting for a free worker counts toward the tool's time. A graph
+query uses the time left for `search`, including evaluation. If time runs out, the refusal
+names the tool, the time and the key. Rift stops the work for that request. An index build
+and a comparison of two commits continue so that a later request can use the result.
+
+The examples use a named Rust language server in `[lsp.rust]` and an inline Python server
+in `[languages.python.lsp]`. Set the time on the process the language uses. If a language
+selects a named process, use that name in both the command and the variable. A variable
+for a named process applies only to projects that define it.
+
+| Command with default value | Environment variable | Range | When the time starts |
+| --- | --- | --- | --- |
+| `rift config set server.timeouts.index 10s` | `RIFT_SERVER_TIMEOUTS_INDEX` | 1s to 1h | A request reaches an open workspace and needs the index |
+| `rift config set server.timeouts.git 3s` | `RIFT_SERVER_TIMEOUTS_GIT` | 1ms to 30s | Rift finds the Git index lock |
+| `rift config set server.timeouts.idle 30m` | `RIFT_SERVER_TIMEOUTS_IDLE` | 1s to 1d | The last active request ends |
+| `rift config set server.timeouts.symbols 1500ms` | `RIFT_SERVER_TIMEOUTS_SYMBOLS` | 1ms to 1h | The index is ready for a symbol lookup |
+| `rift config set server.timeouts.sources 1500ms` | `RIFT_SERVER_TIMEOUTS_SOURCES` | 1ms to 1h | The source read can start, immediately for a file on disk |
+| `rift config set server.timeouts.change 1500ms` | `RIFT_SERVER_TIMEOUTS_CHANGE` | 1ms to 1h | The index is ready for a change comparison |
+| `rift config set server.timeouts.edges 10s` | `RIFT_SERVER_TIMEOUTS_EDGES` | 1ms to 1h | The index is ready for an edge lookup |
+| `rift config set server.timeouts.flows 10s` | `RIFT_SERVER_TIMEOUTS_FLOWS` | 1ms to 1h | The index is ready for a flow search |
+| `rift config set server.timeouts.map 10s` | `RIFT_SERVER_TIMEOUTS_MAP` | 1ms to 1h | The index is ready for a map read |
+| `rift config set server.timeouts.search 10s` | `RIFT_SERVER_TIMEOUTS_SEARCH` | 1ms to 1h | The index is ready for a search, including graph queries |
+| `rift config set global.timeouts.connect 3s` | `RIFT_GLOBAL_TIMEOUTS_CONNECT` | 100ms to 30s | A connection to the global index starts |
+| `rift config set global.timeouts.request 15s` | `RIFT_GLOBAL_TIMEOUTS_REQUEST` | 1s to 5m | A global request starts, including retries |
+| `rift config set dependencies.timeouts.command 2m` | `RIFT_DEPENDENCIES_TIMEOUTS_COMMAND` | 1s to 1h | A version probe starts |
+| `rift config set search.timeouts.database 5s` | `RIFT_SEARCH_TIMEOUTS_DATABASE` | 100ms to 30s | A database operation waits for a connection or a lock |
+| `rift config set execution.timeouts.run 30s` | `RIFT_EXECUTION_TIMEOUTS_RUN` | 1ms to 1d | A code execution starts |
+| `rift config set lsp.rust.timeouts.start 30s` | `RIFT_LSP_RUST_TIMEOUTS_START` | 1s to 10m | The named language server starts |
+| `rift config set lsp.rust.timeouts.request 1m` | `RIFT_LSP_RUST_TIMEOUTS_REQUEST` | 1s to 10m | A request goes to the named language server |
+| `rift config set languages.python.lsp.timeouts.start 30s` | `RIFT_LANGUAGES_PYTHON_LSP_TIMEOUTS_START` | 1s to 10m | The inline language server starts |
+| `rift config set languages.python.lsp.timeouts.request 1m` | `RIFT_LANGUAGES_PYTHON_LSP_TIMEOUTS_REQUEST` | 1s to 10m | A request goes to the inline language server |
+
 ## Server
 
 <VersionBadge version="v0.0.8" />
@@ -103,9 +139,18 @@ and index rebuilds:
 ```toml
 [server]
 num_workers = 4
-worker_queue_timeout = "30s"
-idle_timeout = "30m"
-readiness_timeout = "10s"
+
+[server.timeouts]
+index = "10s"
+git = "3s"
+idle = "30m"
+symbols = "1500ms"
+sources = "1500ms"
+change = "1500ms"
+edges = "10s"
+flows = "10s"
+map = "10s"
+search = "10s"
 ```
 
 - `num_workers` caps concurrent blocking operations and sizes the worker pool of each of two
@@ -116,23 +161,6 @@ readiness_timeout = "10s"
   as long as there are at most 1,000 and no two describe the same symbol. With 1, one
   graph query and one short step can run at the same time, builds run one at a time, and an edit
   can wait while the whole index of another worktree is built
-- `worker_queue_timeout` bounds one request's wait for a free worker, 1ms to 1h - when it
-  expires, the request fails with `temporarily_unavailable` and the client can retry without
-  stacking another waiter. The edges of a `symbols` answer, and the files and lines of the
-  symbols that edges reach, are read once the answer has begun: these reads wait for a worker
-  until their turn or until the client stops waiting. Through `rift mcp` a request ends at the
-  latest after `readiness_timeout`, `worker_queue_timeout` and 10 more seconds, and then fails
-  with `temporarily_unavailable`
-- `idle_timeout` stops the server once no request remains active and that span has passed after
-  the last response completed, 1s to 1d. The next `rift mcp` or `rift server start` brings it back
-- `readiness_timeout` bounds one request's waiting, 1s to 1h, and defaults to 10s. A read takes
-  the deadline once, where it enters. While the index is still being prepared, a read of it
-  waits; when the wait ends first, the read fails with `temporarily_unavailable` and reports the
-  indexing progress that `rift index info` shows. Workspace index validation and language-engine
-  reference waits, lexical commits, trigram batches and selected history fills spend
-  what is left of that one budget. Once the files are indexed, a `symbols` answer reads their
-  edges to the end, also after the deadline; only the global index stops there. `symbols` does not
-  ask a language engine; `edges`, `flows` and graph queries in `search` do.
 - `port` pins the exact loopback port, 1024 or above. When `port` is omitted, the server picks
   the first free port from `port_range`, which defaults to `{ min = 12000, max = 13000 }`.
   The two keys exclude each other.
@@ -144,15 +172,14 @@ A change to `num_workers`, `port` or `port_range` applies through the restart de
 <VersionBadge version="v0.0.47" />
 
 Initial source preparation runs in the background. Every read of the index waits for it within
-`readiness_timeout`, then answers from the complete index or fails with the indexing progress.
+`server.timeouts.index`, then answers from the complete index or fails with the indexing progress.
 [`sources`](/docs/mcp#tool-sources) reads project files from disk and doesn't wait.
 
-Three additional keys bound background validation and repository serving:
+Two additional keys bound background validation and repository serving:
 
 ```toml
 [server]
 validation_interval = "30s"
-version_control_timeout = "3s"
 workspaces = 16
 ```
 
@@ -160,7 +187,7 @@ workspaces = 16
   Requests and filesystem events do not reset the deadline. A due check runs beside the
   indexing of edits, and an edited file never waits for it. An unchanged check without a recorded
   failure queues no rebuild.
-- `version_control_timeout` bounds the wait for the worktree's Git `index.lock`, 1ms to 30s.
+- `server.timeouts.git` bounds the wait for the worktree's Git `index.lock`, 1ms to 30s.
   An edited file is indexed without that wait. A question asked while Git writes several files of the
   worktree is answered once the lock is gone, or once Git wrote no file for that time. A single file
   saved beside the lock delays an answer by at most 1s. The first index of a worktree waits past the bound
@@ -173,7 +200,7 @@ workspaces = 16
   linked worktrees in the background, one at a time. When every place is
   taken, a newer or requested worktree takes the place of the oldest linked one with no read in
   progress. A raised limit applies at once; a lowered one applies when the next worktree needs a
-  place. A request is refused only while every other place has a read in progress. Concurrent admission waits within `worker_queue_timeout` for an available worker.
+  place. A request is refused only while every other place has a read in progress.
 
 The server holds main's base index once per repository, and one database pool serves main and
 its worktrees. For worktrees with 10 to 50 changed files, the measured case used 20 changed Rust
@@ -197,7 +224,7 @@ index stays on disk for later reads. A worktree with a read in progress stays in
 
 An explicit read or sync takes priority over background indexing. Syncs wait for collection
 workers in a queue. Reads use separate workers and wait for their selected index only within
-`readiness_timeout`. A linked worktree no request reads for `idle_timeout` is released; the main
+`server.timeouts.index`. A linked worktree no request reads for `server.timeouts.idle` is released; the main
 worktree stays.
 
 [`rift index info --worktrees`](/docs/cli#rift-index-info), `rift://map` and
@@ -384,7 +411,9 @@ shown at their defaults:
 [dependencies]
 resolution = "auto"
 packages = []
-command_timeout = "2m"
+
+[dependencies.timeouts]
+command = "2m"
 ```
 
 - `resolution` selects whether a standard library version probe runs: `auto` runs
@@ -394,7 +423,7 @@ command_timeout = "2m"
 - `packages` names packages beside the ones the workspace's manifests and lockfiles state, at
   most 20000 of them. Each entry carries `manager`, `name`, and exactly one of `version` and
   `requirement`. An entry naming both, or neither, is refused
-- `command_timeout` bounds one version probe, 1s to 1h. A probe past it is killed and the entry
+- `dependencies.timeouts.command` bounds one version probe, 1s to 1h. A probe past it is killed and the entry
   goes out with its static reading
 
 A configured entry looks like this:
@@ -568,8 +597,8 @@ method, and response status. [Privacy](/docs/privacy) explains the collection an
 enabled = true
 endpoint = "https://api.volar.sh/rift/rest"
 token_env = "RIFT_API_TOKEN"
-connect_timeout = "3s"
-request_timeout = "15s"
+timeouts.connect = "3s"
+timeouts.request = "15s"
 attempts = 3
 max_in_flight = 4
 max_request = "4mb"
@@ -591,8 +620,8 @@ failure_ttl = "30s"
   user information, query, fragment, or trailing slash
 - `token_env` defaults to `RIFT_API_TOKEN` and names the environment variable holding the optional
   bearer token. An unset variable uses anonymous access
-- `connect_timeout` defaults to `"3s"` and accepts `100ms` to `30s`
-- `request_timeout` defaults to `"15s"` and accepts `1s` to `5m`. It covers connection, response,
+- `timeouts.connect` defaults to `"3s"` and accepts `100ms` to `30s`
+- `timeouts.request` defaults to `"15s"` and accepts `1s` to `5m`. It covers connection, response,
   retry delays, and every attempt
 - `attempts` defaults to `3` and accepts `1` to `5`
 - `max_in_flight` defaults to `4` and accepts `1` to `32`
@@ -667,8 +696,8 @@ lsp = "rust"
 [lsp.rust]
 command = ["rustup", "run", "1.98", "rust-analyzer"]
 environment = {}
-startup_timeout = "30s"
-request_timeout = "1m"
+timeouts.start = "30s"
+timeouts.request = "1m"
 settle_delay = "500ms"
 output_limit = "4kb"
 
@@ -749,7 +778,7 @@ keep the address the project uses, `edges` warns with `global_answer_pending`, a
 writes a line to the server log. The global index changes neither the rows nor their order, so
 no row moves between two pages.
 
-`edges` waits longer, up to `readiness_timeout`, for an edge that only a language engine found
+`edges` waits longer, up to `server.timeouts.edges`, for an edge that only a language engine found
 when the installed files of the package do not name its target. Without the global index that
 edge would be missing.
 
@@ -1054,16 +1083,16 @@ refused. A bare name resolves through the server's `PATH`, with `environment` ap
 `initialization_options` is absent by default and must be a JSON object when present.
 `environment` defaults empty and holds at most 64 entries.
 
-`startup_timeout` defaults to `"30s"` and takes `"1s"` to `"10m"`. `request_timeout` defaults
+`timeouts.start` defaults to `"30s"` and takes `"1s"` to `"10m"`. `timeouts.request` defaults
 to `"1m"` and takes `"1s"` to `"10m"`. `settle_delay` defaults to `"500ms"` and takes `"10ms"` to
 `"1m"`. `output_limit` defaults to `"4kb"` and takes `"1kb"` to
 `"8mb"`. Rift still reports the full size, so you can tell a truncated log from a short one.
 
-`request_timeout` measures engine silence, not the age of one request. When a request is still
-unanswered after `request_timeout`, Rift ends the process only if the engine sent nothing for
+`timeouts.request` measures engine silence, not the age of one request. When a request is still
+unanswered after `timeouts.request`, Rift ends the process only if the engine sent nothing for
 that long and holds no work it announced over `$/progress`. An engine still working keeps
 running: Rift sends `$/cancelRequest` for the request and retries it on the same process. The
-read's own deadline, `[server] readiness_timeout`, bounds every wait. A request still waiting
+tool's remaining time bounds each wait. A request still waiting
 there is cancelled the same way, and the server logs `engine_analysis_unavailable`.
 
 `retry` bounds repeated requests while an answer stays unsettled. `attempts` includes the first
@@ -1265,7 +1294,7 @@ or established context retain ordinary syntax.
 
 Provider configuration does not set merge order or freshness. After a file change, the server
 publishes the providers' facts together with the index of the changed files. A read waits for that
-index within [`readiness_timeout`](#server).
+index within [`server.timeouts.index`](#server).
 
 ## Search
 
@@ -1274,7 +1303,7 @@ index within [`readiness_timeout`](#server).
 [`search`](/docs/mcp#tool-search) evaluates SPARQL. Its `SERVICE :search` reads the lexical
 index for ranked queries. `[search.text]` selects the
 plain-text files that join it through `include` and bounds their chunks. The lexical index
-lives in the index database at `.rift/index`. `pool_slots`, `busy_timeout`, and
+lives in the index database at `.rift/index`. `pool_slots`, `search.timeouts.database`, and
 `journal_size_limit` bound its connections, waits, and write-ahead log.
 
 `[search.query] local_symbol_inventory` defaults to `true`. Set it to `false` when the server
@@ -1329,7 +1358,7 @@ max_chunk = "1mb"
 
 [search]
 pool_slots = 4
-busy_timeout = "5s"
+timeouts.database = "5s"
 journal_size_limit = "64mb"
 ```
 
@@ -1339,7 +1368,7 @@ journal_size_limit = "64mb"
 - `max_chunk` bounds how large a selected text file may grow before it's split into several
   indexed chunks, 1kb to 16mb
 - `pool_slots` bounds SQLite connections the index database may hold open at once, 1 to 16
-- `busy_timeout` bounds how long a read or write waits for one of those connections to come
+- `search.timeouts.database` bounds how long a read or write waits for one of those connections to come
   free, and how long a connection waits for a database lock held by another process before
   failing with `SQLITE_BUSY`, 100ms to 30s
 - `journal_size_limit` <VersionBadge version="v0.0.62" inline /> bounds the size the write-ahead log of the index database is cut back to at the commit that restarts it after a
@@ -1404,7 +1433,7 @@ matcher exceeds this guard is refused. Every matching file and range reaches the
 range matches of a pattern. A pattern with more fails with `invalid_request`: narrow it, or
 select fewer files with `paths`.
 
-A pattern read waits for pending trigram batches within `[server] readiness_timeout`.
+A pattern read waits for pending trigram batches within `server.timeouts.index`.
 If the deadline expires first, the read fails with indexing progress. While the search rows of
 the whole tree are being written, it reads the file text in memory instead and doesn't wait.
 

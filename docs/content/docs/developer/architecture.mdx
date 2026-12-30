@@ -133,12 +133,12 @@ server keeps its [`[server]`](/docs/developer/configuration#server) values.
 A failed rebuild leaves the last snapshot intact. A current-tree read in a Git workspace
 reports the failure until a matching snapshot is available. In an unversioned workspace the
 read waits for a rebuild that succeeds, and fails with `temporarily_unavailable` when
-[`readiness_timeout`](/docs/developer/configuration#server) ends first. The next filesystem event or
+[`server.timeouts.index`](/docs/developer/configuration#timeouts) ends first. The next filesystem event or
 background validation retries the rebuild. The server clears the failure after a successful
 rebuild or when the tree returns to the publication's exact bytes.
 
 The server stops itself once no request remains active and the
-[`idle_timeout`](/docs/developer/configuration#server) span passes after the last response completes.
+[`server.timeouts.idle`](/docs/developer/configuration#server) span passes after the last response completes.
 `rift server stop` ends it sooner. The server removes its lock file on the way out, and the next
 `rift mcp` starts a fresh one. The databases under `.rift` survive the exit.
 
@@ -283,7 +283,7 @@ source names.
 
 `rustc --version` and `node --version` run under
 [`[dependencies]`](/docs/developer/configuration#dependencies) `resolution = "auto"` alone, each
-bounded by `command_timeout`, and neither installs a toolchain a pin names but the machine lacks.
+bounded by `dependencies.timeouts.command`, and neither installs a toolchain a pin names but the machine lacks.
 A probe that answers nothing leaves the static reading. The server logs `package_context_degraded`
 with the entry. When `rust-toolchain.toml` pins `1.80.0` and the machine lacks that
 toolchain, the entry goes out as `stdlib/rust@1.80.0`, and the record carries
@@ -525,12 +525,16 @@ declarations and syntax elements from the files the workspace's source policy in
 
 The server starts with an empty publication, then publishes discovered paths and the complete
 index. A read of the index waits until it is complete, within
-`[server] readiness_timeout`; when the wait ends first, it fails with `temporarily_unavailable`
+`server.timeouts.index`; when the wait ends first, it fails with `temporarily_unavailable`
 and the indexing progress, through the same gate for every such read. `sources` reads project
 files from disk and doesn't wait. A `search` that ranks text or
 matches a pattern also waits for the search rows of that index. While the rows of the whole tree are
 being written, a pattern matches the file text in memory instead. The other reads answer from the
 index in memory, while its search rows are still being written.
+
+Once the index is ready, the tool gets its full [time](/docs/developer/configuration#timeouts).
+Worker waits and graph evaluation count toward that time. A timeout stops the request.
+An index build or a comparison of two commits can finish for a later request.
 
 The complete index holds the static edges of every file. A later publication resolves the files an
 edit changed and the files whose edges it moves. The index of a linked worktree lies over the main
@@ -547,7 +551,7 @@ watcher, the rebuild lane, and the swap that keep this true.
 
 A current-tree read answers from a current snapshot or fails. In a Git workspace it reports the
 error of a failed rebuild at once. Otherwise it fails with `temporarily_unavailable` when
-`[server] readiness_timeout` ends before the server publishes a current snapshot.
+`server.timeouts.index` ends before the server publishes a current snapshot.
 
 <VersionBadge
   version="v0.0.9"

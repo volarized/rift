@@ -570,6 +570,14 @@ impl RiftMcp {
                 held: None,
             };
             admission.held = Some(admission.admit().await?);
+            // The file may have changed while this sync waited behind another worktree.
+            let root = self.root.clone();
+            self.lanes
+                .read
+                .run("sync configuration", move || {
+                    rift_server::load_configuration(&root).map(drop)
+                })
+                .await?;
             let files = start_writing(&published, &writing);
             progress(IndexCounts::capture(&published.reads).prepared());
             let index = self.search_index_handle();

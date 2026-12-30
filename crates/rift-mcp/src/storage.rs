@@ -13,6 +13,9 @@ use rift_index::{DatabaseName, DatabasePool, WorkspaceContentCache, WorkspaceDat
 use rift_tracing::{LogReader, LogStore};
 use tokio::io::AsyncWriteExt as _;
 
+/// Time to close storage after the server refused a workspace.
+pub(crate) const REFUSAL_CLOSE_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub(crate) mod linked_logs;
 pub(crate) mod owner;
 pub use owner::workspace_state_directory;
@@ -266,12 +269,7 @@ impl WorkspaceStorage {
             Ok(database) => database,
             Err(error) => {
                 // The metrics writer holds the owner: the refusal answers once it closed,
-                // bounded by the workspace's `[server] worker_queue_timeout`.
-                let timeout = crate::validation::ConfigurationState::accept(root)
-                    .server_configuration()
-                    .worker_queue_timeout;
-                let deadline = tokio::time::Instant::now()
-                    + std::time::Duration::from_millis(timeout.milliseconds());
+                let deadline = tokio::time::Instant::now() + REFUSAL_CLOSE_BOUND;
                 if let Err(close) = crate::http::close_logs(Some(&*logs), deadline).await {
                     rift_tracing::warn!(
                         component = "storage",
@@ -379,7 +377,7 @@ pub(crate) fn configured_pool(root: &Path) -> DatabasePool {
     let search = crate::validation::ConfigurationState::accept(root).search_configuration();
     DatabasePool::new(
         u32::try_from(search.pool_slots).unwrap_or(u32::MAX),
-        u32::try_from(search.busy_timeout.milliseconds()).unwrap_or(u32::MAX),
+        u32::try_from(search.timeouts.database.milliseconds()).unwrap_or(u32::MAX),
     )
     .memory_mapped(search.lexical.mmap_size.bytes())
     .journal_size_limited(search.journal_size_limit.bytes())

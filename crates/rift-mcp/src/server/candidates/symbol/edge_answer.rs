@@ -67,12 +67,9 @@ pub(super) fn late_answer(
     deadline: crate::server::RequestDeadline,
 ) -> super::super::ToolFailure {
     match late {
-        Late::Queued => super::super::read_failure(
-            rift_error::errors::server::read_capacity_timeout()
-                .operation("edges")
-                .timeout_ms(u64::try_from(deadline.budget().as_millis()).unwrap_or(u64::MAX))
-                .error(),
-        ),
+        Late::Queued => {
+            crate::server::deadline_failure("edges", "waiting for a free worker", deadline)
+        }
         Late::Working => crate::server::deadline_failure("edges", "reading the edges", deadline),
     }
 }
@@ -940,7 +937,7 @@ mod tests {
         let limit = std::time::Duration::from_secs(10);
         let refused = tokio::time::timeout(limit, page(1)).await?.err();
         let refused = format!("{:?}", refused.ok_or("a refusal at the deadline")?);
-        let expected = "edges was still waiting for a free worker after 1000 ms";
+        let expected = "cannot complete edges now: detail waiting for a free worker did not finish within 1000ms";
         assert!(refused.contains(expected), "{refused}");
         Ok(())
     }

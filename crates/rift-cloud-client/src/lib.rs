@@ -280,8 +280,8 @@ impl TryFrom<&rift_protocol::configuration::GlobalConfiguration> for Config {
             enabled: value.enabled,
             endpoint: value.endpoint.clone(),
             token_env: value.token_env.clone(),
-            connect_timeout: Duration::from_millis(value.connect_timeout.milliseconds()),
-            request_timeout: Duration::from_millis(value.request_timeout.milliseconds()),
+            connect_timeout: Duration::from_millis(value.timeouts.connect.milliseconds()),
+            request_timeout: Duration::from_millis(value.timeouts.request.milliseconds()),
             attempts,
             max_in_flight,
             max_request: usize::try_from(value.max_request.bytes()).map_err(|source| {
@@ -2018,13 +2018,13 @@ fn validate_config(config: &Config) -> Result<(), RiftError> {
     }
     if !(Duration::from_millis(100)..=Duration::from_secs(30)).contains(&config.connect_timeout) {
         return Err(failure::configuration_invalid(
-            "connect_timeout",
+            "timeouts.connect",
             "outside configured bounds",
         ));
     }
     if !(Duration::from_secs(1)..=Duration::from_mins(5)).contains(&config.request_timeout) {
         return Err(failure::configuration_invalid(
-            "request_timeout",
+            "timeouts.request",
             "outside configured bounds",
         ));
     }

@@ -419,19 +419,19 @@ fn a_stop_records_the_operations_still_in_flight() -> TestResult {
     Ok(())
 }
 
-/// `[search] busy_timeout` of the case that holds the index database's write lock: past
+/// `search.timeouts.database` of the case that holds the index database's write lock: past
 /// [`RECORDED_WAIT_MAX`], so a log read that waited on that lock would outlast its bound.
 const HELD_INDEX_BUSY_TIMEOUT: &str = "30s";
 
 /// An index write lock leaves CLI log reads available under their existing bound.
 ///
-/// The fixture keeps `[search] busy_timeout` longer than the log-read bound.
+/// The fixture keeps `search.timeouts.database` longer than the log-read bound.
 #[tokio::test]
 async fn a_held_index_write_lock_delays_no_log_read() -> TestResult {
     let directory = harness::laid_out_workspace(
         &[("lib.rs", harness::LIBRARY)],
         &format!(
-            "{}[search]\nbusy_timeout = \"{HELD_INDEX_BUSY_TIMEOUT}\"\n",
+            "{}[search]\ntimeouts.database = \"{HELD_INDEX_BUSY_TIMEOUT}\"\n",
             harness::assigned_port_key()?
         ),
     )?;

@@ -30,7 +30,7 @@ pub const SERVER_START_PROPERTIES: &[&[&str]] = &[
     &["server", "port_range"],
     &["logs"],
     &["search", "pool_slots"],
-    &["search", "busy_timeout"],
+    &["search", "timeouts", "database"],
     &["search", "journal_size_limit"],
     &["search", "lexical"],
     &["search", "ranking"],
@@ -534,6 +534,23 @@ mod tests {
             let keys: Vec<String> = property.split('.').map(str::to_owned).collect();
             assert_eq!(set_per_worktree(&keys), own, "{property}");
         }
+    }
+
+    #[test]
+    fn database_timeout_applies_at_server_start() {
+        let (_main, main_root) = repository_fixture();
+        let settings = |database: &str, index: &str| {
+            let document = format!(
+                "[search.timeouts]\ndatabase = '{database}'\n[server.timeouts]\nindex = '{index}'\n"
+            );
+            fs::write(main_root.join("rift.toml"), document).expect("main worktree settings");
+            crate::validation::ConfigurationState::accept(&main_root)
+                .server_start_settings()
+                .expect("main settings")
+        };
+        let started = settings("1s", "10s");
+        assert_eq!(started, settings("1s", "20s"));
+        assert_ne!(started, settings("2s", "10s"));
     }
 
     /// A hold records the values of the document it is given, the main worktree's next

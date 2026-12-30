@@ -365,12 +365,29 @@ fn selector_violation(
     }
 }
 
+/// Timeouts for dependency resolution.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(transform = crate::schema::declare_dependencies_ranges)]
+pub struct DependenciesTimeouts {
+    /// Wall-clock bound one standard library version probe may take before it is
+    /// killed, 1s to 1h.
+    pub command: Duration,
+}
+
+impl Default for DependenciesTimeouts {
+    fn default() -> Self {
+        Self {
+            command: Duration::from_millis(DEPENDENCIES_COMMAND_TIMEOUT_MS_DEFAULT),
+        }
+    }
+}
+
 /// The `[dependencies]` table. It states whether the dependency context runs the
 /// standard library version probes, how long one probe may take, and which packages the
 /// operator names beside the ones the workspace's manifests and lockfiles state.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
-#[schemars(transform = crate::schema::declare_dependencies_ranges)]
 pub struct DependenciesConfiguration {
     /// File, directory, manifest, package, and version probe collection bounds.
     pub collection: DependenciesCollectionConfiguration,
@@ -383,10 +400,8 @@ pub struct DependenciesConfiguration {
     /// Each entry names exactly one of `version` and `requirement`.
     #[schemars(length(max = 20_000))]
     pub packages: Vec<ConfiguredPackage>,
-    /// Wall-clock bound one standard library version probe may take before it is
-    /// killed, 1s to 1h.
-    #[serde(default = "default_dependencies_command_timeout")]
-    pub command_timeout: Duration,
+    /// Timeouts for dependency resolution.
+    pub timeouts: DependenciesTimeouts,
 }
 
 impl Default for DependenciesConfiguration {
@@ -395,7 +410,7 @@ impl Default for DependenciesConfiguration {
             resolution: default_dependencies_resolution(),
             collection: DependenciesCollectionConfiguration::default(),
             packages: Vec::new(),
-            command_timeout: default_dependencies_command_timeout(),
+            timeouts: DependenciesTimeouts::default(),
         }
     }
 }
@@ -412,8 +427,8 @@ impl DependenciesConfiguration {
                 DEPENDENCIES_PACKAGES_MAX as u64,
             ),
             (
-                "dependencies.command_timeout",
-                self.command_timeout.milliseconds(),
+                "dependencies.timeouts.command",
+                self.timeouts.command.milliseconds(),
                 DEPENDENCIES_COMMAND_TIMEOUT_MS_MIN,
                 DEPENDENCIES_COMMAND_TIMEOUT_MS_MAX,
             ),
@@ -425,10 +440,6 @@ impl DependenciesConfiguration {
 
 fn default_dependencies_resolution() -> DependencyResolution {
     DEPENDENCIES_RESOLUTION_DEFAULT
-}
-
-fn default_dependencies_command_timeout() -> Duration {
-    Duration::from_millis(DEPENDENCIES_COMMAND_TIMEOUT_MS_DEFAULT)
 }
 
 /// The first configured package stating no single version selector, entries in list
@@ -498,7 +509,7 @@ mod tests {
         assert_eq!(table.resolution, DependencyResolution::Auto);
         assert!(table.packages.is_empty());
         assert_eq!(
-            table.command_timeout,
+            table.timeouts.command,
             Duration::from_millis(DEPENDENCIES_COMMAND_TIMEOUT_MS_DEFAULT)
         );
         let parsed: DependenciesConfiguration =
@@ -531,8 +542,8 @@ mod tests {
     #[test]
     fn test_dependencies_numeric_bounds_are_enforced_naming_the_field() {
         let cases: [(&str, Setter, [u64; 2]); 1] = [(
-            "dependencies.command_timeout",
-            |table, value| table.command_timeout = Duration::from_millis(value),
+            "dependencies.timeouts.command",
+            |table, value| table.timeouts.command = Duration::from_millis(value),
             [
                 DEPENDENCIES_COMMAND_TIMEOUT_MS_MIN - 1,
                 DEPENDENCIES_COMMAND_TIMEOUT_MS_MAX + 1,
@@ -560,7 +571,7 @@ mod tests {
     fn test_dependencies_bounds_accept_their_edges() {
         let mut configuration = WorkspaceConfiguration::default();
         let table = &mut configuration.dependencies;
-        table.command_timeout = Duration::from_millis(DEPENDENCIES_COMMAND_TIMEOUT_MS_MIN);
+        table.timeouts.command = Duration::from_millis(DEPENDENCIES_COMMAND_TIMEOUT_MS_MIN);
         table.packages =
             vec![configured("cargo", "serde", Some("1.0.228"), None); DEPENDENCIES_PACKAGES_MAX];
         assert_eq!(configuration.validate(), Ok(()));
@@ -665,7 +676,7 @@ mod tests {
                 { "manager": "cargo", "name": "serde", "version": "1.0.228" },
                 { "manager": "npm", "name": "typescript", "requirement": "^5.9.0" },
             ],
-            "command_timeout": "5m",
+            "timeouts": {"command": "5m"},
         }))
         .expect("every documented key parses");
         assert_eq!(table.resolution, DependencyResolution::Static);
@@ -676,7 +687,7 @@ mod tests {
                 configured("npm", "typescript", None, Some("^5.9.0")),
             ]
         );
-        assert_eq!(table.command_timeout, Duration::from_millis(300_000));
+        assert_eq!(table.timeouts.command, Duration::from_millis(300_000));
         assert_eq!(table.violation(), None);
         let refused =
             serde_json::from_value::<DependenciesConfiguration>(json!({ "unknown": true }));
@@ -702,14 +713,14 @@ mod tests {
             ),
             (
                 "command timeout default",
-                &table["command_timeout"]["default"],
+                &schema["$defs"]["DependenciesTimeouts"]["properties"]["command"]["default"],
                 json!(Duration::from_millis(
                     DEPENDENCIES_COMMAND_TIMEOUT_MS_DEFAULT
                 )),
             ),
             (
                 "command timeout range",
-                &table["command_timeout"]["rift:range"],
+                &schema["$defs"]["DependenciesTimeouts"]["properties"]["command"]["rift:range"],
                 json!({
                     "min": Duration::from_millis(DEPENDENCIES_COMMAND_TIMEOUT_MS_MIN),
                     "max": Duration::from_millis(DEPENDENCIES_COMMAND_TIMEOUT_MS_MAX),

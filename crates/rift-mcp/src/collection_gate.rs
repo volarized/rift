@@ -1370,7 +1370,7 @@ mod tests {
     /// read is admitted the waiting build takes its turn.
     #[tokio::test]
     async fn a_waiting_read_withholds_the_next_turn() -> TestResult {
-        let lanes = WorkerLanes::isolated(1, 60_000);
+        let lanes = WorkerLanes::isolated(1);
         let gate = lanes.gate.clone();
         let held = Arc::clone(&lanes.read.operations).acquire_owned().await?;
         let read = tokio::spawn({
@@ -1436,7 +1436,7 @@ mod tests {
     /// asked for them.
     #[tokio::test]
     async fn waiting_reads_withhold_whole_builds_and_no_edit() -> TestResult {
-        let lanes = WorkerLanes::isolated(4, 60_000);
+        let lanes = WorkerLanes::isolated(4);
         let gate = lanes.gate.clone();
         let cancellation = CancellationToken::new();
         let (held, reads) = queued_reads(&lanes, 3).await?;
@@ -1471,7 +1471,7 @@ mod tests {
     /// an edit runs beside it.
     #[tokio::test]
     async fn waiting_reads_withhold_no_build_a_request_waits_on() -> TestResult {
-        let lanes = WorkerLanes::isolated(4, 60_000);
+        let lanes = WorkerLanes::isolated(4);
         let gate = lanes.gate.clone();
         let cancellation = CancellationToken::new();
         let (held, reads) = queued_reads(&lanes, 3).await?;
@@ -1514,7 +1514,7 @@ mod tests {
     /// for: it runs beside it while reads queue.
     #[tokio::test]
     async fn an_asked_rebuild_runs_beside_an_unasked_batch_while_reads_wait() -> TestResult {
-        let lanes = WorkerLanes::isolated(4, 60_000);
+        let lanes = WorkerLanes::isolated(4);
         let gate = lanes.gate.clone();
         let cancellation = CancellationToken::new();
         let whole = gate.build(Path::new("/work/agent-a"), CollectionPriority::Background);
@@ -1536,7 +1536,7 @@ mod tests {
     /// at a time.
     #[tokio::test]
     async fn nonstop_edits_hold_up_no_read() -> TestResult {
-        let lanes = WorkerLanes::isolated(2, 60_000);
+        let lanes = WorkerLanes::isolated(2);
         let gate = lanes.gate.clone();
         let cancellation = CancellationToken::new();
         let edit =
@@ -1718,7 +1718,7 @@ mod tests {
     /// waits, and one that may build a whole index otherwise.
     #[tokio::test]
     async fn a_comparison_goes_as_an_edit_beside_waiting_reads() -> TestResult {
-        let lanes = WorkerLanes::isolated(2, 60_000);
+        let lanes = WorkerLanes::isolated(2);
         let gate = lanes.gate.clone();
         let cancellation = CancellationToken::new();
         let comparison = || {

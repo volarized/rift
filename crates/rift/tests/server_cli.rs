@@ -147,7 +147,7 @@ fn workspace_with_tables(tables: &str, keys: &str) -> TestResult<tempfile::TempD
     fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
     fs::write(
         directory.path().join("rift.toml"),
-        format!("{tables}[server]\nidle_timeout = \"60s\"\n{keys}"),
+        format!("{tables}[server]\ntimeouts.idle = \"60s\"\n{keys}"),
     )?;
     Ok(directory)
 }
@@ -1012,7 +1012,7 @@ const STOP_WAIT_MAX: Duration = Duration::from_secs(10);
 
 /// The `[server]` table of a fixture whose server binds `port`.
 fn server_table(port: u16) -> String {
-    format!("{PROBES_DISABLED}[server]\nidle_timeout = \"60s\"\nport = {port}\n")
+    format!("{PROBES_DISABLED}[server]\ntimeouts.idle = \"60s\"\nport = {port}\n")
 }
 
 /// Makes the workspace at `root` a repository whose first index build outlasts the stops
@@ -1508,6 +1508,48 @@ fn repository_with_linked_worktree() -> TestResult<(tempfile::TempDir, tempfile:
         "pub fn beacon() {}\npub fn lantern() {}\npub fn mirror() {}\n",
     )?;
     Ok((directory, parent, linked))
+}
+
+#[test]
+fn server_start_checks_both_worktrees_before_reporting_a_listener() -> TestResult {
+    let (main, _parent, linked) = repository_with_linked_worktree()?;
+    let root = main.path();
+    let _cleanup = StopOnDrop::new(root);
+    let refuse = |folder: &Path, foreground: bool| -> TestResult {
+        let path = folder.join("rift.toml");
+        let saved = fs::read(&path).ok();
+        fs::write(&path, "[server]\nnum_worker = 2\n")?;
+        let mut arguments = vec!["server", "start", "--json"];
+        if foreground {
+            arguments.push("--foreground");
+        }
+        let answer = rift(&linked, &arguments)?;
+        match saved {
+            Some(original) => fs::write(&path, original)?,
+            None => fs::remove_file(&path)?,
+        }
+        assert!(!answer.status.success(), "{answer:?}");
+        let failure: serde_json::Value = serde_json::from_slice(&answer.stderr)?;
+        assert_eq!(
+            failure["error"]["path"],
+            folder
+                .canonicalize()?
+                .join("rift.toml")
+                .to_string_lossy()
+                .as_ref(),
+            "{failure}"
+        );
+        assert_eq!(failure["error"]["key"], "server.num_worker");
+        Ok(())
+    };
+    refuse(&linked, false)?;
+    refuse(root, false)?;
+    require_success(&rift(root, &["server", "start"])?, "valid main worktree")?;
+    for folder in [&linked, root] {
+        refuse(folder, false)?;
+        refuse(folder, true)?;
+    }
+    Ok(())
 }
 
 /// A server that replaces a restarting one ends again when a stop was asked before it held
@@ -2504,7 +2546,7 @@ fn stop_after_large_workspace_binds_ends_the_process() -> TestResult {
 }
 
 /// How long the server's index writes wait for another process's lock in the forced
-/// close below: `[search] busy_timeout` at its upper bound, longer than the whole stop.
+/// close below: `search.timeouts.database` at its upper bound, longer than the whole stop.
 const HELD_INDEX_BUSY_TIMEOUT: &str = "30s";
 
 /// Takes the index write lock and returns it once the worker starts its blocked write.
@@ -2559,7 +2601,7 @@ fn a_stop_whose_index_close_outlasts_its_bound_ends_timeout_and_retires_the_docu
     let configuration = fs::read_to_string(root.join("rift.toml"))?;
     fs::write(
         root.join("rift.toml"),
-        format!("{configuration}[search]\nbusy_timeout = \"{HELD_INDEX_BUSY_TIMEOUT}\"\n"),
+        format!("{configuration}[search]\ntimeouts.database = \"{HELD_INDEX_BUSY_TIMEOUT}\"\n"),
     )?;
     let _cleanup = StopOnDrop::new(root);
     let failure_window = harness::FailureWindow::begin(root);

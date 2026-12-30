@@ -1939,7 +1939,7 @@ mod tests {
     }
 
     /// The busy-wait budget of the one-slot pool a held-slot case reads from: the least
-    /// `[search] busy_timeout` accepts.
+    /// `search.timeouts.database` accepts.
     const HELD_POOL_BUSY_TIMEOUT_MS: u32 = 100;
     /// Bound on the whole read in a held-slot case, well past its budget: a read still
     /// waiting here has no bound of its own.

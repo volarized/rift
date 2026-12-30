@@ -192,7 +192,7 @@ async fn named_files_are_published_while_git_holds_its_index_lock() -> TestResul
     let directory = pinned_workspace()?;
     let root = fs::canonicalize(directory.path())?;
     let mut configuration = fs::read_to_string(root.join("rift.toml"))?;
-    configuration.push_str("[server]\nversion_control_timeout = \"30s\"\n");
+    configuration.push_str("[server]\ntimeouts.git = \"30s\"\n");
     fs::write(root.join("rift.toml"), configuration)?;
     init(&root);
     fs::write(root.join("lib.rs"), "pub fn before() {}\n")?;
@@ -285,7 +285,7 @@ async fn files_named_beside_whole_work_are_published_under_the_index_lock() -> T
         let directory = pinned_workspace()?;
         let root = fs::canonicalize(directory.path())?;
         let mut configuration = fs::read_to_string(root.join("rift.toml"))?;
-        configuration.push_str("[server]\nversion_control_timeout = \"30s\"\n");
+        configuration.push_str("[server]\ntimeouts.git = \"30s\"\n");
         fs::write(root.join("rift.toml"), configuration)?;
         init(&root);
         fs::write(root.join("lib.rs"), "pub fn before() {}\n")?;

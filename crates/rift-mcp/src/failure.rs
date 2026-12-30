@@ -592,7 +592,6 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.mcp.spawn_failed",
                 "rift.mcp.spawn_no_output",
                 "rift.mcp.start_unpublished",
-                "rift.server.read_capacity_timeout",
                 "rift.server.read_source_changing",
                 "rift.server.read_unavailable",
             ],

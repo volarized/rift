@@ -85,6 +85,9 @@ fn unfinished_read(
     ending: &str,
     deadline: RequestDeadline,
 ) -> RiftError {
+    if deadline.is_spent() {
+        let _ = REQUEST_TIME.try_with(|time| time.unfinished.set(Some(step.to_owned())));
+    }
     errors::server::read_unavailable()
         .operation(operation)
         .detail(format!(
@@ -141,6 +144,7 @@ fn refuse_moved_dependency(operation: &str) -> Option<RiftError> {
         .try_with(|notes| {
             let in_time = notes
                 .reread_until
+                .and_then(RequestDeadline::halfway)
                 .is_some_and(|end| tokio::time::Instant::now() < end);
             if in_time {
                 notes.dependency_moved.store(true, Ordering::Relaxed);
@@ -177,8 +181,8 @@ struct TreeNotes {
     dependency_logged: std::sync::atomic::AtomicBool,
     /// The attempt compares the tree once more after its searches.
     compared_later: std::sync::atomic::AtomicBool,
-    /// Until when such a change ends the attempt; `None` when an earlier one ended for it.
-    reread_until: Option<tokio::time::Instant>,
+    /// A dependency change ends the attempt in the first half of this time, once per query.
+    reread_until: Option<RequestDeadline>,
 }
 
 /// Why an attempt of a query ended.
@@ -220,9 +224,9 @@ fn compared_later(read: StoreRead) -> bool {
 }
 
 /// Runs one attempt of a query, and says whether [`refuse_moved_tree`] ended it, or
-/// [`refuse_moved_dependency`], which does so until `reread_until`.
+/// [`refuse_moved_dependency`], which does so until halfway through the tool time.
 async fn noting_moved_tree<T>(
-    reread_until: Option<tokio::time::Instant>,
+    reread_until: Option<RequestDeadline>,
     attempt: impl std::future::Future<Output = T>,
 ) -> (T, AttemptEnd) {
     let watched = async {
@@ -289,7 +293,7 @@ fn absolute_root(root: &Path) -> Result<PathBuf, RiftError> {
 
 /// Applies accepted lexical collection, connection pool, and transaction bounds.
 fn lexical_index_limits(search: &SearchConfiguration) -> LexicalIndexLimits {
-    // Acceptance bounds pool_slots to 1..=SEARCH_POOL_SLOTS_MAX and busy_timeout to
+    // Acceptance bounds pool_slots to 1..=SEARCH_POOL_SLOTS_MAX and timeouts.database to
     // SEARCH_BUSY_TIMEOUT_MS_MIN..=SEARCH_BUSY_TIMEOUT_MS_MAX, so these clamps only guard the
     // narrowing conversion into the adapter's `u32` fields.
     let pool_slots = u32::try_from(search.pool_slots.min(SEARCH_POOL_SLOTS_MAX))
@@ -297,7 +301,8 @@ fn lexical_index_limits(search: &SearchConfiguration) -> LexicalIndexLimits {
         .max(1);
     let busy_timeout_ms = u32::try_from(
         search
-            .busy_timeout
+            .timeouts
+            .database
             .milliseconds()
             .min(SEARCH_BUSY_TIMEOUT_MS_MAX),
     )
@@ -1568,16 +1573,169 @@ struct AnswerReads {
     asked_engine: std::sync::atomic::AtomicBool,
 }
 
-/// The instant every readiness wait inside one request must end by.
-///
-/// `[server] readiness_timeout` bounds one request, not each wait that request makes. A
-/// search can wait for a publication, recapture when the tree moves, and wait for language
-/// engine references. The deadline is taken once, where the request enters, and each wait
-/// spends what remains.
-///
-/// A wait started past the deadline still resolves whatever is already available:
-/// `tokio::time::timeout_at` polls its future before its timer, so a publication the
-/// server already holds answers rather than refusing on a spent budget.
+/// The time for a complete answer once all its indexes are ready.
+#[derive(Clone, Copy)]
+pub(crate) struct ToolTime {
+    name: &'static str,
+    budget: Duration,
+}
+
+impl ToolTime {
+    pub(crate) fn new(name: &'static str, budget: Duration) -> Self {
+        Self { name, budget }
+    }
+
+    fn failure(self) -> RiftError {
+        let step = REQUEST_TIME
+            .try_with(|time| time.unfinished.take())
+            .ok()
+            .flatten();
+        let step = step.as_deref().unwrap_or(self.name);
+        errors::server::read_unavailable()
+            .operation(self.name)
+            .detail(format!(
+                "{step} did not finish within {}ms (`server.timeouts.{}`)",
+                self.budget.as_millis(),
+                self.name
+            ))
+            .error()
+    }
+
+    /// Includes worker admission and rendering. A last poll that runs past the
+    /// deadline can return a value even though the timer has expired.
+    async fn finish<T>(
+        self,
+        deadline: RequestDeadline,
+        answer: impl Future<Output = T>,
+    ) -> Result<T, RiftError> {
+        match tokio::time::timeout_at(deadline.at, answer).await {
+            Ok(value) if !deadline.is_spent() => Ok(value),
+            _ => Err(self.failure()),
+        }
+    }
+
+    /// A combined answer starts here after its producers have answered, each
+    /// under the time of its own project.
+    pub(crate) async fn after_producers<T, F: Future<Output = T>>(
+        self,
+        answer: impl FnOnce(std::time::Instant) -> F,
+    ) -> Result<T, RiftError> {
+        let deadline = RequestDeadline::starting(self.budget);
+        self.finish(deadline, answer(deadline.at.into_std())).await
+    }
+}
+
+/// A request waits for the index from arrival. One tool deadline then covers
+/// all retries, list entries and graph searches.
+struct RequestTime {
+    index: RequestDeadline,
+    /// The worktree a comparison is opening when the index timer fires.
+    opening: std::cell::Cell<Option<PathBuf>>,
+    tool: ToolTime,
+    ready: tokio::sync::watch::Sender<Option<RequestDeadline>>,
+    unfinished: std::cell::Cell<Option<String>>,
+    #[cfg(test)]
+    workers: Option<WorkerLanes>,
+    #[cfg(test)]
+    held: std::cell::OnceCell<[tokio::sync::OwnedSemaphorePermit; 2]>,
+}
+
+tokio::task_local! {
+    static REQUEST_TIME: RequestTime;
+}
+
+impl RequestTime {
+    fn start_tool(&self) {
+        self.ready.send_if_modified(|started| {
+            if started.is_some() || tokio::time::Instant::now() >= self.index.at {
+                return false;
+            }
+            #[cfg(test)]
+            if let Some(workers) = &self.workers {
+                self.held.get_or_init(|| workers.hold_tool_workers());
+            }
+            *started = Some(RequestDeadline::starting(self.tool.budget));
+            true
+        });
+    }
+}
+
+impl RiftMcp {
+    async fn timed_request<T>(
+        &self,
+        arrived: tokio::time::Instant,
+        operation: &str,
+        answer: impl Future<Output = T>,
+    ) -> Result<T, ToolFailure> {
+        let times = match self.validation.server_settings() {
+            Some(settings) => settings.current().timeouts,
+            None => self.server_configuration().await.timeouts,
+        };
+        let Some((tool, time)) = times.tool(operation) else {
+            return Ok(answer.await);
+        };
+        let budget = Duration::from_millis(times.index.milliseconds());
+        let index = RequestDeadline {
+            at: arrived + budget,
+            budget,
+        };
+        let (ready, mut started) = tokio::sync::watch::channel(None);
+        let limit = ToolTime::new(tool, Duration::from_millis(time.milliseconds()));
+        let time = RequestTime {
+            index,
+            opening: std::cell::Cell::new(None),
+            tool: limit,
+            ready,
+            unfinished: std::cell::Cell::new(None),
+            #[cfg(test)]
+            workers: self.hold_tool_workers.then(|| self.lanes.clone()),
+            #[cfg(test)]
+            held: std::cell::OnceCell::new(),
+        };
+        REQUEST_TIME
+            .scope(time, async {
+                let mut answer = std::pin::pin!(LIST_DEADLINE.scope(index, answer));
+                let completed = tokio::select! {
+                    biased;
+                    result = &mut answer => Some(result),
+                    _ = started.changed() => None,
+                    () = tokio::time::sleep_until(index.at) => None,
+                };
+                let deadline = *started.borrow();
+                let error = if let Some(deadline) = deadline {
+                    // The poll that made the last index ready may also have
+                    // completed the answer. Never poll a completed future again.
+                    let rest = async {
+                        match completed {
+                            Some(result) => result,
+                            None => answer.await,
+                        }
+                    };
+                    return limit
+                        .finish(deadline, rest)
+                        .await
+                        .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read));
+                } else if let Some(result) = completed
+                    && !index.is_spent()
+                {
+                    return Ok(result);
+                } else {
+                    let progress = match REQUEST_TIME.with(|time| time.opening.take()) {
+                        Some(root) => index.worktree_opening(&root),
+                        None => self.readiness_stall(index.budget, None).await,
+                    };
+                    errors::server::read_unavailable()
+                        .operation(tool)
+                        .detail(format!("{progress} (`server.timeouts.index`)"))
+                        .error()
+                };
+                Err(error.mcp().tool_failure(wire::ErrorPhase::Read))
+            })
+            .await
+    }
+}
+
+/// The end of one phase of a request and the time it was given.
 #[derive(Clone, Copy, Debug)]
 struct RequestDeadline {
     at: tokio::time::Instant,
@@ -1593,25 +1751,42 @@ impl RequestDeadline {
         }
     }
 
-    /// The instant the request's readiness waits end at.
+    /// A read may take a copy before the publication arrives. Resolve that copy
+    /// again after the wait, leaving shorter deadlines of individual steps alone.
+    fn current(self) -> Self {
+        REQUEST_TIME
+            .try_with(|time| {
+                if self.at == time.index.at {
+                    time.ready.borrow().unwrap_or(self)
+                } else {
+                    self
+                }
+            })
+            .unwrap_or(self)
+    }
+
     fn at(self) -> tokio::time::Instant {
-        self.at
+        self.current().at
     }
 
-    /// The instant half of the budget is spent at.
     fn halfway(self) -> Option<tokio::time::Instant> {
-        self.at.checked_sub(self.budget / 2)
+        self.at().checked_sub(self.budget() / 2)
     }
 
-    /// The whole budget the request was given, which a refusal reports it spent.
     fn budget(self) -> Duration {
-        self.budget
+        self.current().budget
     }
 
-    /// How much of the budget the request has waited so far, the whole budget once it is
-    /// spent.
     fn waited(self) -> Duration {
-        self.budget.saturating_sub(self.remaining())
+        self.budget().saturating_sub(self.remaining())
+    }
+
+    fn worktree_opening(self, root: &Path) -> String {
+        format!(
+            "the worktree {} is still being opened after {}ms; resend the request once it is",
+            root.display(),
+            self.waited().as_millis()
+        )
     }
 
     /// The time of day the request entered at.
@@ -1629,7 +1804,7 @@ impl RequestDeadline {
     /// with no complete publication to answer from waits until [`RequestDeadline::at`].
     fn freshness_end(self, wait_started: tokio::time::Instant) -> FreshnessEnd {
         let window_end = wait_started + STALE_FRESHNESS_WAIT;
-        match self.at.checked_sub(STALE_ANSWER_RESERVE) {
+        match self.at().checked_sub(STALE_ANSWER_RESERVE) {
             Some(answer_start) if window_end <= answer_start => FreshnessEnd {
                 at: window_end,
                 window: FreshnessWindow::Whole,
@@ -1643,7 +1818,7 @@ impl RequestDeadline {
 
     /// What is left of the budget for readiness waits, zero once it is spent.
     fn remaining(self) -> Duration {
-        self.at
+        self.at()
             .saturating_duration_since(tokio::time::Instant::now())
     }
 
@@ -1662,20 +1837,20 @@ impl RequestDeadline {
     /// against when it ends. A reserve past the budget is held at the budget: the walk's
     /// waits end where the request began, so the walk makes only its first attempt.
     fn walk_end(self, capture_elapsed: Duration) -> tokio::time::Instant {
-        let floor = self.budget / WALK_BUDGET_RESERVE_DIVISOR;
+        let floor = self.budget() / WALK_BUDGET_RESERVE_DIVISOR;
         let check = capture_elapsed.saturating_mul(WALK_CAPTURE_RESERVE_FACTOR);
-        self.at - floor.max(check).min(self.budget)
+        self.at() - floor.max(check).min(self.budget())
     }
 
     /// Ends graph engine waits before their cleanup, tree revalidation, and graph evaluation
     /// spend the rest of the same request budget.
     fn graph_walk_end(self, capture_elapsed: Duration) -> tokio::time::Instant {
-        let evaluation = self.budget / WALK_BUDGET_RESERVE_DIVISOR;
+        let evaluation = self.budget() / WALK_BUDGET_RESERVE_DIVISOR;
         let revalidation = capture_elapsed.saturating_mul(WALK_CAPTURE_RESERVE_FACTOR);
         let reserve = ENGINE_READ_GRACE
             .saturating_add(revalidation)
             .saturating_add(evaluation);
-        self.at - reserve.min(self.budget)
+        self.at() - reserve.min(self.budget())
     }
 }
 
@@ -1683,7 +1858,7 @@ impl RequestDeadline {
 #[derive(Debug)]
 enum StoreReadFailure {
     /// The workspace database handed the read no pooled connection within
-    /// `[search] busy_timeout`, so the request waits for the store within its read deadline.
+    /// `search.timeouts.database`, so the request waits for the store within its read deadline.
     ConnectionUnavailable,
     /// The store refused, and the request refuses with it.
     Refused(ToolFailure),
@@ -1862,6 +2037,8 @@ pub struct RiftMcp {
     /// bounded reconciliation loop is reached without racing filesystem events.
     #[cfg(test)]
     forced_capture: ForcedCapture,
+    #[cfg(test)]
+    hold_tool_workers: bool,
     tool_router: ToolRouter<Self>,
     local_views: Arc<std::sync::OnceLock<rift_server::LocalSymbolViews>>,
     commit_snapshots: Arc<CommitSnapshots>,
@@ -2389,6 +2566,8 @@ impl RiftMcp {
             history,
             #[cfg(test)]
             forced_capture: ForcedCapture::default(),
+            #[cfg(test)]
+            hold_tool_workers: false,
             tool_router: Self::tool_router(),
             local_views,
             commit_snapshots: Arc::default(),
@@ -2574,11 +2753,6 @@ impl RiftMcp {
     /// as the server takes values over.
     pub(crate) fn follow_server_settings(&self, settings: ServerSettings) {
         self.validation.feed_server_settings(settings);
-    }
-
-    /// The lanes the server's blocking work runs on.
-    pub(crate) fn worker_lanes(&self) -> WorkerLanes {
-        self.lanes.clone()
     }
 
     /// The `[server]` table from the currently published acceptance, or the
@@ -2877,10 +3051,10 @@ impl RiftMcp {
         // The search index only ever holds the current tree, so a revision-addressed
         // search never consults it.
         let documentation = rift_index::SnapshotDocumentation::Collected;
-        self.read_at((files, documentation), move |reads| {
+        self.read_at((files, documentation), move |reads, ended, _| {
             let store = StoreAnswer::identifier_only();
             let references = EngineReferences::default();
-            reads.search_until(&params, rows, &store, &references, &|| false)
+            reads.search_until(&params, rows, &store, &references, &|| ended.is_cancelled())
         })
         .await
         .map(|answer| (answer, PublicationAgreement::Unread))
@@ -3000,24 +3174,22 @@ impl RiftMcp {
             .map_err(failed)?;
         let mut others = OtherCheckouts::default();
         for root in roots {
+            // The request and the open share a deadline. Either timer can fire first.
+            let _ = REQUEST_TIME.try_with(|time| time.opening.set(Some(root.clone())));
             let opened = tokio::time::timeout_at(deadline.at(), peers.opened(root.clone()))
                 .await
                 .unwrap_or_else(|_elapsed| {
                     errors::server::read_unavailable()
                         .operation("worktree opening")
-                        .detail(format!(
-                            "the worktree {} is still being opened after {}ms; resend the request \
-                             once it is",
-                            root.display(),
-                            deadline.waited().as_millis()
-                        ))
+                        .detail(deadline.worktree_opening(&root))
                         .fail()
                 })
                 .map_err(failed)?;
+            let _ = REQUEST_TIME.try_with(|time| time.opening.take());
             let Some((server, activity)) = opened else {
                 continue;
             };
-            let resolved = Box::pin(server.published_for_revisions(
+            let resolved = Box::pin(server.wait_for_publication(
                 wire::ErrorPhase::Read,
                 deadline,
                 StoreRead::Unread,
@@ -3050,6 +3222,36 @@ impl RiftMcp {
     ) -> Result<OtherCheckouts, ToolFailure> {
         let deadline = self.request_deadline().await;
         self.compared_checkouts(change, deadline).await
+    }
+
+    /// A comparison of two commits can finish after the caller's time ends.
+    /// The client can cancel it while waiting. The request token itself also
+    /// fires when the response is sent, so the worker uses a separate token.
+    async fn run_comparison<T: Send + 'static>(
+        &self,
+        operation: &'static str,
+        selection: rift_protocol::change::ChangeSelection,
+        compare: impl FnOnce(
+            &rift_protocol::change::ChangeSelection,
+            &CancellationToken,
+        ) -> Result<T, RiftError>
+        + Send
+        + 'static,
+    ) -> Result<T, RiftError> {
+        let commits = selection.from.revision.is_some() && selection.to.revision.is_some();
+        let work = move |ended: &CancellationToken| compare(&selection, ended);
+        if !commits {
+            return self.lanes.read.run_while_awaited(operation, work).await;
+        }
+        let ended = self.validation.cancellation.child_token();
+        tokio::select! {
+            biased;
+            () = crate::blocking::request_ended() => {
+                ended.cancel();
+                errors::server::read_cancelled().fail()
+            }
+            result = self.lanes.read.run_with_cancellation(operation, ended.clone(), work) => result,
+        }
     }
 
     /// Compares the two states `params` selects, over one publication.
@@ -3094,17 +3296,14 @@ impl RiftMcp {
             checkouts,
             activities,
         } = others;
-        self.lanes
-            .read
-            .run_until(deadline.at(), "contribution comparison", move |awaited| {
-                let _held = (comparing, activities);
-                let ended = || awaited.is_cancelled();
-                let reads =
-                    rift_server::ComparedReads::beside(&current, &checkouts, deadline.asked());
-                rift_server::local_change(&root, &params, reads, limits, &ended)
-            })
-            .await
-            .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))
+        self.run_comparison("contribution comparison", params, move |params, awaited| {
+            let _held = (comparing, activities);
+            let ended = || awaited.is_cancelled();
+            let reads = rift_server::ComparedReads::beside(&current, &checkouts, deadline.asked());
+            rift_server::local_change(&root, params, reads, limits, &ended)
+        })
+        .await
+        .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))
     }
 
     fn moving_file(&self, error: &RiftError) -> Option<String> {
@@ -3239,15 +3438,17 @@ impl RiftMcp {
             activities,
         } = others;
         let mut answer = self
-            .lanes
-            .read
-            .run_until(deadline.at(), "revision comparison read", move |awaited| {
-                let _held = (comparing, activities);
-                let (params, ended) = ((&params, rows), || awaited.is_cancelled());
-                let reads =
-                    rift_server::ComparedReads::beside(&current, &checkouts, deadline.asked());
-                rift_server::search_change(&root, params, &change, reads, limits, &ended)
-            })
+            .run_comparison(
+                "revision comparison read",
+                change,
+                move |change, awaited| {
+                    let _held = (comparing, activities);
+                    let (params, ended) = ((&params, rows), || awaited.is_cancelled());
+                    let reads =
+                        rift_server::ComparedReads::beside(&current, &checkouts, deadline.asked());
+                    rift_server::search_change(&root, params, change, reads, limits, &ended)
+                },
+            )
             .await
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
         answer.warnings.extend(stale);
@@ -3260,9 +3461,8 @@ impl RiftMcp {
     /// past the captured publication ends this attempt rather than ranking rows the answer
     /// cannot place. The next attempt captures the publication the store already holds, and
     /// the bound is the same one `reconcile_workspace` applies to a tree that keeps moving.
-    /// The publication and reference waits spend one [`RequestDeadline`], taken once
-    /// from `[server] readiness_timeout`. Recapturing a publication does not grant a new
-    /// budget.
+    /// Once the first publication arrives, reference waits and later captures
+    /// share the remaining time of the search.
     ///
     /// A request that cannot capture a matched store waits until its read deadline and
     /// fails through the shared readiness path with indexing progress.
@@ -3637,14 +3837,23 @@ impl RiftMcp {
         let roots = self
             .callee_roots(&resolved.published, &engines, params)
             .await?;
+        // Engine startup can still be in progress when the outer request timer fires.
+        let _ = REQUEST_TIME.try_with(|time| {
+            time.unfinished
+                .set(Some("the language engine read".to_owned()));
+        });
         let references = Box::pin(resolve_engine_references(
             &resolved.published.reads,
             &engines,
             params,
             (walk_deadline, &roots),
         ))
-        .await
-        .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
+        .await;
+        if !deadline.is_spent() {
+            let _ = REQUEST_TIME.try_with(|time| time.unfinished.take());
+        }
+        let references =
+            references.map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
         if self.engine_tree_matches(&resolved.published).await? {
             Ok(Some(references))
         } else {
@@ -4180,7 +4389,13 @@ impl RiftMcp {
             rift_server::SourceStateSelection,
             rift_index::SnapshotDocumentation,
         ),
-        operation: impl FnOnce(&ReadService) -> Result<Answer, RiftError> + Send + 'static,
+        operation: impl FnOnce(
+            &ReadService,
+            &CancellationToken,
+            RequestDeadline,
+        ) -> Result<Answer, RiftError>
+        + Send
+        + 'static,
     ) -> Result<Json<Answer>, ToolFailure>
     where
         Answer: ReadAnswer + Send + 'static,
@@ -4204,7 +4419,13 @@ impl RiftMcp {
     async fn read_in_source_state<Answer>(
         &self,
         selection: rift_server::SourceStateSelection,
-        operation: impl FnOnce(&ReadService) -> Result<Answer, RiftError> + Send + 'static,
+        operation: impl FnOnce(
+            &ReadService,
+            &CancellationToken,
+            RequestDeadline,
+        ) -> Result<Answer, RiftError>
+        + Send
+        + 'static,
     ) -> Result<Json<Answer>, ToolFailure>
     where
         Answer: ReadAnswer + Send + 'static,
@@ -4225,7 +4446,13 @@ impl RiftMcp {
             rift_server::SourceStateSelection,
             rift_index::SnapshotDocumentation,
         ),
-        operation: impl FnOnce(&ReadService) -> Result<Answer, RiftError> + Send + 'static,
+        operation: impl FnOnce(
+            &ReadService,
+            &CancellationToken,
+            RequestDeadline,
+        ) -> Result<Answer, RiftError>
+        + Send
+        + 'static,
     ) -> Result<Json<Answer>, ToolFailure>
     where
         Answer: ReadAnswer + Send + 'static,
@@ -4233,9 +4460,12 @@ impl RiftMcp {
         let reads = self
             .source_state_snapshot(resolved, selection, documentation)
             .await?;
+        let deadline = self.request_deadline().await;
         self.lanes
             .read
-            .run("revision workspace read", move || operation(&reads))
+            .run_while_awaited("revision workspace read", move |ended| {
+                operation(&reads, ended, deadline)
+            })
             .await
             .map(Json)
             .map_err(candidates::read_failure)
@@ -4580,12 +4810,8 @@ impl RiftMcp {
 
     /// Returns one atomically published index and configuration policy.
     ///
-    /// The wait ends at `deadline`, which the request took once from
-    /// `[server] readiness_timeout` on the last accepted `rift.toml` - the
-    /// default table's value while the file is invalid, since the acceptance
-    /// failure itself is what a request meets once the wait ends. Index
-    /// validation and a specific engine's readiness spend that one budget, never a fresh
-    /// one each.
+    /// The first wait ends at the index deadline. Later waits share the time
+    /// of the tool, including any wait for a language engine.
     ///
     /// The reads of the published tree alone that [`Self::under_one_deadline`] runs together
     /// all take the publication the first of them resolved.
@@ -4780,6 +5006,19 @@ impl RiftMcp {
         deadline: RequestDeadline,
         read: StoreRead,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
+        let resolved = self.wait_for_publication(phase, deadline, read).await?;
+        let _ = REQUEST_TIME.try_with(RequestTime::start_tool);
+        Ok(resolved)
+    }
+
+    /// A comparison reads its other checkouts here before waiting for the
+    /// serving workspace. None of those publications alone starts the tool.
+    async fn wait_for_publication(
+        &self,
+        phase: wire::ErrorPhase,
+        deadline: RequestDeadline,
+        read: StoreRead,
+    ) -> Result<ResolvedWorkspace, ToolFailure> {
         // Held until the read answers: a rebuild registered meanwhile is asked for too.
         let _waiting = self.lanes.gate.request_waiting(&self.root);
         self.supervise().await;
@@ -4918,11 +5157,11 @@ impl RiftMcp {
         )
     }
 
-    /// The deadline every wait in one request shares: the one a list read or a graph query
-    /// set for its parts, else one starting now.
+    /// The deadline in force for this request, including the reads of a list or query.
+    /// A read outside a request waits for the index from now on.
     async fn request_deadline(&self) -> RequestDeadline {
         if let Ok(deadline) = LIST_DEADLINE.try_with(|deadline| *deadline) {
-            return deadline;
+            return deadline.current();
         }
         RequestDeadline::starting(self.readiness_timeout().await)
     }
@@ -4999,7 +5238,7 @@ impl RiftMcp {
             .await
     }
 
-    /// The `[server] readiness_timeout` this request's waits are bounded by: the one in force
+    /// The `server.timeouts.index` this request's waits are bounded by: the one in force
     /// of the server that holds the workspace. A workspace no server holds yet reads it from
     /// whatever configuration is currently published - stale or
     /// not, since a deadline this call needs before validation can even
@@ -5021,7 +5260,8 @@ impl RiftMcp {
             timeout_ms = current
                 .configuration
                 .server_configuration()
-                .readiness_timeout
+                .timeouts
+                .index
                 .milliseconds(),
             "request readiness budget resolved"
         );
@@ -5029,7 +5269,8 @@ impl RiftMcp {
             current
                 .configuration
                 .server_configuration()
-                .readiness_timeout
+                .timeouts
+                .index
                 .milliseconds(),
         )
     }
@@ -5534,7 +5775,8 @@ impl RiftMcp {
         let text_inclusion = current.configuration.text_inclusion();
         let languages = current.configuration.language_file_selections();
         let last_capture = Arc::clone(&self.last_capture);
-        let cancellation = self.validation.cancellation.clone();
+        let cancellation = self.validation.cancellation.child_token();
+        let _ends_with_the_request = cancellation.clone().drop_guard();
         let validation = Arc::clone(&self.validation);
         let configuration = current.configuration.file_state.clone();
         let prepared_capture = current.take_prepared_read_capture();
@@ -5620,11 +5862,13 @@ impl RiftMcp {
         let published = Arc::clone(current);
         let root = self.root.clone();
         let last_capture = Arc::clone(&self.last_capture);
+        let cancellation = self.validation.cancellation.child_token();
+        let _ends_with_the_request = cancellation.clone().drop_guard();
         self.lanes
             .read
             .run_with_cancellation(
                 "prepared workspace capture",
-                self.validation.cancellation.clone(),
+                cancellation,
                 move |cancellation| {
                     let last = Arc::clone(
                         &last_capture
@@ -5848,18 +6092,21 @@ impl RiftMcp {
             .await
             .map_err(ErrorData::from)?
             .published;
-        if current.map.get().is_none() {
-            let published = Arc::clone(&current);
-            self.lanes
-                .read
-                .run("workspace map", move || {
-                    let _ = published.workspace_map();
-                    Ok(())
-                })
-                .await
-                .map_err(|error| error.mcp().tool_error(wire::ErrorPhase::Read))?;
-        }
-        let mut map = current.workspace_map().clone();
+        // A cancelled build leaves the cell empty. Another reader can then build
+        // the complete map under its own deadline.
+        let mut map = current
+            .map
+            .get_or_try_init(|| {
+                let published = Arc::clone(&current);
+                self.lanes
+                    .read
+                    .run_while_awaited("workspace map", move |ended| {
+                        published.workspace_map(&|| ended.is_cancelled())
+                    })
+            })
+            .await
+            .map_err(|error| error.mcp().tool_error(wire::ErrorPhase::Read))?
+            .clone();
         let root = self.root.clone();
         let (worktrees, stored) = self
             .lanes
@@ -5930,6 +6177,69 @@ impl RiftMcp {
                 .fail(),
         }
     }
+
+    /// Resolves the addresses and routes one call under the deadline of its tool.
+    async fn answer_tool(
+        &self,
+        mut request: CallToolRequestParams,
+        mut context: RequestContext<RoleServer>,
+        operation: &rift_tracing::Span,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let _ = context.extensions.insert(operation.clone());
+        let parameter_failure = ParameterFailure::default();
+        let _ = context.extensions.insert(parameter_failure.clone());
+        // The answer writes each typed address of a live file with its worktree before its
+        // text is rendered, so the text and the structured content print one address.
+        let (worktrees, refused) = self.accepted_worktrees(&mut request).await?;
+        crate::output::naming_worktrees(worktrees, async {
+            rift_tracing::debug!("tool request started");
+            if let Some(error) = refused {
+                operation.record("error.type", error.slug().as_str());
+                return error
+                    .mcp()
+                    .tool_failure(wire::ErrorPhase::Read)
+                    .into_call_tool_result();
+            }
+            if request.name == "symbols" {
+                let (published, _) = read_published(&self.published).await.snapshot();
+                let examples = match published.reads.canonical_examples(2) {
+                    Ok(examples) => examples,
+                    Err(error) => {
+                        operation.record("error.type", error.slug().as_str());
+                        return error
+                            .mcp()
+                            .tool_failure(wire::ErrorPhase::Read)
+                            .into_call_tool_result();
+                    }
+                };
+                let _ = context.extensions.insert(SymbolExamples(examples));
+            }
+            if request.name == "search_candidates" {
+                let answer = one_source_state(self.search_candidates_call(request, operation));
+                Box::pin(answer).await
+            } else if request.name == "search_retrieval" {
+                let answer = one_source_state(self.search_retrieval_call(request));
+                Box::pin(answer).await
+            } else {
+                let routed = ToolCallContext::new(self, request, context);
+                let answer = one_source_state(self.tool_router.call(routed));
+                match answer.await {
+                    Err(error) => {
+                        let failure = parameter_failure.take().map_or_else(
+                            || ToolFailure::from(error),
+                            |failure| ToolFailure::Registered(failure, wire::ErrorPhase::Read),
+                        );
+                        if let ToolFailure::Registered(failure, _) = &failure {
+                            operation.record("error.type", failure.registered().slug().as_str());
+                        }
+                        failure.into_call_tool_result()
+                    }
+                    Ok(response) => Ok(response),
+                }
+            }
+        })
+        .await
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -5998,14 +6308,10 @@ impl ServerHandler for RiftMcp {
     /// Any other error stays the JSON-RPC error the router returned.
     async fn call_tool(
         &self,
-        mut request: CallToolRequestParams,
-        mut context: RequestContext<RoleServer>,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        // The answer writes each typed address of a live file with its worktree before its
-        // text is rendered, so the text and the structured content print one address.
-        let (worktrees, refused) = self.accepted_worktrees(&mut request).await?;
-        let parameter_failure = ParameterFailure::default();
-        let _ = context.extensions.insert(parameter_failure.clone());
+        let arrived = tokio::time::Instant::now();
         let measured =
             McpRequest::tool_call(&request.name).served(context.protocol_version().as_ref());
         // `workspace` routes every record inside the request to this workspace's log store
@@ -6022,71 +6328,28 @@ impl ServerHandler for RiftMcp {
             error.type = rift_tracing::empty!()
         );
         let operation = span.clone();
-        let _ = context.extensions.insert(operation.clone());
         let answered;
         let elapsed = rift_tracing::measure_elapsed!("tools/call", {
-            // Boxed: every request of the connection holds this future.
-            answered = Box::pin(span.instrument(crate::output::naming_worktrees(
-                worktrees,
-                async {
-                    rift_tracing::debug!("tool request started");
-                    if let Some(error) = refused {
+            let name = request.name.clone();
+            let ended = context.ct.clone();
+            let answer = self.answer_tool(request, context, &operation);
+            let answer = crate::blocking::answering(ended, Box::pin(answer));
+            let timed = self.timed_request(arrived, &name, answer);
+            answered = match Box::pin(span.instrument(timed)).await {
+                Ok(result) => result,
+                Err(failure) => {
+                    if let ToolFailure::Registered(error, _) = &failure {
                         operation.record("error.type", error.slug().as_str());
-                        return error
-                            .mcp()
-                            .tool_failure(wire::ErrorPhase::Read)
-                            .into_call_tool_result();
                     }
-                    if request.name == "symbols" {
-                        let (published, _) = read_published(&self.published).await.snapshot();
-                        let examples = match published.reads.canonical_examples(2) {
-                            Ok(examples) => examples,
-                            Err(error) => {
-                                operation.record("error.type", error.slug().as_str());
-                                return error
-                                    .mcp()
-                                    .tool_failure(wire::ErrorPhase::Read)
-                                    .into_call_tool_result();
-                            }
-                        };
-                        let _ = context.extensions.insert(SymbolExamples(examples));
-                    }
-                    let ended = context.ct.clone();
-                    let result = if request.name == "search_candidates" {
-                        let answer =
-                            one_source_state(self.search_candidates_call(request, &operation));
-                        Box::pin(crate::blocking::answering(ended, answer)).await
-                    } else if request.name == "search_retrieval" {
-                        let answer = one_source_state(self.search_retrieval_call(request));
-                        Box::pin(crate::blocking::answering(ended, answer)).await
-                    } else {
-                        let routed = ToolCallContext::new(self, request, context);
-                        let answer = one_source_state(self.tool_router.call(routed));
-                        match crate::blocking::answering(ended, answer).await {
-                            Err(error) => {
-                                let failure = parameter_failure.take().map_or_else(
-                                    || ToolFailure::from(error),
-                                    |failure| {
-                                        ToolFailure::Registered(failure, wire::ErrorPhase::Read)
-                                    },
-                                );
-                                if let ToolFailure::Registered(failure, _) = &failure {
-                                    operation
-                                        .record("error.type", failure.registered().slug().as_str());
-                                }
-                                failure.into_call_tool_result()
-                            }
-                            Ok(response) => Ok(response),
-                        }
-                    };
-                    rift_tracing::debug!(
-                        is_error = Ending::of_tool_call(&result) != Ending::Answered,
-                        "tool request completed"
-                    );
-                    result
-                },
-            )))
-            .await;
+                    failure.into_call_tool_result()
+                }
+            };
+            operation.in_scope(|| {
+                rift_tracing::debug!(
+                    is_error = Ending::of_tool_call(&answered) != Ending::Answered,
+                    "tool request completed"
+                );
+            });
         })
         .ok()
         .map(|((), measurement)| measurement.elapsed());
@@ -6199,6 +6462,7 @@ impl ServerHandler for RiftMcp {
         request: ReadResourceRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
+        let arrived = tokio::time::Instant::now();
         let span = rift_tracing::info_span!(
             "mcp.request",
             component = "mcp",
@@ -6209,50 +6473,53 @@ impl ServerHandler for RiftMcp {
         );
         let answered;
         let elapsed = rift_tracing::measure_elapsed!("resources/read", {
-            answered = span
-                .instrument(async {
-                    if let Some(answer) = crate::skills::read(&request.uri) {
-                        let deadline = self.request_deadline().await;
-                        self.published_for_revisions(
-                            wire::ErrorPhase::Read,
-                            deadline,
-                            crate::server::StoreRead::Unread,
-                        )
-                        .await
-                        .map_err(ErrorData::from)?;
-                        Ok(answer.into())
-                    } else if source::is_source(&request.uri) {
+            answered = Box::pin(span.instrument(async {
+                if let Some(answer) = crate::skills::read(&request.uri) {
+                    let deadline = self.request_deadline().await;
+                    self.published_for_revisions(
+                        wire::ErrorPhase::Read,
+                        deadline,
+                        crate::server::StoreRead::Unread,
+                    )
+                    .await
+                    .map_err(ErrorData::from)?;
+                    Ok(answer.into())
+                } else if source::is_source(&request.uri) {
+                    let source = async {
                         // The answer names the address as the request wrote it.
                         let uri = self.address_folder(&request.uri).await?;
                         self.read_source_resource(&uri).await.map(|mut result| {
                             if uri != request.uri {
                                 for content in &mut result.contents {
-                                    if let rmcp::model::ResourceContents::TextResourceContents {
-                                        uri: read,
-                                        ..
-                                    }
-                                    | rmcp::model::ResourceContents::BlobResourceContents {
-                                        uri: read,
-                                        ..
-                                    } = content
+                                    use rmcp::model::ResourceContents;
+                                    if let ResourceContents::TextResourceContents { uri, .. }
+                                    | ResourceContents::BlobResourceContents { uri, .. } =
+                                        content
                                     {
-                                        request.uri.clone_into(read);
+                                        request.uri.clone_into(uri);
                                     }
                                 }
                             }
                             result.into()
                         })
-                    } else if request.uri == resource::MAP_URI {
-                        let output = OutputPolicy::requested(&context.extensions);
-                        self.read_map(&request.uri, output).await.map(Into::into)
-                    } else {
-                        Err(ErrorData::invalid_params(
-                            format!("no resource is published at {:?}", request.uri),
-                            None,
-                        ))
-                    }
-                })
-                .await;
+                    };
+                    self.timed_request(arrived, "sources", source)
+                        .await
+                        .map_err(ErrorData::from)?
+                } else if request.uri == resource::MAP_URI {
+                    let output = OutputPolicy::requested(&context.extensions);
+                    self.timed_request(arrived, "map", self.read_map(&request.uri, output))
+                        .await
+                        .map_err(ErrorData::from)?
+                        .map(Into::into)
+                } else {
+                    Err(ErrorData::invalid_params(
+                        format!("no resource is published at {:?}", request.uri),
+                        None,
+                    ))
+                }
+            }))
+            .await;
         })
         .ok()
         .map(|((), measurement)| measurement.elapsed());
@@ -7106,7 +7373,7 @@ done
         fs::write(directory.path().join("src/lib.rs"), "pub fn beacon() {}\n")?;
         super::hermetic_workspace(
             directory.path(),
-            &format!("[server]\nreadiness_timeout = \"{readiness_timeout}\"\n"),
+            &format!("[server]\ntimeouts.index = \"{readiness_timeout}\"\n"),
         )?;
         let assembled = RiftMcp::assemble(
             super::absolute_root(directory.path())?,
@@ -7513,6 +7780,13 @@ done
             )
             .await?;
         assert_indexing_failure(&symbols);
+        let text = &symbols.content[0].as_text().ok_or("error text")?.text;
+        assert!(
+            text.contains("symbols")
+                && text.contains("server.timeouts.index")
+                && text.contains("1000ms"),
+            "{text}"
+        );
         assert_indexing_failure(&call_syntax(&client).await?);
         let address = symbol_request(beacon)?["symbol"].clone();
         let flows = client
@@ -7796,8 +8070,8 @@ done
         );
         let complete = Arc::clone(&assembled.server.published.read().await.current);
         assert!(complete.preparation.is_none());
-        let rust = complete
-            .workspace_map()
+        let map = complete.workspace_map(&|| false)?;
+        let rust = map
             .languages
             .iter()
             .find(|language| language.language.name == "rust")
@@ -8505,14 +8779,13 @@ done
 
     /// Occupied permits do not change the configured worker count (issue #503).
     #[tokio::test]
-    async fn server_table_sizes_blocking_pool_and_queue_wait() -> TestResult {
+    async fn server_table_sizes_blocking_pool() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        let configured = "[server]\nnum_workers = 2\nworker_queue_timeout = \"1250ms\"\n";
+        let configured = "[server]\nnum_workers = 2\n";
         super::hermetic_workspace(directory.path(), configured)?;
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-        assert_eq!(server.lanes.read.queue_timeout_ms(), 1_250);
         // Work of the new server may hold the permits; how long is not the claim here.
         let held = tokio::time::timeout(
             Duration::from_secs(30),
@@ -8529,10 +8802,6 @@ done
     async fn missing_server_table_keeps_default_blocking_policy() -> TestResult {
         let (_directory, server) = fixture().await?;
         let default_table = rift_protocol::configuration::ServerConfiguration::default();
-        assert_eq!(
-            server.lanes.read.queue_timeout_ms(),
-            default_table.worker_queue_timeout.milliseconds()
-        );
         assert_eq!(
             server.lanes.read.rayon_pool.current_num_threads() as u64,
             default_table.num_workers
@@ -9494,14 +9763,342 @@ done
     }
 
     #[tokio::test]
+    async fn a_tool_gets_its_whole_time_after_the_index_is_ready() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        super::hermetic_workspace(
+            &root,
+            "[server.timeouts]\nindex = '1s'\nsymbols = '200ms'\n",
+        )?;
+        let assembled = unsupervised_server(&root).await?;
+        let server = &assembled.server;
+        server.force_capture_after(Duration::from_millis(950), move |current| {
+            captured_tree(&root, current)
+        });
+        tokio::time::pause();
+        let arrived = tokio::time::Instant::now();
+        let answer = async {
+            let deadline = server.request_deadline().await;
+            let resolved = server
+                .published_for_revisions(
+                    super::wire::ErrorPhase::Read,
+                    deadline,
+                    super::StoreRead::Unread,
+                )
+                .await?;
+            assert_eq!(deadline.remaining(), Duration::from_millis(200));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let later = server.request_deadline().await;
+            assert_eq!(later.at(), deadline.at());
+            assert!(later.remaining() <= Duration::from_millis(100));
+            drop(resolved);
+            Ok::<_, super::ToolFailure>(())
+        };
+        server.timed_request(arrived, "symbols", answer).await??;
+        assert!(arrived.elapsed() > Duration::from_secs(1));
+        Ok(())
+    }
+
+    /// Work that runs past the deadline of its request is refused then, and told to end.
+    #[tokio::test]
+    async fn work_ends_with_the_time_of_its_request() -> TestResult {
+        const STEP_MAX: Duration = Duration::from_secs(2);
+        let directory = tempfile::tempdir()?;
+        super::hermetic_workspace(directory.path(), "[server.timeouts]\nchange = '20ms'\n")?;
+        let assembled = unsupervised_server(directory.path()).await?;
+        let server = &assembled.server;
+        let (told, was_told) = std::sync::mpsc::channel();
+        let work = async {
+            server
+                .published_for_revisions(
+                    super::wire::ErrorPhase::Read,
+                    server.request_deadline().await,
+                    super::StoreRead::Unread,
+                )
+                .await?;
+            let selection = serde_json::from_value(json!({"from": {"revision":"HEAD"}}))
+                .expect("a comparison with live files");
+            server
+                .run_comparison("long comparison", selection, move |_, awaited| {
+                    let begun = std::time::Instant::now();
+                    while !awaited.is_cancelled() && begun.elapsed() < STEP_MAX {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    told.send(awaited.is_cancelled()).map_err(|error| {
+                        errors::server::read_task()
+                            .operation("long comparison")
+                            .detail(error.to_string())
+                            .error()
+                    })
+                })
+                .await
+                .map_err(super::candidates::read_failure)
+        };
+        let refusal = server
+            .timed_request(tokio::time::Instant::now(), "change", work)
+            .await
+            .expect_err("the work outlasts its time");
+        let super::ToolFailure::Registered(error, _) = &refusal else {
+            return Err("a registered failure".into());
+        };
+        assert_eq!(
+            error.registered().slug(),
+            errors::server::read_unavailable::SLUG
+        );
+        let detail = refusal.to_string();
+        assert!(
+            detail.contains("server.timeouts.change") && detail.contains("20ms"),
+            "{refusal}"
+        );
+        assert!(was_told.recv_timeout(STEP_MAX)?, "the worker is free again");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_comparison_of_two_commits_can_finish_after_the_refusal() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        super::hermetic_workspace(directory.path(), "[server.timeouts]\nchange = '100ms'\n")?;
+        let assembled = unsupervised_server(directory.path()).await?;
+        let server = &assembled.server;
+        let selection = serde_json::from_value(json!({
+            "from": {"revision":"HEAD~1"}, "to": {"revision":"HEAD"}
+        }))?;
+        let (release, wait) = std::sync::mpsc::channel();
+        let (report, finished) = tokio::sync::oneshot::channel();
+        let client = tokio_util::sync::CancellationToken::new();
+        let answer = async {
+            server
+                .published_for_revisions(
+                    super::wire::ErrorPhase::Read,
+                    server.request_deadline().await,
+                    super::StoreRead::Unread,
+                )
+                .await?;
+            server
+                .run_comparison("comparison of commits", selection, move |_, token| {
+                    let released = wait.recv_timeout(Duration::from_secs(2)).is_ok();
+                    let _ = report.send(released && !token.is_cancelled());
+                    Ok(())
+                })
+                .await
+                .map_err(super::candidates::read_failure)
+        };
+        let request = server.timed_request(tokio::time::Instant::now(), "change", answer);
+        let refusal = Box::pin(crate::blocking::answering(client.clone(), request))
+            .await
+            .expect_err("the answer is late");
+        assert!(
+            refusal.to_string().contains("server.timeouts.change"),
+            "{refusal}"
+        );
+        client.cancel();
+        release.send(())?;
+        assert!(tokio::time::timeout(Duration::from_secs(1), finished).await??);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_search_timeout_stops_a_running_graph_worker() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        super::hermetic_workspace(directory.path(), "[server.timeouts]\nsearch = '200ms'\n")?;
+        let assembled = unsupervised_server(directory.path()).await?;
+        let server = &assembled.server;
+        let (stopped, cancelled) = tokio::sync::oneshot::channel();
+        let answer = async {
+            server
+                .published_for_revisions(
+                    super::wire::ErrorPhase::Read,
+                    server.request_deadline().await,
+                    super::StoreRead::Unread,
+                )
+                .await?;
+            server
+                .lanes
+                .run_graph_query("graph query", move |token| {
+                    let started = std::time::Instant::now();
+                    while !token.is_cancelled() && started.elapsed() < Duration::from_secs(2) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    let _ = stopped.send(token.is_cancelled());
+                    Ok(())
+                })
+                .await
+                .map_err(super::candidates::read_failure)
+        };
+        let refusal = server
+            .timed_request(tokio::time::Instant::now(), "search", answer)
+            .await
+            .expect_err("the query outlasts the search");
+        assert!(
+            refusal.to_string().contains("server.timeouts.search"),
+            "{refusal}"
+        );
+        assert!(tokio::time::timeout(Duration::from_secs(1), cancelled).await??);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn admission_before_readiness_spends_only_index_time() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        super::hermetic_workspace(
+            directory.path(),
+            "[server]\nnum_workers=1\n[server.timeouts]\nindex='1s'\nsearch='100ms'\n",
+        )?;
+        let assembled = unsupervised_server(directory.path()).await?;
+        let server = &assembled.server;
+        server.delay_capture(Duration::from_millis(10));
+        tokio::time::pause();
+        for wait in [50, 150] {
+            let permit = Arc::clone(&server.lanes.read.operations)
+                .acquire_owned()
+                .await?;
+            let release = async move {
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                drop(permit);
+            };
+            let answer = async {
+                let deadline = server.request_deadline().await;
+                let token = tokio_util::sync::CancellationToken::new();
+                let parser = server.lanes.read.admit("graph query parse", &token).await?;
+                drop(parser);
+                server
+                    .published_for_revisions(
+                        super::wire::ErrorPhase::Read,
+                        deadline,
+                        super::StoreRead::Unread,
+                    )
+                    .await?;
+                assert_eq!(deadline.remaining(), Duration::from_millis(100));
+                Ok::<_, Box<dyn std::error::Error>>(())
+            };
+            let timed = server.timed_request(tokio::time::Instant::now(), "search", answer);
+            let (result, ()) = tokio::join!(timed, release);
+            result??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_source_timeout_releases_a_worker_already_reading_bytes() -> TestResult {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let directory = tempfile::tempdir()?;
+        fs::write(directory.path().join("file"), vec![b'x'; 256 * 1024])?;
+        super::hermetic_workspace(
+            directory.path(),
+            "[server]\nnum_workers=1\n[server.timeouts]\nsources='100ms'\n",
+        )?;
+        let assembled = unsupervised_server(directory.path()).await?;
+        let server = &assembled.server;
+        let checks = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&checks);
+        let (send, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let hold = move |ended: &tokio_util::sync::CancellationToken| {
+            // The first chunk has been read and the worker still owns its permit.
+            if observed.fetch_add(1, Ordering::Relaxed) == 1 {
+                let began = std::time::Instant::now();
+                while !ended.is_cancelled() && began.elapsed() < Duration::from_secs(2) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let _ = send.send(ended.is_cancelled());
+            }
+        };
+        let answer = server.read_source_resource("rift://source?namespace=local&path=file");
+        let read = super::source::BYTE_READ.scope(Arc::new(hold), answer);
+        let failure = server
+            .timed_request(tokio::time::Instant::now(), "sources", read)
+            .await
+            .expect_err("the byte read is held");
+        assert!(
+            failure.to_string().contains("server.timeouts.sources"),
+            "{failure}"
+        );
+        assert!(checks.load(Ordering::Relaxed) >= 2);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), received.recv()).await?,
+            Some(true)
+        );
+        let _permit = tokio::time::timeout(
+            Duration::from_secs(1),
+            server.lanes.read.operations.acquire(),
+        )
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn each_tool_timeout_includes_the_wait_for_a_worker() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        super::hermetic_workspace(
+            directory.path(),
+            r#"
+[server]
+num_workers = 1
+[server.timeouts]
+index = "1s"
+symbols = "41ms"
+sources = "42ms"
+change = "43ms"
+edges = "44ms"
+flows = "45ms"
+search = "46ms"
+map = "47ms"
+"#,
+        )?;
+        let assembled = unsupervised_server(directory.path()).await?;
+        let mut server = assembled.server.clone();
+        // Let parsing, capture and store validation use the read worker.
+        // Hold both the read and graph workers once the index is ready.
+        server.hold_tool_workers = true;
+        let (transport, connection) = tokio::io::duplex(64 * 1024);
+        let (serving, client) = tokio::join!(server.serve(transport), ().serve(connection));
+        let (serving, client) = (serving?, client?);
+        let symbol = symbol_request("rift://symbol/rust/beacon")?;
+        let address = &symbol["symbol"];
+        let source = "rift://source?namespace=local&path=lib.rs";
+        for (tool, time, params) in [
+            ("symbols", "41ms", symbol.clone()),
+            ("sources", "42ms", json!({"source": source})),
+            ("change", "43ms", json!({})),
+            ("edges", "44ms", symbol.clone()),
+            ("flows", "45ms", json!({"from": address, "to": address})),
+            ("search", "46ms", json!({"query": "ASK {}"})),
+        ] {
+            let request = CallToolRequestParams::new(tool).with_arguments(arguments(&params)?);
+            let answer = client.call_tool(request).await?;
+            assert_eq!(answer.is_error, Some(true), "{answer:?}");
+            let text = &answer.content[0].as_text().ok_or("error text")?.text;
+            assert!(
+                text.contains(&format!("server.timeouts.{tool}")) && text.contains(time),
+                "{text}"
+            );
+        }
+        for (uri, key, time) in [("rift://map", "map", "47ms"), (source, "sources", "42ms")] {
+            let error = client
+                .read_resource(rmcp::model::ReadResourceRequestParams::new(uri))
+                .await
+                .expect_err("the worker is busy")
+                .to_string();
+            assert!(
+                error.contains(&format!("server.timeouts.{key}")) && error.contains(time),
+                "{error}"
+            );
+        }
+        client.cancel().await?;
+        serving.cancel().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_graph_query_no_worker_was_free_for_says_so() -> TestResult {
         use rift_protocol::query::{QueryLanguage, QueryParams};
 
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        super::hermetic_workspace(directory.path(), "[server]\nreadiness_timeout = '1s'\n")?;
+        super::hermetic_workspace(directory.path(), "[server]\ntimeouts.index = '1s'\n")?;
         let mut assembled = unsupervised_server(directory.path()).await?;
-        assembled.server.lanes = super::WorkerLanes::isolated(1, 2_000);
+        assembled.server.lanes = super::WorkerLanes::isolated(1);
         let permit = Arc::clone(&assembled.server.lanes.read.operations)
             .acquire_owned()
             .await?;
@@ -9520,7 +10117,7 @@ done
             return Err("an unavailable graph worker must exhaust the request deadline".into());
         };
         assert!(
-            format!("{failure:?}").contains("rift.server.read_capacity_timeout"),
+            format!("{failure:?}").contains("rift.server.read_unavailable"),
             "{failure:?}"
         );
         let budget = Duration::from_secs(1);
@@ -9576,7 +10173,7 @@ done
         super::hermetic_workspace(
             directory.path(),
             &format!(
-                "[server]\nreadiness_timeout = '1s'\n[languages.rust.lsp]\ncommand = ['sh', {}]\n",
+                "[server]\ntimeouts.index = '1s'\n[languages.rust.lsp]\ncommand = ['sh', {}]\n",
                 serde_json::to_string(&script)?
             ),
         )?;
@@ -9675,7 +10272,7 @@ done
                 directory.path(),
                 &format!(
                     concat!(
-                        "[server]\nreadiness_timeout = '1s'\n",
+                        "[server]\ntimeouts.index = '1s'\n",
                         "[languages.rust.lsp]\ncommand = ['sh', {}, {}]\n",
                     ),
                     serde_json::to_string(&script)?,
@@ -9745,7 +10342,7 @@ done
             directory.path(),
             &format!(
                 concat!(
-                    "[server]\nreadiness_timeout = '3s'\n",
+                    "[server]\ntimeouts.index = '3s'\n",
                     "[languages.rust.lsp]\nsettle_delay = '10ms'\ncommand = ['sh', {}]\n",
                 ),
                 serde_json::to_string(&script)?,
@@ -9942,7 +10539,7 @@ done
         captured_python_traversal_metadata(directory.path())?;
         super::hermetic_workspace(
             directory.path(),
-            "[server]\nreadiness_timeout = '30s'\n\
+            "[server]\ntimeouts.index = '30s'\n\
              [languages.python.lsp]\nembedded = 'ty'\n\
              retry = { attempts = 2, delay = '1ms', delay_limit = '1ms' }\n",
         )?;
@@ -10435,7 +11032,7 @@ done
         rift_history::fixture::init(directory.path());
         captured_rust_traversal_metadata(directory.path())?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        super::hermetic_workspace(directory.path(), "[server]\nreadiness_timeout = '30s'\n")?;
+        super::hermetic_workspace(directory.path(), "[server]\ntimeouts.index = '30s'\n")?;
         rift_history::fixture::commit_all(directory.path(), "introduce beacon");
         let (mut held, gate) = HeldAnalysis::new();
         let assembled = RiftMcp::assemble_settled(
@@ -11178,7 +11775,7 @@ done
     async fn a_comparison_awaits_its_commit_while_a_save_is_built() -> TestResult {
         let directory = tempfile::tempdir()?;
         let root = fs::canonicalize(directory.path())?;
-        super::hermetic_workspace(&root, "[server]\nreadiness_timeout = '1s'\n")?;
+        super::hermetic_workspace(&root, "[server]\ntimeouts.index = '1s'\n")?;
         fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
         rift_history::fixture::init(&root);
         rift_history::fixture::commit_all(&root, "one function");
@@ -11239,7 +11836,7 @@ done
     async fn a_comparison_prepares_a_commit_no_event_reported() -> TestResult {
         let directory = tempfile::tempdir()?;
         let root = fs::canonicalize(directory.path())?;
-        super::hermetic_workspace(&root, "[server]\nreadiness_timeout = '1s'\n")?;
+        super::hermetic_workspace(&root, "[server]\ntimeouts.index = '1s'\n")?;
         fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
         rift_history::fixture::init(&root);
         rift_history::fixture::commit_all(&root, "one function");
@@ -11583,13 +12180,13 @@ done
                 TestResult::Ok(answer.warnings.contains(&pending))
             }
         };
-        let pending_in_map = |published: &PublishedWorkspace| {
-            published
-                .workspace_map()
+        let pending_in_map = |published: &PublishedWorkspace| -> TestResult<usize> {
+            Ok(published
+                .workspace_map(&|| false)?
                 .warnings
                 .iter()
                 .filter(|warning| matches!(warning, ReadWarning::DependencyContextPending))
-                .count()
+                .count())
         };
 
         let budget = server.request_deadline().await.budget();
@@ -11599,7 +12196,7 @@ done
         let walk_during = walk().await;
         let flows_during = flows().await;
         let published_during = current_publication(&server).await;
-        let map_during = pending_in_map(&published_during);
+        let map_during = pending_in_map(&published_during)?;
         let held_symbol_during = symbols(&seed).await;
         let library_symbol_during = symbols("rift://symbol/rust/std/vec#Vec").await;
         let incoming_during = edges("in").await;
@@ -11618,7 +12215,7 @@ done
         let other_warnings = during.warnings.len() - 1;
 
         let known = server.known_dependency_context().await;
-        assert_eq!(pending_in_map(&known), 0, "the map is built again");
+        assert_eq!(pending_in_map(&known)?, 0, "the map is built again");
         assert_eq!(walk().await?, 0, "an outgoing local walk");
         assert_eq!(flows().await?, 0, "local flows");
         let after = read().await?;
@@ -11632,7 +12229,7 @@ done
     fn package_configuration(endpoint: &str) -> String {
         format!(
             "[global]\nenabled = true\nendpoint = \"{endpoint}\"\nattempts = 1\n\
-             request_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n\n\
+             timeouts.request = \"1s\"\ntimeouts.connect = \"100ms\"\n\n\
              [[dependencies.packages]]\nmanager = \"cargo\"\nregistry = \"crates.io\"\n\
              name = \"demo\"\nversion = \"1.0.0\"\n"
         )
@@ -11959,6 +12556,13 @@ done
         let (saved, _) = server.capture_tree(&current).await?;
         assert!(saved.get(&source).is_some(), "{saved:?}");
         Ok(())
+    }
+
+    impl RiftMcp {
+        pub(crate) fn delay_capture(&self, duration: Duration) {
+            let root = self.root.clone();
+            self.force_capture_after(duration, move |current| captured_tree(&root, current));
+        }
     }
 
     /// Most one test waits for a request the bounded loop answers on its own.
@@ -12513,7 +13117,7 @@ done
     async fn a_read_over_files_that_never_rest_ends_at_its_deadline() -> TestResult {
         let directory = tempfile::tempdir()?;
         let root = fs::canonicalize(directory.path())?;
-        super::hermetic_workspace(&root, "[server]\nreadiness_timeout = '1s'\n")?;
+        super::hermetic_workspace(&root, "[server]\ntimeouts.index = '1s'\n")?;
         fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
         let assembled = unsupervised_server(&root).await?;
         let captures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -12552,8 +13156,7 @@ done
     async fn a_read_waits_for_the_end_of_a_git_command_that_writes_files() -> TestResult {
         let directory = tempfile::tempdir()?;
         let root = fs::canonicalize(directory.path())?;
-        let configuration =
-            "[server]\nversion_control_timeout = '30s'\nreadiness_timeout = '60s'\n";
+        let configuration = "[server]\ntimeouts.git = '30s'\ntimeouts.index = '60s'\n";
         super::hermetic_workspace(&root, configuration)?;
         let write = |file: &str, branch: &str| {
             let text = format!("pub fn branch_{branch}_{file}() {{}}\n");
@@ -12633,7 +13236,7 @@ done
 
         let directory = tempfile::tempdir()?;
         let root = fs::canonicalize(directory.path())?;
-        super::hermetic_workspace(&root, "[server]\nreadiness_timeout = '1s'\n")?;
+        super::hermetic_workspace(&root, "[server]\ntimeouts.index = '1s'\n")?;
         fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
         let assembled = unsupervised_server(&root).await?;
         let server = &assembled.server;
@@ -12937,7 +13540,7 @@ done
     async fn a_read_of_a_pending_edit_fails_with_progress() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        super::hermetic_workspace(directory.path(), "[server]\nreadiness_timeout = \"1s\"\n")?;
+        super::hermetic_workspace(directory.path(), "[server]\ntimeouts.index = \"1s\"\n")?;
         let assembled = unsupervised_server(directory.path()).await?;
         let server = &assembled.server;
         fs::write(directory.path().join("lib.rs"), "pub fn lantern() {}\n")?;
@@ -12966,7 +13569,7 @@ done
     async fn a_read_waits_for_configuration_acceptance_before_answering() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        super::hermetic_workspace(directory.path(), "[server]\nreadiness_timeout = \"1s\"\n")?;
+        super::hermetic_workspace(directory.path(), "[server]\ntimeouts.index = \"1s\"\n")?;
         let assembled = unsupervised_server(directory.path()).await?;
         let server = &assembled.server;
         fs::write(directory.path().join("lib.rs"), "pub fn lantern0() {}\n")?;
@@ -12974,7 +13577,7 @@ done
             .validation
             .observe_paths([CoreProjectPath::new("lib.rs")?])?;
         publish_behind(&assembled, "pub fn lantern1() {}\n".to_owned()).await?;
-        super::hermetic_workspace(directory.path(), "[server]\nreadiness_timeout = \"0ms\"\n")?;
+        super::hermetic_workspace(directory.path(), "[server]\ntimeouts.index = \"0ms\"\n")?;
 
         let error = tokio::time::timeout(UNWAITED_READ_MAX, search_symbols(server, "beacon"))
             .await
@@ -13007,7 +13610,7 @@ done
             )
             .expect("the source edit must land");
             if round == super::INDEX_CAPTURE_ATTEMPTS_MAX {
-                super::hermetic_workspace(&root, "[server]\nreadiness_timeout = \"0ms\"\n")
+                super::hermetic_workspace(&root, "[server]\ntimeouts.index = \"0ms\"\n")
                     .expect("the configuration edit must land");
             }
             captured_tree(&root, current)
@@ -13113,7 +13716,7 @@ done
     }
 
     /// A server whose workspace database pools one connection, waiting at most the least
-    /// `[search] busy_timeout` for it, with its lexical lane held at the gate so no write
+    /// `search.timeouts.database` for it, with its lexical lane held at the gate so no write
     /// takes that connection; returns the database to hold the connection through.
     async fn server_over_one_slot(
         root: &std::path::Path,
@@ -13125,7 +13728,7 @@ done
         fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
         super::hermetic_workspace(
             root,
-            "\n[search]\npool_slots = 1\nbusy_timeout = \"100ms\"\n",
+            "\n[search]\npool_slots = 1\ntimeouts.database = \"100ms\"\n",
         )?;
         let storage = WorkspaceStorage::open(root).await?;
         let database = storage.database();
@@ -13643,7 +14246,7 @@ done
     #[tokio::test]
     async fn an_internal_search_ends_with_its_request_and_frees_its_permit() -> TestResult {
         let (directory, mut assembled) = unsupervised_fixture().await?;
-        assembled.server.lanes = super::WorkerLanes::isolated(1, 60_000);
+        assembled.server.lanes = super::WorkerLanes::isolated(1);
         let root = directory.path().to_path_buf();
         assembled
             .server
@@ -13931,7 +14534,7 @@ done
     async fn a_search_deadline_reports_the_held_lexical_commit() -> TestResult {
         let directory = tempfile::tempdir()?;
         let (server, _double) =
-            server_over_gated_store(directory.path(), "[server]\nreadiness_timeout = \"1s\"\n")
+            server_over_gated_store(directory.path(), "[server]\ntimeouts.index = \"1s\"\n")
                 .await?;
         let progress = server
             .index_status()
@@ -15738,7 +16341,7 @@ done
     async fn a_search_that_lists_its_hits_takes_no_place_of_a_graph_query() -> TestResult {
         let (_directory, mut assembled) = unsupervised_fixture().await?;
         search_after_population(&assembled.server, "beacon").await?;
-        assembled.server.lanes = super::WorkerLanes::isolated(2, 60_000);
+        assembled.server.lanes = super::WorkerLanes::isolated(2);
         let server = &assembled.server;
         let joined = "SELECT ?target { SERVICE :search { ?hit :query 'beacon'; :scope 'local'; \
              :target 'symbol'; :symbol ?symbol } ?symbol :calls ?target }";
@@ -15758,10 +16361,9 @@ done
 
         assert_eq!(query_rows(server, &files_holding("beacon")).await?, Some(1));
 
-        server.lanes.set_queue_timeout(Duration::from_millis(200));
-        let deadline = RequestDeadline::starting(Duration::from_secs(60));
+        let deadline = RequestDeadline::starting(Duration::from_millis(200));
         let refused = query_failure(server, joined, deadline).await?;
-        assert_eq!(refused.slug(), errors::server::read_capacity_timeout::SLUG);
+        assert_eq!(refused.slug(), errors::server::read_unavailable::SLUG);
         assert!(refused.to_string().contains("graph query"), "{refused}");
 
         release.send(())?;
@@ -15816,12 +16418,12 @@ done
         let directory = tempfile::tempdir()?;
         let root = directory.path().canonicalize()?;
         rift_history::fixture::init(&root);
-        super::hermetic_workspace(&root, "[server]\nreadiness_timeout = \"30s\"\n")?;
+        super::hermetic_workspace(&root, "[server]\ntimeouts.index = \"30s\"\n")?;
         fs::write(root.join("index.ts"), source)?;
         rift_history::fixture::commit_all(&root, "seed");
         let mut server = RiftMcp::build_settled(&root, WorkspaceIndexLimits::default()).await?;
         search_after_population(&server, "lantern").await?;
-        server.lanes = super::WorkerLanes::isolated(1, 30_000);
+        server.lanes = super::WorkerLanes::isolated(1);
         Ok((directory, server))
     }
 

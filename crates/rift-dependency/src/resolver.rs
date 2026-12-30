@@ -87,7 +87,7 @@ impl fmt::Display for ResolverName {
 ///
 /// The program is a bare name the inputs resolve on their own `PATH`; the pass never
 /// names an absolute executable. The run is bounded by the inputs' own wall-clock
-/// timeout, which the `[dependencies]` table's `command_timeout` sets, by
+/// timeout, which the `dependencies.timeouts.command` sets, by
 /// [`TOOLCHAIN_OUTPUT_BYTES_MAX`], and by the inputs' cancellation, which ends a run
 /// the server is stopping.
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -143,12 +143,13 @@ impl WorkspaceSourcePolicy {
     /// # Errors
     /// Refuses hidden paths, symlinks, unavailable files, concurrent writes and oversized files.
     pub fn source_bytes(&self, path: &str) -> Result<(Vec<u8>, FileStat), RiftError> {
-        self.source_bytes_with(path, |_| {})
+        self.source_bytes_with(path, &|| false, |_| {})
     }
 
     fn source_bytes_with(
         &self,
         path: &str,
+        cancelled: &dyn Fn() -> bool,
         mut observe: impl FnMut(SourceReadStep),
     ) -> Result<(Vec<u8>, FileStat), RiftError> {
         let limits = self.source_limits();
@@ -175,7 +176,15 @@ impl WorkspaceSourcePolicy {
         let opened = open_below(self, path)?;
         observe(SourceReadStep::Opened);
         opened.validate(self, path, &absolute, stat)?;
-        let bytes = crate::workspace::read_file_bytes(&opened.file, &absolute, limits)?;
+        let reader = SourceReader {
+            file: &opened.file,
+            cancelled,
+        };
+        let bytes = crate::workspace::read_file_bytes(reader, &absolute, limits);
+        if cancelled() {
+            return errors::server::read_cancelled().fail();
+        }
+        let bytes = bytes?;
         observe(SourceReadStep::Read);
         opened.validate(self, path, &absolute, stat)?;
         if bytes.len() > limits.file_bytes_max() {
@@ -199,18 +208,20 @@ impl WorkspaceSourcePolicy {
         &self,
         path: &str,
         pauses: &mut u32,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(Vec<u8>, FileStat), RiftError> {
-        self.settled_source_bytes_with(path, pauses, |_| {})
+        self.settled_source_bytes_with(path, pauses, cancelled, |_| {})
     }
 
     fn settled_source_bytes_with(
         &self,
         path: &str,
         pauses: &mut u32,
+        cancelled: &dyn Fn() -> bool,
         mut observe: impl FnMut(SourceReadStep),
     ) -> Result<(Vec<u8>, FileStat), RiftError> {
         loop {
-            match self.source_bytes_with(path, &mut observe) {
+            match self.source_bytes_with(path, cancelled, &mut observe) {
                 Err(error)
                     if *pauses > 0
                         && error.slug() == errors::server::read_source_changing::SLUG =>
@@ -229,6 +240,22 @@ enum SourceReadStep {
     Validated,
     Opened,
     Read,
+}
+
+/// Keep the same bounded read as capture, checking the request between chunks.
+struct SourceReader<'a> {
+    file: &'a File,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+impl std::io::Read for SourceReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if (self.cancelled)() {
+            return Err(std::io::Error::other("source read cancelled"));
+        }
+        let size = buffer.len().min(64 * 1024);
+        self.file.read(&mut buffer[..size])
+    }
 }
 
 struct OpenedSource {
@@ -1007,7 +1034,7 @@ mod contract_tests {
             let mut read = false;
             let mut changed = false;
             let mut blocked = false;
-            let result = policy.source_bytes_with("file", |observed| {
+            let result = policy.source_bytes_with("file", &|| false, |observed| {
                 read |= observed == SourceReadStep::Read;
                 if observed == step {
                     if let Err(error) = std::fs::rename(root.join("file"), root.join("FILE")) {
@@ -1067,8 +1094,11 @@ mod contract_tests {
                 let file = directory.path().join("root/file");
                 let mut saved = false;
                 let mut pauses = WorkspaceSourcePolicy::READ_PAUSES_MAX;
-                let (bytes, stat) =
-                    policy.settled_source_bytes_with("file", &mut pauses, |observed| {
+                let (bytes, stat) = policy.settled_source_bytes_with(
+                    "file",
+                    &mut pauses,
+                    &|| false,
+                    |observed| {
                         if observed != step || std::mem::replace(&mut saved, true) {
                             return;
                         }
@@ -1079,7 +1109,8 @@ mod contract_tests {
                         } else {
                             std::fs::write(&file, "the new text").expect("write the file");
                         }
-                    })?;
+                    },
+                )?;
                 assert_eq!(bytes, b"the new text", "{step:?}, replaced {replaced}");
                 assert_eq!(stat, FileStat::of(&std::fs::symlink_metadata(&file)?));
                 assert_eq!(pauses, WorkspaceSourcePolicy::READ_PAUSES_MAX - 1);
@@ -1097,7 +1128,7 @@ mod contract_tests {
         for tries in [WorkspaceSourcePolicy::READ_PAUSES_MAX + 1, 1] {
             let mut saves = 0;
             let refused = policy
-                .settled_source_bytes_with("file", &mut pauses, |observed| {
+                .settled_source_bytes_with("file", &mut pauses, &|| false, |observed| {
                     if observed == SourceReadStep::Read {
                         saves += 1;
                         let length = std::fs::metadata(&file).expect("file length").len();
@@ -1128,7 +1159,7 @@ mod contract_tests {
                 let mut tries = 0;
                 let mut pauses = WorkspaceSourcePolicy::READ_PAUSES_MAX;
                 let refused = policy
-                    .settled_source_bytes_with("file", &mut pauses, |observed| {
+                    .settled_source_bytes_with("file", &mut pauses, &|| false, |observed| {
                         tries += u32::from(observed == SourceReadStep::Validated);
                         if tries == linked_try && observed == step {
                             std::fs::remove_file(&file).expect("remove the file");
@@ -1193,7 +1224,7 @@ mod contract_tests {
                 )?;
                 let mut blocked = false;
                 let mut changed = false;
-                let result = policy.source_bytes_with("file", |observed| {
+                let result = policy.source_bytes_with("file", &|| false, |observed| {
                     if observed != step {
                         return;
                     }
@@ -1247,7 +1278,7 @@ mod contract_tests {
             )?;
             let mut changed = false;
             let mut read = false;
-            let result = policy.source_bytes_with("file", |observed| {
+            let result = policy.source_bytes_with("file", &|| false, |observed| {
                 read |= observed == SourceReadStep::Read;
                 if observed == step {
                     let target = if replace_root {

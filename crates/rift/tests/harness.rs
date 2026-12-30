@@ -101,7 +101,7 @@ pub(crate) fn command_path(folder: &Path) -> TestResult<String> {
 ///
 /// The bounds nest, each inside the next, so the innermost one that trips is
 /// the one a failing case reports: the proxy's forward budget, which
-/// [`FIXTURE_READINESS_TIMEOUT`] and [`FIXTURE_WORKER_QUEUE_TIMEOUT`] set,
+/// [`FIXTURE_READINESS_TIMEOUT`] and the tool timeouts set,
 /// ends inside this bound, and this bound ends inside nextest's one-minute
 /// deadline. It also covers the proxy's start window, the longest a refusal to
 /// start takes. `mcp_proxy`'s `proxied_forward_budget_ends_inside_the_call_bound`
@@ -114,21 +114,10 @@ pub(crate) const PROXIED_ENGINE_CALL_MAX: Duration = Duration::from_mins(2);
 /// referencing it.
 pub(crate) const LIBRARY: &str = "pub fn beacon() {}\n";
 
-/// `[server] readiness_timeout` of every fixture but the engine one.
+/// `server.timeouts.index` of every fixture but the engine one.
 ///
-/// With [`FIXTURE_WORKER_QUEUE_TIMEOUT`] and the proxy's answer grace it makes
-/// the forward budget the proxy gives each request, which ends inside
-/// [`PROXIED_CALL_MAX`]. The shipped defaults make a budget past both that
-/// bound and nextest's deadline, so a server that stopped answering would end
-/// a case with no report. The fixture indexes a handful of files, far inside
-/// this bound.
 pub(crate) const FIXTURE_READINESS_TIMEOUT: rift_protocol::configuration::Duration =
     rift_protocol::configuration::Duration::from_millis(15_000);
-/// `[server] worker_queue_timeout` of every fixture but the engine one; see
-/// [`FIXTURE_READINESS_TIMEOUT`].
-pub(crate) const FIXTURE_WORKER_QUEUE_TIMEOUT: rift_protocol::configuration::Duration =
-    rift_protocol::configuration::Duration::from_millis(5_000);
-
 /// A workspace fixture: one Rust source and a `rift.toml` whose
 /// `[server]` idle timeout reaps any orphaned server within a minute and
 /// whose server binds an [`assigned_port`].
@@ -201,7 +190,7 @@ const PROBES_DISABLED: &str = "[dependencies]\nresolution = \"static\"\n";
 
 /// One fixture workspace holding `files` and a `rift.toml` carrying the orphan-safety idle
 /// timeout, the request bounds [`FIXTURE_READINESS_TIMEOUT`] and
-/// [`FIXTURE_WORKER_QUEUE_TIMEOUT`], and `extra_toml` - an LSP configuration, a `[source]`
+/// and `extra_toml` - an LSP configuration, a `[source]`
 /// policy, or another table a case needs beyond what every fixture already carries. It runs
 /// no version probe; see [`PROBES_DISABLED`].
 pub(crate) fn laid_out_workspace(
@@ -220,9 +209,8 @@ pub(crate) fn bounded_workspace(
     extra_toml: &str,
 ) -> TestResult<tempfile::TempDir> {
     let request_bounds = format!(
-        "readiness_timeout = \"{}\"\nworker_queue_timeout = \"{}\"\n",
-        String::from(FIXTURE_READINESS_TIMEOUT),
-        String::from(FIXTURE_WORKER_QUEUE_TIMEOUT)
+        "timeouts.index = \"{}\"\n",
+        String::from(FIXTURE_READINESS_TIMEOUT)
     );
     fixture_workspace(files, tables, &request_bounds, extra_toml)
 }
@@ -245,7 +233,7 @@ fn fixture_workspace(
     }
     fs::write(
         directory.path().join("rift.toml"),
-        format!("{tables}[server]\nidle_timeout = \"60s\"\n{server_keys}{extra_toml}"),
+        format!("{tables}[server]\ntimeouts.idle = \"60s\"\n{server_keys}{extra_toml}"),
     )?;
     Ok(directory)
 }

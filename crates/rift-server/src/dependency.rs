@@ -29,7 +29,7 @@ const STATIC_RESOLUTION_REASON: &str = "resolution = static: toolchains are not 
 const CANCELLED_REASON: &str = "cancelled";
 
 /// How the inputs answer a version probe: whether one runs at all, and how long it may
-/// take. Read from the `[dependencies]` table's `resolution` and `command_timeout`.
+/// take. Read from the `[dependencies]` table's `resolution` and `timeouts.command`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ResolutionPolicy {
     collection: rift_protocol::dependencies::DependenciesCollectionConfiguration,
@@ -44,7 +44,7 @@ impl From<&DependenciesConfiguration> for ResolutionPolicy {
         Self {
             execution: configuration.resolution == DependencyResolution::Auto,
             collection: configuration.collection,
-            command_timeout: Duration::from_millis(configuration.command_timeout.milliseconds()),
+            command_timeout: Duration::from_millis(configuration.timeouts.command.milliseconds()),
         }
     }
 }
@@ -568,7 +568,9 @@ mod tests {
     #[test]
     fn test_policy_reads_resolution_and_command_timeout_from_the_table() {
         let table = DependenciesConfiguration {
-            command_timeout: rift_protocol::configuration::Duration::from_millis(5_000),
+            timeouts: rift_protocol::dependencies::DependenciesTimeouts {
+                command: rift_protocol::configuration::Duration::from_millis(5_000),
+            },
             ..DependenciesConfiguration::default()
         };
         let policy = ResolutionPolicy::from(&table);
@@ -914,7 +916,9 @@ mod tests {
     fn test_probe_killed_at_the_timeout_records_the_timeout_outcome() {
         let directory = tempfile::tempdir().expect("tempdir");
         let table = DependenciesConfiguration {
-            command_timeout: rift_protocol::configuration::Duration::from_millis(200),
+            timeouts: rift_protocol::dependencies::DependenciesTimeouts {
+                command: rift_protocol::configuration::Duration::from_millis(200),
+            },
             ..DependenciesConfiguration::default()
         };
         let mut inputs = FilesystemInputs::new(ResolutionPolicy::from(&table));

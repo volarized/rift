@@ -234,7 +234,7 @@ impl TokenCheck {
 /// so `rift mcp` reaches the server the same way.
 /// The returned handle's listener is already accepting. Serving ends when
 /// `shutdown` cancels, an authorized `POST /api/stop` arrives, or the
-/// accepted `server.idle_timeout` passes after the last authorized request
+/// accepted `server.timeouts.idle` passes after the last authorized request
 /// completes while no request remains active.
 ///
 /// # Errors
@@ -2482,7 +2482,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_time_a_server_takes_to_start_is_no_idle_time() {
         let idle_after = |seconds: u64| ServerConfiguration {
-            idle_timeout: rift_protocol::configuration::Duration::from_millis(seconds * 1_000),
+            timeouts: rift_protocol::configuration::ServerTimeouts {
+                idle: rift_protocol::configuration::Duration::from_millis(seconds * 1_000),
+                ..rift_protocol::configuration::ServerTimeouts::default()
+            },
             ..ServerConfiguration::default()
         };
         let idle = Arc::new(IdleTracker::new());

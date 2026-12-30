@@ -1173,7 +1173,7 @@ async fn a_runtime_walk_with_captured_sources_matches_the_served_schema() -> Tes
     .await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"10s\"\nconnect_timeout = \"5s\"\n\n\
+         timeouts.request = \"10s\"\ntimeouts.connect = \"5s\"\n\n\
          [languages.python.lsp]\nembedded = \"ty\"\n",
         global.endpoint
     );

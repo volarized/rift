@@ -926,8 +926,8 @@ async fn a_flow_into_the_standard_library_ends_at_its_file_line_and_release() ->
     .await?;
     let configuration = format!(
         "[global]\nenabled = true\n\
-         endpoint = \"{}\"\nattempts = 1\nrequest_timeout = \"60s\"\n\
-         connect_timeout = \"5s\"\n",
+         endpoint = \"{}\"\nattempts = 1\ntimeouts.request = \"60s\"\n\
+         timeouts.connect = \"5s\"\n",
         fixture.endpoint
     );
     let (_directory, client, task) = served_workspace(&DOCS_FILES, Some(configuration)).await?;

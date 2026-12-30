@@ -41,7 +41,8 @@ fn saved_index_and_commit_read_distinct_bytes_and_refs_replay_after_movement() -
     fs::write(root.join("file.bin"), b"committed\r\n")?;
     commit_all(root, "initial");
     let (policy, cache) = reader(root);
-    let read = |address: &SourceAddress| super::local_source_bytes(address, &policy, &cache);
+    let read =
+        |address: &SourceAddress| super::local_source_bytes(address, &policy, &cache, &|| false);
     let committed = read(&address(&[("revision", "main")], "file.bin"))?;
     assert_eq!(committed.bytes(), b"committed\r\n");
     let pinned = committed.address().clone();
@@ -79,7 +80,8 @@ fn slices_use_original_bytes_including_empty_and_non_utf8_ranges() -> TestResult
     )?;
     commit_all(directory.path(), "original binary bytes");
     let (policy, cache) = reader(directory.path());
-    let read = |address: &SourceAddress| super::local_source_bytes(address, &policy, &cache);
+    let read =
+        |address: &SourceAddress| super::local_source_bytes(address, &policy, &cache, &|| false);
     for selectors in [vec![], vec![("cached", "true")], vec![("revision", "HEAD")]] {
         let whole = address(&selectors, "file.bin");
         for (start, end, expected) in [
@@ -146,7 +148,8 @@ fn unmerged_index_and_intent_to_add_never_read_saved_bytes() -> TestResult {
     assert!(intent.status.success());
     assert!(String::from_utf8(intent.stdout)?.contains("flags: 20004000"));
     let (policy, cache) = reader(root);
-    let read = |address: &SourceAddress| super::local_source_bytes(address, &policy, &cache);
+    let read =
+        |address: &SourceAddress| super::local_source_bytes(address, &policy, &cache, &|| false);
     assert_eq!(read(&address(&[], "intent"))?.bytes(), b"saved only");
     assert_eq!(
         read(&address(&[("revision", "main")], "file"))?.bytes(),
@@ -169,7 +172,8 @@ fn same_objects_share_bytes_without_sharing_contributions_or_syntax() -> TestRes
     }
     commit_all(root, "identical objects");
     let (policy, cache) = reader(root);
-    let read = |address: &SourceAddress| super::local_source_bytes(address, &policy, &cache);
+    let read =
+        |address: &SourceAddress| super::local_source_bytes(address, &policy, &cache, &|| false);
     let first = read(&address(&[("revision", "HEAD")], "a.rs"))?;
     let second = read(&address(&[("cached", "true")], "b.txt"))?;
     assert!(Arc::ptr_eq(&first.bytes, &second.bytes));
@@ -192,7 +196,8 @@ fn links_and_linked_parents_are_refused_in_saved_index_and_commit() -> TestResul
     std::os::unix::fs::symlink("real", root.join("parent"))?;
     commit_all(root, "links");
     let (policy, cache) = reader(root);
-    let read = |address: &SourceAddress| super::local_source_bytes(address, &policy, &cache);
+    let read =
+        |address: &SourceAddress| super::local_source_bytes(address, &policy, &cache, &|| false);
     for state in [vec![], vec![("cached", "true")], vec![("revision", "HEAD")]] {
         for path in ["link", "parent/file", ".git/config", ".rift/file"] {
             assert!(read(&address(&state, path)).is_err(), "{state:?}: {path}");
@@ -231,12 +236,14 @@ fn a_linked_folder_outside_the_root_serves_no_file() -> TestResult {
                 &TextFileInclusion::default(),
                 path,
             )
-            .and_then(|policy| super::resolved_file(&address(&state, path), &policy, &cache))
+            .and_then(|policy| {
+                super::resolved_file(&address(&state, path), &policy, &cache, &|| false)
+            })
             .map(|file| file.bytes);
-            let beside =
-                super::resolved_file(&address(&state, path), &whole, &cache).map(|file| file.bytes);
+            let beside = super::resolved_file(&address(&state, path), &whole, &cache, &|| false)
+                .map(|file| file.bytes);
             let among = files
-                .read(&address(&state, path), &cache)
+                .read(&address(&state, path), &cache, &|| false)
                 .map(|(_, bytes)| bytes);
             [alone, beside, among]
         };
@@ -295,9 +302,12 @@ fn a_closed_file_or_folder_is_refused_by_its_path_in_the_project() -> TestResult
         for path in paths {
             let address = address(&[], path);
             let alone = policy(Some(path))
-                .and_then(|policy| super::resolved_file(&address, &policy, &cache));
+                .and_then(|policy| super::resolved_file(&address, &policy, &cache, &|| false));
             let alone = alone.err().ok_or("a refusal")?.to_string();
-            let among = files.read(&address, &cache).err().ok_or("a refusal")?;
+            let among = files
+                .read(&address, &cache, &|| false)
+                .err()
+                .ok_or("a refusal")?;
             assert_eq!(among.to_string(), alone);
             refusals.push(alone);
         }
@@ -311,7 +321,7 @@ fn a_closed_file_or_folder_is_refused_by_its_path_in_the_project() -> TestResult
         let unshown = refusals(&hidden);
         let stored = policy(Some("pkg/deep/file")).and_then(|policy| {
             let committed = address(&[("revision", "HEAD")], "pkg/deep/file");
-            super::resolved_file(&committed, &policy, &cache)
+            super::resolved_file(&committed, &policy, &cache, &|| false)
         });
         set(0o755, 0o644)?;
         let refused = |entry: &str| {
@@ -348,7 +358,7 @@ fn a_folder_that_the_rules_hide_is_refused_as_a_missing_one() -> TestResult {
         let (limits, source) = (WorkspaceIndexLimits::default(), SourceVisibility::default());
         let text = TextFileInclusion::default();
         let policy = WorkspaceSourcePolicy::for_source(root, limits, &source, &text, path)?;
-        let read = super::local_source_bytes(&address(selectors, path), &policy, &cache);
+        let read = super::local_source_bytes(&address(selectors, path), &policy, &cache, &|| false);
         let refusal = read.err().ok_or("a refusal")?.to_string();
         Ok::<_, Box<dyn std::error::Error>>(refusal.replace(path, "missing"))
     };
@@ -385,7 +395,7 @@ fn a_closed_folder_is_named_only_by_its_own_name() -> TestResult {
             TextFileInclusion::default(),
         );
         let policy = WorkspaceSourcePolicy::for_source(root, limits, &source, &text, path)?;
-        let read = super::local_source_bytes(&address(&[], path), &policy, &cache);
+        let read = super::local_source_bytes(&address(&[], path), &policy, &cache, &|| false);
         Ok::<_, Box<dyn std::error::Error>>(read.err().ok_or("a refusal")?)
     };
     let set = |mode: u32| {
@@ -452,9 +462,9 @@ fn a_file_saved_during_its_read_answers() -> TestResult {
             });
             start.wait();
             if round % 2 == 0 {
-                super::resolved_file(&address, &policy, &cache).map(|_| ())
+                super::resolved_file(&address, &policy, &cache, &|| false).map(|_| ())
             } else {
-                files.read(&address, &cache).map(|_| ())
+                files.read(&address, &cache, &|| false).map(|_| ())
             }
         });
         read?;
@@ -511,9 +521,9 @@ fn one_reader_of_several_addresses_reads_each_as_if_alone() -> TestResult {
                     .map_err(|error| (error.slug(), error.message().to_owned()))
             };
             let alone = policy(Some(path))
-                .and_then(|policy| super::resolved_file(&address, &policy, &cache))
+                .and_then(|policy| super::resolved_file(&address, &policy, &cache, &|| false))
                 .map(|file| (file.address, file.bytes));
-            let among = text(files.read(&address, &cache));
+            let among = text(files.read(&address, &cache, &|| false));
             assert_eq!(among, text(alone), "{address}");
             answers.push(among.map(|(_, text)| text).ok());
         }
@@ -574,7 +584,8 @@ fn nested_submodules_follow_parent_gitlinks_or_saved_child_checkouts() -> TestRe
     git(root, &["add", "modules/child"]);
     fs::write(nested.join("file"), "saved child")?;
     let (policy, cache) = reader(root);
-    let read = |address: &SourceAddress| super::local_source_bytes(address, &policy, &cache);
+    let read =
+        |address: &SourceAddress| super::local_source_bytes(address, &policy, &cache, &|| false);
     let submodule = "modules/child/vendor/nested";
     for (state, expected) in [
         (vec![("submodule", submodule)], "saved child"),
@@ -644,18 +655,18 @@ fn a_revision_source_inside_a_submodule_reads_its_recorded_bytes() -> TestResult
         ),
     ] {
         let source = address(&selectors, path);
-        let read = super::local_source_bytes(&source, &policy, &cache)?;
+        let read = super::local_source_bytes(&source, &policy, &cache, &|| false)?;
         assert_eq!(read.bytes(), b"recorded child");
         assert_eq!(read.address().target(), source.target());
     }
     let source = address(&[("revision", "HEAD")], "vendor/lib/file");
     assert_eq!(
-        super::local_source_bytes(&source, &policy, &cache)?.bytes(),
+        super::local_source_bytes(&source, &policy, &cache, &|| false)?.bytes(),
         b"later child"
     );
     fs::write(root.join(".gitignore"), "vendor/\n")?;
     let (policy, cache) = reader(root);
-    assert!(super::local_source_bytes(&source, &policy, &cache).is_err());
+    assert!(super::local_source_bytes(&source, &policy, &cache, &|| false).is_err());
     Ok(())
 }
 
@@ -667,17 +678,18 @@ fn source_byte_bound_applies_to_whole_files_and_slices() -> TestResult {
     fs::write(directory.path().join("file.bin"), vec![0xff; bound + 1])?;
     commit_all(directory.path(), "bounded source");
     let (policy, cache) = reader(directory.path());
-    let read = |address: &SourceAddress| super::local_source_bytes(address, &policy, &cache);
+    let read =
+        |address: &SourceAddress| super::local_source_bytes(address, &policy, &cache, &|| false);
     for state in [vec![], vec![("cached", "true")], vec![("revision", "HEAD")]] {
         let whole = address(&state, "file.bin");
         assert!(read(&whole).is_err());
-        let file = super::resolved_file(&whole, &policy, &cache)?;
+        let file = super::resolved_file(&whole, &policy, &cache, &|| false)?;
         assert_eq!(
             file.bytes.len(),
             bound + 1,
             "a whole file has its own bound"
         );
-        let missing = super::resolved_file(&address(&state, "absent"), &policy, &cache)
+        let missing = super::resolved_file(&address(&state, "absent"), &policy, &cache, &|| false)
             .map(|file| file.bytes)
             .expect_err("no such file");
         assert_eq!(
@@ -906,7 +918,7 @@ fn saved_sources_read_the_composed_path_the_index_lists() -> TestResult {
         for file in index.files() {
             assert_eq!(file.path().as_str(), "caf\u{e9}.rs");
             let uri = address(&[], file.path().as_str());
-            let source = super::local_source_bytes(&uri, &policy, &cache)?;
+            let source = super::local_source_bytes(&uri, &policy, &cache, &|| false)?;
             assert_eq!(source.bytes(), bytes);
         }
         assert_eq!(

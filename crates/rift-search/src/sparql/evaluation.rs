@@ -286,20 +286,20 @@ impl GraphDataset {
         let limits = self.limits();
         let expired = AtomicBool::new(false);
         let budget = ExpressionBudget::new(limits, cancellation.0.clone());
-        let watch = Watch {
-            timeout: limits.evaluation_timeout(),
+        let watch = limits.evaluation_deadline().map(|(end, _)| Watch {
+            timeout: end.saturating_duration_since(Instant::now()),
             token: &cancellation.0,
             expired: &expired,
-        };
+        });
         let checkpoint = Checkpoint {
             budget: &budget,
-            deadline: Deadline::after(limits),
+            deadline: limits.evaluation_deadline().map(|(end, _)| end),
             expired: &expired,
         };
         let evaluator = QueryEvaluator::new().with_cancellation_token(cancellation.0.clone());
         let evaluator = budget.bound(evaluator, query.separators());
         let named_local = query.names_local_graph();
-        let outcome = query_thread::run(Some(watch), || {
+        let outcome = query_thread::run(watch, || {
             let query = query.for_evaluation()?;
             Ok::<_, RiftError>(resolutions.answer(&query, |query, graphs| {
                 self.evaluate_here(&evaluator, query, graphs, &checkpoint, named_local)
@@ -364,14 +364,14 @@ enum Failure {
 /// The checks one evaluation makes between solutions.
 struct Checkpoint<'a> {
     budget: &'a ExpressionBudget,
-    deadline: Deadline,
+    deadline: Option<Instant>,
     expired: &'a AtomicBool,
 }
 
 impl Checkpoint<'_> {
     /// Fails as cancelled once the deadline passed or a string crossed its bound.
     fn observe(&self) -> Result<(), Failure> {
-        if self.deadline.has_passed() {
+        if self.deadline.is_some_and(|end| Instant::now() >= end) {
             self.expired.store(true, Ordering::Relaxed);
         }
         if self.expired.load(Ordering::Relaxed) || self.budget.crossing().is_some() {
@@ -437,9 +437,11 @@ fn evaluation_failure(
                 .limit(limit)
                 .error()
         }
-        QueryEvaluationError::Cancelled if expired.load(Ordering::Relaxed) => {
-            let timeout_ms =
-                u64::try_from(limits.evaluation_timeout().as_millis()).unwrap_or(u64::MAX);
+        QueryEvaluationError::Cancelled
+            if expired.load(Ordering::Relaxed)
+                && let Some((_, budget)) = limits.evaluation_deadline() =>
+        {
+            let timeout_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
             errors::search::query_deadline_exceeded()
                 .timeout_ms(timeout_ms)
                 .error()
@@ -449,20 +451,6 @@ fn evaluation_failure(
             .detail(error.to_string())
             .source(error)
             .error(),
-    }
-}
-
-/// The instant evaluation must end by; `None` when the timeout passes the clock's range.
-#[derive(Clone, Copy, Debug)]
-struct Deadline(Option<Instant>);
-
-impl Deadline {
-    fn after(limits: &GraphLimits) -> Self {
-        Self(Instant::now().checked_add(limits.evaluation_timeout()))
-    }
-
-    fn has_passed(self) -> bool {
-        self.0.is_some_and(|deadline| Instant::now() >= deadline)
     }
 }
 

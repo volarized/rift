@@ -64,11 +64,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use harness::{
-    FIXTURE_READINESS_TIMEOUT, FIXTURE_WORKER_QUEUE_TIMEOUT, FailureWindow, LIBRARY,
-    PROXIED_CALL_MAX, PROXIED_ENGINE_CALL_MAX, StopOnDrop, TestResult, arguments,
-    await_workspace_ready, laid_out_workspace, proxied_call, proxied_engine_call, proxied_result,
-    proxy_client, proxy_client_with, record_phase, relayed_proxy_client, require_success,
-    resource_json, run_rift, rust_engine_workspace, tool_failure, within, workspace,
+    FIXTURE_READINESS_TIMEOUT, FailureWindow, LIBRARY, PROXIED_CALL_MAX, PROXIED_ENGINE_CALL_MAX,
+    StopOnDrop, TestResult, arguments, await_workspace_ready, laid_out_workspace, proxied_call,
+    proxied_engine_call, proxied_result, proxy_client, proxy_client_with, record_phase,
+    relayed_proxy_client, require_success, resource_json, run_rift, rust_engine_workspace,
+    tool_failure, within, workspace,
 };
 use rift_mcp::{
     BuildCheckout, ElectionGuard, PRESENCE_POLL_INTERVAL, START_POLL_ATTEMPT_COUNT, START_WAIT_MAX,
@@ -120,9 +120,13 @@ fn proxied_forward_budget_ends_inside_the_call_bound() -> TestResult {
         &environment,
     )?;
     let server = &accepted.configuration().server;
-    assert_eq!(server.readiness_timeout, FIXTURE_READINESS_TIMEOUT);
-    assert_eq!(server.worker_queue_timeout, FIXTURE_WORKER_QUEUE_TIMEOUT);
-    let budget = rift_mcp::forward_budget(server);
+    assert_eq!(server.timeouts.index, FIXTURE_READINESS_TIMEOUT);
+    let budget = rift_mcp::forward_budget(server, "search");
+    assert_eq!(budget, Duration::from_secs(35));
+    assert_eq!(
+        rift_mcp::forward_budget(server, "symbols"),
+        Duration::from_millis(26_500)
+    );
     assert!(
         budget < PROXIED_CALL_MAX,
         "the proxy's forward budget must end inside the harness bound on one call: \

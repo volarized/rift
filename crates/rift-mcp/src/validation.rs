@@ -441,7 +441,7 @@ pub(crate) struct PublishedWorkspace {
     /// Visible files left out by the per-file bound, keyed for observation comparisons.
     visible_refused: Arc<BTreeMap<ProjectPath, rift_index::WorkspaceIndexWarning>>,
     /// Workspace orientation computed on the first `rift://map` read of this publication.
-    pub(crate) map: Arc<OnceLock<WorkspaceMap>>,
+    pub(crate) map: Arc<tokio::sync::OnceCell<WorkspaceMap>>,
     pub(crate) epoch: u64,
 }
 
@@ -502,10 +502,16 @@ impl PublishedWorkspace {
                 .is_ok_and(|served| served.git_revision().is_some())
     }
 
-    pub(crate) fn workspace_map(&self) -> &WorkspaceMap {
-        self.map.get_or_init(|| {
-            publication_map(&self.reads, self.preparation.as_ref(), &self.configuration)
-        })
+    pub(crate) fn workspace_map(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<WorkspaceMap, RiftError> {
+        publication_map(
+            &self.reads,
+            self.preparation.as_ref(),
+            &self.configuration,
+            cancelled,
+        )
     }
 
     /// Offers the complete startup capture to the first current request alone.
@@ -548,7 +554,7 @@ impl PublishedWorkspace {
                 self.preparation.as_ref(),
                 &configuration,
             );
-            Arc::new(OnceLock::from(map))
+            Arc::new(tokio::sync::OnceCell::from(map))
         } else {
             Arc::default()
         };
@@ -810,10 +816,11 @@ fn publication_map(
     reads: &ReadService,
     preparation: Option<&LocalIndexPreparation>,
     configuration: &ConfigurationState,
-) -> WorkspaceMap {
+    cancelled: &dyn Fn() -> bool,
+) -> Result<WorkspaceMap, RiftError> {
     let mut map = rift_tracing::traced!(component = "index", operation = "index.map", {
-        reads.workspace_map()
-    });
+        reads.workspace_map_until(cancelled)
+    })?;
     // A complete map built before the dependency context is known lists no package of it.
     // The publication that carries the known context starts with no map, so this one is
     // never served past the pending window.
@@ -822,7 +829,7 @@ fn publication_map(
         map.warnings.push(ReadWarning::DependencyContextPending);
     }
     update_map_configuration(&mut map, reads, preparation, configuration);
-    map
+    Ok(map)
 }
 
 /// Adds accepted language settings and advisory observations to the cached index map.
@@ -4777,7 +4784,7 @@ fn count_warned_files(published: &PublishedWorkspace) {
 /// and the transaction's own end decides what the store is owed. A transaction writing
 /// many units gets a longer deadline, derived by [`commit_deadline`].
 ///
-/// Fixed, not `[server] readiness_timeout`: a slow lexical transaction is an internal
+/// Fixed, not `server.timeouts.index`: a slow lexical transaction is an internal
 /// write-side condition independent of how long an operator lets a read wait for the
 /// workspace to settle.
 pub(crate) const LEXICAL_COMMIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -5331,7 +5338,7 @@ impl LexicalQueue {
 /// A publication hands its write over and returns. The lane runs one write at a time:
 /// `SQLite` would otherwise meet two rebuilds' writes as contention rather than as an
 /// order. A request that captures a publication before its write lands waits for the
-/// landing under `[server] readiness_timeout`, and answers from identifier matching,
+/// landing under `server.timeouts.index`, and answers from identifier matching,
 /// saying so, only once that budget runs out.
 ///
 /// The lane holds one write behind the running one. A write handed while one waits merges
@@ -9352,7 +9359,7 @@ pub(crate) mod tests {
                 limits,
                 published,
                 validation,
-                lanes: WorkerLanes::isolated(2, 60_000),
+                lanes: WorkerLanes::isolated(2),
                 population: None,
                 lexical: None,
             },
@@ -11775,9 +11782,10 @@ pub(crate) mod tests {
         );
         assert_eq!(published.visible_keys, cold.visible_keys);
         assert_eq!(published.visible_refused, cold.visible_refused);
-        let mut published_map = published.workspace_map().clone();
-        published_map.revision = cold.workspace_map().revision.clone();
-        assert_eq!(&published_map, cold.workspace_map());
+        let mut published_map = published.workspace_map(&|| false)?;
+        let cold_map = cold.workspace_map(&|| false)?;
+        published_map.revision = cold_map.revision.clone();
+        assert_eq!(published_map, cold_map);
         assert_eq!(
             published.visible_keys.get(&ProjectPath::new("docs")?),
             None,
@@ -14013,7 +14021,7 @@ pub(crate) mod tests {
     async fn a_capture_holding_the_observed_bytes_still_publishes() -> TestResult {
         let (directory, validation, state, _epoch, _invalidations) = observed_rewrite()?;
         let published = Arc::new(state);
-        let lanes = WorkerLanes::isolated(1, 60_000);
+        let lanes = WorkerLanes::isolated(1);
         let context = cancellation_context(directory.path(), &validation, &published, &lanes);
         let request = validation.take_pending();
         let observing = Arc::clone(&validation);
@@ -14052,7 +14060,7 @@ pub(crate) mod tests {
             validation.observe_whole_workspace()?;
             let request = validation.take_pending();
             let state = Arc::new(state);
-            let lanes = WorkerLanes::isolated(1, 60_000);
+            let lanes = WorkerLanes::isolated(1);
             let context = cancellation_context(root, &validation, &state, &lanes);
             let observing = Arc::clone(&validation);
             let capture = move |root: &std::path::Path, limits, request: &RebuildRequest| {
@@ -14088,7 +14096,7 @@ pub(crate) mod tests {
         let request = validation.take_pending();
         let captured_epoch = validation.observed_epoch();
         let state = Arc::new(state);
-        let lanes = WorkerLanes::isolated(1, 60_000);
+        let lanes = WorkerLanes::isolated(1);
         let context = cancellation_context(root, &validation, &state, &lanes);
         let observing = Arc::clone(&validation);
         let capture = move |root: &std::path::Path, limits, request: &RebuildRequest| {
@@ -14148,7 +14156,7 @@ pub(crate) mod tests {
         let request = validation.take_pending();
         let state = Arc::new(state);
         let before = state.read().await.snapshot().0.epoch;
-        let lanes = WorkerLanes::isolated(1, 60_000);
+        let lanes = WorkerLanes::isolated(1);
         let context = cancellation_context(root, &validation, &state, &lanes);
         let observing = Arc::clone(&validation);
         let capture = move |root: &std::path::Path, limits, request: &RebuildRequest| {
@@ -14178,7 +14186,7 @@ pub(crate) mod tests {
         let request = validation.take_pending();
         let state = Arc::new(state);
         let before = state.read().await.snapshot().0.epoch;
-        let lanes = WorkerLanes::isolated(1, 60_000);
+        let lanes = WorkerLanes::isolated(1);
         let context = cancellation_context(root, &validation, &state, &lanes);
         let observing = Arc::clone(&validation);
         let capture = move |root: &std::path::Path, limits, request: &RebuildRequest| {
@@ -14239,7 +14247,7 @@ pub(crate) mod tests {
             failure: None,
         }));
         let watcher = unwatched(directory.path(), &validation)?;
-        let lanes = WorkerLanes::isolated(1, 60_000);
+        let lanes = WorkerLanes::isolated(1);
         let observing = Arc::clone(&validation);
         let captures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = Arc::clone(&captures);
@@ -14400,7 +14408,7 @@ pub(crate) mod tests {
             failure: None,
         }));
         let watcher = unwatched(directory.path(), &validation)?;
-        let lanes = WorkerLanes::isolated(1, 60_000);
+        let lanes = WorkerLanes::isolated(1);
         let observing = Arc::clone(&validation);
         let captures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = Arc::clone(&captures);
@@ -14475,7 +14483,7 @@ pub(crate) mod tests {
             failure: None,
         }));
         let watcher = unwatched(directory.path(), &validation)?;
-        let lanes = crate::blocking::WorkerLanes::isolated(1, 60_000);
+        let lanes = crate::blocking::WorkerLanes::isolated(1);
         lanes.collection.operations.close();
         let supervisor = tokio::spawn(super::run_index_supervisor(
             watcher,
@@ -14630,7 +14638,7 @@ pub(crate) mod tests {
                 limits: WorkspaceIndexLimits::default(),
                 published,
                 validation: Arc::clone(&validation),
-                lanes: crate::blocking::WorkerLanes::isolated(1, 60_000),
+                lanes: crate::blocking::WorkerLanes::isolated(1),
                 population: None,
                 lexical: None,
             },
@@ -14697,7 +14705,7 @@ pub(crate) mod tests {
                 published: Arc::clone(&published),
 
                 validation: Arc::clone(&validation),
-                lanes: crate::blocking::WorkerLanes::isolated(2, 60_000),
+                lanes: crate::blocking::WorkerLanes::isolated(2),
                 population: None,
                 lexical: None,
             },
@@ -15734,7 +15742,7 @@ pub(crate) mod tests {
         );
         assert!(
             rebuilt
-                .workspace_map()
+                .workspace_map(&|| false)?
                 .warnings
                 .contains(&super::ReadWarning::DependencyContextPending),
             "a read of the rebuilt publication warns that the context is pending"
@@ -16341,7 +16349,7 @@ pub(crate) mod tests {
         let cancellation = CancellationToken::new();
         let lane = LexicalLane::spawn(
             Arc::clone(&index),
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -16405,7 +16413,7 @@ pub(crate) mod tests {
         let cancellation = CancellationToken::new();
         let lane = LexicalLane::spawn(
             Arc::clone(&index),
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -16444,7 +16452,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -16499,7 +16507,7 @@ pub(crate) mod tests {
             let lane = LexicalLane::spawn_over(
                 Arc::clone(&double),
                 super::lexical_double::UNBOUNDED,
-                WorkerLanes::isolated(2, 60_000).collection,
+                WorkerLanes::isolated(2).collection,
                 cancellation.clone(),
                 Arc::from(super::lexical_double::PRODUCT_VERSION),
             );
@@ -16547,7 +16555,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -16585,7 +16593,7 @@ pub(crate) mod tests {
         let published = candidate_declaring(directory.path(), 0, "beacon")?;
         let revision = published.reads.tree_revision().to_owned();
         let double = StoreDouble::new();
-        let lanes = WorkerLanes::isolated(1, 60_000);
+        let lanes = WorkerLanes::isolated(1);
         lanes.collection.operations.close();
         let cancellation = CancellationToken::new();
         let _cancel = cancellation.clone().drop_guard();
@@ -16658,7 +16666,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -16682,7 +16690,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             resumed.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -16713,7 +16721,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -16771,7 +16779,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -16813,7 +16821,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -16863,7 +16871,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -17045,7 +17053,7 @@ pub(crate) mod tests {
         let cancellation = CancellationToken::new();
         let lane = LexicalLane::spawn(
             Arc::clone(&index),
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -17104,7 +17112,7 @@ pub(crate) mod tests {
         let cancellation = CancellationToken::new();
         let lane = LexicalLane::spawn(
             Arc::clone(&index),
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -17490,7 +17498,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -17557,7 +17565,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -17614,7 +17622,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -17696,7 +17704,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -17755,7 +17763,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -17807,7 +17815,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -17884,7 +17892,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             ONE_FILE_PER_PART,
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -17944,7 +17952,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&stopped),
             ONE_FILE_PER_PART,
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -17975,7 +17983,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&restarted),
             super::lexical_double::UNBOUNDED,
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -18028,7 +18036,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&store),
             super::lexical_double::UNBOUNDED,
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(analyzer_revision),
         );
@@ -18223,7 +18231,7 @@ pub(crate) mod tests {
             let lane = LexicalLane::spawn_over(
                 Arc::clone(&store),
                 super::lexical_double::UNBOUNDED,
-                WorkerLanes::isolated(2, 60_000).collection,
+                WorkerLanes::isolated(2).collection,
                 cancellation.clone(),
                 Arc::from(ANALYZER_A),
             );
@@ -18371,7 +18379,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -18434,7 +18442,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -18473,7 +18481,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -18511,7 +18519,7 @@ pub(crate) mod tests {
         let cancellation = CancellationToken::new();
         let lane = LexicalLane::spawn(
             Arc::clone(&index),
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -18556,7 +18564,7 @@ pub(crate) mod tests {
         let cancellation = CancellationToken::new();
         let lane = LexicalLane::spawn(
             Arc::clone(&index),
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -18601,7 +18609,7 @@ pub(crate) mod tests {
         let cancellation = CancellationToken::new();
         let lane = LexicalLane::spawn(
             Arc::clone(&index),
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -18636,7 +18644,7 @@ pub(crate) mod tests {
         let cancellation = CancellationToken::new();
         let lane = LexicalLane::spawn(
             Arc::clone(&index),
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -18739,7 +18747,7 @@ pub(crate) mod tests {
         let cancellation = CancellationToken::new();
         let lane = LexicalLane::spawn(
             Arc::clone(&index),
-            WorkerLanes::isolated(2, 60_000).collection,
+            WorkerLanes::isolated(2).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -18959,7 +18967,7 @@ pub(crate) mod tests {
         }));
         let watcher = unwatched(directory.path(), &validation)?;
 
-        let lanes = crate::blocking::WorkerLanes::isolated(1, 60_000);
+        let lanes = crate::blocking::WorkerLanes::isolated(1);
         let supervisor = tokio::spawn(super::run_index_supervisor(
             watcher,
             invalidations,
@@ -19085,7 +19093,7 @@ pub(crate) mod tests {
             current: stable_candidate(directory.path(), 0)?,
             failure: None,
         }));
-        let lanes = WorkerLanes::isolated(1, 60_000);
+        let lanes = WorkerLanes::isolated(1);
         let context = cancellation_context(directory.path(), &validation, &published, &lanes);
         let (capture, mut started, release) = held_capture();
         validation.observe_whole_workspace()?;
@@ -19142,7 +19150,7 @@ pub(crate) mod tests {
             current: stable_candidate(directory.path(), 0)?,
             failure: None,
         }));
-        let lanes = WorkerLanes::isolated(2, 60_000);
+        let lanes = WorkerLanes::isolated(2);
         let context = cancellation_context(directory.path(), &validation, &published, &lanes);
         let (capture, mut started, release) = held_capture();
         validation.observe_whole_workspace()?;
@@ -19219,7 +19227,7 @@ pub(crate) mod tests {
             current: stable_candidate(directory.path(), 0)?,
             failure: None,
         }));
-        let lanes = WorkerLanes::isolated(2, 60_000);
+        let lanes = WorkerLanes::isolated(2);
         let context = cancellation_context(directory.path(), &validation, &published, &lanes);
         let (held, read) = queued_read(&lanes).await?;
 
@@ -19302,7 +19310,7 @@ pub(crate) mod tests {
             current: stable_candidate(root, 0)?,
             failure: None,
         }));
-        let lanes = WorkerLanes::isolated(2, 60_000);
+        let lanes = WorkerLanes::isolated(2);
         let (held, read) = queued_read(&lanes).await?;
         let supervisor = tokio::spawn(super::run_index_supervisor_with(
             unwatched(root, &validation)?,
@@ -19350,7 +19358,7 @@ pub(crate) mod tests {
             current: stable_candidate(directory.path(), 0)?,
             failure: None,
         }));
-        let lanes = WorkerLanes::isolated(2, 60_000);
+        let lanes = WorkerLanes::isolated(2);
         let context = cancellation_context(directory.path(), &validation, &published, &lanes);
         let (captured, mut turns) = tokio::sync::mpsc::unbounded_channel();
         let capture = move |root: &std::path::Path,
@@ -19410,7 +19418,7 @@ pub(crate) mod tests {
             failure: None,
         }));
         let watcher = unwatched(directory.path(), &validation)?;
-        let lanes = WorkerLanes::isolated(1, 60_000);
+        let lanes = WorkerLanes::isolated(1);
         let context = cancellation_context(directory.path(), &validation, &published, &lanes);
         let (capture, mut started, release) = held_capture();
         let supervisor = tokio::spawn(super::run_index_supervisor_with(
@@ -19472,7 +19480,7 @@ pub(crate) mod tests {
             failure: None,
         }));
         let watcher = unwatched(directory.path(), &validation)?;
-        let lanes = WorkerLanes::isolated(1, 60_000);
+        let lanes = WorkerLanes::isolated(1);
         let context = cancellation_context(directory.path(), &validation, &published, &lanes);
         let marker = PanicsOnClone;
         let capture = move |_: &std::path::Path, _: WorkspaceIndexLimits, _: &RebuildRequest| {
@@ -19515,7 +19523,7 @@ pub(crate) mod tests {
             failure: None,
         }));
         let watcher = unwatched(directory.path(), &validation)?;
-        let lanes = WorkerLanes::isolated(1, 60_000);
+        let lanes = WorkerLanes::isolated(1);
         let context = cancellation_context(directory.path(), &validation, &published, &lanes);
         let runtime = tokio::runtime::Handle::current();
         let (started, mut waiting) = tokio::sync::mpsc::channel(1);
@@ -20079,7 +20087,7 @@ pub(crate) mod tests {
         let request = validation.take_pending();
         let captured_epoch = validation.observed_epoch();
         let state = Arc::new(state);
-        let lanes = WorkerLanes::isolated(1, 60_000);
+        let lanes = WorkerLanes::isolated(1);
         let context = cancellation_context(root, &validation, &state, &lanes);
         let observing = Arc::clone(&validation);
         let capture = move |root: &std::path::Path, limits, request: &RebuildRequest| {

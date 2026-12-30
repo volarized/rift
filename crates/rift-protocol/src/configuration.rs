@@ -47,21 +47,19 @@ pub const SERVER_NUM_WORKERS_MAX: u64 = 64;
 pub const SERVER_WORKSPACES_MAX: u64 = 64;
 /// Default retained workspace limit for one repository process.
 pub const SERVER_WORKSPACES_DEFAULT: u64 = 16;
-/// Milliseconds one request may wait for a free worker, at most: one hour.
-pub const SERVER_QUEUE_TIMEOUT_MS_MAX: u64 = 3_600_000;
 /// Milliseconds the server serves after the last request completes before
 /// it stops, at least: one second.
 pub const SERVER_IDLE_TIMEOUT_MS_MIN: u64 = 1_000;
 /// Milliseconds the server serves after the last request completes before
 /// it stops, at most: one day.
 pub const SERVER_IDLE_TIMEOUT_MS_MAX: u64 = 86_400_000;
-/// Milliseconds a request waits for the workspace and its language services to
-/// prove they are ready to answer, at least: one second.
+/// Milliseconds a request waits for the index, at least: one second.
 pub const SERVER_READINESS_TIMEOUT_MS_MIN: u64 = 1_000;
-/// Milliseconds a request waits for the workspace and its language services to
-/// prove they are ready to answer, at most: one hour.
+/// Milliseconds a request waits for the index, at most: one hour.
 pub const SERVER_READINESS_TIMEOUT_MS_MAX: u64 = 3_600_000;
-/// Milliseconds [`ServerConfiguration::readiness_timeout`] defaults to.
+/// Longest time a tool may take once the index is ready.
+pub const SERVER_TOOL_TIMEOUT_MS_MAX: u64 = 3_600_000;
+/// Milliseconds [`ServerTimeouts::index`] defaults to.
 const SERVER_READINESS_TIMEOUT_MS_DEFAULT: u64 = 10_000;
 /// Milliseconds between background filesystem validations, at least.
 pub const SERVER_VALIDATION_INTERVAL_MS_MIN: u64 = 1_000;
@@ -107,8 +105,6 @@ pub const LOGS_DELIVERY_MS_MAX: u64 = 3_600_000;
 pub const LOGS_FLUSH_INTERVAL_MS_DEFAULT: u64 = 250;
 /// Milliseconds the drain waits before retrying a refused batch by default.
 pub const LOGS_RETRY_INTERVAL_MS_DEFAULT: u64 = 500;
-/// Milliseconds a persisted-log read waits for settlement by default.
-pub const LOGS_SETTLE_TIMEOUT_MS_DEFAULT: u64 = 2_000;
 /// Attribute sets one metric instrument keeps, at most.
 pub const LOGS_CARDINALITY_LIMIT_MAX: u64 = 65_536;
 /// Attribute sets one metric instrument keeps by default.
@@ -220,13 +216,13 @@ pub const LSP_ENVIRONMENT_ENTRIES_MAX: usize = 64;
 pub const LSP_STARTUP_TIMEOUT_MS_MIN: u64 = 1_000;
 /// Milliseconds one LSP process may take to initialize, at most: ten minutes.
 pub const LSP_STARTUP_TIMEOUT_MS_MAX: u64 = 600_000;
-/// Milliseconds `lsp.startup_timeout` holds when the key is absent.
+/// Milliseconds `lsp.timeouts.start` holds when the key is absent.
 const LSP_STARTUP_TIMEOUT_MS_DEFAULT: u64 = 30_000;
 /// Milliseconds one LSP request may run, at least: one second.
 pub const LSP_REQUEST_TIMEOUT_MS_MIN: u64 = 1_000;
 /// Milliseconds one LSP request may run, at most: ten minutes.
 pub const LSP_REQUEST_TIMEOUT_MS_MAX: u64 = 600_000;
-/// Milliseconds `lsp.request_timeout` holds when the key is absent.
+/// Milliseconds `lsp.timeouts.request` holds when the key is absent.
 const LSP_REQUEST_TIMEOUT_MS_DEFAULT: u64 = 60_000;
 /// Milliseconds an engine's work record stays empty before it reads ready,
 /// at least: ten milliseconds.
@@ -659,6 +655,26 @@ impl RegistryConfiguration {
     }
 }
 
+/// Timeouts for global API requests.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(transform = crate::schema::declare_global_timeout_ranges)]
+pub struct GlobalTimeouts {
+    /// Connection timeout, 100ms to 30s.
+    pub connect: Duration,
+    /// Total request timeout across connection, response, delays, and attempts, 1s to 5m.
+    pub request: Duration,
+}
+
+impl Default for GlobalTimeouts {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_millis(GLOBAL_CONNECT_TIMEOUT_MS_DEFAULT),
+            request: Duration::from_millis(GLOBAL_REQUEST_TIMEOUT_MS_DEFAULT),
+        }
+    }
+}
+
 /// The `[global]` table: global REST API access, request bounds, and cache lifetimes.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -672,10 +688,8 @@ pub struct GlobalConfiguration {
     pub endpoint: String,
     /// Environment variable containing the optional bearer token. The client validates its name.
     pub token_env: String,
-    /// Connection timeout, 100ms to 30s.
-    pub connect_timeout: Duration,
-    /// Total request timeout across connection, response, delays, and attempts, 1s to 5m.
-    pub request_timeout: Duration,
+    /// Timeouts for global API requests.
+    pub timeouts: GlobalTimeouts,
     /// Attempts one global API request makes, 1 to 5.
     #[schemars(range(min = 1, max = 5))]
     pub attempts: u64,
@@ -721,8 +735,7 @@ impl Default for GlobalConfiguration {
             registries: RegistryConfiguration::default(),
             endpoint: GLOBAL_ENDPOINT_DEFAULT.to_owned(),
             token_env: GLOBAL_TOKEN_ENV_DEFAULT.to_owned(),
-            connect_timeout: Duration::from_millis(GLOBAL_CONNECT_TIMEOUT_MS_DEFAULT),
-            request_timeout: Duration::from_millis(GLOBAL_REQUEST_TIMEOUT_MS_DEFAULT),
+            timeouts: GlobalTimeouts::default(),
             attempts: 3,
             max_in_flight: 4,
             max_request: ByteSize::from_bytes(GLOBAL_REQUEST_BYTES_DEFAULT),
@@ -745,14 +758,14 @@ impl GlobalConfiguration {
     fn violation(&self) -> Option<ConfigurationViolation> {
         first_out_of_range([
             (
-                "global.connect_timeout",
-                self.connect_timeout.milliseconds(),
+                "global.timeouts.connect",
+                self.timeouts.connect.milliseconds(),
                 GLOBAL_CONNECT_TIMEOUT_MS_MIN,
                 GLOBAL_CONNECT_TIMEOUT_MS_MAX,
             ),
             (
-                "global.request_timeout",
-                self.request_timeout.milliseconds(),
+                "global.timeouts.request",
+                self.timeouts.request.milliseconds(),
                 GLOBAL_REQUEST_TIMEOUT_MS_MIN,
                 GLOBAL_REQUEST_TIMEOUT_MS_MAX,
             ),
@@ -811,16 +824,6 @@ impl GlobalConfiguration {
 /// Adds `rift:range` annotations for `GlobalConfiguration` quantity fields.
 pub fn declare_global_ranges(schema: &mut Schema) {
     let ranges = [
-        (
-            "connect_timeout",
-            GLOBAL_CONNECT_TIMEOUT_MS_MIN,
-            GLOBAL_CONNECT_TIMEOUT_MS_MAX,
-        ),
-        (
-            "request_timeout",
-            GLOBAL_REQUEST_TIMEOUT_MS_MIN,
-            GLOBAL_REQUEST_TIMEOUT_MS_MAX,
-        ),
         (
             "resolution_ttl",
             GLOBAL_RESOLUTION_TTL_MS_MIN,
@@ -894,6 +897,70 @@ pub struct ResolvedLspConfiguration<'configuration> {
     pub configuration: &'configuration LspConfiguration,
 }
 
+/// Timeouts for the index, tools, the Git index lock and idle shutdown.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(transform = crate::schema::declare_server_timeout_ranges)]
+pub struct ServerTimeouts {
+    /// Time from the arrival of a request until the index is ready, 1s to 1h.
+    /// Each tool then has its own time, including the wait for a worker.
+    pub index: Duration,
+    /// Maximum span publication waits for the worktree's Git index lock,
+    /// 1ms to 30s. A lock retained past this bound is logged and passed.
+    pub git: Duration,
+    /// Wall-clock span after the last served request completes that stops
+    /// the server while no request remains active, 1s to 1d.
+    pub idle: Duration,
+    /// Time for `symbols` once the index is ready, 1ms to 1h.
+    pub symbols: Duration,
+    /// Time for `sources` once the index is ready, 1ms to 1h.
+    pub sources: Duration,
+    /// Time for `change` once the index is ready, 1ms to 1h.
+    pub change: Duration,
+    /// Time for `edges` once the index is ready, 1ms to 1h.
+    pub edges: Duration,
+    /// Time for `flows` once the index is ready, 1ms to 1h.
+    pub flows: Duration,
+    /// Time for `rift://map` once the index is ready, 1ms to 1h.
+    pub map: Duration,
+    /// Time for `search` once the index is ready, 1ms to 1h.
+    pub search: Duration,
+}
+
+impl ServerTimeouts {
+    /// The public name and time of a tool, including the calls that produce a search result.
+    #[must_use]
+    pub fn tool(&self, operation: &str) -> Option<(&'static str, Duration)> {
+        Some(match operation {
+            "symbols" => ("symbols", self.symbols),
+            "sources" => ("sources", self.sources),
+            "change" => ("change", self.change),
+            "edges" => ("edges", self.edges),
+            "flows" => ("flows", self.flows),
+            "map" => ("map", self.map),
+            "search" | "search_candidates" | "search_retrieval" => ("search", self.search),
+            _ => return None,
+        })
+    }
+}
+
+impl Default for ServerTimeouts {
+    fn default() -> Self {
+        Self {
+            index: Duration::from_millis(SERVER_READINESS_TIMEOUT_MS_DEFAULT),
+            git: Duration::from_millis(3_000),
+            idle: Duration::from_millis(1_800_000),
+            symbols: Duration::from_millis(1_500),
+            sources: Duration::from_millis(1_500),
+            change: Duration::from_millis(1_500),
+            edges: Duration::from_millis(10_000),
+            flows: Duration::from_millis(10_000),
+            map: Duration::from_millis(10_000),
+            search: Duration::from_millis(10_000),
+        }
+    }
+}
+
 /// The `[server]` table. Filesystem scans and parses run on a bounded
 /// worker pool; this table sets the worker count, bounds the queue wait,
 /// sets how long the server serves with no request before it stops, and
@@ -911,23 +978,11 @@ pub struct ServerConfiguration {
     /// Workspaces one repository process may retain, 1 to 64.
     #[schemars(range(min = 1, max = 64))]
     pub workspaces: u64,
-    /// Wall-clock bound one request waits for a free worker, 1ms to 1h.
-    pub worker_queue_timeout: Duration,
-    /// Wall-clock span after the last served request completes that stops
-    /// the server while no request remains active, 1s to 1d.
-    pub idle_timeout: Duration,
-    /// Wall-clock bound one request waits for the workspace's index and
-    /// its language services to prove they are ready to answer, 1s to 1h.
-    /// One deadline: index validation starts it, and once a request
-    /// resolves the languages it needs, waiting on those services spends
-    /// what remains of it.
-    pub readiness_timeout: Duration,
+    /// Timeouts for the index, tools, the Git index lock and idle shutdown.
+    pub timeouts: ServerTimeouts,
     /// Maximum span between background filesystem validations, 1s to 1h.
     /// Requests and filesystem events do not reset this interval.
     pub validation_interval: Duration,
-    /// Maximum span publication waits for the worktree's Git index lock,
-    /// 1ms to 30s. A lock retained past this bound is logged and passed.
-    pub version_control_timeout: Duration,
     /// The exact loopback port the server binds, 1024 or above. Excludes
     /// `port_range`; omitted, the server picks from `port_range` or the
     /// default serving range.
@@ -943,11 +998,8 @@ impl Default for ServerConfiguration {
         Self {
             num_workers: 4,
             workspaces: SERVER_WORKSPACES_DEFAULT,
-            worker_queue_timeout: Duration::from_millis(30_000),
-            idle_timeout: Duration::from_millis(1_800_000),
-            readiness_timeout: Duration::from_millis(SERVER_READINESS_TIMEOUT_MS_DEFAULT),
+            timeouts: ServerTimeouts::default(),
             validation_interval: Duration::from_millis(30_000),
-            version_control_timeout: Duration::from_millis(3_000),
             port: None,
             port_range: None,
         }
@@ -984,20 +1036,14 @@ impl ServerConfiguration {
                 SERVER_WORKSPACES_MAX,
             ),
             (
-                "server.worker_queue_timeout",
-                self.worker_queue_timeout.milliseconds(),
-                1,
-                SERVER_QUEUE_TIMEOUT_MS_MAX,
-            ),
-            (
-                "server.idle_timeout",
-                self.idle_timeout.milliseconds(),
+                "server.timeouts.idle",
+                self.timeouts.idle.milliseconds(),
                 SERVER_IDLE_TIMEOUT_MS_MIN,
                 SERVER_IDLE_TIMEOUT_MS_MAX,
             ),
             (
-                "server.readiness_timeout",
-                self.readiness_timeout.milliseconds(),
+                "server.timeouts.index",
+                self.timeouts.index.milliseconds(),
                 SERVER_READINESS_TIMEOUT_MS_MIN,
                 SERVER_READINESS_TIMEOUT_MS_MAX,
             ),
@@ -1008,12 +1054,27 @@ impl ServerConfiguration {
                 SERVER_VALIDATION_INTERVAL_MS_MAX,
             ),
             (
-                "server.version_control_timeout",
-                self.version_control_timeout.milliseconds(),
+                "server.timeouts.git",
+                self.timeouts.git.milliseconds(),
                 1,
                 SERVER_VERSION_CONTROL_TIMEOUT_MS_MAX,
             ),
         ])
+        .or_else(|| {
+            [
+                ("server.timeouts.symbols", self.timeouts.symbols),
+                ("server.timeouts.sources", self.timeouts.sources),
+                ("server.timeouts.change", self.timeouts.change),
+                ("server.timeouts.edges", self.timeouts.edges),
+                ("server.timeouts.flows", self.timeouts.flows),
+                ("server.timeouts.map", self.timeouts.map),
+                ("server.timeouts.search", self.timeouts.search),
+            ]
+            .into_iter()
+            .find_map(|(key, time)| {
+                out_of_range(key, time.milliseconds(), 1, SERVER_TOOL_TIMEOUT_MS_MAX)
+            })
+        })
         .or_else(|| self.port_violation())
     }
 
@@ -1439,6 +1500,23 @@ fn release_pattern_form_violation(pattern: &str) -> Option<String> {
     }
 }
 
+/// Timeouts for code execution.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(transform = crate::schema::declare_execution_timeout_ranges)]
+pub struct ExecutionTimeouts {
+    /// Wall-clock bound per evaluation, 1ms to 1d.
+    pub run: Duration,
+}
+
+impl Default for ExecutionTimeouts {
+    fn default() -> Self {
+        Self {
+            run: Duration::from_millis(30_000),
+        }
+    }
+}
+
 /// The `[execution]` table. Exact language entries enable execution; this
 /// table owns the workspace-wide bounds.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -1447,8 +1525,8 @@ fn release_pattern_form_violation(pattern: &str) -> Option<String> {
 pub struct ExecutionConfiguration {
     /// Bytes one submitted block may hold, 1b to 32kb.
     pub max_code: ByteSize,
-    /// Wall-clock bound per evaluation, 1ms to 1d.
-    pub max_timeout: Duration,
+    /// Timeouts for code execution.
+    pub timeouts: ExecutionTimeouts,
     /// Bytes each captured stream keeps, up to 16kb.
     pub max_output: ByteSize,
     /// Evaluations running at once across the whole workspace.
@@ -1460,7 +1538,7 @@ impl Default for ExecutionConfiguration {
     fn default() -> Self {
         Self {
             max_code: ByteSize::from_bytes(16 << 10),
-            max_timeout: Duration::from_millis(30_000),
+            timeouts: ExecutionTimeouts::default(),
             max_output: ByteSize::from_bytes(8 << 10),
             max_concurrent: 2,
         }
@@ -1478,8 +1556,8 @@ impl ExecutionConfiguration {
                 EXECUTION_CODE_BYTES_MAX,
             ),
             (
-                "execution.max_timeout",
-                self.max_timeout.milliseconds(),
+                "execution.timeouts.run",
+                self.timeouts.run.milliseconds(),
                 1,
                 EXECUTION_TIMEOUT_MS_MAX,
             ),
@@ -1500,10 +1578,29 @@ impl ExecutionConfiguration {
     }
 }
 
+/// Timeouts for the index database.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(transform = crate::schema::declare_search_timeout_ranges)]
+pub struct SearchTimeouts {
+    /// Wall-clock budget one caller waits for a free pooled connection, and
+    /// one connection waits for a database lock held by another process
+    /// before `SQLITE_BUSY`, 100ms to 30s.
+    pub database: Duration,
+}
+
+impl Default for SearchTimeouts {
+    fn default() -> Self {
+        Self {
+            database: Duration::from_millis(SEARCH_BUSY_TIMEOUT_MS_DEFAULT),
+        }
+    }
+}
+
 /// The `[search]` table. `ranking` weighs the ranking inputs against each
 /// other, `lexical` bounds the full-text ranking, `text`
 /// bounds the lexical chunks derived from visible text files,
-/// `pool_slots`, `busy_timeout`, and `journal_size_limit` bound the `SQLite`
+/// `pool_slots`, `timeouts.database`, and `journal_size_limit` bound the `SQLite`
 /// connections of the index database, and the
 /// `pattern_` keys bound one regex `pattern` search.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -1526,11 +1623,8 @@ pub struct SearchConfiguration {
     #[schemars(range(min = 1, max = 16))]
     #[serde(default = "default_search_pool_slots")]
     pub pool_slots: u64,
-    /// Wall-clock budget one caller waits for a free pooled connection, and
-    /// one connection waits for a database lock held by another process
-    /// before `SQLITE_BUSY`, 100ms to 30s.
-    #[serde(default = "default_search_busy_timeout")]
-    pub busy_timeout: Duration,
+    /// Timeouts for the index database.
+    pub timeouts: SearchTimeouts,
     /// Size the write-ahead log of `.rift/index` is cut back to at the commit
     /// that restarts it after a
     /// checkpoint, 0b to 64gb. A transaction larger than this still grows the
@@ -1550,7 +1644,7 @@ impl Default for SearchConfiguration {
             lexical: LexicalSearchConfiguration::default(),
             ranking: RankingConfiguration::default(),
             pool_slots: SEARCH_POOL_SLOTS_DEFAULT,
-            busy_timeout: default_search_busy_timeout(),
+            timeouts: SearchTimeouts::default(),
             journal_size_limit: ByteSize::from_bytes(SEARCH_JOURNAL_SIZE_LIMIT_BYTES_DEFAULT),
             pattern_compiled_size: ByteSize::from_bytes(SEARCH_PATTERN_COMPILED_BYTES_DEFAULT),
         }
@@ -1577,8 +1671,8 @@ impl SearchConfiguration {
                         SEARCH_POOL_SLOTS_MAX,
                     ),
                     (
-                        "search.busy_timeout",
-                        self.busy_timeout.milliseconds(),
+                        "search.timeouts.database",
+                        self.timeouts.database.milliseconds(),
                         SEARCH_BUSY_TIMEOUT_MS_MIN,
                         SEARCH_BUSY_TIMEOUT_MS_MAX,
                     ),
@@ -1617,11 +1711,11 @@ pub const SEARCH_POOL_SLOTS_MIN: u64 = 1;
 pub const SEARCH_POOL_SLOTS_MAX: u64 = 16;
 /// `search.pool_slots` value used when the key is absent.
 const SEARCH_POOL_SLOTS_DEFAULT: u64 = 4;
-/// Milliseconds `search.busy_timeout` may hold, at least.
+/// Milliseconds `search.timeouts.database` may hold, at least.
 pub const SEARCH_BUSY_TIMEOUT_MS_MIN: u64 = 100;
-/// Milliseconds `search.busy_timeout` may hold, at most: thirty seconds.
+/// Milliseconds `search.timeouts.database` may hold, at most: thirty seconds.
 pub const SEARCH_BUSY_TIMEOUT_MS_MAX: u64 = 30_000;
-/// Milliseconds `search.busy_timeout` holds when the key is absent.
+/// Milliseconds `search.timeouts.database` holds when the key is absent.
 const SEARCH_BUSY_TIMEOUT_MS_DEFAULT: u64 = 5_000;
 /// Bytes `search.journal_size_limit` may hold, at least: `0b` cuts the log to its
 /// smallest size at each restart.
@@ -1641,10 +1735,6 @@ pub const SEARCH_PATTERN_COMPILED_BYTES_MAX: u64 = 64 << 20;
 const SEARCH_PATTERN_COMPILED_BYTES_DEFAULT: u64 = 1 << 20;
 fn default_search_pool_slots() -> u64 {
     SEARCH_POOL_SLOTS_DEFAULT
-}
-
-fn default_search_busy_timeout() -> Duration {
-    Duration::from_millis(SEARCH_BUSY_TIMEOUT_MS_DEFAULT)
 }
 
 /// Whether the ranking weights form a usable set: each finite and
@@ -2082,6 +2172,26 @@ impl CommandInput {
 mod package_manager;
 pub use package_manager::LspPackageManager;
 
+/// Timeouts for this language server.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(transform = crate::schema::declare_lsp_timeout_ranges)]
+pub struct LspTimeouts {
+    /// Wall-clock bound on the process's initialize handshake, 1s to 10m.
+    pub start: Duration,
+    /// Wall-clock bound on each later LSP request, 1s to 10m.
+    pub request: Duration,
+}
+
+impl Default for LspTimeouts {
+    fn default() -> Self {
+        Self {
+            start: Duration::from_millis(LSP_STARTUP_TIMEOUT_MS_DEFAULT),
+            request: Duration::from_millis(LSP_REQUEST_TIMEOUT_MS_DEFAULT),
+        }
+    }
+}
+
 /// One external LSP process Rift may start.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -2111,12 +2221,9 @@ pub struct LspConfiguration {
     /// when present; the LSP server defines its meaning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initialization_options: Option<serde_json::Value>,
-    /// Wall-clock bound on the process's initialize handshake, 1s to 10m.
-    #[serde(default = "default_lsp_startup_timeout")]
-    pub startup_timeout: Duration,
-    /// Wall-clock bound on each later LSP request, 1s to 10m.
-    #[serde(default = "default_lsp_request_timeout")]
-    pub request_timeout: Duration,
+    /// Timeouts for this language server.
+    #[serde(default)]
+    pub timeouts: LspTimeouts,
     /// Quiet the process's work record holds before a read calls it ready,
     /// 10ms to 1m. A language server empties its outstanding work several
     /// times inside one project load, so Rift reports the process ready only
@@ -2141,14 +2248,6 @@ pub struct LspConfiguration {
     pub restart: RestartPolicy,
 }
 
-fn default_lsp_startup_timeout() -> Duration {
-    Duration::from_millis(LSP_STARTUP_TIMEOUT_MS_DEFAULT)
-}
-
-fn default_lsp_request_timeout() -> Duration {
-    Duration::from_millis(LSP_REQUEST_TIMEOUT_MS_DEFAULT)
-}
-
 fn default_lsp_settle_delay() -> Duration {
     Duration::from_millis(LSP_SETTLE_DELAY_MS_DEFAULT)
 }
@@ -2158,13 +2257,40 @@ fn default_lsp_output_limit() -> ByteSize {
 }
 
 /// How one exact language selects an LSP process.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum LanguageLspConfiguration {
     /// Name of one shared top-level `[lsp.<name>]` process.
     Named(String),
     /// Process used only by this exact language entry.
     Inline(LspConfiguration),
+}
+
+// Read the inline table directly so a refusal names the key inside it.
+impl<'de> Deserialize<'de> for LanguageLspConfiguration {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = LanguageLspConfiguration;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a language server name or table")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, name: &str) -> Result<Self::Value, E> {
+                Ok(LanguageLspConfiguration::Named(name.to_owned()))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                LspConfiguration::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(LanguageLspConfiguration::Inline)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
 }
 
 /// One engine this build links in, served in process without a command.
@@ -2226,12 +2352,19 @@ fn default_scope_evidence(scope: &SearchScope) -> Vec<(&'static str, String)> {
     ]
 }
 
-fn limit_evidence(
-    field: &'static str,
-    value: u64,
-    min: u64,
-    max: u64,
+fn search_weight_evidence(
+    history: f64,
+    identifier: f64,
+    lexical: f64,
 ) -> Vec<(&'static str, String)> {
+    vec![
+        ("history_weight", history.to_string()),
+        ("identifier_weight", identifier.to_string()),
+        ("lexical_weight", lexical.to_string()),
+    ]
+}
+
+fn limit_evidence(field: &str, value: u64, min: u64, max: u64) -> Vec<(&'static str, String)> {
     vec![
         ("field", field.to_owned()),
         ("value", value.to_string()),
@@ -2255,6 +2388,17 @@ pub enum ConfigurationViolation {
         name: String,
         /// The registration rule the entry breaks.
         detail: &'static str,
+    },
+    /// A language server timeout outside its range.
+    LspTimeoutOutOfRange {
+        /// Full path including the language or shared process.
+        field: String,
+        /// Configured time in milliseconds.
+        value: u64,
+        /// Minimum in milliseconds.
+        min: u64,
+        /// Maximum in milliseconds.
+        max: u64,
     },
     /// A numeric key sits outside its documented range.
     LimitOutOfRange {
@@ -2473,6 +2617,12 @@ impl ConfigurationViolation {
                 name,
                 detail,
             } => projects::registration_evidence(field, name, detail),
+            Self::LspTimeoutOutOfRange {
+                field,
+                value,
+                min,
+                max,
+            } => limit_evidence(field, *value, *min, *max),
             Self::LimitOutOfRange {
                 field,
                 value,
@@ -2496,11 +2646,7 @@ impl ConfigurationViolation {
                 identifier,
                 lexical,
                 history,
-            } => vec![
-                ("history_weight", history.to_string()),
-                ("identifier_weight", identifier.to_string()),
-                ("lexical_weight", lexical.to_string()),
-            ],
+            } => search_weight_evidence(*history, *identifier, *lexical),
             Self::SearchDefaultScopeInvalid { scope } => default_scope_evidence(scope),
 
             Self::CommandProgramEmpty { field } => vec![("field", (*field).to_owned())],
@@ -2806,7 +2952,7 @@ fn lsp_violation(
                     },
                 )
         })
-        .or_else(|| lsp_bounds_violation(lsp))
+        .or_else(|| lsp_bounds_violation(field, name, lsp))
         .or_else(|| lsp_retry_violation(&lsp.retry))
         .or_else(|| lsp_restart_violation(&lsp.restart))
 }
@@ -2889,20 +3035,41 @@ fn lsp_restart_violation(restart: &RestartPolicy) -> Option<ConfigurationViolati
     ])
 }
 
-fn lsp_bounds_violation(lsp: &LspConfiguration) -> Option<ConfigurationViolation> {
-    first_out_of_range([
+fn lsp_bounds_violation(
+    section: &str,
+    name: &str,
+    lsp: &LspConfiguration,
+) -> Option<ConfigurationViolation> {
+    for (operation, time, min, max) in [
         (
-            "lsp.startup_timeout",
-            lsp.startup_timeout.milliseconds(),
+            "start",
+            lsp.timeouts.start,
             LSP_STARTUP_TIMEOUT_MS_MIN,
             LSP_STARTUP_TIMEOUT_MS_MAX,
         ),
         (
-            "lsp.request_timeout",
-            lsp.request_timeout.milliseconds(),
+            "request",
+            lsp.timeouts.request,
             LSP_REQUEST_TIMEOUT_MS_MIN,
             LSP_REQUEST_TIMEOUT_MS_MAX,
         ),
+    ] {
+        let value = time.milliseconds();
+        if !(min..=max).contains(&value) {
+            let field = if section == "languages.lsp" {
+                format!("languages.{name}.lsp.timeouts.{operation}")
+            } else {
+                format!("lsp.{name}.timeouts.{operation}")
+            };
+            return Some(ConfigurationViolation::LspTimeoutOutOfRange {
+                field,
+                value,
+                min,
+                max,
+            });
+        }
+    }
+    first_out_of_range([
         (
             "lsp.settle_delay",
             lsp.settle_delay.milliseconds(),
@@ -2935,8 +3102,7 @@ mod tests {
             package_manager: None,
             environment: BTreeMap::new(),
             initialization_options: None,
-            startup_timeout: Duration::from_millis(LSP_STARTUP_TIMEOUT_MS_DEFAULT),
-            request_timeout: Duration::from_millis(LSP_REQUEST_TIMEOUT_MS_DEFAULT),
+            timeouts: LspTimeouts::default(),
             settle_delay: Duration::from_millis(LSP_SETTLE_DELAY_MS_DEFAULT),
             output_limit: ByteSize::from_bytes(LSP_OUTPUT_BYTES_DEFAULT),
             retry: RetryPolicy::default(),
@@ -3156,7 +3322,7 @@ mod tests {
             (
                 "SearchConfiguration",
                 vec![
-                    "busy_timeout",
+                    "timeouts",
                     "default_scope",
                     "journal_size_limit",
                     "lexical",
@@ -3195,9 +3361,9 @@ mod tests {
             ),
             (
                 |execution| {
-                    execution.max_timeout = Duration::from_millis(EXECUTION_TIMEOUT_MS_MAX + 1);
+                    execution.timeouts.run = Duration::from_millis(EXECUTION_TIMEOUT_MS_MAX + 1);
                 },
-                "execution.max_timeout",
+                "execution.timeouts.run",
             ),
             (
                 |execution| {
@@ -3320,7 +3486,7 @@ mod tests {
     fn test_execution_bounds_accept_their_edges() {
         let mut configuration = WorkspaceConfiguration::default();
         configuration.execution.max_code = ByteSize::from_bytes(EXECUTION_CODE_BYTES_MAX);
-        configuration.execution.max_timeout = Duration::from_millis(EXECUTION_TIMEOUT_MS_MAX);
+        configuration.execution.timeouts.run = Duration::from_millis(EXECUTION_TIMEOUT_MS_MAX);
         configuration.execution.max_output = ByteSize::from_bytes(0);
         configuration.execution.max_concurrent = EXECUTION_CONCURRENT_MAX;
         assert_eq!(configuration.validate(), Ok(()));
@@ -3330,11 +3496,10 @@ mod tests {
     fn test_server_defaults_state_four_workers_and_thirty_seconds() {
         let table = ServerConfiguration::default();
         assert_eq!(table.num_workers, 4);
-        assert_eq!(table.worker_queue_timeout, Duration::from_millis(30_000));
-        assert_eq!(table.idle_timeout, Duration::from_millis(1_800_000));
-        assert_eq!(table.readiness_timeout, Duration::from_millis(10_000));
+        assert_eq!(table.timeouts.idle, Duration::from_millis(1_800_000));
+        assert_eq!(table.timeouts.index, Duration::from_millis(10_000));
         assert_eq!(table.validation_interval, Duration::from_millis(30_000));
-        assert_eq!(table.version_control_timeout, Duration::from_millis(3_000));
+        assert_eq!(table.timeouts.git, Duration::from_millis(3_000));
         assert_eq!(WorkspaceConfiguration::default().validate(), Ok(()));
     }
 
@@ -3344,8 +3509,8 @@ mod tests {
         assert!(global.enabled);
         assert_eq!(global.endpoint, "https://api.volar.sh/rift/rest");
         assert_eq!(global.token_env, "RIFT_API_TOKEN");
-        assert_eq!(global.connect_timeout, Duration::from_millis(3_000));
-        assert_eq!(global.request_timeout, Duration::from_millis(15_000));
+        assert_eq!(global.timeouts.connect, Duration::from_millis(3_000));
+        assert_eq!(global.timeouts.request, Duration::from_millis(15_000));
         assert_eq!(global.attempts, 3);
         assert_eq!(global.max_in_flight, 4);
         assert_eq!(global.resolution_ttl, Duration::from_millis(900_000));
@@ -3363,8 +3528,7 @@ mod tests {
                 "enabled": false,
                 "endpoint": "http://127.0.0.1:8080/test",
                 "token_env": "CUSTOM_TOKEN",
-                "connect_timeout": "100ms",
-                "request_timeout": "5m",
+                "timeouts": {"connect": "100ms", "request": "5m"},
                 "attempts": 1,
                 "max_in_flight": 32,
                 "resolution_ttl": "24h",
@@ -3375,8 +3539,11 @@ mod tests {
         assert!(!configuration.global.enabled);
         assert_eq!(configuration.global.endpoint, "http://127.0.0.1:8080/test");
         assert_eq!(configuration.global.token_env, "CUSTOM_TOKEN");
-        assert_eq!(configuration.global.connect_timeout.milliseconds(), 100);
-        assert_eq!(configuration.global.request_timeout.milliseconds(), 300_000);
+        assert_eq!(configuration.global.timeouts.connect.milliseconds(), 100);
+        assert_eq!(
+            configuration.global.timeouts.request.milliseconds(),
+            300_000
+        );
         assert_eq!(configuration.global.attempts, 1);
         assert_eq!(configuration.global.max_in_flight, 32);
         assert_eq!(
@@ -3402,16 +3569,16 @@ mod tests {
         let mut configuration = WorkspaceConfiguration::default();
         let cases: [BoundCase; 9] = [
             (
-                "global.connect_timeout",
+                "global.timeouts.connect",
                 GLOBAL_CONNECT_TIMEOUT_MS_MIN,
                 GLOBAL_CONNECT_TIMEOUT_MS_MAX,
-                |global, value| global.connect_timeout = Duration::from_millis(value),
+                |global, value| global.timeouts.connect = Duration::from_millis(value),
             ),
             (
-                "global.request_timeout",
+                "global.timeouts.request",
                 GLOBAL_REQUEST_TIMEOUT_MS_MIN,
                 GLOBAL_REQUEST_TIMEOUT_MS_MAX,
-                |global, value| global.request_timeout = Duration::from_millis(value),
+                |global, value| global.timeouts.request = Duration::from_millis(value),
             ),
             (
                 "global.attempts",
@@ -3496,8 +3663,7 @@ mod tests {
             "enabled",
             "endpoint",
             "token_env",
-            "connect_timeout",
-            "request_timeout",
+            "timeouts",
             "attempts",
             "max_in_flight",
             "max_request",
@@ -3512,7 +3678,7 @@ mod tests {
             );
         }
         assert_eq!(
-            properties["connect_timeout"]["rift:range"],
+            schema["$defs"]["GlobalTimeouts"]["properties"]["connect"]["rift:range"],
             json!({ "min": "100ms", "max": "30s" })
         );
         for (field, default, maximum) in [
@@ -3527,7 +3693,7 @@ mod tests {
             );
         }
         assert_eq!(
-            properties["request_timeout"]["rift:range"],
+            schema["$defs"]["GlobalTimeouts"]["properties"]["request"]["rift:range"],
             json!({ "min": "1s", "max": "5m" })
         );
         assert_eq!(
@@ -3559,14 +3725,14 @@ mod tests {
     #[test]
     fn test_global_bound_errors_name_field_and_range() {
         let mut configuration = WorkspaceConfiguration::default();
-        configuration.global.connect_timeout = Duration::from_millis(0);
+        configuration.global.timeouts.connect = Duration::from_millis(0);
         let violation = configuration
             .validate()
             .expect_err("an invalid global timeout must be refused");
         assert_eq!(
             violation.evidence(),
             vec![
-                ("field", "global.connect_timeout".to_owned()),
+                ("field", "global.timeouts.connect".to_owned()),
                 ("value", "0".to_owned()),
                 ("range", "100..=30000".to_owned()),
             ]
@@ -3726,17 +3892,17 @@ mod tests {
             assert_eq!(configuration.validate(), Ok(()));
         }
         for value in [0, SERVER_VERSION_CONTROL_TIMEOUT_MS_MAX + 1] {
-            configuration.server.version_control_timeout = Duration::from_millis(value);
+            configuration.server.timeouts.git = Duration::from_millis(value);
             assert!(matches!(
                 configuration.validate(),
                 Err(ConfigurationViolation::LimitOutOfRange {
-                    field: "server.version_control_timeout",
+                    field: "server.timeouts.git",
                     ..
                 })
             ));
         }
         for value in [1, SERVER_VERSION_CONTROL_TIMEOUT_MS_MAX] {
-            configuration.server.version_control_timeout = Duration::from_millis(value);
+            configuration.server.timeouts.git = Duration::from_millis(value);
             assert_eq!(configuration.validate(), Ok(()));
         }
     }
@@ -3758,72 +3924,89 @@ mod tests {
             );
         }
         configuration.server.num_workers = SERVER_NUM_WORKERS_MAX;
-        for timeout_ms in [0, SERVER_QUEUE_TIMEOUT_MS_MAX + 1] {
-            configuration.server.worker_queue_timeout = Duration::from_millis(timeout_ms);
-            assert!(
-                matches!(
-                    configuration.validate(),
-                    Err(ConfigurationViolation::LimitOutOfRange {
-                        field: "server.worker_queue_timeout",
-                        ..
-                    })
-                ),
-                "worker_queue_timeout {timeout_ms}ms must be refused"
-            );
-        }
-        configuration.server.worker_queue_timeout =
-            Duration::from_millis(SERVER_QUEUE_TIMEOUT_MS_MAX);
         for timeout_ms in [
             SERVER_IDLE_TIMEOUT_MS_MIN - 1,
             SERVER_IDLE_TIMEOUT_MS_MAX + 1,
         ] {
-            configuration.server.idle_timeout = Duration::from_millis(timeout_ms);
+            configuration.server.timeouts.idle = Duration::from_millis(timeout_ms);
             assert!(
                 matches!(
                     configuration.validate(),
                     Err(ConfigurationViolation::LimitOutOfRange {
-                        field: "server.idle_timeout",
+                        field: "server.timeouts.idle",
                         ..
                     })
                 ),
-                "idle_timeout {timeout_ms}ms must be refused"
+                "server.timeouts.idle {timeout_ms}ms must be refused"
             );
         }
         for timeout_ms in [SERVER_IDLE_TIMEOUT_MS_MIN, SERVER_IDLE_TIMEOUT_MS_MAX] {
-            configuration.server.idle_timeout = Duration::from_millis(timeout_ms);
+            configuration.server.timeouts.idle = Duration::from_millis(timeout_ms);
             assert_eq!(
                 configuration.validate(),
                 Ok(()),
-                "idle_timeout {timeout_ms}ms must be accepted"
+                "server.timeouts.idle {timeout_ms}ms must be accepted"
             );
         }
-        configuration.server.idle_timeout = Duration::from_millis(SERVER_IDLE_TIMEOUT_MS_MAX);
+        configuration.server.timeouts.idle = Duration::from_millis(SERVER_IDLE_TIMEOUT_MS_MAX);
         for timeout_ms in [
             SERVER_READINESS_TIMEOUT_MS_MIN - 1,
             SERVER_READINESS_TIMEOUT_MS_MAX + 1,
         ] {
-            configuration.server.readiness_timeout = Duration::from_millis(timeout_ms);
+            configuration.server.timeouts.index = Duration::from_millis(timeout_ms);
             assert!(
                 matches!(
                     configuration.validate(),
                     Err(ConfigurationViolation::LimitOutOfRange {
-                        field: "server.readiness_timeout",
+                        field: "server.timeouts.index",
                         ..
                     })
                 ),
-                "readiness_timeout {timeout_ms}ms must be refused"
+                "server.timeouts.index {timeout_ms}ms must be refused"
             );
         }
         for timeout_ms in [
             SERVER_READINESS_TIMEOUT_MS_MIN,
             SERVER_READINESS_TIMEOUT_MS_MAX,
         ] {
-            configuration.server.readiness_timeout = Duration::from_millis(timeout_ms);
+            configuration.server.timeouts.index = Duration::from_millis(timeout_ms);
             assert_eq!(
                 configuration.validate(),
                 Ok(()),
-                "readiness_timeout {timeout_ms}ms must be accepted"
+                "server.timeouts.index {timeout_ms}ms must be accepted"
             );
+        }
+    }
+
+    #[test]
+    fn tool_timeouts_have_independent_defaults_and_bounds() {
+        let defaults = serde_json::to_value(ServerConfiguration::default()).expect("server");
+        for (tool, default) in [
+            ("symbols", "1500ms"),
+            ("sources", "1500ms"),
+            ("change", "1500ms"),
+            ("edges", "10s"),
+            ("flows", "10s"),
+            ("map", "10s"),
+            ("search", "10s"),
+        ] {
+            assert_eq!(defaults["timeouts"][tool], default, "{tool}");
+            for time in ["0ms", "1ms", "1h", "3600001ms"] {
+                let configuration: WorkspaceConfiguration =
+                    serde_json::from_value(json!({"server": {"timeouts": {(tool): time}}}))
+                        .expect("duration");
+                let result = configuration.validate();
+                if matches!(time, "1ms" | "1h") {
+                    assert_eq!(result, Ok(()), "{tool} {time}");
+                } else {
+                    assert!(
+                        matches!(result, Err(ConfigurationViolation::LimitOutOfRange {
+                        field, min: 1, max: 3_600_000, ..
+                    }) if field == format!("server.timeouts.{tool}")),
+                        "{tool} {time}"
+                    );
+                }
+            }
         }
     }
 
@@ -4221,20 +4404,20 @@ mod tests {
             SEARCH_BUSY_TIMEOUT_MS_MIN - 1,
             SEARCH_BUSY_TIMEOUT_MS_MAX + 1,
         ] {
-            configuration.search.busy_timeout = Duration::from_millis(timeout_ms);
+            configuration.search.timeouts.database = Duration::from_millis(timeout_ms);
             assert!(
                 matches!(
                     configuration.validate(),
                     Err(ConfigurationViolation::LimitOutOfRange {
-                        field: "search.busy_timeout",
+                        field: "search.timeouts.database",
                         ..
                     })
                 ),
-                "busy_timeout {timeout_ms}ms must be refused"
+                "search.timeouts.database {timeout_ms}ms must be refused"
             );
         }
         for timeout_ms in [SEARCH_BUSY_TIMEOUT_MS_MIN, SEARCH_BUSY_TIMEOUT_MS_MAX] {
-            configuration.search.busy_timeout = Duration::from_millis(timeout_ms);
+            configuration.search.timeouts.database = Duration::from_millis(timeout_ms);
             assert_eq!(configuration.validate(), Ok(()));
         }
     }
@@ -4842,7 +5025,7 @@ mod tests {
             ),
             (
                 "busy timeout default",
-                &search["busy_timeout"]["default"],
+                &definitions["SearchTimeouts"]["properties"]["database"]["default"],
                 json!(Duration::from_millis(SEARCH_BUSY_TIMEOUT_MS_DEFAULT)),
             ),
             (
@@ -5130,8 +5313,8 @@ mod tests {
     fn test_lsp_defaults_validation_and_unknown_members() {
         let parsed: LspConfiguration =
             serde_json::from_value(json!({"command": "rust-analyzer"})).expect("LSP defaults");
-        assert_eq!(parsed.startup_timeout, Duration::from_millis(30_000));
-        assert_eq!(parsed.request_timeout, Duration::from_millis(60_000));
+        assert_eq!(parsed.timeouts.start, Duration::from_millis(30_000));
+        assert_eq!(parsed.timeouts.request, Duration::from_millis(60_000));
         assert_eq!(parsed.output_limit, ByteSize::from_bytes(4_096));
 
         assert!(
@@ -5216,12 +5399,12 @@ mod tests {
 
         let cases: [(BreakBound, &'static str); 5] = [
             (
-                |lsp| lsp.startup_timeout = Duration::from_millis(LSP_STARTUP_TIMEOUT_MS_MIN - 1),
-                "lsp.startup_timeout",
+                |lsp| lsp.timeouts.start = Duration::from_millis(LSP_STARTUP_TIMEOUT_MS_MIN - 1),
+                "lsp.server.timeouts.start",
             ),
             (
-                |lsp| lsp.request_timeout = Duration::from_millis(LSP_REQUEST_TIMEOUT_MS_MAX + 1),
-                "lsp.request_timeout",
+                |lsp| lsp.timeouts.request = Duration::from_millis(LSP_REQUEST_TIMEOUT_MS_MAX + 1),
+                "lsp.server.timeouts.request",
             ),
             (
                 |lsp| lsp.output_limit = ByteSize::from_bytes(LSP_OUTPUT_BYTES_MIN - 1),
@@ -5243,10 +5426,8 @@ mod tests {
                 lsp: BTreeMap::from([("server".to_owned(), invalid)]),
                 ..WorkspaceConfiguration::default()
             };
-            assert!(matches!(
-                configuration.validate(),
-                Err(ConfigurationViolation::LimitOutOfRange { field: actual, .. }) if actual == field
-            ));
+            let refusal = configuration.validate().expect_err("outside the bound");
+            assert!(refusal.evidence().contains(&("field", field.to_owned())));
         }
     }
 

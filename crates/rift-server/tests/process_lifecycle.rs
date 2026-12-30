@@ -81,8 +81,10 @@ fn table(script: String, languages: &[&str]) -> ProcessFixture {
         package_manager: None,
         environment: BTreeMap::new(),
         initialization_options: None,
-        startup_timeout: Duration::from_millis(10_000),
-        request_timeout: Duration::from_millis(10_000),
+        timeouts: rift_protocol::configuration::LspTimeouts {
+            start: Duration::from_millis(10_000),
+            request: Duration::from_millis(10_000),
+        },
         settle_delay: Duration::from_millis(500),
         output_limit: ByteSize::from_bytes(4_096),
         retry: RetryPolicy::default(),

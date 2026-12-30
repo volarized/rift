@@ -94,15 +94,6 @@ error_namespace! {
         fields = {},
     }
 
-    read_capacity_timeout {
-        message = "{operation} was still waiting for a free worker after {timeout_ms} ms",
-        action = "resend the same request after a short delay",
-        fields = {
-            operation: required(string),
-            timeout_ms: required(unsigned),
-        },
-    }
-
     read_corrupt_publication {
         message = "publication failed validation during {operation}: {detail}",
         action = "report this failure through feedback",

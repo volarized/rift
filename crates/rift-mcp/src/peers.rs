@@ -1688,9 +1688,8 @@ mod tests {
     }
 
     impl WritingCheckouts {
-        /// Both checkouts prepared, with their first publication written. A write fails once it
-        /// waited `queue_timeout_ms` for its permit.
-        async fn prepared(queue_timeout_ms: u64) -> TestResult<Self> {
+        /// Both checkouts prepared, with their first publication written.
+        async fn prepared() -> TestResult<Self> {
             let mut checkouts = Checkouts::served()?;
             let stores = tempfile::tempdir()?;
             let mut permits = Vec::new();
@@ -1701,7 +1700,7 @@ mod tests {
                 let directory = stores.path().join(name);
                 std::fs::create_dir(&directory)?;
                 let index = SearchIndex::open(&directory, LexicalIndexLimits::default()).await?;
-                let collection = WorkerLanes::isolated(1, queue_timeout_ms).collection;
+                let collection = WorkerLanes::isolated(1).collection;
                 context.lexical = Some(LexicalLane::spawn(
                     Arc::new(index),
                     collection.clone(),
@@ -1853,7 +1852,7 @@ mod tests {
     /// then holds the last text of each, for the checkout that made them and for the other.
     #[tokio::test]
     async fn edits_merged_behind_a_running_write_store_their_last_text() -> TestResult {
-        let writing = WritingCheckouts::prepared(60_000).await?;
+        let writing = WritingCheckouts::prepared().await?;
         let found = ["birch", "aspen", "elder", "willow"];
         let gone = ["maple", "alder", "extra9"];
         for (context, permits) in writing.each() {
@@ -1888,7 +1887,7 @@ mod tests {
     /// Neither moves a file, so the second edit is stored over the first.
     #[tokio::test]
     async fn an_edit_over_another_base_is_stored_over_the_one_before() -> TestResult {
-        let writing = WritingCheckouts::prepared(60_000).await?;
+        let writing = WritingCheckouts::prepared().await?;
         let [(main, main_permits), (linked, linked_permits)] = writing.each();
         let running = main_permits
             .admit("a held write", &CancellationToken::new())
@@ -1925,17 +1924,19 @@ mod tests {
     /// they left out.
     #[tokio::test]
     async fn the_write_after_failed_ones_stores_their_edits() -> TestResult {
-        let writing = WritingCheckouts::prepared(200).await?;
+        let writing = WritingCheckouts::prepared().await?;
         for (context, permits) in writing.each() {
             let lane = lane_of(context)?;
-            let running = permits
-                .admit("a held write", &CancellationToken::new())
-                .await?;
+            permits
+                .refuse_work
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             edit(context, "wide.rs", "pub fn maple() {}\n").await?;
             owed_within_bound(lane, &published_revision(context).await).await?;
             remove(context, "extra9.rs").await?;
             owed_within_bound(lane, &published_revision(context).await).await?;
-            drop(running);
+            permits
+                .refuse_work
+                .store(false, std::sync::atomic::Ordering::Relaxed);
 
             edit(context, "extra0.rs", "pub fn birch() {}\n").await?;
             assert_store_holds_a_whole_build(context, &["maple", "birch"], &["extra9"]).await?;

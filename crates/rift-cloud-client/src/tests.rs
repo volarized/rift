@@ -966,11 +966,16 @@ fn test_config_rejects_invalid_endpoint_shapes() {
 
 #[test]
 fn test_protocol_configuration_converts_without_drift() {
-    let source = rift_protocol::configuration::GlobalConfiguration::default();
-    let converted = Config::try_from(&source);
+    let mut source = rift_protocol::configuration::GlobalConfiguration::default();
+    source.timeouts.connect = rift_protocol::configuration::Duration::from_millis(500);
+    source.timeouts.request = rift_protocol::configuration::Duration::from_millis(2_000);
     assert_eq!(
-        converted.expect("protocol configuration"),
-        Config::default()
+        Config::try_from(&source).expect("protocol configuration"),
+        Config {
+            connect_timeout: Duration::from_millis(500),
+            request_timeout: Duration::from_secs(2),
+            ..Config::default()
+        }
     );
 }
 
@@ -981,10 +986,10 @@ fn test_protocol_configuration_converts_without_drift() {
 )]
 fn test_config_rejects_every_out_of_range_setting_and_token_name() {
     let cases: [(&str, fn(&mut Config)); 6] = [
-        ("connect_timeout", |value| {
+        ("timeouts.connect", |value| {
             value.connect_timeout = Duration::from_millis(99);
         }),
-        ("request_timeout", |value| {
+        ("timeouts.request", |value| {
             value.request_timeout = Duration::from_millis(999);
         }),
         ("attempts", |value| value.attempts = 0),

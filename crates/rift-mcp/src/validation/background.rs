@@ -645,7 +645,7 @@ impl VersionControlHold {
     pub(super) fn new(lock: Option<PathBuf>, configuration: &ServerConfiguration) -> Self {
         Self {
             lock,
-            timeout: Duration::from_millis(configuration.version_control_timeout.milliseconds()),
+            timeout: Duration::from_millis(configuration.timeouts.git.milliseconds()),
             deadline: None,
             seen: None,
             look: None,
@@ -657,7 +657,7 @@ impl VersionControlHold {
 
     /// Takes over the timeout of the configuration published last, for the next lock seen.
     pub(super) fn follow(&mut self, configuration: &ServerConfiguration) {
-        self.timeout = Duration::from_millis(configuration.version_control_timeout.milliseconds());
+        self.timeout = Duration::from_millis(configuration.timeouts.git.milliseconds());
     }
 
     fn decision(&mut self, sight: LockSight, now: Instant) -> HoldDecision {
@@ -1159,7 +1159,7 @@ mod tests {
                     failure: None,
                 })),
                 validation,
-                lanes: crate::blocking::WorkerLanes::isolated(1, 60_000),
+                lanes: crate::blocking::WorkerLanes::isolated(1),
                 population: None,
                 lexical: None,
             },
@@ -2033,7 +2033,7 @@ mod tests {
             limits,
             published,
             validation,
-            lanes: crate::blocking::WorkerLanes::isolated(1, 60_000),
+            lanes: crate::blocking::WorkerLanes::isolated(1),
             population: None,
             lexical: None,
         };
@@ -2151,7 +2151,7 @@ mod tests {
                 failure: None,
             })),
             validation,
-            lanes: crate::blocking::WorkerLanes::isolated(1, 60_000),
+            lanes: crate::blocking::WorkerLanes::isolated(1),
             population: None,
             lexical: None,
         };
@@ -2205,7 +2205,7 @@ mod tests {
                 failure: None,
             })),
             validation,
-            lanes: crate::blocking::WorkerLanes::isolated(1, 60_000),
+            lanes: crate::blocking::WorkerLanes::isolated(1),
             population: None,
             lexical: None,
         };
@@ -2472,7 +2472,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         std::fs::write(
             directory.path().join("rift.toml"),
-            "[server]\nvalidation_interval = \"1s\"\nversion_control_timeout = \"1ms\"\n",
+            "[server]\nvalidation_interval = \"1s\"\ntimeouts.git = \"1ms\"\n",
         )?;
         std::fs::write(directory.path().join("lib.rs"), "pub fn old() {}\n")?;
         rift_history::fixture::init(directory.path());
@@ -2503,7 +2503,7 @@ mod tests {
             limits,
             published: Arc::clone(&published),
             validation: Arc::clone(&validation),
-            lanes: crate::blocking::WorkerLanes::isolated(1, 60_000),
+            lanes: crate::blocking::WorkerLanes::isolated(1),
             population: None,
             lexical: None,
         };

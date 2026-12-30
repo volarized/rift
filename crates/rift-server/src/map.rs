@@ -43,7 +43,8 @@ pub(crate) fn build_workspace_map(
     index: &WorkspaceIndex,
     context: &DependencyContext,
     revision: TreeRevision,
-) -> WorkspaceMap {
+    cancelled: &dyn Fn() -> bool,
+) -> Option<WorkspaceMap> {
     let layers = index
         .graph_layers()
         .map(|layer| {
@@ -52,15 +53,21 @@ pub(crate) fn build_workspace_map(
             })
         })
         .collect::<Vec<_>>();
-    let unit_paths = source_unit_paths(index);
-    let records = tree_records(&layers);
-    let references = tree_references(&layers);
+    let unit_paths = source_unit_paths(index, cancelled);
+    let records = tree_records(&layers, cancelled)?;
+    let references = tree_references(&layers, cancelled);
+    if cancelled() {
+        return None;
+    }
     let records_by_identity = records_by_identity(&records);
     let mut language_counts: BTreeMap<String, (Language, FileSymbolCounts)> = BTreeMap::new();
     let mut directory_counts: BTreeMap<ProjectPath, FileSymbolCounts> = BTreeMap::new();
     let mut file_languages: BTreeMap<CoreProjectPath, Language> = BTreeMap::new();
 
     for file in index.files() {
+        if cancelled() {
+            return None;
+        }
         let language = file.syntax().language().clone();
         file_languages.insert(file.path().clone(), language.clone());
         language_counts
@@ -74,12 +81,18 @@ pub(crate) fn build_workspace_map(
     // syntax provider claims. Crediting directories from `files` as well would double-count
     // every parsed source, so this is the one walk that owns directory file counts.
     for file in index.text_files() {
+        if cancelled() {
+            return None;
+        }
         credit_directories(&mut directory_counts, file.path(), |counts| {
             counts.files += 1;
         });
     }
 
     for record in &records {
+        if cancelled() {
+            return None;
+        }
         let Some(path) = record.home_path(&unit_paths) else {
             continue;
         };
@@ -99,7 +112,7 @@ pub(crate) fn build_workspace_map(
         .into_values()
         .map(|(language, counts)| MapLanguage::indexed(language, counts.files, counts.symbols))
         .collect();
-    WorkspaceMap {
+    let map = WorkspaceMap {
         revision,
         worktrees: Vec::new(),
         worktree_limit: None,
@@ -108,7 +121,7 @@ pub(crate) fn build_workspace_map(
         hubs: hubs(&records_by_identity, &index.usage_counts()),
         entry_points: entry_points(&records),
         docs: docs(index),
-        module_edges: module_edges(&references, &unit_paths, &records_by_identity),
+        module_edges: module_edges(&references, &unit_paths, &records_by_identity, cancelled)?,
         packages: context
             .entries()
             .iter()
@@ -116,7 +129,8 @@ pub(crate) fn build_workspace_map(
             .collect(),
         recommendations: Vec::new(),
         warnings: Vec::new(),
-    }
+    };
+    (!cancelled()).then_some(map)
 }
 
 /// One context entry as the map lists it: the language version the context read for it,
@@ -164,9 +178,13 @@ fn map_package(context: &DependencyContext, entry: &PackageContextEntry) -> MapP
     }
 }
 
-fn source_unit_paths(index: &WorkspaceIndex) -> BTreeMap<CoreSourceUnitId, CoreProjectPath> {
+fn source_unit_paths(
+    index: &WorkspaceIndex,
+    cancelled: &dyn Fn() -> bool,
+) -> BTreeMap<CoreSourceUnitId, CoreProjectPath> {
     index
         .files()
+        .take_while(|_| !cancelled())
         .filter_map(|file| {
             rift_syntax::source_unit_for_path(file.path())
                 .ok()
@@ -271,12 +289,16 @@ fn anchor<'graph>(
 /// record.
 fn tree_records<'graph, Answers: Fn(&CoreSourceUnitId) -> bool>(
     layers: &[(&'graph NormalizedGraph, Answers)],
-) -> Vec<TreeRecord<'graph>> {
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Vec<TreeRecord<'graph>>> {
     let mut records = Vec::<TreeRecord<'graph>>::new();
     let mut above = BTreeMap::<_, usize>::new();
     for (position, (graph, answers)) in layers.iter().enumerate() {
         let below = position + 1 < layers.len();
         for row in 0..graph.record_count() {
+            if cancelled() {
+                return None;
+            }
             let Some((_, identity)) = graph.record_state(row) else {
                 continue;
             };
@@ -311,12 +333,13 @@ fn tree_records<'graph, Answers: Fn(&CoreSourceUnitId) -> bool>(
             records.push(TreeRecord { identity, members });
         }
     }
-    records
+    Some(records)
 }
 
 /// The resolved references stated in the files each of `layers` answers for.
 fn tree_references<'graph, Answers: Fn(&CoreSourceUnitId) -> bool>(
     layers: &[(&'graph NormalizedGraph, Answers)],
+    cancelled: &dyn Fn() -> bool,
 ) -> Vec<&'graph NormalizedReference> {
     layers
         .iter()
@@ -324,6 +347,7 @@ fn tree_references<'graph, Answers: Fn(&CoreSourceUnitId) -> bool>(
             graph
                 .references()
                 .iter()
+                .take_while(|_| !cancelled())
                 .filter(move |reference| answers(reference.binding().unit()))
         })
         .collect()
@@ -361,9 +385,13 @@ fn module_edges(
     references: &[&NormalizedReference],
     unit_paths: &BTreeMap<CoreSourceUnitId, CoreProjectPath>,
     records_by_identity: &BTreeMap<&SymbolAddress, &TreeRecord<'_>>,
-) -> Vec<MapModuleEdge> {
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Vec<MapModuleEdge>> {
     let mut counts: BTreeMap<(ProjectPath, ProjectPath), u64> = BTreeMap::new();
     for reference in references {
+        if cancelled() {
+            return None;
+        }
         let Some(from) = unit_paths
             .get(reference.binding().unit())
             .and_then(owning_module)
@@ -389,14 +417,16 @@ fn module_edges(
     }
     let mut ranked: Vec<((ProjectPath, ProjectPath), u64)> = counts.into_iter().collect();
     ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
-    ranked
-        .into_iter()
-        .map(|((from, to), references)| MapModuleEdge {
-            from,
-            to,
-            references,
-        })
-        .collect()
+    Some(
+        ranked
+            .into_iter()
+            .map(|((from, to), references)| MapModuleEdge {
+                from,
+                to,
+                references,
+            })
+            .collect(),
+    )
 }
 
 /// Credits every ancestor directory of `path`, applying `credit` to each ancestor's
@@ -797,7 +827,7 @@ mod tests {
     /// each symbol named there.
     fn hubs(graph: &NormalizedGraph, counts: &[(&str, u64)]) -> TestResult<Vec<MapHub>> {
         let layers = [(graph, |_: &SourceUnitId| true)];
-        let records = super::tree_records(&layers);
+        let records = super::tree_records(&layers, &|| false).expect("the read continues");
         let counts = counts
             .iter()
             .map(|(symbol, count)| Ok((SymbolAddress::parse(&graph_identity(symbol))?, *count)))
@@ -817,12 +847,14 @@ mod tests {
         unit_paths: &BTreeMap<SourceUnitId, rift_core::ProjectPath>,
     ) -> Vec<MapModuleEdge> {
         let layers = [(graph, |_: &SourceUnitId| true)];
-        let records = super::tree_records(&layers);
+        let records = super::tree_records(&layers, &|| false).expect("the read continues");
         super::module_edges(
-            &super::tree_references(&layers),
+            &super::tree_references(&layers, &|| false),
             unit_paths,
             &super::records_by_identity(&records),
+            &|| false,
         )
+        .expect("the read continues")
     }
 
     /// Every identity a graph's references resolve to. A test expecting no edge checks
@@ -894,6 +926,25 @@ mod tests {
         ),
         ("src/inner/mod.rs", "pub fn helper() {}\n"),
     ];
+
+    #[test]
+    fn a_map_stops_when_its_reader_leaves() -> TestResult {
+        let (_directory, service) = fixture()?;
+        let calls = std::cell::Cell::new(0);
+        let cancelled = || {
+            calls.set(calls.get() + 1);
+            calls.get() >= 4
+        };
+        let refusal = service
+            .workspace_map_until(&cancelled)
+            .expect_err("the reader left");
+        assert_eq!(
+            refusal.slug(),
+            rift_error::errors::server::read_cancelled::SLUG
+        );
+        assert!(!service.workspace_map().languages.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn module_tree_keeps_every_directory_level_and_counts_inclusive() -> TestResult {

@@ -16,9 +16,14 @@ use rift_protocol::mcp_sources::{
 };
 use rift_protocol::read::{SOURCE_READ_BYTES_MAX, TextRange};
 
-use super::{ConfigurationState, RequestDeadline, ResolvedWorkspace, RiftMcp, wire};
+use super::{ConfigurationState, ResolvedWorkspace, RiftMcp, wire};
 use crate::failure::{McpErrorExt as _, WireFailure as _};
 use crate::output::ToolFailure;
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static BYTE_READ: std::sync::Arc<dyn Fn(&tokio_util::sync::CancellationToken) + Send + Sync>;
+}
 
 /// What the read of one requested address gave.
 enum SourceOutcome {
@@ -65,9 +70,9 @@ impl RiftMcp {
     /// `commit`, or the staged ones for `staged`. One without a `worktree` selector reads the
     /// worktree `worktree` the context names.
     ///
-    /// A local address is read from its file as it is now and waits for no index. The waits of
-    /// the others for the index and for the global endpoint share one deadline. In a list, an
-    /// address that cannot be read answers with its own error beside the others.
+    /// A request for local files alone waits for no index. A list with global addresses
+    /// needs the published configuration. All addresses then share the time of `sources`.
+    /// An address that cannot be read answers with its own error beside the others.
     ///
     /// # Errors
     /// Returns the failure of a single address, and the one that refuses every address, such as
@@ -113,18 +118,23 @@ impl RiftMcp {
                 }
             }
         }
-        // Local files first: a global index that does not answer takes the time of no file.
+        let publication = if global.is_empty() {
+            let _ = super::REQUEST_TIME.try_with(super::RequestTime::start_tool);
+            None
+        } else {
+            Some(
+                self.published_for_revisions(
+                    wire::ErrorPhase::Read,
+                    deadline,
+                    super::StoreRead::Unread,
+                )
+                .await,
+            )
+        };
         let read = self.local_outcomes(local, lines).await;
         outcomes.extend(read.map_err(super::candidates::read_failure)?);
         drop(asked);
-        if !global.is_empty() {
-            let resolved = self
-                .published_for_revisions(
-                    wire::ErrorPhase::Read,
-                    deadline,
-                    crate::server::StoreRead::Unread,
-                )
-                .await;
+        if let Some(resolved) = publication {
             let resolved = match resolved {
                 // The addresses read already keep their answers.
                 Err(ToolFailure::Registered(refused, _)) if !outcomes.is_empty() => {
@@ -135,8 +145,8 @@ impl RiftMcp {
             for (position, address) in global {
                 let outcome = match &resolved {
                     Ok(resolved) => {
-                        self.global_outcome(resolved, address, lines, deadline)
-                            .await
+                        let text = Box::pin(self.global_source_text(resolved, &address)).await;
+                        SourceOutcome::of(address, text, lines)
                     }
                     Err(error) => SourceOutcome::Failed(Box::new(address), error.clone()),
                 };
@@ -192,32 +202,14 @@ impl RiftMcp {
                     if ended.is_cancelled() {
                         return errors::server::read_cancelled().fail();
                     }
-                    let text = local_source_text(files.as_mut(), &address, &cache);
+                    let text = local_source_text(files.as_mut(), &address, &cache, &|| {
+                        ended.is_cancelled()
+                    });
                     outcomes.push((position, SourceOutcome::of(address, text, lines)));
                 }
                 Ok(outcomes)
             })
             .await
-    }
-
-    /// Reads the page `lines` of an address the global index holds, until `deadline`.
-    async fn global_outcome(
-        &self,
-        resolved: &ResolvedWorkspace,
-        address: SourceAddress,
-        lines: (u64, u64),
-        deadline: RequestDeadline,
-    ) -> SourceOutcome {
-        let read = Box::pin(self.global_source_text(resolved, &address));
-        let text = tokio::time::timeout_at(deadline.at(), read)
-            .await
-            .unwrap_or_else(|_elapsed| {
-                errors::client::request_failed()
-                    .operation("sources")
-                    .reason("the request deadline elapsed")
-                    .fail()
-            });
-        SourceOutcome::of(address, text, lines)
     }
 
     /// The text of an address the global index holds. Its bytes never change, so a range over the
@@ -292,11 +284,19 @@ impl RiftMcp {
             let selection = self.source_selection();
             let cache = self.lanes.content_cache();
             let reads = std::sync::Arc::clone(&resolved.published.reads);
+            #[cfg(test)]
+            let observe = BYTE_READ.try_with(std::sync::Arc::clone).ok();
             self.lanes
                 .read
-                .run("local source bytes", move || {
+                .run_while_awaited("local source bytes", move |ended| {
                     let policy = selection.policy_of(&request.uri)?;
-                    reads.read_source(&request, &policy, &cache)
+                    reads.read_source_until(&request, &policy, &cache, &|| {
+                        #[cfg(test)]
+                        if let Some(observe) = &observe {
+                            observe(ended);
+                        }
+                        ended.is_cancelled()
+                    })
                 })
                 .await
                 .map_err(|error| refused(error.to_string()))?
@@ -385,10 +385,11 @@ fn local_source_text(
     files: Option<&mut rift_server::SourceFiles>,
     address: &SourceAddress,
     cache: &rift_index::WorkspaceContentCache,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<SourceText, RiftError> {
     let selected = connection_source(address)?;
     let files = files.ok_or_else(|| unavailable(&selected))?;
-    let (file, bytes) = files.read(&selected, cache)?;
+    let (file, bytes) = files.read(&selected, cache, cancelled)?;
     let (text, first_line) = text_of_range(&selected, &bytes)?;
     let file = match selected.range() {
         Some(range) => file.with_range(range.clone())?,

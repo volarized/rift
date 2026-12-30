@@ -453,7 +453,7 @@ done
 const IMMEDIATE_RETRY: &str = "retry = { delay = \"1ms\", delay_limit = \"1ms\" }\n";
 
 /// A retry still in flight when an incoming walk's wait is spent is abandoned there: the
-/// walk fails with readiness progress inside `[server] readiness_timeout` instead
+/// walk fails with readiness progress inside `server.timeouts.search` instead
 /// of holding the request past its deadline, and the next walk meets the same engine
 /// process, which discards the held answer it reads first.
 #[cfg(unix)]
@@ -469,7 +469,7 @@ async fn search_traversal_abandons_a_retry_in_flight_past_the_readiness_timeout(
     Ok(())
 }
 
-/// Runs three incoming walks under a 1 s `[server] readiness_timeout` over the `sh` engine
+/// Runs three incoming walks under a 1 s `server.timeouts.search` over the `sh` engine
 /// `script_source`, whose `[languages.rust.lsp]` table also holds `lsp_keys`, checks
 /// the readiness failure and reuse of the same engine process, then
 /// returns the log the engine appended to by the end of the third walk.
@@ -491,7 +491,7 @@ async fn incoming_walks_past_the_readiness_timeout(
     let log = engine.path().join("engine.log");
     std::fs::write(&script, script_source)?;
     let configuration = format!(
-        "[server]\nreadiness_timeout = \"1s\"\n\n\
+        "[server]\ntimeouts.search = \"1s\"\n\n\
          [languages.rust.lsp]\ncommand = [\"sh\", \"{}\", \"{}\"]\n{lsp_keys}",
         script.display(),
         log.display()
@@ -1547,7 +1547,7 @@ async fn search_traversal_over_an_unmappable_engine_answer_warns_in_both_directi
 
 /// A `sh` engine that reads analyzing on every attempt, as [`ANALYZING_ENGINE`] does, and
 /// holds its answer to the first request after its first `didOpen` for 1.2 s: past a 1 s
-/// `[server] readiness_timeout` for the walk that sent it, and over before the next walk
+/// `server.timeouts.search` for the walk that sent it, and over before the next walk
 /// needs an answer. It appends `start` at each start, `open` and `close` per document
 /// notification, and `late` when it reads the held request, to the file its first
 /// argument names.
@@ -1617,7 +1617,7 @@ async fn search_traversal_refused_at_the_request_deadline_keeps_the_engine() -> 
     let log = engine.path().join("engine.log");
     std::fs::write(&script, LATE_FIRST_ANSWER_ENGINE)?;
     let configuration = format!(
-        "[server]\nreadiness_timeout = \"1s\"\n\n\
+        "[server]\ntimeouts.search = \"1s\"\n\n\
          [languages.rust.lsp]\ncommand = [\"sh\", \"{}\", \"{}\"]\n",
         script.display(),
         log.display()
@@ -1666,7 +1666,7 @@ async fn search_traversal_refused_at_the_request_deadline_keeps_the_engine() -> 
 
 /// A `sh` engine serving call hierarchy over `lib.rs` that announces work at start and holds
 /// it until the file its second argument names exists: until then it answers no call
-/// hierarchy request, so each one waits past `[languages.rust.lsp] request_timeout`. The
+/// hierarchy request, so each one waits past `languages.rust.lsp.timeouts.request`. The
 /// first call hierarchy request it reads once that file exists ends the work, and every
 /// request from then on is answered at once: `caller` is prepared at any position and calls
 /// `beacon`. Each start appends `start` to the file its first argument names.
@@ -1702,7 +1702,7 @@ messages | while IFS= read -r body; do
 done
 "#;
 
-/// A walk whose request waits past `request_timeout` on an engine that announced work keeps
+/// A walk whose request waits past `timeouts.request` on an engine that announced work keeps
 /// that engine: the walk made while the engine holds its work fails with readiness
 /// progress, a walk after the engine ends that work takes its answer,
 /// and one engine process serves every walk.
@@ -1715,9 +1715,9 @@ async fn search_traversal_waiting_on_announced_work_keeps_the_engine() -> TestRe
     let loaded = engine.path().join("loaded");
     std::fs::write(&script, fake_engine::reading_messages(LOADING_ENGINE))?;
     let configuration = format!(
-        "[server]\nreadiness_timeout = \"1500ms\"\n\n\
+        "[server]\ntimeouts.search = \"1500ms\"\n\n\
          [languages.rust.lsp]\ncommand = [\"sh\", \"{}\", \"{}\", \"{}\"]\n\
-         request_timeout = \"1s\"\n",
+         timeouts.request = \"1s\"\n",
         script.display(),
         log.display(),
         loaded.display()
@@ -1767,7 +1767,7 @@ async fn search_traversal_waiting_on_announced_work_keeps_the_engine() -> TestRe
     Ok(())
 }
 
-/// A `sh` engine that takes 1.2 s to start, past a 1 s `[server] readiness_timeout`, and
+/// A `sh` engine that takes 1.2 s to start, past a 1 s `server.timeouts.search`, and
 /// then reads analyzing on every attempt, as [`ANALYZING_ENGINE`] does. Each start appends
 /// `start` to the file its first argument names.
 #[cfg(unix)]
@@ -1788,7 +1788,7 @@ while IFS= read -r header; do
 done
 "#;
 
-/// A walk whose engine is still starting when `[server] readiness_timeout` is spent is
+/// A walk whose engine is still starting when `server.timeouts.search` is spent is
 /// refused with `temporarily_unavailable` and `retry: same_request`, and the start
 /// keeps running: the next walk meets the one engine process that start brought up.
 #[cfg(unix)]
@@ -1799,7 +1799,7 @@ async fn search_traversal_refused_while_the_engine_starts_keeps_the_start() -> T
     let log = engine.path().join("engine.log");
     std::fs::write(&script, SLOW_START_ENGINE)?;
     let configuration = format!(
-        "[server]\nreadiness_timeout = \"1s\"\n\n\
+        "[server]\ntimeouts.search = \"1s\"\n\n\
          [languages.rust.lsp]\ncommand = [\"sh\", \"{}\", \"{}\"]\n",
         script.display(),
         log.display()
@@ -1870,7 +1870,7 @@ async fn search_traversal_outgoing_past_the_readiness_timeout_refuses_and_keeps_
     let starts = engine.path().join("starts.log");
     std::fs::write(&script, ANALYZING_CALL_HIERARCHY_ENGINE)?;
     let configuration = format!(
-        "[server]\nreadiness_timeout = \"1s\"\n\n\
+        "[server]\ntimeouts.search = \"1s\"\n\n\
          [languages.rust.lsp]\ncommand = [\"sh\", \"{}\", \"{}\"]\n",
         script.display(),
         starts.display()
@@ -1955,7 +1955,7 @@ async fn a_global_search_with_traversal_refuses_invalid_request() -> TestResult 
 fn global_table(endpoint: &str) -> String {
     format!(
         "[global]\nenabled = true\nendpoint = \"{endpoint}\"\nattempts = 1\n\
-         request_timeout = \"10s\"\nconnect_timeout = \"5s\"\n"
+         timeouts.request = \"10s\"\ntimeouts.connect = \"5s\"\n"
     )
 }
 

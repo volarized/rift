@@ -63,11 +63,11 @@ A repository can be deleted and made again at the same path while its server sti
 writes or removes `.rift/server.json` and `.rift/server.pid` only while `.rift/server.lock` is still
 the file it locked, so the earlier server leaves the files of the new folder's server in place.
 
-Each forwarded request waits at most the proxy's forward budget: the
-[`[server]`](/docs/developer/configuration#server) `readiness_timeout` and `worker_queue_timeout`
-the workspace accepts, plus an allowance for the answer. When the budget ends, the proxy cancels
-the request, which closes its Streamable HTTP response stream, and the caller gets a
-`temporarily_unavailable` refusal naming the budget.
+At startup `rift mcp` reads each project's [timeouts](/docs/developer/configuration#timeouts).
+A profile uses its project's times. The proxy waits for the sum of `server.timeouts.index`,
+the tool's time and a fixed 10s for the answer to arrive. Each project in a combined search
+gets its own wait. If the wait ends first, the proxy cancels the request and reports
+`temporarily_unavailable`.
 
 <VersionBadge version="v0.0.62" />
 
@@ -160,7 +160,7 @@ Startup runs one cycle:
 5. Bind the first free loopback port of the accepted
    [`[server]` selection](/docs/developer/configuration#server) - the pinned `port` or the configured
    `port_range` - mint the bearer token, and write both into `.rift/server.json`.
-6. Serve until no request remains active and the [`idle_timeout`](/docs/developer/configuration#server)
+6. Serve until no request remains active and the [`server.timeouts.idle`](/docs/developer/configuration#server)
    span passes after the last response completes, then stop.
 
 `rift server start` runs that cycle detached, with the child's standard error on
@@ -213,9 +213,10 @@ sorts of builds start, one of each at a time: the rebuild of an edit, a commit o
 included, and a build of a worktree that a request asked for. An edit that needs a whole new
 index, such as one of a table that decides what a file holds, starts then only when a request
 asked for its worktree. The background check of a whole workspace runs on one thread of its own
-(`rift-validate-0`), one workspace at a time. Cancellation is checked between files. This behavior is configurable via the
-`num_workers` and `worker_queue_timeout` keys in the
-[`[server]` section](/docs/developer/configuration#server).
+(`rift-validate-0`), one workspace at a time. Cancellation is checked between files. The
+`[server] num_workers` setting sizes each worker pool. A read spends its tool time waiting
+for a worker and reading the answer. Indexing and validation can wait for a worker until
+the server stops. Closing storage after a refused workspace open has a fixed limit of 30s.
 
 Freeing a large index can take longer than closing the listener. After the index supervisor
 stops, Tokio's blocking pool releases the retained index while the foreground process finishes
@@ -399,12 +400,12 @@ waiting for the watcher to report the `.gitignore` write.
 
 A read that finds the published index behind the tree waits for the rebuild and captures the tree
 again. It answers only from a publication that matches its capture. While files keep changing, the
-read keeps waiting. When `[server] readiness_timeout` ends first, the read fails with
+read keeps waiting. When `server.timeouts.index` ends first, the read fails with
 `temporarily_unavailable` and reports the indexing progress the CLI shows.
 
 A query that runs searches or asks a language engine compares the tree again after them. If a file
-or `rift.toml` moved meanwhile, the query starts over on the next publication, within the same
-`readiness_timeout`. If the tree keeps moving until that time ends, the query fails with
+or `rift.toml` moved meanwhile, the query starts over on the next publication, within the time left
+for `server.timeouts.search`. If the tree keeps moving until that time ends, the query fails with
 `temporarily_unavailable`.
 
 The watcher can report that `.gitignore` write after the read's capture already found it. The
@@ -506,7 +507,7 @@ comparison of the whole workspace. Other `.git` paths retain the source floor.
 
 Before it compares commits, checks the workspace in the background, or rebuilds after an
 observation of the whole workspace, the supervisor waits for `index.lock` to disappear within
-`[server] version_control_timeout`. A rebuild of named files does not wait: it reads them as they
+`server.timeouts.git`. A rebuild of named files does not wait: it reads them as they
 are on the disk, takes every file named so far, and leaves the comparison owed until the lock is
 gone. An observation of the whole workspace, such as a new directory, stays owed the same way
 while the files named beside it are published. The timeout starts when the lock is first seen, and
@@ -525,15 +526,15 @@ named in one batch tell the cases apart:
   index and `index.threads`. No read waits under a lock that is not empty, as it is during the
   `pre-commit` hook of `git commit --all`.
 - Two or more files written since an empty lock was made are a checkout: reads wait until the lock is
-  gone or filled, or until no such batch came for `version_control_timeout`.
+  gone or filled, or until no such batch came for `server.timeouts.git`.
 - Any other file is a save. Under one lock, saves hold reads for at most 1s in total and do not start
   the timeout again. This time ends by the clock, also when the rebuild of the file takes longer.
 - Under a lock that no longer counts, a checkout holds reads until none of its batches came for 1s.
   Files that are saved together look the same there, so a rebuild that takes longer holds reads for
-  no more than `version_control_timeout` after such a batch.
+  no more than `server.timeouts.git` after such a batch.
 
 A lock file does not say whether its process lives. When a Git command pauses in the middle of a
-checkout for longer than `version_control_timeout`, or writes its files one by one with long pauses,
+checkout for longer than `server.timeouts.git`, or writes its files one by one with long pauses,
 as a slow `smudge` filter does, an answer can hold files of both states. The next files Git writes
 are indexed as they come, so the answers are right again once the command ends.
 
@@ -584,7 +585,7 @@ A status request admits no workspace. Building a workspace opens its stores and 
 index supervisor or the history fill. The first tool call or resource read that reads the index,
 or the first sync or compaction, starts both, and the first build of the worktree goes before the
 builds of worktrees no request waits on. A read that needs
-the index waits up to `[server] readiness_timeout` and then answers with the build's progress.
+the index waits up to `server.timeouts.index` and then answers with the build's progress.
 
 Each admitted workspace holds an exclusive lease on its `.rift/server.lock` and keeps its own
 metrics database, `local` scope, and tree revision. A command that works on the workspace's
@@ -593,7 +594,7 @@ Such a sync lays a linked worktree over the main worktree's index as the server 
 same command synced the main worktree before it. For two or more linked worktrees of a repository
 it otherwise builds that index once, in memory. One linked worktree alone builds its whole index.
 A competing process is refused before opening that workspace's databases until the lease is
-released. Once a pass every second finds a linked worktree idle past `[server] idle_timeout`, or
+released. Once a pass every second finds a linked worktree idle past `server.timeouts.idle`, or
 the root folder of a workspace gone, the process stops that workspace and releases its lease.
 
 On Windows, SQLite opens databases without `FILE_SHARE_DELETE`. The server keeps each linked
@@ -729,7 +730,7 @@ takes as input reads it again: a manifest or lockfile a resolver claims, or a st
 pin at the workspace root such as `rust-toolchain.toml` or `.python-version`.
 
 Every read of the index waits for the initial preparation to publish all of it, within
-`[server] readiness_timeout`. When the wait ends first, the read fails with
+`server.timeouts.index`. When the wait ends first, the read fails with
 `temporarily_unavailable` and reports the indexing progress the CLI shows; no read answers from
 part of the sources.
 
@@ -754,7 +755,7 @@ In a Git workspace, a current-tree read that finds the tree ahead of the publish
 recorded rebuild failure at or past the published counter fails at once with the error of that
 rebuild. `sources` still answers, because it reads project files from disk, and so does `change`
 between two commits. In an unversioned workspace such a read waits for a rebuild that succeeds, and
-fails with `temporarily_unavailable` when `[server] readiness_timeout` ends first. The next
+fails with `temporarily_unavailable` when `server.timeouts.index` ends first. The next
 observation retries the rebuild.
 
 <VersionBadge version="v0.0.34" />
@@ -813,14 +814,14 @@ The index database is one `WorkspaceDatabase`: one owned SQLite worker
 thread executes driver operations for its file. Async callers send operations through a bounded
 queue and await their replies, so SQLite lock waits and statement execution occupy that thread.
 Each queue uses the accepted [`[search]`](/docs/developer/configuration#search) `pool_slots` and
-`busy_timeout` bounds.
+`search.timeouts.database` bounds.
 
 Every process that opens `.rift/index` holds an exclusive lock on
 `.rift/index.lock` while it switches the file to WAL and creates that
 database's tables. SQLite refuses a second process's WAL switch at once, without waiting
 for the first, and two processes that both find the file without tables would both create them,
 so two processes preparing one new file side by side leave one of them without the database.
-A process that meets the lock waits for it up to [`[search]`](/docs/developer/configuration#search) `busy_timeout`.
+A process that meets the lock waits for it up to [`[search]`](/docs/developer/configuration#search) `search.timeouts.database`.
 
 <VersionBadge version="v0.0.62" />
 
@@ -889,7 +890,7 @@ names, and the last one makes that generation the checkout's head. The other wor
 take the write turn between two of those transactions. Until the last one commits, a tree
 published before answers from its own generation. An edit in the worktree being written publishes
 at once, and its own commit follows that write, so a search of the edited tree waits for it under
-`[server] readiness_timeout`. A transaction that meets another process's write waits for it and
+`server.timeouts.index`. A transaction that meets another process's write waits for it and
 begins again, at most 60 seconds for one transaction. Compaction keeps a staged
 generation while its writer runs. A stopped write leaves a generation that the next staged write
 or compaction deletes, and the next start writes the tree again.
@@ -905,7 +906,7 @@ a write handed meanwhile runs before the next batch. Reads wait for pending batc
 their shared readiness deadline.
 
 Each database uses WAL with `synchronous=NORMAL`. Read-only connections use committed WAL
-snapshots. In the index database, `search.busy_timeout` bounds a lock wait caused by
+snapshots. In the index database, `search.timeouts.database` bounds a lock wait caused by
 another process, and a wait for a pooled connection when every one of the `search.pool_slots` is
 checked out.
 
@@ -1170,7 +1171,6 @@ to the end of its `traced!` operation, the reading the duration histogram record
 {
   "code.function.name": "rift_mcp::blocking::Lane<_>::admitted",
   "work": "workspace capture",
-  "queue_timeout_ms": "30000",
   "root_span": {
     "name": "mcp.request",
     "fields": {"component": "mcp", "operation": "tools/call", "request_id": "2", "tool": "search",
@@ -1988,7 +1988,7 @@ session as one `workspace/didChangeWatchedFiles` batch before its next request. 
 changed files are owed than the record holds, the server replaces the session at its next request
 instead, and the new session reads every file from disk.
 
-Each process has configured startup and request timeouts. The
+Each process reads `timeouts.start` and `timeouts.request` from its configuration. The
 [`[lsp]`](/docs/developer/configuration#languages-and-lsp) configuration also bounds retries
 and process replacements.
 
@@ -2006,5 +2006,5 @@ remains visible in the operations in flight.
 
 `rift.toml` at the workspace root is accepted at startup and re-accepted on change. Its schema
 is exported beside the MCP surface as [`rift.schema.json`](https://volar.sh/rift/rift.schema.json).
-A quantity value carries its unit: `timeout = "120s"`.
+A quantity value carries its unit: `timeouts.command = "120s"`.
 The [configuration](/docs/developer/configuration) page states the keys and defaults.

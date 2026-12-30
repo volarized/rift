@@ -145,7 +145,7 @@ async fn test_static_inventory_projects_every_repeated_occurrence() -> TestResul
     // Inventory projection shares the request budget for this large dataset.
     let (_directory, client, task) = served_workspace(
         &[("entry.ts", &source)],
-        Some("[server]\nreadiness_timeout = '1m'\n".to_owned()),
+        Some("[server]\ntimeouts.search = '1m'\n".to_owned()),
     )
     .await?;
     // Each invocation contributes a call occurrence and a callee read.
@@ -317,9 +317,8 @@ async fn test_edge_readiness_deadline_fails_with_engine_progress_for_calls_and_s
     let script = engine.path().join("edges.sh");
     std::fs::write(&script, EDGE_ANALYZING_ENGINE)?;
     let command = serde_json::to_string(&script)?;
-    let configuration = format!(
-        "[server]\nreadiness_timeout='1s'\n[languages.rust.lsp]\ncommand=['sh',{command}]\n"
-    );
+    let configuration =
+        format!("[server]\ntimeouts.search='1s'\n[languages.rust.lsp]\ncommand=['sh',{command}]\n");
     let files = [
         (
             "Cargo.toml",
@@ -402,7 +401,7 @@ messages | while IFS= read -r body; do
 done
 "#;
 
-/// Inventory reads cut at a 1 s `[server] readiness_timeout` by an engine that answers each
+/// Inventory reads cut at a 1 s `server.timeouts.search` by an engine that answers each
 /// batch late keep the engine: four reads in a row meet one engine process, and once the
 /// engine answers at once a later read carries no `engine_analysis_unavailable`.
 #[cfg(unix)]
@@ -413,7 +412,7 @@ async fn test_edge_inventory_reads_cut_at_their_deadline_keep_the_engine() -> Te
     let log = engine.path().join("engine.log");
     std::fs::write(&script, fake_engine::reading_messages(SLOW_BATCH_ENGINE))?;
     let configuration = format!(
-        "[server]\nreadiness_timeout = \"1s\"\n\n\
+        "[server]\ntimeouts.search = \"1s\"\n\n\
          [languages.rust.lsp]\ncommand = [\"sh\", \"{}\", \"{}\"]\n",
         script.display(),
         log.display()
@@ -520,7 +519,7 @@ async fn test_edge_inventory_reads_dropped_mid_write_do_not_spend_the_restart_bu
     std::fs::write(&script, fake_engine::reading_messages(SLOW_READER_ENGINE))?;
     // A healthy replacement settles well inside the same deadline that cuts the stalled write.
     let configuration = format!(
-        "[server]\nreadiness_timeout = \"1s\"\n\n\
+        "[server]\ntimeouts.search = \"1s\"\n\n\
          [languages.rust.lsp]\nsettle_delay = \"10ms\"\ncommand = [\"sh\", \"{}\", \"{}\"]\n",
         script.display(),
         log.display()

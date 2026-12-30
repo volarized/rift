@@ -27,7 +27,8 @@ pub fn configuration_violation_error(violation: &ConfigurationViolation) -> Rift
         | ConfigurationViolation::LspPackageManagerLanguageInvalid { .. } => {
             configuration_invalid_error(violation)
         }
-        ConfigurationViolation::LimitOutOfRange { .. } => {
+        ConfigurationViolation::LimitOutOfRange { .. }
+        | ConfigurationViolation::LspTimeoutOutOfRange { .. } => {
             build!(errors::core::configuration_limit_out_of_range())
         }
         ConfigurationViolation::LanguageIdentityInvalid { .. } => {

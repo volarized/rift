@@ -173,7 +173,7 @@ async fn restart_budget_spent_inside_the_window_refuses_the_next_start() {
 async fn engine_that_stopped_answering_is_restarted_within_the_budget() {
     let workspace = tempfile::tempdir().expect("tempdir");
     let mut deaf = answers_initialize_then_hangs(&["rust"]);
-    deaf.request_timeout = Duration::from_millis(1_000);
+    deaf.timeouts.request = Duration::from_millis(1_000);
     deaf.restart = RestartPolicy {
         attempts: 1,
         ..RestartPolicy::default()
@@ -539,7 +539,8 @@ async fn shutdown_replaced_by_ends_only_the_engines_the_replacement_drops() {
     retimed
         .get_mut(&dropped)
         .expect("the dropped definition")
-        .request_timeout = Duration::from_millis(5_000);
+        .timeouts
+        .request = Duration::from_millis(5_000);
     let replacement = pool.reconfigure(workspace.path(), retimed, bindings);
     pool.shutdown_replaced_by(&replacement).await;
 

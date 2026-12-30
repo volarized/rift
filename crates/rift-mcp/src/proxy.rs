@@ -515,7 +515,7 @@ struct RiftProxy {
     upstream: Arc<tokio::sync::Mutex<UpstreamSlot>>,
     advertised: Arc<std::sync::Mutex<Option<ServerConfig>>>,
     /// How long one forwarded request may go unanswered: see [`forward_budget`].
-    forward_budget: Duration,
+    server: Arc<ServerConfiguration>,
     /// Which representations of tool answers this proxy forwards. It lives
     /// here, not on the upstream slot, so a reconnect keeps it.
     output: OutputPolicy,
@@ -738,7 +738,7 @@ impl RiftProxy {
                     SymbolNamespace::Local,
                     identity.clone(),
                     output,
-                    forward_budget(server),
+                    Arc::new(registrations.server(name).unwrap_or(server).clone()),
                     repositories.of(root),
                 );
                 backend.accepted_root = Some(Arc::from(root));
@@ -751,7 +751,7 @@ impl RiftProxy {
             SymbolNamespace::Local,
             identity,
             output,
-            forward_budget(server),
+            Arc::new(server.clone()),
             repositories.of(&root),
         );
         proxy.accepted_root = registrations.primary_root().map(Arc::from);
@@ -768,7 +768,7 @@ impl RiftProxy {
         owner: SymbolNamespace,
         identity: ProductIdentity,
         output: OutputPolicy,
-        forward_budget: Duration,
+        server: Arc<ServerConfiguration>,
         repository: Option<ConnectionRepository>,
     ) -> Self {
         Self {
@@ -780,7 +780,7 @@ impl RiftProxy {
             instructions: Arc::from(crate::server::instructions(root)),
             upstream: Arc::new(tokio::sync::Mutex::new(UpstreamSlot::empty())),
             advertised: Arc::new(std::sync::Mutex::new(None)),
-            forward_budget,
+            server,
             output,
             registrations: Arc::new(projects::Registrations::default()),
             backends: Arc::new(BTreeMap::new()),
@@ -1232,6 +1232,27 @@ impl RiftProxy {
             .map_err(|error| error.mcp().tool_error(wire::ErrorPhase::Read))?
     }
 
+    fn request_budget(&self, request: &ClientRequest) -> Duration {
+        let operation = match request {
+            ClientRequest::CallToolRequest(call) => call.params.name.as_ref(),
+            ClientRequest::ReadResourceRequest(read)
+                if read.params.uri == crate::resource::MAP_URI =>
+            {
+                "map"
+            }
+            ClientRequest::ReadResourceRequest(read)
+                if read
+                    .params
+                    .uri
+                    .starts_with(rift_protocol::identity::SOURCE_ADDRESS_PREFIX) =>
+            {
+                "sources"
+            }
+            _ => "",
+        };
+        forward_budget(&self.server, operation)
+    }
+
     /// Sends a feedback call once. Losing the response leaves storage unconfirmed.
     async fn forward_feedback(
         &self,
@@ -1239,7 +1260,8 @@ impl RiftProxy {
     ) -> Result<Result<CallToolResponse, ErrorData>, RiftError> {
         let (peer, generation) = self.leased_peer(None).await?;
         let request = ClientRequest::CallToolRequest(CallToolRequest::new(request));
-        match self.answered(&peer, request, self.forward_budget).await {
+        let budget = self.request_budget(&request);
+        match self.answered(&peer, request, budget).await {
             Ok(Ok(ServerResult::CallToolResult(result))) => {
                 Ok(Ok(CallToolResponse::Complete(result)))
             }
@@ -1286,7 +1308,7 @@ impl RiftProxy {
             }
         }
         let mut resends = Resends::default();
-        let mut budget = self.forward_budget;
+        let mut budget = self.request_budget(&request);
         let mut lost = None;
         loop {
             let (peer, generation) = tokio::select! {
@@ -1396,7 +1418,6 @@ impl RiftProxy {
         };
         match answer {
             Err(ServiceError::Timeout { .. }) => {
-                let budget = self.forward_budget;
                 rift_tracing::warn!(
                     component = "mcp",
                     budget = ?budget,
@@ -1411,12 +1432,12 @@ impl RiftProxy {
     }
 
     /// The info advertised downstream: the upstream's mirrored
-    /// advertisement once a connect succeeded, and a tools-enabled fallback
+    /// advertisement once a connect succeeded, and a tools-enabled initial answer
     /// naming this binary before then. Both carry this proxy's instructions.
     fn advertised_info(&self) -> ServerConfig {
         self.lock_advertised()
             .clone()
-            .unwrap_or_else(|| fallback_info(&self.identity, &self.instructions))
+            .unwrap_or_else(|| initial_info(&self.identity, &self.instructions))
     }
 
     /// Records the connected upstream's advertisement for `get_info`.
@@ -1437,22 +1458,15 @@ impl RiftProxy {
     }
 }
 
-/// Bound on one forwarded request: the two waits the server bounds one
-/// request by - `[server] readiness_timeout` for the workspace to be ready,
-/// `[server] worker_queue_timeout` for a free worker - and
-/// `FORWARD_ANSWER_GRACE` for the answer. The reads that complete an answer once it has begun
-/// wait for their workers without a bound of their own, so this one ends them too.
-///
-/// A server that has not answered within it has stopped answering, and the
-/// caller gets a refusal it can retry instead of a request that never ends.
-/// A caller that bounds the same request from outside the proxy reads the
-/// budget here, so its own bound can end after the proxy's.
+/// Maximum wait for a forwarded call using the settings read at connection time.
+/// A request without a tool waits for the index and the answer grace.
 #[must_use]
-pub fn forward_budget(server: &ServerConfiguration) -> Duration {
-    Duration::from_millis(server.readiness_timeout.milliseconds())
-        .saturating_add(Duration::from_millis(
-            server.worker_queue_timeout.milliseconds(),
-        ))
+pub fn forward_budget(server: &ServerConfiguration, operation: &str) -> Duration {
+    let times = server.timeouts;
+    let tool = times
+        .tool(operation)
+        .map_or(0, |(_, time)| time.milliseconds());
+    Duration::from_millis(times.index.milliseconds().saturating_add(tool))
         .saturating_add(FORWARD_ANSWER_GRACE)
 }
 
@@ -2239,7 +2253,7 @@ fn forwarded_error(error: ServiceError) -> Result<ErrorData, RiftError> {
 
 /// The advertisement served before the first successful upstream connect, with the
 /// `instructions` the proxy built from its root.
-fn fallback_info(identity: &ProductIdentity, instructions: &str) -> ServerConfig {
+fn initial_info(identity: &ProductIdentity, instructions: &str) -> ServerConfig {
     let mut info = ServerConfig::new(with_codex_working_folder(
         ServerCapabilities::builder()
             .enable_tools()
@@ -2584,8 +2598,8 @@ mod tests {
 
     use super::{
         Replacement, Resends, RiftProxy, ServerStanding, StreamableHttpError, Upstream,
-        UpstreamSlot, adopt_serving, connect_recorded, connect_upstream_for_owner, fallback_info,
-        forwarded_error, identity_refusal, mirrored_info, never_taken, quit_reason_result,
+        UpstreamSlot, adopt_serving, connect_recorded, connect_upstream_for_owner, forwarded_error,
+        identity_refusal, initial_info, mirrored_info, never_taken, quit_reason_result,
         reuse_current, serve_connection, server_start_failed, start_window_refusal,
         transport_failed,
     };
@@ -3206,8 +3220,8 @@ mod tests {
     }
 
     #[test]
-    fn fallback_advertisement_names_rift_and_enables_tools() {
-        let info = fallback_info(&test_identity(), "local instructions");
+    fn initial_advertisement_names_rift_and_enables_tools() {
+        let info = initial_info(&test_identity(), "local instructions");
         assert_eq!(info.server_info.name, "rift");
         assert_eq!(info.server_info.version, env!("CARGO_PKG_VERSION"));
         assert!(info.capabilities.tools.is_some());
@@ -4549,10 +4563,146 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn forwarding_uses_the_tool_time_read_at_startup() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("rift.toml");
+        std::fs::write(
+            &file,
+            "[server.timeouts]\nindex='2s'\nsymbols='230ms'\nsearch='3s'\n",
+        )?;
+        let proxy = RiftProxy::new(directory.path(), test_identity(), OutputPolicy::All);
+        std::fs::write(file, "[server.timeouts]\nindex='9s'\n")?;
+        for (name, millis) in [
+            ("symbols", 12_230),
+            ("search_candidates", 15_000),
+            ("search_retrieval", 15_000),
+            ("edges", 22_000),
+        ] {
+            let request = super::ClientRequest::CallToolRequest(super::CallToolRequest::new(
+                CallToolRequestParams::new(name),
+            ));
+            assert_eq!(
+                proxy.request_budget(&request),
+                Duration::from_millis(millis),
+                "{name}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn registered_worktree_and_profiles_use_the_main_server_time() -> TestResult {
+        let main = tempfile::tempdir()?;
+        rift_history::fixture::init(main.path());
+        let file = main.path().join("rift.toml");
+        std::fs::write(&file, "[server.timeouts]\nindex='2s'\nsearch='30s'\n")?;
+        rift_history::fixture::commit_all(main.path(), "set timeouts");
+        let primary = tempfile::tempdir()?;
+        let linked = primary.path().join("agent-a");
+        rift_history::fixture::git(
+            main.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                linked.to_str().ok_or("temporary path")?,
+                "HEAD",
+            ],
+        );
+        std::fs::create_dir(linked.join("docs"))?;
+        std::fs::write(
+            linked.join("rift.toml"),
+            "[server.timeouts]\nindex='1s'\nsearch='1s'\n[profiles.docs]\nroot='docs'\n",
+        )?;
+        std::fs::write(
+            primary.path().join("rift.toml"),
+            "[projects]\nsample='agent-a'\n",
+        )?;
+        let configuration = rift_server::load_configuration(primary.path())?;
+        let registrations = super::projects::Registrations::accept(
+            primary.path(),
+            &configuration.projects,
+            &[],
+            None,
+        )?
+        .with_profiles(primary.path(), &configuration)?;
+        std::fs::write(file, "[server.timeouts]\nsearch='3s'\n")?;
+        for key in ["sample", "sample:docs"] {
+            let server = registrations
+                .server(key)
+                .ok_or("registered project or profile")?;
+            assert_eq!(
+                super::forward_budget(server, "search"),
+                Duration::from_secs(42)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn linked_projects_and_their_profiles_keep_their_own_search_time() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let project = root.join("sample");
+        std::fs::create_dir_all(project.join("docs"))?;
+        std::fs::write(
+            root.join("rift.toml"),
+            "[server.timeouts]\nindex='1s'\nsearch='1s'\n[projects]\nsample='sample'\n",
+        )?;
+        let file = project.join("rift.toml");
+        std::fs::write(
+            &file,
+            "[server.timeouts]\nindex='4s'\nsearch='5s'\n[profiles.docs]\nroot='docs'\n",
+        )?;
+        let configuration = rift_server::load_configuration(root)?;
+        let registrations =
+            super::projects::Registrations::accept(root, &configuration.projects, &[], None)?
+                .with_profiles(root, &configuration)?;
+        let proxy = RiftProxy::with_configuration(
+            root,
+            test_identity(),
+            OutputPolicy::All,
+            &configuration.server,
+            registrations,
+        );
+        std::fs::write(file, "[server.timeouts]\nsearch='7s'\n")?;
+        let request = super::ClientRequest::CallToolRequest(super::CallToolRequest::new(
+            CallToolRequestParams::new("search"),
+        ));
+        assert_eq!(proxy.request_budget(&request), Duration::from_secs(12));
+        for key in ["sample", "sample:docs"] {
+            let backend = proxy
+                .backends
+                .get(key)
+                .ok_or("registered project or profile")?;
+            assert_eq!(backend.request_budget(&request), Duration::from_secs(19));
+        }
+
+        // Even when the primary would have stopped waiting, the linked producer can answer.
+        let backend = proxy.backends.get("sample").ok_or("linked project")?;
+        let (running, _silent) = direct_upstream();
+        {
+            let mut slot = backend.upstream.lock().await;
+            slot.connected = Some(Upstream {
+                running,
+                generation: 0,
+            });
+            slot.generation_next = 1;
+        }
+        let query = selected_pattern("beacon", "local@sample")?;
+        let started = tokio::time::Instant::now();
+        let response = proxy.query_forward(&query).await;
+        assert!(response.is_err() || response.is_ok_and(|answer| answer.is_err()));
+        assert_eq!(started.elapsed(), Duration::from_secs(19));
+        Ok(())
+    }
+
     /// A proxy that never reached its server advertises the instructions it built from its
     /// own root, so a client that reads them once gets the full text.
     #[test]
-    fn fallback_info_carries_the_instructions_before_any_upstream_connect() {
+    fn initial_info_carries_the_instructions_before_any_upstream_connect() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let proxy = RiftProxy::new(directory.path(), test_identity(), OutputPolicy::default());
         assert!(proxy.lock_advertised().is_none(), "no upstream connected");
@@ -4589,11 +4739,11 @@ mod tests {
     }
 
     #[test]
-    fn advertised_info_serves_the_fallback_then_the_recorded_mirror() {
+    fn advertised_info_serves_the_initial_info_then_the_recorded_mirror() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let proxy = RiftProxy::new(directory.path(), test_identity(), OutputPolicy::default());
         assert_eq!(proxy.advertised_info().server_info.name, "rift");
-        let mirrored = fallback_info(&test_identity(), "").with_instructions("recorded");
+        let mirrored = initial_info(&test_identity(), "").with_instructions("recorded");
         *proxy.lock_advertised() = Some(mirrored);
         assert_eq!(
             proxy.advertised_info().instructions.as_deref(),
@@ -4656,7 +4806,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         std::fs::write(
             directory.path().join("rift.toml"),
-            "[server]\nreadiness_timeout = \"1s\"\nworker_queue_timeout = \"1s\"\n",
+            "[server]\ntimeouts.index = \"1s\"\ntimeouts.search = \"1s\"\n",
         )?;
         let proxy = RiftProxy::new(directory.path(), test_identity(), OutputPolicy::default());
         let (running, upstream_silent) = direct_upstream();
@@ -4685,8 +4835,8 @@ mod tests {
 
         assert_eq!(
             waited,
-            Duration::from_secs(2) + super::FORWARD_ANSWER_GRACE,
-            "the forward waits out the two request bounds and the grace, then refuses"
+            Duration::from_secs(1) + super::FORWARD_ANSWER_GRACE,
+            "the forward waits out the index wait and the grace, then refuses"
         );
         let data = refusal
             .data
@@ -4983,7 +5133,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         std::fs::write(
             directory.path().join("rift.toml"),
-            "[server]\nreadiness_timeout = \"1s\"\nworker_queue_timeout = \"1s\"\n",
+            "[server]\ntimeouts.index = \"1s\"\ntimeouts.search = \"1s\"\n",
         )?;
         let proxy = RiftProxy::new(directory.path(), test_identity(), OutputPolicy::default());
         let (running, mut first_half) = direct_upstream();
@@ -5023,7 +5173,7 @@ mod tests {
         );
         assert_eq!(
             started.elapsed(),
-            Duration::from_secs(2) + super::FORWARD_ANSWER_GRACE,
+            Duration::from_secs(1) + super::FORWARD_ANSWER_GRACE,
             "both sends end within the budget of one request"
         );
         Ok(())
@@ -5149,7 +5299,7 @@ mod tests {
         );
         assert_eq!(proxy.advertised_info().server_info.name, "rift");
         *proxy.lock_advertised() =
-            Some(fallback_info(&test_identity(), "").with_instructions("recovered"));
+            Some(initial_info(&test_identity(), "").with_instructions("recovered"));
         assert_eq!(
             proxy.advertised_info().instructions.as_deref(),
             Some("recovered")
@@ -6246,7 +6396,7 @@ mod tests {
         let primary = tempfile::tempdir()?;
         crate::server::hermetic_workspace(
             primary.path(),
-            "[server]\nreadiness_timeout = \"1s\"\nvalidation_interval = \"1h\"\n",
+            "[server]\ntimeouts.index = \"1s\"\nvalidation_interval = \"1h\"\n",
         )?;
         let preparing = crate::server::RiftMcp::build_settled_unwatched(
             primary.path(),
@@ -7329,7 +7479,7 @@ mod tests {
         );
         assert!(!Arc::ptr_eq(&proxy.upstream, &backend.upstream));
         assert!(!Arc::ptr_eq(&proxy.advertised, &backend.advertised));
-        assert_eq!(proxy.forward_budget, backend.forward_budget);
+        assert_eq!(proxy.server.timeouts, backend.server.timeouts);
         assert_eq!(proxy.upstream.lock().await.generation_next, 0);
         assert_eq!(backend.upstream.lock().await.generation_next, 0);
         assert!(!primary.path().join(".rift").exists());
@@ -7571,7 +7721,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         std::fs::write(
             directory.path().join("rift.toml"),
-            "[server]\nreadiness_timeout = \"1s\"\nworker_queue_timeout = \"1s\"\n",
+            "[server]\ntimeouts.index = \"1s\"\ntimeouts.search = \"1s\"\n",
         )?;
         let proxy = RiftProxy::new(directory.path(), test_identity(), OutputPolicy::default());
         let (running, _upstream_silent) = direct_upstream();

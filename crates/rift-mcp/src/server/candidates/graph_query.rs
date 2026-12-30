@@ -412,7 +412,7 @@ impl RiftMcp {
     ) -> Result<Json<QueryOutput>, ToolFailure> {
         accept_query_page(&params)?;
         let deadline = self.request_deadline().await;
-        let mut reread_until = deadline.halfway();
+        let mut reread_until = Some(deadline);
         loop {
             let attempt = self.graph_query_attempt(params.clone(), context.as_ref(), deadline);
             let (answer, end) = noting_moved_tree(reread_until, Box::pin(attempt)).await;
@@ -449,6 +449,8 @@ impl RiftMcp {
             Ok(selected) => selected,
             Err(reason) => return Ok(Json(QueryReadResult::Unavailable(reason).into())),
         };
+        // The worker has no task-local state. Pass it the deadline after index readiness.
+        let deadline = deadline.current();
         let Some(query) = queries.first() else {
             return Ok(Json(
                 QueryReadResult::Unavailable(unavailable(SymbolUnavailableReason::NoResultsFound))
@@ -501,12 +503,10 @@ impl RiftMcp {
             &params.context,
         )
         .map_err(read_failure)?;
-        let configuration = resolved
-            .published
-            .configuration
-            .search_configuration()
-            .query;
-        let limits = limits.with_resolutions_max(configuration.resolutions);
+        let configuration = search_configuration.query.clone();
+        let limits = limits
+            .with_resolutions_max(configuration.resolutions)
+            .with_evaluation_deadline(deadline.at().into_std(), deadline.budget());
         let continues = params.page > 1;
         let named = params.revision.as_ref() == Some(&revision)
             && query
@@ -1774,9 +1774,12 @@ pub(super) fn deadline_failure(budget: std::time::Duration) -> RiftError {
 /// The failure of a query that `late` held up until its `budget` ended.
 fn late_failure(late: Late, budget: std::time::Duration) -> RiftError {
     match late {
-        Late::Queued => errors::server::read_capacity_timeout()
+        Late::Queued => errors::server::read_unavailable()
             .operation("graph query")
-            .timeout_ms(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX))
+            .detail(format!(
+                "waiting for a free worker took {}ms",
+                budget.as_millis()
+            ))
             .error(),
         Late::Working => deadline_failure(budget),
     }
@@ -2484,10 +2487,7 @@ mod tests {
         use rift_search::sparql::{BRACKETS_MAX, OPERATORS_MAX};
         let directory = tempfile::tempdir()?;
         // An unoptimized build parses this text slowly.
-        crate::server::hermetic_workspace(
-            directory.path(),
-            "[server]\nreadiness_timeout = '2m'\n",
-        )?;
+        crate::server::hermetic_workspace(directory.path(), "[server]\ntimeouts.index = '2m'\n")?;
         std::fs::write(directory.path().join("lib.py"), "def alpha():\n    pass\n")?;
         let root = directory.path().canonicalize()?;
         let server =

@@ -52,8 +52,8 @@ impl EngineFixture {
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "{languages}[lsp.{name}]\ncommand = [{command}]\nstartup_timeout = \"{timeout}\"\n\
-             request_timeout = \"{timeout}\"\n{extra}",
+            "{languages}[lsp.{name}]\ncommand = [{command}]\ntimeouts.start = \"{timeout}\"\n\
+             timeouts.request = \"{timeout}\"\n{extra}",
             name = self.name,
             timeout = FIXTURE_TIMEOUT,
             extra = self.extra_toml,

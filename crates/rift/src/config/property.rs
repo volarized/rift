@@ -360,6 +360,7 @@ mod tests {
             "server",
             "logs.retention_records",
             "search.pool_slots",
+            "search.timeouts.database",
             "search.lexical.mmap_size",
             "search.ranking",
             "search.ranking.lexical_weight",
@@ -377,11 +378,17 @@ mod tests {
     fn test_the_running_server_takes_over_its_limits_and_timeouts() {
         for property in [
             "server.workspaces",
-            "server.worker_queue_timeout",
-            "server.idle_timeout",
-            "server.readiness_timeout",
+            "server.timeouts.symbols",
+            "server.timeouts.sources",
+            "server.timeouts.change",
+            "server.timeouts.edges",
+            "server.timeouts.flows",
+            "server.timeouts.map",
+            "server.timeouts.search",
+            "server.timeouts.idle",
+            "server.timeouts.index",
             "server.validation_interval",
-            "server.version_control_timeout",
+            "server.timeouts.git",
         ] {
             assert_eq!(class(property), Application::ServerLive, "{property}");
         }
@@ -395,8 +402,12 @@ mod tests {
             "search.text.max_chunk",
             "search.default_scope",
             "documentation.enabled",
-            "dependencies.command_timeout",
+            "dependencies.timeouts.command",
             "lsp.rust-analyzer.command",
+            "lsp.rust-analyzer.timeouts.start",
+            "languages.python.lsp.timeouts.request",
+            "global.timeouts.connect",
+            "execution.timeouts.run",
             "providers.syntax.max_syntax_elements",
         ] {
             assert_eq!(class(property), Application::Live, "{property}");

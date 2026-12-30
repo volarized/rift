@@ -63,9 +63,11 @@ enabled = false
 
 [languages.python.lsp]
 embedded = "ty"
-startup_timeout = "2m"
-request_timeout = "2m"
 retry = { attempts = 12, delay = "250ms", delay_limit = "2s" }
+
+[languages.python.lsp.timeouts]
+start = "2m"
+request = "2m"
 """
 
 

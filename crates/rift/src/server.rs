@@ -601,7 +601,7 @@ pub(super) async fn run(
                     .await
                     .map(Some)
             }
-            StartMode::Foreground => serve_foreground(
+            StartMode::Foreground => Box::pin(serve_foreground(
                 &foreground_root(root)?,
                 drain,
                 retention_records,
@@ -609,7 +609,7 @@ pub(super) async fn run(
                 export,
                 output,
                 replacement,
-            )
+            ))
             .await
             .map(|()| None),
         },
@@ -636,6 +636,16 @@ pub(super) async fn run(
                 .map(|()| None)
         }
     }
+}
+
+/// Check the requested worktree before leaving it and the main worktree before
+/// reporting a listener, including one that was already running.
+pub(super) fn validate_start(root: &Path) -> Result<(), RiftError> {
+    rift_server::validate_configuration_file(root)?;
+    if let Some(main) = rift_mcp::repository::other_than_main_worktree(root) {
+        rift_server::validate_configuration_file(&main)?;
+    }
+    Ok(())
 }
 
 /// The root a foreground server runs in: the root that supplies the settings of a Git
