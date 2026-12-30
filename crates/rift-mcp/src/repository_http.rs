@@ -34,7 +34,7 @@ use crate::http::{
 };
 use crate::identity::BuildCheckout;
 use crate::repository::{
-    ConfigurationHold, RepositoryServing, discover_common_directory, held_configuration,
+    ConfigurationHold, RepositoryServing, discover_common_directory, settled_configuration_hold,
 };
 use crate::server::EngineHold;
 use crate::server_settings::ServerSettings;
@@ -2286,15 +2286,15 @@ pub(crate) async fn watch_configuration(
             .map(|repository| repository.common_directory.clone());
         let read = tokio::task::spawn_blocking(move || {
             let state = ConfigurationState::accept(&root);
-            // The state is captured before the bytes are read: only an unmoved file was read
-            // as it settled, and not while a save had emptied it.
+            // Sample the hold between the two file observations. If a command
+            // has replaced either one, read the pair again after the write.
+            let hold = match common_directory.as_deref().map(settled_configuration_hold) {
+                Some(Ok(hold)) => hold,
+                Some(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => return None,
+                Some(Err(_)) | None => None,
+            };
             let unmoved = state.file_state == settled && configuration_file_state(&root) == settled;
-            unmoved.then(|| {
-                (
-                    state,
-                    common_directory.as_deref().and_then(held_configuration),
-                )
-            })
+            unmoved.then_some((state, hold))
         })
         .await;
         let Ok(read) = read else {
@@ -4649,6 +4649,38 @@ mod tests {
         assert!(!server.restart().requested());
 
         server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// Two consecutive --no-restart commands. The watch first sees the file of
+    /// the first command while the second has replaced only its hold.
+    #[tokio::test]
+    async fn consecutive_holds_keep_the_server_while_the_next_file_is_pending()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const NEXT: &str = "[server]\nlimits.cpu = 5\n";
+        let (_main_directory, _linked_parent, main, _linked) = main_and_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        let quiet = super::CONFIGURATION_WATCH_TICK * 4 + super::CONFIGURATION_SETTLE * 2;
+        let path = main.join("rift.toml");
+        crate::repository::hold_configuration(&main, std::process::id(), HELD)?;
+        std::fs::write(&path, HELD)?;
+        let pending = crate::repository::hold_configuration(&main, std::process::id(), NEXT)?
+            .ok_or("the second command holds its write")?;
+        assert!(
+            !stops_within(&server, quiet).await,
+            "the watch paired the first file with the second hold"
+        );
+        std::fs::write(&path, NEXT)?;
+        drop(pending);
+        assert!(!stops_within(&server, quiet).await);
+        assert!(!server.restart().requested());
+
+        // The watch still acts on the next unheld edit.
+        std::fs::write(path, HELD)?;
+        assert!(stops_within(&server, Duration::from_secs(10)).await);
+        assert!(server.restart().requested());
         let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
         stopped?;
         Ok(())

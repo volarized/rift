@@ -6151,7 +6151,7 @@ impl RiftMcp {
             .published_workspace(
                 wire::ErrorPhase::Read,
                 deadline,
-                crate::server::StoreRead::Rows,
+                crate::server::StoreRead::Unread,
             )
             .await
             .map_err(ErrorData::from)?
@@ -8735,29 +8735,16 @@ done
     async fn a_read_reaches_a_source_that_opened_under_its_build() -> TestResult {
         use crate::validation::tests::{closed_sources, write_latecomer};
 
-        /// The read's own ask, and one of the check that runs once after the start.
-        const ASKS_MAX: u64 = 2;
+        let path = CoreProjectPath::new("pkg/late.rs")?;
         for source in closed_sources() {
             let case = source.case;
             let directory = tempfile::tempdir()?;
             let file = write_latecomer(directory.path())?;
-            super::hermetic_workspace(
-                directory.path(),
-                "[server]\nvalidation_interval = \"1h\"\n",
-            )?;
-            let server = RiftMcp::assemble_settled(
-                super::absolute_root(directory.path())?,
-                WorkspaceIndexLimits::default(),
-                None,
-                crate::identity::BuildCheckout::Unversioned,
-                unwatched,
-                LexicalLane::spawn,
-                None,
-            )
-            .await?
-            .supervised()
-            .await;
-            let held = search_symbols(&server, "latecomer").await?;
+            super::hermetic_workspace(directory.path(), "")?;
+            let assembled = unsupervised_server(directory.path()).await?;
+            let server = &assembled.server;
+            server.known_dependency_context().await;
+            let held = search_symbols(server, "latecomer").await?;
             assert_eq!(held.results.len(), 1, "{case}: {held:?}");
 
             let (opened, open) = (file.clone(), source.open);
@@ -8770,20 +8757,43 @@ done
                 (source.open)(&file)?;
                 continue;
             }
-            let epoch = server
-                .validation
-                .observe_paths([CoreProjectPath::new("pkg/late.rs")?])?;
-            wait_for_complete_publication(&server).await?;
 
-            for round in ["first", "second"] {
-                let answer = search_symbols(&server, "latecomer").await;
-                let asked = server.validation.observed_epoch() - epoch;
-                assert!(
-                    asked <= ASKS_MAX,
-                    "{case}, {round} read: {asked} rebuilds asked for, {answer:?}"
-                );
-                assert_eq!(answer?.results.len(), 1, "{case}, {round} read");
-            }
+            let validation = &server.validation;
+            let epoch = validation.observe_paths([path.clone()])?;
+            let outcome = rebuild_workspace(
+                &assembled.context,
+                validation.take_pending(),
+                workspace_capture(),
+            )
+            .await?;
+            assert_eq!(outcome, RebuildOutcome::Published, "{case}");
+
+            let mut first = Box::pin(search_symbols(server, "latecomer"));
+            waits_after(
+                first.as_mut(),
+                || validation.observed_epoch() > epoch,
+                "the first read waits for the rebuild it asked for",
+            )
+            .await;
+
+            let outcome = rebuild_workspace(
+                &assembled.context,
+                validation.take_pending(),
+                workspace_capture(),
+            )
+            .await?;
+            assert_eq!(outcome, RebuildOutcome::Published, "{case}");
+            assert_eq!(first.await?.results.len(), 1, "{case}, first read");
+            let asked = validation.observed_epoch();
+            assert_eq!(asked, epoch + 1, "{case}, the first read asks once");
+
+            let second = search_symbols(server, "latecomer").await?;
+            assert_eq!(second.results.len(), 1, "{case}, second read");
+            assert_eq!(
+                validation.observed_epoch(),
+                asked,
+                "{case}, the second read asks for nothing"
+            );
         }
         Ok(())
     }
@@ -10965,7 +10975,9 @@ done
         rift_history::fixture::init(directory.path());
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         super::hermetic_workspace(directory.path(), "")?;
-        rift_history::fixture::commit_all(directory.path(), "introduce beacon");
+        // A same-second Git entry can be racy. Windows has no status change
+        // time to prove the file old enough to cache its syntax another way.
+        rift_history::fixture::commit_settled(directory.path(), "introduce beacon", ["lib.rs"]);
         let (held, analysis) = HeldAnalysis::new();
         let double = StoreDouble::new();
         let gate = Arc::clone(&double);
@@ -10994,8 +11006,22 @@ done
     }
 
     #[tokio::test]
+    async fn the_map_reads_the_snapshot_while_the_first_search_write_is_held() -> TestResult {
+        let (_directory, server, double, _held) = Box::pin(first_write_held()).await?;
+        let answer = tokio::time::timeout(UNWAITED_READ_MAX, mapped_rust_symbols(&server)).await;
+        double.release_one();
+        assert_eq!(answer.map_err(|_| "the map waited for search rows")??, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn history_and_syntax_wait_for_the_first_searchable_publication() -> TestResult {
         let (directory, server, double, mut held) = Box::pin(first_write_held()).await?;
+        let source = fs::File::open(directory.path().join("lib.rs"))?;
+        rift_history::GitIndexSource::open(directory.path())
+            .and_then(|index| index.snapshot())
+            .and_then(|snapshot| snapshot.blob("lib.rs", &source))
+            .ok_or("lib.rs must have a proven blob to save its syntax on every platform")?;
         let path = rift_index::WorkspaceContentCache::repository_database_path(directory.path())?
             .ok_or("the checkout has a repository database")?;
         let db = rusqlite::Connection::open(path)?;
@@ -11022,7 +11048,8 @@ done
             }
             Ok::<_, rusqlite::Error>(())
         })
-        .await??;
+        .await
+        .map_err(|_| "the first search write finished but no syntax was saved")??;
         Ok(())
     }
 
@@ -13222,12 +13249,14 @@ done
             .fail()
     }
 
-    /// Files that move under more captures than one attempt makes hold a read back, and it
-    /// answers once they are quiet. Nobody is asked for the whole workspace.
+    /// Files that move under more captures than one attempt makes hold a read back. It
+    /// answers once they are quiet and asks for no rebuild.
     #[tokio::test]
     async fn a_read_waits_while_files_move_under_its_captures() -> TestResult {
         const MOVING_CAPTURES: usize = 2 * super::INDEX_CAPTURE_ATTEMPTS_MAX + 1;
-        let (directory, server) = fixture().await?;
+        let (directory, assembled) = unsupervised_fixture().await?;
+        let server = &assembled.server;
+        server.known_dependency_context().await;
         let root = fs::canonicalize(directory.path())?;
         let captures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = Arc::clone(&captures);
@@ -13238,10 +13267,14 @@ done
             }
             captured_tree(&root, current)
         });
-        let answer = tokio::time::timeout(RECONCILED_READ_MAX, run_search(&server, "beacon"));
+        let answer = tokio::time::timeout(RECONCILED_READ_MAX, run_search(server, "beacon"));
         assert!(!answer.await??.results.is_empty());
         assert!(captures.load(Ordering::SeqCst) > MOVING_CAPTURES);
-        assert_eq!(server.validation.observed_epoch(), observed);
+        assert_eq!(
+            server.validation.observed_epoch(),
+            observed,
+            "the read asks for no rebuild"
+        );
         Ok(())
     }
 

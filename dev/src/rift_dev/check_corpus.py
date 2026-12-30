@@ -1929,8 +1929,10 @@ class Corpus:
     async def stop_states(self) -> None:
         with self.server() as server:
             async with server.connect() as client:
+                # The idle stop needs a successful search. The snapshot and its
+                # search rows share the same startup budget.
                 await await_startup_publication(
-                    server, seconds=self.preparation_seconds
+                    server, seconds=self.preparation_seconds, searchable=True
                 )
                 await client.call(
                     "search", corpus_request({"query": "test", "max_results": 1})
@@ -2036,6 +2038,7 @@ async def await_startup_publication(
     restart_client: Client | None = None,
     *,
     seconds: float = LOCAL_PREPARATION_SECONDS,
+    searchable: bool = False,
 ) -> None:
     """A stored workspace starts indexing on its first read."""
     async with gate_deadline(STARTUP_PUBLICATION, seconds):
@@ -2045,7 +2048,7 @@ async def await_startup_publication(
             server.check_running()
             output = server.read_log()
             if startup_published(output):
-                return
+                break
             if server.output_cut(output):
                 published = await logged(server, "index")
                 if any(
@@ -2054,8 +2057,10 @@ async def await_startup_publication(
                     and row.label("trigger") == "startup"
                     for row in published
                 ):
-                    return
+                    break
             await asyncio.sleep(POLL_SECONDS)
+        if searchable:
+            await await_lexical_settled(server)
 
 
 async def await_lexical_settled(server: Server) -> None:

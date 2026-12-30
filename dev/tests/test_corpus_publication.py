@@ -50,6 +50,43 @@ class CorpusBuildTests(unittest.TestCase):
 
 
 class CorpusPublicationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_idle_stop_search_runs_after_the_first_lexical_commit(self) -> None:
+        from unittest.mock import AsyncMock, MagicMock
+
+        from rift_dev.check_corpus import Corpus
+        from rift_dev.corpus_cache import pins
+
+        corpus = Corpus(pins()["bun"], Path("rift"), Path("report.json"), "stop")
+        server = MagicMock(spec=Server)
+        server.__enter__.return_value = server
+        client = server.connect.return_value.__aenter__.return_value
+        published = (
+            "2026-01-01 00:00:00.000Z INFO  publish   component=index "
+            "operation=index.publish trigger=startup  index snapshot published\n"
+        )
+        server.read_log.return_value = published
+        server.output_cut.return_value = False
+
+        def settle(_seconds: float) -> None:
+            server.read_log.return_value = published + "lexical commit settled\n"
+
+        def search(name: str, _request: object) -> None:
+            self.assertEqual(name, "search")
+            self.assertIn("lexical commit settled", server.read_log())
+
+        client.call = AsyncMock(side_effect=search)
+        with (
+            patch.object(corpus, "server", return_value=server),
+            patch.object(corpus, "stop") as stop,
+            patch.object(corpus, "stop_during_rebuild"),
+            patch.object(corpus, "stop_during_history_fill"),
+            patch("rift_dev.check_corpus.logged", return_value=[]),
+            patch("rift_dev.check_corpus.asyncio.sleep", side_effect=settle),
+        ):
+            await corpus.stop_states()
+        client.call.assert_awaited_once()
+        stop.assert_called_once_with(server)
+
     async def test_server_redirects_publication_to_persisted_logs(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
