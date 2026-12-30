@@ -1,6 +1,7 @@
 //! The workspace map resource published by the server.
 
-use rift_protocol::map::WorkspaceMap;
+use rift_protocol::map::{MapPagination, WorkspaceMap};
+use rift_protocol::read::{PAGE_LIMIT_MAX, Pagination};
 use rmcp::ErrorData;
 use rmcp::model::{ReadResourceResult, Resource, ResourceContents};
 
@@ -32,29 +33,141 @@ pub(crate) fn declared_resources() -> Vec<Resource> {
     ]
 }
 
-/// The cached workspace map in the representations `output` names: text and JSON, or the text
-/// alone.
+/// Recognize page selections before the server validates their parameters.
+pub(crate) fn is_map_uri(uri: &str) -> bool {
+    uri.split_once('?').map_or(uri, |(base, _)| base) == MAP_URI
+}
+
+/// Select the first page or the one named by a continuation address.
+pub(crate) fn map_page(uri: &str) -> Result<u64, ErrorData> {
+    if uri == MAP_URI {
+        return Ok(1);
+    }
+    uri.strip_prefix(MAP_URI)
+        .and_then(|query| query.strip_prefix("?page="))
+        .filter(|value| !value.starts_with('0') && value.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| source_error(format!("Invalid map address {uri}. Read rift://map or follow pagination.next for a valid page.")))
+}
+
+/// All pages of one publication share their size and ranking.
+#[derive(Clone, Debug)]
+pub(crate) struct CachedMap {
+    pub(crate) map: WorkspaceMap,
+    pub(crate) max_results: u64,
+}
+
+impl From<WorkspaceMap> for CachedMap {
+    fn from(map: WorkspaceMap) -> Self {
+        // Keep the tool page budget even when symbol addresses are long.
+        // Check every chunk once per publication, never once per request.
+        let limit = usize::try_from(
+            rift_protocol::query::QueryConfiguration::default()
+                .page_limit
+                .bytes(),
+        )
+        .unwrap_or(usize::MAX);
+        let mut max_results = PAGE_LIMIT_MAX;
+        while max_results > 1
+            && map
+                .hubs
+                .chunks(usize::try_from(max_results).unwrap_or(usize::MAX))
+                .any(|rows| crate::proxy::encode_bounded(&rows, limit).is_err())
+        {
+            max_results /= 2;
+        }
+        Self { map, max_results }
+    }
+}
+
+fn pagination(map: &WorkspaceMap, page: u64, max_results: u64) -> MapPagination {
+    let counts = Pagination::new(
+        page,
+        max_results,
+        u64::try_from(map.hubs.len()).unwrap_or(u64::MAX),
+    );
+    let next = (page < counts.pages).then(|| format!("{MAP_URI}?page={}", page + 1));
+    MapPagination { counts, next }
+}
+
+/// Wire fields shared with the first page of the ranking.
+#[derive(serde::Serialize)]
+struct MapContinuation<'a> {
+    revision: &'a rift_protocol::read::TreeRevision,
+    pagination: MapPagination,
+    hubs: &'a [rift_protocol::map::MapHub],
+}
+
+impl CachedMap {
+    /// Later pages borrow just the requested slice of the published ranking.
+    pub(crate) fn continuation(
+        &self,
+        uri: &str,
+        page: u64,
+        output: OutputPolicy,
+    ) -> Result<ReadResourceResult, ErrorData> {
+        let pagination = pagination(&self.map, page, self.max_results);
+        if page > pagination.counts.pages {
+            return Err(source_error(
+                "Page outside this map. Read rift://map to start again.",
+            ));
+        }
+        if output == OutputPolicy::Text {
+            return Ok(ReadResourceResult::new(vec![text_content(
+                uri,
+                resource_text(&MapText(&self.map))?,
+            )]));
+        }
+        let start = pagination.counts.offset();
+        let end = start
+            .saturating_add(usize::try_from(self.max_results).unwrap_or(usize::MAX))
+            .min(self.map.hubs.len());
+        let text = format!(
+            "workspace map\nsymbols (page {page} of {})\n",
+            pagination.counts.pages
+        );
+        let body = MapContinuation {
+            revision: &self.map.revision,
+            pagination,
+            hubs: &self.map.hubs[start..end],
+        };
+        answer(uri, text, &body)
+    }
+}
+
+/// Render the original text from the complete ranking before selecting the first JSON page.
 pub(crate) fn map_answer(
     uri: &str,
-    map: &WorkspaceMap,
+    mut map: WorkspaceMap,
     output: OutputPolicy,
+    max_results: u64,
 ) -> Result<ReadResourceResult, ErrorData> {
     log_warnings(&map.warnings);
     if output == OutputPolicy::Text {
-        let text = resource_text(&MapText(map))?;
+        let text = resource_text(&MapText(&map))?;
         return Ok(ReadResourceResult::new(vec![text_content(uri, text)]));
     }
-    let body = serde_json::to_string(map)
-        .unwrap_or_else(|error| unreachable!("the workspace map serializes: {error}"));
-    Ok(answer(uri, resource_text(map)?, body))
+    let text = resource_text(&map)?;
+    map.pagination = Some(pagination(&map, 1, max_results));
+    map.hubs
+        .truncate(usize::try_from(max_results).unwrap_or(usize::MAX));
+    answer(uri, text, &map)
 }
 
-/// One read answer: the compact text first, then the JSON body, both for `uri`.
-fn answer(uri: &str, text: String, json: String) -> ReadResourceResult {
-    ReadResourceResult::new(vec![
+/// Charge both contents, including escaping, against the same frame budget as tool answers.
+fn answer(
+    uri: &str,
+    text: String,
+    body: &impl serde::Serialize,
+) -> Result<ReadResourceResult, ErrorData> {
+    let json = serde_json::to_string(body).map_err(source_error)?;
+    let result = ReadResourceResult::new(vec![
         text_content(uri, text),
         ResourceContents::text(json, uri).with_mime_type(RESOURCE_MEDIA_TYPE),
-    ])
+    ]);
+    crate::proxy::encode_bounded(&result, crate::transport::ANSWER_BYTES_MAX)
+        .map_err(|_| source_error("Map page exceeds the response limit. Open a smaller project and read rift://map again."))?;
+    Ok(result)
 }
 
 /// The compact text content of a resource read.
@@ -104,6 +217,7 @@ mod tests {
             worktree_limit: None,
             languages: Vec::new(),
             modules: Vec::new(),
+            pagination: None,
             hubs: Vec::new(),
             entry_points: Vec::new(),
             docs: Vec::new(),
@@ -115,11 +229,43 @@ mod tests {
     }
 
     #[test]
+    fn map_pages_require_a_single_positive_page_number() {
+        assert_eq!(super::map_page(MAP_URI).expect("first page"), 1);
+        assert_eq!(
+            super::map_page("rift://map?page=2").expect("second page"),
+            2
+        );
+        for query in [
+            "",
+            "page=0",
+            "page=-1",
+            "page=2&page=1",
+            "page=2&extra=3",
+            "page=18446744073709551616",
+        ] {
+            assert!(super::map_page(&format!("{MAP_URI}?{query}")).is_err());
+        }
+        let cached = super::CachedMap::from(empty_map());
+        assert!(
+            cached
+                .continuation("rift://map?page=2", 2, OutputPolicy::All)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn map_answer_carries_text_and_typed_json() {
-        let map = empty_map();
-        let answer = map_answer(MAP_URI, &map, OutputPolicy::All).expect("the map renders");
+        let mut map = empty_map();
+        let answer = map_answer(
+            MAP_URI,
+            map.clone(),
+            OutputPolicy::All,
+            super::PAGE_LIMIT_MAX,
+        )
+        .expect("the map renders");
         let (compact, body) = contents(&answer, MAP_URI);
         assert_eq!(compact, "workspace map\nNo indexed files.\n");
+        map.pagination = Some(super::pagination(&map, 1, super::PAGE_LIMIT_MAX));
         assert_eq!(body, serde_json::to_string(&map).expect("map serializes"));
     }
 
@@ -146,7 +292,13 @@ mod tests {
             }
         ]))
         .expect("worktree rows deserialize");
-        let answer = map_answer(MAP_URI, &map, OutputPolicy::All).expect("map renders");
+        let answer = map_answer(
+            MAP_URI,
+            map.clone(),
+            OutputPolicy::All,
+            super::PAGE_LIMIT_MAX,
+        )
+        .expect("map renders");
         let (text, json) = contents(&answer, MAP_URI);
         assert_eq!(
             text,
@@ -159,6 +311,7 @@ mod tests {
                 "No indexed files.\n",
             )
         );
+        map.pagination = Some(super::pagination(&map, 1, super::PAGE_LIMIT_MAX));
         assert_eq!(
             serde_json::from_str::<WorkspaceMap>(&json).expect("map deserializes"),
             map
@@ -243,7 +396,8 @@ mod tests {
                 PackageAvailability::Canonical,
             ),
         ];
-        let answer = map_answer(MAP_URI, &map, OutputPolicy::All).expect("the map renders");
+        let answer = map_answer(MAP_URI, map, OutputPolicy::All, super::PAGE_LIMIT_MAX)
+            .expect("the map renders");
         let (compact, _) = contents(&answer, MAP_URI);
         assert_eq!(
             compact,
@@ -271,7 +425,8 @@ mod tests {
             commands: Vec::new(),
             settings: vec![r#""profiles.project-1.root" = "a&b\nc""#.to_owned()],
         }];
-        let answer = map_answer(MAP_URI, &map, OutputPolicy::All).expect("the map renders");
+        let answer = map_answer(MAP_URI, map, OutputPolicy::All, super::PAGE_LIMIT_MAX)
+            .expect("the map renders");
         let text = format!("{answer:?}");
         assert!(text.contains("set in rift.toml: "), "{text}");
         assert!(!text.contains("rift config set"), "{text}");
@@ -296,7 +451,8 @@ mod tests {
             ],
             settings: Vec::new(),
         }];
-        let answer = map_answer(MAP_URI, &map, OutputPolicy::All).expect("the map renders");
+        let answer = map_answer(MAP_URI, map, OutputPolicy::All, super::PAGE_LIMIT_MAX)
+            .expect("the map renders");
         let (compact, _) = contents(&answer, MAP_URI);
         assert_eq!(
             compact,

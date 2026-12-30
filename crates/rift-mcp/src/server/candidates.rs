@@ -22,9 +22,6 @@ use serde::{Deserialize, Serialize};
 use super::{ReadAnswer, RiftMcp, ToolFailure, wire};
 
 const BYTES_MAX: usize = crate::global::candidates::CANDIDATE_BYTES_MAX;
-/// Most bytes of an answer to `search_candidates`. The proxy reads the answer as one message,
-/// and 64 KiB of that message stay free for its envelope and the metadata of this server.
-const ANSWER_BYTES_MAX: usize = crate::transport::INBOUND_FRAME_BYTES_MAX - (64 << 10);
 /// Publication agreement carried by an internal retrieval producer, including empty pages.
 pub(crate) const RETRIEVAL_PUBLICATION_KEY: &str = "rift/retrieval-publication";
 
@@ -447,8 +444,11 @@ impl RiftMcp {
                     error.mcp().tool_error(wire::ErrorPhase::Read)
                 })?;
                 let result = CallToolResult::structured(value);
-                let bounded =
-                    crate::global::candidates::bounded_hits(&result, ANSWER_BYTES_MAX, &searched);
+                let bounded = crate::global::candidates::bounded_hits(
+                    &result,
+                    crate::transport::ANSWER_BYTES_MAX,
+                    &searched,
+                );
                 if let Err(error) = bounded {
                     operation.record("error.type", error.slug().as_str());
                     return error

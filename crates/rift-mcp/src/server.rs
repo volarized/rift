@@ -980,7 +980,7 @@ impl RiftMcp {
     /// The current publication once its dependency context is known: the second publication
     /// of a startup, which shares the index of the first. Waits on the publication change
     /// notification.
-    async fn known_dependency_context(&self) -> Arc<PublishedWorkspace> {
+    pub(crate) async fn known_dependency_context(&self) -> Arc<PublishedWorkspace> {
         loop {
             let changed = self.validation.changed.notified();
             tokio::pin!(changed);
@@ -6150,19 +6150,25 @@ impl RiftMcp {
             .published;
         // A cancelled build leaves the cell empty. Another reader can then build
         // the complete map under its own deadline.
-        let mut map = current
+        let page = resource::map_page(uri)?;
+        let cached = current
             .map
             .get_or_try_init(|| {
                 let published = Arc::clone(&current);
                 self.lanes
                     .read
                     .run_while_awaited("workspace map", move |ended| {
-                        published.workspace_map(&|| ended.is_cancelled())
+                        published
+                            .workspace_map(&|| ended.is_cancelled())
+                            .map(resource::CachedMap::from)
                     })
             })
             .await
-            .map_err(|error| error.mcp().tool_error(wire::ErrorPhase::Read))?
-            .clone();
+            .map_err(|error| error.mcp().tool_error(wire::ErrorPhase::Read))?;
+        if page > 1 {
+            return cached.continuation(uri, page, output);
+        }
+        let mut map = cached.map.clone();
         let root = self.root.clone();
         let (worktrees, stored) = self
             .lanes
@@ -6199,7 +6205,7 @@ impl RiftMcp {
             map.worktree_limit = u32::try_from(server.workspaces).ok();
         }
         if !map.languages.iter().any(|language| language.lsp.is_some()) {
-            return resource::map_answer(uri, &map, output);
+            return resource::map_answer(uri, map, output, cached.max_results);
         }
         let pool = self.engine_pool_for(&current).await;
         for language in &mut map.languages {
@@ -6210,7 +6216,7 @@ impl RiftMcp {
                     .unwrap_or(LspState::Stopped);
             }
         }
-        resource::map_answer(uri, &map, output)
+        resource::map_answer(uri, map, output, cached.max_results)
     }
     /// Refuses cached workspace resources after their root disappears.
     async fn ensure_workspace_root(&self) -> Result<(), ErrorData> {
@@ -6566,7 +6572,7 @@ impl ServerHandler for RiftMcp {
                     self.timed_request(arrived, "sources", source)
                         .await
                         .map_err(ErrorData::from)?
-                } else if request.uri == resource::MAP_URI {
+                } else if resource::is_map_uri(&request.uri) {
                     let output = OutputPolicy::requested(&context.extensions);
                     self.timed_request(arrived, "map", self.read_map(&request.uri, output))
                         .await

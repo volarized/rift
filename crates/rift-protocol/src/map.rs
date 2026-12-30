@@ -17,6 +17,18 @@ pub const MAP_LSP_PROCESS_KEY_BYTES_MAX: usize = 129;
 /// `lsp` property.
 pub const MAP_RECOMMENDATION_COMMANDS_MAX: usize = 2;
 
+/// Position in the map's ranked list of symbols.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MapPagination {
+    /// Page number, page count, page size and total number of symbols.
+    #[serde(flatten)]
+    pub counts: crate::read::Pagination,
+    /// Resource address of the next page. Absent on the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
 /// Workspace orientation snapshot served by `rift://map`. Carries per-language totals, the
 /// directory tree indexed files sit under, the most-referenced symbols, entry points,
 /// documentation paths, and the packages the workspace depends on. Computed once when the
@@ -44,8 +56,12 @@ pub struct WorkspaceMap {
     /// inclusive of its descendants. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modules: Vec<MapModule>,
-    /// Every symbol, ranked by reference count descending with identity breaking ties. Absent
-    /// when empty.
+    /// Page of ranked symbols served by this resource. The first page also holds
+    /// the other sections. Absent on the complete, unpublished list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pagination: Option<MapPagination>,
+    /// Symbols on this page, ranked by reference count descending with identity
+    /// breaking ties. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hubs: Vec<MapHub>,
     /// Symbols carrying the `entrypoint` contribution, in identity order. Absent when empty.
@@ -356,6 +372,7 @@ mod tests {
                     children: Vec::new(),
                 }],
             }],
+            pagination: None,
             hubs: vec![MapHub {
                 symbol: SymbolAddress::parse("rift://symbol/rust/rift_server/read#ReadService")
                     .expect("canonical symbol FQDN"),

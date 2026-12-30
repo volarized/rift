@@ -118,6 +118,7 @@ pub(crate) fn build_workspace_map(
         worktree_limit: None,
         languages,
         modules: module_tree(&directory_counts),
+        pagination: None,
         hubs: hubs(&records_by_identity, &index.usage_counts()),
         entry_points: entry_points(&records),
         docs: docs(index),

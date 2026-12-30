@@ -684,7 +684,9 @@ and dependencies at the indexed revision. Languages with indexed files or symbol
 with their counts and settings. The sorted `unused, but can be configured:` list names the rest.
 Open JSON for their effective settings. The text names the 20 most referenced symbols with their
 reference counts. When there are more, it adds the total and a [search](#tool-search) query that
-counts the usages of any other symbol. With `--output=all`, JSON holds the count of every symbol.
+counts the usages of any other symbol. With `--output=all`, the JSON pages list every symbol
+and its reference count. Read the address in `pagination.next`, such as `rift://map?page=2`,
+until the last page omits it.
 The map also lists worktrees with their folders,
 branches, context values and indexing states. Copy the context for the checkout the agent works in.
 Resources have no context argument; source resources read the main worktree unless their

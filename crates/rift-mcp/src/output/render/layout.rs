@@ -308,9 +308,8 @@ pub(super) fn context_label(
         .collect()
 }
 
-/// Widest column of `aligned_rows`, in characters. A longer cell prints unpadded, so one long
-/// address never pads every other row of its block.
-const COLUMN_WIDTH_MAX: usize = 200;
+/// Widest column used for padding. Longer cells print in full without widening other rows.
+pub(super) const COLUMN_WIDTH_MAX: usize = 200;
 
 /// The lines of one block of rows, with the columns lined up.
 ///

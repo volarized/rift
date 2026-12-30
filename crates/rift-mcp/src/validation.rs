@@ -441,7 +441,7 @@ pub(crate) struct PublishedWorkspace {
     /// Visible files left out by the per-file bound, keyed for observation comparisons.
     visible_refused: Arc<BTreeMap<ProjectPath, rift_index::WorkspaceIndexWarning>>,
     /// Workspace orientation computed on the first `rift://map` read of this publication.
-    pub(crate) map: Arc<tokio::sync::OnceCell<WorkspaceMap>>,
+    pub(crate) map: Arc<tokio::sync::OnceCell<crate::resource::CachedMap>>,
     pub(crate) epoch: u64,
 }
 
@@ -547,14 +547,14 @@ impl PublishedWorkspace {
         let map = if self.configuration.file_state == configuration.file_state {
             Arc::clone(&self.map)
         } else if let Some(map) = self.map.get() {
-            let mut map = map.clone();
+            let mut cached = map.clone();
             update_map_configuration(
-                &mut map,
+                &mut cached.map,
                 &self.reads,
                 self.preparation.as_ref(),
                 &configuration,
             );
-            Arc::new(tokio::sync::OnceCell::from(map))
+            Arc::new(tokio::sync::OnceCell::from(cached))
         } else {
             Arc::default()
         };
