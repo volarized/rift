@@ -421,9 +421,13 @@ fn nested_submodules_follow_parent_gitlinks_or_saved_child_checkouts() -> TestRe
         assert!(read(&address(&state, "file")).is_err());
     }
     fs::rename(&nested, child.join("vendor/unserved"))?;
-    for mut state in [vec![], vec![("cached", "true")], vec![("revision", "HEAD")]] {
-        state.push(("submodule", submodule));
-        assert!(read(&address(&state, "file")).is_err());
+    assert!(read(&address(&[("submodule", submodule)], "file")).is_err());
+    for (selector, expected) in [
+        (("cached", "true"), "index child"),
+        (("revision", "HEAD"), "committed child"),
+    ] {
+        let state = [("submodule", submodule), selector];
+        assert_eq!(read(&address(&state, "file"))?.bytes(), expected.as_bytes());
     }
     Ok(())
 }
@@ -440,6 +444,46 @@ fn add_submodule(root: &Path, origin: &Path, path: &str) {
             path,
         ],
     );
+}
+
+/// An implicit child path reads the commit recorded by the selected outer revision.
+#[test]
+fn a_revision_source_inside_a_submodule_reads_its_recorded_bytes() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let origin = tempfile::tempdir()?;
+    init(directory.path());
+    init(origin.path());
+    fs::write(origin.path().join("file"), "recorded child")?;
+    commit_all(origin.path(), "initial");
+    let root = directory.path();
+    add_submodule(root, origin.path(), "vendor/lib");
+    commit_all(root, "record child");
+    git(root, &["tag", "recorded"]);
+    fs::write(root.join("vendor/lib/file"), "later child")?;
+    commit_all(&root.join("vendor/lib"), "move child");
+    commit_all(root, "move gitlink");
+    let (policy, cache) = reader(root);
+    for (selectors, path) in [
+        (vec![("revision", "recorded")], "vendor/lib/file"),
+        (
+            vec![("revision", "recorded"), ("submodule", "vendor/lib")],
+            "file",
+        ),
+    ] {
+        let source = address(&selectors, path);
+        let read = super::local_source_bytes(&source, &policy, &cache)?;
+        assert_eq!(read.bytes(), b"recorded child");
+        assert_eq!(read.address().target(), source.target());
+    }
+    let source = address(&[("revision", "HEAD")], "vendor/lib/file");
+    assert_eq!(
+        super::local_source_bytes(&source, &policy, &cache)?.bytes(),
+        b"later child"
+    );
+    fs::write(root.join(".gitignore"), "vendor/\n")?;
+    let (policy, cache) = reader(root);
+    assert!(super::local_source_bytes(&source, &policy, &cache).is_err());
+    Ok(())
 }
 
 #[test]

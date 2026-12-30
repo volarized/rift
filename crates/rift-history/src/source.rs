@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use gix::bstr::ByteSlice as _;
-use gix::index::entry::{Flags, Mode};
+use gix::index::entry::{Flags, Mode, Stage};
 use gix::objs::tree::EntryKind;
 use rift_error::{RiftError, errors};
 
@@ -11,7 +11,7 @@ use crate::repository::NamedTree;
 use crate::spelling::{
     FolderNames, StagedFiles, StoredEntry, WorkspaceFolder, is_listed, served_form,
 };
-use crate::{Repository, ResolvedRevision, TreeFile};
+use crate::{GitIndexSnapshot, RecordedSubmodules, Repository, ResolvedRevision, TreeFile};
 
 /// The Git state whose entries supply a source read.
 #[derive(Debug, Clone)]
@@ -60,8 +60,8 @@ impl Repository {
     /// Selects one Git state through the parent's recorded submodule commits.
     ///
     /// Selection captures the index once. Each submodule uses its parent's gitlink;
-    /// the initialized checkout supplies only the object store. Work is bounded by
-    /// the validated submodule path's component count.
+    /// the checkout or retained module repository supplies only the object store. Work is
+    /// bounded by the validated submodule path's component count.
     ///
     /// # Errors
     /// Refuses invalid paths, sparse indexes, unmerged gitlinks and unavailable child repositories.
@@ -148,20 +148,20 @@ impl Repository {
                 hop.push('/');
             }
             hop.push_str(component);
-            match self.source_entry(&state, &hop)?.0 {
+            let (entry, stored) = self.source_entry(&state, &hop)?;
+            match entry {
                 SourceEntry::Directory => {}
                 SourceEntry::Gitlink(id) => {
-                    let child = self.root().join(&hop);
-                    check_directories(self.root(), &hop)?;
-                    let repository = Self::open(&child)?;
-                    if repository.worktree_root() != repository.root() {
-                        return Err(unavailable(submodule));
-                    }
+                    let folder = stored.as_deref().unwrap_or(&hop);
+                    let repository = self.recorded_child(folder)?;
                     state = SelectedState::commit(repository.resolve(&id.to_string())?);
                     self = repository;
                     hop.clear();
                 }
-                SourceEntry::File { .. } | SourceEntry::Missing => {
+                SourceEntry::File { .. }
+                | SourceEntry::Missing
+                | SourceEntry::Link
+                | SourceEntry::BelowGitlink(_, _) => {
                     return Err(unavailable(submodule));
                 }
             }
@@ -172,6 +172,20 @@ impl Repository {
         Ok((self, state))
     }
 
+    /// Opens the stored child folder, or its retained object store after removal.
+    fn recorded_child(&self, folder: &str) -> Result<Self, RiftError> {
+        let root = self.root().join(folder);
+        if root.exists() {
+            check_directories(self.root(), folder)?;
+            if let Ok(repository) = Self::open(&root)
+                && repository.worktree_root() == repository.root()
+            {
+                return Ok(repository);
+            }
+        }
+        self.retained_submodule(folder)
+    }
+
     /// What `state` holds at `path`, beside the name Git stores it under where that is another
     /// spelling.
     fn source_entry(
@@ -180,12 +194,30 @@ impl Repository {
         path: &str,
     ) -> Result<(SourceEntry, Option<Box<str>>), RiftError> {
         let (revision, names) = match state {
-            SelectedState::Index(staged) => return staged_entry(staged, &self.workspace, path),
+            SelectedState::Index(staged) => {
+                for (end, _) in path.match_indices('/') {
+                    let found = staged_entry(staged, &self.workspace, &path[..end])?;
+                    match found.0 {
+                        SourceEntry::Directory => {}
+                        SourceEntry::Gitlink(_) => {
+                            return Ok((
+                                SourceEntry::BelowGitlink(
+                                    path[..end].into(),
+                                    path[end + 1..].into(),
+                                ),
+                                found.1,
+                            ));
+                        }
+                        _ => return Ok((SourceEntry::Missing, None)),
+                    }
+                }
+                return staged_entry(staged, &self.workspace, path);
+            }
             SelectedState::Commit(revision, names) => (revision, names),
         };
         let tree = self.commit_tree(revision)?;
         let entry = self
-            .stored_entry((&tree, names), path)
+            .walk_entry((&tree, names), path)
             .map_err(|error| storage("read source tree entry", error))?;
         let Some(StoredEntry {
             path: stored,
@@ -195,6 +227,27 @@ impl Repository {
         else {
             return Ok((SourceEntry::Missing, None));
         };
+        let depth = self.workspace.path_of(path).split('/').count();
+        let stopped = stored.split('/').count();
+        if stopped < depth {
+            let workspace_depth = depth - path.split('/').count();
+            if stopped <= workspace_depth {
+                return Ok((SourceEntry::Missing, None));
+            }
+            if mode.is_commit() {
+                let components = path.split('/').count() - (depth - stopped);
+                let end = path
+                    .match_indices('/')
+                    .nth(components - 1)
+                    .map(|(end, _)| end)
+                    .expect("a stopped entry has a suffix");
+                return Ok((
+                    SourceEntry::BelowGitlink(path[..end].into(), path[end + 1..].into()),
+                    self.stored_name(&path[..end], stored.as_bytes()),
+                ));
+            }
+            return Ok((SourceEntry::Missing, None));
+        }
         let entry = match mode.kind() {
             EntryKind::Blob | EntryKind::BlobExecutable => SourceEntry::File {
                 id,
@@ -202,7 +255,7 @@ impl Repository {
             },
             EntryKind::Tree => SourceEntry::Directory,
             EntryKind::Commit => SourceEntry::Gitlink(id),
-            EntryKind::Link => return Err(unavailable(&self.workspace.path_of(path))),
+            EntryKind::Link => SourceEntry::Link,
         };
         Ok((entry, self.stored_name(path, stored.as_bytes())))
     }
@@ -282,6 +335,7 @@ fn index_entry(index: &gix::worktree::Index, path: &str) -> Result<SourceEntry, 
         },
         Mode::COMMIT => SourceEntry::Gitlink(entry.id),
         Mode::DIR => SourceEntry::Directory,
+        Mode::SYMLINK => SourceEntry::Link,
         _ => return Err(unavailable(path)),
     })
 }
@@ -309,7 +363,8 @@ impl GitSourceSelection {
         }
     }
 
-    /// Resolves a regular file, retaining proven absence separately from unavailability.
+    /// Resolves a regular file through recorded gitlinks, retaining proven absence separately
+    /// from unavailability.
     ///
     /// `None` means the selected tree or captured index has no entry. Conflicts,
     /// intent-to-add entries, directories and symlinks cannot establish absence.
@@ -317,8 +372,22 @@ impl GitSourceSelection {
     /// # Errors
     /// Refuses invalid paths, unreadable entries and entries that are not regular files.
     pub fn file(self, path: &str) -> Result<Option<GitSourceFile>, RiftError> {
-        Ok(self.entry(path)?.map(|file| GitSourceFile {
-            repository: self.repository,
+        validate_path(path)?;
+        let mut selected = self;
+        let mut below = path;
+        let mut owned;
+        while let SourceEntry::BelowGitlink(folder, inside) =
+            selected.repository.source_entry(&selected.state, below)?.0
+        {
+            let (repository, state) = selected
+                .repository
+                .source_repository(selected.state, Some(&folder))?;
+            selected = Self { repository, state };
+            owned = inside;
+            below = &owned;
+        }
+        Ok(selected.entry(below)?.map(|file| GitSourceFile {
+            repository: selected.repository,
             file,
         }))
     }
@@ -338,8 +407,21 @@ impl GitSourceSelection {
                 blob: id,
                 executable,
             })),
-            SourceEntry::Directory | SourceEntry::Gitlink(_) => Err(unavailable(path)),
+            SourceEntry::Directory
+            | SourceEntry::Gitlink(_)
+            | SourceEntry::BelowGitlink(_, _)
+            | SourceEntry::Link => Err(unavailable(path)),
         }
+    }
+
+    /// Whether this state establishes a file or its absence, including below a link.
+    #[must_use]
+    pub fn covers(&self, path: &str) -> bool {
+        validate_path(path).is_ok()
+            && self
+                .repository
+                .source_entry(&self.state, path)
+                .is_ok_and(|(entry, _)| !matches!(entry, SourceEntry::Link))
     }
 
     /// Whether the selected tree or captured index holds a regular file under the very name
@@ -380,7 +462,9 @@ impl GitSourceSelection {
             SourceEntry::Missing => Ok(PathState::Absent),
             SourceEntry::File { .. } => Ok(PathState::File),
             SourceEntry::Directory => Ok(PathState::Directory),
-            SourceEntry::Gitlink(_) => Err(unavailable(path)),
+            SourceEntry::Gitlink(_) | SourceEntry::BelowGitlink(_, _) | SourceEntry::Link => {
+                Err(unavailable(path))
+            }
         }
     }
 
@@ -391,6 +475,12 @@ impl GitSourceSelection {
     /// Refuses an invalid path and an unreadable tree.
     pub fn folder_names(&self, folder: &str) -> Result<Vec<String>, RiftError> {
         validate_path(folder)?;
+        if !matches!(
+            self.repository.source_entry(&self.state, folder)?.0,
+            SourceEntry::Directory
+        ) {
+            return Ok(Vec::new());
+        }
         let repository = &self.repository;
         let names = match &self.state {
             SelectedState::Index(staged) => staged_names(staged, &repository.workspace, folder),
@@ -413,8 +503,50 @@ impl GitSourceSelection {
     pub fn files(&self, includes: &dyn Fn(&str) -> bool) -> Result<Vec<TreeFile>, RiftError> {
         match &self.state {
             SelectedState::Commit(revision, _) => self.repository.tree_files(revision, includes),
-            SelectedState::Index(staged) => Ok(self.index_files(&staged.index, includes)),
+            SelectedState::Index(staged) => Ok(self.index_files(&staged.index, includes, false)),
         }
+    }
+
+    /// The files of [`Self::files`] and the recorded submodules, from one walk of the tree.
+    ///
+    /// # Errors
+    /// Refuses an unreadable tree.
+    pub fn inventory(
+        &self,
+        includes: &dyn Fn(&str) -> bool,
+    ) -> Result<(Vec<TreeFile>, RecordedSubmodules), RiftError> {
+        match &self.state {
+            SelectedState::Commit(revision, _) => {
+                self.repository.tree_inventory(revision, includes)
+            }
+            SelectedState::Index(staged) => Ok((
+                self.index_files(&staged.index, includes, false),
+                self.repository.index_submodules(&staged.index),
+            )),
+        }
+    }
+
+    /// Lists recorded submodules, keeping the same stored spelling as a lookup.
+    ///
+    /// # Errors
+    /// Refuses an unreadable commit tree.
+    pub fn submodules(&self) -> Result<Vec<TreeFile>, RiftError> {
+        let listed = match &self.state {
+            SelectedState::Commit(revision, _) => {
+                self.repository.tree_entries(revision, &|_| true, true)?
+            }
+            SelectedState::Index(staged) => self.index_files(&staged.index, &|_| true, true),
+        };
+        let mut kept = Vec::new();
+        for file in listed {
+            let (entry, stored) = self.repository.source_entry(&self.state, file.path())?;
+            if matches!(entry, SourceEntry::Gitlink(id) if id == file.blob)
+                && stored.as_deref().unwrap_or(file.path()) == file.stored_path()
+            {
+                kept.push(file);
+            }
+        }
+        Ok(kept)
     }
 
     /// Index paths whose conflict or intent-to-add state establishes no readable blob.
@@ -438,9 +570,16 @@ impl GitSourceSelection {
         &self,
         index: &gix::worktree::Index,
         includes: &dyn Fn(&str) -> bool,
+        gitlinks: bool,
     ) -> Vec<TreeFile> {
         let mut files = Vec::new();
-        for entry in index.entries().iter().filter(|entry| is_listed(entry)) {
+        for entry in index.entries().iter().filter(|entry| {
+            if gitlinks {
+                is_gitlink(entry)
+            } else {
+                is_listed(entry)
+            }
+        }) {
             let Some(path) = self.repository.selected_name(entry.path(index), includes) else {
                 continue;
             };
@@ -454,6 +593,61 @@ impl GitSourceSelection {
         self.repository.keep_one_per_path(&mut files);
         files
     }
+}
+
+impl Repository {
+    /// The submodules of the checkout whose captured index is `snapshot`, also those with a
+    /// conflict: such a one has the commit of the branch that is checked out, if it records one.
+    /// An index file that cannot be read leaves the submodules of `HEAD`.
+    #[must_use]
+    pub fn live_submodules(&self, snapshot: Option<&GitIndexSnapshot>) -> RecordedSubmodules {
+        let Some(snapshot) = snapshot else {
+            return self.submodules_without_index();
+        };
+        let mut submodules = RecordedSubmodules::new();
+        for entry in snapshot.index.entries() {
+            if entry.mode != Mode::COMMIT || entry.flags.contains(Flags::INTENT_TO_ADD) {
+                continue;
+            }
+            let recorded = self.recorded_submodule(entry.path(&snapshot.index), entry.id);
+            if let Some((path, commit)) = recorded
+                && (entry.flags.stage() == Stage::Ours || !submodules.contains_key(&path))
+            {
+                submodules.insert(path, commit);
+            }
+        }
+        submodules
+    }
+
+    /// Whether `accepts` takes the path of a file in the index of this repository; none when
+    /// the index cannot be read. The first such path ends it, and no file is read.
+    #[must_use]
+    pub fn stages_file(&self, accepts: &dyn Fn(&str) -> bool) -> Option<bool> {
+        let index = self.inner.index_or_empty().ok()?;
+        let files = index
+            .entries()
+            .iter()
+            .filter(|entry| entry.mode != Mode::COMMIT);
+        Some(
+            files
+                .filter_map(|entry| std::str::from_utf8(entry.path(&index)).ok())
+                .any(accepts),
+        )
+    }
+
+    fn index_submodules(&self, index: &gix::index::State) -> RecordedSubmodules {
+        let entries = index.entries().iter().filter(|entry| is_gitlink(entry));
+        entries
+            .filter_map(|entry| self.recorded_submodule(entry.path(index), entry.id))
+            .collect()
+    }
+}
+
+/// Whether `entry` records the commit of a submodule, without a conflict.
+fn is_gitlink(entry: &gix::index::Entry) -> bool {
+    entry.mode == Mode::COMMIT
+        && entry.flags.stage() == Stage::Unconflicted
+        && !entry.flags.contains(Flags::INTENT_TO_ADD)
 }
 
 /// The names `staged` serves directly in `folder`.
@@ -492,6 +686,8 @@ enum SourceEntry {
     File { id: gix::ObjectId, executable: bool },
     Directory,
     Gitlink(gix::ObjectId),
+    BelowGitlink(String, String),
+    Link,
 }
 
 fn validate_path(path: &str) -> Result<(), RiftError> {
@@ -547,6 +743,46 @@ pub fn validate_saved_submodule(root: &std::path::Path, submodule: &str) -> Resu
     Ok(())
 }
 
+/// Whether `path` is a folder below `root` that no link leads to, as a submodule is: Git takes
+/// one that is missing for deleted, and a file or link in its place for another thing. A part
+/// that cannot be looked at counts as a folder.
+#[must_use]
+pub fn is_saved_folder(root: &std::path::Path, path: &str) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+
+    let mut folder = root.to_path_buf();
+    path.split('/').all(|name| {
+        folder.push(name);
+        match std::fs::symlink_metadata(&folder) {
+            Ok(metadata) => metadata.is_dir(),
+            Err(error) => !matches!(error.kind(), NotFound | NotADirectory),
+        }
+    })
+}
+
+/// The repository checked out at the submodule `path` below `root`, and none where nothing is
+/// checked out. The log names no failure: the rules of the workspace can hide the submodule.
+///
+/// # Errors
+/// Refuses a checkout whose repository cannot be opened.
+pub fn saved_submodule(
+    root: &std::path::Path,
+    path: &str,
+) -> Result<Option<Repository>, RiftError> {
+    let folder = root.join(path);
+    if !is_saved_folder(root, path)
+        || std::fs::symlink_metadata(folder.join(gix::discover::DOT_GIT_DIR)).is_err()
+    {
+        return Ok(None);
+    }
+    let repository = Repository::open_noting(&folder, |_, _| ())?;
+    // One that is broken lets the discovery go on to the repository around it.
+    if repository.worktree_root() != repository.root() {
+        return Err(unavailable(path));
+    }
+    Ok(Some(repository))
+}
+
 fn unavailable(path: &str) -> RiftError {
     errors::server::read_source_unavailable().path(path).error()
 }
@@ -560,7 +796,7 @@ fn storage(operation: &str, error: impl std::fmt::Display) -> RiftError {
 
 #[cfg(test)]
 mod tests {
-    use super::{GitSourceState, PathState, Repository};
+    use super::{GitSourceState, PathState, Repository, is_saved_folder, saved_submodule};
     use crate::fixture::{self, commit_all, git, init, merge_conflict};
     use rift_error::errors;
     use std::fs;
@@ -637,6 +873,140 @@ mod tests {
             assert_eq!(files[0].stored_path(), "cafe\u{301}.rs");
             assert_eq!(selected.entry("caf\u{e9}.rs")?.as_ref(), Some(&files[0]));
         }
+        Ok(())
+    }
+
+    /// Recorded child commits come from their own object stores.
+    #[test]
+    fn a_source_below_a_gitlink_reads_the_recorded_commit() -> TestResult {
+        let root = tempfile::tempdir()?;
+        init(root.path());
+        let child = root.path().join("cafe\u{301}");
+        fs::create_dir(&child)?;
+        init(&child);
+        fs::write(child.join("file"), "recorded")?;
+        commit_all(&child, "initial");
+        git(
+            root.path(),
+            &["-c", "core.precomposeUnicode=false", "add", "cafe\u{301}"],
+        );
+        git(root.path(), &["commit", "-q", "-m", "record child"]);
+        fs::write(child.join("file"), "later")?;
+        commit_all(&child, "move child");
+        let head = Repository::open(root.path())?.resolve("HEAD")?;
+        for state in [GitSourceState::Commit(head), GitSourceState::Index] {
+            let selected = Repository::open(root.path())?.select_source(state, None)?;
+            assert!(selected.entry("caf\u{e9}/file").is_err());
+            assert!(selected.path_state("caf\u{e9}/file").is_err());
+            let file = selected.file("caf\u{e9}/file")?.ok_or("recorded file")?;
+            assert_eq!(file.read_bytes(64)?, b"recorded");
+        }
+        Ok(())
+    }
+
+    /// Each hop uses its own recorded commit, rather than the checked out child's HEAD.
+    #[test]
+    fn nested_submodule_sources_follow_each_recorded_gitlink() -> TestResult {
+        let root = tempfile::tempdir()?;
+        init(root.path());
+        let child = root.path().join("child");
+        fs::create_dir(&child)?;
+        init(&child);
+        let nested = child.join("nested");
+        fs::create_dir(&nested)?;
+        init(&nested);
+        fs::write(nested.join("file"), "nested recorded")?;
+        commit_all(&nested, "initial");
+        commit_all(&child, "record nested");
+        commit_all(root.path(), "record child");
+        fs::write(nested.join("file"), "nested later")?;
+        commit_all(&nested, "move nested");
+        let head = Repository::open(root.path())?.resolve("HEAD")?;
+        for state in [GitSourceState::Commit(head), GitSourceState::Index] {
+            let file = Repository::open(root.path())?
+                .select_source(state, None)?
+                .file("child/nested/file")?
+                .ok_or("nested file")?;
+            assert_eq!(file.read_bytes(64)?, b"nested recorded");
+        }
+        Ok(())
+    }
+
+    /// A listing and a lookup select the same submodule when two stored names compose alike.
+    #[test]
+    fn submodule_listing_and_lookup_keep_the_same_stored_name() -> TestResult {
+        let root = tempfile::tempdir()?;
+        init(root.path());
+        let (first, second) = ("1".repeat(40), "2".repeat(40));
+        for (folder, commit) in [("e\u{301}\u{323}", &first), ("\u{e9}\u{323}", &second)] {
+            let link = format!("160000,{commit},{folder}");
+            git(
+                root.path(),
+                &[
+                    "-c",
+                    "core.precomposeUnicode=false",
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &link,
+                ],
+            );
+        }
+        git(
+            root.path(),
+            &["commit", "-q", "-m", "record two submodules"],
+        );
+        let head = Repository::open(root.path())?.resolve("HEAD")?;
+        for state in [GitSourceState::Commit(head), GitSourceState::Index] {
+            let selected = Repository::open(root.path())?.select_source(state, None)?;
+            let listing = selected.submodules()?;
+            assert_eq!(listing.len(), 1);
+            let listed = &listing[0];
+            let (found, stored) = selected
+                .repository
+                .source_entry(&selected.state, listed.path())?;
+            let super::SourceEntry::Gitlink(found) = found else {
+                return Err("a recorded submodule".into());
+            };
+            assert_eq!(listed.blob_id(), found.to_string());
+            assert_eq!(
+                listed.stored_path(),
+                stored.as_deref().unwrap_or(listed.path())
+            );
+            assert_eq!(listed.blob_id(), first);
+        }
+        Ok(())
+    }
+
+    /// The retained object store supplies files after removal of the child checkout.
+    #[test]
+    fn a_removed_submodule_keeps_its_recorded_sources() -> TestResult {
+        let root = tempfile::tempdir()?;
+        init(root.path());
+        let origin = root.path().join("origin");
+        fs::create_dir(&origin)?;
+        init(&origin);
+        fs::write(origin.join("file"), "recorded")?;
+        commit_all(&origin, "initial");
+        git(
+            root.path(),
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "./origin",
+                "child",
+            ],
+        );
+        commit_all(root.path(), "record child");
+        let head = Repository::open(root.path())?.resolve("HEAD")?;
+        fs::rename(root.path().join("child"), root.path().join("moved"))?;
+        let file = Repository::open(root.path())?
+            .select_source(GitSourceState::Commit(head), None)?
+            .file("child/file")?
+            .ok_or("retained file")?;
+        assert_eq!(file.read_bytes(64)?, b"recorded");
         Ok(())
     }
 
@@ -857,6 +1227,115 @@ mod tests {
         assert!(selection.files(&|_| true)?.is_empty());
         let refused = selection.file("file").expect_err("a file in conflict");
         assert_eq!(refused.slug(), errors::server::read_source_conflict::SLUG);
+        Ok(())
+    }
+
+    #[test]
+    fn a_submodule_is_a_folder_that_no_link_leads_to() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::create_dir_all(root.join("vendor/child"))?;
+        fs::write(root.join("file"), "")?;
+        assert!(is_saved_folder(root, "vendor/child"));
+        for path in ["vendor/gone", "gone/child", "file", "file/child"] {
+            assert!(!is_saved_folder(root, path), "{path}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("vendor"), root.join("link"))?;
+            assert!(!is_saved_folder(root, "link"));
+            assert!(!is_saved_folder(root, "link/child"));
+        }
+        Ok(())
+    }
+
+    /// The caller logs a failure once it knows that the submodule is shown.
+    #[test]
+    fn a_checkout_that_cannot_be_opened_is_refused_without_a_log_entry() -> TestResult {
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+            .capture("warn")
+            .install()?;
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        init(root);
+        for child in ["bare", "sha256", "broken"] {
+            fs::create_dir(root.join(child))?;
+        }
+        git(
+            &root.join("sha256"),
+            &["init", "-q", "--object-format=sha256"],
+        );
+        fs::write(root.join("broken/.git"), "gitdir: nowhere\n")?;
+        assert!(saved_submodule(root, "bare")?.is_none());
+        assert!(saved_submodule(root, "sha256").is_err());
+        assert!(saved_submodule(root, "broken").is_err());
+        assert!(drain.queued_records().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_index_leaves_the_submodules_of_the_last_commit() -> TestResult {
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+            .capture("warn")
+            .install()?;
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        init(root);
+        let entry = "160000,1111111111111111111111111111111111111111,vendor/child";
+        git(root, &["update-index", "--add", "--cacheinfo", entry]);
+        git(root, &["commit", "-qm", "record a submodule"]);
+        let index = root.join(".git/index");
+        fs::write(&index, "not an index\n".repeat(10))?;
+        for _ in 0..2 {
+            assert!(
+                crate::GitIndexSource::open(root).is_some_and(|source| source.snapshot().is_none())
+            );
+            let submodules = Repository::open(root)?.live_submodules(None);
+            assert_eq!(submodules.into_keys().collect::<Vec<_>>(), ["vendor/child"]);
+        }
+        assert_eq!(
+            drain.queued_records().len(),
+            1,
+            "one entry for the checkout"
+        );
+        fs::remove_file(&index)?;
+        assert!(Repository::open(root)?.live_submodules(None).is_empty());
+        Ok(())
+    }
+
+    /// The rules of the workspace can hide a submodule, and they are asked later.
+    #[cfg(unix)]
+    #[test]
+    fn a_submodule_no_project_path_spells_is_left_out_without_a_log_entry() -> TestResult {
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+            .capture("warn")
+            .install()?;
+        let root = tempfile::tempdir()?;
+        init(root.path());
+        let commit = "1111111111111111111111111111111111111111";
+        for path in ["hidden\\child", "vendor/child"] {
+            let entry = format!("160000,{commit},{path}");
+            git(
+                root.path(),
+                &["update-index", "--add", "--cacheinfo", &entry],
+            );
+        }
+        git(root.path(), &["commit", "-qm", "record submodules"]);
+        let revision = Repository::open(root.path())?.resolve("HEAD")?;
+        for state in [GitSourceState::Index, GitSourceState::Commit(revision)] {
+            let selection = Repository::open(root.path())?.select_source(state, None)?;
+            let (files, submodules) = selection.inventory(&|_| true)?;
+            assert!(files.is_empty());
+            let expected = ("vendor/child".to_owned(), commit.to_owned());
+            assert_eq!(submodules.into_iter().collect::<Vec<_>>(), [expected]);
+        }
+        let records = drain.queued_records();
+        assert!(
+            !records
+                .iter()
+                .any(|record| record.fields().contains("hidden")),
+            "{records:?}"
+        );
         Ok(())
     }
 

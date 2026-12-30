@@ -19,12 +19,13 @@ mod status;
 mod working;
 mod worktrees;
 pub use source::{
-    GitSourceFile, GitSourceSelection, GitSourceState, PathState, validate_saved_submodule,
+    GitSourceFile, GitSourceSelection, GitSourceState, PathState, is_saved_folder, saved_submodule,
+    validate_saved_submodule,
 };
 
 pub use commits::{ChangedBlob, ChangedBlobs, CommitFacts, TaggedCommit, WindowCommit};
 pub use git_index::{GitIndexSnapshot, GitIndexSource};
 pub use names::served_name;
-pub use repository::{Repository, ResolvedRevision, TreeFile, WorkingTreeRows};
+pub use repository::{RecordedSubmodules, Repository, ResolvedRevision, TreeFile, WorkingTreeRows};
 pub use working::{WorkingForm, WorkingForms};
 pub use worktrees::{GitWorktree, NamedRevision};

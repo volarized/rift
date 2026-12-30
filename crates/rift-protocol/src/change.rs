@@ -157,6 +157,20 @@ pub enum ChangeKind {
     Removed,
 }
 
+/// A Git submodule whose commit differs between the two states.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmoduleChange {
+    /// Path of the submodule's folder in the project.
+    pub path: String,
+    /// Commit of the submodule in the first state; absent for an added submodule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    /// Commit of the submodule in the second state; absent for a removed submodule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
 /// One shared contribution comparison record.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -170,6 +184,9 @@ pub struct ContributionChange {
     /// Contribution present after the change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<ChangeIdentity>,
+    /// The submodule this record is about, in place of a contribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submodule: Option<SubmoduleChange>,
 }
 
 /// Established contribution changes.
@@ -232,6 +249,9 @@ pub struct ChangeEntry {
     /// The symbol after the change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<ChangeSide>,
+    /// The submodule that changed; such an entry names no symbol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submodule: Option<SubmoduleChange>,
 }
 
 impl From<&ContributionChange> for ChangeEntry {
@@ -242,6 +262,7 @@ impl From<&ContributionChange> for ChangeEntry {
             symbol: named.and_then(|side| side.fqdn.clone()),
             before: change.before.as_ref().map(ChangeSide::from),
             after: change.after.as_ref().map(ChangeSide::from),
+            submodule: change.submodule.clone(),
         }
     }
 }

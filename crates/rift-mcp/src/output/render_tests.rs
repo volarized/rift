@@ -1863,6 +1863,7 @@ fn change_record(
         binding: None,
     };
     ContributionChange {
+        submodule: None,
         kind,
         before: before.map(identity),
         after: after.map(identity),
@@ -4253,6 +4254,7 @@ fn a_change_answer_lists_modified_added_and_removed_in_aligned_columns() {
     let answer = change_answer(
         vec![
             ContributionChange {
+                submodule: None,
                 kind: ChangeKind::Modified,
                 before: Some(change_side(
                     &format!("{config}#load_config"),
@@ -4270,6 +4272,7 @@ fn a_change_answer_lists_modified_added_and_removed_in_aligned_columns() {
                 )),
             },
             ContributionChange {
+                submodule: None,
                 kind: ChangeKind::Added,
                 before: None,
                 after: Some(change_side(
@@ -4281,6 +4284,7 @@ fn a_change_answer_lists_modified_added_and_removed_in_aligned_columns() {
                 )),
             },
             ContributionChange {
+                submodule: None,
                 kind: ChangeKind::Removed,
                 before: Some(change_side(
                     &format!("{config}#old"),
@@ -4319,6 +4323,39 @@ fn a_change_answer_lists_modified_added_and_removed_in_aligned_columns() {
             "  before src/legacy/config.rs:120 | rift://source?namespace=local&revision=038ba410ffc77064f73241cbb1101cada0c8dd6f&path=src/legacy/config.rs#0-40\n",
         )
     );
+}
+
+#[test]
+fn a_changed_submodule_is_named_by_its_folder_and_both_commits() {
+    use rift_protocol::change::{ChangeKind, ContributionChange, SubmoduleChange};
+    let answer = change_answer(
+        vec![ContributionChange {
+            submodule: Some(SubmoduleChange {
+                path: "vendored/lib".to_owned(),
+                before: Some("1111111111111111111111111111111111111111".to_owned()),
+                after: Some("2222222222222222222222222222222222222222".to_owned()),
+            }),
+            kind: ChangeKind::Modified,
+            before: None,
+            after: None,
+        }],
+        rift_protocol::read::Pagination {
+            page: 1,
+            pages: 1,
+            max_results: 10,
+            total: 1,
+        },
+    );
+
+    let text = super::text_of(&rift_protocol::change::ChangeToolResult::from(answer))
+        .expect("change text");
+
+    let rows = concat!(
+        "modified | submodule vendored/lib\n",
+        "  before vendored/lib | commit 1111111111111111111111111111111111111111\n",
+        "  after  vendored/lib | commit 2222222222222222222222222222222222222222\n",
+    );
+    assert!(text.ends_with(rows), "{text}");
 }
 
 #[test]

@@ -86,7 +86,7 @@ impl WorkspaceFolder {
     }
 
     /// The path in the workspace that `stored`, a path in the repository, is served at.
-    fn served_path<'path>(&self, stored: &'path [u8]) -> Option<Cow<'path, str>> {
+    pub(crate) fn served_path<'path>(&self, stored: &'path [u8]) -> Option<Cow<'path, str>> {
         let below = std::str::from_utf8(self.below(stored)?).ok()?;
         Some(served_form(below).map_or(Cow::Borrowed(below), Cow::Owned))
     }
@@ -141,6 +141,26 @@ impl FolderNames {
         tree: ObjectId,
         names: impl Iterator<Item = (&'names str, bool)>,
     ) -> gix::Result<Vec<StoredEntry>> {
+        self.walk_with(repository, tree, names, false)
+    }
+
+    /// Like `entries`, retaining a non-folder where descent stopped.
+    pub(crate) fn walk<'names>(
+        &self,
+        repository: &gix::Repository,
+        tree: ObjectId,
+        names: impl Iterator<Item = (&'names str, bool)>,
+    ) -> gix::Result<Vec<StoredEntry>> {
+        self.walk_with(repository, tree, names, true)
+    }
+
+    fn walk_with<'names>(
+        &self,
+        repository: &gix::Repository,
+        tree: ObjectId,
+        names: impl Iterator<Item = (&'names str, bool)>,
+        keep_stopped: bool,
+    ) -> gix::Result<Vec<StoredEntry>> {
         let mut found = vec![StoredEntry {
             path: String::new(),
             mode: EntryKind::Tree.into(),
@@ -156,6 +176,9 @@ impl FolderNames {
                         ..*entry
                     }));
                 })?;
+            }
+            if keep_stopped {
+                below.extend(found.into_iter().filter(|entry| !entry.mode.is_tree()));
             }
             found = below;
         }

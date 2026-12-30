@@ -99,6 +99,18 @@ struct Side {
 
 /// The sides a change has: `before` when it was present before, `after` when it is after.
 fn sides(change: &ChangeEntry) -> Vec<Side> {
+    if let Some(submodule) = &change.submodule {
+        return [(BEFORE, &submodule.before), (AFTER, &submodule.after)]
+            .into_iter()
+            .filter_map(|(label, commit)| {
+                Some(Side {
+                    label,
+                    place: submodule.path.clone(),
+                    source: format!("commit {}", commit.as_ref()?),
+                })
+            })
+            .collect();
+    }
     [(BEFORE, &change.before), (AFTER, &change.after)]
         .into_iter()
         .filter_map(|(label, side)| {
@@ -122,8 +134,12 @@ const fn kind(kind: ChangeKind) -> &'static str {
     }
 }
 
-/// The symbol address of a change, or the source of its first side when it has none.
+/// The symbol address of a change, or the source of its first side when it has none. A
+/// submodule is named by its path.
 fn address(change: &ChangeEntry) -> String {
+    if let Some(submodule) = &change.submodule {
+        return format!("submodule {}", submodule.path);
+    }
     change.symbol.as_ref().map_or_else(
         || {
             change
