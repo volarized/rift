@@ -125,6 +125,11 @@
   --sidebar: var(--card);
 }
 
+/* Shiki gives a blank text row an empty token span, so Fumadocs' .line:empty misses it. */
+.shiki:not(.not-fumadocs-codeblock *) .line:has(> span:only-child:empty) {
+  height: 1lh;
+}
+
 /* Fumadocs code blocks color every `code span` with --shiki-light and --shiki-dark. */
 .answer-text .answer-address {
   --shiki-light: var(--answer-address);
@@ -149,6 +154,23 @@
 .answer-text .answer-error {
   --shiki-light: var(--answer-error);
   --shiki-dark: var(--answer-error);
+}
+
+/* Fumadocs draws scroll bars in the border color, which is hard to see on an example. */
+.example-panel .fd-scroll-container::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.example-panel .fd-scroll-container::-webkit-scrollbar-thumb {
+  background: var(--muted-foreground);
+}
+
+/* For Firefox. Where `scrollbar-color` applies, the WebKit rules above do not. */
+@supports not selector(::-webkit-scrollbar) {
+  .example-panel .fd-scroll-container {
+    scrollbar-color: var(--muted-foreground) transparent;
+  }
 }
 
 /* Fumadocs uses its primary color for both text and fills. */

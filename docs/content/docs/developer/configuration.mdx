@@ -528,12 +528,13 @@ rift config set telemetry.disabled true
 [`rift config set`](/docs/cli#rift-config-set) takes a property path and a value, and updates the
 current directory's `rift.toml`, preserving other values and comments. The path must name a
 property of the configuration schema. A string property takes the value as written; any other
-value is read as TOML, such as `true`, `3`, `['src/**']`, or `{ package_manager = 'cargo' }`, and
-must match the property's type. A table property is replaced whole. Unknown paths, wrong types,
-malformed documents, and symbolic-link targets are refused, and the file stays unchanged. The
-command also applies [LSP selections](#lsp-recommendations). Use `--path <DIR>` to update another
-project folder's `rift.toml`. Relative paths are resolved from the current directory. `--path`
-and `--user` cannot be combined.
+value is read as TOML, such as `true`, `3`, or `['src/**']`, and must match the property's type.
+Name the property itself, such as `languages.rust.lsp.package_manager`: a path that names a table
+replaces the whole table. Unknown paths, wrong types, malformed documents, and symbolic-link
+targets are refused, and the file stays unchanged. The command also applies
+[LSP selections](#lsp-recommendations). Use `--path <DIR>` to update another project folder's
+`rift.toml`. Relative paths are resolved from the current directory. `--path` and `--user` cannot
+be combined.
 
 For every project, write the setting to `~/.rift/config.toml`:
 
@@ -790,9 +791,11 @@ rift config recommend
 
 [`rift config recommend`](/docs/cli#rift-config-recommend) identifies Cargo, Bun, npm, and uv
 projects from their manifests and lockfiles. It prints the commands to run, ready to copy, one
-`rift config set <property> <value>` command per property. Rift quotes a word only when the shell
-needs it. When the server is missing and Rift knows its install command, that install command
-comes first, then the `rift config set` command that selects the server:
+`rift config set <property> <value>` command per property. When a property, value or folder needs
+shell quoting, such as a folder path with a space, Rift prints no command and prints
+`set in rift.toml:` lines to add by hand. When the server is missing and Rift knows its install
+command, that install command comes first, then the `rift config set` commands that select the
+server:
 
 ```sh
 rustup component add rust-analyzer
@@ -842,8 +845,13 @@ the folder `rift config recommend` ran in when the project sits below it, else a
 current directory, `..` included:
 
 ```sh
-rift config set languages.python.lsp.embedded ty --path apps/web
-rift config set languages.python.lsp.embedded ty --path '/path/to/registered project'
+rift config set --path apps/web languages.python.lsp.embedded ty
+```
+
+A registered folder whose path holds a space gets the line for its `rift.toml` instead:
+
+```text
+set in rift.toml: languages.python.lsp.embedded = 'ty' # in project folder "/path/to/registered project"
 ```
 
 On Windows, the recommended commands are written for PowerShell (5.1 and later).
@@ -854,35 +862,37 @@ command for the user to confirm before `commands`. The map and `rift config reco
 same commands. Once the matching configuration is accepted, the next map publication leaves that
 recommendation out.
 
-Select a package manager for a language by setting its `lsp` table:
+Select a package manager for a language with its `lsp.package_manager` property:
 
 ```sh
-rift config set languages.rust.lsp "{ package_manager = 'cargo' }"
+rift config set languages.rust.lsp.package_manager cargo
 ```
 
-The command replaces the language's `lsp` table, so a selection never leaves two engines in
-place. To select a language server for one directory, set a profile with its root and
-languages:
+A language selects one engine: `package_manager`, `embedded`, or `command`. When the `lsp` table
+already holds another of the three, the command is refused and the file stays unchanged. Remove
+the previous selection from `rift.toml` first. To select a language server for one directory, set
+the profile's root, then its language:
 
 ```sh
-rift config set profiles.docs "{ root = 'docs', languages = { typescript = { lsp = { package_manager = 'bun' } } } }"
+rift config set profiles.docs.root docs
+rift config set profiles.docs.languages.typescript.lsp.package_manager bun
 ```
 
-The command writes the profile in the root `rift.toml`. Each repository uses one configuration
+The commands write the profile in the root `rift.toml`. Each repository uses one configuration
 file. Set `profiles.docs.languages.typescript.include` to an array of patterns relative to the
 profile root to narrow its files.
 
 `embedded` selects the engine the build carries for Python:
 
 ```sh
-rift config set languages.python.lsp "{ embedded = 'ty' }"
+rift config set languages.python.lsp.embedded ty
 ```
 
-A custom process remains available through `command`, the executable followed by each
-literal argument:
+A custom process remains available through `command`, a list with the executable followed by each
+literal argument. The shell needs quotes around the list:
 
 ```sh
-rift config set languages.typescript.lsp "{ command = ['node_modules/.bin/typescript-language-server', '--stdio'] }"
+rift config set languages.typescript.lsp.command "['node_modules/.bin/typescript-language-server', '--stdio']"
 ```
 
 ### LSP profiles

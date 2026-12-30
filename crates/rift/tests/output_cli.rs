@@ -16,6 +16,11 @@ const DEAD_PROXY: &str = "http://127.0.0.1:9";
 /// and no `NO_COLOR`, `CLICOLOR_FORCE`, or `CI`.
 /// Release requests use a dead proxy. The test collector stays reachable on loopback.
 fn rift(root: &Path, arguments: &[&str]) -> std::io::Result<Output> {
+    command(root, arguments).output()
+}
+
+/// The command [`rift`] runs, for a test that changes one more input.
+fn command(root: &Path, arguments: &[&str]) -> Command {
     let binary = std::env::var_os("CARGO_BIN_EXE_rift").expect("test runner provides rift binary");
     let mut command = Command::new(binary);
     crate::harness::with_test_home(test_case::with_test_case_name(&mut command));
@@ -30,8 +35,8 @@ fn rift(root: &Path, arguments: &[&str]) -> std::io::Result<Output> {
         .env("WT_SESSION", "rift-output-cli")
         .env_remove("NO_COLOR")
         .env_remove("CLICOLOR_FORCE")
-        .env_remove("CI")
-        .output()
+        .env_remove("CI");
+    command
 }
 
 #[test]
@@ -192,6 +197,100 @@ fn recommendation_pipe_color_and_quiet_share_one_command_layout() -> TestResult 
         plain.contains("command listed above (roots: docs)"),
         "{plain}"
     );
+    Ok(())
+}
+
+/// The fenced block in `language` that follows `before` on a docs page.
+#[cfg(unix)]
+fn fenced<'page>(page: &'page str, before: &str, language: &str) -> Option<&'page str> {
+    let (_, rest) = page.split_once(before)?;
+    let (_, block) = rest.split_once(&format!("```{language}\n"))?;
+    Some(block.split_once("```")?.0)
+}
+
+/// Rift prints the answer the agentic usage page shows for its example repository, and the
+/// commands on the page write the tables it shows. Regression for
+/// <https://github.com/volarized/rift/issues/2125>.
+#[cfg(unix)]
+#[test]
+fn agentic_usage_page_shows_the_recommendations_rift_prints() -> TestResult {
+    const RECOMMEND: &str =
+        "The `recommend` command will find them and propose relevant configurations:";
+    const TABLES: &str = "Written out as tables, the root `rift.toml`";
+    let page = include_str!("../../../docs/content/docs/agentic-usage.mdx");
+    let example = include_str!("../../../docs/src/components/layout-example.ts");
+    let workspace = tempfile::tempdir()?;
+    let root = std::fs::canonicalize(workspace.path())?;
+    for entry in example.split("path: \"").skip(1) {
+        let (path, entry) = entry.split_once('"').ok_or("example path")?;
+        let (_, code) = entry.split_once("code: `").ok_or("example code")?;
+        let (code, _) = code.split_once("`,\n").ok_or("example code end")?;
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().ok_or("example folder")?)?;
+        std::fs::write(path, code.replace("\\`", "`"))?;
+    }
+
+    // An empty search path: the page shows a machine without the TypeScript server.
+    let output = command(&root, &["config", "recommend"])
+        .env("PATH", "")
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let printed = String::from_utf8(output.stdout)?
+        .replace(&root.display().to_string(), "/work/example-project");
+    let shown = fenced(page, RECOMMEND, "text").ok_or("recommendations on the page")?;
+    assert_eq!(printed, shown);
+
+    let (_, steps) = page.split_once(RECOMMEND).ok_or("recommend step")?;
+    let (steps, _) = steps.split_once(TABLES).ok_or("tables step")?;
+    for line in steps.lines().map(str::trim) {
+        let Some(arguments) = line.strip_prefix("rift config set ") else {
+            continue;
+        };
+        let mut words = vec!["config", "set"];
+        words.extend(arguments.split_whitespace());
+        let output = rift(&root, &words)?;
+        assert!(output.status.success(), "{line}: {output:?}");
+    }
+    let written = rift_server::load_configuration(&root)?;
+    let tables = fenced(page, TABLES, "toml").ok_or("tables on the page")?;
+    std::fs::write(root.join("rift.toml"), tables)?;
+    assert_eq!(written, rift_server::load_configuration(&root)?);
+    Ok(())
+}
+
+/// A command for a registered project names its folder with `--path` before the property, and
+/// `rift config set` accepts it. Regression for
+/// <https://github.com/volarized/rift/issues/2125>.
+#[test]
+fn a_registered_project_command_takes_its_options_first() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let api = root.path().join("api");
+    std::fs::create_dir(&api)?;
+    std::fs::write(api.join("main.py"), "answer = 1\n")?;
+    std::fs::write(
+        root.path().join("rift.toml"),
+        "[projects]\napi = 'api'\n[source]\nexclude = ['api/**']\n",
+    )?;
+    // An empty search path: no installed server, so the embedded engine is recommended.
+    let output = command(root.path(), &["config", "recommend"])
+        .env("PATH", "")
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let printed = String::from_utf8(output.stdout)?;
+    let commands: Vec<_> = printed
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("rift config set "))
+        .collect();
+    assert_eq!(
+        commands,
+        ["rift config set --path api languages.python.lsp.embedded ty"],
+        "{printed}"
+    );
+    let words: Vec<_> = commands[0].split_whitespace().skip(1).collect();
+    let output = rift(root.path(), &words)?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(std::fs::read_to_string(api.join("rift.toml"))?.contains("embedded = \"ty\""));
     Ok(())
 }
 

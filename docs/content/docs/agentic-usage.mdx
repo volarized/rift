@@ -2,6 +2,7 @@
 title: Usage
 ---
 
+import { Accordion, Accordions } from "fumadocs-ui/components/accordion";
 import { ExampleProject } from "@/components/example-project";
 import { layoutExampleFiles } from "@/components/layout-example";
 
@@ -108,70 +109,80 @@ rift configure mcp --path <FILE>
 
 ## Use
 
-1. Run [`rift config recommend`](/docs/cli#rift-config-recommend) from the project directory.
-   It reads the visible project files and prints one block per detected language: an install
-   command when the language server is missing and Rift knows one, then the `rift config set`
-   command that selects the server. It leaves `rift.toml` unchanged.
-2. Apply the proposed configuration blocks: run the printed commands, or set the same properties
-   in `rift.toml` (see [LSP recommendations](/docs/developer/configuration#lsp-recommendations)).
-   Read each install command before you run it.
+1. To start using Rift in your project, run [`rift config recommend`](/docs/cli#rift-config-recommend)
+   from the project directory. Rift will automatically identify various supported languages in the
+   project, and propose language-specific configurations with potential setup commands.
+2. Review and apply the proposed configurations either via running the commands, or set the
+   properties directly in the [`rift.toml`](/docs/developer/configuration#lsp-recommendations) file.
 3. Ask the agent to use Rift, for example:
 
    ```text
    show me the authentication flow using rift via mcp
    ```
 
-## Agents in worktrees [#agents-in-worktrees]
+## Multi-worktree setup [#multi-worktree-setup]
 
-When a repository has more than one checkout, every call that reads code passes `context`, starting
-with `worktree=` and the Git worktree name or an absolute folder inside the checkout. Use
-`worktree=.` for the main worktree. A call without it is refused, and the refusal lists each
-worktree's name, folder and branch so the agent can choose the folder holding its working directory.
-A branch, a tag or a commit ID is the same in every worktree, so `revision=main` works without one.
+Rift natively supports and indexes projects with multiple worktrees. If the project has no
+worktrees, the `context` property on the project can be omitted. However, for multi-worktree
+projects, Rift enforces this property on MCP calls that read a worktree's files. We're doing this
+based on our research - agents poorly understand in which worktree they operate, so enforcing this
+property improves the retrieval quality. Here are the most common examples of context:
 
 ```text
-worktree=.
-worktree=agent-a
-worktree=/work/example-project/.claude/worktrees/agent-a
-worktree=agent-a&revision=HEAD~1
+worktree=. # the main worktree (the original checkout)
+worktree=agent-a # worktree with name agent-a
+worktree=agent-a&revision=HEAD~1 # context also supports explicit arguments
 ```
 
-- Codex sends its working folder with each call, so Rift reads the worktree holding it when the
-  call needs a worktree and names none. A folder outside every checkout is ignored and the refusal
-  follows. In a `change` call it stands for each such side, `from` and `to`. A `:context` inside a
-  `search` query is not filled in, so write `worktree=` there when it needs one.
-- Claude Code gets the same fill from a hook that `rift configure mcp --agent claude` writes into
-  `.claude/settings.json` (see [`rift configure`](/docs/cli#rift-configure)). In the main worktree
-  the hook adds nothing, so the agent names its worktree.
+For the full structure of the `context` argument, please check the [MCP reference](/docs/mcp#context).
 
-Each answer repeats the context it read. Copy that value for later calls and check the folder
-before using the answer to edit code. An explicit context takes priority over a client helper.
-With one checkout, a call without context reads that checkout's live files.
+<Accordions>
+<Accordion title="Agent-specific behaviour">
 
-The Claude Code plugin supplies the skill and MCP entry. To add the worktree hook, use
-`rift configure mcp --agent claude` and keep one MCP entry as described in
-[Claude Code plugin](/docs/cli#claude-code-plugin).
+<AgentTabs agents={["Claude Code", "Codex"]}>
 
-The server indexes the newest worktrees automatically, up to
-[`server.workspaces`](/docs/developer/configuration#server). To prepare a checkout before its
-first read or inspect indexing progress, run:
+<Tab value="Claude Code">
+
+For Claude Code, we're automatically adding a hook into `.claude/settings.json` that supplies the
+worktree information (in the main worktree, the agent names it itself). Make sure you've configured
+the agent via the `rift configure mcp --agent claude` command.
+
+</Tab>
+
+<Tab value="Codex">
+
+Codex automatically sends its working folder with each call, so an extra argument is not needed.
+However, please note that the `:context` clause inside a `search` query cannot be automatically
+filled in, therefore add the context argument in case it's required.
+
+</Tab>
+
+</AgentTabs>
+
+</Accordion>
+</Accordions>
+
+In a multi-worktree setup, Rift automatically indexes the last active worktrees (on Linux and
+macOS), and the amount depends on the configuration in
+[`rift.toml`](/docs/developer/configuration#server) (by default it's set to 16 worktrees).
+
+If you need to explicitly prepare or index a worktree, run the following command:
 
 ```sh
-rift index sync --worktree agent-a
+rift index sync --worktree name-of-the-worktree
+```
+
+To check index size and active worktree set, run:
+
+```sh
 rift index info --worktrees
 ```
 
-A read can report that its worktree is still indexing. Wait before retrying the same context.
-A commit read uses `revision` inside the context, for example
-`worktree=agent-a&revision=HEAD~1`; a context naming only a worktree follows its live files.
-
 ## Projects and profiles [#projects-and-profiles]
 
-A repository often holds more than one project: a TypeScript frontend, a Python backend, and a
-documentation folder, each with its own package manager. Rift serves each such folder as a
-profile, so the agent can read one part or all of them through the same MCP connection.
-
-Let's assume we're working with the following repository:
+Rift supports multi-language projects, even if the same language is used with different
+configurations. For instance, here's a project with a TypeScript frontend, a Python backend, and a
+docs folder that is also a TypeScript project:
 
 <ExampleProject
   files={layoutExampleFiles}
@@ -180,32 +191,37 @@ Let's assume we're working with the following repository:
   label="Repository with three projects"
 />
 
-Run `rift config recommend` at the repository root. It finds the bun project in `frontend/` and
-the uv project in `backend/`, and prints a profile for each:
+The `recommend` command will find them and propose relevant configurations:
 
 ```text
-python in backend
-  origin: backend/app/main.py
-  embedded engine: ty
-  rift config set 'profiles.backend' '{ root = '\''backend'\'', languages = { '\''python'\'' = { lsp = { embedded = '\''ty'\'' } } } }'
-  scope: local:backend
-  primary source excludes this project folder
-typescript:tsx in frontend
-  origin: frontend/src/App.tsx
-  executable missing: typescript-language-server
-  bun add --ignore-scripts --cwd 'frontend' --dev typescript-language-server typescript
-  rift config set 'profiles.frontend' '{ root = '\''frontend'\'', languages = { '\''typescript:tsx'\'' = { lsp = { package_manager = '\''bun'\'' } } } }'
-  scope: local:frontend
-  primary source excludes this project folder
+🔍 3 language servers recommended for /work/example-project
+
+LANGUAGE        ROOT      ORIGIN                SERVER                      STATE
+python          backend   backend/app/main.py   ty                          embedded
+typescript:tsx  docs      docs/app/layout.tsx   typescript-language-server  missing
+typescript:tsx  frontend  frontend/src/App.tsx  typescript-language-server  missing
+
+💡 Config recommendations:
+python:
+    server: ty (roots: backend)
+    rift config set profiles.backend.root backend
+    rift config set profiles.backend.languages.python.lsp.embedded ty
+    scope: local:backend (primary source excludes this project folder; roots: backend)
+typescript:
+    server: typescript-language-server (roots: docs, frontend)
+    npm install --ignore-scripts --prefix docs --save-dev typescript-language-server typescript
+    bun add --ignore-scripts --cwd frontend --dev typescript-language-server typescript
+    rift config set profiles.docs.root docs
+    rift config set profiles.docs.languages.typescript:tsx.lsp.package_manager npm
+    rift config set profiles.frontend.root frontend
+    rift config set profiles.frontend.languages.typescript:tsx.lsp.package_manager bun
+    scope: local:docs (primary source excludes this project folder; roots: docs)
+    scope: local:frontend (primary source excludes this project folder; roots: frontend)
 ```
 
-Each `rift config set` command writes one profile into the root `rift.toml`, and `scope` is the
-name the agent uses to read it. The `docs/` folder has no package manifest, so add its profile
-yourself:
-
-```sh
-rift config set profiles.docs "{ root = 'docs' }"
-```
+Each `rift config set` command sets one property in the root `rift.toml`, and `scope` is the name
+the agent uses to read the profile. Run the commands in the order shown: Rift refuses a profile
+without a `root`.
 
 Written out as tables, the root `rift.toml` then holds three profiles:
 
@@ -224,6 +240,9 @@ embedded = "ty"
 
 [profiles.docs]
 root = "docs"
+
+[profiles.docs.languages."typescript:tsx".lsp]
+package_manager = "npm"
 ```
 
 - `root` is the profile's folder, relative to the repository root.
@@ -286,6 +305,6 @@ Which one to use depends on where the folders live:
 - `[projects]`: separate repositories, each with its own `rift.toml`. A profile stays inside
   one Git repository, so a second repository needs a registration.
 
-The rules for profile folders, registrations, and the scopes they serve are in
+You can find more details on the folders, registration and scopes in
 [LSP profiles](/docs/developer/configuration#lsp-profiles) and
 [Projects](/docs/developer/configuration#projects).

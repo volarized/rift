@@ -934,12 +934,12 @@ fn commands(
         .all(|(parts, value)| is_command_word(&parts.join(".")) && is_command_word(value))
         && folder.is_none_or(is_command_word);
     if plain {
-        let suffix = folder.map_or_else(String::new, |folder| format!(" --path {folder}"));
+        let options = folder.map_or_else(String::new, |folder| format!(" --path {folder}"));
         return Apply {
             commands: writes
                 .into_iter()
                 .map(|(parts, value)| {
-                    format!("rift config set {} {value}{suffix}", parts.join("."))
+                    format!("rift config set{options} {} {value}", parts.join("."))
                 })
                 .collect(),
             settings: Vec::new(),
@@ -1999,7 +1999,7 @@ mod tests {
             )
             .commands,
             [
-                "rift config set profiles.docs.languages.rust.lsp.package_manager bun --path apps/api"
+                "rift config set --path apps/api profiles.docs.languages.rust.lsp.package_manager bun"
             ]
         );
         assert_eq!(

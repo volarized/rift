@@ -6,7 +6,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 const tabStyle =
   "h-full border-0 border-b border-transparent bg-transparent px-0 py-2 font-mono text-sm after:hidden data-active:border-fd-primary data-active:bg-transparent data-active:text-fd-primary dark:data-active:border-fd-primary dark:data-active:bg-transparent";
-const panel = "bg-fd-background text-[0.9375rem] outline-none";
+const panel = "example-panel bg-fd-background text-[0.9375rem] outline-none";
 const formatLabels = { sparql: "SPARQL", mcp: "MCP", map: "Map", text: "Text", json: "JSON" };
 type Format = keyof typeof formatLabels;
 type ResponseFormat = "map" | "text" | "json";

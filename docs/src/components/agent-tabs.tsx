@@ -25,13 +25,16 @@ const tabValue = (name: string) => name.toLowerCase().replace(/\s+/g, "-");
 
 /**
  * One tab per coding agent, each trigger carrying the agent's logo. Content comes from
- * `<Tab value="Claude Code">` children in MDX, matched by the agent's name.
+ * `<Tab value="Claude Code">` children in MDX, matched by the agent's name. `agents` names
+ * the tabs a page shows; without it, every agent has one.
  */
-export function AgentTabs({ children }: { children: ReactNode }) {
+export function AgentTabs({ agents, children }: { agents?: string[]; children: ReactNode }) {
+  const shown = agents ? AGENTS.filter((agent) => agents.includes(agent.name)) : AGENTS;
+
   return (
-    <Tabs defaultValue={tabValue(AGENTS[0].name)}>
+    <Tabs defaultValue={tabValue(shown[0].name)}>
       <TabsList>
-        {AGENTS.map((agent) => (
+        {shown.map((agent) => (
           <TabTrigger key={agent.name} value={tabValue(agent.name)}>
             {"icon" in agent ? (
               <agent.icon aria-hidden="true" />

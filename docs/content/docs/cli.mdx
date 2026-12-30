@@ -27,7 +27,7 @@ The restart stops reads in progress. Add `--no-restart` to write the file and re
 with `rift server restart`:
 
 ```sh
-rift config set server.num_workers 8 --no-restart
+rift config set --no-restart server.num_workers 8
 ```
 
 When the running server cannot be asked to keep its settings, `--no-restart` writes nothing

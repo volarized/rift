@@ -83,6 +83,48 @@ def health() -> dict[str, str]:
 `,
   },
   {
+    path: "docs/package.json",
+    language: "json",
+    code: `{
+  "name": "docs",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "next": "^16.0.0"
+  }
+}
+`,
+  },
+  {
+    path: "docs/package-lock.json",
+    language: "json",
+    excerpt: true,
+    code: `{
+  "name": "docs",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "docs",
+      "dependencies": {
+        "next": "^16.0.0"
+      }
+    }
+  }
+}
+`,
+  },
+  {
+    path: "docs/app/layout.tsx",
+    language: "tsx",
+    code: `import type { ReactNode } from "react";
+
+export default function Layout({ children }: { children: ReactNode }) {
+  return <main>{children}</main>;
+}
+`,
+  },
+  {
     path: "docs/index.md",
     language: "markdown",
     code: `# Guide

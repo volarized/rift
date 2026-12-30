@@ -17,7 +17,7 @@ fn fixture() -> recommendations::Recommendations {
             "python",
         ] {
             let command = format!(
-                "rift config set languages.{language}.lsp.package_manager npm --path {root}"
+                "rift config set --path {root} languages.{language}.lsp.package_manager npm"
             );
             let status = match language {
                 "java" if root == "app" => LspRecommendationStatus::Unavailable {
@@ -27,7 +27,7 @@ fn fixture() -> recommendations::Recommendations {
                 "python" => LspRecommendationStatus::Embedded {
                     engine: EmbeddedEngine::Ty,
                     commands: vec![format!(
-                        "rift config set languages.python.lsp.embedded ty --path {root}"
+                        "rift config set --path {root} languages.python.lsp.embedded ty"
                     )],
                     scope: if root == "app" {
                         SearchScope::ProfileLocal {
