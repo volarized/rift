@@ -99,7 +99,7 @@ jobs:
         if: ${{ !cancelled() && env.RUSTC_WRAPPER == 'sccache' }}
         run: sccache --show-stats
 
-  # Time the large searches and cold start on the release executable. Replay
+  # Time every corpus suite on the release executable. Replay
   # the same checks for coverage under the case deadline on a separate runner.
   corpus:
     needs: integration-build
@@ -120,19 +120,14 @@ jobs:
             case: churn
             test: test_nextjs_churn
             minutes: 13
-        include:
-          - mode: corpus
-            suite:
-              repository: fastapi
-              case: workspace
-              test: test_fastapi_corpus
-              minutes: 5
-          - mode: corpus
-            suite:
-              repository: nextjs
-              case: workspace
-              test: test_nextjs_corpus
-              minutes: 17
+          - repository: fastapi
+            case: workspace
+            test: test_fastapi_corpus
+            minutes: 5
+          - repository: nextjs
+            case: workspace
+            test: test_nextjs_corpus
+            minutes: 17
     name: corpus (${{ matrix.suite.repository }}, ${{ matrix.suite.case }}, ${{ matrix.mode }})
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -180,16 +175,15 @@ jobs:
               export RIFT_CORPUS_BINARY="$PWD/target/release/rift"
               ;;
             coverage) export RIFT_CORPUS_COVERAGE_ONLY=1 ;;
-            corpus) ;;
             *) exit 1 ;;
           esac
           just corpus-test "$CORPUS_REPOSITORY" "$CORPUS_TEST" target/integration.tar.zst
       - name: Report corpus coverage
-        if: ${{ !cancelled() && matrix.mode != 'release' && steps.corpus.outcome != 'skipped' }}
+        if: ${{ !cancelled() && matrix.mode == 'coverage' && steps.corpus.outcome != 'skipped' }}
         # `generate-check` validates generated wire bytes; coverage measures maintained Rust source.
         run: uv run --locked --project dev rift-dev coverage-report --nextest-archive-file target/integration.tar.zst --ignore-filename-regex '(^|/)crates/rift-cloud-client/src/generated\.rs$' --lcov --output-path target/corpus.lcov
       - uses: codecov/codecov-action@v7.1.1
-        if: ${{ !cancelled() && matrix.mode != 'release' && steps.corpus.outcome != 'skipped' }}
+        if: ${{ !cancelled() && matrix.mode == 'coverage' && steps.corpus.outcome != 'skipped' }}
         with:
           disable_search: true
           fail_ci_if_error: true

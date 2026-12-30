@@ -5537,6 +5537,25 @@ impl LexicalLane {
         self.queue.locked().report_of(tree_revision)
     }
 
+    /// Waits for the write that answers for this revision, even if it merges
+    /// into a later one. Reports the cause if the store missed the write.
+    pub(crate) async fn write_finished(
+        &self,
+        revision: &str,
+        operation: &'static str,
+    ) -> Result<(), RiftError> {
+        loop {
+            let landed = self.landed();
+            match self.commit_report(revision).state {
+                LexicalCommitState::Settled => return Ok(()),
+                LexicalCommitState::Owed { cause } => {
+                    return Err(crate::index_management::unavailable(operation, cause));
+                }
+                LexicalCommitState::Committing => landed.await,
+            }
+        }
+    }
+
     /// Whether a write of the whole tree runs, is held, or is owed: the store then lacks
     /// rows of any number of files for as long as that write takes.
     pub(crate) fn whole_unwritten(&self) -> bool {
@@ -6734,9 +6753,6 @@ async fn prepare_initial_workspace_steps(
         if outcome == RebuildOutcome::Cancelled {
             return Ok(());
         }
-        if outcome == RebuildOutcome::Published && validation.serves_reads {
-            context.lanes.content_cache().schedule_repository_flush();
-        }
         rift_tracing::info!(
             component = "index",
             operation = "index.build",
@@ -6766,6 +6782,9 @@ async fn prepare_initial_workspace_steps(
     }
     let current = Arc::clone(&read_published(&context.published).await.current);
     if current.preparation.is_none() {
+        if validation.serves_reads && total > 0 {
+            flush_initial_syntax(context, &current);
+        }
         if let Some(peers) = peers {
             peers
                 .main_prepared(&context.root, &context.lanes.gate)
@@ -6785,6 +6804,58 @@ async fn prepare_initial_workspace_steps(
         validation.observe_whole_workspace()?;
     }
     Ok(())
+}
+
+/// The first search needs both the workspace and its rows. A failed build
+/// or write also leaves the workers free for background work.
+pub(crate) struct FirstIndex {
+    pub(crate) published: Arc<RwLock<IndexState>>,
+    pub(crate) changed: Arc<Notify>,
+    pub(crate) lexical: LexicalLane,
+}
+
+impl FirstIndex {
+    /// The publisher hands the write to the lane under the state lock.
+    /// Keep neither that lock nor the snapshot while waiting.
+    pub(crate) async fn written(self) {
+        loop {
+            let notified = self.changed.notified();
+            let state = read_published(&self.published).await;
+            if state.current.preparation.is_none() {
+                let revision = state.current.reads.tree_revision().to_owned();
+                drop(state);
+                let _ = self
+                    .lexical
+                    .write_finished(&revision, "start history")
+                    .await;
+                return;
+            }
+            if state.failure.is_some() {
+                return;
+            }
+            drop(state);
+            notified.await;
+        }
+    }
+}
+
+/// Saving syntax takes a blocking thread and the same database writer as the
+/// first search index. Wait off the supervisor so it can still accept edits.
+fn flush_initial_syntax(context: &IndexSupervisorContext, current: &PublishedWorkspace) {
+    let cache = context.lanes.content_cache();
+    let Some(lane) = context.lexical.clone() else {
+        cache.schedule_repository_flush();
+        return;
+    };
+    let revision = current.reads.tree_revision().to_owned();
+    let stop = context.validation.cancellation.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            () = stop.cancelled() => {}
+            // Even a missed write frees the writer for the syntax cache.
+            _ = lane.write_finished(&revision, "save syntax") => cache.schedule_repository_flush(),
+        }
+    });
 }
 
 /// Gives `seed` to the initial preparation and answers the guard of a whole derivation,

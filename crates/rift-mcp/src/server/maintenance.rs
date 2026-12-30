@@ -21,9 +21,8 @@ use crate::index_management::{
 };
 use crate::peers::PeerIndexes;
 use crate::validation::{
-    IndexState, IndexSupervisorContext, IndexValidation, LexicalCommitState, LexicalLane,
-    LexicalWrite, PublishedWorkspace, prepare_initial_workspace, unwatched,
-    workspace_context_reader,
+    IndexState, IndexSupervisorContext, IndexValidation, LexicalLane, LexicalWrite,
+    PublishedWorkspace, prepare_initial_workspace, unwatched, workspace_context_reader,
 };
 use crate::{BuildCheckout, WorkspaceStorage};
 
@@ -716,7 +715,7 @@ impl RiftMcp {
         let operation = "store background index";
         tokio::time::timeout(
             Duration::from_secs(120),
-            lexical_write(&self.lexical, &revision, operation),
+            self.lexical.write_finished(&revision, operation),
         )
         .await
         .map_err(|_| unavailable(operation, "the lexical write did not finish"))??;
@@ -1055,25 +1054,10 @@ async fn wait_for_publication(lane: &LexicalLane, revision: &str) -> Result<(), 
     // than a read, while still returning if a stopped lane owes an answer.
     tokio::time::timeout(
         SYNC_WRITE_TIMEOUT,
-        lexical_write(lane, revision, "sync index"),
+        lane.write_finished(revision, "sync index"),
     )
     .await
     .map_err(|_| unavailable("sync index", "the lexical write did not finish in one hour"))?
-}
-
-async fn lexical_write(
-    lane: &LexicalLane,
-    revision: &str,
-    operation: &'static str,
-) -> Result<(), RiftError> {
-    loop {
-        let landed = lane.landed();
-        match lane.commit_report(revision).state {
-            LexicalCommitState::Settled => return Ok(()),
-            LexicalCommitState::Owed { cause } => return Err(unavailable(operation, cause)),
-            LexicalCommitState::Committing => landed.await,
-        }
-    }
 }
 
 async fn finish_trigrams(index: &rift_search::SearchIndex) -> Result<(), RiftError> {

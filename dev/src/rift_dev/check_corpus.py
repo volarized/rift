@@ -1961,15 +1961,15 @@ class Corpus:
         A fill analyzes only the commits the history store lacks, so the case first
         deletes the store the earlier servers filled, in the `.rift` folder of the common
         git directory: this server's fill then owes every commit its plan selects. The
-        fill starts independently of source preparation with no request. The owned
-        server document establishes listener readiness; observe the fill from the start
-        of this server's output because it can finish before startup publication.
+        fill now waits for the first publication. Keep the server free of requests
+        and check that publication before observing a pending batch.
         """
         common = git(self.root, "rev-parse", "--git-common-dir").output().strip()
         store = self.root / common / ".rift"
         if store.exists():
             shutil.rmtree(store)
         with self.server() as server:
+            await await_startup_publication(server, seconds=self.preparation_seconds)
             output = await observed_state(
                 server,
                 0,

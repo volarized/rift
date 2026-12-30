@@ -854,28 +854,31 @@ impl RiftMcp {
         request: &mut CallToolRequestParams,
     ) -> Result<(Option<crate::context::AddressWorktrees>, Option<RiftError>), ErrorData> {
         let (root, mut call) = (self.root.clone(), request.clone());
-        let (worktrees, refused, arguments) = tokio::task::spawn_blocking(move || {
-            let mut listed = crate::context::ListedCheckouts::default();
-            let worktrees = listed.addresses(&root);
-            let refused = worktrees.as_ref().and_then(|worktrees| {
-                context_missing(&call, worktrees).or_else(|| {
-                    let arguments = call.arguments.as_ref()?;
-                    crate::context::accept_addresses(&mut listed, &root, &call.name, arguments)
-                        .err()
-                })
-            });
-            // A read takes the folder of a worktree whose address an answer wrote by name.
-            if refused.is_none()
-                && let Some(arguments) = &mut call.arguments
-            {
-                for value in arguments.values_mut() {
-                    crate::context::address_folders(&mut listed, &root, value);
+        let (worktrees, refused, arguments) = self
+            .lanes
+            .read
+            .run("accepted worktrees", move || {
+                let mut listed = crate::context::ListedCheckouts::default();
+                let worktrees = listed.addresses(&root);
+                let refused = worktrees.as_ref().and_then(|worktrees| {
+                    context_missing(&call, worktrees).or_else(|| {
+                        let arguments = call.arguments.as_ref()?;
+                        crate::context::accept_addresses(&mut listed, &root, &call.name, arguments)
+                            .err()
+                    })
+                });
+                // A read takes the folder of a worktree whose address an answer wrote by name.
+                if refused.is_none()
+                    && let Some(arguments) = &mut call.arguments
+                {
+                    for value in arguments.values_mut() {
+                        crate::context::address_folders(&mut listed, &root, value);
+                    }
                 }
-            }
-            (worktrees, refused, call.arguments)
-        })
-        .await
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+                Ok((worktrees, refused, call.arguments))
+            })
+            .await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         request.arguments = arguments;
         Ok((worktrees, refused))
     }
@@ -1033,21 +1036,7 @@ impl RiftMcp {
         let lane = &self.lexical;
         let published = Arc::clone(&self.published.read().await.current);
         let revision = published.reads.tree_revision();
-        let wait = async {
-            loop {
-                let landed = lane.landed();
-                match lane.commit_report(revision).state {
-                    LexicalCommitState::Settled => return Ok(()),
-                    LexicalCommitState::Owed { cause } => {
-                        return Err(crate::index_management::unavailable(
-                            "lexical commit",
-                            cause,
-                        ));
-                    }
-                    LexicalCommitState::Committing => landed.await,
-                }
-            }
-        };
+        let wait = lane.write_finished(revision, "lexical commit");
         tokio::time::timeout(LEXICAL_COMMIT_MAX, wait)
             .await
             .map_err(|_| {
@@ -2136,7 +2125,14 @@ impl AssembledServer {
 
     /// Returns the serving server holding the supervisor's parts: its first request that
     /// needs the index starts the supervisor, see [`RiftMcp::supervise`].
-    fn deferred(self) -> RiftMcp {
+    fn deferred(mut self) -> RiftMcp {
+        if let Some(fill) = &mut self.history_fill {
+            fill.after_first_write(crate::validation::FirstIndex {
+                published: Arc::clone(&self.server.published),
+                changed: Arc::clone(&self.server.validation.changed),
+                lexical: self.server.lexical.clone(),
+            });
+        }
         *self.server.deferred_supervisor.held() = Some(SupervisorParts {
             watcher: self.watcher,
             invalidations: self.invalidations,
@@ -2148,7 +2144,7 @@ impl AssembledServer {
 }
 
 impl RiftMcp {
-    /// Starts the index supervisor a served workspace deferred, with its history fill,
+    /// Starts the index supervisor a served workspace deferred,
     /// asking the process's collection gate to build this worktree first. The one gate
     /// every index read passes, and a sync or a compaction, call it before they wait on
     /// the index. `sources` calls it and waits for no index of a local file, because a read
@@ -9700,7 +9696,7 @@ done
             None,
         )
         .await?;
-        // The history fill runs as it does beside a supervisor; only the supervisor waits.
+        // This fixture has already published and runs without a supervisor.
         if let Some(fill) = history_fill {
             fill.start();
         }
@@ -10926,6 +10922,118 @@ done
             failure.is_err(),
             "a Git read cannot succeed from the older snapshot"
         );
+        Ok(())
+    }
+
+    /// A tool must finish checking its addresses even when the repository writer
+    /// and other database work have taken every blocking thread.
+    #[test]
+    fn tool_addresses_do_not_queue_behind_repository_writes() -> TestResult {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?;
+        runtime.block_on(async {
+            let (_directory, assembled) = unsupervised_fixture().await?;
+            assembled.server.lexical_committed().await?;
+            let (occupied, ready) = tokio::sync::oneshot::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let blocking = tokio::task::spawn_blocking(move || {
+                let _ = occupied.send(());
+                let _ = released.recv();
+            });
+            ready.await?;
+            let mut request = CallToolRequestParams::new("search");
+            let answer = tokio::time::timeout(
+                Duration::from_secs(2),
+                assembled.server.accepted_worktrees(&mut request),
+            )
+            .await;
+            drop(release);
+            blocking.await?;
+            let (_, refused) = answer?.map_err(|error| format!("{error:?}"))?;
+            assert!(refused.is_none());
+            Ok(())
+        })
+    }
+
+    /// The first snapshot is in memory. Keep the write a search needs at its
+    /// gate, with a commit to analyze and syntax to save in the same database.
+    async fn first_write_held()
+    -> TestResult<(tempfile::TempDir, RiftMcp, Arc<StoreDouble>, HeldAnalysis)> {
+        let directory = tempfile::tempdir()?;
+        rift_history::fixture::init(directory.path());
+        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        super::hermetic_workspace(directory.path(), "")?;
+        rift_history::fixture::commit_all(directory.path(), "introduce beacon");
+        let (held, analysis) = HeldAnalysis::new();
+        let double = StoreDouble::new();
+        let gate = Arc::clone(&double);
+        let assembled = RiftMcp::assemble(
+            super::absolute_root(directory.path())?,
+            WorkspaceIndexLimits::default(),
+            None,
+            crate::identity::BuildCheckout::Unversioned,
+            unwatched,
+            move |index, collection, cancellation, analyzer_revision| {
+                gate.attach(index);
+                LexicalLane::spawn_over(
+                    gate,
+                    crate::validation::lexical_double::UNBOUNDED,
+                    collection,
+                    cancellation,
+                    analyzer_revision,
+                )
+            },
+            Some(analysis),
+        )
+        .await?;
+        let server = assembled.supervised().await;
+        double.calls_within_bound(2).await?;
+        Ok((directory, server, double, held))
+    }
+
+    #[tokio::test]
+    async fn history_and_syntax_wait_for_the_first_searchable_publication() -> TestResult {
+        let (directory, server, double, mut held) = Box::pin(first_write_held()).await?;
+        let path = rift_index::WorkspaceContentCache::repository_database_path(directory.path())?
+            .ok_or("the checkout has a repository database")?;
+        let db = rusqlite::Connection::open(path)?;
+        let saved = || {
+            db.query_row("SELECT count(*) FROM source_syntax", [], |row| {
+                row.get::<_, i64>(0)
+            })
+        };
+        // Give the unrequested fill its full two seconds of idle time.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let analysis = held.reached.as_ref().ok_or("the analysis gate")?.try_recv();
+        let before = saved()?;
+        double.release_one();
+        assert_eq!(
+            (analysis, before),
+            (Err(std::sync::mpsc::TryRecvError::Empty), 0)
+        );
+        server.lexical_committed().await?;
+        held.reached().await?;
+        held.release();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while saved()? == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<_, rusqlite::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_history_read_starts_the_fill_during_the_first_write() -> TestResult {
+        let (_directory, server, double, mut held) = Box::pin(first_write_held()).await?;
+        let _read = server.history.as_ref().ok_or("history enabled")?.awaited();
+        held.reached().await?;
+        held.release();
+        double.release_one();
+        server.lexical_committed().await?;
         Ok(())
     }
 

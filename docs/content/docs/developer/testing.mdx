@@ -287,9 +287,9 @@ just corpus-test nextjs
 Nextest runs one corpus test at a time. The archive uses the optimized Cargo `corpus` profile
 with coverage instrumentation, debug assertions, overflow checks and line tables.
 
-For Bun workspace, Bun stop and Next.js churn, `load-test` runs each case twice. The release
-run checks startup, index and search times with the release executable. The coverage run checks
-the same answers under the case deadline. Both runs must pass.
+`load-test` runs every corpus case twice. The release run checks startup, index and search
+times with the release executable. The coverage run checks the same answers under the case
+deadline. Both runs must pass.
 
 To check the deadlines locally, set `RIFT_CORPUS_BINARY` to the path of the release executable.
 To collect coverage separately, unset it and set `RIFT_CORPUS_COVERAGE_ONLY=1`. The JSON report

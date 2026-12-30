@@ -339,7 +339,13 @@ class TestGroupTests(unittest.TestCase):
         self.assertIn("mode: [release, coverage]", paired)
         self.assertCountEqual(
             re.findall(r"^ +test: (\w+)$", paired, re.MULTILINE),
-            ["test_bun_stop", "test_bun_workspace", "test_nextjs_churn"],
+            [
+                "test_bun_stop",
+                "test_bun_workspace",
+                "test_nextjs_churn",
+                "test_nextjs_corpus",
+                "test_fastapi_corpus",
+            ],
         )
 
     def test_the_workflows_run_every_job_on_every_platform(self) -> None:
