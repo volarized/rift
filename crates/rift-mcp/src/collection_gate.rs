@@ -45,7 +45,7 @@ use tokio_util::sync::CancellationToken;
 /// How long no urgent work may have run before the background that gave way goes on. The
 /// reads that wait for an edit compare the tree right after its publication, and a search
 /// compares it once more a moment after its first comparison.
-const CALM_TIME: Duration = Duration::from_millis(200);
+pub(crate) const CALM_TIME: Duration = Duration::from_millis(200);
 
 /// How long a thread that gives way sleeps before it looks at the gate again.
 const CALM_POLL: Duration = Duration::from_millis(5);

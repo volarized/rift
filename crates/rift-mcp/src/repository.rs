@@ -328,11 +328,25 @@ fn write_hold(
     }))
 }
 
+/// Read the hold between configuration writes. A command replaces the hold
+/// before it replaces the file, so a busy writer means the watch must retry.
+/// Before the first command there is no lock file and no hold.
+pub(crate) fn settled_configuration_hold(
+    common_directory: &Path,
+) -> std::io::Result<Option<ConfigurationHold>> {
+    let path = common_directory
+        .join(RIFT_STATE_DIRECTORY)
+        .join(CONFIGURATION_HOLD_LOCK_FILE_NAME);
+    let lock = crate::election::open_regular_file(&path)?;
+    lock.try_lock_shared()?;
+    Ok(held_configuration(common_directory))
+}
+
 /// The hold a `rift config set` asked this process, the server of the
 /// repository at `common_directory`, to keep its settings for; a hold written for another
 /// process is none. Only a regular file of at most [`CONFIGURATION_HOLD_BYTES_MAX`] bytes
 /// holds: a link or a pipe in its place holds nothing, and the read never waits on one.
-pub(crate) fn held_configuration(common_directory: &Path) -> Option<ConfigurationHold> {
+fn held_configuration(common_directory: &Path) -> Option<ConfigurationHold> {
     let bytes = read_configuration_hold(
         &common_directory
             .join(RIFT_STATE_DIRECTORY)

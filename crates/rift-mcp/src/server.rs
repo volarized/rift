@@ -854,28 +854,31 @@ impl RiftMcp {
         request: &mut CallToolRequestParams,
     ) -> Result<(Option<crate::context::AddressWorktrees>, Option<RiftError>), ErrorData> {
         let (root, mut call) = (self.root.clone(), request.clone());
-        let (worktrees, refused, arguments) = tokio::task::spawn_blocking(move || {
-            let mut listed = crate::context::ListedCheckouts::default();
-            let worktrees = listed.addresses(&root);
-            let refused = worktrees.as_ref().and_then(|worktrees| {
-                context_missing(&call, worktrees).or_else(|| {
-                    let arguments = call.arguments.as_ref()?;
-                    crate::context::accept_addresses(&mut listed, &root, &call.name, arguments)
-                        .err()
-                })
-            });
-            // A read takes the folder of a worktree whose address an answer wrote by name.
-            if refused.is_none()
-                && let Some(arguments) = &mut call.arguments
-            {
-                for value in arguments.values_mut() {
-                    crate::context::address_folders(&mut listed, &root, value);
+        let (worktrees, refused, arguments) = self
+            .lanes
+            .read
+            .run("accepted worktrees", move || {
+                let mut listed = crate::context::ListedCheckouts::default();
+                let worktrees = listed.addresses(&root);
+                let refused = worktrees.as_ref().and_then(|worktrees| {
+                    context_missing(&call, worktrees).or_else(|| {
+                        let arguments = call.arguments.as_ref()?;
+                        crate::context::accept_addresses(&mut listed, &root, &call.name, arguments)
+                            .err()
+                    })
+                });
+                // A read takes the folder of a worktree whose address an answer wrote by name.
+                if refused.is_none()
+                    && let Some(arguments) = &mut call.arguments
+                {
+                    for value in arguments.values_mut() {
+                        crate::context::address_folders(&mut listed, &root, value);
+                    }
                 }
-            }
-            (worktrees, refused, call.arguments)
-        })
-        .await
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+                Ok((worktrees, refused, call.arguments))
+            })
+            .await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         request.arguments = arguments;
         Ok((worktrees, refused))
     }
@@ -1033,21 +1036,7 @@ impl RiftMcp {
         let lane = &self.lexical;
         let published = Arc::clone(&self.published.read().await.current);
         let revision = published.reads.tree_revision();
-        let wait = async {
-            loop {
-                let landed = lane.landed();
-                match lane.commit_report(revision).state {
-                    LexicalCommitState::Settled => return Ok(()),
-                    LexicalCommitState::Owed { cause } => {
-                        return Err(crate::index_management::unavailable(
-                            "lexical commit",
-                            cause,
-                        ));
-                    }
-                    LexicalCommitState::Committing => landed.await,
-                }
-            }
-        };
+        let wait = lane.write_finished(revision, "lexical commit");
         tokio::time::timeout(LEXICAL_COMMIT_MAX, wait)
             .await
             .map_err(|_| {
@@ -2136,7 +2125,14 @@ impl AssembledServer {
 
     /// Returns the serving server holding the supervisor's parts: its first request that
     /// needs the index starts the supervisor, see [`RiftMcp::supervise`].
-    fn deferred(self) -> RiftMcp {
+    fn deferred(mut self) -> RiftMcp {
+        if let Some(fill) = &mut self.history_fill {
+            fill.after_first_write(crate::validation::FirstIndex {
+                published: Arc::clone(&self.server.published),
+                changed: Arc::clone(&self.server.validation.changed),
+                lexical: self.server.lexical.clone(),
+            });
+        }
         *self.server.deferred_supervisor.held() = Some(SupervisorParts {
             watcher: self.watcher,
             invalidations: self.invalidations,
@@ -2148,7 +2144,7 @@ impl AssembledServer {
 }
 
 impl RiftMcp {
-    /// Starts the index supervisor a served workspace deferred, with its history fill,
+    /// Starts the index supervisor a served workspace deferred,
     /// asking the process's collection gate to build this worktree first. The one gate
     /// every index read passes, and a sync or a compaction, call it before they wait on
     /// the index. `sources` calls it and waits for no index of a local file, because a read
@@ -2517,6 +2513,7 @@ impl RiftMcp {
                     cancellation,
                     analyzer_revision,
                 );
+                lane.track_reads(Arc::clone(&activity));
                 lane.record_counts_in(state_directory, storage.election());
                 lane
             },
@@ -6155,7 +6152,7 @@ impl RiftMcp {
             .published_workspace(
                 wire::ErrorPhase::Read,
                 deadline,
-                crate::server::StoreRead::Rows,
+                crate::server::StoreRead::Unread,
             )
             .await
             .map_err(ErrorData::from)?
@@ -6389,7 +6386,7 @@ impl ServerHandler for RiftMcp {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let arrived = tokio::time::Instant::now();
+        let arrived = crate::repository_http::request_arrival(&context.extensions);
         let measured =
             McpRequest::tool_call(&request.name).served(context.protocol_version().as_ref());
         // `workspace` routes every record inside the request to this workspace's log store
@@ -6540,7 +6537,7 @@ impl ServerHandler for RiftMcp {
         request: ReadResourceRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
-        let arrived = tokio::time::Instant::now();
+        let arrived = crate::repository_http::request_arrival(&context.extensions);
         let span = rift_tracing::info_span!(
             "mcp.request",
             component = "mcp",
@@ -8739,29 +8736,16 @@ done
     async fn a_read_reaches_a_source_that_opened_under_its_build() -> TestResult {
         use crate::validation::tests::{closed_sources, write_latecomer};
 
-        /// The read's own ask, and one of the check that runs once after the start.
-        const ASKS_MAX: u64 = 2;
+        let path = CoreProjectPath::new("pkg/late.rs")?;
         for source in closed_sources() {
             let case = source.case;
             let directory = tempfile::tempdir()?;
             let file = write_latecomer(directory.path())?;
-            super::hermetic_workspace(
-                directory.path(),
-                "[server]\nvalidation_interval = \"1h\"\n",
-            )?;
-            let server = RiftMcp::assemble_settled(
-                super::absolute_root(directory.path())?,
-                WorkspaceIndexLimits::default(),
-                None,
-                crate::identity::BuildCheckout::Unversioned,
-                unwatched,
-                LexicalLane::spawn,
-                None,
-            )
-            .await?
-            .supervised()
-            .await;
-            let held = search_symbols(&server, "latecomer").await?;
+            super::hermetic_workspace(directory.path(), "")?;
+            let assembled = unsupervised_server(directory.path()).await?;
+            let server = &assembled.server;
+            server.known_dependency_context().await;
+            let held = search_symbols(server, "latecomer").await?;
             assert_eq!(held.results.len(), 1, "{case}: {held:?}");
 
             let (opened, open) = (file.clone(), source.open);
@@ -8774,20 +8758,43 @@ done
                 (source.open)(&file)?;
                 continue;
             }
-            let epoch = server
-                .validation
-                .observe_paths([CoreProjectPath::new("pkg/late.rs")?])?;
-            wait_for_complete_publication(&server).await?;
 
-            for round in ["first", "second"] {
-                let answer = search_symbols(&server, "latecomer").await;
-                let asked = server.validation.observed_epoch() - epoch;
-                assert!(
-                    asked <= ASKS_MAX,
-                    "{case}, {round} read: {asked} rebuilds asked for, {answer:?}"
-                );
-                assert_eq!(answer?.results.len(), 1, "{case}, {round} read");
-            }
+            let validation = &server.validation;
+            let epoch = validation.observe_paths([path.clone()])?;
+            let outcome = rebuild_workspace(
+                &assembled.context,
+                validation.take_pending(),
+                workspace_capture(),
+            )
+            .await?;
+            assert_eq!(outcome, RebuildOutcome::Published, "{case}");
+
+            let mut first = Box::pin(search_symbols(server, "latecomer"));
+            waits_after(
+                first.as_mut(),
+                || validation.observed_epoch() > epoch,
+                "the first read waits for the rebuild it asked for",
+            )
+            .await;
+
+            let outcome = rebuild_workspace(
+                &assembled.context,
+                validation.take_pending(),
+                workspace_capture(),
+            )
+            .await?;
+            assert_eq!(outcome, RebuildOutcome::Published, "{case}");
+            assert_eq!(first.await?.results.len(), 1, "{case}, first read");
+            let asked = validation.observed_epoch();
+            assert_eq!(asked, epoch + 1, "{case}, the first read asks once");
+
+            let second = search_symbols(server, "latecomer").await?;
+            assert_eq!(second.results.len(), 1, "{case}, second read");
+            assert_eq!(
+                validation.observed_epoch(),
+                asked,
+                "{case}, the second read asks for nothing"
+            );
         }
         Ok(())
     }
@@ -9700,7 +9707,7 @@ done
             None,
         )
         .await?;
-        // The history fill runs as it does beside a supervisor; only the supervisor waits.
+        // This fixture has already published and runs without a supervisor.
         if let Some(fill) = history_fill {
             fill.start();
         }
@@ -10926,6 +10933,145 @@ done
             failure.is_err(),
             "a Git read cannot succeed from the older snapshot"
         );
+        Ok(())
+    }
+
+    /// A tool must finish checking its addresses even when the repository writer
+    /// and other database work have taken every blocking thread.
+    #[test]
+    fn tool_addresses_do_not_queue_behind_repository_writes() -> TestResult {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?;
+        runtime.block_on(async {
+            let (_directory, assembled) = unsupervised_fixture().await?;
+            assembled.server.lexical_committed().await?;
+            let (occupied, ready) = tokio::sync::oneshot::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let blocking = tokio::task::spawn_blocking(move || {
+                let _ = occupied.send(());
+                let _ = released.recv();
+            });
+            ready.await?;
+            let mut request = CallToolRequestParams::new("search");
+            let answer = tokio::time::timeout(
+                Duration::from_secs(2),
+                assembled.server.accepted_worktrees(&mut request),
+            )
+            .await;
+            drop(release);
+            blocking.await?;
+            let (_, refused) = answer?.map_err(|error| format!("{error:?}"))?;
+            assert!(refused.is_none());
+            Ok(())
+        })
+    }
+
+    /// The first snapshot is in memory. Keep the write a search needs at its
+    /// gate, with a commit to analyze and syntax to save in the same database.
+    async fn first_write_held()
+    -> TestResult<(tempfile::TempDir, RiftMcp, Arc<StoreDouble>, HeldAnalysis)> {
+        let directory = tempfile::tempdir()?;
+        rift_history::fixture::init(directory.path());
+        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        super::hermetic_workspace(directory.path(), "")?;
+        // A same-second Git entry can be racy. Windows has no status change
+        // time to prove the file old enough to cache its syntax another way.
+        rift_history::fixture::commit_settled(directory.path(), "introduce beacon", ["lib.rs"]);
+        let (held, analysis) = HeldAnalysis::new();
+        let double = StoreDouble::new();
+        let gate = Arc::clone(&double);
+        let assembled = RiftMcp::assemble(
+            super::absolute_root(directory.path())?,
+            WorkspaceIndexLimits::default(),
+            None,
+            crate::identity::BuildCheckout::Unversioned,
+            unwatched,
+            move |index, collection, cancellation, analyzer_revision| {
+                gate.attach(index);
+                LexicalLane::spawn_over(
+                    gate,
+                    crate::validation::lexical_double::UNBOUNDED,
+                    collection,
+                    cancellation,
+                    analyzer_revision,
+                )
+            },
+            Some(analysis),
+        )
+        .await?;
+        let server = assembled.supervised().await;
+        double.calls_within_bound(2).await?;
+        Ok((directory, server, double, held))
+    }
+
+    #[tokio::test]
+    async fn the_map_reads_the_snapshot_while_the_first_search_write_is_held() -> TestResult {
+        let (_directory, server, double, _held) = Box::pin(first_write_held()).await?;
+        let answer = tokio::time::timeout(UNWAITED_READ_MAX, mapped_rust_symbols(&server)).await;
+        double.release_one();
+        assert_eq!(answer.map_err(|_| "the map waited for search rows")??, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_and_syntax_wait_for_the_first_searchable_publication() -> TestResult {
+        let (directory, server, double, mut held) = Box::pin(first_write_held()).await?;
+        let source = fs::File::open(directory.path().join("lib.rs"))?;
+        rift_history::GitIndexSource::open(directory.path())
+            .and_then(|index| index.snapshot())
+            .and_then(|snapshot| snapshot.blob("lib.rs", &source))
+            .ok_or("lib.rs must have a proven blob to save its syntax on every platform")?;
+        let path = rift_index::WorkspaceContentCache::repository_database_path(directory.path())?
+            .ok_or("the checkout has a repository database")?;
+        let db = rusqlite::Connection::open(path)?;
+        let saved = || {
+            db.query_row("SELECT count(*) FROM source_syntax", [], |row| {
+                row.get::<_, i64>(0)
+            })
+        };
+        // Give the unrequested fill its full two seconds of idle time.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let analysis = held.reached.as_ref().ok_or("the analysis gate")?.try_recv();
+        let before = saved()?;
+        let activity = server.request_activity();
+        let reading = activity.begin();
+        double.release_one();
+        assert_eq!(
+            (analysis, before),
+            (Err(std::sync::mpsc::TryRecvError::Empty), 0)
+        );
+        server.lexical_committed().await?;
+        // A request woken by that commit can outlast the fill's ordinary idle wait.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let analysis = held.reached.as_ref().ok_or("the analysis gate")?.try_recv();
+        assert_eq!(
+            (analysis, saved()?),
+            (Err(std::sync::mpsc::TryRecvError::Empty), 0)
+        );
+        drop(reading);
+        held.reached().await?;
+        held.release();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while saved()? == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<_, rusqlite::Error>(())
+        })
+        .await
+        .map_err(|_| "the first search write finished but no syntax was saved")??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_history_read_starts_the_fill_during_the_first_write() -> TestResult {
+        let (_directory, server, double, mut held) = Box::pin(first_write_held()).await?;
+        let _read = server.history.as_ref().ok_or("history enabled")?.awaited();
+        held.reached().await?;
+        held.release();
+        double.release_one();
+        server.lexical_committed().await?;
         Ok(())
     }
 
@@ -13114,12 +13260,14 @@ done
             .fail()
     }
 
-    /// Files that move under more captures than one attempt makes hold a read back, and it
-    /// answers once they are quiet. Nobody is asked for the whole workspace.
+    /// Files that move under more captures than one attempt makes hold a read back. It
+    /// answers once they are quiet and asks for no rebuild.
     #[tokio::test]
     async fn a_read_waits_while_files_move_under_its_captures() -> TestResult {
         const MOVING_CAPTURES: usize = 2 * super::INDEX_CAPTURE_ATTEMPTS_MAX + 1;
-        let (directory, server) = fixture().await?;
+        let (directory, assembled) = unsupervised_fixture().await?;
+        let server = &assembled.server;
+        server.known_dependency_context().await;
         let root = fs::canonicalize(directory.path())?;
         let captures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = Arc::clone(&captures);
@@ -13130,10 +13278,14 @@ done
             }
             captured_tree(&root, current)
         });
-        let answer = tokio::time::timeout(RECONCILED_READ_MAX, run_search(&server, "beacon"));
+        let answer = tokio::time::timeout(RECONCILED_READ_MAX, run_search(server, "beacon"));
         assert!(!answer.await??.results.is_empty());
         assert!(captures.load(Ordering::SeqCst) > MOVING_CAPTURES);
-        assert_eq!(server.validation.observed_epoch(), observed);
+        assert_eq!(
+            server.validation.observed_epoch(),
+            observed,
+            "the read asks for no rebuild"
+        );
         Ok(())
     }
 
@@ -14795,8 +14947,7 @@ done
         let (server, double) = server_over_gated_store(directory.path(), "").await?;
         assert!(server.index_status().await.indexing);
         double.release_one();
-        let map = server.read_map("rift://map", OutputPolicy::All).await?;
-        assert!(!map.contents.is_empty());
+        server.search_index_ready().await?;
         assert!(!server.index_status().await.indexing);
         Ok(())
     }

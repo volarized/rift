@@ -79,6 +79,7 @@ from rift_dev.rift_test_client import (
     Server,
     ToolFailure,
     array_value,
+    candidate_binary,
     collector_counts,
     gate_deadline,
     object_value,
@@ -155,11 +156,6 @@ OBSERVATION_SECONDS = 60.0
 # `SYNTAX_FILE_BYTES_DEFAULT`; the corpus preserves the syntax provider's defaults.
 SYNTAX_FILE_BYTES = 4 << 20
 STARTUP_PUBLICATION = "the startup index publication"
-CONFIGURATION = (
-    f'[server.timeouts]\nindex = "{int(READINESS_SECONDS)}s"\n'
-    "[logs]\n"
-    f'capture = "{LOG_FILTER}"\n'
-)
 SAMPLE_LANGUAGES = {
     "bun": ("rust", "typescript", "typescript:tsx"),
     "nextjs": ("rust", "typescript", "typescript:tsx"),
@@ -404,7 +400,20 @@ class Corpus:
         require(case != "churn" or pin.name == "nextjs", "only nextjs has a churn case")
         self.pin = pin
         self.case = case
-        self.binary = binary.resolve()
+        supplied = os.environ.get("RIFT_CORPUS_BINARY")
+        self.coverage_only = os.environ.get("RIFT_CORPUS_COVERAGE_ONLY") == "1"
+        require(
+            supplied is None or not self.coverage_only,
+            "a supplied corpus binary must run with deadlines",
+        )
+        self.binary = (
+            candidate_binary(Path(supplied))
+            if supplied is not None
+            else binary.resolve()
+        )
+        self.preparation_seconds = (
+            self.work_seconds() if self.coverage_only else LOCAL_PREPARATION_SECONDS
+        )
         self.report = report.resolve()
         self.actions: list[Json] = []
         self.servers: list[Server] = []
@@ -554,6 +563,8 @@ class Corpus:
                     {
                         "corpus": self.pin.name,
                         "case": self.case,
+                        "coverage_only": self.coverage_only,
+                        "binary": str(self.binary),
                         "commit": self.pin.commit,
                         "seed": SEED,
                         "machine": facts,
@@ -697,8 +708,16 @@ class Corpus:
 
     def configure(self, extra: str = "", root: Path | None = None) -> None:
         """Apply corpus server bounds while preserving source, lexical, and dependency defaults."""
+        # Coverage replays the same reads under the existing case watchdog.
+        # The release run owns the separate index, search and startup deadlines.
+        if self.coverage_only:
+            case = int(self.work_seconds())
+            times = f'index = "{case}s"\nsearch = "{case}s"\n'
+        else:
+            times = f'index = "{int(READINESS_SECONDS)}s"\n'
         (root or self.root).joinpath("rift.toml").write_text(
-            CONFIGURATION + extra, encoding="utf-8"
+            f'[server.timeouts]\n{times}[logs]\ncapture = "{LOG_FILTER}"\n{extra}',
+            encoding="utf-8",
         )
 
     async def symbol_candidates(
@@ -899,7 +918,9 @@ class Corpus:
     async def baseline(self) -> None:
         with self.server() as server:
             async with server.connect() as client:
-                await await_startup_publication(server)
+                await await_startup_publication(
+                    server, seconds=self.preparation_seconds
+                )
                 candidates = await self.symbol_candidates(client)
                 require(
                     len(candidates) >= SYMBOL_COUNT,
@@ -1355,7 +1376,9 @@ class Corpus:
         )
         with self.server(link) as server:
             async with server.connect() as client:
-                await await_startup_publication(server, client)
+                await await_startup_publication(
+                    server, client, seconds=self.preparation_seconds
+                )
                 if link is not None:
                     await self.require_linked_reads(client)
                 path.write_bytes(PROBE_SOURCE.encode())
@@ -1479,7 +1502,9 @@ class Corpus:
             started_at = datetime.now(UTC)
             with self.server() as server:
                 async with server.connect() as client:
-                    await await_startup_publication(server)
+                    await await_startup_publication(
+                        server, seconds=self.preparation_seconds
+                    )
                     # Churn measures steady reads under edits; the first lexical commit
                     # seeds a Git corpus's repository index and settles before it starts.
                     await await_lexical_settled(server)
@@ -1690,7 +1715,9 @@ class Corpus:
     async def symlink_root(self) -> None:
         with self.server(self.linked_root()) as server:
             async with server.connect() as client:
-                await await_startup_publication(server, client)
+                await await_startup_publication(
+                    server, client, seconds=self.preparation_seconds
+                )
                 await self.require_linked_reads(client)
                 no_failed_builds(await logged(server, "index"))
             self.stop(server)
@@ -1869,7 +1896,9 @@ class Corpus:
         require(before > 20_000, f"expected over 20000 lexical units, found {before}")
         with self.server() as server:
             async with server.connect() as client:
-                await await_startup_publication(server, client)
+                await await_startup_publication(
+                    server, client, seconds=self.preparation_seconds
+                )
                 await await_lexical_settled(server)
                 answer = await client.call(
                     "search",
@@ -1900,7 +1929,11 @@ class Corpus:
     async def stop_states(self) -> None:
         with self.server() as server:
             async with server.connect() as client:
-                await await_startup_publication(server)
+                # The idle stop needs a successful search. The snapshot and its
+                # search rows share the same startup budget.
+                await await_startup_publication(
+                    server, seconds=self.preparation_seconds, searchable=True
+                )
                 await client.call(
                     "search", corpus_request({"query": "test", "max_results": 1})
                 )
@@ -1915,7 +1948,9 @@ class Corpus:
         with self.server() as server:
             # Close the proxy before the edit so it cannot restart the stopped server.
             async with server.connect() as client:
-                await await_startup_publication(server, client)
+                await await_startup_publication(
+                    server, client, seconds=self.preparation_seconds
+                )
             offset = len(server.read_log())
             (self.root / PROBE_PATH).write_text(PROBE_SOURCE)
             output = await observed_output(server, offset, "index capture started")
@@ -1928,15 +1963,15 @@ class Corpus:
         A fill analyzes only the commits the history store lacks, so the case first
         deletes the store the earlier servers filled, in the `.rift` folder of the common
         git directory: this server's fill then owes every commit its plan selects. The
-        fill starts independently of source preparation with no request. The owned
-        server document establishes listener readiness; observe the fill from the start
-        of this server's output because it can finish before startup publication.
+        fill now waits for the first publication. Keep the server free of requests
+        and check that publication before observing a pending batch.
         """
         common = git(self.root, "rev-parse", "--git-common-dir").output().strip()
         store = self.root / common / ".rift"
         if store.exists():
             shutil.rmtree(store)
         with self.server() as server:
+            await await_startup_publication(server, seconds=self.preparation_seconds)
             output = await observed_state(
                 server,
                 0,
@@ -1999,17 +2034,21 @@ async def settled_local(client: Client, name: str, request: JsonObject) -> JsonO
 
 
 async def await_startup_publication(
-    server: Server, restart_client: Client | None = None
+    server: Server,
+    restart_client: Client | None = None,
+    *,
+    seconds: float = LOCAL_PREPARATION_SECONDS,
+    searchable: bool = False,
 ) -> None:
     """A stored workspace starts indexing on its first read."""
-    async with gate_deadline(STARTUP_PUBLICATION, LOCAL_PREPARATION_SECONDS):
+    async with gate_deadline(STARTUP_PUBLICATION, seconds):
         if restart_client is not None:
             await settled_local(restart_client, "search", {"query": "ASK {}"})
         while True:
             server.check_running()
             output = server.read_log()
             if startup_published(output):
-                return
+                break
             if server.output_cut(output):
                 published = await logged(server, "index")
                 if any(
@@ -2018,8 +2057,10 @@ async def await_startup_publication(
                     and row.label("trigger") == "startup"
                     for row in published
                 ):
-                    return
+                    break
             await asyncio.sleep(POLL_SECONDS)
+        if searchable:
+            await await_lexical_settled(server)
 
 
 async def await_lexical_settled(server: Server) -> None:

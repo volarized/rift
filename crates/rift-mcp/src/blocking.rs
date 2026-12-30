@@ -435,10 +435,9 @@ impl<Kind: LaneKind> Lane<Kind> {
     where
         Output: Send + 'static,
     {
-        let memory = self.reserve(operation, Kind::LARGE, &cancellation).await?;
-        let permit = Box::pin(self.readmitted(operation, &cancellation)).await?;
+        let permit = Box::pin(self.resume(operation, &cancellation)).await?;
         self.run_guarded(
-            (permit, memory),
+            permit,
             operation,
             Execution::Compute,
             cancellation,
@@ -447,8 +446,20 @@ impl<Kind: LaneKind> Lane<Kind> {
         .await
     }
 
+    /// Reserve a batch before competing for a worker, including when a
+    /// publication resumes after yielding to an edit.
+    pub(crate) async fn resume(
+        &self,
+        operation: &'static str,
+        cancellation: &CancellationToken,
+    ) -> Result<Admission, RiftError> {
+        let memory = self.reserve(operation, Kind::LARGE, cancellation).await?;
+        let worker = self.readmitted(operation, cancellation).await?;
+        Ok((worker, memory))
+    }
+
     /// Queue for the blocking pool before taking any permit a running
-    /// publication needs to resume. Only its compute permit can be lent.
+    /// publication needs to resume. The blocking thread stays occupied across batches.
     pub(crate) async fn admit_blocking(
         &self,
         operation: &'static str,
@@ -503,7 +514,7 @@ impl<Kind: LaneKind> Lane<Kind> {
     where
         Output: Send + 'static,
     {
-        let (place, (permit, memory)) = self.admit_blocking(operation, &cancellation).await?;
+        let (place, permit) = self.admit_blocking(operation, &cancellation).await?;
         let lent = Arc::new(LentPermit {
             lane: self.clone(),
             operation,
@@ -513,7 +524,7 @@ impl<Kind: LaneKind> Lane<Kind> {
         });
         let capacity: Arc<dyn WorkCapacity> = Arc::clone(&lent) as Arc<dyn WorkCapacity>;
         self.run_guarded(
-            (place, lent, memory),
+            (place, lent),
             operation,
             Execution::Blocking,
             cancellation,
@@ -528,8 +539,8 @@ impl<Kind: LaneKind> Lane<Kind> {
         operation: &'static str,
         cancellation: &CancellationToken,
     ) -> Result<Admission, RiftError> {
-        // Reserve before taking a worker. A publisher that lent its worker while
-        // waiting for the database keeps its reservation and needs a worker back.
+        // Reserve before taking a worker. A queued memory request must leave
+        // workers free for operations that can already run.
         let memory = self.reserve(operation, Kind::LARGE, cancellation).await?;
         // The admission's timer and lock records live on the heap: every blocking operation
         // awaits this body, and its callers' futures sit near `clippy::large_futures`.
@@ -699,18 +710,19 @@ impl<Kind: LaneKind> Lane<Kind> {
     }
 }
 
-/// The permit of one operation [`Lane::run_lending`] runs, held or given back.
+/// One batch holds its worker and memory together. Between batches an edit
+/// can take both, even when the memory budget admits only one large operation.
 struct LentPermit<Kind> {
     lane: Lane<Kind>,
     operation: &'static str,
     cancellation: CancellationToken,
     /// The runtime a blocking thread waits for a permit on.
     runtime: tokio::runtime::Handle,
-    permit: std::sync::Mutex<Option<WorkerPermit>>,
+    permit: std::sync::Mutex<Option<Admission>>,
 }
 
 impl<Kind> LentPermit<Kind> {
-    fn held(&self) -> std::sync::MutexGuard<'_, Option<WorkerPermit>> {
+    fn held(&self) -> std::sync::MutexGuard<'_, Option<Admission>> {
         self.permit
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -739,7 +751,7 @@ impl<Kind: LaneKind> WorkCapacity for LentPermit<Kind> {
         }
         let permit = self
             .runtime
-            .block_on(self.lane.readmitted(self.operation, &self.cancellation))?;
+            .block_on(self.lane.resume(self.operation, &self.cancellation))?;
         *self.held() = Some(permit);
         Ok(())
     }
@@ -1724,6 +1736,47 @@ mod tests {
         tokio::time::timeout(STEP_MAX, lending).await???;
         assert!(finished.load(Ordering::SeqCst));
         assert_eq!(lane.operations.available_permits(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_edit_gets_memory_and_a_worker_while_the_first_write_waits() -> TestResult {
+        let mut lane = WorkerLanes::isolated(1).collection;
+        let limit = rift_search::sparql::COMPUTED_BYTES_MAX as u64;
+        lane.memory = Arc::new(crate::memory::MemoryBudget::new(limit).with_usage(|| 1));
+        let (ready, waiting) = tokio::sync::oneshot::channel();
+        let (resume, next) = std::sync::mpsc::channel();
+        let publisher = lane.clone();
+        let memory = Arc::clone(&lane.memory);
+        let publication = tokio::spawn(async move {
+            publisher
+                .run_lending(
+                    "first publication",
+                    tokio_util::sync::CancellationToken::new(),
+                    move |_, _, capacity| {
+                        assert!(memory.under_pressure());
+                        capacity.give_back();
+                        let _ = ready.send(());
+                        let _ = next.recv();
+                        capacity.take()?;
+                        assert!(
+                            memory.under_pressure(),
+                            "the next part reserves memory again"
+                        );
+                        Ok(())
+                    },
+                )
+                .await
+        });
+        tokio::time::timeout(STEP_MAX, waiting).await??;
+        assert_eq!(lane.operations.available_permits(), 1);
+        assert!(
+            !lane.memory.under_pressure(),
+            "writer kept its memory admission"
+        );
+        tokio::time::timeout(STEP_MAX, lane.run("publish edit", || Ok(()))).await??;
+        resume.send(())?;
+        tokio::time::timeout(STEP_MAX, publication).await???;
         Ok(())
     }
 

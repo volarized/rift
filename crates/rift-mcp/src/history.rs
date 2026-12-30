@@ -668,6 +668,7 @@ impl HistoryLane {
         let analysis = Arc::new(opened.analysis);
         builds.memory.history(&analysis);
         let task = HistoryTask {
+            first_index: None,
             store,
             analysis,
             writer: Arc::clone(&writer),
@@ -707,6 +708,11 @@ pub(crate) struct HistoryFill {
 }
 
 impl HistoryFill {
+    /// Leave the workers and the store writer to the first search index.
+    pub(crate) fn after_first_write(&mut self, index: crate::validation::FirstIndex) {
+        self.task.first_index = Some(index);
+    }
+
     /// Spawns the task that fills the lane's store.
     pub(crate) fn start(self) {
         tokio::spawn(self.task.run(self.wake, self.cancellation));
@@ -845,6 +851,7 @@ fn sweep(store: &HistoryStore) {
 /// The task's state across fills. The filler is not part of it: the store's writer task
 /// lends it to [`Self::run`] for each fill.
 struct HistoryTask {
+    first_index: Option<crate::validation::FirstIndex>,
     store: Arc<HistoryStore>,
     analysis: Arc<HistoryAnalysis>,
     writer: Arc<StoreWriter>,
@@ -918,6 +925,16 @@ impl HistoryTask {
     /// filler back. A commit already parsing on a blocking thread stops before its next
     /// changed file.
     async fn run(mut self, wake: Arc<Notify>, cancellation: CancellationToken) {
+        if let Some(index) = self.first_index.take() {
+            // A read in any checkout sharing this store ends the wait. A sync
+            // runs its own pass on the writer and needs no background fill.
+            tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return,
+                () = self.writer.read_awaited() => {}
+                () = index.written() => {}
+            }
+        }
         let writer = Arc::clone(&self.writer);
         loop {
             // One turn with the store's filler: the writer task lends it, after the turns

@@ -97,6 +97,7 @@ fn history_task(root: &Path, gate: Option<AnalysisGate>) -> TestResult<HistoryTa
     )()
     .ok_or("a committed workspace opens its history store")?;
     Ok(HistoryTask {
+        first_index: None,
         writer: Arc::new(super::StoreWriter::unserved().0),
         gave_way: std::sync::atomic::AtomicBool::new(false),
         store: Arc::new(opened.store),

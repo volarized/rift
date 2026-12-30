@@ -10,7 +10,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from rift_dev import suites
+import tree_sitter_rust
+from tree_sitter import Language, Node, Parser
+
+from rift_dev import rust_source, suites
 from rift_dev.commands import REPOSITORY, CargoCommand, CommandFailed
 from rift_dev.suites import JOB_GROUPS, TestGroup, TestJob
 
@@ -85,6 +88,36 @@ def shared_package_tests(package: str) -> list[tuple[str, str]]:
                 tests += [f"{comparison}::{part}" for part in parts.split()]
         names += [(kind, f"{module}::{test}") for test in tests]
     return names
+
+
+def declared_tests(path: Path) -> set[str]:
+    """Exact Rust test names, including inline modules and platform-specific tests."""
+    parser = Parser(Language(tree_sitter_rust.language()))
+
+    def names(scope: Node, prefix: str) -> set[str]:
+        tests = set()
+        marked = False
+        for item in scope.named_children:
+            if item.type in rust_source.COMMENT_TYPES:
+                continue
+            if item.type == "attribute_item":
+                marked |= bool(
+                    re.fullmatch(rb"#\[(?:tokio::)?test\b.*\]", item.text or b"")
+                )
+                continue
+            name = item.child_by_field_name("name")
+            if name and name.text:
+                full = prefix + name.text.decode()
+                if marked and item.type == "function_item":
+                    tests.add(full)
+                if item.type == "mod_item" and (
+                    body := item.child_by_field_name("body")
+                ):
+                    tests.update(names(body, full + "::"))
+            marked = False
+        return tests
+
+    return names(parser.parse(path.read_bytes()).root_node, "")
 
 
 def runs(group: TestGroup, package: str, test: str, kind: str = "lib") -> bool:
@@ -277,6 +310,43 @@ class TestGroupTests(unittest.TestCase):
                     self.assertIn(group, suites.SHARED_FILTERS)
                     if group not in suites.PART_PACKAGES:
                         self.assertEqual(held[group], set().union(*held.values()))
+
+    def test_workflows_select_declared_rust_tests(self) -> None:
+        crate = REPOSITORY / "crates/rift"
+        for path in WORKFLOW.parent.glob("*.y*ml"):
+            workflow = path.read_text(encoding="utf-8")
+            repository = None
+            for line in workflow.splitlines():
+                if selected := re.fullmatch(r" +(?:- )?repository: (\w+)", line):
+                    repository = selected[1]
+                if named := re.fullmatch(r" +(?:- )?test: (.+)", line):
+                    test = named[1].strip("'\"")
+                    with self.subTest(workflow=path.name, test=test):
+                        self.assertIsNotNone(repository)
+                        self.assertIn(
+                            test,
+                            declared_tests(crate / f"tests/corpus_{repository}.rs"),
+                        )
+            for test in re.findall(r"test\(=([:\w]+)\)", workflow):
+                module, name = test.split("::", 1)
+                with self.subTest(workflow=path.name, test=test):
+                    self.assertIn(name, declared_tests(crate / f"src/{module}.rs"))
+
+    def test_load_runs_the_timed_cases_on_both_builds(self) -> None:
+        workflow = LOAD_WORKFLOW.read_text(encoding="utf-8")
+        matrix = workflow.split("\n  corpus:\n", 1)[1].split("\n    runs-on:", 1)[0]
+        paired = matrix.split("\n        include:", 1)[0]
+        self.assertIn("mode: [release, coverage]", paired)
+        self.assertCountEqual(
+            re.findall(r"^ +test: (\w+)$", paired, re.MULTILINE),
+            [
+                "test_bun_stop",
+                "test_bun_workspace",
+                "test_nextjs_churn",
+                "test_nextjs_corpus",
+                "test_fastapi_corpus",
+            ],
+        )
 
     def test_the_workflows_run_every_job_on_every_platform(self) -> None:
         # `ci` holds a matrix per platform, `load-test` one for its two platforms.

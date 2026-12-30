@@ -99,10 +99,8 @@ installer-test:
 corpus-sync *args:
     {{ rift_dev }} corpus sync {{ args }}
 
-# The archive carries the three corpus suites and the rift-server unit binary
-# for retained material accounting.
 integration-archive:
-    {{ rift_dev }} test archive -p rift -p rift-server --all-features --locked --cargo-profile corpus --profile corpus --archive-file target/integration.tar.zst --lib --test corpus_bun --test corpus_fastapi --test corpus_nextjs -E 'binary(/^corpus_/) or package(=rift-server)'
+    {{ rift_dev }} test archive -p rift --all-features --locked --cargo-profile corpus --profile corpus --archive-file target/integration.tar.zst --test corpus_bun --test corpus_fastapi --test corpus_nextjs
 
 corpus-test *args:
     {{ rift_dev }} test corpus {{ args }}

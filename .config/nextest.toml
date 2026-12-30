@@ -45,6 +45,12 @@ junit.store-success-output = true
 filter = 'package(=rift-syntax) & test(/^wide_syntax_element_extraction::/)'
 threads-required = "num-test-threads"
 
+# The first answer of a stored worktree, and its saved facts, must arrive within one
+# second. Run the measurement alone so other tests do not compete with it for CPU time.
+[[profile.default.overrides]]
+filter = 'package(=rift-mcp) & test(=repository_http::tests::stored_worktrees_answer_their_first_request)'
+threads-required = "num-test-threads"
+
 # This case starts the builds of eighteen linked worktrees at once and bounds every read
 # by the server's `readiness_timeout`. The builds contend for the cores the other tests
 # of the crate use, so beside them the reads finish at the edge of that bound; the case
@@ -135,15 +141,6 @@ fail-fast = false
 success-output = "immediate"
 failure-output = "immediate-final"
 slow-timeout = { period = "60s", terminate-after = 1, grace-period = "30s" }
-
-# This ignored measurement builds the verified Bun index before measuring
-# shared accounting. It runs as a Bun corpus case with that suite's 540 s
-# deadline, leaving 248 s beyond the 292 s test time measured on #734.
-[[profile.corpus.overrides]]
-filter = 'test(=read::canonical::tests::captured_preparation_views_measure_shared_accounting_cost)'
-slow-timeout = { period = "540s", terminate-after = 1, grace-period = "30s" }
-success-output = "immediate"
-junit.store-success-output = true
 
 [[profile.corpus.overrides]]
 filter = 'binary(=corpus_fastapi) & test(=test_fastapi_corpus)'

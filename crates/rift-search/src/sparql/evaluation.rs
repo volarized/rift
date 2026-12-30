@@ -340,7 +340,9 @@ impl GraphDataset {
         if query.dataset().is_none() {
             prepared.dataset_mut().set_default_graph(graphs.to_vec());
         }
-        let results = prepared.execute(dataset).map_err(Failure::Evaluation)?;
+        let results = prepared
+            .execute(self.graphs(dataset))
+            .map_err(Failure::Evaluation)?;
         let answer = match results {
             QueryResults::Boolean(value) => GraphAnswer::Boolean(value),
             QueryResults::Solutions(solutions) => {
