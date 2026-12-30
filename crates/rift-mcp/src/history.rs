@@ -339,8 +339,8 @@ struct BuildPause {
 
 impl BuildPause {
     /// Whether the fill starts a pause now, for a rebuild or for a read.
-    fn due(&self) -> bool {
-        self.rebuild_due() || self.read_due()
+    fn due(&self, left: Duration) -> bool {
+        (!left.is_zero() && self.rebuild_due()) || self.read_due()
     }
 
     /// Whether the fill may pause at all: nothing waits for the history, and the server does
@@ -1061,7 +1061,7 @@ impl HistoryTask {
         plan: &FillPlan,
         cancellation: &CancellationToken,
     ) -> Option<StoreFiller> {
-        let mut pending = plan.pending().iter();
+        let mut pending = plan.pending();
         let mut carried: Option<AnalyzedCommit> = None;
         let pause = BuildPause {
             builds: self.builds.clone(),
@@ -1168,7 +1168,7 @@ impl HistoryTask {
         &self,
         filler: StoreFiller,
         carried: Option<AnalyzedCommit>,
-        pending: &mut std::slice::Iter<'_, PendingCommit>,
+        pending: &mut &[PendingCommit],
         pause: (&BuildPause, &mut Duration),
     ) -> Option<FilledBatch> {
         let NextBatch {
@@ -1181,7 +1181,7 @@ impl HistoryTask {
             // Commits that failed again as before leave a batch empty with others pending.
             let outcome = if ended {
                 BatchOutcome::Ended
-            } else if pending.as_slice().is_empty() {
+            } else if pending.is_empty() {
                 BatchOutcome::Drained
             } else {
                 BatchOutcome::Written
@@ -1246,7 +1246,7 @@ impl HistoryTask {
     async fn next_batch(
         &self,
         carried: Option<AnalyzedCommit>,
-        pending: &mut std::slice::Iter<'_, PendingCommit>,
+        pending: &mut &[PendingCommit],
         (pause, left): (&BuildPause, &mut Duration),
     ) -> NextBatch {
         let mut batch = NextBatch {
@@ -1260,17 +1260,20 @@ impl HistoryTask {
             .sum();
         let mut failures = 0;
         while failures < self.bounds.commits_max {
+            let Some((next, rest)) = pending.split_first() else {
+                break;
+            };
             let is_empty = batch.analyzed.is_empty() && batch.failed.is_empty();
-            if !is_empty && !pending.as_slice().is_empty() && pause.due() {
+            if !is_empty && pause.due(*left) {
                 *left = pause.give_way(*left).await;
                 break;
             }
-            let Some(next) = pending.next() else {
-                break;
-            };
-            let tried = self.analyze(next, (pause, *left)).await;
-            *left = self.bounds.build_pause;
-            match tried {
+            match self.analyze(next, (pause, *left)).await {
+                TriedCommit::Paused => {
+                    // This commit is still pending. Keep what remains of its pause.
+                    *left = pause.give_way(*left).await;
+                    continue;
+                }
                 TriedCommit::Analyzed(analyzed) => {
                     let parsed = analyzed.parsed_bytes();
                     if self.bounds.admits(batch.analyzed.len(), bytes, parsed) {
@@ -1289,6 +1292,8 @@ impl HistoryTask {
                     break;
                 }
             }
+            *pending = rest;
+            *left = self.bounds.build_pause;
             if batch.carried.is_some() {
                 break;
             }
@@ -1296,8 +1301,8 @@ impl HistoryTask {
         batch
     }
 
-    /// Analyzes one commit on a blocking thread, pausing before each file for rebuilds, `left`
-    /// at most in all, and for reads.
+    /// Analyzes one commit on the pool. Returns the worker and the analysis turn
+    /// before the caller waits for a rebuild or a read.
     async fn analyze(
         &self,
         pending: &PendingCommit,
@@ -1306,7 +1311,6 @@ impl HistoryTask {
         let analysis = Arc::clone(&self.analysis);
         let commit = pending.clone();
         let pause = pause.clone();
-        let runtime = tokio::runtime::Handle::current();
         let gate = self.gate.clone();
         let parent = rift_tracing::Span::current();
         let Some(pool) = self.builds.pool() else {
@@ -1322,34 +1326,18 @@ impl HistoryTask {
             if let Some(gate) = gate {
                 gate();
             }
-            let remaining = std::cell::Cell::new(left);
-            // The analysis asks before each file, and at each path it looks for in the tree,
-            // whether it stops: here it pauses first.
+            // A worker waiting for another branch of a capture can take this
+            // analysis. The capture cannot finish until we return to it.
+            let paused = std::cell::Cell::new(false);
             let stopped = || {
-                if pause.builds.memory.under_pressure() {
+                if paused.get()
+                    || pause.cancellation.is_cancelled()
+                    || pause.builds.memory.under_pressure()
+                {
                     return true;
                 }
-                if pause.due() {
-                    // The read we yield to can arrive after this pause starts. Keep
-                    // servicing pool work even when this is the only worker.
-                    let wait = pause.give_way(remaining.get());
-                    tokio::pin!(wait);
-                    loop {
-                        let ready = runtime.block_on(async {
-                            tokio::time::timeout(Duration::from_millis(5), &mut wait).await
-                        });
-                        if let Ok(left) = ready {
-                            remaining.set(left);
-                            break;
-                        }
-                        if pause.builds.memory.under_pressure() {
-                            return true;
-                        }
-                        // A stolen task may use Tokio's blocking APIs.
-                        rayon::yield_now();
-                    }
-                }
-                pause.cancellation.is_cancelled()
+                paused.set(pause.due(left));
+                paused.get()
             };
             let analyzed = rift_tracing::traced!(
                 parent: &parent,
@@ -1361,6 +1349,7 @@ impl HistoryTask {
             );
             match analyzed {
                 Ok(Some(analyzed)) => Ok(TriedCommit::Analyzed(Box::new(analyzed))),
+                Ok(None) if paused.get() => Ok(TriedCommit::Paused),
                 Ok(None) => {
                     analysis.clear_objects();
                     Ok(TriedCommit::Ended)
@@ -1418,6 +1407,8 @@ impl HistoryTask {
 
 /// What came of one commit's analysis.
 enum TriedCommit {
+    /// The worker gave way before the commit was complete.
+    Paused,
     /// The rows the commit writes.
     Analyzed(Box<AnalyzedCommit>),
     /// The analysis failed for a reason of this commit's own.
