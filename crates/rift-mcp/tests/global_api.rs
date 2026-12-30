@@ -1800,10 +1800,8 @@ fn empty_response(
 ) -> Response {
     if path.ends_with("/stats") {
         return json_response(
-            &serde_json::from_str::<Value>(include_str!(
-                "../../../test-support/global-empty-stats.json"
-            ))
-            .expect("empty stats"),
+            &serde_json::from_str::<Value>(include_str!("fixtures/global/empty-stats.json"))
+                .expect("empty stats"),
         );
     }
     let number = body["page"].as_u64().unwrap_or(number);
@@ -1822,9 +1820,8 @@ fn empty_response(
         return state.response(json!({"revision":revision,"symbols":symbols}));
     }
     if path.ends_with("/search") {
-        let mut page: Value =
-            serde_json::from_str(include_str!("../../../test-support/global-empty-page.json"))
-                .expect("empty page");
+        let mut page: Value = serde_json::from_str(include_str!("fixtures/global/empty-page.json"))
+            .expect("empty page");
         page["pagination"] = pagination;
         if let Some(pattern) = body.get("pattern") {
             page["pattern"] = pattern.clone();
