@@ -25,6 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from rift_dev.commands import REPOSITORY, CargoCommand, Command, CommandFailed
 from rift_dev.progress import start
+from rift_dev.telemetry_frame import Record, TelemetryFrame, decode_frame
 from rift_dev.trace import (
     EXPORT_REQUEST_REPORT_MAX,
     GZIP_WINDOW,
@@ -51,12 +52,7 @@ RUN_LOG_BYTES_MAX = 16 * 1024 * 1024
 # Original records for a full workspace run require more than 16 MiB.
 # This bounds disk retention independently of the diagnostic caches.
 RUN_TELEMETRY_BYTES_MAX = 256 * 1024 * 1024
-# Decoded record bytes written as one gzip member. The collector shares the test
-# runner's processors, and a member per record spent a third of its time on setup.
-TELEMETRY_MEMBER_BYTES_MAX = 256 * 1024
-# Records repeat their resource and field names. The fastest level writes half as many
-# bytes again, which takes some test groups close to `RUN_TELEMETRY_BYTES_MAX`.
-TELEMETRY_COMPRESSION_LEVEL = 6
+TELEMETRY_COMPRESSION_LEVEL = 8
 EVENT_BYTES_MAX = 16 * 1024 * 1024
 CASES_MAX = 32_768
 RUN_SECONDS_MAX = 3_600.0
@@ -199,32 +195,9 @@ class Outcome(BaseModel):
         return self.started and (self.running or self.result is None)
 
 
-class LogEvidence(BaseModel):
-    kind: Literal["log record"] = "log record"
-    record: LogEntry
-
-
-class SpanEvidence(BaseModel):
-    kind: Literal["span"] = "span"
-    record: SpanRecord
-
-
-class MetricEvidence(BaseModel):
-    kind: Literal["metric point"] = "metric point"
-    record: MetricPoint
-
-
 class RequestEvidence(BaseModel):
     kind: Literal["collector request"] = "collector request"
     record: ExportRequest
-
-
-EVIDENCE = TypeAdapter(
-    Annotated[
-        LogEvidence | SpanEvidence | MetricEvidence | RequestEvidence,
-        Field(discriminator="kind"),
-    ]
-)
 
 
 class CollectionSummary(BaseModel):
@@ -304,10 +277,9 @@ def retained_collector(directory: Path) -> Generator[Collector, None, None]:
 class ArtifactStore:
     """Spool original records while bounded stores serve live test snapshots.
 
-    Records wait in memory until they fill one gzip member, at most
-    `TELEMETRY_MEMBER_BYTES_MAX` bytes and the record that crosses it. `retained` and
-    `omitted` count a record once its member is written or refused, so a reader of
-    either count flushes first:
+    Records wait in memory until the frame is written as one gzip member.
+    `retained` and `omitted` count a record once its member is written or refused,
+    so a reader of either count flushes first:
 
     >>> import tempfile
     >>> entry = LogEntry(1, "INFO", "started", (), (), "", "")
@@ -320,10 +292,10 @@ class ArtifactStore:
     ...     flushed = artifact.retained
     ...     artifact.record(entry)
     ...     artifact.close()
-    ...     rows = [EVIDENCE.validate_json(line) for line in artifact.read(artifact.path)]
+    ...     rows = list(artifact.read(artifact.path))
     >>> (held, flushed, artifact.retained, artifact.omitted)
     ((3, 0), 3, 4, 0)
-    >>> [row.record.body for row in rows]
+    >>> [row.body for row in rows]
     ['started', 'started', 'started', 'started']
     """
 
@@ -341,14 +313,13 @@ class ArtifactStore:
         self.write_error: str | None = None
         self.written = 0
         self.received_bytes = 0
-        self.member: list[bytes] = []
-        self.member_bytes = 0
+        self.frame = TelemetryFrame()
         # Time and body of every log record of a stopped case, by its full name.
         # `CaseTelemetry` keeps the newest ones alone. The records of the operations in
         # flight are not here: a timer writes them, also while the case hangs.
         self.stopped: dict[str, list[tuple[int, str]]] = {}
         self.lock = threading.Lock()
-        self.output = self.path.open("ab")
+        self.output = self.path.open("wb")
 
     def flush(self) -> None:
         """Write the records still waiting for their member to fill."""
@@ -363,63 +334,24 @@ class ArtifactStore:
         except OSError as error:
             self.write_error = str(error)[:LINE_CHARS_MAX]
 
-    def write(
-        self, evidence: LogEvidence | SpanEvidence | MetricEvidence | RequestEvidence
-    ) -> None:
-        excluded = None
-        if (
-            isinstance(evidence, MetricEvidence)
-            and evidence.record.count is None
-            and not evidence.record.bounds
-            and not evidence.record.bucket_counts
-        ):
-            excluded = {"record": {"count", "bounds", "bucket_counts"}}
-        elif isinstance(evidence, LogEvidence):
-            excluded = {
-                "record": {
-                    name
-                    for name in ("trace_id", "span_id")
-                    if getattr(evidence.record, name) == ""
-                }
-            }
-        elif isinstance(evidence, SpanEvidence):
-            excluded = {
-                "record": {
-                    name
-                    for name, default in (
-                        ("instance", ""),
-                        ("resource", ()),
-                        ("parent_span_id", ""),
-                        ("status_code", 0),
-                        ("status_message", ""),
-                        ("kind", 0),
-                    )
-                    if getattr(evidence.record, name) == default
-                }
-            }
-        data = EVIDENCE.dump_json(evidence, exclude=excluded) + b"\n"
+    def write(self, record: Record) -> None:
         with self.lock:
             self.received += 1
-            if len(data) > RUN_TELEMETRY_BYTES_MAX:
-                self.omitted += 1
-                return
-            self.member.append(data)
-            self.member_bytes += len(data)
-            if self.member_bytes >= TELEMETRY_MEMBER_BYTES_MAX:
+            self.frame.add(record)
+            if self.frame.full():
                 self.write_member()
 
     def write_member(self) -> None:
-        """Write the waiting records as one gzip member. The caller holds the lock."""
-        records = len(self.member)
+        """Write the waiting frame as one gzip member. The caller holds the lock."""
+        records = len(self.frame.order)
         if not records:
             return
-        data = b"".join(self.member)
-        self.member.clear()
-        self.member_bytes = 0
-        if self.path.suffix == ".gz":
-            data = zlib.compress(
-                data, level=TELEMETRY_COMPRESSION_LEVEL, wbits=GZIP_WINDOW
-            )
+        data = self.frame.encode()
+        self.frame = TelemetryFrame()
+        if len(data) > RUN_TELEMETRY_BYTES_MAX:
+            self.omitted += records
+            return
+        data = zlib.compress(data, level=TELEMETRY_COMPRESSION_LEVEL, wbits=GZIP_WINDOW)
         self.received_bytes += len(data)
         if self.written + len(data) > RUN_TELEMETRY_BYTES_MAX:
             self.omitted += records
@@ -461,13 +393,8 @@ class ArtifactStore:
             return outcome.result is None or outcome.failed
 
     def record(self, record: LogEntry | SpanRecord | MetricPoint) -> None:
-        """Serialize one original telemetry record through its Pydantic model."""
-        if isinstance(record, LogEntry):
-            self.write(LogEvidence(record=record))
-        elif isinstance(record, SpanRecord):
-            self.write(SpanEvidence(record=record))
-        else:
-            self.write(MetricEvidence(record=record))
+        """Retain one original telemetry record."""
+        self.write(record)
 
     def record_only(self, record: LogEntry | SpanRecord | MetricPoint) -> bool:
         """Persist suite records without retaining another per-case copy."""
@@ -478,7 +405,7 @@ class ArtifactStore:
         self, request: ExportRequest, *, allow_unread_disconnect: bool = False
     ) -> None:
         """Retain every finished request before its diagnostic cache expires."""
-        self.write(RequestEvidence(record=request))
+        self.write(request)
         if (
             allow_unread_disconnect
             and request.intended_status == 400
@@ -491,17 +418,18 @@ class ArtifactStore:
                 self.request_errors += 1
 
     @staticmethod
-    def read(path: Path) -> Iterator[bytes]:
-        """Read original JSONL records with a bounded decoded row."""
-        with (
-            gzip.open(path, "rb") if path.suffix == ".gz" else path.open("rb") as source
-        ):
+    def read(path: Path) -> Iterator[Record]:
+        """Read the original records from bounded telemetry frames."""
+        with gzip.open(path, "rb") as source:
             while line := source.readline(RUN_TELEMETRY_BYTES_MAX + 1):
                 if len(line) > RUN_TELEMETRY_BYTES_MAX:
                     raise ValueError(
-                        f"telemetry record exceeded {RUN_TELEMETRY_BYTES_MAX} bytes"
+                        f"telemetry frame exceeded {RUN_TELEMETRY_BYTES_MAX} bytes"
                     )
-                yield line
+                try:
+                    yield from decode_frame(line)
+                except (IndexError, KeyError, TypeError, ValueError) as error:
+                    raise ValueError(f"invalid telemetry frame: {error}") from error
 
     def telemetry(self, outcomes: Sequence[Outcome]) -> dict[str, CaseTelemetry]:
         selected = {(o.case.binary, o.case.test): o.case.full_name for o in outcomes}
@@ -516,31 +444,28 @@ class ArtifactStore:
             for o in outcomes
             if o.result and o.result.reason == STOPPED_REASON
         }
-        for line in self.read(self.path):
-            row = EVIDENCE.validate_json(line)
-            if isinstance(row, RequestEvidence):
+        for row in self.read(self.path):
+            if isinstance(row, ExportRequest):
                 continue
-            attempt = dict(row.record.resource).get("test.case.name", "")
+            attempt = dict(row.resource).get("test.case.name", "")
             full_name = attempts.get(attempt)
             if full_name is None:
                 continue
             telemetry = held[full_name]
-            if isinstance(row, LogEvidence):
-                if full_name in self.stopped and row.record.body != IN_FLIGHT_MESSAGE:
-                    self.stopped[full_name].append(
-                        (row.record.time_unix_nano, row.record.body)
-                    )
+            if isinstance(row, LogEntry):
+                if full_name in self.stopped and row.body != IN_FLIGHT_MESSAGE:
+                    self.stopped[full_name].append((row.time_unix_nano, row.body))
                 if len(telemetry.logs) == telemetry.logs.maxlen:
                     telemetry.dropped.logs += 1
-                telemetry.logs.append(row.record)
-            elif isinstance(row, SpanEvidence):
+                telemetry.logs.append(row)
+            elif isinstance(row, SpanRecord):
                 if len(telemetry.spans) == telemetry.spans.maxlen:
                     telemetry.dropped.spans += 1
-                telemetry.spans.append(row.record)
+                telemetry.spans.append(row)
             else:
                 if len(telemetry.points) == telemetry.points.maxlen:
                     telemetry.dropped.points += 1
-                telemetry.points.append(row.record)
+                telemetry.points.append(row)
         return held
 
 
@@ -1072,7 +997,7 @@ class EventReader:
     ... )
     >>> outcomes = {case.full_name: Outcome(case=case)}
     >>> with tempfile.TemporaryDirectory() as directory:
-    ...     artifact = ArtifactStore(Path(directory) / "telemetry.jsonl", outcomes)
+    ...     artifact = ArtifactStore(Path(directory) / "telemetry.jsonl.gz", outcomes)
     ...     reader = EventReader(outcomes, CaseStore(observe=artifact.observe), artifact)
     ...     for index, result in enumerate(["ok", "failed", "ok"]):
     ...         name = f"rift::server_cli@stress-{index}$stops"
@@ -1277,19 +1202,20 @@ def success_line(count: int, elapsed: float, attempts: int | None = None) -> str
 
 
 def collection_report(
-    directory: Path, errors: Sequence[str], served: Collector, artifact: ArtifactStore
+    directory: Path, errors: list[str], served: Collector, artifact: ArtifactStore
 ) -> None:
     """Keep request timing and omission totals separate from assertion failures."""
     from collections import deque
 
-    requests: deque[RequestEvidence] = deque(maxlen=EXPORT_REQUEST_REPORT_MAX)
-    for line in ArtifactStore.read(artifact.path):
-        try:
-            evidence = EVIDENCE.validate_json(line)
-        except ValidationError:
-            continue
-        if isinstance(evidence, RequestEvidence):
-            requests.append(evidence)
+    requests: deque[ExportRequest] = deque(maxlen=EXPORT_REQUEST_REPORT_MAX)
+    try:
+        for record in ArtifactStore.read(artifact.path):
+            if isinstance(record, ExportRequest):
+                requests.append(record)
+    except (OSError, EOFError, ValueError) as error:
+        message = f"artifact read error: {str(error)[:LINE_CHARS_MAX]}"
+        if message not in errors:
+            errors.append(message)
     lines = [
         "==== collection errors ====",
         *errors,
@@ -1297,7 +1223,7 @@ def collection_report(
         f"diagnostic cache evictions: {served.dropped().counts()}",
         f"requests received={served.requests.received}; newest retained timing rows below, at most {EXPORT_REQUEST_REPORT_MAX}",
         "an accepted body is answered 200 at answered_unix_nano, then decoded and stored; finished_unix_nano, intended_status, and outcome record that decode and store",
-        *[request.model_dump_json() for request in requests],
+        *[RequestEvidence(record=request).model_dump_json() for request in requests],
         f"original records: {artifact.path}",
     ]
     (directory / "collection-error.txt").write_text(
@@ -1475,7 +1401,7 @@ def run(command: Command, arguments: Sequence[str] | None = None) -> None:
     console_omitted = 0
     try:
         telemetry = artifact.telemetry(failed) if failed else {}
-    except (OSError, ValidationError) as error:
+    except (OSError, EOFError, ValueError) as error:
         errors.append(f"artifact read error: {str(error)[:LINE_CHARS_MAX]}")
         telemetry = {outcome.case.full_name: CaseTelemetry() for outcome in failed}
     if errors:
