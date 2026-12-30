@@ -128,6 +128,7 @@ impl SelectedEdges {
                 next_cursor: None,
                 closest: Vec::new(),
                 library: None,
+                unreadable: None,
             });
         }
         Ok(Self {

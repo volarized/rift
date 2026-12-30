@@ -2512,7 +2512,7 @@ impl RiftMcp {
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Submit))
     }
 
-    #[doc = "Lists the symbols that differ between two states of the repository.\n\n`from` and `to` are contexts, written as in the other tools. Each names its worktree as in the other tools; with one checkout, each defaults to its live files."]
+    #[doc = "Lists the symbols and the Git submodules that differ between two states of the repository.\n\n`from` and `to` are contexts, written as in the other tools. Each names its worktree as in the other tools; with one checkout, each defaults to its live files."]
     #[tool(title = "Compare two states", annotations(read_only_hint = true))]
     async fn change(
         &self,

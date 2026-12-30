@@ -279,6 +279,7 @@ impl SymbolCandidateCatalog {
             candidates: page,
             pagination,
             library: None,
+            unreadable: None,
             closest: Vec::new(),
         })
     }

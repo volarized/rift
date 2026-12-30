@@ -514,6 +514,8 @@ impl StoredTimelines {
                     ChangeKind::Removed => HistoryEdge::RemovedIn {
                         commit: stored_commit(&commit, &path)?,
                     },
+                    // Only a live file has this kind, and a commit holds none.
+                    ChangeKind::Unreadable => continue,
                     ChangeKind::Modified => match from.as_ref() {
                         Some(previous) => HistoryEdge::RenamedFrom {
                             commit: stored_commit(&commit, &path)?,

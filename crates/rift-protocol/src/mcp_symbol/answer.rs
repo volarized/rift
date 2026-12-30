@@ -7,6 +7,7 @@ use crate::identity::{SourceAddress, SourceTarget, SymbolAddress};
 use crate::read::ExactKind;
 use crate::symbol_read::{
     SYMBOL_CLOSEST_MAX, SymbolCandidatesParams, SymbolCandidatesResult, SymbolLibrary,
+    UnreadablePlace,
 };
 
 use super::{SymbolCandidateReads, SymbolInclude, SymbolsParams};
@@ -45,6 +46,10 @@ pub struct SymbolEntry {
     /// here and so cannot check whether the symbol exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library: Option<SymbolLibrary>,
+    /// The file or folder the address points into, when Rift has no permission to open it and
+    /// so cannot check whether the symbol exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreadable: Option<UnreadablePlace>,
     /// The served symbols closest to an address that does not exist, nearest first.
     /// Present only for such an address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -194,6 +199,7 @@ impl SymbolEntry {
             candidates,
             pagination,
             library,
+            unreadable,
             closest,
         } = read;
         let missing = pagination.total == 0;
@@ -214,8 +220,9 @@ impl SymbolEntry {
             symbol: fqdn,
             name,
             sources,
-            closest: (missing && library.is_none()).then_some(closest),
+            closest: (missing && library.is_none() && unreadable.is_none()).then_some(closest),
             library,
+            unreadable,
             page: (!missing).then_some(pagination.page),
             pages: (!missing).then_some(pagination.pages),
         }
@@ -225,7 +232,9 @@ impl SymbolEntry {
         let missing = self.page.is_none();
         self.page.is_some() == self.pages.is_some()
             && (!missing || self.sources.is_empty())
-            && (self.closest.is_none() || (missing && self.library.is_none()))
+            && (self.unreadable.is_none() || (missing && self.library.is_none()))
+            && (self.closest.is_none()
+                || (missing && self.library.is_none() && self.unreadable.is_none()))
             && self
                 .closest
                 .as_ref()

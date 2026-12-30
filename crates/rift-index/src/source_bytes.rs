@@ -71,7 +71,68 @@ impl ObjectBytes {
     }
 }
 
+/// A folder that this process may not look into.
+#[derive(Debug)]
+pub(crate) struct ClosedFolder {
+    /// Its path in the project, as the caller wrote it.
+    pub(crate) path: String,
+    /// Whether the disk finds it by that path although it is stored under another one, as a disk
+    /// that ignores letter case does.
+    has_other_name: bool,
+    reason: std::io::Error,
+}
+
+/// The first folder on the way to `path` below `root`, or the one at `path`, that lets this
+/// process look at nothing in it.
+pub(crate) fn closed_folder(root: &Path, path: &str) -> Option<ClosedFolder> {
+    let ends = path.match_indices('/').map(|(end, _)| end);
+    for end in ends.chain([path.len()]) {
+        let folder = root.join(&path[..end]);
+        if !std::fs::symlink_metadata(&folder).is_ok_and(|metadata| metadata.is_dir()) {
+            return None;
+        }
+        if let Err(reason) = std::fs::symlink_metadata(folder.join("."))
+            && reason.kind() == std::io::ErrorKind::PermissionDenied
+        {
+            let path = path[..end].to_owned();
+            return Some(ClosedFolder {
+                has_other_name: has_other_name(root, &path),
+                path,
+                reason,
+            });
+        }
+    }
+    None
+}
+
+/// Whether the entry that the disk finds at `path` below `root` is stored under another path.
+/// Another Unicode form of the same name is no other name.
+fn has_other_name(root: &Path, path: &str) -> bool {
+    let Ok(canonical) = std::fs::canonicalize(root.join(path)) else {
+        return false;
+    };
+    let stored = canonical.strip_prefix(root).ok().and_then(Path::to_str);
+    let composed = stored.and_then(rift_core::composed);
+    composed.as_deref().or(stored).map(Path::new) != Some(Path::new(path))
+}
+
 impl WorkspaceSourcePolicy {
+    /// Refuses the source last selected by [`Self::select_source`] when this process may not look
+    /// into a folder on the way to it. Whether the source exists is then not known, unless the
+    /// folder is stored under another name: then nothing exists at the path of the source.
+    ///
+    /// # Errors
+    /// Returns `read_permission_denied`, which names that folder, or `read_not_found`.
+    pub fn check_folders(&self) -> Result<(), RiftError> {
+        match &self.closed_folder {
+            Some(folder) if folder.has_other_name => {
+                Err(errors::server::read_not_found().path(&folder.path).error())
+            }
+            Some(folder) => Err(not_opened("folder", &folder.path, &folder.reason)),
+            None => Ok(()),
+        }
+    }
+
     /// Reads original saved bytes from a visible regular file without following symlinks, with
     /// the stat record validated before and after the read.
     ///
@@ -105,7 +166,7 @@ impl WorkspaceSourcePolicy {
         // A filesystem alias must not bypass an exclusion written for the recorded name.
         validate_source_name(self, &absolute, path)?;
         let metadata =
-            std::fs::symlink_metadata(&absolute).map_err(|error| storage(path, error))?;
+            std::fs::symlink_metadata(&absolute).map_err(|error| unopened(path, error))?;
         if !metadata.is_file() {
             return Err(unavailable(path));
         }
@@ -248,7 +309,7 @@ fn validate_source_name_with(
     path: &str,
     mut list: impl FnMut(&Path) -> std::io::Result<std::fs::ReadDir>,
 ) -> Result<std::path::PathBuf, RiftError> {
-    let canonical = std::fs::canonicalize(absolute).map_err(|error| storage(path, error))?;
+    let canonical = std::fs::canonicalize(absolute).map_err(|error| unopened(path, error))?;
     let relative = absolute.strip_prefix(root).map_err(|_| unavailable(path))?;
     let canonical = canonical
         .strip_prefix(root)
@@ -270,7 +331,7 @@ fn validate_source_name_with(
             let composed = rift_core::composed(text);
             let wanted = composed.as_deref().unwrap_or(text);
             let mut selected = None;
-            for entry in list(&stored).map_err(|error| storage(path, error))? {
+            for entry in list(&stored).map_err(|error| unopened(path, error))? {
                 let entry = entry.map_err(|error| storage(path, error))?;
                 let listed = entry.file_name();
                 let Some(listed_text) = listed.to_str() else {
@@ -391,7 +452,7 @@ fn open_below(policy: &WorkspaceSourcePolicy, path: &str) -> Result<OpenedSource
         };
         let file = File::from(
             openat(&directory, component, flags, Mode::empty())
-                .map_err(|error| storage(path, error))?,
+                .map_err(|error| unopened(path, error.into()))?,
         );
         if components.peek().is_none() {
             return Ok(OpenedSource {
@@ -423,7 +484,7 @@ fn open_below(policy: &WorkspaceSourcePolicy, path: &str) -> Result<OpenedSource
             .share_mode(SHARE_READ_WRITE)
             .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
             .open(&absolute)
-            .map_err(|error| storage(path, error))?;
+            .map_err(|error| unopened(path, error))?;
         let metadata = file.metadata().map_err(|error| storage(path, error))?;
         if metadata.file_attributes() & REPARSE_POINT != 0 {
             return Err(unavailable(path));
@@ -457,6 +518,22 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 fn unavailable(path: &str) -> RiftError {
     errors::server::read_source_unavailable().path(path).error()
+}
+
+/// Why the file at `path` was not opened: its permissions, or another failure of the system.
+fn unopened(path: &str, error: std::io::Error) -> RiftError {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        return not_opened("file", path, &error);
+    }
+    storage(path, error)
+}
+
+fn not_opened(entry: &str, path: &str, reason: &std::io::Error) -> RiftError {
+    errors::server::read_permission_denied()
+        .entry(entry)
+        .path(path)
+        .reason(reason)
+        .error()
 }
 
 fn storage(path: &str, error: impl std::fmt::Display) -> RiftError {

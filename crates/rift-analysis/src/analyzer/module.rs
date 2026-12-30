@@ -1067,6 +1067,14 @@ mod tests {
 #[cfg(test)]
 mod runtime_tests;
 
+/// The module of the Python file at `path` by its place alone, where `projects` are the folders
+/// with a `pyproject.toml`, the root one spelled empty. A manifest that selects modules can
+/// decide otherwise: [`BuildPathRequest::read`] tells one.
+#[must_use]
+pub fn python_module_by_place(projects: &BTreeSet<&str>, path: &str) -> Option<Vec<String>> {
+    python::local_module(projects, path)
+}
+
 /// The files above one source path that module placement reads for it.
 #[must_use]
 pub fn module_context_paths(path: &str) -> Vec<String> {

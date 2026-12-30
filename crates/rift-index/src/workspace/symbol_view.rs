@@ -1,3 +1,7 @@
+use std::ops::Bound;
+
+use rift_protocol::identity::SymbolPath;
+
 use super::overlay::Ascending;
 use super::{
     Arc, BTreeMap, BTreeSet, DocumentationCollection, DocumentationContentIdentity,
@@ -346,6 +350,24 @@ impl WorkspaceSymbolView {
         self.declarations
             .held_objects()
             .map(|(identity, _)| identity)
+    }
+
+    /// Whether an established object has the whole module of `address`, which a folder above
+    /// or below it does not. Only the objects of that module are looked at.
+    ///
+    /// # Errors
+    /// Refuses a module that has no address of its own.
+    pub fn declares_module(&self, address: &SymbolAddress) -> Result<bool, RiftError> {
+        let module = SymbolPath::from_module(address.path().module().to_vec());
+        let module = address.with_path(&module)?;
+        // The members of a module follow it, and `#`, which begins them, comes before the `/`
+        // of the modules below it.
+        Ok(self
+            .declarations
+            .held_objects_from(Bound::Included(&module))
+            .map_while(|(identity, _)| identity.as_str().strip_prefix(module.as_str()))
+            .take_while(|rest| rest.bytes().next() <= Some(b'#'))
+            .any(|rest| rest.is_empty() || rest.starts_with('#')))
     }
 
     /// Every established object in address order, without cloning its captured

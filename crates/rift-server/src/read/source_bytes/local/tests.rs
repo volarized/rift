@@ -252,6 +252,179 @@ fn a_linked_folder_outside_the_root_serves_no_file() -> TestResult {
     Ok(())
 }
 
+/// What this process may not open is refused with its path in the project, also where the file
+/// that is asked for does not exist. A hidden file is refused as if it were open or missing, and
+/// what Git stores is read.
+#[cfg(unix)]
+#[test]
+fn a_closed_file_or_folder_is_refused_by_its_path_in_the_project() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    let root = &directory.path().canonicalize()?;
+    init(root);
+    fs::write(root.join(".gitignore"), "hidden/\nkey\n")?;
+    for folder in ["pkg/deep", "hidden"] {
+        fs::create_dir_all(root.join(folder))?;
+    }
+    for path in ["alone", "key", "pkg/file", "pkg/deep/file", "hidden/file"] {
+        fs::write(root.join(path), path)?;
+    }
+    commit_all(root, "files");
+    let policy = |path: Option<&str>| {
+        let (limits, source) = (WorkspaceIndexLimits::default(), SourceVisibility::default());
+        let text = TextFileInclusion::default();
+        match path {
+            Some(path) => WorkspaceSourcePolicy::for_source(root, limits, &source, &text, path),
+            None => WorkspaceSourcePolicy::for_sources(root, limits, &source, &text),
+        }
+    };
+    let cache = WorkspaceContentCache::default();
+    let set = |folders: u32, files: u32| -> std::io::Result<()> {
+        for folder in ["pkg", "hidden"] {
+            fs::set_permissions(root.join(folder), fs::Permissions::from_mode(folders))?;
+        }
+        for file in ["alone", "key"] {
+            fs::set_permissions(root.join(file), fs::Permissions::from_mode(files))?;
+        }
+        Ok(())
+    };
+    let refusals = |paths: &[&str]| -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let mut files = super::SourceFiles::new(policy(None)?);
+        let mut refusals = Vec::new();
+        for path in paths {
+            let address = address(&[], path);
+            let alone = policy(Some(path))
+                .and_then(|policy| super::resolved_file(&address, &policy, &cache));
+            let alone = alone.err().ok_or("a refusal")?.to_string();
+            let among = files.read(&address, &cache).err().ok_or("a refusal")?;
+            assert_eq!(among.to_string(), alone);
+            refusals.push(alone);
+        }
+        Ok(refusals)
+    };
+    let hidden = ["hidden", "hidden/file", "hidden/none", "key"];
+    let open = refusals(&hidden)?;
+    for mode in [0o000, 0o444] {
+        set(mode, 0o000)?;
+        let shown = refusals(&["pkg/file", "pkg/deep/file", "pkg/none", "pkg", "alone"]);
+        let unshown = refusals(&hidden);
+        let stored = policy(Some("pkg/deep/file")).and_then(|policy| {
+            let committed = address(&[("revision", "HEAD")], "pkg/deep/file");
+            super::resolved_file(&committed, &policy, &cache)
+        });
+        set(0o755, 0o644)?;
+        let refused = |entry: &str| {
+            format!(
+                "{entry} cannot be opened: Permission denied (os error 13); give the user that \
+                 runs Rift permission to open it, then retry"
+            )
+        };
+        let (folder, file) = (refused("folder pkg"), refused("file alone"));
+        let expected = [&folder, &folder, &folder, &folder, &file];
+        assert!(shown?.iter().eq(expected), "{mode:o}");
+        assert_eq!(unshown?, open, "{mode:o}");
+        assert_eq!(&**stored?.bytes, b"pkg/deep/file", "{mode:o}");
+    }
+    Ok(())
+}
+
+/// A folder that the rules hide is refused as a missing one is, saved, staged and committed. One
+/// that they show is told apart.
+#[test]
+fn a_folder_that_the_rules_hide_is_refused_as_a_missing_one() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = &directory.path().canonicalize()?;
+    init(root);
+    fs::write(root.join(".gitignore"), "build/\n")?;
+    for folder in ["build", "shown"] {
+        fs::create_dir(root.join(folder))?;
+        fs::write(root.join(folder).join("file"), folder)?;
+    }
+    git(root, &["add", "--force", "build/file"]);
+    commit_all(root, "files");
+    let cache = WorkspaceContentCache::default();
+    let refusal = |selectors: &[(&str, &str)], path: &str| {
+        let (limits, source) = (WorkspaceIndexLimits::default(), SourceVisibility::default());
+        let text = TextFileInclusion::default();
+        let policy = WorkspaceSourcePolicy::for_source(root, limits, &source, &text, path)?;
+        let read = super::local_source_bytes(&address(selectors, path), &policy, &cache);
+        let refusal = read.err().ok_or("a refusal")?.to_string();
+        Ok::<_, Box<dyn std::error::Error>>(refusal.replace(path, "missing"))
+    };
+    let states: [&[(&str, &str)]; 3] = [&[], &[("cached", "true")], &[("revision", "HEAD")]];
+    for state in states {
+        let missing = refusal(state, "missing")?;
+        assert_eq!(refusal(state, "build")?, missing, "{state:?}");
+        assert_ne!(refusal(state, "shown")?, missing, "{state:?}");
+    }
+    Ok(())
+}
+
+/// A disk that ignores letter case finds a closed folder under other names than its own. Nothing
+/// is stored under those, so the refusal is that of a missing file and tells of no such folder.
+#[cfg(unix)]
+#[test]
+fn a_closed_folder_is_named_only_by_its_own_name() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    let root = &directory.path().canonicalize()?;
+    for folder in ["build", "cafe\u{301}"] {
+        fs::create_dir(root.join(folder))?;
+        fs::write(root.join(folder).join("file"), folder)?;
+    }
+    if !root.join("Build").exists() || !root.join("caf\u{e9}").exists() {
+        return Ok(());
+    }
+    let cache = WorkspaceContentCache::default();
+    let refusal = |path: &str| {
+        let source = SourceVisibility::new(Vec::new(), vec!["build/**".to_owned()], true);
+        let (limits, text) = (
+            WorkspaceIndexLimits::default(),
+            TextFileInclusion::default(),
+        );
+        let policy = WorkspaceSourcePolicy::for_source(root, limits, &source, &text, path)?;
+        let read = super::local_source_bytes(&address(&[], path), &policy, &cache);
+        Ok::<_, Box<dyn std::error::Error>>(read.err().ok_or("a refusal")?)
+    };
+    let set = |mode: u32| {
+        ["build", "cafe\u{301}"].iter().try_for_each(|folder| {
+            fs::set_permissions(root.join(folder), fs::Permissions::from_mode(mode))
+        })
+    };
+    let paths = [
+        "missing",
+        "Build",
+        "Build/file",
+        "Build/none",
+        "caf\u{e9}/file",
+    ];
+    for mode in [0o000, 0o444] {
+        set(mode)?;
+        let refusals = paths.map(refusal);
+        set(0o755)?;
+        let [missing, folder, file, none, composed] = refusals;
+        let missing = missing?.to_string();
+        for (path, refused) in [
+            ("Build", folder),
+            ("Build/file", file),
+            ("Build/none", none),
+        ] {
+            assert_eq!(
+                refused?.to_string().replace(path, "missing"),
+                missing,
+                "{mode:o}"
+            );
+        }
+        assert_eq!(
+            composed?.slug(),
+            rift_error::errors::server::read_permission_denied::SLUG
+        );
+    }
+    Ok(())
+}
+
 /// A read that meets fewer saves than it has pauses answers, of one address as of several.
 #[test]
 fn a_file_saved_during_its_read_answers() -> TestResult {

@@ -45,12 +45,12 @@ pub(super) fn selected_walk<T: Send>(
 }
 
 /// Projects selected entries after admission; refusal replay preserves that operation order.
-/// A folder this process has no permission to list is passed over.
+/// Adds the folders this process has no permission to list to `denied`.
 pub(super) fn projected_walk<Selected: Send, Value: Send>(
     root: &Path,
     builder: WalkBuilder,
-    files_max: usize,
-    held: usize,
+    (files_max, held): (usize, usize),
+    denied: &mut BTreeSet<PathBuf>,
     cancelled: &(dyn Fn() -> bool + Sync),
     select: impl Fn(&DirEntry) -> Result<Option<Selected>, RiftError> + Sync,
     project: impl Fn(&Path, Selected) -> Result<Value, RiftError> + Sync,
@@ -59,7 +59,7 @@ pub(super) fn projected_walk<Selected: Send, Value: Send>(
         root,
         builder,
         (files_max, held),
-        &mut BTreeSet::new(),
+        denied,
         cancelled,
         select,
         project,
@@ -411,8 +411,16 @@ mod tests {
             (2, errors::index::workspace_invalid_path::SLUG),
         ] {
             let builder = source_walk_builder(root, 4, None, None, None);
-            let error = projected_walk(root, builder, maximum, 0, &|| false, select, project)
-                .expect_err("ordered refusal");
+            let error = projected_walk(
+                root,
+                builder,
+                (maximum, 0),
+                &mut BTreeSet::new(),
+                &|| false,
+                select,
+                project,
+            )
+            .expect_err("ordered refusal");
             assert_eq!(error.slug(), expected);
         }
     }

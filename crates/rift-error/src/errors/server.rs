@@ -194,6 +194,16 @@ error_namespace! {
         },
     }
 
+    read_permission_denied {
+        message = "{entry} {path} cannot be opened: {reason}",
+        action = "give the user that runs Rift permission to open it, then retry",
+        fields = {
+            entry: required(string),
+            path: required(string),
+            reason: required(string),
+        },
+    }
+
     read_result_bound {
         message = "result exceeds its bound during {operation}",
         action = "lower `{argument}` and resend the request",

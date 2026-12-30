@@ -3,7 +3,9 @@
 #[cfg(feature = "collector")]
 mod analyzer;
 #[cfg(feature = "collector")]
-pub use analyzer::module::{BuildPathRequest, build_paths, module_context_paths};
+pub use analyzer::module::{
+    BuildPathRequest, build_paths, module_context_paths, python_module_by_place,
+};
 #[cfg(feature = "archive")]
 pub mod archive;
 mod chunk;

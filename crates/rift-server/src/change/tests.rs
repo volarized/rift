@@ -919,7 +919,7 @@ fn a_closed_file_is_named_and_none_of_its_declarations_is_removed() -> TestResul
                 answer
                     .changes
                     .iter()
-                    .all(|change| change.kind == ChangeKind::Added),
+                    .all(|change| change.kind != ChangeKind::Removed),
                 "{closed}: {answer:?}"
             );
             let records = drain.queued_records();
@@ -5345,6 +5345,7 @@ fn submodule_commit_rows_use_the_outer_inventory_and_page_every_row() -> TestRes
                 (child.before.as_deref(), child.after.as_deref()),
                 (Some(old), Some(new))
             ),
+            ChangeKind::Unreadable => return Err("a readable child commit".into()),
         }
     }
     assert_eq!(
@@ -5647,6 +5648,650 @@ fn a_submodule_without_its_folder_is_removed() -> TestResult {
         assert_eq!(last.kind, ChangeKind::Removed);
         assert_eq!(last.submodule.as_ref().ok_or("child row")?.path, "lib.rs");
         assert_eq!(!others.is_empty(), replacement.is_some(), "{others:?}");
+    }
+    Ok(())
+}
+
+/// The saved child's HEAD belongs to the request, even without another outer publication.
+#[test]
+fn saved_submodule_head_is_read_on_the_request() -> TestResult {
+    let (fixture, child) = child_at("vendored/lib")?;
+    let root = fixture.directory.path();
+    let current = published(root)?;
+    fs::write(child.join("inner.py"), "def innertwo(): return 1\n")?;
+    commit_all(&child, "rename child function");
+    let head = Repository::open(&child)?.resolve("HEAD")?.commit_id();
+    let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}}))?;
+    let answer = local_change(root, &selection, &current, fixture.limits)?;
+    assert_eq!(answer.pagination.total, 1);
+    assert_eq!(
+        answer.changes[0]
+            .submodule
+            .as_ref()
+            .ok_or("child row")?
+            .after
+            .as_deref(),
+        Some(head.as_str())
+    );
+    commit_all(root, "record new child head");
+    let answer = local_change(root, &selection, &current, fixture.limits)?;
+    assert_eq!(answer.pagination.total, 0);
+    Ok(())
+}
+
+/// An outer request reports the edited child, while declarations remain a child comparison.
+#[test]
+fn saved_submodule_edit_has_one_typed_row() -> TestResult {
+    let (fixture, child) = child_at("vendored/lib")?;
+    fs::write(child.join("inner.py"), "def innertwo(): return 1\n")?;
+    let root = fixture.directory.path();
+    let current = published(root)?;
+    let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}}))?;
+    let answer = local_change(root, &selection, &current, fixture.limits)?;
+    assert_eq!(answer.pagination.total, 1);
+    let row = &answer.changes[0];
+    let child = row.submodule.as_ref().ok_or("edited child row")?;
+    assert_eq!(child.path, "vendored/lib");
+    assert!(child.edited_files);
+    assert_eq!(child.before, child.after);
+    assert_eq!(row.kind, ChangeKind::Modified);
+    Ok(())
+}
+
+/// A child's ignored tracked edit establishes no visible change under either set of rules.
+#[test]
+fn saved_submodule_edits_obey_outer_and_child_ignore_rules() -> TestResult {
+    for child_rules in [false, true] {
+        let (fixture, child) = child_at("vendored/lib")?;
+        let root = fixture.directory.path();
+        let (rules, text) = if child_rules {
+            (child.join(".gitignore"), "inner.py\n")
+        } else {
+            (root.join(".gitignore"), "vendored/lib/inner.py\n")
+        };
+        fs::write(rules, text)?;
+        if child_rules {
+            commit_all(&child, "child rules");
+        }
+        commit_all(root, "outer rules");
+        fs::write(child.join("inner.py"), "def hiddenedit(): return 2\n")?;
+        let current = published(root)?;
+        let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}}))?;
+        let answer = local_change(root, &selection, &current, fixture.limits)?;
+        assert_eq!(answer.pagination.total, 0, "child rules: {child_rules}");
+    }
+    Ok(())
+}
+
+/// Linked checkouts can have recorded gitlinks and empty, uninitialized child folders.
+#[test]
+fn a_submodule_that_is_not_checked_out_holds_the_recorded_commit() -> TestResult {
+    let (fixture, _child) = child_at("vendored/lib")?;
+    let root = fixture.directory.path();
+    let linked = root.join("linked");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            "-q",
+            linked.to_str().ok_or("linked path")?,
+        ],
+    );
+    let current = published(&linked)?;
+    let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}}))?;
+    let answer = local_change(&linked, &selection, &current, fixture.limits)?;
+    assert_eq!(answer.pagination.total, 0);
+    let selection = serde_json::from_value(json!({"from": {"revision": "baseline"}}))?;
+    let answer = local_change(&linked, &selection, &current, fixture.limits)?;
+    let recorded = answer.changes[0].submodule.as_ref().ok_or("child row")?;
+    assert_eq!(answer.pagination.total, 1);
+    assert_eq!((&recorded.before, recorded.edited_files), (&None, false));
+    assert!(
+        recorded.after.is_some(),
+        "the commit that Git's index records"
+    );
+    Ok(())
+}
+
+/// The child owns line-ending conversion, even when the outer attributes differ.
+#[test]
+fn saved_submodule_uses_child_attributes_before_reporting_an_edit() -> TestResult {
+    let (fixture, child) = child_at("vendored/lib")?;
+    let root = fixture.directory.path();
+    fs::write(child.join(".gitattributes"), "*.py text eol=crlf\n")?;
+    commit_all(&child, "child attributes");
+    fs::write(root.join(".gitattributes"), "*.py -text\n")?;
+    commit_all(root, "record attributes");
+    fs::write(child.join("inner.py"), "def innerone(): return 1\r\n")?;
+    let current = published(root)?;
+    let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}}))?;
+    let answer = local_change(root, &selection, &current, fixture.limits)?;
+    assert_eq!(answer.pagination.total, 0);
+    Ok(())
+}
+
+/// The repository now standing at the child path supplies its own HEAD.
+#[test]
+fn saved_submodule_uses_a_replacement_repository_head() -> TestResult {
+    let (fixture, child) = child_at("vendored/lib")?;
+    let root = fixture.directory.path();
+    let current = published(root)?;
+    fs::rename(&child, root.join("retained"))?;
+    fs::create_dir(&child)?;
+    init(&child);
+    fs::write(child.join("new.py"), "def replacement(): pass\n")?;
+    commit_all(&child, "replacement");
+    let head = Repository::open(&child)?.resolve("HEAD")?.commit_id();
+    let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}}))?;
+    let answer = local_change(root, &selection, &current, fixture.limits)?;
+    assert_eq!(answer.pagination.total, 1);
+    assert_eq!(
+        answer.changes[0]
+            .submodule
+            .as_ref()
+            .ok_or("child row")?
+            .after
+            .as_deref(),
+        Some(head.as_str())
+    );
+    Ok(())
+}
+
+/// Preparing an outer commit keeps the ordinary-file inventory used by comparisons.
+#[test]
+fn submodule_presence_preserves_prepared_outer_commit_reuse() -> TestResult {
+    let (fixture, _child) = child_at("vendored/lib")?;
+    let root = fixture.directory.path();
+    fs::write(root.join("own.py"), "def ownchanged(): pass\n")?;
+    let current = published(root)?;
+    let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}}))?;
+    local_change(root, &selection, &current, fixture.limits)?;
+    current.prepare_commit(&|| false)?;
+    let comparison =
+        Comparison::open(root, &selection, (&current).into(), fixture.limits, &|| {
+            false
+        })?;
+    assert!(matches!(comparison.before.index, SideIndex::Held(_)));
+    Ok(())
+}
+
+/// Without arguments `change` compares the live files with themselves.
+#[test]
+fn an_edited_submodule_is_no_change_between_the_same_live_files() -> TestResult {
+    let (fixture, child) = child_at("vendored/lib")?;
+    let root = fixture.directory.path();
+    fs::write(child.join("inner.py"), "def innertwo(): return 1\n")?;
+    let current = published(root)?;
+    let selection = serde_json::from_value(json!({"from": {}, "to": {}}))?;
+    let answer = local_change(root, &selection, &current, fixture.limits)?;
+    assert_eq!(answer.pagination.total, 0, "{answer:?}");
+    Ok(())
+}
+
+/// A file that Git does not track counts from the publication that holds it.
+#[test]
+fn an_untracked_file_of_a_submodule_counts_once_it_is_published() -> TestResult {
+    let (fixture, child) = child_at("vendored/lib")?;
+    let root = fixture.directory.path();
+    let before = published(root)?;
+    fs::write(child.join("added.py"), "def added(): return 1\n")?;
+    let after = published(root)?;
+    let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}}))?;
+    for (current, expected) in [(&before, 0), (&after, 1)] {
+        let answer = local_change(root, &selection, current, fixture.limits)?;
+        assert_eq!(answer.pagination.total, expected, "{answer:?}");
+    }
+    Ok(())
+}
+
+/// The answer from `HEAD` to the live files of an outer project with the files `outer` and a
+/// submodule at `vendor/lib`, whose file is `edited`, once the folder `closed` got `mode`.
+#[cfg(unix)]
+fn compared_beside_closed_child(
+    outer: &[(&str, &str)],
+    edited: bool,
+    closed: &str,
+    mode: u32,
+) -> TestResult<ChangeResult> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let outer = Fixture::baseline(outer)?;
+    let root = outer.directory.path();
+    let child = add_child(root, &[("src/inner.py", OWN)], "vendor/lib")?;
+    commit_all(root, "record child");
+    if edited {
+        fs::write(child.join("src/inner.py"), "def own(): return 2\n")?;
+    }
+    let folder = root.join(closed);
+    fs::set_permissions(&folder, fs::Permissions::from_mode(mode))?;
+    let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}}))?;
+    let answer =
+        published(root).and_then(|current| local_change(root, &selection, &current, outer.limits));
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))?;
+    Ok(answer?)
+}
+
+/// What is checked out in a closed folder is not known, so the folder is named, also where it
+/// holds nothing but the submodule, or a file beside it.
+#[cfg(unix)]
+#[test]
+fn a_closed_folder_of_a_submodule_is_named_once_and_only_when_the_rules_show_it() -> TestResult {
+    let alone = [("own.py", OWN)];
+    let beside = [("vendor/own.py", OWN)];
+    let ignored = [(".gitignore", "vendor/\n")];
+    for mode in [0o000, 0o444] {
+        for closed in ["vendor/lib", "vendor"] {
+            for (outer, edited) in [(&alone, false), (&alone, true), (&beside, true)] {
+                let answer = compared_beside_closed_child(outer, edited, closed, mode)?;
+                assert_eq!(answer.changes.len(), 1, "{mode:o}: {answer:?}");
+                assert_eq!(unreadable_rows(&answer), [("folder", closed)], "{mode:o}");
+            }
+            let hidden = compared_beside_closed_child(&ignored, true, closed, mode)?;
+            assert!(hidden.changes.is_empty(), "{mode:o}: {hidden:?}");
+        }
+    }
+    Ok(())
+}
+
+/// A folder closed inside a submodule shows no edit there.
+#[cfg(unix)]
+#[test]
+fn a_closed_folder_inside_a_submodule_is_no_edit_of_it() -> TestResult {
+    for mode in [0o000, 0o444] {
+        let answer =
+            compared_beside_closed_child(&[("own.py", OWN)], false, "vendor/lib/src", mode)?;
+        assert!(answer.changes.is_empty(), "{mode:o}: {answer:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_broken_submodule_is_logged_once_and_only_when_the_rules_show_it() -> TestResult {
+    for (rules, expected) in [("", 1), ("vendored/lib/*\n", 0)] {
+        let (fixture, _child) = child_at("vendored/lib")?;
+        let root = fixture.directory.path();
+        fs::write(root.join(".gitignore"), rules)?;
+        commit_all(root, "rules");
+        let current = published(root)?;
+        fs::write(root.join(".git/modules/vendored/lib/HEAD"), "no commit\n")?;
+        let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}}))?;
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+        for _ in 0..2 {
+            let answer = local_change(root, &selection, &current, fixture.limits)?;
+            assert_eq!(answer.pagination.total, 0, "{answer:?}");
+        }
+        let records = drain.queued_records();
+        let named = records
+            .iter()
+            .filter(|record| record.fields().contains("vendored"));
+        assert_eq!(named.count(), expected, "{records:?}");
+    }
+    Ok(())
+}
+
+const OWN: &str = "def own(): return 1\n";
+
+/// The answer from `from` to the live files, once `prepare` changed the checkout and the file
+/// at `closed` was closed. The baseline commit holds `other.py`, with a settled time.
+#[cfg(unix)]
+fn compared_with_closed(
+    from: &Value,
+    closed: &str,
+    prepare: impl FnOnce(&Path) -> TestResult,
+) -> TestResult<ChangeResult> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = Fixture::baseline(&[("other.py", OWN)])?;
+    let root = fixture.directory.path();
+    prepare(root)?;
+    fs::set_permissions(root.join(closed), fs::Permissions::from_mode(0o000))?;
+    let current = published(root)?;
+    let selection = serde_json::from_value(json!({"from": from}))?;
+    Ok(local_change(root, &selection, &current, fixture.limits)?)
+}
+
+#[cfg(unix)]
+fn edit_other(root: &Path) -> TestResult {
+    let text = format!("{OWN}def more(): return 2\n");
+    Ok(fs::write(root.join("other.py"), text)?)
+}
+
+/// An edit that cannot be read must not look like no change.
+#[cfg(unix)]
+#[test]
+fn an_edited_file_that_cannot_be_read_has_a_row() -> TestResult {
+    let head = json!({"revision": "HEAD"});
+    let answer = compared_with_closed(&head, "other.py", edit_other)?;
+    assert_eq!(answer.pagination.total, 1);
+    let wire = serde_json::to_value(rift_protocol::change::ChangeToolResult::from(answer))?;
+    let row = json!({"kind": "unreadable", "unreadable_file": "other.py"});
+    assert_eq!(wire["changes"], json!([row]));
+    let answer = compared_with_closed(&json!({}), "other.py", edit_other)?;
+    assert_eq!(
+        answer.pagination.total, 0,
+        "the same live files: {answer:?}"
+    );
+    Ok(())
+}
+
+/// The log still names the file: its content is not read.
+#[cfg(unix)]
+#[test]
+fn an_unchanged_file_that_cannot_be_read_has_no_row() -> TestResult {
+    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+    let head = json!({"revision": "HEAD"});
+    let answer = compared_with_closed(&head, "other.py", |_| Ok(()))?;
+    assert_eq!(answer.pagination.total, 0, "{answer:?}");
+    let records = drain.queued_records();
+    assert!(
+        records
+            .iter()
+            .any(|record| record.operation() == "change.compare"
+                && record.fields().contains("other.py")),
+        "{records:?}"
+    );
+    Ok(())
+}
+
+/// Without a stat record that tells more than size and time, nothing shows the file unchanged.
+#[cfg(unix)]
+#[test]
+fn a_closed_file_without_a_usable_stat_record_has_a_row() -> TestResult {
+    let head = json!({"revision": "HEAD"});
+    let minimal = compared_with_closed(&head, "other.py", |root| {
+        git(root, &["config", "core.checkStat", "minimal"]);
+        Ok(())
+    })?;
+    let zeroed = compared_with_closed(&head, "other.py", |root| {
+        let blob = rift_history::fixture::hash_object(root, "other.py");
+        let entry = format!("100644,{blob},other.py");
+        git(root, &["update-index", "--cacheinfo", &entry]);
+        Ok(())
+    })?;
+    for answer in [minimal, zeroed] {
+        assert_eq!(answer.changes.len(), 1, "{answer:?}");
+        assert_eq!(answer.changes[0].kind, ChangeKind::Unreadable);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_file_that_cannot_be_read_is_added_and_an_ignored_one_is_not_named() -> TestResult {
+    let head = json!({"revision": "HEAD"});
+    let answer = compared_with_closed(&head, "fresh.py", |root| {
+        Ok(fs::write(root.join("fresh.py"), OWN)?)
+    })?;
+    assert_eq!(answer.pagination.total, 1, "{answer:?}");
+    assert_eq!(answer.changes[0].kind, ChangeKind::Added);
+    let named = answer.changes[0].unreadable_file.as_deref();
+    assert_eq!(named, Some("fresh.py"));
+    let answer = compared_with_closed(&head, "other.py", |root| {
+        edit_other(root)?;
+        Ok(fs::write(root.join(".gitignore"), "other.py\n")?)
+    })?;
+    assert_eq!(answer.pagination.total, 0, "{answer:?}");
+    Ok(())
+}
+
+/// Git's index records such a file, and not which content it has.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_file_that_git_holds_no_content_for_is_not_added() -> TestResult {
+    let staged = json!({"cached": true});
+    let conflicted = compared_with_closed(&staged, "other.py", |root| {
+        git(root, &["checkout", "-q", "-b", "side"]);
+        fs::write(root.join("other.py"), "def own(): return 20\n")?;
+        commit_all(root, "edit side");
+        git(root, &["checkout", "-q", "main"]);
+        fs::write(root.join("other.py"), "def own(): return 300\n")?;
+        commit_all(root, "edit main");
+        merge_conflict(root, "side");
+        Ok(())
+    })?;
+    let intended = compared_with_closed(&staged, "fresh.py", |root| {
+        fs::write(root.join("fresh.py"), OWN)?;
+        git(root, &["add", "--intent-to-add", "fresh.py"]);
+        Ok(())
+    })?;
+    for (answer, named) in [(conflicted, "other.py"), (intended, "fresh.py")] {
+        assert_eq!(answer.changes.len(), 1, "{answer:?}");
+        assert_eq!(answer.changes[0].kind, ChangeKind::Unreadable, "{named}");
+        assert_eq!(answer.changes[0].unreadable_file.as_deref(), Some(named));
+    }
+    Ok(())
+}
+
+/// A file that the rules of one state leave out is not one that the other state added.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_file_that_one_state_excludes_has_no_row() -> TestResult {
+    const EXCLUDING: &str = "[profiles.docs.source]\nexclude = ['other.py']\n";
+    let docs = json!({"revision": "HEAD", "profile": "docs"});
+    for (rules, expected) in [("", vec!["other.py"]), (EXCLUDING, vec![])] {
+        let answer = compared_with_closed(&docs, "other.py", |root| {
+            let configuration = format!("[profiles.docs]\nroot = 'docs'\n{rules}");
+            let files = [
+                ("rift.toml", configuration.as_str()),
+                ("docs/other.py", OWN),
+            ];
+            write_all(root, &files)?;
+            commit_all(root, "declare a profile");
+            edit_other(root)
+        })?;
+        let named = answer
+            .changes
+            .iter()
+            .filter_map(|change| change.unreadable_file.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(named, expected, "{answer:?}");
+    }
+    Ok(())
+}
+
+/// The index of a linked worktree shows its closed file unchanged, as that of the main checkout
+/// does. Where its folder is closed on the other side, that folder is named in its place.
+#[cfg(unix)]
+#[test]
+fn a_closed_file_of_a_linked_worktree_is_compared_by_what_is_known() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let checkouts = LinkedWorktree::of(&[("first", COMMITTED)])?;
+    let linked = checkouts.whole()?.index().root().to_path_buf();
+    fs::set_permissions(
+        linked.join("pkg/lamp.py"),
+        fs::Permissions::from_mode(0o000),
+    )?;
+    let main = checkouts.whole_main()?;
+    let to = json!({"worktree": linked.to_str().ok_or("checkout")?});
+    let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}, "to": to}))?;
+    let limits = main.workspace_limits();
+    let unchanged = local_change(main.index().root(), &selection, &main, limits)?;
+    assert_eq!(unchanged.pagination.total, 0, "{unchanged:?}");
+
+    let folder = main.index().root().join("pkg");
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o000))?;
+    let selection = serde_json::from_value(json!({"from": {}, "to": to}))?;
+    let answer = checkouts.whole_main().and_then(|main| {
+        Ok(local_change(
+            main.index().root(),
+            &selection,
+            &main,
+            limits,
+        )?)
+    });
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))?;
+    let answer = answer?;
+    assert_eq!(unreadable_rows(&answer), [("folder", "pkg")], "{answer:?}");
+    Ok(())
+}
+
+/// The unreadable rows of `answer`, which must have no other one that names a file or folder.
+#[cfg(unix)]
+fn unreadable_rows(answer: &ChangeResult) -> Vec<(&str, &str)> {
+    let rows = answer.changes.iter().filter_map(|change| {
+        let folder = change.unreadable_folder.as_deref();
+        let file = change.unreadable_file.as_deref();
+        let named = folder
+            .map(|path| ("folder", path))
+            .or_else(|| file.map(|path| ("file", path)))?;
+        assert_eq!(change.kind, ChangeKind::Unreadable, "{change:?}");
+        Some(named)
+    });
+    rows.collect()
+}
+
+/// The answers from `HEAD` to the live files of the checkout that answers and to those of a
+/// linked worktree, each after `prepare` changed it and its folder `pkg` got `mode`. `HEAD` holds
+/// `files`.
+#[cfg(unix)]
+fn compared_with_closed_folder(
+    files: &[&str],
+    mode: u32,
+    prepare: impl Fn(&Path) -> TestResult,
+) -> TestResult<[ChangeResult; 2]> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let files = files.iter().map(|path| (*path, OWN)).collect::<Vec<_>>();
+    let fixture = Fixture::baseline(&files)?;
+    let root = fixture.directory.path();
+    let parent = tempfile::tempdir()?;
+    let linked = parent.path().canonicalize()?.join("linked");
+    let name = linked.to_str().ok_or("checkout")?;
+    git(root, &["worktree", "add", "-q", "--detach", name, "HEAD"]);
+    let compared = |checkout: &Path, to: Value| -> TestResult<ChangeResult> {
+        prepare(checkout)?;
+        let folder = checkout.join("pkg");
+        fs::set_permissions(&folder, fs::Permissions::from_mode(mode))?;
+        let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}, "to": to}))?;
+        let answer = published(root)
+            .and_then(|current| local_change(root, &selection, &current, fixture.limits));
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))?;
+        Ok(answer?)
+    };
+    Ok([
+        compared(&linked, json!({"worktree": name}))?,
+        compared(root, json!({}))?,
+    ])
+}
+
+/// A folder that cannot be listed, and one whose files cannot be looked at, has one row. A
+/// folder that is gone has none: its files were removed.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_read_has_one_row_and_a_removed_one_has_none() -> TestResult {
+    let files = ["pkg/inner.py", "pkg/deep/more.py", "gone/old.py"];
+    for mode in [0o000, 0o444] {
+        let answers = compared_with_closed_folder(&files, mode, |root| {
+            fs::write(root.join("pkg/inner.py"), "def own(): return 2\n")?;
+            Ok(fs::remove_dir_all(root.join("gone"))?)
+        })?;
+        for answer in answers {
+            let rows = unreadable_rows(&answer);
+            assert_eq!(rows, [("folder", "pkg")], "{mode:o}: {answer:?}");
+            let others = answer
+                .changes
+                .iter()
+                .filter(|change| change.unreadable_folder.is_none());
+            for change in others.clone() {
+                assert_eq!(change.kind, ChangeKind::Removed, "{mode:o}: {change:?}");
+                let wire = serde_json::to_string(change)?;
+                assert!(wire.contains("gone/old.py"), "{mode:o}: {wire}");
+            }
+            assert!(others.count() > 0, "{mode:o}: {answer:?}");
+        }
+    }
+    Ok(())
+}
+
+/// A closed folder that still names its files hides the state of the folders in it. It alone is
+/// named, also where an ignore file that cannot be read there hides one of them.
+#[cfg(unix)]
+#[test]
+fn a_closed_folder_is_named_in_place_of_the_folders_in_it() -> TestResult {
+    let files = [
+        "pkg/left/one.py",
+        "pkg/private/key.py",
+        "pkg/right/deep/two.py",
+    ];
+    for mode in [0o000, 0o444] {
+        let answers = compared_with_closed_folder(&files, mode, |root| {
+            Ok(fs::write(root.join("pkg/.gitignore"), "private/\n")?)
+        })?;
+        for answer in answers {
+            let rows = unreadable_rows(&answer);
+            assert_eq!(rows, [("folder", "pkg")], "{mode:o}: {answer:?}");
+            let wire = serde_json::to_string(&answer)?;
+            assert!(!wire.contains("private"), "{mode:o}: {wire}");
+        }
+    }
+    Ok(())
+}
+
+/// The `:change` service warns once of each closed folder that `change` names, also where Git's
+/// index alone names a file in it.
+#[cfg(unix)]
+#[test]
+fn the_change_service_warns_of_each_closed_folder_that_change_names() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = Fixture::baseline(&[("old/left/one.py", OWN), ("old/right/two.py", OWN)])?;
+    let root = fixture.directory.path();
+    fs::create_dir(root.join("fresh"))?;
+    fs::write(root.join("fresh/new.py"), OWN)?;
+    git(root, &["add", "fresh/new.py"]);
+    let closed = ["fresh", "old"];
+    for folder in closed {
+        fs::set_permissions(root.join(folder), fs::Permissions::from_mode(0o444))?;
+    }
+    let answer = fixture.search(&json!({"change": {"from": {"revision": "HEAD"}, "to": {}}}));
+    for folder in closed {
+        fs::set_permissions(root.join(folder), fs::Permissions::from_mode(0o755))?;
+    }
+    let answer = answer?;
+    let named = answer.warnings.iter().map(|warning| match warning {
+        ReadWarning::SourceUnavailable { unit, .. } => unit.as_ref().map(ToString::to_string),
+        _ => None,
+    });
+    let expected = closed.map(|folder| {
+        let unit = format!("rift://source?namespace=local&path={folder}");
+        Some(unit)
+    });
+    assert_eq!(named.collect::<Vec<_>>(), expected);
+    Ok(())
+}
+
+/// A folder is named only for a file in it that is compared and that the rules show.
+#[cfg(unix)]
+#[test]
+fn a_closed_folder_without_a_compared_file_the_rules_show_is_not_named() -> TestResult {
+    for rules in ["pkg/\n", "pkg/**\n"] {
+        let answers = compared_with_closed_folder(&["pkg/inner.py"], 0o000, |root| {
+            Ok(fs::write(root.join(".gitignore"), rules)?)
+        })?;
+        for answer in answers {
+            let wire = serde_json::to_string(&answer)?;
+            assert!(!wire.contains("pkg"), "{rules}: {wire}");
+        }
+    }
+    let empty = |is_staged: bool| {
+        compared_with_closed_folder(&["other.py"], 0o000, move |root| {
+            fs::create_dir(root.join("pkg"))?;
+            fs::write(root.join("pkg/fresh.py"), OWN)?;
+            if is_staged {
+                git(root, &["add", "pkg/fresh.py"]);
+            }
+            Ok(())
+        })
+    };
+    for answer in empty(false)? {
+        assert!(answer.changes.is_empty(), "{answer:?}");
+    }
+    for answer in empty(true)? {
+        let rows = unreadable_rows(&answer);
+        assert_eq!(rows, [("folder", "pkg")], "{answer:?}");
     }
     Ok(())
 }

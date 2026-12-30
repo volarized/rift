@@ -307,6 +307,10 @@ pub struct SymbolEdgesResult {
     /// library; the `edges` tool serves it.
     #[serde(skip)]
     pub library: Option<crate::symbol_read::SymbolLibrary>,
+    /// The file or folder an address without a candidate points into, when Rift cannot open
+    /// it; the `edges` tool serves it.
+    #[serde(skip)]
+    pub unreadable: Option<crate::symbol_read::UnreadablePlace>,
 }
 
 impl SymbolEdgesResult {
@@ -331,6 +335,7 @@ impl SymbolEdgesResult {
             next_cursor,
             closest,
             library: _,
+            unreadable: _,
         } = self;
         (closest.is_empty() || candidates.is_empty())
             && closest.len() <= crate::symbol_read::SYMBOL_CLOSEST_MAX

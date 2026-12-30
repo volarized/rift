@@ -1716,8 +1716,14 @@ pub struct ContributionChange {
     pub before: Option<ChangeIdentity>,
     /// One contribution's Source address, binding and optional public symbol address.
     pub after: Option<ChangeIdentity>,
-    /// A Git submodule whose commit differs between the two states.
+    /// A Git submodule whose commit differs between the two states, or that holds edited files.
     pub submodule: Option<SubmoduleChange>,
+    /// Path of the live file this record is about, in place of a contribution. The file cannot
+    /// be read, so its symbols are not compared.
+    pub unreadable_file: Option<String>,
+    /// Path of the live folder this record is about, in place of a contribution. The folder
+    /// cannot be read, so none of its files is compared.
+    pub unreadable_folder: Option<String>,
 }
 /// The established effect of the comparison on one contribution.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
@@ -1729,6 +1735,9 @@ pub enum ChangeKind {
     Added,
     /// This contribution is absent after.
     Removed,
+    /// The file or folder cannot be read: whether it differs, or whether both states have it, is
+    /// not known.
+    Unreadable,
 }
 impl core::fmt::Display for ChangeKind {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -1736,6 +1745,7 @@ impl core::fmt::Display for ChangeKind {
             Self::Modified => write!(f, "modified"),
             Self::Added => write!(f, "added"),
             Self::Removed => write!(f, "removed"),
+            Self::Unreadable => write!(f, "unreadable"),
         }
     }
 }
@@ -1749,11 +1759,12 @@ impl<'de> serde::Deserialize<'de> for ChangeKind {
             "modified" => Ok(ChangeKind::Modified),
             "added" => Ok(ChangeKind::Added),
             "removed" => Ok(ChangeKind::Removed),
+            "unreadable" => Ok(ChangeKind::Unreadable),
             _ => {
                 Err(
                     serde::de::Error::unknown_variant(
                         &s,
-                        &["modified", "added", "removed"],
+                        &["modified", "added", "removed", "unreadable"],
                     ),
                 )
             }
@@ -1778,7 +1789,7 @@ pub struct SymbolBinding {
     #[serde(flatten)]
     pub additional_properties: std::collections::HashMap<String, String>,
 }
-/// A Git submodule whose commit differs between the two states.
+/// A Git submodule whose commit differs between the two states, or that holds edited files.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct SubmoduleChange {
@@ -1788,6 +1799,8 @@ pub struct SubmoduleChange {
     pub before: Option<String>,
     /// Commit of the submodule in the second state; absent for a removed submodule.
     pub after: Option<String>,
+    /// Whether live files of the submodule differ from the commit checked out there.
+    pub edited_files: Option<bool>,
 }
 /// A bounded edge walk starting at one symbol.
 ///
@@ -1994,9 +2007,11 @@ pub struct SymbolCandidatesResult {
     /// The standard library a symbol address belongs to, when Rift does not read that library
     /// in the project.
     pub library: Option<SymbolLibrary>,
+    /// The file or folder a symbol address points into, when Rift has no permission to open it.
+    pub unreadable: Option<UnreadablePlace>,
     /// The served symbols whose addresses come closest to a requested address that does not
-    /// exist, nearest first. Empty when the address has a candidate or names a library Rift
-    /// does not read.
+    /// exist, nearest first. Empty when the address has a candidate, names a library Rift
+    /// does not read, or points into a file or folder Rift cannot open.
     pub closest: Option<Vec<String>>,
 }
 /// Language-established contributions belonging to one independent candidate.
@@ -2071,6 +2086,45 @@ pub struct SymbolLibrary {
     /// The version the dependency context names, such as `1.98.0`, or its version
     /// requirement, such as `~1.98`. Absent when no file states it.
     pub version: Option<String>,
+}
+/// The file or folder a symbol address points into, when Rift has no permission to open it.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct UnreadablePlace {
+    /// What an [`UnreadablePlace`] is.
+    pub kind: UnreadablePlaceKind,
+    /// Its path in the project.
+    pub path: String,
+}
+/// What an [`UnreadablePlace`] is.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
+pub enum UnreadablePlaceKind {
+    /// One file.
+    #[default]
+    File,
+    /// A folder with all that it holds.
+    Folder,
+}
+impl core::fmt::Display for UnreadablePlaceKind {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::File => write!(f, "file"),
+            Self::Folder => write!(f, "folder"),
+        }
+    }
+}
+impl<'de> serde::Deserialize<'de> for UnreadablePlaceKind {
+    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        match s.to_ascii_lowercase().as_str() {
+            "file" => Ok(UnreadablePlaceKind::File),
+            "folder" => Ok(UnreadablePlaceKind::Folder),
+            _ => Err(serde::de::Error::unknown_variant(&s, &["file", "folder"])),
+        }
+    }
 }
 /// A source read or a typed refusal of the selected state.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]

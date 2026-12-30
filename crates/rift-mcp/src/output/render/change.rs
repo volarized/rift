@@ -131,14 +131,26 @@ const fn kind(kind: ChangeKind) -> &'static str {
         ChangeKind::Modified => "modified",
         ChangeKind::Added => "added",
         ChangeKind::Removed => "removed",
+        ChangeKind::Unreadable => "unreadable",
     }
 }
 
 /// The symbol address of a change, or the source of its first side when it has none. A
-/// submodule is named by its path.
+/// submodule, and a file or folder that cannot be read, are named by their paths.
 fn address(change: &ChangeEntry) -> String {
+    if let Some(path) = &change.unreadable_file {
+        return format!("file {path} | cannot be read");
+    }
+    if let Some(path) = &change.unreadable_folder {
+        return format!("folder {path} | cannot be read");
+    }
     if let Some(submodule) = &change.submodule {
-        return format!("submodule {}", submodule.path);
+        let edited = if submodule.edited_files {
+            " | edited files"
+        } else {
+            ""
+        };
+        return format!("submodule {}{edited}", submodule.path);
     }
     change.symbol.as_ref().map_or_else(
         || {

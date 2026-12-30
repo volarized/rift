@@ -33,6 +33,8 @@ fn changed(path: &str, old: Option<&str>, new: Option<&str>) -> ContributionReco
         after: new.map(|_| owner.clone()),
         change: ContributionChange {
             submodule: None,
+            unreadable_file: None,
+            unreadable_folder: None,
             kind: match (old, new) {
                 (None, _) => ChangeKind::Added,
                 (_, None) => ChangeKind::Removed,

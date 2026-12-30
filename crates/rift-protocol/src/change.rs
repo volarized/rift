@@ -155,9 +155,12 @@ pub enum ChangeKind {
     Added,
     /// This contribution is absent after.
     Removed,
+    /// The file or folder cannot be read: whether it differs, or whether both states have it, is
+    /// not known.
+    Unreadable,
 }
 
-/// A Git submodule whose commit differs between the two states.
+/// A Git submodule whose commit differs between the two states, or that holds edited files.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubmoduleChange {
@@ -169,6 +172,9 @@ pub struct SubmoduleChange {
     /// Commit of the submodule in the second state; absent for a removed submodule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
+    /// Whether live files of the submodule differ from the commit checked out there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edited_files: bool,
 }
 
 /// One shared contribution comparison record.
@@ -187,6 +193,14 @@ pub struct ContributionChange {
     /// The submodule this record is about, in place of a contribution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submodule: Option<SubmoduleChange>,
+    /// Path of the live file this record is about, in place of a contribution. The file cannot
+    /// be read, so its symbols are not compared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreadable_file: Option<String>,
+    /// Path of the live folder this record is about, in place of a contribution. The folder
+    /// cannot be read, so none of its files is compared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreadable_folder: Option<String>,
 }
 
 /// Established contribution changes.
@@ -252,6 +266,14 @@ pub struct ChangeEntry {
     /// The submodule that changed; such an entry names no symbol.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submodule: Option<SubmoduleChange>,
+    /// Path of a live file that cannot be read, so its symbols are not compared; such an entry
+    /// names no symbol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreadable_file: Option<String>,
+    /// Path of a live folder that cannot be read, so none of its files is compared; such an
+    /// entry names no symbol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreadable_folder: Option<String>,
 }
 
 impl From<&ContributionChange> for ChangeEntry {
@@ -263,6 +285,8 @@ impl From<&ContributionChange> for ChangeEntry {
             before: change.before.as_ref().map(ChangeSide::from),
             after: change.after.as_ref().map(ChangeSide::from),
             submodule: change.submodule.clone(),
+            unreadable_file: change.unreadable_file.clone(),
+            unreadable_folder: change.unreadable_folder.clone(),
         }
     }
 }
