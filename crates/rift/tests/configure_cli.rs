@@ -39,7 +39,7 @@ fn read_json(path: &Path) -> TestResult<Value> {
     Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
 }
 
-fn generated() -> TestResult<rift_mcp::skill::GeneratedSkill> {
+fn generated() -> TestResult<String> {
     Ok(rift_mcp::skill::generate(
         &rift_mcp::schema::tool_listing(),
         rift_mcp::skill::SkillForm::Installed,
@@ -47,16 +47,11 @@ fn generated() -> TestResult<rift_mcp::skill::GeneratedSkill> {
 }
 
 fn assert_skill(root: &Path) -> TestResult {
-    let generated = generated()?;
     assert_eq!(
         fs::read_to_string(root.join("SKILL.md"))?,
-        generated.skill_md,
+        generated()?,
         "{} must carry the generated SKILL.md",
         root.display()
-    );
-    assert_eq!(
-        fs::read_to_string(root.join("references").join("tools.md"))?,
-        generated.tools_md
     );
     Ok(())
 }
@@ -772,27 +767,27 @@ fn configure_mcp_keeps_the_permissions_of_a_rewritten_file() -> TestResult {
 #[test]
 fn configure_skill_refuses_a_link_below_the_rift_folder_and_writes_nothing() -> TestResult {
     let outside = tempfile::tempdir()?;
+    fs::write(outside.path().join("SKILL.md"), "outside")?;
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     let skill = root.join(".agents/skills/rift");
     fs::create_dir_all(&skill)?;
-    std::os::unix::fs::symlink(outside.path(), skill.join("references"))?;
+    std::os::unix::fs::symlink(outside.path().join("SKILL.md"), skill.join("SKILL.md"))?;
 
     let output = rift(root, &["--json", "configure", "skill"])?;
     assert!(
         !output.status.success(),
-        "a references link outside must be refused"
+        "a SKILL.md link outside must be refused"
     );
     assert!(
         String::from_utf8(output.stderr)?.contains("configure_link_outside"),
         "the refusal names its code"
     );
     assert_eq!(
-        fs::read_dir(outside.path())?.count(),
-        0,
-        "the outside folder stays empty"
+        fs::read_to_string(outside.path().join("SKILL.md"))?,
+        "outside",
+        "the outside file is not written"
     );
-    assert!(!skill.join("SKILL.md").exists(), "nothing is written");
     Ok(())
 }
 

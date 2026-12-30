@@ -10,7 +10,9 @@ use super::facts::{quoted_value, wire_name};
 use super::layout::{Sections, aligned_rows, counted};
 use super::symbol::indented;
 use crate::output::text::{TextError, TextWriter};
-use crate::skill::USAGE_COUNT_QUERY;
+
+/// The query that counts the usages of one symbol, whose address goes inside the `<>`.
+const USAGE_COUNT_QUERY: &str = "SELECT (COUNT(?u) AS ?n) {<symbol-address> :usages ?u}";
 
 /// Languages, directories, and entry points that help locate a starting point.
 pub(super) fn answer(out: &mut TextWriter, map: &WorkspaceMap) -> Result<(), TextError> {

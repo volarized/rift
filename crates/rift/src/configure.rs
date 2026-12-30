@@ -15,7 +15,7 @@ use std::path::{Component, Path, PathBuf};
 
 use clap::Subcommand;
 use rift_error::{RiftError, errors};
-use rift_mcp::skill::{SKILL_NAME, TOOLS_REFERENCE_FILE};
+use rift_mcp::skill::SKILL_NAME;
 use serde_json::{Value, json};
 
 use crate::skill::{remove_skill, write_atomic, write_skill};
@@ -973,16 +973,9 @@ fn configure_skill(
         .map(|folder| match change {
             Change::Write => {
                 let root = confined(&folder.join(SKILL_NAME), &allowed)?;
-                // Every path the writer touches resolves inside, so a link below
-                // the `rift` folder cannot carry a file out either.
-                let references = root.join("references");
-                for written in [
-                    root.join("SKILL.md"),
-                    references.join(TOOLS_REFERENCE_FILE),
-                    references,
-                ] {
-                    confined(&written, &allowed)?;
-                }
+                // The file the writer touches resolves inside, so a link below
+                // the `rift` folder cannot carry it out either.
+                confined(&root.join("SKILL.md"), &allowed)?;
                 Ok(root)
             }
             // Removing a `rift` link removes the link itself, wherever it points.
