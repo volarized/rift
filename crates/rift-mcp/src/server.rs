@@ -6389,7 +6389,7 @@ impl ServerHandler for RiftMcp {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let arrived = tokio::time::Instant::now();
+        let arrived = crate::repository_http::request_arrival(&context.extensions);
         let measured =
             McpRequest::tool_call(&request.name).served(context.protocol_version().as_ref());
         // `workspace` routes every record inside the request to this workspace's log store
@@ -6540,7 +6540,7 @@ impl ServerHandler for RiftMcp {
         request: ReadResourceRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
-        let arrived = tokio::time::Instant::now();
+        let arrived = crate::repository_http::request_arrival(&context.extensions);
         let span = rift_tracing::info_span!(
             "mcp.request",
             component = "mcp",

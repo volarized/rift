@@ -71,9 +71,8 @@ just load-test-ci
 ```
 
 The recipe dispatches `load-test.yml` for the current branch as GitHub has it, so push the branch
-first. Its corpus entries reuse one optimized archive rather than compiling their own, and each
-uploads its coverage under the Codecov flag `load`. A commit that uploads no `load` report carries
-the flag forward from its parent.
+first. Its corpus jobs share one test archive. The instrumented runs upload coverage under the
+Codecov flag `load`. A commit that uploads no `load` report carries the flag forward from its parent.
 
 `rift-dev coverage-compare` reads two sets of LCOV reports and fails naming each line the first
 set covers and the second does not, as file and line ranges:
@@ -285,9 +284,16 @@ just corpus-test bun
 just corpus-test nextjs
 ```
 
-Corpus suites use the optimized Cargo `corpus` profile with debug assertions, overflow checks,
-and line tables. Nextest runs one corpus test at a time. `load-test` reuses one compiled archive
-across the corpus jobs.
+Nextest runs one corpus test at a time. The archive uses the optimized Cargo `corpus` profile
+with coverage instrumentation, debug assertions, overflow checks and line tables.
+
+For Bun workspace, Bun stop and Next.js churn, `load-test` runs each case twice. The release
+run checks startup, index and search times with the release executable. The coverage run checks
+the same answers under the case deadline. Both runs must pass.
+
+To check the deadlines locally, set `RIFT_CORPUS_BINARY` to the path of the release executable.
+To collect coverage separately, unset it and set `RIFT_CORPUS_COVERAGE_ONLY=1`. The JSON report
+records the executable and whether the run collected coverage alone.
 
 Each corpus case stops its own actions thirty seconds before the deadline nextest ends it at, so
 removing the served checkout and writing the JSON report land inside that same deadline. A case

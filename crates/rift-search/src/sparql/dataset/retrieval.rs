@@ -131,6 +131,11 @@ impl GraphDatasetBuilder {
                 }
                 _ => {}
             }
+            // A service can read every hit but only a few of its fields. Keep
+            // nested values and shared symbols whenever a pattern uses them.
+            if let Some(predicates) = &selection.predicates {
+                triples.retain(|triple| predicates.contains(&triple.predicate));
+            }
             self.insert_fact(triples, (&selection.graph).into())?;
         }
         Ok(())
@@ -288,6 +293,36 @@ mod tests {
     use crate::sparql::{
         EdgeReification, GraphDataset, GraphLimits, GraphQuery, QueryCancellation, SymbolRelation,
     };
+
+    #[test]
+    fn retrieval_indexes_the_predicates_read_by_each_service()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let limits = GraphLimits::default();
+        let result: SearchResult = serde_json::from_value(json!({
+            "results": [{"hit": {"target": "file", "size": 1}, "path": "a.rs"}],
+            "pagination": {"page": 1, "pages": 1, "max_results": 1, "total": 1},
+        }))?;
+        let query = GraphQuery::parse(
+            "SELECT ?index ?field ?value { { SERVICE :search { ?hit :pattern 'a'; :index ?index } } UNION { \
+             SERVICE :search { ?other :query 'a' . ?other ?field ?value } } }",
+            &limits,
+        )?;
+        let [first, second] = query.retrieval_requests() else {
+            return Err("two retrieval services".into());
+        };
+        let (ranks, all) = if first.request.pattern.is_some() {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let mut builder = GraphDataset::builder(limits);
+        builder.insert_retrieval(ranks, &result)?;
+        // The input becomes a SearchHit type constraint alongside the index.
+        assert_eq!(builder.dataset.len(), 2);
+        builder.insert_retrieval(all, &result)?;
+        assert!(builder.dataset.len() > 4);
+        Ok(())
+    }
 
     #[test]
     fn retrieval_projects_registries_of_shared_symbol_addresses()

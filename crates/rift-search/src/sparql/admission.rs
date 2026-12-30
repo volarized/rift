@@ -226,10 +226,19 @@ impl Admission {
 
     /// Adds predicates whose facts the query reads; `None` reads every fact.
     fn read_predicates(&mut self, read: Option<BTreeSet<NamedNode>>) {
-        self.predicates = self.predicates.take().zip(read).map(|(mut held, read)| {
-            held.extend(read);
-            held
-        });
+        include_predicates(&mut self.predicates, read);
+    }
+
+    /// The walk is depth first and services cannot nest. Finish each service's
+    /// patterns before starting the next one, including patterns inside EXISTS.
+    fn read_service_predicates(&mut self, pattern: &QueryExpression) {
+        let read = match pattern {
+            QueryExpression::Bgp { patterns } => pattern_predicates(patterns),
+            QueryExpression::Path { path, .. } => path_predicates(path),
+            _ => return,
+        };
+        let selection = self.retrieval.last_mut().expect("a service was entered");
+        include_predicates(&mut selection.predicates, read);
     }
 
     fn refuse_inventory(&mut self, unserved: String) {
@@ -355,6 +364,9 @@ fn admit_pattern<'a>(
     admission: &mut Admission,
     pending: &mut Pending<'a>,
 ) -> Result<(), RiftError> {
+    if pending.in_retrieval {
+        admission.read_service_predicates(pattern);
+    }
     match pattern {
         QueryExpression::Bgp { patterns } if patterns.iter().any(legacy_reification) => {
             return refused("RDF 1.0 statement reification");
@@ -409,15 +421,7 @@ fn admit_pattern<'a>(
                 names.extend(symbols.names()?);
                 Some(names)
             });
-            admission.read_predicates(
-                patterns
-                    .iter()
-                    .map(|pattern| match &pattern.predicate {
-                        NamedNodePattern::NamedNode(predicate) => Some(predicate.clone()),
-                        NamedNodePattern::Variable(_) => None,
-                    })
-                    .collect(),
-            );
+            admission.read_predicates(pattern_predicates(patterns));
             admission.include(|required, reifier| {
                 required.include_patterns(patterns, &pending.symbols, &mut reifier.required)
             });
@@ -456,6 +460,23 @@ fn admit_pattern<'a>(
     }
     push_pattern_children(pattern, pending);
     Ok(())
+}
+
+fn include_predicates(held: &mut Option<BTreeSet<NamedNode>>, read: Option<BTreeSet<NamedNode>>) {
+    *held = held.take().zip(read).map(|(mut held, read)| {
+        held.extend(read);
+        held
+    });
+}
+
+fn pattern_predicates(patterns: &[TriplePattern]) -> Option<BTreeSet<NamedNode>> {
+    patterns
+        .iter()
+        .map(|pattern| match &pattern.predicate {
+            NamedNodePattern::NamedNode(predicate) => Some(predicate.clone()),
+            NamedNodePattern::Variable(_) => None,
+        })
+        .collect()
 }
 
 /// The predicates `path` follows, or `None` when it also reaches resources of other facts: a

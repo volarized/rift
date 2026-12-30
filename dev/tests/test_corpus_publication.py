@@ -1,12 +1,52 @@
 """A server can stop writing stderr before its index is ready."""
 
+import os
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from rift_dev.check_corpus import await_lexical_settled, await_startup_publication
 from rift_dev.rift_test_client import Server
+
+
+class CorpusBuildTests(unittest.TestCase):
+    def test_release_and_coverage_share_the_case_deadline_and_checks(self) -> None:
+        from rift_dev.check_corpus import Corpus
+        from rift_dev.corpus_cache import pins
+
+        pin = pins()["bun"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / "instrumented"
+            release = root / "release"
+            release.touch()
+            report = root / "report.json"
+            config = root / "rift.toml"
+            with patch.dict(os.environ, RIFT_CORPUS_BINARY=str(release)):
+                timed = Corpus(pin, archive, report, "stop")
+                self.assertEqual(timed.binary, release.resolve())
+                timed.configure(root=root)
+                settings = tomllib.loads(config.read_text())["server"]
+                self.assertEqual(settings, {"timeouts": {"index": "30s"}})
+                self.assertEqual(timed.preparation_seconds, 120)
+            with patch.dict(os.environ, RIFT_CORPUS_COVERAGE_ONLY="1"):
+                covered = Corpus(pin, archive, report, "stop")
+                self.assertEqual(covered.binary, archive.resolve())
+                self.assertEqual(covered.work_seconds(), timed.work_seconds())
+                self.assertEqual(covered.preparation_seconds, timed.work_seconds())
+                covered.configure(root=root)
+                settings = tomllib.loads(config.read_text())["server"]
+                budget = f"{int(timed.work_seconds())}s"
+                self.assertEqual(
+                    settings, {"timeouts": {"index": budget, "search": budget}}
+                )
+                with (
+                    patch.dict(os.environ, RIFT_CORPUS_BINARY=str(release)),
+                    self.assertRaisesRegex(AssertionError, "must run with deadlines"),
+                ):
+                    Corpus(pin, archive, report, "stop")
 
 
 class CorpusPublicationTests(unittest.IsolatedAsyncioTestCase):

@@ -49,6 +49,8 @@ const INPUT_FIELDS: &[&str] = &[
 #[derive(Clone, Debug)]
 pub struct RetrievalSelection {
     pub(super) graph: NamedNode,
+    /// Predicates read inside this service. A variable or an unrestricted path needs every fact.
+    pub(super) predicates: Option<BTreeSet<NamedNode>>,
     /// Producer parameters selected by the service's constant input triples.
     pub request: SearchParams,
     /// What this service reads; absent, the search argument supplies it.
@@ -151,6 +153,7 @@ pub(super) fn rewrite(
     };
     Ok(RetrievalSelection {
         graph,
+        predicates: Some(BTreeSet::new()),
         request,
         context,
         context_lacks_worktree,

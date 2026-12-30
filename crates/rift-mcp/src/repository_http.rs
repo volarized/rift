@@ -42,6 +42,17 @@ use crate::storage::{RepositoryDatabases, WorkspaceStorage};
 use crate::validation::IndexSupervisor;
 use crate::validation::{ConfigurationFileState, ConfigurationState, configuration_file_state};
 
+/// The server's arrival time survives workspace admission in the HTTP request parts.
+#[derive(Clone, Copy)]
+struct Arrived(Instant);
+
+pub(crate) fn request_arrival(extensions: &rmcp::model::Extensions) -> Instant {
+    extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|parts| parts.extensions.get::<Arrived>())
+        .map_or_else(Instant::now, |arrival| arrival.0)
+}
+
 /// Maximum workspace root bytes accepted from one request.
 const WORKSPACE_ROOT_BYTES_MAX: usize = 4_096;
 
@@ -593,11 +604,23 @@ impl RepositoryWorkspaceRegistry {
     ) -> Result<(Selected, RepositoryRequestActivity), (StatusCode, &'static str)> {
         let workspace_root = self.requested_workspace_root(request)?;
         request.headers_mut().remove(WORKSPACE_ROOT_HEADER);
-        let deadline = Instant::now() + self.settings.readiness_timeout();
-        let workspace_root = crate::blocking::OPERATION_END
-            .scope(deadline, self.normalize_workspace_root(workspace_root))
-            .await?;
-        self.workspace_for(&workspace_root, select).await
+        let arrived = Instant::now();
+        request.extensions_mut().insert(Arrived(arrived));
+        let deadline = arrived + self.settings.readiness_timeout();
+        let admission = async {
+            let workspace_root = crate::blocking::OPERATION_END
+                .scope(deadline, self.normalize_workspace_root(workspace_root))
+                .await?;
+            self.workspace_for(&workspace_root, select).await
+        };
+        tokio::time::timeout_at(deadline, admission)
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "repository admission timed out",
+                )
+            })?
     }
 
     /// The job slots `slots` selects of the workspace `request` names, with the request
@@ -1274,14 +1297,18 @@ impl RepositoryWorkspaceRegistry {
     ) -> Result<(Selected, RepositoryRequestActivity), (StatusCode, &'static str)> {
         let identity = Arc::clone(&cell.get().ok_or(WORKSPACE_CHANGING)?.root_identity);
         let current_root = root.to_path_buf();
-        let same_root = tokio::task::spawn_blocking(move || identity.matches(&current_root))
-            .await
-            .map_err(|_| {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "workspace identity check failed",
-                )
-            })?;
+        // These two file identity checks must reach the handler even when publication
+        // and syntax writes occupy every Tokio blocking thread. Take no read permit.
+        let same_root = crate::blocking::on_pool(&self.lanes.read.rayon_pool, move || {
+            identity.matches(&current_root)
+        })
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "workspace identity check failed",
+            )
+        })?;
         let mut workspaces = self.workspaces.lock().await;
         if !workspaces
             .get(root)
@@ -7200,6 +7227,71 @@ mod tests {
         client.cancel().await?;
         serving.await??;
         Ok(source)
+    }
+
+    /// Publishing the index and saving syntax can occupy all blocking threads.
+    /// A request for an open workspace must still reach the tool's timer.
+    #[test]
+    fn an_open_workspace_answers_while_every_blocking_thread_is_held()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?;
+        runtime.block_on(async {
+            let directory = tempfile::tempdir()?;
+            let root = committed_workspace(directory.path())?;
+            let registry = Arc::new(unserved_registry(&root)?);
+            let workspace = registry
+                .build_workspace(root.clone())
+                .await
+                .map_err(|error| format!("build: {error:?}"))?;
+            let cell = Arc::new(tokio::sync::OnceCell::new());
+            cell.set(workspace)
+                .map_err(|_| "workspace cell must be empty")?;
+            registry.workspaces.lock().await.insert(root.clone(), cell);
+
+            let (occupied, ready) = tokio::sync::oneshot::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let blocking = tokio::task::spawn_blocking(move || {
+                let _ = occupied.send(());
+                let _ = released.recv();
+            });
+            ready.await?;
+            let answer =
+                tokio::time::timeout(STEP_MAX, registry.workspace_for(&root, |_| ())).await;
+            drop(release);
+            blocking.await?;
+            drop(answer?.map_err(|error| format!("admission: {error:?}"))?);
+            registry
+                .shutdown(tokio::time::Instant::now() + STEP_MAX)
+                .await?;
+            Ok(())
+        })
+    }
+
+    /// The wait to find a retained workspace is part of the index deadline.
+    #[tokio::test(start_paused = true)]
+    async fn repository_routing_spends_the_index_deadline() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = tempfile::tempdir()?;
+        let registry = Arc::new(unserved_registry(directory.path())?);
+        let _held = registry.workspaces.lock().await;
+        let mut request = super::Request::new(super::Body::empty());
+        let index = registry.settings.readiness_timeout();
+        let admission = registry.requested_workspace(&mut request, |_| ());
+        let refused = tokio::time::timeout(index + STEP_MAX, admission)
+            .await?
+            .err()
+            .ok_or("the held registry cannot admit a request")?;
+        assert_eq!(
+            refused,
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "repository admission timed out"
+            )
+        );
+        Ok(())
     }
 
     /// Identity checks of an open workspace do not need a read place. The held permit
