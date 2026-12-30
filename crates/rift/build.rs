@@ -40,6 +40,13 @@ const SHA256_COMMIT_CHARS: usize = 64;
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
+    // The executable has no consumers of Rust symbols. Keep native exports
+    // such as the allocator, but omit Rust names from the Mach-O export trie.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
+        && std::env::var("PROFILE").as_deref() == Ok("release")
+    {
+        println!("cargo::rustc-link-arg-bin=rift=-Wl,-unexported_symbol,__R*");
+    }
     let crate_directory = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let checkout = Checkout::read(&crate_directory);
     let (commit, dirty) = match &checkout {

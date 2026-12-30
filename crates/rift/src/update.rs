@@ -2384,7 +2384,7 @@ mod tests {
             &self,
             url: &str,
             destination: &std::path::Path,
-            _bytes_max: u64,
+            bytes_max: u64,
             progress: &dyn Fn(u64, Option<u64>),
         ) -> impl std::future::Future<Output = Result<(), RiftError>> {
             let bytes = if url == rift_core::constants::RELEASE_API_URL {
@@ -2397,6 +2397,10 @@ mod tests {
             let result = if bytes.is_empty() {
                 errors::cli::update_download_failed()
                     .source(std::io::Error::other("fixture download unavailable"))
+                    .fail()
+            } else if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > bytes_max {
+                errors::cli::update_download_too_large()
+                    .bytes_max(bytes_max)
                     .fail()
             } else {
                 let received = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -2463,6 +2467,66 @@ mod tests {
                 .to_string()
                 .contains("latest release metadata is invalid")
         );
+        Ok(())
+    }
+
+    /// Versions up to v0.0.127 refused an archive or a program above 128 MiB.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_update_installs_a_program_above_the_former_limit() -> TestResult {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use sha2::{Digest as _, Sha256};
+        use std::io::Read as _;
+
+        const PROGRAM_BYTES: u64 = 150 * 1_024 * 1_024;
+        let build = tempfile::tempdir()?;
+        let artifact = ReleaseArtifact::new(version("0.0.3"));
+        let archive_path = build.path().join(&artifact.archive_name);
+        let raw = fs::File::create(&archive_path)?;
+        // Without compression the archive is as large as the program.
+        let mut archive = tar::Builder::new(GzEncoder::new(raw, Compression::none()));
+        for (index, (name, bytes)) in release_members(&artifact).into_iter().enumerate() {
+            let size = if index == 0 {
+                PROGRAM_BYTES
+            } else {
+                u64::try_from(bytes.len())?
+            };
+            let mut header = tar::Header::new_gnu();
+            header.set_size(size);
+            header.set_mode(0o644);
+            header.set_cksum();
+            if index == 0 {
+                archive.append_data(&mut header, name, std::io::repeat(7).take(size))?;
+            } else {
+                archive.append_data(&mut header, name, bytes.as_slice())?;
+            }
+        }
+        archive.into_inner()?.finish()?;
+        let archive = fs::read(&archive_path)?;
+        assert!(u64::try_from(archive.len())? > PROGRAM_BYTES);
+        let digest = data_encoding::HEXLOWER.encode(&Sha256::digest(&archive));
+        let source = super::GitHubReleaseSource {
+            transport: FixtureTransport {
+                metadata: br#"{"tag_name":"v0.0.3"}"#.to_vec(),
+                manifest: format!("{digest}  {}\n", artifact.archive_name).into_bytes(),
+                archive,
+            },
+        };
+
+        let installed = tempfile::tempdir()?;
+        let current = installed.path().join("rift");
+        fs::write(&current, b"old")?;
+        let outcome = update_with(
+            &source,
+            &AtomicPublisher,
+            &current,
+            version("0.0.2"),
+            &RecordingProgress::default(),
+        )
+        .await?;
+        assert!(matches!(outcome, UpdateOutcome::Updated { .. }));
+        assert_eq!(fs::metadata(&current)?.len(), PROGRAM_BYTES);
         Ok(())
     }
 

@@ -230,6 +230,54 @@ must_use_candidate = "warn"
 # Published binaries must fit the member bound enforced by installed updaters.
 strip = "symbols"
 
+# Only the embedded Python language engine uses these crates.
+# Static indexing and reads from the index use Rift's own analysis.
+[profile.release.package.ty_python_semantic]
+opt-level = "s"
+
+[profile.release.package.ty_python_core]
+opt-level = "s"
+
+[profile.release.package.ty_project]
+opt-level = "s"
+
+[profile.release.package.ty_module_resolver]
+opt-level = "s"
+
+[profile.release.package.ty_ide]
+opt-level = "s"
+
+[profile.release.package.ruff_db]
+opt-level = "s"
+
+[profile.release.package.ruff_python_ast]
+opt-level = "s"
+
+[profile.release.package.ruff_python_parser]
+opt-level = "s"
+
+[profile.release.package.ruff_notebook]
+opt-level = "s"
+
+# Command line parsing, HTTP transport and optional OTLP export.
+[profile.release.package.clap_builder]
+opt-level = "s"
+
+[profile.release.package.reqwest]
+opt-level = "s"
+
+[profile.release.package.hyper]
+opt-level = "s"
+
+[profile.release.package.opentelemetry_sdk]
+opt-level = "s"
+
+[profile.release.package.opentelemetry-otlp]
+opt-level = "s"
+
+[profile.release.package.opentelemetry-proto]
+opt-level = "s"
+
 [profile.test]
 debug = "line-tables-only"
 

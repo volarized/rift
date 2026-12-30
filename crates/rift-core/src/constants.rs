@@ -76,9 +76,9 @@ pub const RELEASE_METADATA_BYTES_MAX: u64 = 1_024 * 1_024;
 /// Maximum bytes in one release checksum manifest.
 pub const CHECKSUM_MANIFEST_BYTES_MAX: u64 = 16 * 1_024;
 /// Maximum bytes in one release archive download.
-pub const RELEASE_ARCHIVE_BYTES_MAX: u64 = 128 * 1_024 * 1_024;
+pub const RELEASE_ARCHIVE_BYTES_MAX: u64 = 200 * 1_024 * 1_024;
 /// Maximum bytes in one released Rift binary.
-pub const RELEASE_BINARY_BYTES_MAX: u64 = 128 * 1_024 * 1_024;
+pub const RELEASE_BINARY_BYTES_MAX: u64 = 200 * 1_024 * 1_024;
 /// Maximum bytes in one release document member.
 pub const RELEASE_DOCUMENT_BYTES_MAX: u64 = 4 * 1_024 * 1_024;
 /// Exact file count inside one official release archive.
