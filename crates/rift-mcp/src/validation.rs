@@ -8738,8 +8738,17 @@ pub(crate) mod lexical_double {
     /// 2.4 s from start to end on the slowest CI runner, macos-15-intel, so a runner three
     /// times slower still ends every wait inside half of it.
     pub(crate) const LANE_WAIT_MAX: Duration = Duration::from_secs(15);
-    /// Wait between two reads of a store the lane has not stamped yet.
-    pub(crate) const LANE_POLL: Duration = Duration::from_millis(50);
+    /// Time between checks for work on another thread.
+    const LANE_POLL: Duration = Duration::from_millis(50);
+
+    /// A paused Tokio clock can run through every attempt before the worker gets a turn.
+    /// A blocking task keeps that clock still while the worker gets real time to run.
+    pub(super) async fn wait_for_lane_poll() {
+        tokio::task::spawn_blocking(|| std::thread::sleep(LANE_POLL))
+            .await
+            .expect("the wait between lane polls must finish");
+    }
+
     /// Bounds that never leave a unit out and never split a write into parts.
     pub(crate) const UNBOUNDED: LexicalLaneBounds = LexicalLaneBounds {
         unit_bytes_max: usize::MAX,
@@ -8970,7 +8979,7 @@ pub(crate) mod lexical_double {
                 if calls.len() >= count {
                     return Ok(calls);
                 }
-                tokio::time::sleep(LANE_POLL).await;
+                wait_for_lane_poll().await;
             }
             Err(format!("the store never saw {count} writes: {:?}", self.calls()).into())
         }
@@ -9256,7 +9265,9 @@ pub(crate) mod tests {
     use tokio::sync::{Barrier as AsyncBarrier, RwLock};
     use tokio_util::sync::CancellationToken;
 
-    use super::lexical_double::{LANE_ATTEMPTS_MAX, LANE_POLL, LANE_WAIT_MAX, StoreDouble};
+    use super::lexical_double::{
+        LANE_ATTEMPTS_MAX, LANE_WAIT_MAX, StoreDouble, wait_for_lane_poll,
+    };
     use super::{
         ChangeSet, ConfigurationFileState, IndexState, IndexValidation, LEXICAL_COMMIT_TIMEOUT,
         LEXICAL_COMMIT_TIMEOUT_MAX, LEXICAL_HELD_PATHS_MAX, LEXICAL_HELD_REVISIONS_MAX,
@@ -14598,7 +14609,7 @@ pub(crate) mod tests {
         const TRIES_MAX: usize = 600;
         for number in 0..TRIES_MAX {
             fs::write(path, format!("pub fn change_{epoch}_{number}() {{}}\n"))?;
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            wait_for_lane_poll().await;
             let observed = validation.observed_epoch.load(Ordering::Acquire);
             if observed > epoch {
                 return Ok(observed);
@@ -16672,7 +16683,7 @@ pub(crate) mod tests {
             if rows_lacking_trigrams(index, tree_revision).await? == 0 {
                 return Ok(());
             }
-            tokio::time::sleep(LANE_POLL).await;
+            wait_for_lane_poll().await;
         }
         Err("the lane never caught the trigram index up".into())
     }
@@ -17225,7 +17236,7 @@ pub(crate) mod tests {
             if index.tree_revision().await?.as_deref() == Some(tree_revision) {
                 return Ok(());
             }
-            tokio::time::sleep(LANE_POLL).await;
+            wait_for_lane_poll().await;
         }
         Err(format!("the lane never stamped {tree_revision}").into())
     }
@@ -17240,7 +17251,7 @@ pub(crate) mod tests {
             if lane.commit_state(tree_revision) == state {
                 return Ok(());
             }
-            tokio::time::sleep(LANE_POLL).await;
+            wait_for_lane_poll().await;
         }
         Err(format!(
             "the lane never reported {tree_revision} as {state:?}: {:?}",
@@ -17259,7 +17270,7 @@ pub(crate) mod tests {
             if lane.commit_report(tree_revision).write == Some("running") {
                 return Ok(());
             }
-            tokio::time::sleep(LANE_POLL).await;
+            wait_for_lane_poll().await;
         }
         Err(format!(
             "the lane never ran the write for {tree_revision}: {:?}",
@@ -17278,7 +17289,7 @@ pub(crate) mod tests {
             if let LexicalCommitState::Owed { cause } = lane.commit_state(tree_revision) {
                 return Ok(cause);
             }
-            tokio::time::sleep(LANE_POLL).await;
+            wait_for_lane_poll().await;
         }
         Err(format!(
             "the lane never reported {tree_revision} as owed: {:?}",
@@ -17293,7 +17304,7 @@ pub(crate) mod tests {
             if lane.has_ended() {
                 return Ok(());
             }
-            tokio::time::sleep(LANE_POLL).await;
+            wait_for_lane_poll().await;
         }
         Err("the lane never ended".into())
     }
@@ -18707,7 +18718,7 @@ pub(crate) mod tests {
             if taken {
                 return true;
             }
-            tokio::time::sleep(LANE_POLL).await;
+            wait_for_lane_poll().await;
         }
         false
     }
@@ -18861,7 +18872,7 @@ pub(crate) mod tests {
                 attempts
                     .next()
                     .ok_or_else(|| format!("the lane still holds publication {epoch}"))?;
-                tokio::time::sleep(LANE_POLL).await;
+                wait_for_lane_poll().await;
             }
         }
         cancellation.cancel();
@@ -18888,7 +18899,7 @@ pub(crate) mod tests {
             attempts
                 .next()
                 .ok_or("the lane prepares no edit over the publication")?;
-            tokio::time::sleep(LANE_POLL).await;
+            wait_for_lane_poll().await;
         }
         // The lane was the last to hold the publication, so no query can ask for its view.
         assert!(!index.view_prepared());
@@ -18912,7 +18923,7 @@ pub(crate) mod tests {
             attempts
                 .next()
                 .ok_or("the lane prepares no edges over the publication")?;
-            tokio::time::sleep(LANE_POLL).await;
+            wait_for_lane_poll().await;
         }
         Ok(())
     }
@@ -18961,7 +18972,7 @@ pub(crate) mod tests {
         let mut attempts = 0..LANE_ATTEMPTS_MAX;
         while !index.edits_prepared() {
             attempts.next().ok_or("the lane runs no pass")?;
-            tokio::time::sleep(LANE_POLL).await;
+            wait_for_lane_poll().await;
         }
         assert!(!index.view_prepared(), "an edit is already observed");
 
@@ -18972,7 +18983,7 @@ pub(crate) mod tests {
             attempts
                 .next()
                 .ok_or("the lane builds no view of the current state")?;
-            tokio::time::sleep(LANE_POLL).await;
+            wait_for_lane_poll().await;
         }
         Ok(())
     }
@@ -19811,7 +19822,7 @@ pub(crate) mod tests {
             {
                 return Ok(current);
             }
-            tokio::time::sleep(LANE_POLL).await;
+            wait_for_lane_poll().await;
         }
         let state = published.read().await;
         let observed = state.current.reads.workspace_index().held_bytes();
