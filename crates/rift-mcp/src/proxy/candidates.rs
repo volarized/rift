@@ -371,6 +371,11 @@ impl RiftProxy {
                 .map(|(name, backend)| vec![(name.as_str(), backend)])
                 .ok_or_else(|| self.registrations.refusal(&key, "search", "scope")),
             (SearchScope::All, None) => {
+                for backend in self.backends.values() {
+                    if let Some(project) = &backend.project {
+                        project.accept_root()?;
+                    }
+                }
                 let mut roots = std::collections::BTreeSet::new();
                 Ok(std::iter::once(("local", self))
                     .chain(

@@ -99,7 +99,7 @@ impl RiftProxy {
             Some(key) => self.project_backend(request, &key)?,
             None => self.source_selected_backend(request, source)?,
         };
-        backend.accept_checkout(request, source, &mut ListedCheckouts::default())?;
+        backend.accept_checkout(request, source, &mut super::super::call_checkouts())?;
         Ok(backend)
     }
 
@@ -164,7 +164,7 @@ impl RiftProxy {
             .map(|key| self.project_backend(request, &key))
             .transpose()?;
         let mut groups: Vec<(&Self, Vec<usize>)> = Vec::new();
-        let mut checkouts = ListedCheckouts::default();
+        let mut checkouts = super::super::call_checkouts();
         // These selectors alone choose the project, and no refusal of them names the address.
         let mut selections: Vec<(_, Result<&Self, RiftError>)> = Vec::new();
         for (position, address) in params.source.as_slice().iter().enumerate() {
@@ -343,7 +343,7 @@ impl RiftProxy {
             Some(backend) => backend,
             None => self.source_selected_backend(request, None)?,
         };
-        let mut checkouts = ListedCheckouts::default();
+        let mut checkouts = super::super::call_checkouts();
         for source in [requested.from.source(), requested.to.source()] {
             from.accept_checkout(request, source, &mut checkouts)?;
         }
@@ -418,6 +418,9 @@ impl RiftProxy {
         let root = self
             .call_root()
             .unwrap_or_else(|| std::sync::Arc::clone(&self.root));
+        if let Some(served) = super::super::call_checkouts().served(&root) {
+            return Ok(Some(served.clone()));
+        }
         tokio::task::spawn_blocking(move || {
             crate::context::AddressWorktrees::of(&root).map(|worktrees| worktrees.served().clone())
         })
@@ -439,6 +442,9 @@ impl RiftProxy {
             .backends
             .get(name)
             .ok_or_else(|| self.registrations.refusal(name, &request.name, "scope"))?;
+        if let Some(project) = &backend.project {
+            project.accept_root()?;
+        }
         backend.own_route()?;
         Ok(backend)
     }

@@ -99,6 +99,61 @@ fn no_context_reads_the_live_files_of_the_main_worktree() {
     assert_eq!(resolved.context().to_string(), "worktree=. (main worktree)");
 }
 
+/// A repository that cannot be opened is refused with its cause, also for live reads.
+#[test]
+fn unreadable_repository_configuration_refuses_context_resolution() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join(".git/config"), "[core\n").expect("invalid Git configuration");
+    let expected =
+        rift_history::Repository::open(&fixture.root).expect_err("invalid configuration");
+    assert_eq!(expected.slug(), rift_error::errors::history::storage::SLUG);
+    assert!(
+        expected.message().contains("discover repository"),
+        "{expected}"
+    );
+    assert!(expected.message().contains("config"), "{expected}");
+    let error = resolve_context(&fixture.root, &ReadContext::default())
+        .expect_err("a failed repository open refuses live reads");
+    assert_eq!(error.to_string(), expected.to_string());
+}
+
+/// A bare repository has no main checkout. Its only linked checkout supplies the
+/// default context, including revisions and both sides of a change (#2003).
+#[test]
+fn one_checkout_of_a_bare_repository_needs_no_context() {
+    let directory = tempfile::tempdir().expect("temporary folder");
+    let root = directory.path().canonicalize().expect("root");
+    init(&root);
+    fs::write(root.join("lib.rs"), "pub fn first() {}\n").expect("source");
+    commit_all(&root, "first");
+    git(&root, &["clone", "-q", "--bare", ".", "repository.git"]);
+    let bare = root.join("repository.git");
+    git(&bare, &["worktree", "add", "-q", "-b", "one", "../one"]);
+    let checkout = root.join("one").canonicalize().expect("checkout");
+    let named = Worktree::Name("one".to_owned());
+
+    assert!(AddressWorktrees::of(&checkout).is_none());
+    for value in ["", "revision=one", "staged=true"] {
+        let resolved = resolve_context(&checkout, &ReadContext::parse(value).expect("context"))
+            .expect("the only checkout supplies the default");
+        assert_eq!(resolved.worktree().root(), checkout);
+        assert_eq!(resolved.context().worktree(), &named);
+    }
+    let (selection, from, to) =
+        change_selection(&checkout, rift_protocol::change::ChangeParams::default())
+            .expect("change reads the only checkout");
+    assert_eq!(from.value.worktree(), &named);
+    assert_eq!(to.value.worktree(), &named);
+    assert_eq!(selection.from, selection.to);
+
+    git(&bare, &["worktree", "add", "-q", "-b", "two", "../two"]);
+    let listed = AddressWorktrees::of(&checkout).expect("two checkouts require context");
+    let refusal = listed.context_required();
+    assert!(refusal.message().contains("worktree=one"), "{refusal}");
+    assert!(refusal.message().contains("worktree=two"), "{refusal}");
+    assert!(resolve_context(&checkout, &ReadContext::default()).is_err());
+}
+
 #[test]
 fn a_worktree_resolves_by_name_and_by_a_folder_inside_it() {
     let fixture = Fixture::new();
@@ -130,12 +185,32 @@ fn a_worktree_resolves_by_name_and_by_a_folder_inside_it() {
 #[test]
 fn a_worktree_with_a_null_head_leaves_the_others_readable() {
     let fixture = Fixture::new();
+    let mut listed = super::ListedCheckouts::default();
+    let codex = fixture.root.join(".codex/worktrees/codex-1");
+    listed.addresses(&codex).expect("before the edit");
     fs::write(
         fixture.root.join(".git/worktrees/codex-1/HEAD"),
         format!("{}\n", "0".repeat(40)),
     )
     .expect("null HEAD");
 
+    let mut arguments = serde_json::json!({
+        "context": "worktree=codex-1",
+        "source": "rift://source?namespace=local&worktree=codex-1&path=src/lib.rs",
+    });
+    accept_addresses(
+        &mut listed,
+        &codex,
+        "sources",
+        arguments.as_object().expect("arguments"),
+    )
+    .expect("the call still reads its first listing");
+    super::address_folders(&mut listed, &codex, &mut arguments);
+    let source = rift_protocol::identity::SourceAddress::parse(
+        arguments["source"].as_str().expect("address"),
+    )
+    .expect("source");
+    assert_eq!(source.selector("worktree"), codex.to_str());
     assert_eq!(
         fixture.resolve("worktree=.").worktree().root(),
         fixture.root
@@ -152,6 +227,36 @@ fn a_worktree_with_a_null_head_leaves_the_others_readable() {
         .expect("several worktrees")
         .context_required();
     assert!(listed.message().contains("worktree=codex-1"), "{listed}");
+}
+
+/// A route to a branch can be selected before Git finishes creating another
+/// checkout. The address of that checkout becomes readable within the same call.
+#[test]
+fn a_source_checks_a_repaired_head_before_refusing_the_address() {
+    let fixture = Fixture::new();
+    let head = fixture.root.join(".git/worktrees/codex-1/HEAD");
+    let original = fs::read(&head).expect("detached HEAD");
+    fs::write(&head, format!("{}\n", "0".repeat(40))).expect("null HEAD");
+    let mut listed = fixture.resolve("revision=main").into_checkouts();
+    fs::write(&head, original).expect("restore HEAD");
+    let arguments = serde_json::json!({
+        "context": "revision=main",
+        "source": "rift://source?namespace=local&worktree=codex-1&path=lib.rs",
+    });
+    accept_addresses(
+        &mut listed,
+        &fixture.root,
+        "sources",
+        arguments.as_object().expect("arguments"),
+    )
+    .expect("the checkout finished opening");
+    let (checkout, _) = listed
+        .checkout(&fixture.root, &Worktree::Name("codex-1".to_owned()))
+        .expect("the refreshed listing serves the rest of the call");
+    assert_eq!(
+        checkout.root(),
+        fixture.root.join(".codex/worktrees/codex-1")
+    );
 }
 
 /// A folder on a network share that holds no worktree is refused from its text. The address
@@ -482,7 +587,12 @@ fn an_address_is_accepted_for_the_checkout_it_names() {
     let accept = |root: &PathBuf, context: &str, selectors: &str| {
         let address = format!("rift://source?namespace=local{selectors}&path=src/lib.rs");
         let arguments = serde_json::json!({"context": context, "source": [address]});
-        accept_addresses(root, "sources", arguments.as_object().expect("arguments"))
+        accept_addresses(
+            &mut super::ListedCheckouts::default(),
+            root,
+            "sources",
+            arguments.as_object().expect("arguments"),
+        )
     };
     let folder = format!("&worktree={}", agent.display());
     for (root, context, selectors) in [
@@ -537,7 +647,12 @@ fn an_address_is_accepted_for_the_checkout_it_names() {
             .map(|selectors| format!("rift://source?namespace=local{selectors}&path=src/lib.rs"));
         let addresses = addresses.collect::<Vec<_>>();
         let arguments = serde_json::json!({"context": "worktree=agent-a", "source": addresses});
-        accept_addresses(&agent, "sources", arguments.as_object().expect("arguments"))
+        accept_addresses(
+            &mut super::ListedCheckouts::default(),
+            &agent,
+            "sources",
+            arguments.as_object().expect("arguments"),
+        )
     };
     accept_all(&["", "&worktree=agent-a", folder.as_str()]).expect("addresses of the checkout");
     let error = accept_all(&["&worktree=agent-a", "&worktree=.", "&worktree=missing"])
@@ -779,4 +894,84 @@ fn authored_text_and_previews_keep_a_complete_address() {
     assert_eq!(answer["sources"][0]["text"], explicit);
     assert_eq!(answer["symbols"][0]["sources"][0]["source"], short);
     assert_eq!(answer["symbols"][0]["sources"][0]["preview"], explicit);
+}
+
+/// A commit is independent of the checkout that opens a bare repository. Live and
+/// checkout-relative reads still require a checkout (#2034).
+#[test]
+fn a_bare_repository_with_several_checkouts_reads_commits_without_a_worktree() {
+    let directory = tempfile::tempdir().expect("temporary folder");
+    let root = directory.path().canonicalize().expect("root");
+    init(&root);
+    fs::write(root.join("lib.rs"), "pub fn first() {}\n").expect("source");
+    commit_all(&root, "first");
+    git(&root, &["tag", "release"]);
+    git(&root, &["clone", "-q", "--bare", ".", "repository.git"]);
+    let bare = root.join("repository.git");
+    for name in ["one", "two"] {
+        git(
+            &bare,
+            &["worktree", "add", "-q", "-b", name, &format!("../{name}")],
+        );
+    }
+    let commit = rift_history::Repository::open(&root)
+        .expect("repository")
+        .resolve("main")
+        .expect("commit")
+        .commit_id();
+    for name in ["one", "two"] {
+        let checkout = root.join(name);
+        for revision in ["main", "release", commit.as_str()] {
+            let context = ReadContext::parse(&format!("revision={revision}")).expect("context");
+            let resolved = resolve_context(&checkout, &context).expect("commit needs no checkout");
+            assert_eq!(commit_of(&resolved).1, commit);
+            let (selection, from, to) = change_selection(
+                &checkout,
+                rift_protocol::change::ChangeParams {
+                    from: Some(context.clone()),
+                    to: Some(context),
+                    ..rift_protocol::change::ChangeParams::default()
+                },
+            )
+            .expect("both commit sides need no checkout");
+            assert_eq!(selection.from.revision, Some(commit.clone()));
+            assert_eq!(selection.from, selection.to);
+            assert_eq!(from, to);
+        }
+        for value in ["", "staged=true", "revision=HEAD", "revision=HEAD~1"] {
+            assert!(
+                resolve_context(&checkout, &ReadContext::parse(value).expect("context")).is_err()
+            );
+        }
+    }
+}
+
+/// Repository-wide revisions use the checkout that holds the project, even when the
+/// first listed checkout lacks that project or has an unreadable HEAD (#2034).
+#[test]
+fn a_bare_commit_uses_the_checkout_holding_the_project() {
+    let directory = tempfile::tempdir().expect("temporary folder");
+    let root = directory.path().canonicalize().expect("root");
+    init(&root);
+    fs::write(root.join("lib.rs"), "pub fn first() {}\n").expect("source");
+    commit_all(&root, "first");
+    git(&root, &["clone", "-q", "--bare", ".", "repository.git"]);
+    let bare = root.join("repository.git");
+    for name in ["one", "two"] {
+        git(
+            &bare,
+            &["worktree", "add", "-q", "-b", name, &format!("../{name}")],
+        );
+    }
+    let project = root.join("two/docs");
+    fs::create_dir(&project).expect("project folder");
+    let context = ReadContext::parse("revision=main").expect("context");
+    let resolved = resolve_context(&project, &context).expect("the current checkout has docs");
+    assert_eq!(resolved.folder(), project);
+    assert_eq!(resolved.worktree().root(), root.join("two"));
+    fs::create_dir(root.join("one/docs")).expect("the first checkout now has docs");
+    fs::write(bare.join("worktrees/one/HEAD"), "invalid HEAD\n").expect("unreadable HEAD");
+    let resolved = resolve_context(&project, &context).expect("the current checkout has a HEAD");
+    assert_eq!(resolved.folder(), project);
+    assert_eq!(resolved.context().worktree().as_str(), "two");
 }

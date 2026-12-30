@@ -102,6 +102,7 @@ struct CallRoute {
     forwarded_by: Option<Arc<Path>>,
     route: WorktreeRoute,
     projects: ProjectRoutes,
+    checkouts: crate::context::ListedCheckouts,
 }
 
 /// The projects and profiles of the repository a call reads, each by the root of the proxy
@@ -117,6 +118,13 @@ struct RegisteredFolder {
     /// The root of the project, which is the served one for a profile of that.
     project: Arc<Path>,
     profile: Option<String>,
+}
+
+/// The listing the route of this call already read. No listing survives into the next call.
+fn call_checkouts() -> crate::context::ListedCheckouts {
+    CALL_ROUTE
+        .try_with(|call| call.checkouts.clone())
+        .unwrap_or_default()
 }
 
 impl CallRoute {
@@ -189,7 +197,7 @@ async fn context_route(
 ) -> Result<(WorktreeRoute, Option<String>), RiftError> {
     context_routes(start, context, Vec::new())
         .await
-        .map(|(route, profile, _)| (route, profile))
+        .map(|(call, profile)| (call.route, profile))
 }
 
 /// Whether `error` says that a worktree does not have a project or profile.
@@ -211,7 +219,7 @@ async fn context_routes(
     start: &Path,
     context: rift_protocol::context::ReadContext,
     registered: Vec<RegisteredFolder>,
-) -> Result<(WorktreeRoute, Option<String>, ProjectRoutes), RiftError> {
+) -> Result<(CallRoute, Option<String>), RiftError> {
     let start = start.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let resolved = crate::context::resolve_context(&start, &context)?;
@@ -235,7 +243,13 @@ async fn context_routes(
                 Some((folder.root, route))
             })
             .collect();
-        Ok((route, profile, projects))
+        let call = CallRoute {
+            forwarded_by: None,
+            route,
+            projects,
+            checkouts: resolved.into_checkouts(),
+        };
+        Ok((call, profile))
     })
     .await
     .map_err(|error| errors::mcp::proxy_task_failed().source(error).error())?
@@ -317,6 +331,15 @@ pub async fn serve_proxy(
         .map_err(|error| errors::mcp::proxy_identity_failed().source(error).error())?;
     let proxy =
         RiftProxy::with_configuration(root, identity, output, &configuration.server, registrations);
+    // The proxy outlives its starting worktree. Opening a repository also reads the
+    // process's current directory, even when the repository path is absolute.
+    if let Some(repository) = &proxy.repository {
+        std::env::set_current_dir(&repository.common).map_err(|error| {
+            errors::mcp::proxy_initialization_failed()
+                .source(error)
+                .error()
+        })?;
+    }
     let warmup = tokio::spawn(warm_up(proxy.clone()));
     let outcome = Box::pin(serve_connection(proxy, crate::transport::guarded_stdio())).await;
     warmup.abort();
@@ -482,6 +505,7 @@ async fn warm_up(proxy: RiftProxy) {
 #[derive(Clone, Debug)]
 struct RiftProxy {
     root: Arc<Path>,
+    repository: Option<ConnectionRepository>,
     accepted_root: Option<Arc<Path>>,
     owner: SymbolNamespace,
     identity: Arc<ProductIdentity>,
@@ -499,10 +523,94 @@ struct RiftProxy {
     registrations: Arc<projects::Registrations>,
     backends: Arc<BTreeMap<String, RiftProxy>>,
     /// The registered project this proxy forwards to, as the client's workspace names it;
-    /// `None` for the primary project and a profile.
+    /// `None` for the primary project and a profile of the primary project.
     project: Option<Arc<projects::ProjectNaming>>,
     candidate_views: Arc<candidates::CandidateViews>,
     query_routes: Arc<query::QueryRoutes>,
+}
+
+/// Repository identity and project position survive removal of the client's checkout.
+#[derive(Clone, Debug)]
+struct ConnectionRepository {
+    common: PathBuf,
+    relative: PathBuf,
+    worktree: rift_protocol::context::Worktree,
+}
+
+impl ConnectionRepository {
+    fn worktrees(&self) -> Result<Vec<crate::context::ContextWorktree>, RiftError> {
+        Ok(rift_history::Repository::worktrees_at(&self.common)?
+            .iter()
+            .map(crate::context::ContextWorktree::from_git)
+            .collect())
+    }
+
+    fn missing(&self) -> RiftError {
+        let rows = self.worktrees().map_or_else(
+            |error| error.to_string(),
+            |worktrees| crate::context::worktree_rows(&worktrees),
+        );
+        errors::server::context_worktree_unknown()
+            .worktree(self.worktree.as_str())
+            .worktrees(rows)
+            .error()
+    }
+
+    fn start(&self) -> Result<Arc<Path>, RiftError> {
+        let worktrees = self.worktrees()?;
+        worktrees
+            .iter()
+            .map(|worktree| worktree.root().join(&self.relative))
+            .find(|folder| folder.is_dir())
+            .map(Arc::from)
+            .ok_or_else(|| self.missing())
+    }
+}
+
+/// Repository discovery shared by the projects and profiles of one proxy.
+#[derive(Default)]
+struct ConnectionRepositories {
+    checkouts: BTreeMap<PathBuf, (PathBuf, rift_protocol::context::Worktree)>,
+    #[cfg(test)]
+    discoveries: usize,
+}
+
+impl ConnectionRepositories {
+    fn of(&mut self, root: &Path) -> Option<ConnectionRepository> {
+        // A folder missing at startup has no retained checkout to recover.
+        if !root.is_dir() {
+            return None;
+        }
+        // Find the nearest Git entry so a nested repository keeps its own identity.
+        let checkout = root
+            .ancestors()
+            .find(|folder| folder.join(".git").exists())?;
+        if !self.checkouts.contains_key(checkout) {
+            let repository = rift_history::Repository::open(root).ok()?;
+            let worktrees = repository.worktrees().ok()?;
+            #[cfg(test)]
+            {
+                self.discoveries += 1;
+            }
+            for worktree in worktrees {
+                let name = worktree
+                    .name()
+                    .map_or(rift_protocol::context::Worktree::Main, |name| {
+                        rift_protocol::context::Worktree::Name(name.to_owned())
+                    });
+                self.checkouts.insert(
+                    worktree.root().to_path_buf(),
+                    (repository.common_directory().to_path_buf(), name),
+                );
+            }
+        }
+        let (common, worktree) = self.checkouts.get(checkout)?;
+        Some(ConnectionRepository {
+            common: common.clone(),
+            relative: root.strip_prefix(checkout).ok()?.to_path_buf(),
+            worktree: worktree.clone(),
+        })
+    }
 }
 
 /// The proxy's one upstream connection and the generation counter that
@@ -618,6 +726,10 @@ impl RiftProxy {
         server: &ServerConfiguration,
         registrations: projects::Registrations,
     ) -> Self {
+        let root: Arc<Path> = registrations
+            .primary_root()
+            .map_or_else(|| Arc::from(root), Arc::from);
+        let mut repositories = ConnectionRepositories::default();
         let backends = registrations
             .entries()
             .map(|(name, root)| {
@@ -627,6 +739,7 @@ impl RiftProxy {
                     identity.clone(),
                     output,
                     forward_budget(server),
+                    repositories.of(root),
                 );
                 backend.accepted_root = Some(Arc::from(root));
                 backend.project = registrations.naming(name).map(Arc::new);
@@ -634,11 +747,12 @@ impl RiftProxy {
             })
             .collect();
         let mut proxy = Self::for_owner(
-            root,
+            &root,
             SymbolNamespace::Local,
             identity,
             output,
             forward_budget(server),
+            repositories.of(&root),
         );
         proxy.accepted_root = registrations.primary_root().map(Arc::from);
         if let Some(primary) = registrations.primary_root() {
@@ -655,9 +769,11 @@ impl RiftProxy {
         identity: ProductIdentity,
         output: OutputPolicy,
         forward_budget: Duration,
+        repository: Option<ConnectionRepository>,
     ) -> Self {
         Self {
             root: Arc::from(root),
+            repository,
             accepted_root: None,
             owner,
             identity: Arc::new(identity),
@@ -690,8 +806,8 @@ impl RiftProxy {
 
     /// The worktree the `context` string of `request` names, resolved in the repository
     /// that holds this proxy's root; `None` for a call without one, which reads the only
-    /// checkout. A comparison names it in the side that reads live files, see
-    /// [`change::live_side`].
+    /// checkout. A comparison prefers the side that reads live files, see
+    /// [`change::route_side`].
     ///
     /// A context that names a profile routes the profile's backend to that profile's root
     /// inside the named worktree; one without a profile routes this proxy to the worktree.
@@ -720,14 +836,14 @@ impl RiftProxy {
             Some(serde_json::Value::String(value)) => {
                 Some(rift_protocol::context::ReadContext::parse(value)?)
             }
-            _ => change::live_side(request),
+            _ => change::route_side(request),
         };
         let Some(context) = context else {
             return Ok(None);
         };
-        let start = self.context_start(&context)?;
+        let start = self.context_start(&context).await?;
         let project = context.project().map(str::to_owned);
-        let (route, profile, projects) =
+        let (mut call, profile) =
             context_routes(&start, context.without_project(), self.registered_folders()).await?;
         let key = match (project, profile) {
             (None, None) => None,
@@ -735,18 +851,14 @@ impl RiftProxy {
             (Some(project), None) => Some(project),
             (Some(project), Some(name)) => Some(identity::project_profile_key(&project, &name)),
         };
-        let forwarded_by = match key {
+        call.forwarded_by = match key {
             Some(key) => self
                 .backends
                 .get(&key)
                 .map(|backend| Arc::clone(&backend.root)),
             None => Some(Arc::clone(&self.root)),
         };
-        Ok(Some(CallRoute {
-            forwarded_by,
-            route,
-            projects,
-        }))
+        Ok(Some(call))
     }
 
     /// The served project with every registered project and profile this proxy forwards to;
@@ -800,7 +912,13 @@ impl RiftProxy {
             let own = unnamed.context.project().is_none();
             let Some(folder) = folder.as_ref().filter(|_| own) else {
                 if unnamed.required {
-                    one_checkout(self.context_start(&unnamed.context)?).await?;
+                    if own
+                        && !self.root.is_dir()
+                        && let Some(repository) = &self.repository
+                    {
+                        return Err(repository.missing());
+                    }
+                    one_checkout(self.context_start(&unnamed.context).await?).await?;
                 }
                 continue;
             };
@@ -819,12 +937,20 @@ impl RiftProxy {
     /// # Errors
     /// Returns `context_project_unknown` with one row per registered project for a project
     /// no registration names.
-    fn context_start(
+    async fn context_start(
         &self,
         context: &rift_protocol::context::ReadContext,
     ) -> Result<Arc<Path>, RiftError> {
         match context.project() {
             Some(project) => self.project_start(project),
+            None if !self.root.is_dir() => {
+                let Some(repository) = self.repository.clone() else {
+                    return Ok(Arc::clone(&self.root));
+                };
+                tokio::task::spawn_blocking(move || repository.start())
+                    .await
+                    .map_err(|error| errors::mcp::forward_failed().source(error).error())?
+            }
             None => Ok(Arc::clone(&self.root)),
         }
     }
@@ -836,15 +962,20 @@ impl RiftProxy {
     /// Returns `context_project_unknown` with one row per registered project for a project
     /// no registration names.
     fn project_start(&self, project: &str) -> Result<Arc<Path>, RiftError> {
-        self.registrations
-            .project_root(project)
-            .map(Arc::from)
-            .ok_or_else(|| {
-                errors::server::context_project_unknown()
-                    .project(project)
-                    .projects(self.registrations.listed_projects())
-                    .error()
-            })
+        let root = self.registrations.project_root(project).ok_or_else(|| {
+            errors::server::context_project_unknown()
+                .project(project)
+                .projects(self.registrations.listed_projects())
+                .error()
+        })?;
+        if let Some(registered) = self
+            .backends
+            .get(project)
+            .and_then(|backend| backend.project.as_ref())
+        {
+            registered.accept_root()?;
+        }
+        Ok(Arc::from(root))
     }
 
     /// The worktree that holds the working folder the client sends in `meta`, resolved
@@ -861,7 +992,8 @@ impl RiftProxy {
         let worktree = rift_protocol::context::Worktree::Path(folder);
         let context =
             rift_protocol::context::ReadContext::default().with_worktree(worktree.clone());
-        let _route = context_route(&self.root, context).await.ok()?;
+        let start = self.context_start(&context).await.ok()?;
+        let _route = context_route(&start, context).await.ok()?;
         Some(worktree)
     }
 
@@ -1046,8 +1178,13 @@ impl RiftProxy {
     fn start_connection(&self, attempt: Arc<ConnectAttempt>) {
         let proxy = self.clone();
         tokio::spawn(async move {
-            let connected =
-                connect_upstream_for_owner(&proxy.root, &proxy.owner, &proxy.identity).await;
+            let connected = match proxy
+                .context_start(&rift_protocol::context::ReadContext::default())
+                .await
+            {
+                Ok(root) => connect_upstream_for_owner(&root, &proxy.owner, &proxy.identity).await,
+                Err(error) => Err(error),
+            };
             let result = match connected {
                 Ok(running) => {
                     proxy.mirror_advertised(&running);
@@ -1131,7 +1268,23 @@ impl RiftProxy {
         request: ClientRequest,
         answer: fn(ServerResult) -> Option<Value>,
     ) -> Result<Result<Value, ErrorData>, RiftError> {
-        let request = self.routed(request)?;
+        if let Some(project) = &self.project {
+            project.accept_root()?;
+        }
+        let mut request = self.routed(request)?;
+        let reads_workspace = matches!(
+            request,
+            ClientRequest::CallToolRequest(_) | ClientRequest::ReadResourceRequest(_)
+        );
+        if reads_workspace && request.extensions().get::<WorktreeRoute>().is_none() {
+            if self.root.is_dir() {
+                request
+                    .extensions_mut()
+                    .insert(WorktreeRoute::for_root(&self.root)?);
+            } else if let Some(repository) = &self.repository {
+                return Err(repository.missing());
+            }
+        }
         let mut resends = Resends::default();
         let mut budget = self.forward_budget;
         let mut lost = None;
@@ -3428,11 +3581,11 @@ mod tests {
                     "from": "worktree=agent-a&revision=HEAD",
                     "to": "worktree=agent-a&staged=true",
                 }),
-                None,
+                Some(&agent),
             ),
             (
                 json!({"from": "revision=main", "to": "revision=feat/agent"}),
-                None,
+                Some(&main),
             ),
         ] {
             let mut request = tool_call("change", &named);
@@ -3514,6 +3667,373 @@ mod tests {
                 assert_eq!(resolved.context().value(), value, "{tool} {written}");
             }
         }
+        Ok(())
+    }
+
+    /// Addresses use the same worktree list as their call. The next call sees an edit
+    /// made after the first route was selected.
+    #[tokio::test]
+    async fn a_source_uses_the_worktrees_of_its_call() -> TestResult {
+        let (_directory, main, agent) = two_checkouts()?;
+        let proxy = RiftProxy::new(&main, test_identity(), OutputPolicy::All);
+        let meta = serde_json::Map::new();
+        let mut request = tool_call("sources", &json!({"context": "worktree=agent-a"}));
+        let route = proxy
+            .call_route(&mut request, &meta)
+            .await?
+            .ok_or("route")?;
+        let address = rift_protocol::identity::SourceAddress::parse(
+            "rift://source?namespace=local&worktree=agent-a&path=lib.rs",
+        )?;
+        let git = rift_history::Repository::open(&agent)?;
+        std::fs::write(
+            git.administrative_directory().join("HEAD"),
+            format!("{}\n", "0".repeat(40)),
+        )?;
+        super::CALL_ROUTE
+            .scope(route, async {
+                let mut checkouts = super::call_checkouts();
+                crate::context::accept_address(
+                    &mut checkouts,
+                    &agent,
+                    request.arguments.as_ref(),
+                    &address,
+                )?;
+                assert_eq!(
+                    checkouts
+                        .served(&agent)
+                        .map(rift_protocol::context::Worktree::as_str),
+                    Some("agent-a")
+                );
+                Ok::<_, rift_error::RiftError>(())
+            })
+            .await?;
+        let error = proxy
+            .call_route(&mut request, &meta)
+            .await
+            .expect_err("changed HEAD");
+        assert_eq!(error.slug(), errors::history::storage::SLUG);
+        Ok(())
+    }
+
+    /// Removing the client's checkout leaves the repository addressable through every
+    /// explicit context. A default read names the removed checkout and lists the others (#2035).
+    #[tokio::test]
+    async fn a_removed_client_checkout_keeps_explicit_context_routes() -> TestResult {
+        let (_directory, main, agent) = two_checkouts()?;
+        let proxy = RiftProxy::new(&agent, test_identity(), OutputPolicy::All);
+        rift_history::fixture::git(
+            &main,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                agent.to_str().ok_or("path")?,
+            ],
+        );
+        let meta = serde_json::Map::new();
+        for tool in ["symbols", "sources", "edges", "flows", "search", "change"] {
+            for context in ["worktree=.", "revision=main"] {
+                let arguments = if tool == "change" {
+                    json!({"from": context, "to": "worktree=."})
+                } else {
+                    json!({"context": context})
+                };
+                let route = proxy
+                    .call_route(&mut tool_call(tool, &arguments), &meta)
+                    .await?
+                    .ok_or("explicit context route")?;
+                assert_eq!(route.route.root(), Some(main.as_path()));
+            }
+            let mut unnamed = tool_call(tool, &json!({}));
+            let error = proxy
+                .call_route(&mut unnamed, &meta)
+                .await
+                .expect_err("the default checkout has been removed");
+            assert_eq!(error.slug(), errors::server::context_worktree_unknown::SLUG);
+            let text = error.to_string();
+            assert!(text.contains("agent-a"), "{text}");
+            assert!(text.contains("context: worktree=."), "{text}");
+        }
+        let mut commits = tool_call(
+            "change",
+            &json!({"from": "revision=main", "to": "revision=main"}),
+        );
+        let route = proxy
+            .call_route(&mut commits, &meta)
+            .await?
+            .ok_or("commit route")?;
+        assert_eq!(route.route.root(), Some(main.as_path()));
+        let mut removed = tool_call("symbols", &json!({"context": "worktree=agent-a"}));
+        let error = proxy
+            .call_route(&mut removed, &meta)
+            .await
+            .expect_err("removed checkout");
+        assert_eq!(error.slug(), errors::server::context_worktree_unknown::SLUG);
+        Ok(())
+    }
+
+    /// Reconnecting while the client folder is gone must not change its later default
+    /// resource reads. Discovery remains available while that folder is gone (#2035).
+    #[tokio::test]
+    async fn a_reconnected_client_reads_its_restored_worktree() -> TestResult {
+        let (_directory, main, agent) = two_checkouts()?;
+        crate::server::hermetic_workspace(&main, "")?;
+        rift_history::fixture::commit_all(&main, "configure workspace");
+        let identity = crate::identity::product_identity(crate::BuildCheckout::Unversioned).await?;
+        let proxy = RiftProxy::new(&agent, identity, OutputPolicy::All);
+        rift_history::fixture::git(
+            &main,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                agent.to_str().ok_or("worktree path")?,
+            ],
+        );
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let server = crate::serve_repository_elected(
+            crate::repository::repository_serving(&main).ok_or("repository")?,
+            shutdown.clone(),
+            rift_index::WorkspaceIndexLimits::default(),
+            crate::TokenCheck::Skipped,
+            crate::BuildCheckout::Unversioned,
+        )
+        .await?;
+        // No connection exists until after removal: start_connection chooses main.
+        let (peer, generation) = proxy.leased_peer(None).await?;
+        proxy
+            .forward(super::list_tools_request(None), |_| Some(()))
+            .await?;
+        let resources = super::ClientRequest::ListResourcesRequest(
+            rmcp::model::RequestOptionalParam::default(),
+        );
+        proxy.forward(resources, |_| Some(())).await?;
+        rift_history::fixture::git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                agent.to_str().ok_or("worktree path")?,
+                "HEAD",
+            ],
+        );
+        std::fs::write(agent.join("restored.md"), "# Restored worktree\n")?;
+        let answer = proxy
+            .forward_resource(ReadResourceRequestParams::new(crate::resource::MAP_URI))
+            .await?;
+        let ReadResourceResponse::Complete(answer) = answer else {
+            return Err("a map read completes".into());
+        };
+        let body = answer
+            .contents
+            .iter()
+            .find_map(|content| match content {
+                ResourceContents::TextResourceContents {
+                    text, mime_type, ..
+                } if mime_type.as_deref() == Some("application/json") => Some(text),
+                _ => None,
+            })
+            .ok_or("map JSON")?;
+        let map: rift_protocol::map::WorkspaceMap = serde_json::from_str(body)?;
+        assert!(
+            map.docs.iter().any(|path| path.0 == "restored.md"),
+            "{map:?}"
+        );
+        assert_eq!(proxy.leased_peer(None).await?.1, generation);
+        drop(peer);
+        if let Some(upstream) = proxy.upstream.lock().await.connected.take() {
+            upstream.running.cancel().await?;
+        }
+        shutdown.cancel();
+        let (guard, _, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        drop(guard);
+        Ok(())
+    }
+
+    /// A profile missing before connection startup keeps its missing-folder refusal.
+    #[tokio::test]
+    async fn a_profile_missing_at_proxy_start_keeps_its_folder_refusal() -> TestResult {
+        let (_directory, main, _agent) = two_checkouts()?;
+        let project = tempfile::tempdir()?;
+        let root = project.path().canonicalize()?;
+        let docs = root.join("docs");
+        std::fs::create_dir(&docs)?;
+        std::fs::write(root.join("rift.toml"), "[profiles.docs]\nroot = 'docs'\n")?;
+        rift_history::fixture::init(&root);
+        rift_history::fixture::commit_all(&root, "add project configuration");
+        let mut projects = rift_protocol::configuration::ProjectsConfiguration::default();
+        projects.insert("web".to_owned(), root.to_string_lossy().into_owned());
+        let configuration = rift_server::load_configuration(&main)?;
+        let registrations = super::projects::Registrations::accept(&main, &projects, &[], None)?
+            .with_profiles(&main, &configuration)?;
+        // Registrations were accepted, but the profile is already gone when connections start.
+        std::fs::rename(&docs, root.join("parked"))?;
+        let proxy = RiftProxy::with_configuration(
+            &main,
+            test_identity(),
+            OutputPolicy::All,
+            &configuration.server,
+            registrations,
+        );
+        let key = super::identity::project_profile_key("web", "docs");
+        let backend = &proxy.backends[&key];
+        let context = rift_protocol::context::ReadContext::default();
+        let expected = crate::context::resolve_context(&docs, &context)
+            .expect_err("the profile folder is missing");
+        let start = backend.context_start(&context).await?;
+        let actual = crate::context::resolve_context(&start, &context)
+            .expect_err("the missing profile keeps its folder refusal");
+        assert_eq!(actual.slug(), expected.slug());
+        assert!(
+            actual.to_string().contains("canonicalize workspace root"),
+            "{actual}"
+        );
+        Ok(())
+    }
+
+    /// Projects and profiles share one repository open and worktree listing at startup.
+    #[test]
+    fn registrations_discover_each_repository_once() -> TestResult {
+        let (_directory, main, agent) = two_checkouts()?;
+        let mut repositories = super::ConnectionRepositories::default();
+        let mut roots = vec![main.clone(), agent];
+        for number in 0..48 {
+            let root = main.join(format!(".claude/worktrees/checkout-{number}"));
+            rift_history::fixture::git(
+                &main,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "--detach",
+                    root.to_str().ok_or("worktree path")?,
+                    "HEAD",
+                ],
+            );
+            roots.push(root);
+        }
+        for root in roots {
+            for name in ["docs", "web", "api"] {
+                let profile = root.join(name);
+                std::fs::create_dir(&profile)?;
+                let repository = repositories.of(&profile).ok_or("repository identity")?;
+                assert_eq!(repository.relative, std::path::Path::new(name));
+            }
+        }
+        assert_eq!(repositories.discoveries, 1);
+        assert_eq!(repositories.checkouts.len(), 50);
+        Ok(())
+    }
+
+    /// A registered folder that disappears is refused before context resolution or a
+    /// server connection, with its name and path; restoring it restores the route (#2019).
+    #[tokio::test]
+    async fn a_missing_registered_folder_is_named_before_any_forward() -> TestResult {
+        use futures_util::FutureExt as _;
+        use rift_protocol::identity::SourceAddress;
+
+        let directory = tempfile::tempdir()?;
+        let primary = directory.path().join("primary");
+        let project = directory.path().join("web");
+        std::fs::create_dir(&primary)?;
+        std::fs::create_dir_all(project.join("docs"))?;
+        std::fs::write(
+            project.join("rift.toml"),
+            "[profiles.docs]\nroot = 'docs'\n",
+        )?;
+        let mut projects = rift_protocol::configuration::ProjectsConfiguration::default();
+        projects.insert("web".to_owned(), "../web".to_owned());
+        let configuration = rift_server::load_configuration(&primary)?;
+        let registrations = super::projects::Registrations::accept(&primary, &projects, &[], None)?
+            .with_profiles(&primary, &configuration)?;
+        let proxy = RiftProxy::with_configuration(
+            &primary,
+            test_identity(),
+            OutputPolicy::All,
+            &configuration.server,
+            registrations,
+        );
+        let no_meta = serde_json::Map::new();
+        let call = |tool| tool_call(tool, &json!({"context": "project=web"}));
+        proxy.call_route(&mut call("symbols"), &no_meta).await?;
+        let parked = directory.path().join("parked");
+        let absolute = rift_core::without_verbatim_prefix(&project.canonicalize()?)
+            .display()
+            .to_string();
+        std::fs::rename(&project, &parked)?;
+        let named = |error: &rift_error::RiftError| {
+            assert_eq!(error.slug(), errors::core::configuration_invalid::SLUG);
+            let text = error.to_string();
+            for detail in ["web", "../web", "rift.toml", "does not exist", &absolute] {
+                assert!(text.contains(detail), "{text}");
+            }
+        };
+        for tool in ["symbols", "sources", "edges", "flows", "search", "change"] {
+            let mut request = if tool == "change" {
+                tool_call(tool, &json!({"from": "project=web"}))
+            } else {
+                call(tool)
+            };
+            let error = proxy
+                .call_route(&mut request, &no_meta)
+                .await
+                .expect_err("the missing registered folder is refused");
+            named(&error);
+        }
+        let source = SourceAddress::parse("rift://source?namespace=local&project=web&path=lib.rs")?;
+        for tool in ["symbols", "sources", "edges", "flows"] {
+            let request = tool_call(tool, &json!({"source": source.as_str()}));
+            let error = proxy
+                .source_selected_backend(&request, Some(&source))
+                .expect_err("source selection preserves the configuration refusal");
+            named(&error);
+        }
+        for key in ["web", "web:docs"] {
+            let backend = &proxy.backends[key];
+            // A connected upstream that waits forever makes forwarding observable as Pending.
+            // The folder refusal must be ready before the request can reach it.
+            let (running, _kept_alive) = direct_upstream();
+            backend.upstream.lock().await.connected = Some(Upstream {
+                running,
+                generation: 1,
+            });
+            let error = backend
+                .forward_read(tool_call("sources", &json!({})))
+                .now_or_never()
+                .ok_or("the folder refusal is ready before forwarding")?
+                .expect_err("the missing folder is refused before using the upstream");
+            named(&error);
+            let upstream = backend.upstream.lock().await.connected.take();
+            if let Some(upstream) = upstream {
+                upstream.running.cancel().await?;
+            }
+            let source = SourceAddress::parse(&format!(
+                "rift://source?namespace=local&project=web&worktree=.{}&path=lib.rs",
+                if key == "web" { "" } else { "&profile=docs" },
+            ))?;
+            let error = proxy
+                .source_backend(&source)
+                .err()
+                .ok_or("source folder refusal")?;
+            assert!(error.message.contains("../web"), "{error}");
+        }
+        let mut own = tool_call("symbols", &json!({"context": "worktree=."}));
+        proxy.call_route(&mut own, &no_meta).await?;
+        std::fs::rename(&parked, &project)?;
+        proxy.call_route(&mut call("symbols"), &no_meta).await?;
+        assert_eq!(
+            proxy.project_start("web")?.as_ref(),
+            project.canonicalize()?
+        );
+        let source = SourceAddress::parse("rift://source?namespace=local&project=web&path=lib.rs")?;
+        assert!(std::ptr::eq(
+            proxy.source_backend(&source)?,
+            &raw const proxy.backends["web"]
+        ));
         Ok(())
     }
 

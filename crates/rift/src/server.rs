@@ -2307,7 +2307,7 @@ fn restricted_query(
 ///
 /// The metrics database is read directly, so a workspace whose server has stopped still
 /// answers, with no server, no index database, and no valid `rift.toml`. A workspace
-/// holding no `.rift/metrics` prints nothing, says so on stderr, and creates no state
+/// without a metrics database prints nothing, says so on stderr, and creates no state
 /// directory.
 ///
 /// The records print through `rift-tracing`'s [`LogLines`], in UTC: as a stored page, each
@@ -2319,7 +2319,16 @@ async fn print_logs(
     mode: &LogsMode,
     output: &Output,
 ) -> Result<(), RiftError> {
-    let Some(reader) = WorkspaceStorage::open_logs(root) else {
+    let root = root.to_path_buf();
+    let reader = tokio::task::spawn_blocking(move || WorkspaceStorage::open_logs(&root))
+        .await
+        .map_err(|error| {
+            errors::cli::server_logs_unavailable()
+                .operation("locate recorded logs")
+                .detail(error.to_string())
+                .error()
+        })?;
+    let Some(reader) = reader else {
         if output.stderr.format == Format::Human {
             output.write(
                 Stream::Stderr,

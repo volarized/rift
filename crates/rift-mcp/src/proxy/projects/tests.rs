@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use rift_protocol::configuration::ProjectsConfiguration;
@@ -133,9 +133,8 @@ fn malformed_cli_paths_and_missing_or_file_roots_are_refused() -> TestResult {
         ("missing", "the folder `missing` does not exist"),
         ("file", "`file` is not a folder"),
     ] {
-        let entry = format!("app={path}");
-        let error = Registrations::accept(directory.path(), &saved, &[entry], None)
-            .expect_err("no folder is refused");
+        let error = super::accept_entry(directory.path(), ("app", path), None)
+            .expect_err("configuration writes require an existing folder");
         assert!(error.to_string().contains(detail), "{error}");
     }
     Ok(())
@@ -470,6 +469,7 @@ fn profile_key_already_registered_is_refused_instead_of_replaced() -> TestResult
             ),
         ]),
         written: BTreeMap::from([("api".to_owned(), "../api".to_owned())]),
+        saved: BTreeSet::from(["api".to_owned()]),
         primary: Some(primary.canonicalize()?),
         refused: BTreeMap::new(),
     };
@@ -588,5 +588,77 @@ fn refused_project_configuration_names_its_file_as_the_registration_writes_it() 
             "{refusal}"
         );
     }
+    Ok(())
+}
+
+/// A CLI replacement names the option in its refusal; an identical saved entry names
+/// the file that still registers it (#2019).
+#[test]
+fn a_folder_refusal_names_the_registration_in_use() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let primary = directory.path().join("primary");
+    let project = directory.path().join("web");
+    let saved_project = directory.path().join("saved");
+    for path in [&primary, &project, &saved_project] {
+        std::fs::create_dir(path)?;
+    }
+    let mut cases = Vec::new();
+    for (saved_path, origin) in [
+        ("../saved", "rift mcp --project web=../web"),
+        ("../web", "rift.toml [projects]"),
+    ] {
+        let saved = ProjectsConfiguration(BTreeMap::from([("web".into(), saved_path.into())]));
+        let accepted = Registrations::accept(&primary, &saved, &["web=../web".into()], None)?;
+        cases.push((accepted, origin));
+    }
+    std::fs::rename(&project, directory.path().join("parked"))?;
+    for (accepted, origin) in cases {
+        let error = accepted
+            .naming("web")
+            .ok_or("registered project")?
+            .accept_root()
+            .expect_err("missing registered folder");
+        assert!(error.to_string().contains(origin), "{error}");
+    }
+    Ok(())
+}
+
+/// A missing folder and a file stay registered, with a refusal only when selected (#2033).
+#[test]
+fn unavailable_project_folders_do_not_refuse_other_registrations() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    std::fs::write(root.join("file"), "source")?;
+    std::fs::create_dir(root.join("ready"))?;
+    let saved = ProjectsConfiguration(BTreeMap::from([
+        ("web".into(), "missing/web".into()),
+        ("file".into(), "file".into()),
+        ("ready".into(), "ready".into()),
+    ]));
+    let configuration = rift_server::load_configuration(&root)?;
+    let accepted =
+        Registrations::accept(&root, &saved, &[], None)?.with_profiles(&root, &configuration)?;
+    assert_eq!(
+        accepted.names().collect::<Vec<_>>(),
+        ["file", "ready", "web"]
+    );
+    accepted
+        .naming("ready")
+        .ok_or("ready registration")?
+        .accept_root()?;
+    for (name, reason) in [("web", "does not exist"), ("file", "is not a folder")] {
+        let error = accepted
+            .naming(name)
+            .ok_or("unavailable registration")?
+            .accept_root()
+            .expect_err("only the selected unavailable folder is refused");
+        assert!(error.to_string().contains(name), "{error}");
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+    std::fs::create_dir_all(root.join("missing/web"))?;
+    accepted
+        .naming("web")
+        .ok_or("restored registration")?
+        .accept_root()?;
     Ok(())
 }

@@ -127,11 +127,8 @@ start`, `stop`, `restart`, and `status` in any worktree act on that server. A fo
 has a server of its own. When you run `git init` in such a folder or remove `.git`, a new server
 takes over within seconds, and open agents continue with it.
 
-On Windows, run `rift server stop` before `git worktree remove` for a worktree the server
-serves. Windows does not delete the worktree's `.rift/metrics` database while the server holds
-it open. A worktree with no request for the `[server] idle_timeout` span is released, and Git
-then removes it without a stop. Run `rift server stop` before you delete `.git` too: Windows
-keeps the files there that the server holds open.
+You can run `git worktree remove` while the server serves the other worktrees. On Windows,
+run `rift server stop` before deleting `.git` because Windows keeps the files the server holds open.
 
 ### rift server start
 
@@ -160,6 +157,10 @@ A repository's server has one row, and its path names the repository's main work
 ### rift server logs
 
 <CliCommand path="server logs" />
+
+Run `rift server logs` in the worktree whose records you want to read. On Windows, Rift keeps
+logs for linked worktrees under `.rift/linked-logs` in the common Git directory. Elsewhere,
+including the main worktree, the database is `.rift/metrics`.
 
 ## rift mcp
 

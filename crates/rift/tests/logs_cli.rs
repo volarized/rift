@@ -169,6 +169,66 @@ async fn a_component_filter_returns_only_that_component() -> TestResult {
 }
 
 #[tokio::test]
+async fn the_logs_command_reads_the_linked_checkout_store() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let main = directory.path().join("main");
+    std::fs::create_dir(&main)?;
+    rift_history::fixture::init(&main);
+    std::fs::write(main.join("lib.rs"), "pub fn example() {}\n")?;
+    rift_history::fixture::commit_all(&main, "add source");
+    let linked = directory.path().join("agent-a");
+    rift_history::fixture::git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            linked.to_str().ok_or("temporary path is UTF-8")?,
+            "HEAD",
+        ],
+    );
+    let storage = rift_mcp::WorkspaceStorage::open(&linked).await?;
+    let store = storage.logs();
+    let folder = if cfg!(windows) {
+        main.join(".git/.rift/linked-logs")
+    } else {
+        linked.join(".rift")
+    };
+    assert!(
+        store
+            .path()
+            .canonicalize()?
+            .starts_with(folder.canonicalize()?)
+    );
+    let message = "linked workspace ready";
+    store
+        .append(
+            [LogRecord::new(
+                1,
+                "info",
+                "rift",
+                "index",
+                "index.build",
+                message,
+                "{}",
+            )],
+            1_000,
+        )
+        .await?;
+    let printed = run_rift(&linked, &["server", "logs"]).await?;
+    require_success(&printed, "linked worktree logs")?;
+    assert!(
+        printed_lines(&printed)
+            .iter()
+            .any(|line| line.ends_with(message))
+    );
+    store
+        .close(tokio::time::Instant::now() + RECORDED_WAIT_MAX)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_logs_command_prints_and_tails_records_in_store_order() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path();

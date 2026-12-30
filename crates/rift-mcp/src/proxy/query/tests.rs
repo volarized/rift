@@ -1671,3 +1671,43 @@ fn a_cancelled_query_writes_no_hits_of_its_producers() -> TestResult {
     assert_eq!(error.slug(), errors::search::query_cancelled::SLUG);
     Ok(())
 }
+
+/// Every project of an `all` search must be readable before any producer is asked.
+/// A missing folder refuses the whole answer with its registration and a way out (#2019).
+#[tokio::test]
+async fn all_scope_refuses_a_missing_folder_before_reading_any_project() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let primary = directory.path().join("primary");
+    let registered = directory.path().join("api");
+    std::fs::create_dir(&primary)?;
+    std::fs::create_dir(&registered)?;
+    let proxy = proxy_with_api(&primary, &registered)?;
+    let (local, _local) = connect_recording_upstream(&proxy).await?;
+    let (api, _api) = connect_recording_upstream(&proxy.backends["api"]).await?;
+    let absolute = rift_core::without_verbatim_prefix(&registered.canonicalize()?)
+        .display()
+        .to_string();
+    std::fs::rename(&registered, directory.path().join("parked"))?;
+    let request = pattern_search(":scope 'all';")?;
+    let error = proxy
+        .query_forward(&request)
+        .await
+        .expect_err("the entire search is refused");
+    assert_eq!(
+        error.slug(),
+        rift_error::errors::core::configuration_invalid::SLUG
+    );
+    let text = error.to_string();
+    for detail in [
+        "api",
+        &absolute,
+        "restore the folder",
+        "one available project",
+        "own scope",
+    ] {
+        assert!(text.contains(detail), "{text}");
+    }
+    assert!(local.received().is_empty());
+    assert!(api.received().is_empty());
+    Ok(())
+}

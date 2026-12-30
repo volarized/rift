@@ -159,6 +159,7 @@ async fn serve_repository(
     let authority_root = canonical_folder("repository authority root", authority_root).await?;
     let common_directory =
         canonical_folder("repository common directory", common_directory).await?;
+    crate::storage::linked_logs::clean_at_start(&common_directory).await;
     let lanes = WorkerLanes::for_configuration(&server_configuration, Some(&authority_root))?;
     let identity = crate::identity::product_identity(checkout)
         .await
@@ -284,8 +285,40 @@ async fn start_worktree_activity(registry: &RepositoryWorkspaceRegistry, stop: &
     }
 }
 
+/// Retained directory and Git entry identities, without reading workspace contents.
+struct WorkspaceIdentity {
+    root: same_file::Handle,
+    git: Option<(PathBuf, same_file::Handle)>,
+}
+
+impl WorkspaceIdentity {
+    fn open(root: &Path) -> std::io::Result<Self> {
+        let git = root
+            .ancestors()
+            .map(|folder| folder.join(".git"))
+            .find(|entry| entry.exists())
+            .map(|entry| same_file::Handle::from_path(&entry).map(|handle| (entry, handle)))
+            .transpose()?;
+        Ok(Self {
+            root: same_file::Handle::from_path(root)?,
+            git,
+        })
+    }
+
+    fn matches(&self, root: &Path) -> bool {
+        let same_root =
+            same_file::Handle::from_path(root).is_ok_and(|current| current == self.root);
+        let same_git = self.git.as_ref().is_none_or(|(entry, handle)| {
+            same_file::Handle::from_path(entry).is_ok_and(|current| current == *handle)
+        });
+        same_root && same_git
+    }
+}
+
 /// One workspace's service and exclusive workspace-election lease.
 struct RepositoryWorkspace {
+    root_identity: Arc<WorkspaceIdentity>,
+    root_replaced: std::sync::atomic::AtomicBool,
     service: StreamableHttpService<RiftMcp, NeverSessionManager>,
     /// The workspace's server, read for its index status.
     server: RiftMcp,
@@ -303,6 +336,23 @@ struct RepositoryWorkspace {
     stop: CancellationToken,
     activity: Arc<IdleTracker>,
     lease: AsyncMutex<Option<Arc<ElectionGuard>>>,
+}
+
+impl RepositoryWorkspace {
+    fn http_service(
+        server: &RiftMcp,
+        stop: CancellationToken,
+    ) -> StreamableHttpService<RiftMcp, NeverSessionManager> {
+        let handler = server.clone();
+        StreamableHttpService::new(
+            move || Ok(handler.for_request()),
+            Arc::new(NeverSessionManager::default()),
+            StreamableHttpServerConfig::default()
+                .with_legacy_session_mode(false)
+                .with_json_response(true)
+                .with_cancellation_token(stop),
+        )
+    }
 }
 
 /// One request holds workspace activity until the service returns.
@@ -399,6 +449,9 @@ const WORKSPACE_HELD: (StatusCode, &str) = (
     "workspace already has a serving process",
 );
 
+/// A retained workspace belongs to a removed or replaced folder and is being released.
+const WORKSPACE_CHANGING: (StatusCode, &str) = (StatusCode::CONFLICT, "workspace folder changed");
+
 /// The refusal of a workspace outside the served repository.
 const WORKSPACE_OUTSIDE: (StatusCode, &str) = (
     StatusCode::CONFLICT,
@@ -432,7 +485,9 @@ impl RepositoryWorkspaceRegistry {
     /// a job client and a proxy classify, the limit refusal with the limit and the held
     /// count; every other one is its status and its text.
     async fn refusal_response(&self, refusal: (StatusCode, &'static str)) -> Response {
-        if refusal == WORKSPACE_HELD {
+        if refusal == WORKSPACE_CHANGING {
+            crate::http::WorkspaceRefusal::Changing.response()
+        } else if refusal == WORKSPACE_HELD {
             crate::http::WorkspaceRefusal::Held.response()
         } else if refusal == WORKSPACE_OUTSIDE {
             crate::http::WorkspaceRefusal::Outside.response()
@@ -1030,18 +1085,17 @@ impl RepositoryWorkspaceRegistry {
             return Err(Self::stopping());
         }
         let lease_root = root.clone();
-        let lease = self
+        let (lease, root_identity) = self
             .lanes
             .read
             .run_admitted(
                 permit,
                 "workspace.election",
                 self.stop.clone(),
-                move |_, _| Ok(claim(&lease_root)),
+                move |_, _| Ok(claim_workspace(&lease_root)),
             )
             .await
-            .map_err(|_| Self::stopping())?
-            .map_err(|_| WORKSPACE_HELD)?;
+            .map_err(|_| Self::stopping())??;
         let lease = Arc::new(lease);
         let storage = WorkspaceStorage::open_shared(&root, Arc::clone(&lease), &self.databases)
             .await
@@ -1088,20 +1142,14 @@ impl RepositoryWorkspaceRegistry {
         let syncs = crate::index_sync::ServedSyncs::new(server.clone(), Arc::clone(&activity));
         let compactions =
             crate::index_compact::ServedCompactions::new(server.clone(), Arc::clone(&activity));
-        let handler = server.clone();
-        let service = StreamableHttpService::new(
-            move || Ok(handler.for_request()),
-            Arc::new(NeverSessionManager::default()),
-            StreamableHttpServerConfig::default()
-                .with_legacy_session_mode(false)
-                .with_json_response(true)
-                .with_cancellation_token(service_stop.clone()),
-        );
+        let service = RepositoryWorkspace::http_service(&server, service_stop.clone());
         // The consumer starts once the workspace serves: no record names a workspace before
         // its first request.
         let log_consumer =
             RunningLogDrain::for_workspace(&root.display().to_string(), Arc::clone(&logs));
         Ok(RepositoryWorkspace {
+            root_identity,
+            root_replaced: std::sync::atomic::AtomicBool::new(false),
             service,
             server,
             syncs,
@@ -1126,6 +1174,16 @@ impl RepositoryWorkspaceRegistry {
         cell: &Arc<OnceCell<RepositoryWorkspace>>,
         select: impl FnOnce(&RepositoryWorkspace) -> Selected,
     ) -> Result<(Selected, RepositoryRequestActivity), (StatusCode, &'static str)> {
+        let identity = Arc::clone(&cell.get().ok_or(WORKSPACE_CHANGING)?.root_identity);
+        let current_root = root.to_path_buf();
+        let same_root = tokio::task::spawn_blocking(move || identity.matches(&current_root))
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "workspace identity check failed",
+                )
+            })?;
         let workspaces = self.workspaces.lock().await;
         if !workspaces
             .get(root)
@@ -1136,6 +1194,19 @@ impl RepositoryWorkspaceRegistry {
         let workspace = cell
             .get()
             .ok_or((StatusCode::SERVICE_UNAVAILABLE, "workspace is starting"))?;
+        if !same_root {
+            workspace
+                .root_replaced
+                .store(true, std::sync::atomic::Ordering::Release);
+            workspace.stop.cancel();
+            return Err(WORKSPACE_CHANGING);
+        }
+        if workspace
+            .root_replaced
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(WORKSPACE_CHANGING);
+        }
         if workspace.stop.is_cancelled() {
             return Err(Self::stopping());
         }
@@ -1502,21 +1573,28 @@ impl RepositoryWorkspaceRegistry {
             let Some(workspace) = cell.get() else {
                 continue;
             };
+            let replaced = workspace
+                .root_replaced
+                .load(std::sync::atomic::Ordering::Acquire);
             let idle = root != self.authority_root
                 && workspace
                     .activity
                     .unread_deadline(self.settings.idle_timeout())
                     .is_some_and(|deadline| deadline <= Instant::now());
             // The server's own stop cancels every workspace's and releases them itself.
-            let left =
-                !idle && !removed && workspace.stop.is_cancelled() && !self.stop.is_cancelled();
-            if !idle && !removed && !left {
+            let left = !idle
+                && !removed
+                && !replaced
+                && workspace.stop.is_cancelled()
+                && !self.stop.is_cancelled();
+            if !idle && !removed && !replaced && !left {
                 continue;
             }
-            let cause = match (removed, idle) {
-                (true, _) => "removed",
-                (false, true) => "idle",
-                (false, false) => "oldest",
+            let cause = match (removed, replaced, idle) {
+                (true, _, _) => "removed",
+                (false, true, _) => "replaced",
+                (false, false, true) => "idle",
+                (false, false, false) => "oldest",
             };
             workspace.stop.cancel();
             drop(workspaces);
@@ -1576,6 +1654,18 @@ fn warn_not_stored(error: &RiftError) {
         %error,
         "the worktree state could not be stored"
     );
+}
+
+/// Claims storage only after retaining the identities its workspace will serve.
+fn claim_workspace(
+    root: &Path,
+) -> Result<(ElectionGuard, Arc<WorkspaceIdentity>), (StatusCode, &'static str)> {
+    let identity = WorkspaceIdentity::open(root)
+        .map(Arc::new)
+        .map_err(|_| WORKSPACE_CHANGING)?;
+    claim(root)
+        .map(|lease| (lease, identity))
+        .map_err(|_| WORKSPACE_HELD)
 }
 
 /// The roots of `roots` that are no longer folders, read on a blocking thread. A read
@@ -4873,8 +4963,14 @@ mod tests {
         let (_directory, _linked_parent, main, linked) = main_and_edited_linked_worktree()?;
         let state = linked.join(rift_core::constants::RIFT_STATE_DIRECTORY);
         std::fs::create_dir_all(&state)?;
-        let metrics = state.join(rift_core::constants::METRICS_DATABASE_FILE_NAME);
-        std::fs::create_dir(metrics)?;
+        let directory = if cfg!(windows) {
+            let repository = rift_history::Repository::open(&linked)?;
+            crate::storage::linked_logs::locate(Some(&repository), &linked, &state, true)?.0
+        } else {
+            state
+        };
+        let metrics = directory.join(rift_core::constants::METRICS_DATABASE_FILE_NAME);
+        std::fs::create_dir_all(metrics)?;
         let server = repository_server(&main).await?;
         let answer = changes_between(&server, (&linked, &main)).await?;
         assert_ne!(answer.is_error, Some(true), "{answer:?}");
@@ -6250,18 +6346,11 @@ mod tests {
 
     /// A worktree whose folder is removed stops being served on the next release pass,
     /// active or not, and the process keeps serving the main worktree.
-    ///
-    /// Windows deletes no file that a handle holds without `FILE_SHARE_DELETE`, and SQLite
-    /// opens the worktree's metrics database so. There the served worktree cannot be
-    /// removed: the test proves that the metrics database alone holds it, and removes the
-    /// worktree once the process released it as idle.
     #[tokio::test]
     async fn a_removed_worktree_is_released_and_the_others_stay_served()
     -> Result<(), Box<dyn std::error::Error>> {
         let _log = diagnostic_log()?;
         let (_main_directory, linked_parent, main, linked) = main_and_linked_worktree()?;
-        #[cfg(windows)]
-        crate::server::hermetic_workspace(&main, "[server]\nidle_timeout = \"10s\"\n")?;
         let server = repository_server(&main).await?;
         let _ = repository_symbol(&server, &main, "amber").await?;
         let _ = repository_symbol(&server, &linked, "cedar").await?;
@@ -6273,31 +6362,11 @@ mod tests {
         );
 
         #[cfg(windows)]
-        {
-            const SHARING_VIOLATION: i32 = 32;
-            let held = held_against_deletion(&linked)?;
-            let metrics_database = |path: &Path| {
-                path.parent().is_some_and(|state| state.ends_with(".rift"))
-                    && path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.starts_with("metrics"))
-            };
-            assert!(
-                !held.is_empty()
-                    && held.iter().all(|(path, code)| {
-                        *code == Some(SHARING_VIOLATION) && metrics_database(path)
-                    }),
-                "the open metrics database alone holds the served worktree: {held:?}"
-            );
-            keep_one_until_others_release(&server, &main, "amber", 1, tokio::time::Instant::now())
-                .await?;
-            assert_eq!(
-                held_against_deletion(&linked)?,
-                Vec::new(),
-                "a released worktree holds nothing"
-            );
-        }
+        assert_eq!(
+            held_against_deletion(&linked)?,
+            Vec::new(),
+            "a served worktree shares deletion of every file"
+        );
         // Named as it was added: Git refuses the verbatim path Windows canonicalizes to.
         let added = linked_parent.path().join("linked");
         rift_history::fixture::git(
@@ -6323,13 +6392,254 @@ mod tests {
         Ok(())
     }
 
+    /// Replacing a retained worktree cannot serve the old index or its configuration
+    /// refusal. The first request gets the same-request refusal until release (#2036).
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_recreated_worktree_refuses_the_old_service_until_release()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, parent, main, linked) = main_and_linked_worktree()?;
+        let mut registry = unserved_registry_of(&main, 2)?;
+        registry.common_directory = rift_history::Repository::open(&main)?
+            .common_directory()
+            .to_path_buf();
+        let registry = Arc::new(registry);
+        let workspace = registry
+            .build_workspace(linked.clone())
+            .await
+            .map_err(|error| format!("build: {error:?}"))?;
+        let cell = Arc::new(tokio::sync::OnceCell::new());
+        cell.set(workspace)
+            .map_err(|_| "workspace cell must be empty")?;
+        registry
+            .workspaces
+            .lock()
+            .await
+            .insert(linked.clone(), Arc::clone(&cell));
+        // Keep the old directory alive to make replacement deterministic without a pause.
+        std::fs::rename(&linked, parent.path().join("parked"))?;
+        rift_history::fixture::git(&main, &["worktree", "remove", "--force", "linked"]);
+        rift_history::fixture::git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                linked.to_str().ok_or("worktree path")?,
+                "HEAD",
+            ],
+        );
+        std::fs::write(linked.join("lib.rs"), "pub fn recreated() {}\n")?;
+        let refused = registry.active_workspace(&linked, &cell, |_| ()).await;
+        assert!(matches!(refused, Err(refusal) if refusal == super::WORKSPACE_CHANGING));
+        assert!(cell.get().ok_or("retained workspace")?.stop.is_cancelled());
+        let response = registry.refusal_response(super::WORKSPACE_CHANGING).await;
+        assert_eq!(
+            crate::http::WorkspaceRefusal::named_by(response.headers()),
+            Some(crate::http::WorkspaceRefusal::Changing)
+        );
+        let entry = crate::index_management::worktree_states(&main)?
+            .into_iter()
+            .find(|entry| entry.root == linked)
+            .ok_or("replacement worktree")?;
+        let state = crate::index_management::WorktreeState::Queued;
+        crate::index_management::set_worktree_state(
+            &main,
+            (entry.name.as_deref(), entry.created),
+            state.clone(),
+        )?;
+        let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+            .capture("rift_mcp::repository_http=info")
+            .install()?;
+        registry.evict_released().await;
+        drop(recorder);
+        assert!(drain.queued_records().iter().any(|record| {
+            record.message() == "workspace released" && record.fields().contains("replaced")
+        }));
+        let stored = crate::index_management::worktree_states(&main)?
+            .into_iter()
+            .find(|entry| entry.root == linked)
+            .ok_or("replacement worktree")?;
+        assert_eq!(stored.state, state);
+        assert!(!registry.workspaces.lock().await.contains_key(&linked));
+        let (server, active) = registry
+            .workspace_for(&linked, |workspace| workspace.server.clone())
+            .await
+            .map_err(|error| format!("reopen: {error:?}"))?;
+        drop(active);
+        assert_eq!(
+            workspace_source(server, &worktree_context(&linked)?).await?,
+            "pub fn recreated() {}"
+        );
+        registry
+            .shutdown(tokio::time::Instant::now() + STEP_MAX)
+            .await?;
+        Ok(())
+    }
+
+    /// Reads the complete local source through one admitted workspace's MCP service.
+    async fn workspace_source(
+        server: crate::RiftMcp,
+        context: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
+        let serving = tokio::spawn(async move {
+            let service = server
+                .serve(server_transport)
+                .await
+                .map_err(|error| error.to_string())?;
+            service.waiting().await.map_err(|error| error.to_string())?;
+            Ok::<_, String>(())
+        });
+        let client = ().serve(client_transport).await?;
+        let arguments = serde_json::json!({
+            "source": "rift://source?namespace=local&path=lib.rs", "context": context,
+        });
+        let request = CallToolRequestParams::new("sources")
+            .with_arguments(serde_json::from_value(arguments)?);
+        let result = client.call_tool(request).await?;
+        let source = result
+            .structured_content
+            .as_ref()
+            .and_then(|answer| answer["sources"][0]["text"].as_str())
+            .ok_or("the new workspace answers its source")?
+            .to_owned();
+        client.cancel().await?;
+        serving.await??;
+        Ok(source)
+    }
+
+    /// Identity checks of an open workspace do not need a read place. The held permit
+    /// is released only after the request answers (#2036).
+    #[tokio::test]
+    async fn an_open_workspace_answers_while_every_read_place_is_held()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = committed_workspace(directory.path())?;
+        let registry = Arc::new(unserved_registry(&root)?);
+        let workspace = registry
+            .build_workspace(root.clone())
+            .await
+            .map_err(|error| format!("build: {error:?}"))?;
+        let cell = Arc::new(tokio::sync::OnceCell::new());
+        cell.set(workspace)
+            .map_err(|_| "workspace cell must be empty")?;
+        registry.workspaces.lock().await.insert(root.clone(), cell);
+        let permits = registry.lanes.read.rayon_pool.current_num_threads();
+        let holder = Arc::clone(&registry.lanes.read.operations)
+            .acquire_many_owned(u32::try_from(permits)?)
+            .await?;
+        tokio::time::pause();
+        let ((), activity) = registry
+            .workspace_for(&root, |_| ())
+            .await
+            .map_err(|error| format!("an open workspace needs no read place: {error:?}"))?;
+        drop(activity);
+        drop(holder);
+        tokio::time::resume();
+        registry
+            .shutdown(tokio::time::Instant::now() + STEP_MAX)
+            .await?;
+        Ok(())
+    }
+
+    /// An oldest-worktree stop retains the 503 transport refusal that the proxy resends,
+    /// instead of reporting that an unchanged folder was replaced (#2036).
+    #[tokio::test]
+    async fn an_oldest_workspace_keeps_the_stopping_refusal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = committed_workspace(directory.path())?;
+        let registry = unserved_registry(&root)?;
+        let workspace = registry
+            .build_workspace(root.clone())
+            .await
+            .map_err(|error| format!("build: {error:?}"))?;
+        let cell = Arc::new(tokio::sync::OnceCell::new());
+        cell.set(workspace)
+            .map_err(|_| "workspace cell must be empty")?;
+        registry
+            .workspaces
+            .lock()
+            .await
+            .insert(root.clone(), Arc::clone(&cell));
+        cell.get().ok_or("retained workspace")?.stop.cancel();
+        let refusal = registry
+            .active_workspace(&root, &cell, |_| ())
+            .await
+            .err()
+            .ok_or("a stopping workspace refuses new requests")?;
+        assert_eq!(refusal, super::RepositoryWorkspaceRegistry::stopping());
+        let response = registry.refusal_response(refusal).await;
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(crate::http::WorkspaceRefusal::named_by(response.headers()).is_none());
+        registry
+            .shutdown(tokio::time::Instant::now() + STEP_MAX)
+            .await?;
+        Ok(())
+    }
+
+    /// Emptying and adding a worktree again keeps the folder's identity but replaces its
+    /// Git entry. That service must leave before the next request (#2036).
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn an_emptied_worktree_refuses_its_retained_service()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, parent, main, linked) = main_and_linked_worktree()?;
+        let registry = unserved_registry_of(&main, 2)?;
+        let workspace = registry
+            .build_workspace(linked.clone())
+            .await
+            .map_err(|error| format!("build: {error:?}"))?;
+        let cell = Arc::new(tokio::sync::OnceCell::new());
+        cell.set(workspace)
+            .map_err(|_| "workspace cell must be empty")?;
+        registry
+            .workspaces
+            .lock()
+            .await
+            .insert(linked.clone(), Arc::clone(&cell));
+        let folder = same_file::Handle::from_path(&linked)?;
+        let parked = parent.path().join("parked");
+        std::fs::create_dir(&parked)?;
+        for entry in std::fs::read_dir(&linked)? {
+            let entry = entry?;
+            std::fs::rename(entry.path(), parked.join(entry.file_name()))?;
+        }
+        rift_history::fixture::git(&main, &["worktree", "prune"]);
+        rift_history::fixture::git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                linked.to_str().ok_or("worktree path")?,
+                "HEAD",
+            ],
+        );
+        assert_eq!(folder, same_file::Handle::from_path(&linked)?);
+        let refusal = registry
+            .active_workspace(&linked, &cell, |_| ())
+            .await
+            .err()
+            .ok_or("the old service cannot read the new worktree")?;
+        assert_eq!(refusal, super::WORKSPACE_CHANGING);
+        registry.evict_released().await;
+        assert!(!registry.workspaces.lock().await.contains_key(&linked));
+        registry
+            .shutdown(tokio::time::Instant::now() + STEP_MAX)
+            .await?;
+        Ok(())
+    }
+
     /// Worktrees are added, read, and removed one after another while the server watches them.
     /// Every removal deletes its worktree whole, although each deleted file is a change the
     /// server captures.
-    ///
-    /// Windows deletes no worktree whose metrics database is open, as
-    /// [`a_removed_worktree_is_released_and_the_others_stay_served`] proves.
-    #[cfg(not(windows))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn every_worktree_added_beside_a_server_is_removed_whole()
     -> Result<(), Box<dyn std::error::Error>> {
