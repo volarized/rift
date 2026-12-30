@@ -527,8 +527,10 @@ rift config set telemetry.disabled true
 
 [`rift config set`](/docs/cli#rift-config-set) takes a property path and a value, and updates the
 current directory's `rift.toml`, preserving other values and comments. The path must name a
-property of the configuration schema. A string property takes the value as written; any other
-value is read as TOML, such as `true`, `3`, or `['src/**']`, and must match the property's type.
+property of the configuration schema. A property that takes a string takes the value as written,
+such as `languages.rust.lsp.command rust-analyzer`. When the property also takes a list or a
+table, a value that starts with `[` or `{` is read as TOML. Any other property reads the value as
+TOML, such as `true`, `3`, or `['src/**']`. The value must match the property's type.
 Name the property itself, such as `languages.rust.lsp.package_manager`: a path that names a table
 replaces the whole table. Unknown paths, wrong types, malformed documents, and symbolic-link
 targets are refused, and the file stays unchanged. The command also applies
@@ -888,8 +890,8 @@ profile root to narrow its files.
 rift config set languages.python.lsp.embedded ty
 ```
 
-A custom process remains available through `command`, a list with the executable followed by each
-literal argument. The shell needs quotes around the list:
+A custom process remains available through `command`: one executable name, or a list with the
+executable followed by each literal argument. The shell needs quotes around the list:
 
 ```sh
 rift config set languages.typescript.lsp.command "['node_modules/.bin/typescript-language-server', '--stdio']"

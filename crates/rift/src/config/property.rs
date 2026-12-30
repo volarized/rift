@@ -125,7 +125,11 @@ pub(super) fn resolve(
         })?;
     }
     let expected = types(&schema, node);
-    let value = if expected.len() == 1 && expected.contains("string") {
+    // Text stays text where the property takes it, unless it starts a list or a table of a
+    // property that takes one as well.
+    let text = expected.contains("string")
+        && (expected.len() == 1 || !argument.trim_start().starts_with(['[', '{']));
+    let value = if text {
         Value::from(argument)
     } else {
         argument.parse::<Value>().map_err(|_| {

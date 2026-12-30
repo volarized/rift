@@ -215,6 +215,48 @@ fn test_config_cli_sets_each_value_type_from_the_schema() -> TestResult {
     Ok(())
 }
 
+/// A property that takes text or a list, and one that takes text or a table, take plain text as
+/// written; a value that starts a list or a table is still read as one, and an incorrect one is
+/// refused. Regression for <https://github.com/volarized/rift/issues/2126>.
+#[test]
+fn test_config_cli_takes_plain_text_where_a_property_takes_text_or_a_list_or_table() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let path = root.path().join("rift.toml");
+    fs::write(&path, "[lsp.shared]\ncommand = ['shared-server']\n")?;
+    for [property, value] in [
+        ["languages.rust.lsp.command", "rust-analyzer"],
+        ["languages.python.lsp", "shared"],
+    ] {
+        let output = run(
+            root.path(),
+            home.path(),
+            &["config", "set", property, value],
+        )?;
+        assert!(output.status.success(), "{property} {value}: {output:?}");
+    }
+    let written = fs::read_to_string(&path)?;
+    assert!(written.contains("command = \"rust-analyzer\""), "{written}");
+    assert!(written.contains("lsp = \"shared\""), "{written}");
+    rift_server::load_configuration(root.path())?;
+    for [property, value] in [
+        ["languages.rust.lsp.command", "['rust-analyzer'"],
+        ["languages.rust.lsp.command", " [rust-analyzer]"],
+        ["languages.python.lsp", "{ command = "],
+    ] {
+        let output = run(
+            root.path(),
+            home.path(),
+            &["config", "set", property, value],
+        )?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{value} must be refused");
+        assert!(stderr.contains("is not a TOML value"), "{value}: {stderr}");
+        assert_eq!(fs::read_to_string(&path)?, written, "{value}");
+    }
+    Ok(())
+}
+
 /// Unknown paths, wrong types, values outside an enumeration, and the removed per-feature
 /// options are refused, and the file stays byte for byte.
 #[test]
