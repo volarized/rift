@@ -1,12 +1,11 @@
 ---
 title: Installation
-description: Install rift and configure your agent to use it in your project.
+description: Install Rift and keep it up to date.
 ---
 
 import { Accordion, Accordions } from "fumadocs-ui/components/accordion";
 
-Rift runs on your machine alongside your agents. To use it in a project, install the executable
-and configure your agent to launch it from the folder containing your codebase.
+To use Rift in your projects, please follow the installation instructions below.
 
 ## Install
 
@@ -42,12 +41,7 @@ After this, run `rift config recommend` to get instructions on project configura
 
 </PlatformTabs>
 
-The installer downloads the latest verified release for your platform and installs it for the
-current user. To install a specific version, set the `RIFT_VERSION` environment variable to its
-release tag.
-
-Each release archive carries `LICENSE.md` with Rift's license followed by the license notices of
-the third-party crates built into the executable.
+To install a specific version, set the `RIFT_VERSION` environment variable to its release tag.
 
 <Accordions>
 <Accordion title="On telemetry">
@@ -68,18 +62,6 @@ terminal and agent can find `rift`.
 
 </Accordion>
 </Accordions>
-
-## MCP configuration
-
-Before you run Rift in a repository you cloned, inspect its `rift.toml`: a language server it
-[configures](/docs/developer/configuration) starts with your OS permissions.
-
-After installing rift, start a new session with your agent and prompt it:
-
-```
-Use the rift CLI to install the rift skill and launch the initial index sync via:
-rift index sync --initial
-```
 
 ## Update
 

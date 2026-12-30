@@ -2,7 +2,7 @@
 
 import { useEffect, useRef } from "react";
 
-type Shape = "rift" | "dependencies" | "mcp";
+type Shape = "rift" | "mcp";
 
 const figures = {
   context: "tank.bin",
@@ -54,18 +54,6 @@ const triangle = [
 ];
 
 function sample(name: Shape, u: number, v: number, time: number) {
-  const phase = tau * v;
-  if (name === "dependencies") {
-    const side = u < 0.5 ? -1 : 1;
-    const angle = tau * u + time * 0.12;
-    const a = 0.31 * Math.cos(phase);
-    const b = 0.17 * Math.sin(phase);
-    return [
-      side * 0.17 + a * Math.cos(angle) - b * Math.sin(angle),
-      a * Math.sin(angle) + b * Math.cos(angle),
-    ];
-  }
-
   const edge = Math.floor(v * 3);
   const t = v * 3 - edge;
   // The parabolic outline and the interior strings meet the next side
