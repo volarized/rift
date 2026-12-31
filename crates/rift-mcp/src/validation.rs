@@ -7480,9 +7480,9 @@ fn publish_dependency_context_after(
 /// Rebuilds run one at a time and only the context publication lands beside one, so a
 /// pending candidate that meets a known `current` was captured from the publication
 /// `current` replaced: the same files, with the context now read. That context moves to
-/// the candidate when `change_set` moves nothing it was read from and the `[dependencies]`
-/// table is the one it was read under. A full rescan, another table, or a change to a value
-/// it was read from leaves the candidate pending, and the read starts again for it.
+/// the candidate when it kept the source policy and `[dependencies]` table, and
+/// `change_set` moves nothing the context was read from. New source rules can also
+/// invalidate the old read while it runs, so its failure belongs to the old policy.
 fn carrying_known_context(
     candidate: Arc<PublishedWorkspace>,
     current: &PublishedWorkspace,
@@ -7495,6 +7495,11 @@ fn carrying_known_context(
         && candidate.reads.dependency_context_state() == DependencyContextState::Pending
         && current.preparation.is_none()
         && current.reads.dependency_context_state() != DependencyContextState::Pending
+        && candidate
+            .source_policy
+            .as_ref()
+            .zip(current.source_policy.as_ref())
+            .is_some_and(|(candidate, current)| Arc::ptr_eq(candidate, current))
         && current.configuration.dependencies_configuration()
             == candidate.configuration.dependencies_configuration();
     let carried = comparable
@@ -15743,6 +15748,60 @@ pub(crate) mod tests {
             reader.reads.load(Ordering::Acquire),
             2,
             "the context is read again under the table that moved"
+        );
+        Ok(())
+    }
+
+    /// Old ignore rules can fail a dependency read while a capture under the new rules
+    /// is under way. The new publication needs its own context.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_moved_ignore_file_takes_no_context_failure_from_the_old_rules() -> TestResult {
+        use rift_server::DependencyContextState;
+
+        let directory = pinned_workspace()?;
+        let root = fs::canonicalize(directory.path())?;
+        for name in ["first", "second", "third", "fourth", "generated"] {
+            fs::write(
+                root.join(format!("{name}.rs")),
+                format!("pub fn {name}() {{}}\n"),
+            )?;
+        }
+        let ignore = root.join(".gitignore");
+        fs::write(&ignore, "unrelated.tmp\n")?;
+        let (mut context, _invalidations) = initial_preparation_context(&root)?;
+        let reader = HeldContextReader::install(&mut context);
+        pending_complete_publication(&context).await?;
+
+        fs::write(&ignore, "generated.rs\n")?;
+        context.validation.observe_whole_workspace()?;
+        let request = context.validation.take_pending();
+        let (capture, mut started, release) = held_capture();
+        let rebuild = super::rebuild_workspace(&context, request, capture);
+        let publish_between = async {
+            started.recv().await.ok_or("the capture must start")?;
+            reader.release();
+            let old = known_context_publication(&context).await;
+            tokio::task::spawn_blocking(move || release.send(())).await??;
+            assert!(matches!(
+                old.reads.dependency_context_state(),
+                DependencyContextState::Failed(_)
+            ));
+            TestResult::Ok(())
+        };
+        let settled = tokio::time::timeout(Duration::from_secs(20), async {
+            let (outcome, between) = tokio::join!(rebuild, publish_between);
+            between?;
+            assert_eq!(outcome?, RebuildOutcome::Published);
+            TestResult::Ok(known_context_publication(&context).await)
+        })
+        .await??;
+        assert_eq!(
+            settled.reads.dependency_context_state(),
+            DependencyContextState::Known
+        );
+        assert_eq!(
+            settled.reads.workspace_map().packages,
+            stable_candidate(&root, 0)?.reads.workspace_map().packages
         );
         Ok(())
     }
