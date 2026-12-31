@@ -135,12 +135,13 @@ impl LocalSymbolViewInput {
                 .operation("graph history acquisition")
                 .fail();
         }
-        for symbol in self.material.index.unestablished_objects() {
+        for symbol in selected_unestablished(&self.material.index, selection) {
             check_graph_projection(cancellation, deadline)?;
             let selected = match selection {
                 rift_search::sparql::SymbolSelection::All => true,
                 rift_search::sparql::SymbolSelection::Named(name) => symbol?.facts().name() == name,
-                rift_search::sparql::SymbolSelection::AnyNamed(names) => {
+                rift_search::sparql::SymbolSelection::AnyNamed(names)
+                | rift_search::sparql::SymbolSelection::NamedIn(names, _) => {
                     names.contains(symbol?.facts().name())
                 }
                 rift_search::sparql::SymbolSelection::Identified(_)
@@ -340,7 +341,8 @@ impl LocalSymbolViewInput {
         let is_module = |address: &SymbolAddress| !address.as_str().contains('#');
         // Every declaration of a symbol is asked for its name, so the ones the loop finds by
         // the name of a single declaration are among these.
-        let possible = index.objects_matching(|address, facts| {
+        let selected = names.iter().map(String::as_str).collect::<Vec<_>>();
+        let possible = index.objects_matching_names(&selected, None, |address, facts| {
             names.contains(facts.name())
                 || (is_module(address) && names.contains(&address.path().specifier()))
         });
@@ -368,13 +370,10 @@ impl LocalSymbolViewInput {
                 found.insert(address.clone());
             }
         }
-        for module in reads.index().undeclared_file_modules(|| Ok(())) {
-            let module = module?;
-            if names.contains(&module.path().specifier()) {
-                found.insert(module);
-            }
+        for name in names {
+            found.extend(reads.index().undeclared_file_modules_named(name));
         }
-        for symbol in index.unestablished_objects() {
+        for symbol in index.unestablished_declarations(Some(&selected), None) {
             if names.contains(symbol?.facts().name()) {
                 return Ok(None);
             }
@@ -499,7 +498,7 @@ impl LocalSymbolViewInput {
             }
         }
         let mut blanks = BTreeSet::new();
-        for symbol in index.unestablished_objects() {
+        for symbol in selected_unestablished(index, selection) {
             check()?;
             let symbol = symbol?;
             let contribution = symbol.assembled().contributions().first().ok_or_else(|| {
@@ -1204,22 +1203,19 @@ fn selected_modules<'view>(
     selection: rift_search::sparql::SymbolSelection<'view>,
     check: impl FnMut() -> Result<(), RiftError> + 'view,
 ) -> Box<dyn Iterator<Item = Result<SymbolAddress, RiftError>> + 'view> {
-    use rift_search::sparql::SymbolSelection;
-    match selection {
-        SymbolSelection::Named(name) => Box::new(
-            index
-                .undeclared_file_modules_named(name)
-                .into_iter()
-                .map(Ok),
-        ),
-        SymbolSelection::AnyNamed(names) => Box::new(names.iter().flat_map(move |name| {
-            index
-                .undeclared_file_modules_named(name)
-                .into_iter()
-                .map(Ok)
-        })),
-        _ => Box::new(index.undeclared_file_modules(check)),
-    }
+    let Some(names) = selected_names(selection) else {
+        return Box::new(index.undeclared_file_modules(check));
+    };
+    let language = selected_language(selection);
+    Box::new(names.into_iter().flat_map(move |name| {
+        index
+            .undeclared_file_modules_named(name)
+            .into_iter()
+            .filter(move |module| {
+                language.is_none_or(|value| module.language().identity_segment() == value)
+            })
+            .map(Ok)
+    }))
 }
 
 /// The established objects `selection` can name, for [`matches_symbol`] to compare. One
@@ -1234,9 +1230,51 @@ fn selected_objects<'view>(
     ),
 > {
     use rift_search::sparql::SymbolNode;
-    index.objects_matching(move |id, facts| {
+    let select = move |id: &SymbolAddress, facts: &rift_core::PortableSymbolFacts| {
         matches_symbol(selection, SymbolNode::Established(id), facts.name())
-    })
+    };
+    let language = selected_language(selection);
+    let objects: Box<dyn Iterator<Item = _> + 'view> = match selected_names(selection) {
+        Some(names) => Box::new(index.objects_matching_names(&names, language, select)),
+        None => Box::new(index.objects_matching(select)),
+    };
+    objects
+}
+
+/// A record can combine declarations in different languages. The blank node
+/// states the language of its assembled facts alone.
+fn selected_unestablished<'view>(
+    index: &'view rift_index::WorkspaceSymbolView,
+    selection: rift_search::sparql::SymbolSelection<'view>,
+) -> impl Iterator<Item = Result<rift_index::ReadableSymbol, RiftError>> + 'view {
+    let names = selected_names(selection);
+    let language = selected_language(selection);
+    index
+        .unestablished_declarations(names.as_deref(), language)
+        .filter(move |symbol| match symbol {
+            Ok(symbol) => {
+                language.is_none_or(|value| symbol.facts().language().identity_segment() == value)
+            }
+            Err(_) => true,
+        })
+}
+
+fn selected_language(selection: rift_search::sparql::SymbolSelection<'_>) -> Option<&str> {
+    match selection {
+        rift_search::sparql::SymbolSelection::NamedIn(_, language) => Some(language),
+        _ => None,
+    }
+}
+
+fn selected_names(selection: rift_search::sparql::SymbolSelection<'_>) -> Option<Vec<&str>> {
+    use rift_search::sparql::SymbolSelection;
+    match selection {
+        SymbolSelection::Named(name) => Some(vec![name]),
+        SymbolSelection::AnyNamed(names) | SymbolSelection::NamedIn(names, _) => {
+            Some(names.iter().map(String::as_str).collect())
+        }
+        _ => None,
+    }
 }
 
 /// Whether `selection` asks for the symbol at `address`, of which one declaration states `name`.
@@ -1249,6 +1287,8 @@ fn matches_symbol(
     name: &str,
 ) -> bool {
     use rift_search::sparql::{SymbolNode, SymbolSelection};
+    #[cfg(test)]
+    tests::VISITED.set(tests::VISITED.get() + 1);
     let named = |carries: &dyn Fn(&str) -> bool| {
         carries(name)
             || matches!(address, SymbolNode::Established(id)
@@ -1257,7 +1297,9 @@ fn matches_symbol(
     match selection {
         SymbolSelection::All => true,
         SymbolSelection::Named(selected) => named(&|name| name == selected),
-        SymbolSelection::AnyNamed(selected) => named(&|name| selected.contains(name)),
+        SymbolSelection::AnyNamed(selected) | SymbolSelection::NamedIn(selected, _) => {
+            named(&|name| selected.contains(name))
+        }
         SymbolSelection::Identified(selected) => {
             matches!(address, SymbolNode::Established(id) if selected == id.as_str())
         }

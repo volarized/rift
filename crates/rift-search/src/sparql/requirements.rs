@@ -20,6 +20,8 @@ pub enum SymbolSelection<'query> {
     Named(&'query str),
     /// Captured symbols with one of these exact names.
     AnyNamed(&'query BTreeSet<String>),
+    /// Captured symbols with one of these names and a source in this language.
+    NamedIn(&'query BTreeSet<String>, &'query str),
     /// One established canonical identity.
     Identified(&'query str),
     /// Every established identity in a list of symbol addresses.
@@ -206,8 +208,16 @@ impl GraphQuery {
         }
         // `VALUES`, `FILTER` and a pattern around an `OPTIONAL` can state the names as well.
         match (selection, &self.admission().symbol_names) {
-            (Some(SymbolSelection::All), Some(names)) if self.symbol_only() => {
-                Some(SymbolSelection::AnyNamed(names))
+            (Some(SymbolSelection::All | SymbolSelection::Named(_)), Some(names))
+                if self.symbol_only() =>
+            {
+                if let Some(language) = required_language(query_pattern(self)) {
+                    Some(SymbolSelection::NamedIn(names, language))
+                } else if selection == Some(SymbolSelection::All) {
+                    Some(SymbolSelection::AnyNamed(names))
+                } else {
+                    selection
+                }
             }
             (selection, _) => selection,
         }
@@ -1024,6 +1034,36 @@ fn uniform_path(path: &PropertyPathExpression) -> Option<(EdgeKind, bool, Option
         }
     }
     results.pop()
+}
+
+/// A language required of every subject. A joined VALUES table contributes no facts.
+fn required_language(mut expression: &QueryExpression) -> Option<&str> {
+    let patterns = loop {
+        expression = match expression {
+            QueryExpression::Bgp { patterns } => break patterns,
+            QueryExpression::Join { left, right } => match (left.as_ref(), right.as_ref()) {
+                (QueryExpression::Values { .. }, other)
+                | (other, QueryExpression::Values { .. }) => other,
+                _ => return None,
+            },
+            _ => return None,
+        };
+    };
+    let first = patterns.first()?;
+    if patterns
+        .iter()
+        .any(|pattern| pattern.subject != first.subject)
+    {
+        return None;
+    }
+    patterns.iter().find_map(|pattern| match &pattern.object {
+        TermPattern::Literal(value)
+            if property(pattern) == Some("language") && *value.datatype() == xsd::STRING =>
+        {
+            Some(value.value())
+        }
+        _ => None,
+    })
 }
 
 /// The symbols whose facts answer `patterns`, or `None` when these read another fact.
