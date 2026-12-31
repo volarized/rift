@@ -285,3 +285,22 @@ fn a_script_without_a_stated_format_loads_a_module_with_import() {
         assert_eq!(found.next().map(target), expected, "{metadata:?}");
     }
 }
+
+#[test]
+fn ambient_star_reexport_names_the_declaring_and_imported_modules() {
+    let source = r#"declare module "tools" { export function run(): void; }
+declare module "api" { export * from "tools"; }"#;
+    let result = resolution("typescript", &[("types.d.ts", source)], &[]);
+    assert!(
+        result.occurrences.iter().any(|edge| {
+            edge.role == ReferenceRole::Import
+                && edge
+                    .edge_from
+                    .as_ref()
+                    .is_some_and(|id| id.as_str() == "rift://symbol/typescript/api")
+                && target(edge) == "rift://symbol/typescript/tools"
+        }),
+        "{:?}",
+        result.occurrences
+    );
+}

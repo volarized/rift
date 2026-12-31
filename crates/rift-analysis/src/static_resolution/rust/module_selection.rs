@@ -615,9 +615,9 @@ impl ModuleSelection {
         }
         let mut admitted = BTreeMap::<_, BTreeSet<String>>::new();
         if let &[path] = paths {
-            // Only the crates whose module trees declare the file compile it.
-            admitted.insert(path, selections.into_keys().collect());
-            return admitted;
+            // A sole physical file needs no choice to be admitted. A crate can
+            // still select a projection of a different file at this module path.
+            admitted.insert(path, BTreeSet::new());
         }
         for (key, selection) in selections {
             let files = selection.unwrap_or_default();

@@ -1423,3 +1423,105 @@ fn shared_test_after_adding_another_root(second: bool) {
 fn shared_test_roots_keep_calls_in_their_own_package() {
     shared_test_after_adding_another_root(true);
 }
+
+#[test]
+fn same_named_tests_call_the_module_each_package_mounts() {
+    let files = [
+        ("one/tests/it.rs", "mod gate; fn run() { gate::live(); }"),
+        ("one/tests/gate.rs", "pub fn live() {}"),
+        (
+            "two/tests/it.rs",
+            "#[path = \"../../three/tests/gate.rs\"] mod gate; fn run() { gate::live(); }",
+        ),
+        ("three/tests/other.rs", "mod gate;"),
+        ("three/tests/gate.rs", "pub fn live() {}"),
+    ]
+    .map(|(path, text)| local_file(path, text));
+    let manifests = ["one", "two", "three"]
+        .map(|name| ProjectPath::new(format!("{name}/Cargo.toml")).expect("manifest"));
+    let metadata = [
+        PackageSource::new(
+            &manifests[0],
+            "[package]\nname='one'\nversion='0.1.0'\nautotests=false\n[[test]]\nname='it'\npath='tests/it.rs'\n",
+        ),
+        PackageSource::new(
+            &manifests[1],
+            "[package]\nname='two'\nversion='0.1.0'\nautotests=false\n[[test]]\nname='it'\npath='tests/it.rs'\n",
+        ),
+        PackageSource::new(
+            &manifests[2],
+            "[package]\nname='three'\nversion='0.1.0'\nautotests=false\n[[test]]\nname='other'\npath='tests/other.rs'\n",
+        ),
+    ];
+    let view = super::project_with_metadata(&files.each_ref(), &metadata, 1, None);
+    let mut calls = view
+        .static_occurrences()
+        .filter(|row| {
+            row.role == ReferenceRole::Call
+                && matches!(&row.target, NormalizedTarget::Symbol(id)
+                    if id.as_str() == "rift://symbol/rust/it/gate#live")
+        })
+        .map(|row| {
+            let target = row.target_binding.as_ref().expect("target");
+            (
+                row.binding.unit().key().as_str(),
+                target.unit().key().as_str(),
+            )
+        })
+        .collect::<Vec<_>>();
+    calls.sort_unstable();
+    assert_eq!(
+        calls,
+        [
+            ("one/tests/it.rs", "one/tests/gate.rs"),
+            ("two/tests/it.rs", "three/tests/gate.rs"),
+        ]
+    );
+}
+
+#[test]
+fn shared_child_keeps_its_library_and_test_addresses() {
+    let files = [
+        ("one/src/lib.rs", "#[cfg(test)] mod support;"),
+        (
+            "one/src/support.rs",
+            "#[path = \"support/key.rs\"] mod key;",
+        ),
+        (
+            "one/src/support/key.rs",
+            "pub fn get() { static VALUE: usize = 0; }",
+        ),
+        (
+            "one/tests/it.rs",
+            "#[path = \"../src/support.rs\"] mod support;",
+        ),
+        (
+            "two/src/lib.rs",
+            "#[cfg(test)] #[path = \"../../one/src/support/key.rs\"] mod other;",
+        ),
+    ]
+    .map(|(path, text)| local_file(path, text));
+    let manifests = ["one", "two"]
+        .map(|name| ProjectPath::new(format!("{name}/Cargo.toml")).expect("manifest"));
+    let metadata = [
+        PackageSource::new(&manifests[0], "[package]\nname='one'\nversion='0.1.0'\n"),
+        PackageSource::new(&manifests[1], "[package]\nname='two'\nversion='0.1.0'\n"),
+    ];
+    let view = super::project_with_metadata(&files.each_ref(), &metadata, 1, None);
+    let ids = view
+        .graph()
+        .records()
+        .iter()
+        .filter_map(|record| record.identity())
+        .map(rift_protocol::identity::SymbolAddress::as_str)
+        .collect::<BTreeSet<_>>();
+    for module in ["one/support/key", "it/support/key", "two/other"] {
+        for suffix in ["#get", "#get/VALUE"] {
+            let address = format!("rift://symbol/rust/{module}{suffix}");
+            assert!(
+                ids.contains(address.as_str()),
+                "missing {address} in {ids:?}"
+            );
+        }
+    }
+}
