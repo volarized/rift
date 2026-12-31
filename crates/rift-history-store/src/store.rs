@@ -369,6 +369,9 @@ impl HistoryStore {
                     .chain(DATABASE_COMPANION_SUFFIXES)
                     .map(|suffix| self.location.file(revision, suffix)),
             );
+            // The exclusive live lock keeps the revision's openers off this file.
+            let database = self.location.file(revision, DATABASE_SUFFIX);
+            files.push(rift_core::database_open_lock_path(&database));
         }
         files.push(self.location.file(key, FILL_LOCK_SUFFIX));
         for file in files {

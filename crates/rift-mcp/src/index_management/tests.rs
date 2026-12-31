@@ -715,8 +715,9 @@ async fn concurrent_source_history_and_workspace_open_the_same_fresh_wal_databas
         HistoryStore::open(&history)
     });
     gate.wait();
+    // The default of `search.timeouts.database`.
     let pooled =
-        WorkspaceDatabase::open(&db, DatabaseName::Index, DatabasePool::new(2, 1_000)).await?;
+        WorkspaceDatabase::open(&db, DatabaseName::Index, DatabasePool::new(2, 5_000)).await?;
     let _source = source.await??;
     let _history = stored.await??;
     assert_eq!(db.canonicalize()?, history_database.canonicalize()?);

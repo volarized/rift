@@ -3,6 +3,7 @@
 pub mod acceptance;
 mod capture;
 mod configuration;
+mod database_open_lock;
 mod file_key;
 mod identity;
 mod limits;
@@ -21,6 +22,7 @@ pub use configuration::{
     LanguageFileSelection, LanguageFileSelections, SourceVisibility, TextFileInclusion,
     configuration_violation_error, is_absolute_program,
 };
+pub use database_open_lock::{database_open_lock_path, open_database_lock_file};
 pub use file_key::{FileKey, FileState};
 pub use identity::{
     CompositionId, CompositionRevision, IndexRevision, ProviderId, ProviderRevision,

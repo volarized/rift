@@ -23,12 +23,13 @@
 //! altered.
 
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use rift_core::constants::{INDEX_DATABASE_FILE_NAME, WRITE_AHEAD_LOG_SUFFIX};
+use rift_core::{database_open_lock_path as open_lock_path, open_database_lock_file};
 use rift_error::{RiftError, errors};
 use rift_protocol::lock::IndexCompactStep;
 use rift_tracing::Refusal;
@@ -102,10 +103,6 @@ static PAGE_COUNT: rift_tracing::ObservableUpDownCounter<2> =
         "{page}",
         &["db.namespace", "sqlite.page.state"],
     );
-
-/// Suffix the open lock file appends to the database file's whole name: the
-/// database `.rift/index` is prepared under `.rift/index.lock`.
-const OPEN_LOCK_SUFFIX: &str = ".lock";
 
 /// A database `rift-index` owns below the workspace state directory.
 ///
@@ -1028,11 +1025,7 @@ impl OpenLock {
         pool: DatabasePool,
     ) -> Result<Self, RiftError> {
         let lock_path = open_lock_path(database_path);
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
+        let file = open_database_lock_file(&lock_path)
             .map_err(|source| name.failed(&lock_path, source))?;
         let deadline =
             tokio::time::Instant::now() + Duration::from_millis(u64::from(pool.busy_timeout_ms()));
@@ -1079,12 +1072,6 @@ fn is_pool_wait_timeout(failure: &toasty::Error) -> bool {
             .source()
             .and_then(std::error::Error::source)
             .is_some_and(|pool| pool.source().is_none())
-}
-
-/// The open lock file of the database at `database_path`: the suffix appended to
-/// the whole file name, beside the database.
-fn open_lock_path(database_path: &Path) -> PathBuf {
-    appended(database_path, OPEN_LOCK_SUFFIX)
 }
 
 /// Reports the size of the database file `path` of `name` and of its write-ahead log: two
@@ -2437,7 +2424,7 @@ mod tests {
         Ok(())
     }
 
-    /// A repository adapter can hold the new file without the open lock.
+    /// A connection opened directly through SQLite holds the new file without the open lock.
     /// Its rollback releases the journal switch for the pending workspace opener.
     #[tokio::test]
     async fn a_first_open_retries_the_journal_switch_while_a_repository_writer_finishes()
