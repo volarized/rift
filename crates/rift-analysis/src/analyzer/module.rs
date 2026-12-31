@@ -240,7 +240,19 @@ pub(crate) fn placed_aliases(
                     .get(export.target_path.as_str())
                     .ok_or_else(&invalid)?;
                 let placement = placements.get(target).ok_or_else(&invalid)?;
-                let path = placement.identity_path();
+                // An alias must name the contribution of the module it imports.
+                let projected = prepared
+                    .shared_rust_modules
+                    .get(&export.target_path)
+                    .into_iter()
+                    .flatten()
+                    .find(|module| {
+                        module.anchors().get(&export.target_qualified_name) == Some(&export.target)
+                    })
+                    .map(|module| module.provider_path(placement.identity_path()));
+                let path = projected
+                    .as_deref()
+                    .unwrap_or_else(|| placement.identity_path());
                 (
                     rift_core::declaration_address(
                         &selected[target].syntax.language().identity_segment(),

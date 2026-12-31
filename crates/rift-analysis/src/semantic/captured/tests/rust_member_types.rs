@@ -1347,3 +1347,79 @@ fn types_without_room_are_looked_up_in_every_publication() {
     }
     assert!(partly > 0, "no room held the results of some files only");
 }
+
+#[test]
+fn a_shared_module_keeps_the_calls_of_a_test_named_like_another_packages_test() {
+    shared_test_after_adding_another_root(false);
+}
+
+fn shared_test_after_adding_another_root(second: bool) {
+    let files = [
+        (
+            "one/src/lib.rs",
+            "#[path = \"../tests/support.rs\"] mod helpers;",
+        ),
+        (
+            "one/tests/it.rs",
+            "mod support; fn run() { support::helper(); }",
+        ),
+        (
+            "one/tests/support.rs",
+            "pub fn helper() { inner(); } fn inner() {}",
+        ),
+        ("two/src/lib.rs", "pub fn other() {}"),
+        (
+            "two/tests/it.rs",
+            if second {
+                "mod support; fn run() { support::helper(); }"
+            } else {
+                "fn main() {}"
+            },
+        ),
+        (
+            "two/tests/support.rs",
+            "pub fn helper() { inner(); } fn inner() {}",
+        ),
+    ]
+    .map(|(path, text)| local_file(path, text));
+    let manifests = ["one", "two"]
+        .map(|name| ProjectPath::new(format!("{name}/Cargo.toml")).expect("manifest"));
+    let metadata = [
+        PackageSource::new(
+            &manifests[0],
+            "[package]\nname='one'\nversion='0.1.0'\nautotests=false\n[[test]]\nname='it'\npath='tests/it.rs'\n",
+        ),
+        PackageSource::new(&manifests[1], "[package]\nname='two'\nversion='0.1.0'\n"),
+    ];
+    let files = files
+        .iter()
+        .take(5 + usize::from(second))
+        .collect::<Vec<_>>();
+    let first = super::project_with_metadata(&files[..4], &metadata, 1, None);
+    let cold = super::project_with_metadata(&files, &metadata, 2, None);
+    for suffix in [
+        "/it/support#helper",
+        "/it/support#inner",
+        "/one/helpers#inner",
+    ] {
+        assert!(cold.static_occurrences().any(|row| {
+            row.role == ReferenceRole::Call
+                && matches!(&row.target, NormalizedTarget::Symbol(id) if id.as_str().ends_with(suffix))
+        }), "missing call to {suffix}");
+    }
+    for name in ["one", "two"].iter().take(1 + usize::from(second)) {
+        let path = format!("{name}/tests/support.rs");
+        assert!(cold.static_occurrences().any(|row| {
+            row.role == ReferenceRole::Call && row.binding.unit().key().as_str() == path
+                && row.target_binding.as_ref().is_some_and(|binding| binding.unit() == row.binding.unit())
+                && matches!(&row.target, NormalizedTarget::Symbol(id) if id.as_str().ends_with("/it/support#inner"))
+        }), "missing call within {path}");
+    }
+    let warm = super::project_with_metadata(&files, &metadata, 2, Some(&first));
+    assert_equal(&warm, &cold, "adding the other test root");
+}
+
+#[test]
+fn shared_test_roots_keep_calls_in_their_own_package() {
+    shared_test_after_adding_another_root(true);
+}

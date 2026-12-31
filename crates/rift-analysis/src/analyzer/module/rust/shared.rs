@@ -17,7 +17,7 @@ type Inventory<'a> = BTreeMap<&'a str, &'a SelectedFile<'a>>;
 pub(crate) struct SharedRustModule {
     module: SymbolAddress,
     provider_suffix: String,
-    anchors: BTreeMap<String, SymbolAddress>,
+    anchors: super::file_rows::FileAnchors,
 }
 
 impl SharedRustModule {
@@ -26,22 +26,25 @@ impl SharedRustModule {
         &self.module
     }
 
-    #[cfg(test)]
-    pub(super) fn anchors(&self) -> &BTreeMap<String, SymbolAddress> {
+    pub(in crate::analyzer::module) fn anchors(&self) -> &super::file_rows::FileAnchors {
         &self.anchors
+    }
+
+    pub(in crate::analyzer::module) fn provider_path(&self, original: &str) -> String {
+        format!("{original}/{}", self.provider_suffix)
     }
 
     pub(crate) fn placement(
         self,
         original: &rift_syntax::DocumentPlacement,
     ) -> rift_syntax::DocumentPlacement {
-        let provider_path = format!("{}/{}", original.identity_path(), self.provider_suffix);
+        let provider_path = self.provider_path(original.identity_path());
         rift_syntax::DocumentPlacement::new(
             original.origin().clone(),
             original.unit().clone(),
             provider_path,
         )
-        .with_identity_anchors(self.anchors)
+        .with_shared_identity_anchors(Some(self.anchors), None)
         .with_module(Some(self.module))
     }
 }
@@ -449,6 +452,6 @@ pub(super) fn project(
     Some(SharedRustModule {
         module: module_identity(input, scope)?,
         provider_suffix: scope.join("::"),
-        anchors: declarations.declared.as_ref().clone(),
+        anchors: std::sync::Arc::clone(&declarations.declared),
     })
 }

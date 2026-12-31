@@ -49,7 +49,7 @@ struct ImportQualifierSites {
 }
 
 impl<'source> Index<'source> {
-    /// Adds the authored calls and type names with each shared source's written module owner:
+    /// Adds the references with each shared source's written module owner:
     /// those the earlier publication holds when it carries every Rust result, else resolved
     /// here and held for the next one.
     pub(in crate::static_resolution) fn resolve_rust_shared_sources(
@@ -73,6 +73,7 @@ impl<'source> Index<'source> {
             resolution.rust_shared_start.get_or_insert(start);
             resolution.occurrences.append_shared(&uses.rows);
         }
+        resolution.external.append_shared(&uses.external);
         if let Some(replay) = &resolution.replay {
             replay.hold_shared_uses(uses);
         }
@@ -83,7 +84,7 @@ impl<'source> Index<'source> {
         shared: &'source [StaticSource<'source>],
         namespace: &ModulePlacementInput<'_>,
     ) -> SharedUses {
-        let mut rows = Vec::new();
+        let mut rows = StaticResolution::default();
         let mut work = Work::new();
         let configurations = RustConfigurations::new(namespace);
         let admitted = |target| {
@@ -106,7 +107,8 @@ impl<'source> Index<'source> {
             self.rust_shared_references(&file, &mut work, &mut rows);
         }
         SharedUses {
-            rows: Arc::new(rows),
+            rows: Arc::new(rows.occurrences.take_unsealed()),
+            external: Arc::new(rows.external.take_unsealed()),
             used: work.used,
         }
     }
@@ -148,11 +150,7 @@ impl<'source> Index<'source> {
                 return;
             };
             file.rust_crate_context = Some(context);
-            let mut rows = Vec::new();
-            self.rust_shared_references(&file, work, &mut rows);
-            for occurrence in rows {
-                resolution.record(Some(occurrence));
-            }
+            self.rust_shared_references(&file, work, resolution);
         }
     }
 
@@ -160,7 +158,7 @@ impl<'source> Index<'source> {
         &self,
         file: &File<'source>,
         work: &mut Work,
-        rows: &mut Vec<StaticOccurrence>,
+        rows: &mut StaticResolution,
     ) {
         let symbols = file.document.facts.symbols().iter();
         let declared = symbols.filter(|symbol| {
@@ -172,76 +170,80 @@ impl<'source> Index<'source> {
             let range = symbol.item_range;
             (range.start, range.end, symbol)
         }));
-        for call in file.facts.calls() {
-            work.charge();
-            if matches!(
-                call.callee,
-                StaticCallee::Direct | StaticCallee::Qualified | StaticCallee::Member { .. }
-            ) && let Some(mut occurrence) = self.call_occurrence(file, call, work)
-                && self.rust_shared_owner(file, &declarations, call.range, &mut occurrence)
-            {
-                rows.push(occurrence);
+        let mut references = StaticResolution::default();
+        let mut next = self.resolve_file(file, work, &mut references);
+        while let Some(sites) = next {
+            next = self.resolve_deferred_sites(file, sites, work, &mut references);
+        }
+        let inputs = super::RustLateInputs::take(file, &mut references);
+        self.rust_extern_aliases(file, &inputs.extern_candidates, work, &mut references);
+        self.rust_receivers(file, work, &mut references);
+        self.rust_generic_uses(file, work, &mut references);
+        self.rust_argument_values(file, work, &mut references);
+        self.rust_import_qualifier_reads(file, work, &mut references);
+        self.rust_local_bindings(file, true, work, &mut references);
+        self.rust_parent_modules(file, &inputs.call_parent_sites, work, &mut references);
+        let mut owner =
+            |range, role| self.rust_shared_owner(file, &declarations, range, role, work);
+        for mut occurrence in references.occurrences.into_unsealed() {
+            if !matches!(
+                occurrence.target,
+                rift_provider::NormalizedTarget::Symbol(_)
+            ) {
+                continue;
+            }
+            occurrence.edge_from = occurrence
+                .edge_from
+                .or_else(|| owner(occurrence.callee_range, occurrence.role));
+            if occurrence.edge_from.is_some() {
+                rows.record(Some(occurrence));
             }
         }
-        let mut references = StaticResolution::default();
-        self.rust_references(file, work, &mut references);
-        self.rust_value_reads(file, work, &mut references);
-        self.rust_field_sites(file, work, &mut references);
-        self.rust_call_qualifiers(file, work, &mut references);
-        self.rust_generic_uses(file, work, &mut references);
-        self.rust_local_bindings(file, false, work, &mut references);
-        self.rust_local_bindings(file, true, work, &mut references);
-        self.rust_receivers(file, work, &mut references);
-        for mut occurrence in references.occurrences.into_unsealed() {
-            let range = occurrence.callee_range;
-            if matches!(
-                occurrence.edge_kind,
-                Some(EdgeKind::Contains | EdgeKind::Overrides)
-            ) || self.rust_shared_owner(file, &declarations, range, &mut occurrence)
-            {
-                rows.push(occurrence);
+        for mut occurrence in references.external.into_unsealed() {
+            occurrence.edge_from = occurrence
+                .edge_from
+                .or_else(|| owner(occurrence.callee_range, occurrence.role));
+            if occurrence.edge_from.is_some() {
+                rows.external.push(occurrence);
             }
         }
     }
 
-    /// Names the innermost declaration around `range` with an address at the placement of
-    /// `file` as the source of `occurrence`; `false` where there is none. The header of an
-    /// implementation has none: it belongs to the type it is written for.
+    /// The innermost declaration around `range` at this placement. The header of an
+    /// implementation belongs to the type it is written for.
     fn rust_shared_owner(
         &self,
         file: &File<'source>,
         declarations: &EnclosingDefinitions<&'source SyntaxSymbol>,
         range: ByteRange,
-        occurrence: &mut StaticOccurrence,
-    ) -> bool {
-        if !matches!(
-            occurrence.target,
-            rift_provider::NormalizedTarget::Symbol(_)
-        ) {
-            return false;
-        }
+        role: ReferenceRole,
+        work: &mut Work,
+    ) -> Option<SymbolAddress> {
         let around = declarations.containing(range.start, range.end);
         let around = around.into_iter().flatten().copied();
         let callable = file.enclosing_callable(range).map(|owner| owner.symbol);
-        let owner = around
-            .chain(callable)
-            .take_while(|symbol| !RustSymbolKind::Impl.matches(symbol.kind))
-            .find_map(|symbol| {
-                let owner = Target {
-                    file: file.document,
-                    symbol,
-                };
-                let source = self.occurrence(file, range, range, occurrence.role, owner)?;
-                match source.target {
-                    rift_provider::NormalizedTarget::Symbol(owner) => Some(owner),
-                    rift_provider::NormalizedTarget::Contribution(_) => None,
-                }
-            });
-        let Some(owner) = owner else {
-            return false;
-        };
-        occurrence.edge_from = Some(owner);
-        true
+        around.chain(callable).find_map(|symbol| {
+            let written = Target {
+                file: file.document,
+                symbol,
+            };
+            // A projected header still has its written name. Resolve it in this
+            // crate, where a use item may give the type another name.
+            let owner = if RustSymbolKind::Impl.matches(symbol.kind)
+                && let Some(header) = super::enclosing_inherent_impl(file, range.start)
+            {
+                self.rust()
+                    .edge_type_target(file, header.type_path, work)
+                    .unwrap_or(written)
+            } else {
+                written
+            };
+            let source = self.occurrence(file, range, range, role, owner)?;
+            match source.target {
+                rift_provider::NormalizedTarget::Symbol(owner) => Some(owner),
+                rift_provider::NormalizedTarget::Contribution(_) => None,
+            }
+        })
     }
 
     /// Adds authored Rust local definitions and reads on the work left by other references.

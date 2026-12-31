@@ -583,7 +583,7 @@ async fn live_typescript_language_server_adds_facts_to_the_static_answer() -> Te
     Ok(())
 }
 
-/// rust-analyzer adds the closure-parameter calls and the selected `Default` call.
+/// rust-analyzer adds the `Option::map_or` closure call and the selected `Default` call.
 #[tokio::test]
 async fn live_rust_analyzer_adds_facts_to_the_static_answer() -> TestResult {
     if !live_engine_gate::engine_live() {
@@ -597,11 +597,11 @@ async fn live_rust_analyzer_adds_facts_to_the_static_answer() -> TestResult {
     server_task.await?;
     let counts = assert_engine_rule(&static_facts, &engine, "lsp");
     assert_more(&counts, &["calls", "references"]);
-    for (from, to) in [
-        ("each", "Circle/area"),
-        ("first", "Circle/area"),
-        ("inferred", "Square/default"),
-    ] {
+    assert_eq!(
+        engine.providers("calls", "each", "Circle/area"),
+        ["lsp", "static"]
+    );
+    for (from, to) in [("first", "Circle/area"), ("inferred", "Square/default")] {
         assert_eq!(engine.providers("calls", from, to), ["lsp"]);
     }
     Ok(())

@@ -3000,7 +3000,7 @@ fn local_exports(
     }
     let mut declarations = LocalDeclarations::new(
         selected,
-        (&prepared.anchors, assigned),
+        (&prepared.anchors, assigned, &prepared.shared_rust_modules),
         &modules,
         rows,
         work_max,

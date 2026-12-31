@@ -252,6 +252,7 @@ fn touched(changed: &[ProjectPath], reselected: &Reselected) -> BTreeSet<Project
     changed
         .iter()
         .chain(reselected.keys.keys())
+        .chain(&reselected.projected)
         .chain(&reselected.admission)
         .cloned()
         .collect()
@@ -706,7 +707,11 @@ impl<'source> Namespaces<'source> {
                         let previous = modules
                             .as_ref()
                             .map(|modules| (modules.stated, modules.changed.as_slice()));
-                        namespaces.place_shared(files, shared);
+                        namespaces.place_shared(
+                            files,
+                            shared,
+                            modules.as_ref().map(|prior| prior.selection.as_ref()),
+                        );
                         namespaces.state_rows(files, admitted_binding, work, previous);
                     }
                 );
@@ -939,7 +944,13 @@ impl<'source> Namespaces<'source> {
                 .placed
                 .get(path.as_str())
                 .map_or(&[][..], Vec::as_slice);
-            Restated::of(file, placed, (keys, selected), admitted)
+            Restated::of(
+                file,
+                placed,
+                (keys, selected),
+                &self.module_selection,
+                admitted,
+            )
         };
         let sources = Sources {
             files,
@@ -1406,6 +1417,7 @@ impl<'source> Namespaces<'source> {
         &mut self,
         files: &BTreeMap<&'source str, File<'source>>,
         shared: &'source [StaticSource<'source>],
+        previous: Option<&ModuleSelection>,
     ) {
         for document in shared {
             let Some((&path, _)) = files.get_key_value(document.path.as_str()) else {
@@ -1413,16 +1425,29 @@ impl<'source> Namespaces<'source> {
             };
             self.placed.entry(path).or_default().push(document);
             if let Some(module) = document.placement.module() {
+                let base = document.placement.module_path();
+                let key = self.module_selection.projected_key(document.path, base);
+                if let (Some(held), Some(changed)) = (previous, &mut self.reselected)
+                    && held.projected_key(document.path, base) != key
+                {
+                    changed.projected.insert(document.path.clone());
+                }
+                let placed = |path: &[String]| {
+                    stated_rows::keyed(path, key).unwrap_or_else(|| path.to_vec())
+                };
                 let symbols = document.facts.symbols().iter();
                 let modules = symbols.filter(|symbol| RustSymbolKind::Module.matches(symbol.kind));
                 let inline = modules.filter_map(|symbol| {
                     let body = symbol.body_range?;
                     let file = document;
                     let path = Target { file, symbol }.admitted_path()?;
-                    Some(InlineModule { path, body })
+                    Some(InlineModule {
+                        path: placed(&path),
+                        body,
+                    })
                 });
                 let paths = FileModulePaths {
-                    base: document.placement.module_path().to_vec(),
+                    base: placed(base),
                     inline: inline.collect(),
                 };
                 self.shared_files.insert((path, module), paths);
@@ -1491,7 +1516,26 @@ impl<'source> Namespaces<'source> {
     ) -> Option<(Target<'source>, ReadCrate<'source>)> {
         let path = self.import_path(file, range, work)?;
         self.lookup_in_crate(file, range.start, &path, Namespace::Value, work)
+            .or_else(|| {
+                self.lookup_in_crate(file, range.start, &path, Namespace::ConstantOrStatic, work)
+            })
             .or_else(|| self.lookup_in_crate(file, range.start, &path, Namespace::Type, work))
+    }
+
+    /// A use that imports a constant or static also imports the type of the same name.
+    pub(super) fn type_beside_import(
+        &self,
+        file: &File<'source>,
+        range: ByteRange,
+        target: Target<'source>,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let kind = target.symbol.kind;
+        if !RustSymbolKind::Constant.matches(kind) && !RustSymbolKind::Static.matches(kind) {
+            return None;
+        }
+        let path = self.import_path(file, range, work)?;
+        self.lookup(file, range.start, &path, Namespace::Type, work)
     }
 
     fn import_path(
@@ -2698,7 +2742,16 @@ impl<'source> Namespaces<'source> {
 
     /// A declaration's qualified path under its file's own crate key.
     fn key_path(&self, target: Target<'source>) -> Option<Vec<String>> {
-        keyed_path(&self.crate_keys, target)
+        let path = keyed_path(&self.crate_keys, target)?;
+        if let Some(module) = self.shared_module(target) {
+            let scope = self
+                .shared_files
+                .get(&(target.file.path.as_str(), module))?;
+            if let Some(keyed) = stated_rows::keyed(&path, scope.base.first()) {
+                return Some(keyed);
+            }
+        }
+        Some(path)
     }
 
     fn module(&self, file: &File<'source>, position: u64, work: &mut Work) -> Option<&[String]> {

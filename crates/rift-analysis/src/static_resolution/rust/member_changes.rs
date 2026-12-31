@@ -215,7 +215,8 @@ impl<'rows> Update<'rows, '_> {
         let sources = self.namespaces.sources();
         let before = |by: MemberBy<'_>| {
             let at = match by {
-                MemberBy::Stated(by) => (&by.path, None, by.ordinal()),
+                MemberBy::Stated(by) => (&by.path, by.member_placement(), by.ordinal()),
+                MemberBy::Method(by) => (&by.path, None, by.ordinal()),
                 MemberBy::Placed(member) => (&member.path, Some(member.placement), member.ordinal),
             };
             let cell = rows

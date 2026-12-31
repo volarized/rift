@@ -3751,3 +3751,29 @@ fn a_read_looks_up_the_runtime_of_each_target_once_and_ends_when_cancelled() -> 
     }
     Ok(())
 }
+
+#[test]
+fn rust_fields_and_methods_keep_their_own_kind_at_one_address() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    rust_package(
+        directory.path(),
+        "pub struct View { head: u32 }\nimpl View { pub fn head(&self) -> u32 { self.head } }\n",
+    )?;
+    let service = build(directory.path())?;
+    let mut request: SymbolCandidatesParams =
+        serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/rust/beacon#View/head"}))?;
+    let context = service.local_context()?;
+    let result = service.symbol_candidates(&request, &context)?;
+    for kind in ["field_declaration", "function"] {
+        let candidate = result
+            .candidates
+            .iter()
+            .find(|candidate| candidate.symbol.kind.0 == kind)
+            .ok_or(kind)?;
+        assert_eq!(candidate.sources.len(), 1);
+        request.source = Some(candidate.sources[0].uri.clone());
+        let selected = service.symbol_candidates(&request, &context)?;
+        assert_eq!(selected.candidates, std::slice::from_ref(candidate));
+    }
+    Ok(())
+}

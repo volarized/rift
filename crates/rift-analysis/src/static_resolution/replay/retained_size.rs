@@ -198,7 +198,7 @@ impl StaticReplay {
     /// them to its base, and only this record holds the whole list then.
     fn shared_uses_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
         match self.rust_shared_uses.get() {
-            Some(uses) => primary_rows_size(&uses.rows, tracker),
+            Some(uses) => uses.retained_size(tracker),
             None => (0, tracker),
         }
     }
@@ -389,13 +389,18 @@ impl GraphRead {
     }
 }
 
+impl super::SharedUses {
+    pub(super) fn retained_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        let (local, tracker) = primary_rows_size(&self.rows, tracker);
+        let (external, tracker) = retained_arc_material(&self.external, tracker, external_rows);
+        (local.saturating_add(external), tracker)
+    }
+}
+
 fn external_rows<T: GetSizeTracker>(rows: &Vec<ExternalOccurrence>, tracker: T) -> (usize, T) {
     rows.iter()
         .fold((vec_bytes(rows), tracker), |(bytes, tracker), row| {
-            let (target, tracker) = row.target.get_heap_size_with_tracker(tracker);
-            let (source, tracker) = row.binding.get_heap_size_with_tracker(tracker);
-            let (from, tracker) = row.edge_from.get_heap_size_with_tracker(tracker);
-            let row = target.saturating_add(source).saturating_add(from);
+            let (row, tracker) = row.retained_heap(tracker);
             (bytes.saturating_add(row), tracker)
         })
 }

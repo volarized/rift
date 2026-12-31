@@ -1475,7 +1475,13 @@ pub(super) fn admit_declared(
         return;
     }
     let mut work = 0usize;
-    occurrences.change(|occurrence| {
+    let names_dependency = |row: &ExternalOccurrence| {
+        namespace
+            .dependencies()
+            .iter()
+            .any(|dep| dep.publication().namespace == row.target_owner)
+    };
+    occurrences.change(names_dependency, |occurrence| {
         let Ok(identity) = SymbolAddress::parse(occurrence.target.as_str()) else {
             return;
         };
