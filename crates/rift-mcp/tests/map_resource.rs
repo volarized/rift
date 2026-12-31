@@ -317,6 +317,11 @@ async fn a_text_read_of_the_map_carries_no_json_and_a_query_that_runs() -> TestR
         BuildCheckout::Unversioned,
     )
     .await?;
+    // Let the background worker finish recording the map's worktree state before any
+    // request can race it. On Windows only the on-demand workspace build runs.
+    #[cfg(not(windows))]
+    crate::worktree_indexing::await_recorded_index(&main).await?;
+
     let config = StreamableHttpClientTransportConfig::with_uri(format!(
         "http://127.0.0.1:{}/api/mcp",
         server.port(),

@@ -124,7 +124,28 @@ async fn held(client: &Client) -> TestResult<BTreeSet<String>> {
 /// worktree indexed, one released) restarts the stall window, so the wait ends when the
 /// background builds stop making progress, never at a fixed time over all of them.
 async fn await_held(client: &Client, expected: &BTreeSet<String>) -> TestResult {
-    let mut last = held(client).await?;
+    await_worktrees(expected, || held(client)).await
+}
+
+/// Waits for the background worker to record the only worktree's completed build.
+pub(crate) async fn await_recorded_index(root: &Path) -> TestResult {
+    use rift_mcp::index_management::{WorktreeState, worktree_states};
+
+    await_worktrees(&BTreeSet::from([root.to_path_buf()]), async || {
+        Ok(worktree_states(root)?
+            .into_iter()
+            .filter(|entry| matches!(entry.state, WorktreeState::Indexed { .. }))
+            .map(|entry| entry.root)
+            .collect())
+    })
+    .await
+}
+
+async fn await_worktrees<T: Ord + std::fmt::Debug>(
+    expected: &BTreeSet<T>,
+    mut held: impl AsyncFnMut() -> TestResult<BTreeSet<T>>,
+) -> TestResult {
+    let mut last = held().await?;
     let mut deadline = tokio::time::Instant::now() + WAIT_MAX;
     loop {
         if last == *expected {
@@ -135,7 +156,7 @@ async fn await_held(client: &Client, expected: &BTreeSet<String>) -> TestResult 
             "held worktrees {last:?} made no progress, expected {expected:?}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let now = held(client).await?;
+        let now = held().await?;
         if now != last {
             deadline = tokio::time::Instant::now() + WAIT_MAX;
             last = now;
