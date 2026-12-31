@@ -1236,7 +1236,7 @@ fn a_new_analyzer_revision_retires_earlier_scopes_and_reuses_their_pages() -> Te
 
     for analyzer in &analyzers[1..] {
         db.execute(
-            "INSERT INTO source_syntax(inputs,analyzer,facts) VALUES(randomblob(32),?1,x'00')",
+            "INSERT INTO source_syntax(inputs,analyzer,facts_zstd) VALUES(randomblob(32),?1,x'00')",
             [earlier.store.analyzer.as_str()],
         )?;
         let (view, head) = revisions.seed(analyzer)?;
@@ -1768,14 +1768,17 @@ fn invalid_repository_payload_is_a_replay_cache_miss() -> TestResult {
         .expect("Git view");
     let path = ProjectPath::new("lib.rs")?;
     let file_key = crate::test_capture("source");
-    view.publish_commit("base", None, &[put_key(&path, "source", file_key.clone())])?;
+    let base = view.publish_commit("base", None, &[put_key(&path, "source", file_key.clone())])?;
     assert!(
         cache
             .semantic_candidate(&path, &file_key, context())
             .is_some()
     );
     let db = Connection::open(&view.store.path)?;
-    db.execute("UPDATE repo_semantic SET bytes='invalid type'", [])?;
+    db.execute("UPDATE repo_semantic SET replay_zstd='invalid type'", [])?;
+    let stored = view.file(base.id, &path)?.ok_or("source")?;
+    assert_eq!(stored.source, "source");
+    assert!(stored.semantic.is_none());
     assert!(
         view.semantic_candidate(&path, &file_key, context())
             .is_err()
@@ -2148,16 +2151,76 @@ fn documents(store: &RepositoryView, generation: i64) -> Result<i64, rift_error:
 
 /// Counts the write turns a publication waits for: it gives its capacity back before each.
 #[derive(Debug, Default)]
-struct CountedTurns(std::sync::atomic::AtomicUsize);
+struct CountedTurns {
+    transactions: std::sync::atomic::AtomicUsize,
+    projections: std::sync::atomic::AtomicUsize,
+}
 
 impl super::WorkCapacity for CountedTurns {
     fn give_back(&self) {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.transactions
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn take(&self) -> Result<(), rift_error::RiftError> {
+        self.projections
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
+}
+
+/// A wide transaction limit must not keep a whole tree of derived rows alive.
+#[test]
+fn the_writer_releases_projection_batches_before_the_last_file() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    init(root);
+    for n in 0..300 {
+        std::fs::write(
+            root.join(format!("unit{n}.rs")),
+            format!("pub fn item{n}() {{}}\n"),
+        )?;
+    }
+    commit_all(root, "add files");
+    let visibility = SourceVisibility::default();
+    let index = crate::WorkspaceIndex::build(
+        root,
+        crate::WorkspaceIndexLimits::default(),
+        &visibility,
+        &TextFileInclusion::default(),
+    )?;
+    let turns = std::sync::Arc::new(CountedTurns::default());
+    let capacity: std::sync::Arc<dyn super::WorkCapacity> =
+        std::sync::Arc::<CountedTurns>::clone(&turns);
+    assert!(
+        index
+            .publish_repository_generation_on(
+                "bounded",
+                (
+                    super::RepositoryLexicalBounds {
+                        unit_bytes_max: 65_536
+                    },
+                    super::PublicationWork {
+                        capacity: Some(&capacity),
+                        ..super::PublicationWork::default()
+                    }
+                ),
+                false,
+                None,
+                (&visibility, 1),
+                (&std::sync::Arc::default(), &|| false),
+            )?
+            .is_some()
+    );
+    assert!(turns.transactions.load(std::sync::atomic::Ordering::SeqCst) >= 4);
+    assert_eq!(
+        turns.projections.load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+    let store = view(root, "bounded")?;
+    let head = store.head()?.ok_or("published")?;
+    assert_eq!(store.inventory(head.id, 300)?.len(), 300);
+    Ok(())
 }
 
 /// A first index, an edit with a removal, and a full rewrite answer the same whether each
@@ -2187,24 +2250,28 @@ fn a_staged_publication_answers_as_one_transaction_does() -> TestResult {
             let taken = std::sync::Arc::new(CountedTurns::default());
             let capacity: std::sync::Arc<dyn super::WorkCapacity> =
                 std::sync::Arc::<CountedTurns>::clone(&taken);
-            assert!(index.publish_repository_generation_on(
-                policy,
-                (
-                    super::RepositoryLexicalBounds {
-                        unit_bytes_max: 65_536,
-                    },
-                    super::PublicationWork {
-                        capacity: Some(&capacity),
-                        transaction,
-                        ..super::PublicationWork::default()
-                    },
-                ),
-                refresh,
-                None,
-                (&visibility, 1),
-                (&std::sync::Arc::default(), &|| false),
-            )?);
-            turns.push(taken.0.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(
+                index
+                    .publish_repository_generation_on(
+                        policy,
+                        (
+                            super::RepositoryLexicalBounds {
+                                unit_bytes_max: 65_536,
+                            },
+                            super::PublicationWork {
+                                capacity: Some(&capacity),
+                                transaction,
+                                ..super::PublicationWork::default()
+                            },
+                        ),
+                        refresh,
+                        None,
+                        (&visibility, 1),
+                        (&std::sync::Arc::default(), &|| false),
+                    )?
+                    .is_some()
+            );
+            turns.push(taken.transactions.load(std::sync::atomic::Ordering::SeqCst));
         }
         // Three files change each time: one transaction starts the stage, three fill it and
         // one publishes it, where the other policy takes one.
@@ -2325,7 +2392,7 @@ fn a_full_rewrite_leaves_out_the_paths_a_later_commit_wrote() -> TestResult {
     let tmp = tempfile::tempdir()?;
     init(tmp.path());
     let view = view(tmp.path(), "p")?;
-    let paths = ["a", "b", "c"]
+    let paths = ["a", "b", "c", "d"]
         .into_iter()
         .map(ProjectPath::new)
         .collect::<Result<Vec<_>, _>>()?;
@@ -2350,7 +2417,7 @@ fn a_full_rewrite_leaves_out_the_paths_a_later_commit_wrote() -> TestResult {
                 .collect::<Vec<_>>(),
         )?,
     );
-    assert_eq!(documents(&view, first.id)?, 3);
+    assert_eq!(documents(&view, first.id)?, 4);
 
     let rewrite = view
         .stage(
@@ -2390,14 +2457,14 @@ fn a_full_rewrite_leaves_out_the_paths_a_later_commit_wrote() -> TestResult {
     assert_eq!(view.head()?, Some(head.clone()));
     assert_eq!(
         view.inventory(head.id, 8)?.keys().collect::<Vec<_>>(),
-        [&paths[0], &paths[1]]
+        [&paths[0], &paths[1], &paths[3]]
     );
     assert_eq!(
         view.file(head.id, &paths[0])?.map(|file| file.source),
         Some("edited".to_owned())
     );
     // Three documents of the later commit's file and two of the rewritten one.
-    assert_eq!(documents(&view, head.id)?, 5);
+    assert_eq!(documents(&view, head.id)?, 6);
 
     // A staged tree that differs from the head it started from mixes with no other.
     let stale = view
@@ -2415,7 +2482,13 @@ fn a_full_rewrite_leaves_out_the_paths_a_later_commit_wrote() -> TestResult {
         stale.publish(&wait, crate::repository_lexical::mark_ready)?,
         PublishResult::Conflict
     );
+    let id = newest.id;
     assert_eq!(view.head()?, Some(newest));
+    assert!(WorkspaceContentCache::compact_repository(tmp.path())?);
+    assert_eq!(view.file(id, &paths[3])?.ok_or("oldest")?.source, "same");
+    assert_eq!(view.file(id, &paths[1])?.ok_or("unchanged")?.source, "same");
+    assert_eq!(view.file(id, &paths[0])?.ok_or("edited")?.source, "fourth");
+    assert!(view.file(id, &paths[2])?.is_none());
     let db = Connection::open(&view.store.path)?;
     assert_eq!(rows(&db, "repo_stages")?, 0);
     Ok(())
@@ -2594,5 +2667,286 @@ fn a_staged_batch_stops_waiting_when_cancelled_or_out_of_time() -> TestResult {
     assert_eq!(refused.slug(), database_failed::SLUG);
     writer.execute_batch("COMMIT")?;
     assert!(stage.write(&[put(&path, "a0")], &super::BusyWait::new(&|| false))?);
+    Ok(())
+}
+
+#[test]
+fn repeated_edits_bound_the_line_of_a_checkout_and_keep_the_latest_file() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    init(directory.path());
+    let store = view(directory.path(), "edits")?;
+    let path = ProjectPath::new("edited.rs")?;
+    let mut head = None;
+    for number in 0..40 {
+        let source = format!("pub fn edited{number}() {{}}\n");
+        let generation = published(store.publish(
+            head,
+            head,
+            &number.to_string(),
+            None,
+            &[put(&path, &source)],
+        )?);
+        head = Some(generation.id);
+        assert_eq!(
+            store.file(generation.id, &path)?.ok_or("file")?.source,
+            source
+        );
+    }
+    store.wait_for_folds();
+    let depth: i64 = store.read("count parents", |db| {
+        db.query_row(
+            &format!(
+                "{} SELECT max(depth) FROM ancestors",
+                super::read::ANCESTORS
+            ),
+            [head],
+            |row| row.get(0),
+        )
+    })?;
+    assert!(depth <= 32, "checkout has {depth} parents");
+    Ok(())
+}
+
+#[test]
+fn the_edit_that_crosses_the_depth_limit_only_publishes_its_files() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    init(directory.path());
+    let store = view(directory.path(), "edits")?;
+    let path = ProjectPath::new("edited.rs")?;
+    let mut head = None;
+    for number in 0..40 {
+        let source = format!("pub fn edited{number}() {{}}\n");
+        let generation = published(store.publish_with(
+            head,
+            head,
+            &number.to_string(),
+            None,
+            &[put(&path, &source)],
+            |tx, _| {
+                // A temporary trigger watches this connection alone. Maintenance
+                // can retire ancestors as soon as the edit commits.
+                tx.execute_batch(
+                    "CREATE TEMP TRIGGER editing BEFORE DELETE ON main.repo_generations
+                    BEGIN SELECT RAISE(ABORT,'fold in edit transaction'); END;",
+                )
+            },
+        )?);
+        head = Some(generation.id);
+        assert_eq!(
+            store.file(generation.id, &path)?.ok_or("file")?.source,
+            source
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn repository_compaction_allows_a_publication_between_tables() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    init(directory.path());
+    let store = view(directory.path(), "edits")?;
+    let path = ProjectPath::new("edited.rs")?;
+    let first = published(store.publish(None, None, "one", None, &[put(&path, "first")])?);
+    let next = std::cell::Cell::new(None);
+    WorkspaceContentCache::compact_repository_with_progress(directory.path(), &|step| {
+        if matches!(
+            step,
+            rift_protocol::lock::IndexCompactStep::Tables { done: 1, .. }
+        ) {
+            assert!(
+                store.store.writer.try_lock().is_ok(),
+                "an edit needs the write turn"
+            );
+            let id = Some(first.id);
+            let edit = published(
+                store
+                    .publish(id, id, "two", None, &[put(&path, "second")])
+                    .expect("publish"),
+            );
+            assert_eq!(
+                store
+                    .file(edit.id, &path)
+                    .expect("reader")
+                    .expect("file")
+                    .source,
+                "second"
+            );
+            next.set(Some(edit.id));
+        }
+    })?;
+    assert_eq!(
+        store
+            .file(next.get().ok_or("publication")?, &path)?
+            .ok_or("file")?
+            .source,
+        "second"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_inventory_walk_uses_a_snapshot_apart_from_the_edit_reader() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    init(directory.path());
+    let store = view(directory.path(), "inventory")?;
+    let path = ProjectPath::new("one.rs")?;
+    let key = crate::test_capture("one");
+    let head = published(store.publish(
+        None,
+        None,
+        "one",
+        None,
+        &[put_key(&path, "one", key.clone())],
+    )?);
+    // Interrupt any statement that tries to borrow the connection for file lookups.
+    store.read("reserve edit reader", |db| {
+        db.progress_handler(1, Some(|| true))
+    })?;
+    let files = store.inventory(head.id, 2)?;
+    store.read("release edit reader", |db| {
+        db.progress_handler(0, None::<fn() -> bool>)
+    })?;
+    assert_eq!(files[&path].file_key, key);
+    assert_eq!(store.file(head.id, &path)?.ok_or("file")?.source, "one");
+    Ok(())
+}
+
+#[test]
+fn stored_replay_fits_in_a_frame_and_refuses_excess_output() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    init(directory.path());
+    let store = view(directory.path(), "replay")?;
+    let path = ProjectPath::new("edited.ts")?;
+    let key = crate::test_capture("source");
+    let plain = b"static replay".repeat(4096);
+    let mut change = put_key(&path, "source", key.clone());
+    change.file.as_mut().ok_or("file")?.semantic = Some((context(), &plain));
+    let first = published(store.publish(None, None, "one", None, &[change])?);
+    let db = Connection::open(&store.store.path)?;
+    let frame: Vec<u8> = db.query_row("SELECT replay_zstd FROM repo_semantic", [], |row| {
+        row.get(0)
+    })?;
+    assert!(frame.len() < plain.len());
+    assert_eq!(
+        store.semantic_candidate(&path, &key, context())?.as_deref(),
+        Some(plain.as_slice())
+    );
+    let file = || store.file(first.id, &path);
+    assert_eq!(
+        file()?.ok_or("file")?.semantic.as_deref(),
+        Some(plain.as_slice())
+    );
+    let excess = zstd::bulk::compress(
+        &vec![0; rift_analysis::StaticReplayArtifact::BYTES_MAX + 1],
+        1,
+    )?;
+    db.execute("UPDATE repo_semantic SET replay_zstd=?1", [excess])?;
+    assert!(store.semantic_candidate(&path, &key, context())?.is_none());
+    let saved = file()?.ok_or("file")?;
+    assert_eq!(saved.source, "source");
+    assert!(saved.semantic.is_none());
+    Ok(())
+}
+
+#[test]
+fn maintenance_leaves_wal_reuse_to_the_next_writer() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let view = view(tmp.path(), "p")?;
+    let path = ProjectPath::new("source.rs")?;
+    let head = published(view.publish(None, None, "one", None, &[put(&path, "source")])?);
+    let wal = view.store.path.with_file_name(format!(
+        "{}-wal",
+        view.store
+            .path
+            .file_name()
+            .ok_or("database")?
+            .to_string_lossy()
+    ));
+    let bytes = std::fs::metadata(&wal)?.len();
+    assert!(bytes > 0);
+    // The first publication has the turn for its next transaction.
+    let turn = rift_core::write_turn(&view.store.path);
+    let writing = turn.blocking_lock();
+    assert!(crate::compaction::checkpoint(&view.store.path)?);
+    assert_eq!(std::fs::metadata(&wal)?.len(), bytes);
+    drop(writing);
+    let next = published(view.publish(
+        Some(head.id),
+        Some(head.id),
+        "two",
+        None,
+        &[put(&path, "edit")],
+    )?);
+    // New pages between the copy and the reset are never copied under
+    // the write lock, even if the writer already gave its turn back.
+    let db = Connection::open(&view.store.path)?;
+    let written = std::fs::metadata(&wal)?.len();
+    assert!(written > 0);
+    assert!(crate::compaction::truncate_if_idle(&view.store.path, &db)?);
+    assert_eq!(std::fs::metadata(&wal)?.len(), written);
+    assert_eq!(view.file(next.id, &path)?.ok_or("edited")?.source, "edit");
+    assert!(!crate::compaction::checkpoint(&view.store.path)?);
+    assert_eq!(std::fs::metadata(&wal)?.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn populated_repository_layout_rebuilds_to_the_same_rows_as_a_cold_index() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    init(root);
+    std::fs::write(
+        root.join("lib.ts"),
+        "export function entry() { return target(); }\nfunction target() { return 1; }\n",
+    )?;
+    commit_all(root, "functions");
+    let visibility = SourceVisibility::default();
+    let publish = |policy: &str| -> Result<RepositoryView, Box<dyn std::error::Error>> {
+        let index = crate::WorkspaceIndex::build(
+            root,
+            crate::WorkspaceIndexLimits::default(),
+            &visibility,
+            &TextFileInclusion::default(),
+        )?;
+        assert!(index.publish_repository_generation(
+            policy,
+            super::RepositoryLexicalBounds {
+                unit_bytes_max: 65_536
+            },
+            false,
+            None,
+            (&visibility, 1),
+            &|| false
+        )?);
+        view(root, policy)
+    };
+    let store = publish("local")?;
+    let db = Connection::open(&store.store.path)?;
+    drop(store);
+    for table in [
+        "repo_views",
+        "repo_commits",
+        "repo_lexical_documents",
+        "repo_semantic",
+    ] {
+        assert!(rows(&db, table)? > 0, "{table}");
+    }
+    db.execute_batch("ALTER TABLE repo_semantic RENAME COLUMN replay_zstd TO replay; UPDATE repo_semantic SET replay=x'01';")?;
+    drop(db);
+    assert!(view(root, "local")?.head()?.is_none());
+    let rebuilt = publish("local")?;
+    let cold = publish("cold")?;
+    let head = rebuilt.head()?.ok_or("rebuilt head")?;
+    let complete = cold.head()?.ok_or("cold head")?;
+    let paths = rebuilt.inventory(head.id, 32)?;
+    assert!(!paths.is_empty());
+    assert!(paths.keys().eq(cold.inventory(complete.id, 32)?.keys()));
+    for path in paths.keys() {
+        assert_eq!(
+            stored_rows(rebuilt.file(head.id, path)?),
+            stored_rows(cold.file(complete.id, path)?)
+        );
+    }
     Ok(())
 }

@@ -2174,3 +2174,36 @@ fn stored_pieces(view: &RepositoryView) -> Result<u32, rift_error::RiftError> {
         })
     })
 }
+
+#[test]
+fn replacing_most_documents_compacts_before_the_depth_limit() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    init(directory.path());
+    let view = WorkspaceContentCache::default()
+        .for_workspace(directory.path())?
+        .repository_view(&SymbolNamespace::Local, "edits")?
+        .ok_or("repository")?;
+    let path = ProjectPath::new("edited.txt")?;
+    let mut head = None;
+    for number in 0..=16 {
+        let text = format!("version {number}");
+        let bytes = serde_json::to_vec(&[document(path.as_str(), &text, "")])?;
+        let change = lexical_projection(&path, &text, &bytes);
+        head = Some(staged(&view, head, &text, &[change])?.id);
+    }
+    view.wait_for_folds();
+    let documents: i64 = view.read("stored documents", |db| {
+        db.query_row("SELECT count(*) FROM repo_lexical_documents", [], |row| {
+            row.get(0)
+        })
+    })?;
+    assert_eq!(documents, 1);
+    let query = ParsedQuery::parse("version")?;
+    assert_eq!(
+        view.search_lexical(head.ok_or("head")?, &query, QueryPhase::Broad, None)?
+            .matches()
+            .len(),
+        1
+    );
+    Ok(())
+}

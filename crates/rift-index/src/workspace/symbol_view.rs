@@ -402,6 +402,30 @@ impl WorkspaceSymbolView {
             })
     }
 
+    /// Applies `select` to candidates for the given declaration names and module
+    /// specifiers, retaining the ordering and errors of [`Self::objects_matching`].
+    pub fn objects_matching_names<'view, F>(
+        &'view self,
+        names: &[&str],
+        select: F,
+    ) -> impl Iterator<
+        Item = (
+            &'view SymbolAddress,
+            Result<&'view ReadableSymbol, RiftError>,
+        ),
+    > + use<'view, F>
+    where
+        F: Fn(&SymbolAddress, &PortableSymbolFacts) -> bool + 'view,
+    {
+        let mut candidates = BTreeSet::new();
+        self.declarations.named(names, &mut candidates);
+        candidates
+            .into_iter()
+            .filter_map(|id| self.declarations.object(id))
+            .filter(move |(identity, object)| object.may_state(|facts| select(identity, facts)))
+            .map(|(id, object)| (id, object.read(id).as_ref().map_err(Clone::clone)))
+    }
+
     /// Whether the captured object inventory covers all sources selected for indexing.
     #[must_use]
     pub fn objects_complete(&self) -> bool {
@@ -429,11 +453,11 @@ impl WorkspaceSymbolView {
         });
         let own = self
             .declarations
-            .own_provider()
+            .unidentified
+            .iter()
+            .map(|range| &self.declarations.provider[range.clone()])
             .filter(move |rows| {
-                rows.iter().any(|(_, (path, position))| {
-                    self.declarations.address(path, *position).is_none()
-                }) && !rows
+                !rows
                     .iter()
                     .any(|(_, (path, _))| hidden.iter().any(|paths| paths.contains(path)))
             })

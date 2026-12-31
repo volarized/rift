@@ -1891,7 +1891,10 @@ impl<'replay> Carrier<'replay> {
     /// A declaration that was admitted is admitted still while nothing moved in its unit. One
     /// that was not is known to be left out still only when its placement gives it no
     /// identity, as for the parameters and locals of a project.
-    pub(super) fn source(&self, document: &StaticSource<'_>) -> Option<&'replay Arc<Source>> {
+    pub(super) fn source(
+        &self,
+        document: &StaticSource<'_>,
+    ) -> Option<(&'replay Arc<Source>, Option<&'replay Arc<Declarations>>)> {
         let source = self.replay.sources.get(document.path)?.as_ref()?;
         let admitted = !source.package_binding_admission.contains(&true)
             || !self.moved.contains(document.placement.unit());
@@ -1902,7 +1905,7 @@ impl<'replay> Carrier<'replay> {
             && source.same_syntax_and_content(document)
             && source.same_placement(document)
             && source.leaves_out_the_unplaced_only(document))
-        .then_some(source)
+        .then(|| (source, self.replay.declarations.get(document.path)))
     }
 }
 
@@ -4491,11 +4494,12 @@ impl StaticReplay {
         let path = file.document.path;
         let scopes = self.scopes.get(path)?;
         if !Scopes::reusable(file)
-            || !self
-                .sources
-                .get(path)?
-                .as_ref()?
-                .same_syntax_and_content(file.document)
+            || (file.carried.is_none()
+                && !self
+                    .sources
+                    .get(path)?
+                    .as_ref()?
+                    .same_syntax_and_content(file.document))
         {
             return None;
         }

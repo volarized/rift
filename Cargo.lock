@@ -4504,6 +4504,7 @@ dependencies = [
  "toasty-driver-sqlite",
  "tokio",
  "toml",
+ "zstd",
 ]
 
 [[package]]

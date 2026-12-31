@@ -425,6 +425,10 @@ struct VisibleWorkspaceFileKeys {
     refused: Arc<BTreeMap<ProjectPath, rift_index::WorkspaceIndexWarning>>,
 }
 
+/// Shared by the startup publication, its context twin and edits made
+/// under the same policy until a reader takes the selection.
+type PreparedCapture = Arc<SyncMutex<Option<(u64, Arc<LastCapture>)>>>;
+
 /// Read index and configuration policy published as one immutable value.
 #[derive(Debug)]
 pub(crate) struct PublishedWorkspace {
@@ -435,7 +439,7 @@ pub(crate) struct PublishedWorkspace {
     pub(crate) source_policy: Option<Arc<WorkspaceSourcePolicy>>,
     pub(crate) preparation: Option<LocalIndexPreparation>,
     /// The complete startup capture and its discovery epoch, offered to one request.
-    pub(crate) prepared_read_capture: std::sync::Mutex<Option<(u64, Arc<LastCapture>)>>,
+    pub(crate) prepared_read_capture: PreparedCapture,
     /// Identity keys of the visible files the index holds no record for, captured
     /// for file observation. Prepared publications carry none; the index answers for
     /// every file it holds.
@@ -540,6 +544,14 @@ impl PublishedWorkspace {
             .or_else(|| self.reads.file_record(path))
     }
 
+    fn prepared_for(&self, configuration: &ConfigurationState) -> PreparedCapture {
+        if self.configuration.file_state == configuration.file_state {
+            Arc::clone(&self.prepared_read_capture)
+        } else {
+            Arc::default()
+        }
+    }
+
     /// This publication's twin under `configuration` and `epoch`.
     ///
     /// Loaded source is shared. Unchanged configuration also shares the cached map.
@@ -567,11 +579,11 @@ impl PublishedWorkspace {
                 Arc::default()
             },
             reads: Arc::clone(&self.reads),
+            prepared_read_capture: self.prepared_for(&configuration),
             configuration,
             revision: self.revision,
             source_policy: self.source_policy.as_ref().map(Arc::clone),
             preparation: self.preparation.clone(),
-            prepared_read_capture: std::sync::Mutex::default(),
             visible_keys: Arc::clone(&self.visible_keys),
             visible_refused: Arc::clone(&self.visible_refused),
             map,
@@ -597,7 +609,6 @@ impl PublishedWorkspace {
         // The map lists the context's packages, so a map built before the context was
         // known is not shared. The startup capture still waits for its first request.
         twin.map = Arc::default();
-        twin.prepared_read_capture = std::sync::Mutex::new(self.take_prepared_read_capture());
         twin
     }
 
@@ -2977,40 +2988,37 @@ impl PendingWatcher {
                 )
                 .await?,
         );
-        // The setup holds one permit of the collection lane, so the lane's configured
-        // limit bounds concurrent setups and builds together.
-        let permit = loop {
-            match lanes
-                .collection
+        let mut pending = start;
+        let failure = loop {
+            let lane = lanes.collection.clone();
+            let Ok((place, permit)) = lane
                 .admit_blocking("workspace watch", &validation.cancellation)
                 .await
-            {
-                Ok(permit) => break permit,
-                Err(_) if validation.cancellation.is_cancelled() => return None,
-                Err(_) => {}
-            }
-        };
-        let WatcherStart {
-            root,
-            validation: start_validation,
-            span,
-            watch,
-        } = start;
-        let mut setup = tokio::task::spawn_blocking(move || {
-            let started = span.in_scope(|| watch(&root, &start_validation));
+            else {
+                if validation.cancellation.is_cancelled() {
+                    return None;
+                }
+                continue;
+            };
+            // A probe and the first lexical write can fill the blocking pool.
+            // Leave the worker and memory for edits until a thread is ready.
             drop(permit);
-            started.map(|watcher| WatchRunning::new(watcher, &start_validation))
-        });
-        let started = tokio::select! {
-            biased;
-            started = &mut setup => started,
-            () = validation.cancellation.cancelled() => return None,
-        };
-        let failure = match started {
-            Ok(Ok(running)) => return Some(running),
-            Ok(Err(error)) => error.to_string(),
-            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            Err(error) => error.to_string(),
+            let mut setup = tokio::task::spawn_blocking(move || {
+                let _place = place;
+                pending.try_start(&lane)
+            });
+            let started = tokio::select! {
+                biased;
+                started = &mut setup => started,
+                () = validation.cancellation.cancelled() => return None,
+            };
+            match started {
+                Ok(Ok(Ok(running))) => return Some(running),
+                Ok(Ok(Err(error))) => break error.to_string(),
+                Ok(Err(retry)) => pending = retry,
+                Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                Err(error) => break error.to_string(),
+            }
         };
         rift_tracing::error!(
             component = "index",
@@ -3020,6 +3028,26 @@ impl PendingWatcher {
         );
         let _ = validation.observe_watch_failure();
         None
+    }
+}
+
+impl WatcherStart {
+    /// Never queue for a collection permit on a blocking thread. The holder
+    /// might itself be waiting to start on this pool.
+    fn try_start(
+        self,
+        lane: &crate::blocking::CollectionLane,
+    ) -> Result<Result<WatchRunning, RiftError>, Self> {
+        let Some(Ok(_permit)) = lane
+            .resume("workspace watch", &self.validation.cancellation)
+            .now_or_never()
+        else {
+            return Err(self);
+        };
+        let started = self
+            .span
+            .in_scope(|| (self.watch)(&self.root, &self.validation));
+        Ok(started.map(|watcher| WatchRunning::new(watcher, &self.validation)))
     }
 }
 
@@ -3662,7 +3690,7 @@ pub(crate) fn empty_workspace_preparation_with_owner(
         configuration,
         source_policy: None,
         preparation: Some(preparation_state),
-        prepared_read_capture: std::sync::Mutex::default(),
+        prepared_read_capture: Arc::default(),
         visible_keys: Arc::new(WorkspaceFileKeys::default()),
         visible_refused: Arc::new(BTreeMap::new()),
         map: Arc::default(),
@@ -4428,7 +4456,7 @@ fn whole_workspace_candidate(
         configuration,
         source_policy,
         preparation: None,
-        prepared_read_capture: std::sync::Mutex::default(),
+        prepared_read_capture: Arc::default(),
         visible_keys: visible_files.file_keys,
         visible_refused: visible_files.refused,
         map: Arc::default(),
@@ -4564,6 +4592,11 @@ fn shared_workspace_candidate(
     let source_policy = moved_policy
         .clone()
         .or_else(|| previous.source_policy.clone());
+    let prepared_read_capture = if moved_policy.is_some() {
+        Arc::default()
+    } else {
+        previous.prepared_for(&configuration)
+    };
     let ruled = moved_policy.map(|policy| {
         let dependencies = configuration.dependencies_configuration();
         previous.reads.under_rules(policy, dependencies)
@@ -4602,7 +4635,7 @@ fn shared_workspace_candidate(
         configuration,
         source_policy,
         preparation: previous.preparation.clone(),
-        prepared_read_capture: std::sync::Mutex::default(),
+        prepared_read_capture,
         visible_keys: visible_files.file_keys,
         visible_refused: visible_files.refused,
         map: Arc::default(),
@@ -4810,6 +4843,14 @@ pub(crate) enum LexicalWrite {
 }
 
 impl LexicalWrite {
+    fn changed_paths(&self) -> Option<BTreeSet<ProjectPath>> {
+        match self {
+            Self::Change(change) => Some(change.replaced().iter().cloned().collect()),
+            Self::Paths(paths) => Some(paths.clone()),
+            Self::Hold | Self::Whole | Self::Refresh => None,
+        }
+    }
+
     /// Whether this write would leave the stored set exactly as it is, so the store owes
     /// nothing for it and no transaction opens.
     ///
@@ -5276,9 +5317,19 @@ impl LexicalCommitReport {
     }
 }
 
+#[cfg(test)]
+type HeldColdBatch = (
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
 /// The backlog and the wake-ups the lane's handles and its task share.
 #[derive(Debug, Default)]
 struct LexicalQueue {
+    #[cfg(test)]
+    first_base: OnceLock<WorkspaceRevision>,
+    #[cfg(test)]
+    hold_after_edit: SyncMutex<Option<HeldColdBatch>>,
     backlog: SyncMutex<LexicalBacklog>,
     /// Written once before assembly hands the lane a publication.
     counts_target: OnceLock<IndexCountsTarget>,
@@ -5290,6 +5341,56 @@ struct LexicalQueue {
     /// merge moved the revisions a held write answers for. Each can move some tree
     /// revision out of `Committing`, which is what a waiter reads again.
     landed: Notify,
+}
+
+/// A named write after a whole publication can replace its paths before the
+/// generation becomes visible. Leave it queued until the stage commits. If the
+/// stage fails, the lane still owes the whole write.
+#[derive(Debug)]
+struct QueuedEdits<'a> {
+    queue: &'a LexicalQueue,
+    configuration: &'a ConfigurationState,
+}
+
+impl rift_index::repository_generation::PublicationEdits for QueuedEdits<'_> {
+    fn visible(&self) {
+        self.queue.landed.notify_waiters();
+    }
+
+    fn pending(
+        &self,
+        revision: &WorkspaceRevision,
+    ) -> Option<(Arc<rift_index::WorkspaceIndex>, BTreeSet<ProjectPath>)> {
+        let backlog = self.queue.locked();
+        let held = backlog.held.as_ref()?;
+        if held.published.reads.workspace_revision() == revision {
+            #[cfg(test)]
+            {
+                drop(backlog);
+                if let Some((arrived, release)) = self
+                    .queue
+                    .hold_after_edit
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    let _ = arrived.send(());
+                    let _ = release.recv();
+                }
+            }
+            return None;
+        }
+        let paths = held.write.changed_paths()?;
+        let published = Arc::clone(&held.published);
+        drop(backlog);
+        if self
+            .configuration
+            .index_configuration_differs(&published.configuration)
+        {
+            return None;
+        }
+        Some((published.reads.workspace_index_handle(), paths))
+    }
 }
 
 impl LexicalQueue {
@@ -5707,7 +5808,6 @@ impl<Store: LexicalStore> LexicalTask<Store> {
         repository_base: Option<WorkspaceRevision>,
     ) -> Option<WorkspaceRevision> {
         let tree_revision = commit.published.reads.tree_revision().to_owned();
-        let revision = *commit.published.reads.workspace_revision();
         rift_tracing::info!(
             component = "search",
             operation = "search.commit",
@@ -5723,7 +5823,11 @@ impl<Store: LexicalStore> LexicalTask<Store> {
             )
         });
         let outcome = self.transaction(commit, whole_owed, repository_base).await;
-        let next_base = outcome.is_ok().then_some(revision);
+        let next_base = outcome.as_ref().ok().copied().flatten();
+        #[cfg(test)]
+        if let Some(base) = next_base {
+            let _ = self.queue.first_base.set(base);
+        }
         // A refused commit already recorded its cause, which the store is now owed.
         if outcome.is_ok() {
             if let Some(counted) = counted {
@@ -5856,7 +5960,7 @@ impl<Store: LexicalStore> LexicalTask<Store> {
         commit: LexicalCommit,
         whole_owed: bool,
         repository_base: Option<WorkspaceRevision>,
-    ) -> Result<(), RiftError> {
+    ) -> Result<Option<WorkspaceRevision>, RiftError> {
         let LexicalCommit {
             write,
             published,
@@ -5866,7 +5970,6 @@ impl<Store: LexicalStore> LexicalTask<Store> {
         let files = files.unwrap_or_default();
         let tree_revision = published.reads.tree_revision().to_owned();
         let derivation = derivation_revision(&self.analyzer_revision, &published.configuration);
-        let documentation = published.reads.documentation_snapshot();
         let write = if whole_owed && !matches!(write, LexicalWrite::Refresh) {
             LexicalWrite::Whole
         } else {
@@ -5876,24 +5979,12 @@ impl<Store: LexicalStore> LexicalTask<Store> {
         if self.store.accepts_repository_generations() {
             let reads = Arc::clone(&published.reads);
             let policy = derivation.clone();
-            let bounds = rift_index::repository_generation::RepositoryLexicalBounds {
-                unit_bytes_max: self.bounds.unit_bytes_max,
-            };
-            let transaction = rift_index::repository_generation::TransactionBounds {
-                units_max: self.bounds.transaction_units_max,
-                bytes_max: self.bounds.transaction_bytes_max,
-            };
+            let (bounds, transaction) = self.publication_bounds();
             let refresh = matches!(write, LexicalWrite::Refresh);
-            let changed = repository_base.and_then(|base| {
-                let paths = match &write {
-                    LexicalWrite::Change(change) => change.replaced().iter().cloned().collect(),
-                    LexicalWrite::Paths(paths) => paths.clone(),
-                    LexicalWrite::Hold | LexicalWrite::Whole | LexicalWrite::Refresh => {
-                        return None;
-                    }
-                };
-                Some((base, paths))
-            });
+            let queue = Arc::clone(&self.queue);
+            let configuration = published.configuration.clone();
+            let whole = write.is_whole();
+            let changed = repository_base.and_then(|base| Some((base, write.changed_paths()?)));
             let visibility = published.configuration.source_visibility();
             let commits_max = published.configuration.revisions_max();
             let counted = Arc::clone(&files);
@@ -5903,7 +5994,12 @@ impl<Store: LexicalStore> LexicalTask<Store> {
                     "repository index publication",
                     self.cancellation.clone(),
                     move |token, workers, capacity| {
+                        let edits = QueuedEdits {
+                            queue: &queue,
+                            configuration: &configuration,
+                        };
                         let work = rift_index::repository_generation::PublicationWork {
+                            edits: whole.then_some(&edits),
                             pool: Some(workers),
                             capacity: Some(capacity),
                             transaction,
@@ -5920,32 +6016,16 @@ impl<Store: LexicalStore> LexicalTask<Store> {
                 )
                 .await
                 .inspect_err(|error| record_commit_failure(&tree_revision, form, error))?;
-            if shared {
+            if shared.is_some() {
                 drop(tokio::task::spawn_blocking(move || drop(published)));
-                return Ok(());
+                return Ok(shared);
             }
         }
+        let documentation = published.reads.documentation_snapshot();
         // A store without repository generations derives no static replay facts per file.
         files.skip(rift_index::WriteStep::Artifacts);
-        let change = self
-            .derived(write, published, &derivation)
-            .await
-            .inspect_err(|error| record_commit_failure(&tree_revision, form, error))?;
-        let bounds = self.bounds;
         let (parts, left_out) = self
-            .collection
-            .run_with_cancellation(
-                "lexical unit derivation",
-                self.cancellation.clone(),
-                move |_| {
-                    let (change, left_out) = within_unit_bound(change, bounds.unit_bytes_max);
-                    let parts = change.into_parts_within(
-                        bounds.transaction_units_max,
-                        bounds.transaction_bytes_max,
-                    );
-                    Ok((parts, left_out))
-                },
-            )
+            .derived_parts(write, published, &derivation)
             .await
             .inspect_err(|error| record_commit_failure(&tree_revision, form, error))?;
         record_units_left_out(&left_out, self.bounds.unit_bytes_max);
@@ -5955,7 +6035,24 @@ impl<Store: LexicalStore> LexicalTask<Store> {
             (&tree_revision, &derivation),
             (form, &files),
         )
-        .await
+        .await?;
+        Ok(None)
+    }
+
+    fn publication_bounds(
+        &self,
+    ) -> (
+        rift_index::repository_generation::RepositoryLexicalBounds,
+        rift_index::repository_generation::TransactionBounds,
+    ) {
+        let bounds = rift_index::repository_generation::RepositoryLexicalBounds {
+            unit_bytes_max: self.bounds.unit_bytes_max,
+        };
+        let transaction = rift_index::repository_generation::TransactionBounds {
+            units_max: self.bounds.transaction_units_max,
+            bytes_max: self.bounds.transaction_bytes_max,
+        };
+        (bounds, transaction)
     }
 
     /// Commits `parts` in order, each as one transaction; the last stamps the publication
@@ -6001,47 +6098,56 @@ impl<Store: LexicalStore> LexicalTask<Store> {
     /// with them, so only a file whose bytes or reading moved, or that one side lacks, is
     /// derived; a store holding rows another derivation wrote is cleared first, and every
     /// file then reads as added.
-    async fn derived(
+    async fn derived_parts(
         &self,
         write: LexicalWrite,
         published: Arc<PublishedWorkspace>,
         derivation_revision: &str,
-    ) -> Result<LexicalChange, RiftError> {
-        match write {
-            LexicalWrite::Hold => Ok(LexicalChange::default()),
-            LexicalWrite::Change(change) => {
-                // The prepared write owns its units. Release the publication on the
-                // blocking pool before SQL waits, without blocking the lane on its Drop.
-                drop(tokio::task::spawn_blocking(move || drop(published)));
-                Ok(change)
-            }
-            LexicalWrite::Paths(paths) => {
-                self.collection
-                    .run("lexical unit derivation", move || {
-                        Ok(published.reads.lexical_change_for(&paths))
-                    })
-                    .await
-            }
-            LexicalWrite::Whole | LexicalWrite::Refresh => {
-                let refresh = matches!(write, LexicalWrite::Refresh);
-                let recorded = self.recorded_or_cleared(derivation_revision).await?;
-                self.collection
-                    .run("lexical unit derivation", move || {
-                        let current = published.reads.lexical_sources();
-                        if refresh {
+    ) -> Result<(Vec<LexicalChange>, Vec<IndexDocument>), RiftError> {
+        let recorded = if write.is_whole() {
+            self.recorded_or_cleared(derivation_revision).await?
+        } else {
+            WorkspaceFileKeys::default()
+        };
+        // Derive and partition on the same worker. A writer that has cleared
+        // the store should not queue a second time before its first apply.
+        let bounds = self.bounds;
+        self.collection
+            .run_with_cancellation(
+                "lexical unit derivation",
+                self.cancellation.clone(),
+                move |token| {
+                    let change = match write {
+                        LexicalWrite::Hold => LexicalChange::default(),
+                        LexicalWrite::Change(change) => change,
+                        LexicalWrite::Paths(paths) => published.reads.lexical_change_for(&paths),
+                        LexicalWrite::Whole => {
+                            let current = published.reads.lexical_sources();
+                            let changes = PathChanges::between(&recorded, &current);
+                            published.reads.lexical_change(&changes)
+                        }
+                        LexicalWrite::Refresh => {
+                            let current = published.reads.lexical_sources();
                             let paths: BTreeSet<_> = recorded
                                 .iter()
                                 .chain(current.iter())
                                 .map(|(path, _)| path)
                                 .collect();
-                            return Ok(published.reads.lexical_change_for(paths));
+                            published.reads.lexical_change_for(paths)
                         }
-                        let changes = PathChanges::between(&recorded, &current);
-                        Ok(published.reads.lexical_change(&changes))
-                    })
-                    .await
-            }
-        }
+                    };
+                    if token.is_cancelled() {
+                        return errors::server::read_cancelled().fail();
+                    }
+                    let (change, left_out) = within_unit_bound(change, bounds.unit_bytes_max);
+                    let parts = change.into_parts_within(
+                        bounds.transaction_units_max,
+                        bounds.transaction_bytes_max,
+                    );
+                    Ok((parts, left_out))
+                },
+            )
+            .await
     }
 
     /// The sources the store recorded under `derivation_revision`, or none once a store
@@ -6873,6 +6979,12 @@ async fn build_initial_workspace(
     turn: CollectionTurn,
 ) -> Result<(RebuildOutcome, usize), RiftError> {
     let batch = InitialWorkspaceBatch {
+        prepare_head: context.lexical.is_some()
+            && context.validation.serves_reads
+            && context
+                .peers
+                .as_ref()
+                .is_none_or(|peers| peers.is_main(&context.root)),
         initial,
         root: context.root.clone(),
         state: Arc::clone(&context.published),
@@ -6891,6 +7003,7 @@ async fn build_initial_workspace(
 }
 
 struct InitialWorkspaceBatch {
+    prepare_head: bool,
     initial: InitialWorkspacePreparation,
     root: PathBuf,
     state: Arc<RwLock<IndexState>>,
@@ -6958,6 +7071,11 @@ fn prepare_initial_batch(
         }
         Err(error) => return error.fail(),
     };
+    if batch.prepare_head
+        && let Some(commit) = batch.validation.compared_commit()
+    {
+        prepare_first_comparison(&candidate, &commit, &cancelled);
+    }
     let selection = finish_initial_capture(
         &batch.root,
         &mut candidate,
@@ -6995,6 +7113,27 @@ fn prepare_initial_batch(
         batch.validation.observe_whole_workspace()?;
     }
     Ok((outcome, from_base))
+}
+
+/// Prepare the main checkout's comparison alongside its other first reads.
+/// The first change request can then use it while the repository is being
+/// written. A failure only affects comparisons, which retry on demand.
+fn prepare_first_comparison(
+    candidate: &PublishedWorkspace,
+    commit: &str,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) {
+    if !candidate.configuration.compares_commits() {
+        return;
+    }
+    candidate.expect_comparison();
+    if let Some(_preparing) = candidate.reads.begin_preparation(commit)
+        && let Err(error) = candidate.reads.prepare_commit(cancelled)
+        && !cancelled()
+    {
+        candidate.reads.note_failed_preparation(commit);
+        rift_tracing::warn!(component = "index", operation = "index.prepare_commit", %error, "could not prepare the initial comparison");
+    }
 }
 
 /// Where the complete batch stands against the paths and inclusion rules it captured.
@@ -7051,8 +7190,10 @@ fn finish_initial_capture(
         return errors::server::read_cancelled().fail();
     }
     if last.reuses_unchanged_paths() {
-        candidate.prepared_read_capture =
-            std::sync::Mutex::new(Some((discovery_epoch, Arc::new(std::mem::take(last)))));
+        candidate.prepared_read_capture = Arc::new(SyncMutex::new(Some((
+            discovery_epoch,
+            Arc::new(std::mem::take(last)),
+        ))));
     }
     Ok(CompleteSelection::Kept)
 }
@@ -7140,7 +7281,7 @@ fn preparation_publication(
         configuration: configuration.clone(),
         source_policy: Some(source_policy),
         preparation,
-        prepared_read_capture: std::sync::Mutex::default(),
+        prepared_read_capture: Arc::default(),
         visible_keys: visible_files.file_keys,
         visible_refused: visible_files.refused,
         map: Arc::default(),
@@ -7610,6 +7751,16 @@ pub(crate) async fn prepare_commit_behind(
     preparer.begin(&commit).await
 }
 
+impl PublishedWorkspace {
+    fn expect_comparison(&self) {
+        self.reads.expect_first_comparison(
+            self.configuration.source_visibility(),
+            self.configuration.text_inclusion(),
+            self.configuration.language_file_selections(),
+        );
+    }
+}
+
 /// The parts of a served checkout that the preparation of its commit works on.
 pub(crate) struct CommitPreparer<'checkout> {
     pub(crate) root: &'checkout Path,
@@ -7637,11 +7788,7 @@ impl CommitPreparer<'_> {
         let is_main = self.peers.is_none_or(|peers| peers.is_main(self.root));
         let is_expected = is_main || self.validation.is_questioned();
         if is_expected && current.configuration.compares_commits() {
-            current.reads.expect_first_comparison(
-                current.configuration.source_visibility(),
-                current.configuration.text_inclusion(),
-                current.configuration.language_file_selections(),
-            );
+            current.expect_comparison();
         }
         let taken = current.reads.begin_preparation(commit)?;
         let validation = Arc::downgrade(self.validation);
@@ -8131,20 +8278,26 @@ async fn rebuild_on_turn<Capture: CaptureWorkspace + Send + 'static>(
     }
     let turn = Arc::new(turn);
     let capture_turn = Arc::clone(&turn);
-    let captured_at = match &context.peers {
-        Some(peers) => peers.head_at_capture(&context.root).await,
-        None => None,
-    }
-    .map(|head| {
-        let complete = request.work.completes(&head);
-        (head, complete)
-    });
-    let (captured, capture) = tokio::select! {
+    let is_main = context
+        .peers
+        .as_ref()
+        .is_some_and(|peers| peers.is_main(&root));
+    let (captured, capture, captured_at) = tokio::select! {
         () = context.validation.cancellation.cancelled() => {
             return Ok(RebuildAttempt::Ended(RebuildOutcome::Cancelled));
         }
         captured = context.lanes.collection.run("filesystem index rebuild", move || {
             let _turn = capture_turn;
+            // Read HEAD on the edit worker, just before capturing files. The first
+            // publication can still be using every Tokio blocking thread.
+            let captured_at = if is_main {
+                crate::peers::main_head(&root).map(|head| {
+                    let complete = request.work.completes(&head);
+                    (head, complete)
+                })
+            } else {
+                None
+            };
             let captured = capture_rebuild_with(
                 &root,
                 limits,
@@ -8153,7 +8306,7 @@ async fn rebuild_on_turn<Capture: CaptureWorkspace + Send + 'static>(
                 request,
                 &capture,
             )?;
-            Ok((captured, capture))
+            Ok((captured, capture, captured_at))
         }) => captured?,
     };
     let outcome = match captured {
@@ -8397,6 +8550,11 @@ pub(crate) fn capture_rebuild_with(
             published: candidate,
             work: request.work,
         });
+    }
+    // The base already holds its use directory. Finish the edited layer here
+    // so attaching local edges needs no blocking preparation on a read.
+    if validation.serves_reads {
+        candidate.reads.workspace_index().prepare_uses();
     }
     // The store keeps the rows of one derivation apart from those of another, so the first
     // publication under a new one writes every file.
@@ -16157,12 +16315,78 @@ pub(crate) mod tests {
         initial: super::InitialWorkspacePreparation,
     ) -> super::InitialWorkspaceBatch {
         super::InitialWorkspaceBatch {
+            prepare_head: false,
             initial,
             root: context.root.clone(),
             state: Arc::clone(&context.published),
             validation: Arc::clone(&context.validation),
             lexical: None,
         }
+    }
+
+    #[test]
+    fn a_queued_watcher_leaves_the_collection_permit_for_an_edit() -> TestResult {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()?;
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let occupied = runtime.spawn_blocking(move || {
+            let _ = started.send(());
+            let _ = held.recv();
+        });
+        runtime.block_on(async move {
+            waiting.await?;
+            let directory = tempfile::tempdir()?;
+            let (validation, _events) = IndexValidation::new(100);
+            let lanes = WorkerLanes::isolated(1);
+            let watch =
+                super::PendingWatcher::start(directory.path(), &validation, super::unwatched);
+            let mut setup = std::pin::pin!(watch.settle(&lanes, &validation));
+            assert!(futures_util::FutureExt::now_or_never(setup.as_mut()).is_none());
+            let available = lanes.collection.operations.available_permits();
+            let edit = futures_util::FutureExt::now_or_never(
+                lanes.memory.admit(lanes.memory.limit(), true),
+            );
+            let admitted = matches!(edit, Some(Ok(_)));
+            drop(edit);
+            drop(release);
+            occupied.await?;
+            assert_eq!(available, 1);
+            assert!(admitted, "a queued watcher kept the edit's memory");
+            setup.await.ok_or("watch setup")?.shutdown();
+            Ok(())
+        })
+    }
+
+    #[tokio::test]
+    async fn the_first_lexical_publication_already_holds_the_compared_commit() -> TestResult {
+        let directory = pinned_workspace()?;
+        let root = fs::canonicalize(directory.path())?;
+        rift_history::fixture::init(&root);
+        fs::write(root.join("lib.rs"), "pub fn before() {}\n")?;
+        rift_history::fixture::commit_all(&root, "add a function");
+        fs::write(root.join("lib.rs"), "pub fn after() {}\n")?;
+        let (mut context, _invalidations) = initial_preparation_context(&root)?;
+        let store = tempfile::tempdir()?;
+        let index = Arc::new(search_index(&store.path().join("search.db")).await?);
+        context.lexical = Some(LexicalLane::spawn(
+            index,
+            context.lanes.collection.clone(),
+            context.validation.cancellation.clone(),
+            Arc::from(super::lexical_double::PRODUCT_VERSION),
+        ));
+        super::prepare_initial_workspace(&context).await?;
+        let commit = context
+            .validation
+            .compared_commit()
+            .ok_or("compared commit")?;
+        let reads = Arc::clone(&context.published.read().await.current.reads);
+        assert!(reads.holds_commit(&commit));
+        compare_with_head(&root, &reads)?;
+        context.validation.cancellation.cancel();
+        Ok(())
     }
 
     /// Startup preparation records its start with the selected file count, and its one
@@ -17746,7 +17970,7 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_transaction_past_its_deadline_is_recorded_and_the_lane_keeps_waiting() -> TestResult
     {
         let directory = pinned_workspace()?;
@@ -17771,6 +17995,9 @@ pub(crate) mod tests {
         lane.request(write, Arc::clone(&published));
         double.calls_within_bound(1).await?;
 
+        // Rayon runs on wall time. Advance the clock only after the store
+        // has received the transaction whose deadline we are exercising.
+        tokio::time::pause();
         tokio::time::sleep(deadline + Duration::from_millis(1)).await;
         let recorded = drain.queued_records();
         let delay = recorded
@@ -17858,7 +18085,7 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_cancelled_lane_aborts_a_transaction_past_its_deadline() -> TestResult {
         let directory = pinned_workspace()?;
         let published = candidate_declaring(directory.path(), 0, "beacon")?;
@@ -17890,6 +18117,9 @@ pub(crate) mod tests {
             "the held write's future lives while the lane runs"
         );
 
+        // Rayon runs on wall time. Advance the clock only after the store
+        // has received the transaction whose deadline we are exercising.
+        tokio::time::pause();
         tokio::time::sleep(LEXICAL_COMMIT_TIMEOUT + Duration::from_millis(1)).await;
         cancellation.cancel();
         tokio::time::timeout(LEXICAL_COMMIT_TIMEOUT / 10, ended_within_bound(&lane))
@@ -17918,8 +18148,7 @@ pub(crate) mod tests {
         transaction_bytes_max: usize::MAX,
     };
 
-    /// A tree of three declaring files and the publication of it.
-    fn three_file_publication(root: &std::path::Path) -> TestResult<Arc<PublishedWorkspace>> {
+    fn write_three_files(root: &std::path::Path) -> TestResult {
         for (file, declaration) in [
             ("a.rs", "alphaone"),
             ("b.rs", "betatwo"),
@@ -17927,7 +18156,130 @@ pub(crate) mod tests {
         ] {
             fs::write(root.join(file), format!("pub fn {declaration}() {{}}\n"))?;
         }
+        Ok(())
+    }
+
+    /// A tree of three declaring files and the publication of it.
+    fn three_file_publication(root: &std::path::Path) -> TestResult<Arc<PublishedWorkspace>> {
+        write_three_files(root)?;
         stable_candidate(root, 0)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_queued_edit_writes_between_the_first_publications_transactions() -> TestResult {
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        rift_history::fixture::init(root);
+        fs::write(root.join("d.rs"), "pub fn later() {}\n")?;
+        write_three_files(root)?;
+        let collection = WorkerLanes::isolated(1).collection;
+        let worker = Arc::clone(&collection.operations).acquire_owned().await?;
+        let (server, mut context, _invalidations) =
+            crate::server::RiftMcp::with_test_writer(root, collection, ONE_FILE_PER_PART).await?;
+        let lane = context.lexical.clone().ok_or("missing writer")?;
+        let (arrived, waiting) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        *lane
+            .queue
+            .hold_after_edit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((arrived, held));
+        let reader = HeldContextReader::install(&mut context);
+        pending_complete_publication(&context).await?;
+        // The first write has left the queue and cannot yet derive its first file.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !lane.queue.locked().running_whole {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        fs::write(root.join("c.rs"), "pub fn edited() {}\n")?;
+        context
+            .validation
+            .observe_paths([ProjectPath::new("c.rs")?])?;
+        let request = context.validation.take_pending();
+        assert_eq!(
+            super::rebuild_workspace(&context, request, super::workspace_capture()).await?,
+            RebuildOutcome::Published
+        );
+        let edited = Arc::clone(&context.published.read().await.current);
+        assert_eq!(
+            edited.reads.dependency_context_state(),
+            rift_server::DependencyContextState::Pending
+        );
+        let revision = edited.reads.tree_revision().to_owned();
+        let policy = super::derivation_revision(
+            &rift_analysis::analyzer_revision().0,
+            &edited.configuration,
+        );
+        let reads = Arc::clone(&edited.reads);
+        drop(worker);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting).await??;
+        assert_eq!(lane.commit_state(&revision), LexicalCommitState::Committing);
+        {
+            assert!(reads.repository_generation(&policy)?.is_none());
+            let (generation, partial) = reads
+                .workspace_index()
+                .repository_search(&policy)?
+                .ok_or("edit must be searchable while the later cold batch is held")?;
+            assert!(partial);
+            let hits = generation.search_lexical(
+                &rift_ranking::ParsedQuery::parse("edited")?,
+                rift_ranking::QueryPhase::Precise,
+                None,
+            )?;
+            assert!(!hits.matches().is_empty());
+            assert_eq!(reads.workspace_index().symbols("edited")?.len(), 1);
+        }
+        let outcome = server.check_partial_search(&edited).await;
+        release.send(())?;
+        outcome?;
+        commit_state_within_bound(&lane, &revision, LexicalCommitState::Settled).await?;
+        server.check_completed_search(|| reader.release()).await?;
+        assert_eq!(
+            lane.queue.first_base.get(),
+            Some(edited.reads.workspace_revision()),
+            "the next write must start from the revision published by the stage"
+        );
+        let complete = reads
+            .repository_generation(&policy)?
+            .ok_or("published edit")?;
+        for (word, expected) in [("edited", true), ("gammathree", false)] {
+            let hits = complete.search_lexical(
+                &rift_ranking::ParsedQuery::parse(word)?,
+                rift_ranking::QueryPhase::Precise,
+                None,
+            )?;
+            assert_eq!(!hits.matches().is_empty(), expected, "{word}");
+        }
+        check_edited_row_order(root, &revision)
+    }
+
+    fn check_edited_row_order(root: &std::path::Path, revision: &str) -> TestResult {
+        let path = rift_index::WorkspaceContentCache::repository_database_path(root)?
+            .ok_or("repository")?;
+        let db = rusqlite::Connection::open(path)?;
+        let mut query = db.prepare(
+            "SELECT l.path, CAST(b.bytes AS TEXT) FROM repo_views v
+             JOIN repo_live l ON l.view=v.id
+             JOIN repo_generations g ON g.id=v.generation
+             JOIN repo_paths p ON p.lexical=l.lexical JOIN repo_payloads b ON b.source_key=p.source
+             WHERE g.revision=?1 ORDER BY l.lexical",
+        )?;
+        let rows = query
+            .query_map([revision], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].0, "a.rs");
+        assert_eq!(
+            rows[1],
+            ("c.rs".to_owned(), "pub fn edited() {}\n".to_owned())
+        );
+        assert_eq!(rows[2].0, "b.rs");
+        assert_eq!(rows[3].0, "d.rs");
+        Ok(())
     }
 
     #[tokio::test]

@@ -20,8 +20,8 @@ use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use crate::repository_content::{RepositoryContent, storage_error};
 pub use crate::repository_lexical::{HistoryDeclaration, HistoryMatch};
 pub use pinned::RepositoryRead;
-pub(crate) use schema::{compact, initialize, release_unreferenced, retire};
-pub(crate) use stage::BusyWait;
+pub(crate) use schema::{compact, compact_checkouts, initialize, release_unreferenced, retire};
+pub(crate) use stage::{BusyWait, StagedGeneration};
 
 /// The longest wait on another process that seeds commits or writes between two
 /// transactions of a staged generation.
@@ -96,6 +96,21 @@ pub trait WorkCapacity: std::fmt::Debug + Send + Sync {
     fn take(&self) -> Result<(), RiftError>;
 }
 
+/// Edits queued behind a staged checkout write.
+pub trait PublicationEdits: std::fmt::Debug + Sync {
+    /// Wake searches after all rows of one edit have committed.
+    fn visible(&self) {}
+
+    /// Returns the newest publication and all paths changed since the write started.
+    fn pending(
+        &self,
+        revision: &crate::WorkspaceRevision,
+    ) -> Option<(
+        Arc<crate::WorkspaceIndex>,
+        std::collections::BTreeSet<ProjectPath>,
+    )>;
+}
+
 /// What a publication derives its lexical projections with.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PublicationWork<'a> {
@@ -105,6 +120,8 @@ pub struct PublicationWork<'a> {
     pub capacity: Option<&'a Arc<dyn WorkCapacity>>,
     /// Bounds one transaction of the write.
     pub transaction: TransactionBounds,
+    /// Edits that can take the next transaction of a staged write.
+    pub edits: Option<&'a dyn PublicationEdits>,
 }
 
 /// Bounds one transaction of a generation's write. One file's rows always share a
@@ -319,6 +336,11 @@ struct ContextRow {
 }
 
 impl RepositoryView {
+    #[cfg(test)]
+    pub(crate) fn wait_for_folds(&self) {
+        self.store.folds.wait();
+    }
+
     pub(crate) fn open(
         store: Arc<RepositoryContent>,
         location: &Location,
@@ -389,6 +411,7 @@ impl RepositoryView {
         if let Some(capacity) = &self.capacity {
             capacity.give_back();
         }
+        let _waiting = crate::compaction::Waiting::new(&self.store.writer);
         self.store.writer.blocking_lock()
     }
 

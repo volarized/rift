@@ -483,7 +483,8 @@ impl LocalSymbolViewInput {
                 }
             }
         }
-        for module in reads.index().undeclared_file_modules(check) {
+        for module in selected_modules(reads.index(), selection, check) {
+            check()?;
             let module = module?;
             if matches_symbol(
                 selection,
@@ -1196,6 +1197,29 @@ fn project_symbol_address(
     // can disappear if every choice requires resolver facts. Count each address
     // at most once and only when every remaining choice satisfies the pattern.
     Ok(proven && (sole || unconditional))
+}
+
+fn selected_modules<'view>(
+    index: &'view rift_index::WorkspaceIndex,
+    selection: rift_search::sparql::SymbolSelection<'view>,
+    check: impl FnMut() -> Result<(), RiftError> + 'view,
+) -> Box<dyn Iterator<Item = Result<SymbolAddress, RiftError>> + 'view> {
+    use rift_search::sparql::SymbolSelection;
+    match selection {
+        SymbolSelection::Named(name) => Box::new(
+            index
+                .undeclared_file_modules_named(name)
+                .into_iter()
+                .map(Ok),
+        ),
+        SymbolSelection::AnyNamed(names) => Box::new(names.iter().flat_map(move |name| {
+            index
+                .undeclared_file_modules_named(name)
+                .into_iter()
+                .map(Ok)
+        })),
+        _ => Box::new(index.undeclared_file_modules(check)),
+    }
 }
 
 /// The established objects `selection` can name, for [`matches_symbol`] to compare. One

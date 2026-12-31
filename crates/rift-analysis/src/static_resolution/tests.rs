@@ -1,3 +1,64 @@
+std::thread_local! {
+    pub(super) static PRIMARY_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static PRIMARY_BATCH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The preparation array and its ordered map both contain a File per entry.
+/// A carried file must fit without reserving the space for even one table set.
+#[test]
+fn carried_files_leave_the_space_for_lookup_tables_unallocated() {
+    let file = std::mem::size_of::<super::File<'_>>();
+    let tables = std::mem::size_of::<super::FileTables<'_>>();
+    assert!(
+        file < tables,
+        "{file} bytes per file, {tables} bytes per table set"
+    );
+}
+
+#[test]
+fn cancelling_the_primary_pass_discards_the_first_group_and_skips_later_groups() {
+    PRIMARY_VISITED.set(0);
+    let paths = (0..300).map(|i| format!("unit{i}.js")).collect::<Vec<_>>();
+    let sources = paths
+        .iter()
+        .map(|path| {
+            (
+                path.as_str(),
+                "function load() {} export function run() { load(); }",
+            )
+        })
+        .collect::<Vec<_>>();
+    let result = resolution_by("javascript", &sources, &[], &|graph, documents, input| {
+        let cancelled = || PRIMARY_VISITED.get() >= 128;
+        let input = input.with_cancellation(&cancelled);
+        assert!(!input.cancelled());
+        resolve_unshared(graph, documents, &input)
+    });
+    assert_eq!(PRIMARY_VISITED.get(), 128, "work past cancellation");
+    assert!(result.occurrences.is_empty());
+    assert!(result.edge_calls.is_empty());
+}
+
+#[test]
+fn the_primary_pass_joins_results_in_bounded_runs() {
+    PRIMARY_BATCH.set(0);
+    let paths = (0..300).map(|i| format!("unit{i}.js")).collect::<Vec<_>>();
+    let sources = paths
+        .iter()
+        .map(|path| {
+            (
+                path.as_str(),
+                "function load() {} export function run() { load(); }",
+            )
+        })
+        .collect::<Vec<_>>();
+    let result = resolution("javascript", &sources, &[]);
+    for path in &paths {
+        assert_eq!(calls(&result, path).count(), 1);
+    }
+    assert!((1..=128).contains(&PRIMARY_BATCH.get()));
+}
+
 #[test]
 fn workspace_javascript_initializer_calls_keep_their_execution_owners() {
     let source = concat!(

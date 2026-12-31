@@ -230,6 +230,14 @@ impl std::fmt::Debug for DatabaseThread {
 }
 
 impl DatabaseThread {
+    /// A maintenance connection must not reopen a workspace after its last release.
+    pub(crate) fn ensure_open(&self) -> Result<(), toasty_core::Error> {
+        if self.sender.is_closed() {
+            return Err(worker_error("SQLite worker has stopped"));
+        }
+        Ok(())
+    }
+
     /// Starts the worker thread of the database `name`, named for it, which keeps `owner`
     /// from thread entry until the thread exits.
     pub(crate) async fn spawn(

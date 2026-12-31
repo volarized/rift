@@ -466,3 +466,25 @@ async fn an_old_worktree_that_an_agent_reads_stays_while_a_newer_idle_one_leaves
     await_held(&served.client, &expected(kept)).await?;
     served.stop().await
 }
+
+#[tokio::test]
+async fn main_publishes_an_edit_beside_a_new_worktrees_first_publication() -> TestResult {
+    let mut served = Served::start_with(1, None).await?;
+    workspace_client::await_worktree_ready(&served.client, "worktree=.").await?;
+    let added = served.add_next()?;
+    std::fs::write(served.main.join("lib.rs"), "pub fn edited() {}\n")?;
+    let request = workspace_client::tool_request(
+        "search",
+        &serde_json::json!({
+            "context": "worktree=.",
+            "query": "ASK { ?s a :Symbol; :name 'edited' }"
+        }),
+    );
+    let (read, edited) = tokio::join!(
+        served.read(added),
+        workspace_client::call_retrying_acceptance(&served.client, request),
+    );
+    assert_eq!(edited?["answer"]["value"], true);
+    read?;
+    served.stop().await
+}

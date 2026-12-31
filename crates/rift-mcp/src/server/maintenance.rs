@@ -765,10 +765,8 @@ impl RiftMcp {
     }
 
     /// Compacts the shared repository index and this server's workspace index once the
-    /// preparation finished. The compaction holds no publication lock: its merges and its
-    /// checkpoint run in one write through the index's one writer, so a rebuild that ends
-    /// meanwhile publishes at once, and its lexical commit, which takes the same writer,
-    /// waits until the compaction ends. Reads answer from the publication throughout.
+    /// preparation finished. A publication interrupts a running merge. Maintenance
+    /// resumes from the committed rows once the writer has finished.
     /// Answers whether the shared repository index was compacted.
     ///
     /// # Errors

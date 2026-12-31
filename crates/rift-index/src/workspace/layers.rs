@@ -514,7 +514,7 @@ impl WorkspaceIndex {
     }
 
     /// Resolved physical usages, including each exact target contribution the resolver
-    /// selected: this overlay's for the files it answers for, then the base's.
+    /// selected, merged in the resolution order of a whole build.
     pub fn static_usage_evidence(
         &self,
         target: &SymbolAddress,
@@ -522,14 +522,14 @@ impl WorkspaceIndex {
         let resolved = self.resolved_edges().is_some();
         let own = self
             .own_resolution()
-            .static_usage_evidence(target)
-            .filter(move |usage| !resolved || self.hides_base_uses(usage.binding.unit()));
+            .ordered_static_usage_evidence(target)
+            .filter(move |(_, usage)| !resolved || self.hides_base_uses(usage.binding.unit()));
         let base = self
             .base()
             .into_iter()
-            .flat_map(move |base| base.index().semantics.static_usage_evidence(target))
-            .filter(move |usage| !self.hides_base_uses(usage.binding.unit()));
-        own.chain(base)
+            .flat_map(move |base| base.index().semantics.ordered_static_usage_evidence(target))
+            .filter(move |(_, usage)| !self.hides_base_uses(usage.binding.unit()));
+        super::overlay::Ascending::new(own, base).map(|(_, usage)| usage)
     }
 
     /// The first example identities of this tree in path order, each file's from the layer

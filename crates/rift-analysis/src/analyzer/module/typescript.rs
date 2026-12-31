@@ -110,7 +110,7 @@ pub(super) fn prepare(
     input: &ModulePlacementInput<'_>,
     selected: &[SelectedFile<'_>],
 ) -> PreparedModule {
-    let mut prepared = prepare_with(input, selected, |_, file, prepared| {
+    let (mut prepared, _) = prepare_with(input, selected, |_, file, prepared| {
         let module = format!("./{}", file.path.as_str());
         prepare_file(input, file, &module, prepared);
     });
@@ -140,15 +140,16 @@ fn prepare_with(
     input: &ModulePlacementInput<'_>,
     selected: &[SelectedFile<'_>],
     local_file: impl FnMut(usize, &SelectedFile<'_>, &mut PreparedModule),
-) -> PreparedModule {
+) -> (PreparedModule, Option<BTreeSet<String>>) {
     let metadata = captured_metadata(input);
     let mut prepared = PreparedModule::default();
     // Every entry of the package is decided over the files captured once here.
-    let files = rift_tracing::traced!(
+    let mut files = rift_tracing::traced!(
         component = "analysis",
         operation = "analysis.typescript_package_files",
         { PackageFiles::captured(input) }
     );
+    files.observe_placement(input);
     let mut imported = BTreeSet::new();
     // Each file an entry names, with a module or without one the entries settle.
     let mut entry_files = BTreeSet::new();
@@ -233,7 +234,7 @@ fn prepare_with(
     }
     prepare_local_files(input, &files, selected, &mut prepared, local_file);
     prepare_relative_augmentations(input, &files, selected, &mut prepared);
-    prepared
+    (prepared, files.placement_queries())
 }
 
 fn prepare_local_files(
@@ -2809,7 +2810,7 @@ fn declaration_anchors_with_public(
 /// The address of a name follows from the names around it. Only an assignment and an ambient
 /// module are read from their places or from the text as well, and in a file with a syntax
 /// error the places decide which declarations are valid. This answers `false` for them.
-fn declares_the_same_names(held: &SyntaxFacts, now: &SyntaxFacts) -> bool {
+pub(crate) fn declares_the_same_names(held: &SyntaxFacts, now: &SyntaxFacts) -> bool {
     let reads_its_place = |symbol: &SyntaxSymbol| {
         symbol.syntax_element_kind.is_some_and(|kind| {
             EcmaScriptNodeKind::AssignmentExpression.matches(kind)

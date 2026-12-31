@@ -329,6 +329,33 @@ impl<Kind: LaneKind> Lane<Kind> {
         self.run_with_cancellation(operation, awaited, work).await
     }
 
+    /// A project-wide read whose shared inputs have already been prepared.
+    /// No blocking thread is needed to coordinate their initialization.
+    pub(crate) async fn run_large_while_awaited<Output>(
+        &self,
+        operation: &'static str,
+        work: impl FnOnce(&CancellationToken) -> Result<Output, RiftError> + Send + 'static,
+    ) -> Result<Output, RiftError>
+    where
+        Output: Send + 'static,
+    {
+        let awaited = REQUEST_ENDED
+            .try_with(CancellationToken::child_token)
+            .unwrap_or_default();
+        let _ends_with_the_caller = awaited.clone().drop_guard();
+        let memory = self.reserve(operation, true, &awaited).await?;
+        let permit = Box::pin(self.admitted(operation, &awaited)).await?;
+        let reading = self.withholds.as_ref().map(CollectionGate::reading);
+        self.run_guarded(
+            (reading, permit, memory),
+            operation,
+            Execution::Compute,
+            awaited,
+            move |token, _| work(token),
+        )
+        .await
+    }
+
     /// As [`Self::run_while_awaited`], with `prepare` ahead of `work`: it fills the values
     /// `work` shares with other callers, and can take long the first time.
     ///
@@ -578,7 +605,7 @@ impl<Kind: LaneKind> Lane<Kind> {
     /// `cancellation`. An
     /// operation admitted before keeps what it has done and waits its turn behind the
     /// permits' holders.
-    async fn readmitted(
+    pub(crate) async fn readmitted(
         &self,
         operation: &'static str,
         cancellation: &CancellationToken,
@@ -1964,22 +1991,24 @@ mod tests {
         )?;
         Ok(Box::new(
             move |capacity: Option<&Arc<dyn super::WorkCapacity>>| {
-                index.publish_repository_generation_on(
-                    "p",
-                    (
-                        RepositoryLexicalBounds {
-                            unit_bytes_max: 65_536,
-                        },
-                        PublicationWork {
-                            capacity,
-                            ..PublicationWork::default()
-                        },
-                    ),
-                    false,
-                    None,
-                    (&visibility, 1),
-                    (&Arc::default(), &|| false),
-                )
+                index
+                    .publish_repository_generation_on(
+                        "p",
+                        (
+                            RepositoryLexicalBounds {
+                                unit_bytes_max: 65_536,
+                            },
+                            PublicationWork {
+                                capacity,
+                                ..PublicationWork::default()
+                            },
+                        ),
+                        false,
+                        None,
+                        (&visibility, 1),
+                        (&Arc::default(), &|| false),
+                    )
+                    .map(|published| published.is_some())
             },
         ))
     }

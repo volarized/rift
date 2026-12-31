@@ -27,7 +27,6 @@ use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use rift_core::ProjectPath;
 use rift_syntax::RustSymbolKind;
 
-use super::overlay::paths_below;
 use super::{IndexContents, IndexedFile, WorkspaceIndex};
 
 /// A source file that roots or builds a module tree, by language.
@@ -294,7 +293,7 @@ impl TreeFiles for IndexContents {
         &'tree self,
         prefix: &'tree str,
     ) -> Box<dyn Iterator<Item = &'tree ProjectPath> + 'tree> {
-        Box::new(paths_below(&self.files, prefix))
+        self.files.keys_below(prefix)
     }
 
     fn text(&self, path: &ProjectPath) -> Option<&str> {

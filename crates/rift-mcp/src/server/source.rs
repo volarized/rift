@@ -92,9 +92,15 @@ impl RiftMcp {
             None => staged.then_some(("cached", "true")),
         };
         // The folder of the context worktree, when it is not the one this server serves.
-        let other_worktree = tokio::fs::canonicalize(worktree)
+        let worktree = worktree.to_path_buf();
+        let other_worktree = self
+            .lanes
+            .read
+            .run("source worktree", move || {
+                Ok(std::fs::canonicalize(worktree).ok())
+            })
             .await
-            .ok()
+            .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?
             .filter(|folder| *folder != self.source_root)
             .and_then(|folder| folder.to_str().map(str::to_owned));
         let deadline = self.request_deadline().await;

@@ -276,3 +276,49 @@ async fn assert_addresses_read_their_worktree(
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn each_registered_project_reads_its_own_current_file_during_a_root_rebuild() -> TestResult {
+    let extra =
+        |number| laid_out_workspace(&[("Cargo.toml", MANIFEST), ("lib.rs", &beacon(number))], "");
+    let web = extra(2)?;
+    let other = extra(3)?;
+    let projects = format!(
+        "[projects]\nweb = '{}'\nother = '{}'\n",
+        web.path().display(),
+        other.path().display(),
+    );
+    let root = laid_out_workspace(
+        &[("Cargo.toml", MANIFEST), ("lib.rs", &beacon(1))],
+        &projects,
+    )?;
+    let _stops = [&root, &web, &other].map(|project| StopOnDrop::new(project.path()));
+    let client = proxy_client(root.path()).await?;
+    await_workspace_ready(&client).await?;
+    let request = |project: &str| {
+        json!({
+            "context": format!("project={project}"),
+            "source": format!("rift://source?namespace=local&project={project}&path=lib.rs")
+        })
+    };
+    let web_request = request("web");
+    let other_request = request("other");
+    let before = proxied_call(&client, "sources", &web_request).await?;
+    assert_eq!(before["sources"][0]["text"], beacon(2));
+    let before = proxied_call(&client, "sources", &other_request).await?;
+    assert_eq!(before["sources"][0]["text"], beacon(3));
+
+    std::fs::write(root.path().join("lib.rs"), "pub fn changed() {}\n")?;
+    std::fs::write(other.path().join("lib.rs"), beacon(4))?;
+    let query = json!({"query":"ASK { ?s a :Symbol; :name 'changed' }"});
+    let (root_answer, unchanged, edited) = tokio::join!(
+        proxied_call(&client, "search", &query),
+        proxied_call(&client, "sources", &web_request),
+        proxied_call(&client, "sources", &other_request),
+    );
+    assert_eq!(unchanged?["sources"][0]["text"], beacon(2));
+    assert_eq!(edited?["sources"][0]["text"], beacon(4));
+    assert_eq!(root_answer?["answer"]["value"], true);
+    client.cancel().await?;
+    Ok(())
+}

@@ -94,6 +94,20 @@ impl RepositoryView {
         })
     }
 
+    /// An edit is searchable before the cold batches finish. Only this
+    /// checkout, its policy and its exact edited revision may read it.
+    pub(crate) fn pin_edit(&self, revision: &str) -> Result<Option<RepositoryRead>, RiftError> {
+        self.pin(|db| {
+            db.query_row(
+                "SELECT s.generation FROM repo_stages s JOIN repo_generations g ON g.id=s.generation
+                 WHERE g.scope=?1 AND s.registration=?2 AND s.edited=?3",
+                params![self.scope.as_ref(), self.registration, revision],
+                |row| row.get(0),
+            )
+            .optional()
+        })
+    }
+
     pub(crate) fn pin_generation(&self, id: i64) -> Result<RepositoryRead, RiftError> {
         self.pin(|db| {
             self.require_scope(db, id)?;

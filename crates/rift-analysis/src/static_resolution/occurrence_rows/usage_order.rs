@@ -191,6 +191,14 @@ impl<T: UsageRow> UsageOrder<T> {
         rows: &'rows OccurrenceRows<T>,
         wanted: &SymbolAddress,
     ) -> impl DoubleEndedIterator<Item = &'rows T> {
+        self.positioned(rows, wanted).map(|(_, row)| row)
+    }
+
+    pub(crate) fn positioned<'rows>(
+        &'rows self,
+        rows: &'rows OccurrenceRows<T>,
+        wanted: &SymbolAddress,
+    ) -> impl DoubleEndedIterator<Item = (usize, &'rows T)> {
         fn selected<P>(
             sorted: &[P],
             key: impl Fn(&P) -> std::cmp::Ordering,
@@ -213,7 +221,17 @@ impl<T: UsageRow> UsageOrder<T> {
                     .cmp(wanted)
             }),
         };
-        range.map(move |i| self.row(rows, i))
+        range.map(move |i| match &self.positions {
+            Positions::Flat(sorted) => (sorted[i], &rows[sorted[i]]),
+            Positions::Chunked { sorted, .. } => {
+                let position = sorted[i];
+                let start = rows
+                    .chunks
+                    .get(position.chunk as usize)
+                    .map_or(rows.sealed_len, |chunk| chunk.start);
+                (start + position.local as usize, position.row(rows))
+            }
+        })
     }
 }
 

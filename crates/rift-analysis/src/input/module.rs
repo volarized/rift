@@ -50,9 +50,23 @@ pub struct OverlaidResolution<'input> {
     pub earlier: Option<&'input crate::WorkspaceSemantics>,
 }
 
+#[derive(Clone, Copy)]
+struct Cancellation<'a>(&'a (dyn Fn() -> bool + Sync));
+
+impl std::fmt::Debug for Cancellation<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cancellation")
+    }
+}
+
 /// Captured namespace, selected sources, and metadata used to place logical declarations.
 #[derive(Debug, Clone, Copy)]
 pub struct ModulePlacementInput<'input> {
+    cancellation: Option<Cancellation<'input>>,
+    /// Sources already validated and placed by the unchanged base.
+    shared_sources: usize,
+    shared_bytes: u64,
+    shared_tree: Option<&'input crate::WorkspaceSemantics>,
     namespace: &'input SymbolNamespace,
     release_version: Option<&'input str>,
     rust_configuration: Option<(&'input ProjectPath, &'input [&'input str])>,
@@ -82,6 +96,17 @@ pub struct ModulePlacementInput<'input> {
 }
 
 impl<'input> ModulePlacementInput<'input> {
+    /// Stops static resolution between files and discards the incomplete pass.
+    #[must_use]
+    pub fn with_cancellation(mut self, cancelled: &'input (dyn Fn() -> bool + Sync)) -> Self {
+        self.cancellation = Some(Cancellation(cancelled));
+        self
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancellation.is_some_and(|check| (check.0)())
+    }
+
     /// The identity key one of this input's sources stands under.
     pub(crate) fn source_identity(&self, source: PackageSource<'_>) -> rift_core::FileKey {
         source.release_identity(self.namespace, self.release_version.unwrap_or_default())
@@ -104,12 +129,16 @@ impl<'input> ModulePlacementInput<'input> {
             modules: input.modules,
             dependencies: input.dependencies,
             build_paths: input.build_paths,
+            cancellation: None,
             resolution_paths: None,
             overlaid: None,
             module_preparation: None,
             typescript_resolution: None,
             cargo_manifests: None,
             tree: None,
+            shared_sources: 0,
+            shared_bytes: 0,
+            shared_tree: None,
             #[cfg(test)]
             retained_bytes_max: None,
         }
@@ -205,12 +234,16 @@ impl<'input> ModulePlacementInput<'input> {
             modules: &[],
             dependencies: &[],
             build_paths: None,
+            cancellation: None,
             resolution_paths: None,
             overlaid: None,
             module_preparation: None,
             typescript_resolution: None,
             cargo_manifests: None,
             tree: None,
+            shared_sources: 0,
+            shared_bytes: 0,
+            shared_tree: None,
             #[cfg(test)]
             retained_bytes_max: None,
         })
@@ -453,6 +486,45 @@ impl<'input> ModulePlacementInput<'input> {
         self.modules
     }
 
+    /// Includes the inventory already admitted by the base in the same
+    /// size bounds as newly supplied files.
+    ///
+    /// # Errors
+    /// Returns the ordinary input refusal if the combined inventory is too large.
+    pub fn with_shared_sources(mut self, count: usize, bytes: usize) -> Result<Self, RiftError> {
+        self.shared_sources = count;
+        self.shared_bytes = u64::try_from(bytes).map_err(|_| invalid())?;
+        let count = self
+            .files
+            .len()
+            .saturating_add(self.context_sources.len())
+            .saturating_add(count);
+        self.validate_count(count)?;
+        self.files
+            .iter()
+            .chain(self.context_sources)
+            .try_fold(self.shared_bytes, |total, file| {
+                counted_bytes(total, file.text.len(), self.bytes_max)
+            })?;
+        Ok(self)
+    }
+
+    pub(crate) const fn with_shared_tree(
+        mut self,
+        base: &'input crate::WorkspaceSemantics,
+    ) -> Self {
+        self.shared_tree = Some(base);
+        self
+    }
+
+    pub(crate) const fn shared_tree(&self) -> Option<&'input crate::WorkspaceSemantics> {
+        self.shared_tree
+    }
+
+    pub(crate) const fn shared_sources(&self) -> usize {
+        self.shared_sources
+    }
+
     /// Adds captured build-path observations under the input count and byte bounds.
     ///
     /// An absent key is unknown. `None` records a verified missing path; other values
@@ -468,6 +540,7 @@ impl<'input> ModulePlacementInput<'input> {
             .files
             .len()
             .checked_add(self.context_sources.len())
+            .and_then(|count| count.checked_add(self.shared_sources))
             .and_then(|count| count.checked_add(paths.len()))
             .ok_or_else(invalid)?;
         self.validate_count(count)?;
@@ -475,7 +548,7 @@ impl<'input> ModulePlacementInput<'input> {
             .files
             .iter()
             .chain(self.context_sources)
-            .try_fold(0_u64, |bytes, source| {
+            .try_fold(self.shared_bytes, |bytes, source| {
                 counted_bytes(bytes, source.text.len(), self.bytes_max)
             })?;
         for path in paths.keys() {

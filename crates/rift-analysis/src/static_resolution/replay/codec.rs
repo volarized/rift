@@ -18,9 +18,6 @@ use super::packages::PackageQuestion;
 use super::{Entry, File, Index, Source, StaticReplay};
 use crate::{StaticReplayArtifact, StaticReplayContext};
 
-/// Maximum encoded bytes of one optional replay row.
-pub(crate) const STATIC_REPLAY_BYTES_MAX: usize = 16 << 20;
-
 // The store keeps the artifact bytes; a damaged payload fails to decode, so the format
 // carries no checksum of its own.
 const HEADER: &[u8] = b"rift-static-replay";
@@ -72,7 +69,7 @@ struct ArtifactBytes(Vec<u8>);
 
 impl Write for ArtifactBytes {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > STATIC_REPLAY_BYTES_MAX - self.0.len() {
+        if bytes.len() > StaticReplayArtifact::BYTES_MAX - self.0.len() {
             return Err(io::Error::other(
                 "encoded static replay exceeds the file limit",
             ));
@@ -91,6 +88,17 @@ impl StaticReplay {
     pub(crate) fn encode_path(
         &self,
         path: &ProjectPath,
+        graph: Option<&NormalizedGraph>,
+    ) -> Option<StaticReplayArtifact> {
+        self.encode_with_units(path, self, graph)
+    }
+
+    /// The entry and its file witnesses belong to the edited tree. Its
+    /// compact declaration claims use the units stamped by the whole tree.
+    pub(crate) fn encode_with_units(
+        &self,
+        path: &ProjectPath,
+        stamped: &Self,
         graph: Option<&NormalizedGraph>,
     ) -> Option<StaticReplayArtifact> {
         let source = self.sources.get(path)?.as_ref()?;
@@ -121,7 +129,7 @@ impl StaticReplay {
                 });
         let configurations =
             self.configuration_witnesses(path.as_str(), configuration_questions)?;
-        let entry = held.portable(source.placement.unit(), self, graph)?;
+        let entry = held.portable(source.placement.unit(), stamped, graph)?;
         let paths = entry
             .files
             .iter()
@@ -291,7 +299,7 @@ pub(super) fn restore(
     index: &Index<'_>,
     file: &File<'_>,
 ) -> Option<Arc<Entry>> {
-    if bytes.len() > STATIC_REPLAY_BYTES_MAX {
+    if bytes.len() > StaticReplayArtifact::BYTES_MAX {
         return None;
     }
     let payload = bytes.strip_prefix(HEADER)?;

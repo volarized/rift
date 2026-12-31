@@ -21,7 +21,14 @@ macro_rules! kept {
 }
 
 const STORED: &str = concat!(
-    "WITH live AS NOT MATERIALIZED (SELECT path,lexical FROM repo_live WHERE view=?1)",
+    "WITH live AS NOT MATERIALIZED (SELECT path,lexical FROM repo_live WHERE view=?1 AND lexical IS NOT NULL)",
+    kept!()
+);
+
+// Only the paths already written are known current. Never rank a
+// parent row for a path whose cold batch has yet to run.
+const STAGED: &str = concat!(
+    "WITH live AS NOT MATERIALIZED (SELECT path,lexical FROM repo_paths WHERE generation=?1 AND lexical IS NOT NULL)",
     kept!()
 );
 
@@ -31,7 +38,7 @@ const DERIVED: &str = concat!(
     VALUES(?1,0) UNION ALL SELECT g.parent,a.depth+1 FROM ancestors a
     JOIN repo_generations g ON g.id=a.id WHERE g.parent IS NOT NULL
 ), ranked AS (
-    SELECT p.path,p.lexical,row_number() OVER (PARTITION BY p.path ORDER BY a.depth) AS ordinal
+    SELECT p.path,p.generation,p.source,p.lexical,row_number() OVER (PARTITION BY p.path ORDER BY a.depth) AS ordinal
     FROM ancestors a JOIN repo_paths p ON p.generation=a.id
 ), live AS MATERIALIZED (
     SELECT path,lexical FROM ranked WHERE ordinal=1 AND lexical IS NOT NULL
@@ -107,16 +114,20 @@ impl Live {
 
     /// The set of `generation`, taken from its paths and those of its parents.
     pub(super) fn derived(db: &Connection, generation: i64) -> rusqlite::Result<Self> {
+        let staging = db
+            .prepare_cached("SELECT 1 FROM repo_stages WHERE generation=?1 AND edited IS NOT NULL")?
+            .exists([generation])?;
+        let with = if staging { STAGED } else { DERIVED };
         let totals = db
             .prepare_cached(&format!(
-                "{DERIVED}
+                "{with}
                 SELECT coalesce(sum(v.documents),0),coalesce(sum(v.tokens),0),
                 coalesce(sum(v.file_rows),0)
                 FROM live JOIN repo_lexical_projections v ON v.id=live.lexical"
             ))?
             .query_row([generation], |row| Totals::read(row, 0))?;
         Ok(Self {
-            with: DERIVED,
+            with,
             key: generation,
             totals,
         })
@@ -160,9 +171,11 @@ pub(crate) fn repair(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<Vec<(i64, i64)>>>()?;
     let mut differs = tx.prepare(&format!(
-        "{DERIVED}, stored AS (SELECT path,lexical FROM repo_live WHERE view=?2)
-        SELECT EXISTS(SELECT * FROM live EXCEPT SELECT * FROM stored)
-            OR EXISTS(SELECT * FROM stored EXCEPT SELECT * FROM live)
+        "{DERIVED}, files AS (
+            SELECT path,generation,lexical FROM ranked WHERE ordinal=1 AND source IS NOT NULL
+        ), stored AS (SELECT path,generation,lexical FROM repo_live WHERE view=?2)
+        SELECT EXISTS(SELECT * FROM files EXCEPT SELECT * FROM stored)
+            OR EXISTS(SELECT * FROM stored EXCEPT SELECT * FROM files)
             OR (SELECT documents,tokens,file_rows FROM repo_views WHERE id=?2) IS NOT (
                 SELECT coalesce(sum(v.documents),0),coalesce(sum(v.tokens),0),
                     coalesce(sum(v.file_rows),0)
@@ -214,7 +227,7 @@ fn advance(
     if next.is_none() {
         tx.execute("DELETE FROM repo_live WHERE view=?1", [view])?;
         tx.execute(
-            "UPDATE repo_views SET documents=0,tokens=0,file_rows=0 WHERE id=?1",
+            "UPDATE repo_views SET documents=0,tokens=0,file_rows=0,dead=0,depth=-1 WHERE id=?1",
             [view],
         )?;
     }
@@ -230,11 +243,14 @@ fn advance(
             (SELECT path FROM repo_paths WHERE generation=?2)",
     )?;
     let mut enter = tx.prepare_cached(
-        "INSERT INTO repo_live(view,path,lexical)
-         SELECT ?1,path,lexical FROM repo_paths WHERE generation=?2 AND lexical IS NOT NULL",
+        "INSERT INTO repo_live(view,path,generation,lexical)
+         SELECT ?1,path,generation,lexical FROM repo_paths WHERE generation=?2 AND source IS NOT NULL",
     )?;
     let mut count = tx.prepare_cached(
-        "UPDATE repo_views SET documents=documents+?2,tokens=tokens+?3,file_rows=file_rows+?4
+        "UPDATE repo_views SET documents=documents+?2,tokens=tokens+?3,file_rows=file_rows+?4,
+         depth=depth+1,dead=dead+max(0,?5-coalesce((
+            SELECT sum(v.kept) FROM repo_paths p JOIN repo_lexical_projections v ON p.lexical=v.id
+            WHERE p.generation=?6),0))
          WHERE id=?1",
     )?;
     for step in steps.into_iter().rev() {
@@ -246,7 +262,9 @@ fn advance(
             view,
             after.documents - before.documents,
             after.tokens - before.tokens,
-            after.file_rows - before.file_rows
+            after.file_rows - before.file_rows,
+            before.documents,
+            step
         ])?;
     }
     Ok(())

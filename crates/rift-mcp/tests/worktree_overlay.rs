@@ -855,3 +855,24 @@ fn worktree_cost_is_bounded_by_its_delta() -> TestResult {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn each_linked_edit_and_its_search_finish_within_one_second() -> TestResult {
+    let fixture = Fixture::serve().await?;
+    for name in ["first", "second", "third"] {
+        let query = format!(
+            "ASK {{ ?s a :Symbol; :name '{name}'; :calls ?target. ?target :name 'middle' }}"
+        );
+        let text = SHARED_TEXT.replace("entry()", &format!("{name}()"));
+        fs::write(fixture.agent.join(SHARED_PATH), text)?;
+        let started = std::time::Instant::now();
+        let answer = fixture.answer("search", json!({"query": query})).await?;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{name} took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(answer["answer"]["value"], true, "{answer}");
+    }
+    fixture.stop().await
+}

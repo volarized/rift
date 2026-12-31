@@ -32,12 +32,13 @@ rift-provider.workspace = true
 rift-ranking.workspace = true
 rift-syntax.workspace = true
 rift-tracing.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["hooks"] }
 toasty.workspace = true
 toasty-core.workspace = true
 toasty-driver-sqlite.workspace = true
 rayon.workspace = true
 same-file.workspace = true
+zstd.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 nix = { workspace = true, features = ["fs"] }

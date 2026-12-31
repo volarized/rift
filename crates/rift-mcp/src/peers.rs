@@ -302,20 +302,15 @@ impl PeerIndexes {
         }
     }
 
-    /// The commit `HEAD` names as a capture of the checkout at `root` starts, when that is
-    /// the main checkout; its publication hands it to [`Self::main_published`].
-    pub(crate) async fn head_at_capture(&self, root: &Path) -> Option<String> {
-        if root != &*self.authority_root {
-            return None;
-        }
-        main_head(root).await
-    }
-
     /// Called as the initial preparation of the checkout at `root` starts, before it reads
     /// a file. The index the main checkout then publishes is the first one a worktree can
     /// take as its base.
     pub(crate) async fn preparation_started(&self, root: &Path) {
-        if let Some(head) = self.head_at_capture(root).await {
+        if !self.is_main(root) {
+            return;
+        }
+        let root = root.to_path_buf();
+        if let Ok(Some(head)) = tokio::task::spawn_blocking(move || main_head(&root)).await {
             self.locked_heads().published = Some(head);
         }
     }
@@ -918,18 +913,12 @@ async fn stored_generation(
 }
 
 /// The commit the `HEAD` of the checkout at `root` names, when it names one.
-async fn main_head(root: &Path) -> Option<String> {
-    let root = root.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        rift_history::Repository::open(&root)
-            .ok()?
-            .resolve("HEAD")
-            .ok()
-            .map(|head| head.commit_id())
-    })
-    .await
-    .ok()
-    .flatten()
+pub(crate) fn main_head(root: &Path) -> Option<String> {
+    rift_history::Repository::open(root)
+        .ok()?
+        .resolve("HEAD")
+        .ok()
+        .map(|head| head.commit_id())
 }
 
 #[cfg(test)]
@@ -2571,6 +2560,40 @@ mod tests {
         Ok(records
             .iter()
             .any(|record| record.operation() == "index.commit_over"))
+    }
+
+    /// A long first write can occupy every blocking thread. The edit worker still
+    /// captures the main checkout's commit and publishes the changed file.
+    #[test]
+    fn an_edit_captures_head_while_the_blocking_pool_is_busy() -> TestResult {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let checkouts = Checkouts::served()?;
+            let main = &checkouts.main;
+            prepare_initial_workspace(main).await?;
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let (started, waiting) = tokio::sync::oneshot::channel();
+            let occupied = tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = held.recv();
+            });
+            waiting.await?;
+            std::fs::write(main.root.join("lib.rs"), "pub fn birch() {}\n")?;
+            main.validation
+                .observe_paths([ProjectPath::new("lib.rs")?])?;
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                rebuilt(main, build_workspace_candidate),
+            )
+            .await;
+            drop(release);
+            occupied.await?;
+            assert_eq!(result??, RebuildOutcome::Published);
+            Ok(())
+        })
     }
 
     /// The main checkout prepares `HEAD` before a comparison asked for it. A linked worktree

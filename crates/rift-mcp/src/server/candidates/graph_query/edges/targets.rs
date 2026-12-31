@@ -1093,7 +1093,6 @@ impl RiftMcp {
             // The walk reads the same endpoints and names what is wrong with them.
             Err(_) => return Ok(StandardTargets::default()),
         };
-        let records = records.iter().collect::<Vec<_>>();
         Ok(self
             .standard_targets_of_uses(resolved, &records, &owners, deadline)
             .await)
@@ -1101,10 +1100,10 @@ impl RiftMcp {
 
     /// The standard library and package targets the global index names for the name-only
     /// uses among `records`.
-    pub(in crate::server::candidates) async fn standard_targets_of_uses(
+    pub(in crate::server::candidates) async fn standard_targets_of_uses<'record>(
         &self,
         resolved: &ResolvedWorkspace,
-        records: &[&StoredOccurrence],
+        records: impl IntoIterator<Item = &'record StoredOccurrence>,
         owners: &TargetOwners,
         deadline: tokio::time::Instant,
     ) -> StandardTargets {
@@ -1114,8 +1113,7 @@ impl RiftMcp {
             .global_configuration()
             .enabled
         {
-            let targets = u64::try_from(library_targets(records.iter().copied(), owners).len())
-                .unwrap_or(u64::MAX);
+            let targets = u64::try_from(library_targets(records, owners).len()).unwrap_or(u64::MAX);
             return StandardTargets {
                 library: library_warning(RouteState::Disabled, targets)
                     .into_iter()
@@ -1125,13 +1123,7 @@ impl RiftMcp {
         }
         let mut publication = rift_protocol::context::PublicationAgreement::Unread;
         let mut named = self
-            .name_standard_targets(
-                resolved,
-                records.iter().copied(),
-                owners,
-                &mut publication,
-                deadline,
-            )
+            .name_standard_targets(resolved, records, owners, &mut publication, deadline)
             .await;
         named.library = library_warnings(&named.unnamed, owners);
         named

@@ -6,7 +6,7 @@ use rift_core::SymbolRecord;
 use rift_protocol::identity::SymbolAddress;
 use rift_provider::NormalizedGraph;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     sync::{Arc, OnceLock},
 };
 
@@ -21,7 +21,8 @@ thread_local! {
 /// Record offsets by public address.
 #[derive(Debug, Default)]
 pub(super) struct Directory {
-    offsets: BTreeMap<SymbolAddress, Vec<usize>>,
+    // The segment already owns the addresses. Keep just their positions.
+    offsets: Box<[usize]>,
     /// Addresses for which one record position does not give every declaration.
     shared: BTreeSet<SymbolAddress>,
 }
@@ -30,18 +31,22 @@ impl Directory {
     fn of(records: &[SymbolRecord]) -> Self {
         #[cfg(test)]
         PROJECTED.with(|projected| projected.set(projected.get() + records.len()));
-        let mut directory = Self::default();
-        for (offset, record) in records.iter().enumerate() {
-            let Some(owner) = record.identity() else {
-                continue;
-            };
-            let positions = directory.offsets.entry(owner.clone()).or_default();
-            if positions.len() == 1 {
-                directory.shared.insert(owner.clone());
-            }
-            positions.push(offset);
+        let mut offsets = (0..records.len())
+            .filter(|&i| records[i].identity().is_some())
+            .collect::<Vec<_>>();
+        let owner = |i: usize| records[i].identity().expect("named record");
+        offsets.sort_unstable_by_key(|&i| owner(i));
+        let shared = offsets
+            .windows(2)
+            .filter_map(|pair| {
+                let address = owner(pair[0]);
+                (owner(pair[1]) == address).then(|| address.clone())
+            })
+            .collect();
+        Self {
+            offsets: offsets.into_boxed_slice(),
+            shared,
         }
-        directory
     }
 }
 
@@ -128,21 +133,65 @@ impl CandidateReads {
     ) -> Vec<usize> {
         #[cfg(test)]
         LOOKUPS.set(LOOKUPS.get() + 1);
-        let directories = graph
+        let mut positions = Vec::new();
+        for (segment, (records, directory)) in graph
             .record_segments()
             .iter()
             .zip(self.directories(graph))
-            .map(|(records, directory)| directory.get_or_init(|| Directory::of(records)))
-            .collect::<Vec<_>>();
-        let mut positions = directories
-            .iter()
             .enumerate()
-            .flat_map(|(segment, directory)| {
-                let offsets = directory.offsets.get(address).into_iter().flatten();
-                offsets.filter_map(move |offset| graph.record_position(segment, *offset))
-            })
-            .collect::<Vec<_>>();
+        {
+            let offsets = &directory.get_or_init(|| Directory::of(records)).offsets;
+            let owner = |i: usize| records[i].identity().expect("named record");
+            let first = offsets.partition_point(|&i| owner(i) < address);
+            for &offset in &offsets[first..] {
+                if owner(offset) != address {
+                    break;
+                }
+                positions.extend(graph.record_position(segment, offset));
+            }
+        }
         positions.sort_unstable();
         positions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_offset_per_record_suffices_for_the_address_directory() {
+        let root = tempfile::tempdir().expect("workspace");
+        let source = (0..256)
+            .map(|id| format!("export function item{id}() {{}}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(root.path().join("a.ts"), source).expect("source");
+        let index = crate::WorkspaceIndex::build(
+            root.path(),
+            crate::WorkspaceIndexLimits::default(),
+            &rift_core::SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+        )
+        .expect("index");
+        let graph = index.own_graph();
+        let records = &graph.record_segments()[0];
+        assert!(records.iter().filter(|r| r.identity().is_some()).count() >= 256);
+        let reads = CandidateReads::default();
+        reads.prepare(graph);
+        let directory = reads.directories(graph)[0].get().expect("prepared");
+        let bytes = rift_protocol::retained_bytes([&directory.offsets]);
+        let budget = std::mem::size_of::<usize>() * records.len()
+            + std::mem::size_of_val(&directory.offsets);
+        assert!(
+            bytes <= budget,
+            "{bytes} bytes for {} records",
+            records.len()
+        );
+        for (position, record) in records.iter().enumerate() {
+            if let Some(address) = record.identity() {
+                assert!(reads.positions(graph, address).contains(&position));
+            }
+        }
     }
 }

@@ -148,6 +148,11 @@ enum CapturedRole {
 /// The state of each package path: the captured files, and the path observations whose
 /// absent keys stay unknown. A selection without an observation never proves absence.
 pub(crate) struct PackageFiles<'input> {
+    shared: Option<&'input crate::WorkspaceSemantics>,
+    /// An addition can change a lookup of a missing file or a folder above
+    /// the new file. Enumerating all paths for an export pattern depends on
+    /// the whole inventory, so no addition is independent in that case.
+    queried: std::cell::RefCell<Option<BTreeSet<String>>>,
     captured: BTreeSet<(&'input str, CapturedRole)>,
     manifests: BTreeMap<&'input str, &'input str>,
     observed: Option<&'input BTreeMap<ObservationPath, Option<ArchiveMemberKind>>>,
@@ -173,12 +178,14 @@ impl<'input> PackageFiles<'input> {
         input: &ModulePlacementInput<'input>,
         resolution: std::sync::Arc<ResolutionModes>,
     ) -> Self {
-        Self::of(
+        let mut files = Self::of(
             input.files(),
             input.context_sources(),
             input.build_paths(),
             resolution,
-        )
+        );
+        files.shared = input.shared_tree();
+        files
     }
 
     /// Program answers select served source files, while context manifests still name folders.
@@ -205,6 +212,8 @@ impl<'input> PackageFiles<'input> {
         resolution: std::sync::Arc<ResolutionModes>,
     ) -> Self {
         Self {
+            shared: None,
+            queried: std::cell::RefCell::default(),
             captured: sources
                 .iter()
                 .map(|source| (source.path().as_str(), CapturedRole::Source))
@@ -228,6 +237,33 @@ impl<'input> PackageFiles<'input> {
         }
     }
 
+    /// Record the paths read while placing the local modules. Nested
+    /// runtime entries are read separately when resolving re-exports.
+    pub(super) fn observe_placement(&mut self, input: &ModulePlacementInput<'_>) {
+        if input.build_paths().is_some()
+            && input.namespace().is_local()
+            && input.modules().is_empty()
+        {
+            let paths = input
+                .files()
+                .iter()
+                .chain(input.context_sources())
+                .filter(|file| {
+                    manifest_directory(file.path().as_str())
+                        .is_some_and(|folder| !folder.is_empty())
+                })
+                .filter_map(|file| build_paths(*file, input.syntax().source_bytes_max()))
+                .flatten()
+                .map(|path| path.0)
+                .collect();
+            *self.queried.get_mut() = Some(paths);
+        }
+    }
+
+    pub(super) fn placement_queries(self) -> Option<BTreeSet<String>> {
+        self.queried.into_inner()
+    }
+
     /// Context-only files establish presence, but cannot supply a selected source's bytes.
     pub(super) fn contains_source(&self, path: &ProjectPath) -> bool {
         self.captured
@@ -236,6 +272,7 @@ impl<'input> PackageFiles<'input> {
 
     /// Physical files available to expand an export target pattern.
     pub(super) fn paths(&self) -> impl Iterator<Item = &str> {
+        *self.queried.borrow_mut() = None;
         self.captured.iter().map(|(path, _)| *path)
     }
 
@@ -247,6 +284,18 @@ impl<'input> PackageFiles<'input> {
             .is_some_and(|(candidate, _)| *candidate == path)
         {
             return Presence::File;
+        }
+        // A body edit preserves the selected paths. The original source
+        // directory already knows the files under nested package entries.
+        if let Some(file) = self.shared.and_then(|tree| tree.held_source_at(path)) {
+            return if file {
+                Presence::File
+            } else {
+                Presence::NoFile
+            };
+        }
+        if let Some(queried) = self.queried.borrow_mut().as_mut() {
+            queried.insert(path.to_owned());
         }
         let folder = format!("{path}/");
         if self

@@ -170,7 +170,10 @@ impl RepositoryView {
             }
             let abandoned = release_abandoned(tx, &self.store.path)?;
             let id = self.insert_generation(tx, base, revision, commit)?;
-            tx.execute("INSERT INTO repo_stages(generation) VALUES(?1)", [id])?;
+            tx.execute(
+                "INSERT INTO repo_stages(generation,registration) VALUES(?1,?2)",
+                params![id, self.registration],
+            )?;
             // Locked before the row commits, so no other process meets the row unclaimed.
             let claim = StageClaim::take(&self.store.path, id).map_err(conversion)?;
             Ok(Some((id, claim, abandoned)))
@@ -224,16 +227,56 @@ impl StagedGeneration {
         changes: &[GenerationChange<'_>],
         wait: &BusyWait<'_>,
     ) -> Result<bool, RiftError> {
+        self.write_over(changes, self.base, wait)
+    }
+
+    /// The edit may name paths already written as well as paths yet to come.
+    /// Count documents against the staged rows first, then its parent.
+    pub(crate) fn replace(
+        &mut self,
+        changes: &[GenerationChange<'_>],
+        revision: &crate::WorkspaceRevision,
+        wait: &BusyWait<'_>,
+    ) -> Result<bool, RiftError> {
+        self.revision = revision.to_string();
+        self.write_over(changes, Some(self.id), wait)
+    }
+
+    /// Only after every part of an edit has committed can a search use it.
+    pub(crate) fn expose_edit(&self, wait: &BusyWait<'_>) -> Result<bool, RiftError> {
+        self.view
+            .staged_transaction("publish edited search rows", wait, |tx| {
+                Ok(tx.execute(
+                    "UPDATE repo_stages SET edited=?2 WHERE generation=?1",
+                    params![self.id, self.revision],
+                )? == 1)
+            })
+    }
+
+    fn write_over(
+        &self,
+        changes: &[GenerationChange<'_>],
+        base: Option<i64>,
+        wait: &BusyWait<'_>,
+    ) -> Result<bool, RiftError> {
         let delta = Delta::new(&self.view, changes)?;
         let write = |tx: &Transaction<'_>| -> rusqlite::Result<bool> {
             if self.documents(tx)?.is_none() {
                 return Ok(false);
             }
+            if base == Some(self.id) {
+                // A reader of the previous revision must pin its snapshot
+                // before any row of the next edit replaces it.
+                tx.execute(
+                    "UPDATE repo_stages SET edited=NULL WHERE generation=?1",
+                    [self.id],
+                )?;
+            }
             let change = rift_tracing::traced!(
                 component = "index",
                 operation = "index.repository_delta_write",
                 paths = changes.len(),
-                { delta.write(tx, self.id, self.base, &self.view.scope) }
+                { delta.write(tx, self.id, base, &self.view.scope) }
             )?;
             tx.execute(
                 "UPDATE repo_stages SET documents=documents+?2 WHERE generation=?1",
@@ -254,6 +297,7 @@ impl StagedGeneration {
         wait: &BusyWait<'_>,
         apply: impl FnOnce(&Transaction<'_>, i64) -> rusqlite::Result<()>,
     ) -> Result<PublishResult, RiftError> {
+        let mut due = false;
         let publish = |tx: &Transaction<'_>| -> rusqlite::Result<PublishResult> {
             if self.documents(tx)?.is_none() {
                 return Ok(PublishResult::Conflict);
@@ -287,12 +331,15 @@ impl StagedGeneration {
             )?;
             apply(tx, self.id)?;
             tx.execute("DELETE FROM repo_stages WHERE generation=?1", [self.id])?;
-            self.view.select_generation(tx, self.id)?;
+            due = self.view.select_generation(tx, self.id)?;
             Ok(PublishResult::Published(published))
         };
         let result = self
             .view
             .staged_transaction("publish staged generation", wait, publish)?;
+        if due {
+            crate::compaction::Folds::schedule(&self.view.store);
+        }
         if result == PublishResult::Conflict {
             self.view.release_projections(wait)?;
         }

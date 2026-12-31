@@ -382,6 +382,8 @@ struct ResolvedWorkspace {
     /// The exact documentation-only edit accepted at the read gate. A later
     /// comparison must still reject any further configuration or source edit.
     documentation_edit: Option<Arc<ConfigurationFileState>>,
+    /// The first text write has staged rows but cannot rank the full tree yet.
+    staged_search_rows: bool,
     /// Stores to revalidate if another index lands while the context is pending.
     read: StoreRead,
     published: Arc<PublishedWorkspace>,
@@ -456,6 +458,7 @@ impl ResolvedWorkspace {
         Self {
             published,
             current_tree_refusal: None,
+            staged_search_rows: false,
             read: StoreRead::Unread,
             documentation_edit: None,
             capture_elapsed,
@@ -540,16 +543,19 @@ impl RiftMcp {
         }
         let root = self.root.clone();
         let mut address = serde_json::Value::String(uri.to_owned());
-        let address = tokio::task::spawn_blocking(move || {
-            crate::context::address_folders(
-                &mut crate::context::ListedCheckouts::default(),
-                &root,
-                &mut address,
-            );
-            address
-        })
-        .await
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let address = self
+            .lanes
+            .read
+            .run("resource address", move || {
+                crate::context::address_folders(
+                    &mut crate::context::ListedCheckouts::default(),
+                    &root,
+                    &mut address,
+                );
+                Ok(address)
+            })
+            .await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         Ok(address.as_str().unwrap_or(uri).to_owned())
     }
 
@@ -717,6 +723,18 @@ impl RiftMcp {
             .current
             .reads
             .workspace_index_handle()
+    }
+
+    /// Hold a completed build until the test publishes it.
+    pub(crate) async fn hold_fixture(&self) -> Result<Arc<PublishedWorkspace>, RiftError> {
+        let ready = Arc::clone(&self.published.read().await.current);
+        self.publish_preparing_fixture().await?;
+        Ok(ready)
+    }
+
+    pub(crate) async fn finish_fixture(&self, ready: Arc<PublishedWorkspace>) {
+        self.published.write().await.current = ready;
+        self.validation.changed.notify_waiters();
     }
 
     /// Replaces the fixture's complete publication with a new preparation snapshot.
@@ -1559,37 +1577,29 @@ struct RequestCapture {
 }
 
 impl RequestCapture {
-    /// Installs the checked capture unless a concurrent request already supplied one
-    /// while this request was using the startup capture.
-    fn install(
+    /// A concurrent capture may already have advanced the shared selection.
+    fn replace_if_current(
         &mut self,
+        last: &Arc<LastCapture>,
         next: LastCapture,
-        selection: (u64, ConfigurationFileState),
-        previous: Option<&Arc<LastCapture>>,
-        reused_selection: bool,
-        cancellation: &CancellationToken,
-    ) -> Result<(), RiftError> {
-        if let Some(previous) = previous {
-            if cancellation.is_cancelled() {
-                return errors::server::read_cancelled().fail();
-            }
-            let install = Arc::ptr_eq(&self.files, previous);
-            rift_tracing::debug!(
-                component = "index",
-                operation = "capture.prepared",
-                reused_selection,
-                install,
-                capture = ?next,
-            );
-            if !install {
-                return Ok(());
-            }
+        epoch: u64,
+        configuration: ConfigurationFileState,
+    ) {
+        if Arc::ptr_eq(last, &self.files) {
+            self.files = Arc::new(next);
+            self.selection = Some((epoch, configuration));
         }
-        *self = Self {
-            files: Arc::new(next),
-            selection: Some(selection),
-        };
-        Ok(())
+    }
+
+    /// Move the initial selection into the shared slot before any reader
+    /// waits for capacity. A cancelled request cannot take it away.
+    fn start(&mut self, current: &PublishedWorkspace) {
+        if let Some((epoch, files)) = current.take_prepared_read_capture()
+            && self.selection.is_none()
+        {
+            self.files = files;
+            self.selection = Some((epoch, current.configuration.file_state.clone()));
+        }
     }
 }
 
@@ -1640,6 +1650,8 @@ pub struct RiftMcp {
     /// bounded reconciliation loop is reached without racing filesystem events.
     #[cfg(test)]
     forced_capture: ForcedCapture,
+    #[cfg(test)]
+    pub(crate) waiting_for_preparation: Arc<tokio::sync::Notify>,
     #[cfg(test)]
     hold_tool_workers: bool,
     tool_router: ToolRouter<Self>,
@@ -2184,6 +2196,8 @@ impl RiftMcp {
             history,
             #[cfg(test)]
             forced_capture: ForcedCapture::default(),
+            #[cfg(test)]
+            waiting_for_preparation: Arc::default(),
             #[cfg(test)]
             hold_tool_workers: false,
             tool_router: Self::tool_router(),
@@ -3126,12 +3140,22 @@ impl RiftMcp {
             }
             None => self.search_workspace(params, deadline).await?,
         };
+        let mut landed = self.lexical.landed();
         let mut ranking = self.ranking(params, &resolved.published).await?;
         for _retry in 1..INDEX_CAPTURE_ATTEMPTS_MAX {
             // A spent deadline ends the retries before a landed ranking does: another
             // capture has nothing left to wait with, so it would only refuse.
             if deadline.is_spent() || ranking.is_some() {
                 break;
+            }
+            if self.lexical.whole_unwritten() {
+                if tokio::time::timeout_at(deadline.at(), landed)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                landed = self.lexical.landed();
             }
             resolved = self.search_workspace(params, deadline).await?;
             ranking = self.ranking(params, &resolved.published).await?;
@@ -3640,6 +3664,107 @@ impl RiftMcp {
             })
     }
 
+    /// Connect a controlled writer to the real search tool and publication gates.
+    #[cfg(test)]
+    pub(crate) async fn with_test_writer(
+        root: &Path,
+        collection: CollectionLane,
+        bounds: crate::validation::LexicalLaneBounds,
+    ) -> Result<
+        (
+            Self,
+            IndexSupervisorContext,
+            tokio::sync::mpsc::Receiver<()>,
+        ),
+        RiftError,
+    > {
+        let assembled = Self::assemble(
+            absolute_root(root)?,
+            WorkspaceIndexLimits::default(),
+            None,
+            BuildCheckout::Unversioned,
+            crate::validation::unwatched,
+            |store, _, stop, revision| {
+                LexicalLane::spawn_over(store, bounds, collection, stop, revision)
+            },
+            None,
+        )
+        .await?;
+        Ok((assembled.server, assembled.context, assembled.invalidations))
+    }
+
+    #[cfg(test)]
+    async fn search_edited_symbol(&self) -> Result<Json<crate::output::QueryOutput>, ToolFailure> {
+        let params = serde_json::from_value(serde_json::json!({
+            "query": "SELECT ?name { SERVICE :search { ?hit :query 'edited'; :target 'symbol'; :scope 'local'; :symbol ?symbol . ?symbol :name ?name } }"
+        })).expect("search request");
+        self.search_query(Parameters(params)).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn check_partial_search(
+        &self,
+        published: &PublishedWorkspace,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let params: SearchParams = serde_json::from_value(serde_json::json!({
+            "query":"edited", "target":"symbol", "scope":"local"
+        }))?;
+        let Err(ToolFailure::Registered(failure, _)) = self.ranking(&params, published).await
+        else {
+            return Err("a hit in an unfinished index cannot answer the search".into());
+        };
+        assert_eq!(failure.slug(), errors::server::read_unavailable::SLUG);
+        assert!(failure.to_string().contains("first text index"));
+        let answer = tokio::time::timeout(
+            Duration::from_secs(2),
+            Box::pin(self.search_edited_symbol()),
+        )
+        .await
+        .map_err(|_| "public search waited for dependency discovery during indexing")?;
+        let Err(ToolFailure::Registered(failure, _)) = answer else {
+            return Err("public search must refuse an unfinished index".into());
+        };
+        assert_eq!(failure.slug(), errors::server::read_unavailable::SLUG);
+        assert!(
+            failure.to_string().contains("first text index"),
+            "{failure}"
+        );
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn check_completed_search(
+        &self,
+        release_discovery: impl FnOnce(),
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut search = Box::pin(self.search_edited_symbol());
+        tokio::select! {
+            _ = &mut search => return Err("completed search bypassed dependency discovery".into()),
+            () = tokio::time::sleep(Duration::from_millis(100)) => {},
+        }
+        release_discovery();
+        let hits = serde_json::to_value(
+            tokio::time::timeout(Duration::from_secs(5), search)
+                .await??
+                .0
+                .result,
+        )?;
+        let bindings = hits["answer"]["bindings"]
+            .as_array()
+            .ok_or("missing search bindings")?;
+        assert_eq!(bindings.len(), 1, "{hits}");
+        assert_eq!(bindings[0]["name"]["value"], "edited", "{hits}");
+        Ok(())
+    }
+
+    fn first_text_index_pending() -> ToolFailure {
+        errors::server::read_unavailable()
+            .operation("text search")
+            .detail("Rift is still writing the first text index. Retry when indexing finishes.")
+            .mcp()
+            .tool_failure(wire::ErrorPhase::Read)
+    }
+
     /// Runs the search index for one request against `published` - the exact snapshot the
     /// caller also runs `ReadService::search` against, never a separately resolved one.
     ///
@@ -3672,10 +3797,16 @@ impl RiftMcp {
         };
         let tree_revision = published.reads.tree_revision();
         let path = exact_search_path(params);
-        let generation = self
-            .repository_read(published)
+        let (generation, staged) = self
+            .search_rows(published)
             .await
-            .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
+            .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?
+            .map_or((None, false), |(read, staged)| (Some(read), staged));
+        // A completed batch can already contain matches, but later batches
+        // can still change their order and add better matches.
+        if staged {
+            return Err(Self::first_text_index_pending());
+        }
         // Retained revisions answer the served project alone, for the served tree alone, and
         // only while their share is positive.
         let history = HistoryRead::of(
@@ -3715,6 +3846,33 @@ impl RiftMcp {
             commit.record_unranked(tree_revision);
         }
         Ok(ranking_of(searched, self.ranking_weights))
+    }
+
+    async fn search_rows(
+        &self,
+        published: &PublishedWorkspace,
+    ) -> Result<Option<(RepositoryRead, bool)>, RiftError> {
+        if !self.lexical.whole_unwritten() {
+            return Ok(self
+                .repository_read(published)
+                .await?
+                .map(|read| (read, false)));
+        }
+        let policy = crate::validation::derivation_revision(
+            &rift_analysis::analyzer_revision().0,
+            &published.configuration,
+        );
+        let visibility = published.configuration.source_visibility();
+        let reads = Arc::clone(&published.reads);
+        self.lanes
+            .read
+            .run("select edited search rows", move || {
+                Ok(reads
+                    .workspace_index()
+                    .repository_search(&policy)?
+                    .map(|(read, staged)| (read.selecting(&visibility), staged)))
+            })
+            .await
     }
 
     async fn repository_read(
@@ -4541,7 +4699,7 @@ impl RiftMcp {
             tokio::pin!(changed);
             changed.as_mut().enable();
             if !self.preparation_runs().await {
-                let resolved = match self.unmoved_since(matched.as_ref()).await {
+                let mut resolved = match self.unmoved_since(matched.as_ref()).await {
                     Some(resolved) => resolved,
                     None => {
                         self.reconcile_workspace(phase, progress_of_read, read)
@@ -4549,7 +4707,7 @@ impl RiftMcp {
                     }
                 };
                 if resolved.published.preparation.is_none() {
-                    if self.stores_ready(&resolved.published, read.stores()).await {
+                    if self.stores_ready(&mut resolved, read.stores()).await {
                         return Ok(resolved);
                     }
                     progress_of_read.waiting_for_rows = compared_later;
@@ -4557,6 +4715,10 @@ impl RiftMcp {
                         matched = Some(MatchedTree::of(&resolved));
                     }
                 }
+            }
+            #[cfg(test)]
+            if self.preparation_runs().await {
+                self.waiting_for_preparation.notify_one();
             }
             tokio::select! {
                 () = changed => {},
@@ -4590,9 +4752,17 @@ impl RiftMcp {
     /// A read of the published tree alone waits for no search row, not even one a failed
     /// write owes: the publication holds every fact it answers with. A read of file text
     /// waits for the rows of an edit, which land soon, and for no write of the whole tree.
-    async fn stores_ready(&self, published: &PublishedWorkspace, read: StoreRead) -> bool {
+    async fn stores_ready(&self, resolved: &mut ResolvedWorkspace, read: StoreRead) -> bool {
+        let published = &resolved.published;
         if read == StoreRead::Unread || (read == StoreRead::Text && self.lexical.whole_unwritten())
         {
+            return true;
+        }
+        if read == StoreRead::Rows
+            && self.lexical.whole_unwritten()
+            && matches!(self.search_rows(published).await, Ok(Some((_, true))))
+        {
+            resolved.staged_search_rows = true;
             return true;
         }
         let revision = published.reads.tree_revision();
@@ -5400,7 +5570,10 @@ impl RiftMcp {
         let _ends_with_the_request = cancellation.clone().drop_guard();
         let validation = Arc::clone(&self.validation);
         let configuration = current.configuration.file_state.clone();
-        let prepared_capture = current.take_prepared_read_capture();
+        last_capture
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .start(current);
         rift_tracing::debug_span!(
             "index.reconcile",
             component = "index",
@@ -5415,19 +5588,14 @@ impl RiftMcp {
                 let recorded = last_capture
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let seed = prepared_capture
+                let last = Arc::clone(&recorded.files);
+                let epoch = recorded.selection.as_ref().map(|(epoch, _)| *epoch);
+                let policy = recorded
+                    .selection
                     .as_ref()
-                    .filter(|_| recorded.selection.is_none());
-                let request_capture = seed.map(|_| Arc::clone(&recorded.files));
-                let last = Arc::clone(seed.map_or(&recorded.files, |(_, capture)| capture));
-                let selection = seed.map(|(epoch, _)| (*epoch, &configuration)).or_else(|| {
-                    recorded
-                        .selection
-                        .as_ref()
-                        .map(|(epoch, policy)| (*epoch, policy))
-                });
-                let selection_current = selection == Some((observed_epoch, &configuration))
-                    && !validation.watch_failed.load(Ordering::Acquire);
+                    .is_some_and(|(_, policy)| policy == &configuration);
+                let healthy = !validation.watch_failed.load(Ordering::Acquire);
+                let selection_current = epoch == Some(observed_epoch) && policy && healthy;
                 drop(recorded);
                 let cancelled = || cancellation.is_cancelled();
                 let published = reads.workspace_index();
@@ -5436,7 +5604,14 @@ impl RiftMcp {
                 } else {
                     None
                 };
-                let reused_selection = recaptured.is_some();
+                rift_tracing::info!(
+                    component = "index",
+                    operation = "capture.selection",
+                    prepared = ?epoch,
+                    observed_epoch, policy, healthy,
+                    reused = recaptured.is_some(),
+                    "checked captured selection"
+                );
                 let (tree, next) = match recaptured {
                     Some(captured) => captured,
                     None => rift_index::capture_changes_with_languages_cancellable(
@@ -5453,16 +5628,13 @@ impl RiftMcp {
                 })? {
                     return Ok(None);
                 }
+                if cancellation.is_cancelled() {
+                    return errors::server::read_cancelled().fail();
+                }
                 last_capture
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .install(
-                        next,
-                        (observed_epoch, configuration),
-                        request_capture.as_ref(),
-                        reused_selection,
-                        cancellation,
-                    )?;
+                    .replace_if_current(&last, next, observed_epoch, configuration);
                 let configuration = rift_tracing::traced!(
                     component = "index",
                     operation = "configuration.capture",
@@ -12439,6 +12611,53 @@ done
             serde_json::to_value(first)?,
             serde_json::to_value(repeated)?
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn simultaneous_first_reads_share_the_prepared_selection() -> TestResult {
+        let (recorder, _drain) = rift_tracing::ScopedRecorder::builder().install()?;
+        let (directory, assembled) = Box::pin(shallow_unsupervised_fixture()).await?;
+        let server = &assembled.server;
+        let current = server.known_dependency_context().await;
+        let offered = current
+            .prepared_read_capture
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        let walks = || {
+            recorder
+                .metrics()
+                .find("index.directory_walks", &[])
+                .map(|series| series.value().clone())
+        };
+        let before = walks();
+        fs::write(directory.path().join("added.rs"), "pub fn new_name() {}")?;
+        // Both readers start before either worker can finish comparing its files.
+        let permits = server.lanes.read.operations.available_permits();
+        let held = server
+            .lanes
+            .read
+            .operations
+            .acquire_many(u32::try_from(permits)?)
+            .await?;
+        // A cancelled reader must also leave the selection available.
+        tokio::select! {
+            biased;
+            _ = server.capture_tree(&current) => panic!("read ran on a held lane"),
+            () = std::future::ready(()) => {}
+        }
+        let (one, two, ()) = tokio::join!(biased;
+            server.capture_tree(&current),
+            server.capture_tree(&current),
+            async {drop(held);}
+        );
+        let one = one?.0;
+        assert_eq!(one, two?.0);
+        assert!(one.get(&CoreProjectPath::new("added.rs")?).is_some());
+        if offered {
+            assert_eq!(walks(), before);
+        }
         Ok(())
     }
 

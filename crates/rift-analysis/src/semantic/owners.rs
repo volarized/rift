@@ -27,9 +27,9 @@ pub(crate) struct UnitDefinitions {
 pub(crate) struct DefinitionSpans(BTreeMap<SourceUnitId, Arc<EnclosingDefinitions<SymbolAddress>>>);
 
 /// Admitted syntax rows for each physical unit and the previous checked definition spans.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct DefinitionReuse {
-    pub(crate) previous: Option<Arc<UnitDefinitions>>,
+    pub(crate) previous: Arc<UnitDefinitions>,
     pub(crate) current: BTreeMap<SourceUnitId, (Range<usize>, bool)>,
     /// The rows of each unit at its other placements: a Rust source several crates or
     /// module paths reach declares its items at each of them.
@@ -154,7 +154,7 @@ impl UnitDefinitions {
 
     #[rift_tracing::timed("analysis.definition_ranges", component = "analysis")]
     pub(crate) fn reuse(graph: &NormalizedGraph, input: &DefinitionReuse) -> Option<Self> {
-        let previous = input.previous.as_ref()?;
+        let previous = &input.previous;
         let mut dirty = graph.carried_units_from(&previous.publication)?.clone();
         for (unit, (rows, carried)) in &input.current {
             if *carried {
@@ -488,7 +488,7 @@ mod tests {
         let result = UnitDefinitions::reuse(
             &now,
             &DefinitionReuse {
-                previous: Some(Arc::clone(&held)),
+                previous: Arc::clone(&held),
                 current: BTreeMap::from([
                     (source_unit("changed.rs"), (0..2, false)),
                     (source_unit("shared.rs"), (2..3, true)),

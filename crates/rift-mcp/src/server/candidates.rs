@@ -168,6 +168,8 @@ pub(crate) fn candidate_part(
 /// Captured candidate answers in least-recent-use order, oldest first.
 #[derive(Debug)]
 pub(crate) struct CandidateResponses {
+    #[cfg(test)]
+    worker_steps: std::sync::atomic::AtomicUsize,
     bytes: Mutex<Vec<SavedCandidateBytes>>,
     /// Views whose rows were released to admit newer ones or passed the byte bound; locked
     /// after `bytes` only.
@@ -205,6 +207,8 @@ impl Default for CandidateResponses {
         Self {
             bytes: Mutex::new(Vec::with_capacity(SLOTS_DEFAULT)),
             released: Mutex::default(),
+            #[cfg(test)]
+            worker_steps: std::sync::atomic::AtomicUsize::default(),
         }
     }
 }
@@ -275,6 +279,18 @@ fn is_long(entries: usize) -> bool {
     u64::try_from(entries).unwrap_or(u64::MAX) > rift_protocol::query::QUERY_MAX_RESULTS
 }
 
+fn large_inputs(inputs: &SearchCandidateInputs) -> bool {
+    is_long(
+        inputs
+            .precise
+            .iter()
+            .chain(&inputs.broad)
+            .chain(&inputs.history)
+            .map(|input| input.order.len())
+            .sum(),
+    )
+}
+
 fn validate_candidate_query(params: &SearchParams) -> Result<(), ToolFailure> {
     let Some(query) = params.query.as_deref() else {
         return Ok(());
@@ -293,8 +309,7 @@ fn validate_candidate_query(params: &SearchParams) -> Result<(), ToolFailure> {
 /// Refuses the next step of a search once the query or list read it belongs to has no time
 /// left: these steps hold the thread that would end the wait, and their answer would be
 /// refused as late. A search outside of both goes on.
-fn refuse_late_search() -> Result<(), RiftError> {
-    let deadline = super::LIST_DEADLINE.try_with(|deadline| *deadline).ok();
+fn refuse_late_search(deadline: Option<super::RequestDeadline>) -> Result<(), RiftError> {
     match deadline.filter(|deadline| deadline.is_spent()) {
         Some(late) => Err(graph_query::deadline_failure(late.budget())),
         None => Ok(()),
@@ -373,9 +388,8 @@ impl RiftMcp {
             }
             None => None,
         };
-        let captured = self
-            .search_candidates_over(&normalized, selected.as_ref(), compared)
-            .await?;
+        let captured =
+            Box::pin(self.search_candidates_over(&normalized, selected.as_ref(), compared)).await?;
         let captured = match captured {
             SearchCandidateResult::Captured(answer) => *answer,
             SearchCandidateResult::Unavailable(answer) => return Ok(Some(unread(answer))),
@@ -390,11 +404,66 @@ impl RiftMcp {
             inputs: captured.inputs,
         }];
         pools.extend(captured.global);
-        let answer =
-            Self::merge_captured_query(params, rows, &captured.ranking, captured.view, &pools)?;
-        let publication =
-            crate::global::candidates::captured_publication(&pools).map_err(read_failure)?;
-        Ok(Some((answer, publication)))
+        let params = params.clone();
+        let large = pools.iter().any(|pool| large_inputs(&pool.inputs));
+        Box::pin(
+            self.candidate_step("merge search hits", large, move |proceed| {
+                let answer = Self::merge_captured_query(
+                    &params,
+                    rows,
+                    &captured.ranking,
+                    captured.view,
+                    &pools,
+                    proceed,
+                )?;
+                let publication = crate::global::candidates::captured_publication(&pools)?;
+                Ok(Some((answer, publication)))
+            }),
+        )
+        .await
+    }
+
+    /// Keep short lists on the read lane. The graph lane bounds the work
+    /// and memory of long orders, including encoding and copying the hits.
+    async fn candidate_step<T: Send + 'static>(
+        &self,
+        operation: &'static str,
+        large: bool,
+        work: impl FnOnce(&dyn Fn() -> Result<(), RiftError>) -> Result<T, RiftError> + Send + 'static,
+    ) -> Result<T, ToolFailure> {
+        // Resolve the tool deadline before leaving the request task for a worker.
+        let deadline = super::LIST_DEADLINE
+            .try_with(|deadline| deadline.current())
+            .ok();
+        refuse_late_search(deadline).map_err(read_failure)?;
+        #[cfg(test)]
+        let observed = (
+            Arc::clone(&self.lanes.read.rayon_pool),
+            Arc::clone(&self.candidate_responses),
+        );
+        let run = move |end: &rift_search::sparql::QueryCancellation| {
+            #[cfg(test)]
+            if observed.0.current_thread_index().is_some() {
+                observed
+                    .1
+                    .worker_steps
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let proceed = || {
+                if end.is_cancelled() {
+                    return errors::server::read_cancelled().fail();
+                }
+                refuse_late_search(deadline)
+            };
+            proceed()?;
+            work(&proceed)
+        };
+        if large {
+            self.lanes.run_graph_query(operation, run).await
+        } else {
+            self.lanes.run_short_query(operation, run).await
+        }
+        .map_err(read_failure)
     }
 
     fn merge_captured_query(
@@ -403,17 +472,16 @@ impl RiftMcp {
         ranking: &rift_protocol::configuration::RankingConfiguration,
         view: CapturedView,
         pools: &[crate::global::candidates::SearchCandidatePool],
-    ) -> Result<rift_protocol::search_read::SearchReadResult, ToolFailure> {
+        proceed: &dyn Fn() -> Result<(), RiftError>,
+    ) -> Result<rift_protocol::search_read::SearchReadResult, RiftError> {
         use crate::global::candidates::merge_candidate_rows;
 
         let weights = rift_ranking::RankingWeights::new(
             ranking.identifier_weight,
             ranking.lexical_weight,
             ranking.history_weight,
-        )
-        .map_err(read_failure)?;
-        let mut result = merge_candidate_rows(params, rows, pools, weights, &refuse_late_search)
-            .map_err(read_failure)?;
+        )?;
+        let mut result = merge_candidate_rows(params, rows, pools, weights, proceed)?;
         result.view = Some(view);
         Ok(rift_protocol::search_read::SearchReadResult::Results(
             Box::new(result),
@@ -576,8 +644,7 @@ impl RiftMcp {
         compared: Option<&super::ResolvedWorkspace>,
         require_retention: bool,
     ) -> Result<Box<SearchCandidateResponse>, ToolFailure> {
-        let views = self
-            .local_views
+        self.local_views
             .get()
             .ok_or_else(|| unavailable("retained read material is unavailable"))?;
         validate_candidate_query(params)?;
@@ -614,12 +681,10 @@ impl RiftMcp {
             .reads
             .served_revision()
             .map_err(read_failure)?;
-        let mut response = None;
         let limits = rift_server::RetainedViewLimits::for_server(
             &configuration.query,
             self.lanes.memory.limit(),
         );
-        refuse_late_search().map_err(read_failure)?;
         let transfer = require_retention.then(|| {
             let lease = Arc::new(());
             material.hold_during_transfer(&lease);
@@ -628,19 +693,35 @@ impl RiftMcp {
                 deadline: deadline.at(),
             }
         });
-        views
-            .capture_with(material, limits, |view| {
+        let params = params.clone();
+        let large = large_inputs(&inputs)
+            || global
+                .as_ref()
+                .is_some_and(|pool| large_inputs(&pool.inputs));
+        let local = Arc::clone(&self.local_views);
+        let responses = Arc::clone(&self.candidate_responses);
+        // The worker needs the request runtime to arm the saved transfer's expiry timer.
+        let runtime = tokio::runtime::Handle::current();
+        self.candidate_step("encode search hits", large, move |proceed| {
+            let _entered = runtime.enter();
+            let mut response = None;
+            let views = local
+                .get()
+                .expect("local views were checked before capture");
+            views.capture_with(material, limits, |view| {
                 let answer = SearchCandidateResponse {
                     root,
                     namespace,
                     view: view.clone(),
-                    revision: Some(revision.clone()),
+                    revision: Some(revision),
                     inputs,
                     ranking: configuration.ranking,
-
                     global,
                 };
-                if !self.save_candidates(params, &answer, limits, transfer)? && require_retention {
+                proceed()?;
+                if !Self::save_candidates(&responses, &params, &answer, limits, transfer)?
+                    && require_retention
+                {
                     return errors::mcp::search_hits_too_large()
                         .limit(limits.bytes_max())
                         .searched(format!("the project at `{}`", answer.root))
@@ -648,11 +729,12 @@ impl RiftMcp {
                 }
                 response = Some(answer);
                 Ok(true)
-            })
-            .map_err(read_failure)?;
-        response
-            .map(Box::new)
-            .ok_or_else(|| read_failure(errors::core::server_memory_limit().error()))
+            })?;
+            response
+                .map(Box::new)
+                .ok_or_else(|| errors::core::server_memory_limit().error())
+        })
+        .await
     }
 
     async fn package_candidate_pool(
@@ -709,7 +791,7 @@ impl RiftMcp {
 
     /// Store the selection separately so a range read need not decode all the hits.
     fn save_candidates(
-        &self,
+        responses: &Arc<CandidateResponses>,
         params: &SearchParams,
         response: &SearchCandidateResponse,
         limits: RetainedViewLimits,
@@ -729,11 +811,11 @@ impl RiftMcp {
                 crate::proxy::encode_bounded(response, remaining).map(|bytes| (context, bytes))
             });
         match encoded {
-            Ok((context, bytes)) => self
-                .candidate_responses
-                .save_bytes(id, expires, context, bytes, limits, transfer),
+            Ok((context, bytes)) => {
+                responses.save_bytes(id, expires, context, bytes, limits, transfer)
+            }
             Err(source) if source.is_io() => {
-                self.candidate_responses.leave_out(id, limits);
+                responses.leave_out(id, limits);
                 Ok(false)
             }
             Err(source) => errors::mcp::answer_structure_failed().source(source).fail(),
@@ -872,15 +954,13 @@ impl RiftMcp {
     > {
         let root = self.root.clone();
         let context = context.cloned().unwrap_or_default();
-        let resolved =
-            tokio::task::spawn_blocking(move || crate::context::resolve_context(&root, &context))
-                .await
-                .map_err(|error| {
-                    errors::server::read_task()
-                        .operation("context resolution")
-                        .detail(error.to_string())
-                        .error()
-                })??;
+        let resolved = self
+            .lanes
+            .read
+            .run("context resolution", move || {
+                crate::context::resolve_context(&root, &context)
+            })
+            .await?;
         let commit = match resolved.reads() {
             crate::context::ContextReads::Commit(named) => Some(
                 rift_protocol::revision::Revision::commit(&named.revision().commit_id())?,
@@ -1124,6 +1204,14 @@ mod captured_search_startup_tests {
         };
         assert!(!page.results.is_empty());
 
+        assert_eq!(
+            server
+                .candidate_responses
+                .worker_steps
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "encoding and merging must both run on workers"
+        );
         let spent = RequestDeadline::starting(Duration::ZERO);
         let keep = Box::pin(server.search_candidates_over(&params, None, Some(&compared)));
         let kept = LIST_DEADLINE.scope(spent, keep).await.map(drop);
@@ -1219,6 +1307,42 @@ mod captured_search_startup_tests {
     }
 
     type TransferResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    #[tokio::test]
+    async fn ranked_workers_use_the_search_deadline_after_the_index_is_ready() -> TransferResult {
+        use crate::server::{LIST_DEADLINE, REQUEST_TIME, RequestDeadline, RequestTime, ToolTime};
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir()?;
+        let server = documented_server(directory.path(), 0, "").await?;
+        // The index finished in time. Its deadline has since passed, but the
+        // request still has its search budget for encoding and merging hits.
+        let index = RequestDeadline::starting(Duration::ZERO);
+        let budget = Duration::from_secs(10);
+        let (ready, _receiver) =
+            tokio::sync::watch::channel(Some(RequestDeadline::starting(budget)));
+        let time = RequestTime {
+            index,
+            opening: std::cell::Cell::new(None),
+            tool: ToolTime::new("search", budget),
+            ready,
+            unfinished: std::cell::Cell::new(None),
+            workers: None,
+            held: std::cell::OnceCell::new(),
+        };
+        let steps = async {
+            for large in [false, true] {
+                server
+                    .candidate_step("merge search hits", large, |proceed| proceed())
+                    .await
+                    .map_err(|failure| format!("{failure:?}"))?;
+            }
+            Ok(())
+        };
+        REQUEST_TIME
+            .scope(time, LIST_DEADLINE.scope(index, steps))
+            .await
+    }
 
     async fn transfer_call(
         server: &RiftMcp,

@@ -105,8 +105,8 @@ impl SearchIndex {
         self.database.shutdown(deadline).await
     }
 
-    /// Merges the index's search tables and checkpoints its write-ahead log, through the
-    /// database's one writer, reporting each step to `progress`.
+    /// Merges the search tables and checkpoints the write-ahead log, yielding to
+    /// publications and reporting each step to `progress`.
     ///
     /// # Errors
     ///

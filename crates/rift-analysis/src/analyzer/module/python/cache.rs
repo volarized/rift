@@ -134,6 +134,31 @@ pub(crate) struct PythonModuleCache {
 }
 
 impl PythonModuleCache {
+    /// Recheck only the edited module, under the same package and imports.
+    pub(crate) fn unchanged_module(
+        &self,
+        input: &ModulePlacementInput<'_>,
+        file: &SelectedFile<'_>,
+    ) -> bool {
+        let Some(old) = self.files.get(file.path).map(|row| row.module.as_ref()) else {
+            return false;
+        };
+        if !old.reexports.is_empty() {
+            return false;
+        }
+        let now = FileModule::capture(
+            input,
+            file,
+            PackageSource::new(file.path, file.source),
+            old.module.clone(),
+            Some(old),
+        );
+        now.reexports.is_empty()
+            && old.unresolved == now.unresolved
+            && old.established == now.established
+            && old.anchors == now.anchors
+    }
+
     pub(crate) fn retained_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
         let (owner, tracker) = self.owner.get_heap_size_with_tracker(tracker);
         let (files, tracker) =
