@@ -1158,6 +1158,15 @@ fn project_symbol_address(
     let mut sole = true;
     let mut unconditional = false;
     let mut proven = first.is_some() && scan.is_some();
+    // A Rust field and method can be present at once. Selecting one for a
+    // source read does not make the other disappear from a name search.
+    let field_and_method = ShippedLanguage::of(&id.language()) == Some(ShippedLanguage::Rust)
+        && catalog
+            .contributions()
+            .any(|row| row.symbol().kind.0 == "field_declaration")
+        && catalog
+            .contributions()
+            .any(|row| row.symbol().kind.0 == "function");
     for contribution in catalog.contributions() {
         let candidate =
             rift_protocol::occurrence::OccurrenceCandidate::from(contribution.identity());
@@ -1168,15 +1177,20 @@ fn project_symbol_address(
             && scan.is_some_and(|scan| {
                 scan.matches(&facts.name, &facts.kind.0, &contribution.source().language)
             });
-        dataset.insert_under(BTreeSet::from([candidate]), |dataset| {
-            dataset.insert(GraphFact::SymbolDetails {
-                address: SymbolNode::Established(contribution.identity().owner()),
-                name: &facts.name,
-                kind: &facts.kind.0,
-                language: &contribution.source().language,
-                revision,
-            })
-        })?;
+        let details = GraphFact::SymbolDetails {
+            address: SymbolNode::Established(contribution.identity().owner()),
+            name: &facts.name,
+            kind: &facts.kind.0,
+            language: &contribution.source().language,
+            revision,
+        };
+        if field_and_method && candidate.binding.is_empty() {
+            dataset.insert(details)?;
+        } else {
+            dataset.insert_under(BTreeSet::from([candidate]), |dataset| {
+                dataset.insert(details)
+            })?;
+        }
     }
     // As in the dataset's candidate settlement, an address with several choices
     // can disappear if every choice requires resolver facts. Count each address

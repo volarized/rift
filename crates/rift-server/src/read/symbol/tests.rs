@@ -3823,3 +3823,43 @@ fn rust_fields_and_methods_keep_their_own_kind_at_one_address() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn a_rust_field_and_its_method_are_both_searchable() -> TestResult {
+    use rift_search::sparql::{
+        GraphAnswer, GraphDataset, GraphLimits, GraphQuery, QueryCancellation, SymbolSelection,
+    };
+    let directory = tempfile::tempdir()?;
+    rust_package(
+        directory.path(),
+        "pub struct View { head: u32 }\nimpl View { pub fn head(&self) -> u32 { self.head } }\n",
+    )?;
+    let service = build(directory.path())?;
+    let input = service.local_search_view_input()?;
+    let cancellation = QueryCancellation::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut dataset = GraphDataset::builder(GraphLimits::default());
+    input.project_symbols(
+        &service,
+        SymbolSelection::Named("head"),
+        &mut dataset,
+        &cancellation,
+        deadline,
+    )?;
+    let dataset = dataset.build();
+    for selection in [
+        "",
+        r#"; :kind "field_declaration""#,
+        r#"; :kind "function""#,
+    ] {
+        let query = GraphQuery::parse(
+            &format!(r#"SELECT DISTINCT ?s {{ ?s a :Symbol; :name "head" {selection} }}"#),
+            dataset.limits(),
+        )?;
+        let Ok(GraphAnswer::Solutions(table)) = dataset.evaluate(&query, &cancellation)? else {
+            panic!("expected a symbol");
+        };
+        assert_eq!(table.rows.len(), 1, "{selection}");
+    }
+    Ok(())
+}
