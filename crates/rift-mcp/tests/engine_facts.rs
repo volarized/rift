@@ -567,8 +567,11 @@ async fn live_typescript_language_server_adds_facts_to_the_static_answer() -> Te
     server_task.await?;
     let counts = assert_engine_rule(&static_facts, &engine, "lsp");
     assert_more(&counts, &["calls", "references", "hasType"]);
+    assert_eq!(
+        engine.providers("calls", "main#total", "shapes#Square/area"),
+        ["lsp", "static"]
+    );
     for (from, to) in [
-        ("main#total", "shapes#Square/area"),
         ("main#lookup", "shapes#Circle/area"),
         ("main#mapped", "shapes#Circle/area"),
     ] {
