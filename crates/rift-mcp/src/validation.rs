@@ -6,6 +6,7 @@ mod checkout;
 mod git_position;
 mod progress_rate;
 mod watch_release;
+mod watcher;
 
 #[cfg(test)]
 pub(crate) use git_position::compare_commits;
@@ -23,7 +24,7 @@ use std::time::Duration;
 
 use futures_util::FutureExt as _;
 use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
-use notify::{Event, EventKind, RecursiveMode, Watcher as _};
+use notify::{Event, EventKind};
 use rift_core::ProjectPath;
 use rift_core::constants::{VCS_IGNORE_FILE, WORKSPACE_CONFIGURATION_FILE};
 use rift_core::{LanguageFileSelections, SourceVisibility, TextFileInclusion};
@@ -55,6 +56,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use watcher::WorkspaceWatcher;
 
 use crate::blocking::{CollectionLane, WorkerLanes};
 use crate::collection_gate::{CollectionBuild, CollectionTurn, READS_WAIT_MAX, ReadsWait};
@@ -2893,14 +2895,12 @@ impl WatchRoots {
 /// One watcher start over a workspace root: the native watcher production runs, or a test's
 /// watcher on no path.
 pub(crate) trait WatchWorkspace:
-    FnOnce(&Path, &Arc<IndexValidation>) -> Result<notify::RecommendedWatcher, RiftError>
-    + Send
-    + 'static
+    FnOnce(&Path, &Arc<IndexValidation>) -> Result<WorkspaceWatcher, RiftError> + Send + 'static
 {
 }
 
 impl<Watch> WatchWorkspace for Watch where
-    Watch: FnOnce(&Path, &Arc<IndexValidation>) -> Result<notify::RecommendedWatcher, RiftError>
+    Watch: FnOnce(&Path, &Arc<IndexValidation>) -> Result<WorkspaceWatcher, RiftError>
         + Send
         + 'static
 {
@@ -2914,62 +2914,29 @@ impl<Watch> WatchWorkspace for Watch where
 pub(crate) fn workspace_watcher(
     root: &Path,
     validation: &Arc<IndexValidation>,
-) -> Result<notify::RecommendedWatcher, RiftError> {
+) -> Result<WorkspaceWatcher, RiftError> {
     #[cfg(test)]
     watcher_hold::wait(root);
     let roots = WatchRoots::resolve(root)?;
     let event_roots = roots.clone();
     let observing = Arc::downgrade(validation);
-    let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
+    let watcher = WorkspaceWatcher::start(&roots, move |result| {
         if let Some(validation) = observing.upgrade()
             && !validation.cancellation.is_cancelled()
         {
             report_watch_outcome(&event_roots, &validation, result);
         }
     })
-    .map_err(|error| {
-        errors::server::read_unavailable()
-            .operation("workspace watch")
-            .detail(error.to_string())
-            .error()
-    })?;
-    // One `commit` creates one native stream over every path. A `watch` call per path
-    // restarts the stream each time, and on macOS each restart costs a stream teardown
-    // and creation.
-    let refused = |error: notify::Error| {
-        errors::server::read_unavailable()
-            .operation("workspace watch")
-            .detail(error.to_string())
-            .error()
-    };
-    let mut paths = watcher.paths_mut();
-    paths
-        .add(roots.canonical(), RecursiveMode::Recursive)
-        .map_err(refused)?;
-    if let Some(git_directory) = &roots.git_directory {
-        paths
-            .add(git_directory, RecursiveMode::NonRecursive)
-            .map_err(refused)?;
-    }
-    // A linked worktree's branch file is in the Git directory it shares, and is the write
-    // that ends a commit there.
-    if let Some(branches) = roots.branches_outside_root()
-        && branches.is_dir()
-    {
-        paths
-            .add(&branches, RecursiveMode::Recursive)
-            .map_err(refused)?;
-    }
-    if let Some(directory) = roots.git_exclude.as_deref().and_then(Path::parent)
-        && directory.is_dir()
-    {
-        paths
-            .add(directory, RecursiveMode::NonRecursive)
-            .map_err(refused)?;
-    }
-    paths.commit().map_err(refused)?;
+    .map_err(|error| workspace_watch_error(&error))?;
     validation.watch_started.notify_one();
     Ok(watcher)
+}
+
+fn workspace_watch_error(error: &notify::Error) -> RiftError {
+    errors::server::read_unavailable()
+        .operation("workspace watch")
+        .detail(error.to_string())
+        .error()
 }
 
 /// A native watcher that waits for its turn on the build lane, or one that already runs.
@@ -2981,7 +2948,7 @@ pub(crate) fn workspace_watcher(
 /// without a read the supervisor finds it: it compares the files once the watcher runs.
 pub(crate) enum PendingWatcher {
     /// A watcher that already runs.
-    Running(notify::RecommendedWatcher),
+    Running(WorkspaceWatcher),
     /// A watcher start that waits for a build lane turn.
     Waiting(WatcherStart),
 }
@@ -2995,13 +2962,11 @@ pub(crate) struct WatcherStart {
 }
 
 /// One watcher start, boxed to wait in [`WatcherStart`].
-type BoxedWatchWorkspace = Box<
-    dyn FnOnce(&Path, &Arc<IndexValidation>) -> Result<notify::RecommendedWatcher, RiftError>
-        + Send,
->;
+type BoxedWatchWorkspace =
+    Box<dyn FnOnce(&Path, &Arc<IndexValidation>) -> Result<WorkspaceWatcher, RiftError> + Send>;
 
-impl From<notify::RecommendedWatcher> for PendingWatcher {
-    fn from(watcher: notify::RecommendedWatcher) -> Self {
+impl From<WorkspaceWatcher> for PendingWatcher {
+    fn from(watcher: WorkspaceWatcher) -> Self {
         Self::Running(watcher)
     }
 }
@@ -3198,13 +3163,8 @@ pub(crate) mod watcher_hold {
 pub(crate) fn unwatched(
     _root: &Path,
     _validation: &Arc<IndexValidation>,
-) -> Result<notify::RecommendedWatcher, RiftError> {
-    notify::recommended_watcher(|_: notify::Result<Event>| {}).map_err(|error| {
-        errors::server::read_unavailable()
-            .operation("workspace watch")
-            .detail(error.to_string())
-            .error()
-    })
+) -> Result<WorkspaceWatcher, RiftError> {
+    WorkspaceWatcher::unwatched().map_err(|error| workspace_watch_error(&error))
 }
 
 /// Observes one watcher callback: a delivered event enters the inclusion filter, and a
@@ -3442,7 +3402,7 @@ impl Drop for SupervisorRunning {
 ///
 /// Its end hands the native watcher to [`watch_release`] and waits for nothing: the watcher
 /// takes no event of a cancelled workspace, however long the system needs to release it.
-struct WatchRunning<Watcher: Send + 'static = notify::RecommendedWatcher> {
+struct WatchRunning<Watcher: Send + 'static = WorkspaceWatcher> {
     watcher: Option<Watcher>,
     validation: Arc<IndexValidation>,
 }

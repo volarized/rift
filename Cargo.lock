@@ -4574,6 +4574,7 @@ dependencies = [
  "tower-service",
  "ty_vendored",
  "unicode-width",
+ "walkdir",
  "windows-spawn",
  "windows-sys 0.59.0",
 ]
