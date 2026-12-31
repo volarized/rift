@@ -27,7 +27,7 @@ pub use change::{ComparedCheckout, ComparedReads, local_change, search_change};
 pub use configuration::{
     CONFIGURATION_FILE_BYTES_MAX, ProjectOrigin, accept_root_document, configuration_file,
     home_relative, load_configuration, load_configuration_document, load_configuration_within,
-    local_source_root, profile_roots, validate_configuration_file,
+    load_history_configuration, local_source_root, profile_roots, validate_configuration_file,
 };
 pub use dependency::{project_site_packages, require_runtime_version};
 pub use engine::{EnginePool, EngineSlot, EngineWalkDeadline, LspProcessKey};

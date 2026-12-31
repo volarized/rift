@@ -2207,3 +2207,20 @@ fn replacing_most_documents_compacts_before_the_depth_limit() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn prune_batch_looks_up_the_projection_and_its_references_by_key() -> TestResult {
+    let db = Connection::open_in_memory()?;
+    crate::repository_generation::initialize(&db)?;
+    let plan = db
+        .prepare(&format!("EXPLAIN QUERY PLAN {PRUNE_PROJECTION}"))?
+        .query_map([64], |row| row.get::<_, String>(3))?
+        .collect::<Result<Vec<_>, _>>()?
+        .join("\n");
+    assert!(
+        plan.contains("SEARCH repo_lexical_projections USING INTEGER PRIMARY KEY"),
+        "{plan}"
+    );
+    assert!(plan.contains("repo_paths_lexical (lexical=?)"), "{plan}");
+    Ok(())
+}

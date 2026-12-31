@@ -20,7 +20,9 @@ use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use crate::repository_content::{RepositoryContent, storage_error};
 pub use crate::repository_lexical::{HistoryDeclaration, HistoryMatch};
 pub use pinned::RepositoryRead;
-pub(crate) use schema::{compact, compact_checkouts, initialize, release_unreferenced, retire};
+pub(crate) use schema::{
+    compact, compact_checkouts, initialize, prune_checkouts, release_unreferenced, retire,
+};
 pub(crate) use stage::{BusyWait, StagedGeneration};
 
 /// The longest wait on another process that seeds commits or writes between two

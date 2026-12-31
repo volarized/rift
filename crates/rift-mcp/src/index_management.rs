@@ -14,6 +14,7 @@ use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::lock::IndexCompactStep;
 use tokio_util::sync::CancellationToken;
 
+pub use history::PruneRun;
 pub(crate) use state::write_counts;
 pub use state::{IndexInfo, SharedIndex, WorkspaceIndexInfo, current_info, info, served_info};
 pub use worktree_state::{
@@ -432,38 +433,66 @@ pub(crate) fn claim_sync(root: &Path) -> Result<state::SyncLock, RiftError> {
     state::SyncLock::claim(&state::state_directory(root)?)
 }
 
-/// What a prune removed, and the size of the history stores it visited before and after.
+/// What a prune removed, and the size of the repository index before and after.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Pruned {
     /// Git revisions removed.
     pub revisions: usize,
-    /// Bytes of the visited history store files before the prune.
+    /// Bytes of the repository database and its write-ahead log before the prune.
     pub bytes_before: u64,
     /// Bytes of the same files after it.
     pub bytes_after: u64,
-    /// Bytes the visited history stores keep on their freelists after the prune: space a
+    /// Bytes the repository keeps on its freelist after the prune: space a
     /// compaction returns to the file system.
     pub free_bytes: u64,
+}
+
+/// Writes each skipped checkout to the project's log without sending the
+/// individual warnings through the command's terminal subscriber.
+///
+/// # Errors
+/// Reports a failure to open or write the project log.
+pub async fn log_prune_skips(
+    root: &Path,
+    skipped: &std::collections::BTreeMap<PathBuf, String>,
+) -> Result<(), RiftError> {
+    state::state_directory(root)?;
+    let store = crate::storage::command_logs(root).await?;
+    let retention = crate::logs_configuration(root).retention_records;
+    let now = i64::try_from(unix_millis(std::time::SystemTime::now())).unwrap_or(i64::MAX);
+    let records = skipped
+        .iter()
+        .map(|(worktree, reason)| {
+            rift_tracing::LogRecord::new(
+                now,
+                "warn",
+                module_path!(),
+                "history",
+                "history.prune",
+                "skipped shared history because a worktree's settings could not be read",
+                &serde_json::json!({"worktree": worktree.display().to_string(), "error": reason})
+                    .to_string(),
+            )
+        })
+        .collect::<Vec<_>>();
+    for batch in records.chunks(rift_tracing::LOG_BATCH_RECORDS_MAX) {
+        store.append(batch, retention).await?;
+    }
+    Ok(())
 }
 
 /// Removes stored Git revisions of the repository at `root` and its worktrees, and the
 /// stored state and index data of worktrees that were removed. Every
 /// worktree's checked-out commit stays, and so do the commits its `[providers.history]`
 /// configuration selects. Reports `progress` as each worktree's history store is visited,
-/// counted out of the worktrees. A project outside Git prunes nothing. A worktree whose
-/// configuration is refused is skipped with a warning that names it, and the prune goes on;
-/// its checked-out commit still stays.
+/// counted out of the worktrees. A project outside Git prunes nothing. A linked checkout
+/// with unreadable history settings protects the entire shared history from trimming.
 ///
 /// # Errors
 /// Reports a refused repository or a refused configuration at `root`, a worktree whose
 /// checked-out commit cannot be read, a held history writer, or a failed trim.
 pub fn prune(root: &Path, progress: &dyn Fn(usize, usize)) -> Result<Pruned, RiftError> {
-    let pruned = history::prune(root, progress)?;
-    prune_removed_worktrees(root)?;
-    // The compaction drops the checkout views of removed worktrees, the generations only they
-    // referenced, and the payloads no generation references any more.
-    rift_index::WorkspaceContentCache::compact_repository(root)?;
-    Ok(pruned)
+    PruneRun::default().prune(root, progress, &|_, _| {})
 }
 
 /// Compacts the repository index of a Git workspace, or merges an unversioned workspace's

@@ -296,11 +296,6 @@ async fn sync_analyzes_every_selected_revision_across_live_worktrees() -> TestRe
 
 #[test]
 fn pruning_keeps_every_selected_revision_in_the_shared_store() -> TestResult {
-    // A prune reads its sizes from the process's readings, which `rift index prune` installs.
-    let (_runtime, _drain) =
-        rift_tracing::TracingRuntime::builder(rift_tracing::StderrAudience::ServerLog)
-            .readings()
-            .install()?;
     let directory = tempfile::tempdir()?;
     let root = directory.path().join("project");
     let worktree = directory.path().join("linked");
@@ -442,6 +437,193 @@ fn a_worktree_is_found_from_a_folder_it_does_not_have() -> TestResult {
         worktree.canonicalize()?
     );
     assert_eq!(super::worktree_folder(&started, ".")?, root.canonicalize()?);
+    Ok(())
+}
+
+#[test]
+fn prune_keeps_a_live_index_and_releases_only_removed_checkouts() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let (root, worktree, shared) = older_checkout(directory.path())?;
+    rift_index::WorkspaceContentCache::compact_repository(&root)?;
+    let admin = root.join(".git/worktrees/older");
+    fs::write(admin.join("rift-worktree-id"), [0; 16])?;
+    lock_and_remove(&root, &worktree)?;
+    let db = rusqlite::Connection::open(shared.database())?;
+    db.execute(
+        "INSERT INTO repo_scopes VALUES(x'01',?1)",
+        [rift_analysis::analyzer_revision().0],
+    )?;
+    db.execute_batch(
+        "INSERT INTO repo_generations(id,scope,revision) VALUES(1,x'01','live');
+         INSERT INTO repo_views(scope,registration,generation) VALUES(x'01',zeroblob(16),1);
+         INSERT INTO repo_payloads VALUES('held',x'01');
+         INSERT INTO repo_paths(generation,path,source,executable) VALUES(1,'held.rs','held',0);",
+    )?;
+    db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    let version = || db.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0));
+    let before = version()?;
+    assert_eq!(prune(&root, &|_, _| {})?.revisions, 0);
+    assert_eq!(version()?, before, "a no-op leaves the index intact");
+
+    db.execute_batch(
+        "INSERT INTO repo_generations(id,scope,revision) VALUES(2,x'01','removed');
+         INSERT INTO repo_views(scope,registration,generation) VALUES(x'01',randomblob(16),2);
+         INSERT INTO repo_payloads VALUES('removed',zeroblob(4194304));
+         INSERT INTO repo_paths(generation,path,source,executable) VALUES(2,'gone.rs','removed',0);",
+    )?;
+    db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    let size = fs::metadata(shared.database())?.len();
+    let result = prune(&root, &|_, _| {})?;
+    let remaining: (String, i64, String) = db.query_row(
+        "SELECT group_concat(revision), (SELECT count(*) FROM repo_views),
+                (SELECT group_concat(source_key) FROM repo_payloads) FROM repo_generations",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    assert_eq!(remaining, ("live".to_owned(), 1, "held".to_owned()));
+    let freed = size.saturating_sub(fs::metadata(shared.database())?.len());
+    assert!(freed > 3 * 1024 * 1024, "{freed} bytes returned");
+    assert_eq!(result.bytes_before - result.bytes_after, freed);
+    Ok(())
+}
+
+#[test]
+fn prune_rechecks_a_checkout_registered_after_the_first_read() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let (root, _, shared) = older_checkout(directory.path())?;
+    rift_index::WorkspaceContentCache::compact_repository(&root)?;
+    let db = rusqlite::Connection::open(shared.database())?;
+    db.execute(
+        "INSERT INTO repo_scopes VALUES(x'01',?1)",
+        [rift_analysis::analyzer_revision().0],
+    )?;
+    db.execute_batch(
+        "INSERT INTO repo_generations(id,scope,revision) VALUES(1,x'01','published');
+         INSERT INTO repo_views(scope,registration,generation) VALUES(x'01',zeroblob(16),1);",
+    )?;
+    let marker = root.join(".git/worktrees/older/rift-worktree-id");
+    super::PruneRun::default().prune(&root, &|_, _| {}, &|step, _| {
+        if step == "removing data from deleted worktrees" {
+            fs::write(&marker, [0; 16]).expect("publish the checkout marker");
+        }
+    })?;
+    assert_eq!(fs::read(marker)?, [0; 16]);
+    let revision: String = db.query_row(
+        "SELECT revision FROM repo_generations JOIN repo_views ON repo_views.generation=repo_generations.id",
+        [], |row| row.get(0),
+    )?;
+    assert_eq!(revision, "published");
+    Ok(())
+}
+
+#[test]
+fn prune_reclaims_an_outdated_view_once_and_reports_its_bytes() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let (root, _, shared) = older_checkout(directory.path())?;
+    rift_index::WorkspaceContentCache::compact_repository(&root)?;
+    fs::write(root.join(".git/rift-worktree-id"), [0; 16])?;
+    let db = rusqlite::Connection::open(shared.database())?;
+    db.execute_batch(
+        "INSERT INTO repo_scopes VALUES(x'01','previous');
+         INSERT INTO repo_generations(id,scope,revision) VALUES(1,x'01','outdated');
+         INSERT INTO repo_views(scope,registration,generation) VALUES(x'01',zeroblob(16),1);
+         INSERT INTO repo_payloads VALUES('old',zeroblob(4194304));
+         INSERT INTO repo_paths(generation,path,source,executable) VALUES(1,'gone.rs','old',0);",
+    )?;
+    db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    let size = fs::metadata(shared.database())?.len();
+    let mut run = super::PruneRun::default();
+    let actions = std::cell::RefCell::new(Vec::new());
+    let observe = |step, counts: Option<(usize, usize)>| {
+        if counts.is_some() {
+            return;
+        }
+        if step != "selecting Git revisions to keep" {
+            actions.borrow_mut().push(step);
+        }
+    };
+    let pruned = run.prune(&root, &|_, _| {}, &observe)?;
+    assert_eq!(pruned.revisions, 0);
+    let remaining: i64 = db.query_row("SELECT count(*) FROM repo_generations", [], |row| {
+        row.get(0)
+    })?;
+    assert_eq!(
+        remaining, 0,
+        "registered but obsolete generations are retired"
+    );
+    let freed = size.saturating_sub(fs::metadata(shared.database())?.len());
+    assert!(freed > 3 * 1024 * 1024, "{freed} bytes returned");
+    assert_eq!(pruned.bytes_before - pruned.bytes_after, freed);
+    run.prune(&root, &|_, _| {}, &observe)?;
+    assert_eq!(
+        *actions.borrow(),
+        ["removing outdated index data", "freeing disk space"]
+    );
+    let version = || db.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0));
+    let clean = version()?;
+    prune(&root, &|_, _| {})?;
+    assert_eq!(version()?, clean);
+    Ok(())
+}
+
+#[test]
+fn prune_protects_the_window_of_an_offline_checkout() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let (root, worktree, shared) = older_checkout(directory.path())?;
+    fs::write(
+        root.join("rift.toml"),
+        "[providers.history]\nmax_revisions = 1\n",
+    )?;
+    fs::write(
+        worktree.join("rift.toml"),
+        "[providers.history]\nmax_revisions = 4\n",
+    )?;
+    lock_and_remove(&root, &worktree)?;
+    let mut run = super::PruneRun::default();
+    let pruned = run.prune(&root, &|_, _| {}, &|_, _| {})?;
+    assert_eq!(
+        held(&shared)?.len(),
+        4,
+        "keep the offline checkout's whole window"
+    );
+    assert_eq!(pruned.revisions, 0);
+    assert_eq!(run.skipped().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn prune_reads_the_history_window_beside_an_old_profile_setting() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let (root, worktree, _shared) = older_checkout(directory.path())?;
+    let profile = "[profiles.docs]\nroot = 'docs'\n";
+    for tree in [&root, &worktree] {
+        fs::create_dir(tree.join("docs"))?;
+    }
+    fs::write(root.join("rift.toml"), profile)?;
+    let configuration = ConfigurationState::accept(&root);
+    let shared =
+        StoreLocation::repository(&root.join(".git"), &history::store_revision(&configuration));
+    history::sync(
+        &root,
+        &configuration,
+        (SyncMode::Full, None),
+        &tokio_util::sync::CancellationToken::new(),
+    )?;
+    assert_eq!(held(&shared)?.len(), 4);
+    fs::write(
+        root.join("rift.toml"),
+        format!("{profile}[providers.history]\nmax_revisions = 1\n"),
+    )?;
+    fs::write(
+        worktree.join("rift.toml"),
+        format!(
+            "{profile}[profiles.docs.execution]\nmax_timeout = '30s'\n[providers.history]\nmax_revisions = 3\n"
+        ),
+    )?;
+    assert!(ConfigurationState::accept(&worktree).accepted.is_err());
+    let pruned = prune(&root, &|_, _| {})?;
+    assert_eq!(pruned.revisions, 1);
+    assert_eq!(held(&shared)?.len(), 3);
     Ok(())
 }
 
@@ -899,18 +1081,18 @@ fn pruning_keeps_a_locked_worktrees_checkout_after_its_folder_is_gone() -> TestR
 }
 
 #[test]
-fn pruning_skips_a_worktree_whose_configuration_is_refused_and_prunes_the_rest() -> TestResult {
+fn prune_protects_shared_history_when_a_window_is_invalid() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path().join("project");
     let worktree = directory.path().join("older");
     fs::create_dir(&root)?;
     fixture(&root)?;
-    // An older revision holds a key later removed; the default branch's head accepts.
+    // The linked checkout has an unreadable history window.
     fs::write(
         root.join("rift.toml"),
-        "[search.vector]\ndisabled = false\n",
+        "[providers.history]\nmax_revisions = 'many'\n",
     )?;
-    commit_all(&root, "removed key");
+    commit_all(&root, "invalid history window");
     fs::write(root.join("rift.toml"), "[telemetry]\ndisabled = true\n")?;
     commit_all(&root, "accepted configuration");
     git(
@@ -951,12 +1133,20 @@ fn pruning_skips_a_worktree_whose_configuration_is_refused_and_prunes_the_rest()
     drop(repository);
     let visits = std::sync::Mutex::new(Vec::new());
 
-    let pruned = prune(&root, &|visited, total| {
-        visits.lock().expect("visits").push((visited, total));
-    })?;
-
-    // Both worktrees are visited: the refused one is skipped with a warning rather than
-    // refusing the prune, and the accepted one's store is trimmed.
+    fs::write(
+        root.join("rift.toml"),
+        "[providers.history]\nmax_revisions = 1\n",
+    )?;
+    assert!(rift_server::load_history_configuration(&worktree).is_err());
+    let mut run = super::PruneRun::default();
+    let pruned = run.prune(
+        &root,
+        &|visited, total| {
+            visits.lock().expect("visits").push((visited, total));
+        },
+        &|_, _| {},
+    )?;
+    assert_eq!(run.skipped().len(), 1);
     assert_eq!(*visits.lock().expect("visits"), [(1, 2), (2, 2)]);
     assert_eq!(pruned.revisions, 0, "{pruned:?}");
     // The skipped worktree's checkout stays through the checkouts every store keeps.

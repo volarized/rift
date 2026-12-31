@@ -1140,6 +1140,124 @@ fn sync_warnings_print_below_the_stage_lines_grouped_by_kind() -> TestResult {
 }
 
 #[test]
+fn prune_names_the_profile_on_each_worktree_bar() -> TestResult {
+    let workspace = registered_root()?;
+    let home = tempfile::tempdir()?;
+    let project = workspace.path().join("beta");
+    git(&project, &["init", "-q"])?;
+    git(&project, &["add", "."])?;
+    git(&project, &["commit", "-qm", "project with a profile"])?;
+    std::fs::write(project.join("dev/lib.rs"), "pub fn changed() {}\n")?;
+    git(&project, &["commit", "-qam", "second version"])?;
+    let synced = rift(&project.join("dev"), home.path(), &["index", "sync"])?;
+    assert!(synced.status.success(), "{synced:?}");
+    std::fs::write(
+        project.join("rift.toml"),
+        "[profiles.dev]\nroot = 'dev'\n[providers.history]\nmax_revisions = 1\n",
+    )?;
+    let result = rift(
+        workspace.path(),
+        home.path(),
+        &["index", "prune", "--projects"],
+    )?;
+    assert!(result.status.success(), "{result:?}");
+    let stderr = String::from_utf8(result.stderr)?;
+    assert!(
+        stderr.contains("1 of 1 checking local@beta:dev"),
+        "{stderr}"
+    );
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains("trimming") && line.contains("local@beta:dev")),
+        "{stderr}"
+    );
+    assert_eq!(stderr.matches("trimming").count(), 1, "{stderr}");
+    let stdout = String::from_utf8(result.stdout)?;
+    assert!(
+        stdout.contains("local@beta:dev: removed 1 revision"),
+        "{stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+fn prune_reports_skipped_worktrees_once_across_profiles() -> TestResult {
+    let workspace = registered_root()?;
+    let home = tempfile::tempdir()?;
+    for name in ["alpha", "beta"] {
+        let project = workspace.path().join(name);
+        git(&project, &["init", "-q"])?;
+        git(&project, &["add", "."])?;
+        git(&project, &["commit", "-qm", "project"])?;
+        for tree in ["first", "second"] {
+            let path = workspace.path().join(format!("{name}-{tree}"));
+            git(
+                &project,
+                &[
+                    "worktree",
+                    "add",
+                    "--detach",
+                    path.to_str().ok_or("fixture path")?,
+                ],
+            )?;
+            std::fs::write(
+                path.join("rift.toml"),
+                "[providers.history]\nmax_revisions = 'many'\n",
+            )?;
+        }
+    }
+    let result = rift(
+        workspace.path(),
+        home.path(),
+        &["index", "prune", "--projects", "--verbose"],
+    )?;
+    assert!(result.status.success(), "{result:?}");
+    let stderr = String::from_utf8(result.stderr)?;
+    assert!(
+        stderr.contains("3 of 3 checking local@beta:dev"),
+        "{stderr}"
+    );
+    assert_eq!(stderr.matches("skipped 2 worktrees").count(), 2, "{stderr}");
+    for name in ["alpha", "beta"] {
+        assert_eq!(
+            stderr
+                .lines()
+                .filter(|line| line.contains(&format!("local@{name}"))
+                    && line.contains("skipped 2 worktrees"))
+                .count(),
+            1,
+            "{stderr}"
+        );
+        assert_eq!(
+            stderr.matches(&format!("{name}-first")).count()
+                + stderr.matches(&format!("{name}-second")).count(),
+            1,
+            "{stderr}"
+        );
+        let db = rusqlite::Connection::open_with_flags(
+            workspace.path().join(name).join(".rift/metrics"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let mut query = db.prepare("SELECT fields FROM log_records WHERE level='warn' AND operation='history.prune' ORDER BY id")?;
+        let rows = query
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        for tree in ["first", "second"] {
+            assert!(
+                rows.iter()
+                    .any(|fields| fields.contains(&format!("{name}-{tree}"))
+                        && fields.contains("max_revisions")),
+                "{rows:?}"
+            );
+        }
+        assert!(!stderr.contains("max_revisions"), "{stderr}");
+    }
+    Ok(())
+}
+
+#[test]
 fn prune_keeps_only_the_checkouts_unless_told_a_count_and_covers_every_served_index() -> TestResult
 {
     let workspace = registered_root()?;
@@ -1174,7 +1292,7 @@ fn prune_keeps_only_the_checkouts_unless_told_a_count_and_covers_every_served_in
             .is_some_and(|line| line.contains("🧹 Pruning indexed Git revisions")),
         "the start line comes first: {stderr}"
     );
-    assert!(stderr.contains("1 of 1 trimming"), "{stderr}");
+    assert!(stderr.contains("1 of 1 checking"), "{stderr}");
     let stdout = String::from_utf8(pruned.stdout)?;
     assert!(
         stdout.contains("Removed 0 "),
@@ -1963,6 +2081,55 @@ fn a_removed_worktree_leaves_info_and_prune_deletes_its_state() -> TestResult {
     assert!(
         views()? < views_before,
         "prune deletes the removed worktree's index views"
+    );
+    Ok(())
+}
+
+#[test]
+fn prune_counts_outdated_projections_before_freeing_space() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let root = directory.path();
+    git(root, &["init", "-q"])?;
+    git(root, &["commit", "--allow-empty", "-qm", "initial"])?;
+    let folder = root.join(".git/.rift");
+    std::fs::create_dir_all(&folder)?;
+    let path = folder.join("index");
+    drop(rusqlite::Connection::open(&path)?);
+    assert!(rift_index::WorkspaceContentCache::compact_repository(root)?);
+    let db = rusqlite::Connection::open(path)?;
+    db.execute_batch(
+        "INSERT INTO repo_scopes VALUES(x'01','previous');
+         INSERT INTO repo_generations(id,scope,revision) VALUES(1,x'01','outdated');
+         INSERT INTO repo_views(scope,registration,generation) VALUES(x'01',zeroblob(16),1);
+         WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1025)
+         INSERT INTO repo_lexical_projections SELECT i,printf('file%d.rs',i),0,0,0,0 FROM n;
+         INSERT INTO repo_payloads SELECT path,x'00' FROM repo_lexical_projections;
+         INSERT INTO repo_paths(generation,path,source,executable,lexical)
+            SELECT 1,path,path,0,id FROM repo_lexical_projections;",
+    )?;
+    let result = rift(root, home.path(), &["index", "prune"])?;
+    assert!(result.status.success(), "{result:?}");
+    let stderr = String::from_utf8(result.stderr)?;
+    let counts = stderr
+        .lines()
+        .filter(|line| line.contains("removing outdated index data") && line.contains(" of 1,025"))
+        .collect::<Vec<_>>();
+    assert!(counts.len() >= 2, "{stderr}");
+    assert!(
+        counts
+            .first()
+            .is_some_and(|line| line.contains("64 of 1,025")),
+        "{stderr}"
+    );
+    let complete = stderr
+        .find("removing outdated index data 1,025 of 1,025")
+        .ok_or("missing final count")?;
+    assert!(
+        complete
+            < stderr
+                .find("freeing disk space")
+                .ok_or("missing reclamation")?
     );
     Ok(())
 }

@@ -1,5 +1,6 @@
 //! Local index commands and their terminal output.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -585,12 +586,17 @@ pub(super) async fn run(
             sync_projects(sync, output, readings).await
         }
         IndexCommand::Prune { selection } => {
+            let mut run = PruneCommand::default();
             if !selection.projects {
-                return prune_index(root, output).await.map(IndexOutcome::from);
+                let result = prune_index(&mut run, &each::Target::current(), output).await;
+                run.warn_skipped(output).await?;
+                return result.map(IndexOutcome::from);
             }
-            let entries =
-                each::for_each_index(output, async |root: &Path| prune_index(root, output).await)
-                    .await?;
+            let entries = each::for_each_index(output, async |target: &each::Target| {
+                prune_index(&mut run, target, output).await
+            })
+            .await?;
+            run.warn_skipped(output).await?;
             let failure = each::incomplete(IndexOperation::Prune, &entries);
             let outcome = IndexOutcome::PrunedProjects(PruneReport::read(entries));
             if let Some(failure) = failure {
@@ -609,8 +615,8 @@ pub(super) async fn run(
                     }
                 });
             }
-            let entries = each::for_each_index(output, async |root: &Path| {
-                compact_index(root, output).await
+            let entries = each::for_each_index(output, async |target: &each::Target| {
+                compact_index(&target.root, output).await
             })
             .await?;
             let failure = each::incomplete(IndexOperation::Compact, &entries);
@@ -698,9 +704,9 @@ async fn sync_projects(
 ) -> Result<IndexOutcome, RiftError> {
     let started = Instant::now();
     let run = SyncRun::default();
-    let entries = each::for_each_index(output, async |root: &Path| {
+    let entries = each::for_each_index(output, async |target: &each::Target| {
         Box::pin(sync_and_record(
-            (&run, root),
+            (&run, &target.root),
             sync,
             false,
             output,
@@ -780,9 +786,9 @@ async fn sync_worktrees(
         .await
         .map(|pid| IndexOutcome::Launched { pid, served: false });
     }
-    let entries = each::for_each_target(output, targets, async |root: &Path| {
+    let entries = each::for_each_target(output, targets, async |target: &each::Target| {
         Box::pin(sync_and_record(
-            (&run, root),
+            (&run, &target.root),
             sync,
             background,
             output,
@@ -1629,19 +1635,99 @@ async fn served_compact(
     }
 }
 
-/// Prunes the indexed Git revisions of the repository at `root`. Prints each history store
-/// as it is trimmed.
-async fn prune_index(root: &Path, output: &Output) -> Result<PruneOutcome, RiftError> {
+#[derive(Default)]
+struct PruneCommand {
+    work: index_management::PruneRun,
+    projects: BTreeMap<String, SkippedWorktrees>,
+}
+
+struct SkippedWorktrees {
+    root: PathBuf,
+    reasons: BTreeMap<PathBuf, String>,
+}
+
+impl PruneCommand {
+    async fn warn_skipped(&self, output: &Output) -> Result<(), RiftError> {
+        for (project, skipped) in &self.projects {
+            if output.stderr.format == Format::Human
+                && output.stderr.verbosity != Verbosity::Quiet
+                && let Some(example) = skipped.reasons.keys().next()
+            {
+                let worktrees = counted(skipped.reasons.len() as u64, "worktree", "worktrees");
+                output.write(
+                    Stream::Stderr,
+                    &[StatusLine::new(Glyph::Warn)
+                        .value(project.clone())
+                        .text(format!(" skipped {worktrees}, including "))
+                        .value(
+                            example
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned(),
+                        )
+                        .text(". Kept shared history.")],
+                );
+            }
+            index_management::log_prune_skips(&skipped.root, &skipped.reasons).await?;
+        }
+        Ok(())
+    }
+}
+
+const PRUNE_UPDATE: Duration = Duration::from_millis(450);
+
+/// Names the served index on the bar even while it replaces the previous status line.
+async fn prune_index(
+    run: &mut PruneCommand,
+    target: &each::Target,
+    output: &Output,
+) -> Result<PruneOutcome, RiftError> {
     let progress = Arc::new(StepProgress::new(*output));
     let shown = Arc::clone(&progress);
-    let root = root.to_path_buf();
-    let pruned = super::update::run_blocking(move || {
-        index_management::prune(&root, &|visited, total| {
-            shown.step(visited, total, "trimming a worktree's history store");
-        })
-    })
-    .await;
+    let root = target.root.clone();
+    let label = target.label.clone();
+    let message = format!("checking {label} worktree history");
+    let mut work = std::mem::take(&mut run.work);
+    let pruning = super::update::run_blocking(move || {
+        let result = work.prune(
+            &root,
+            &|visited, total| {
+                shown.step(visited, total, &message);
+            },
+            &|action, counts| shown.action(action, Some(&label), counts),
+        );
+        Ok((work, result))
+    });
+    // A single SQLite statement can outlast the time between two bar updates.
+    // Keep showing elapsed time until it commits and the next count is known.
+    tokio::pin!(pruning);
+    let started = Instant::now();
+    let mut ticks = tokio::time::interval(PRUNE_UPDATE);
+    let (finished, pruned) = loop {
+        tokio::select! {
+            result = &mut pruning => break result?,
+            _ = ticks.tick() => progress.refresh(&target.label, started.elapsed()),
+        }
+    };
+    run.work = finished;
     progress.finish();
+    if !run.work.skipped().is_empty() {
+        let project = target
+            .project
+            .as_ref()
+            .map_or(index_management::IndexScope::Current, |name| {
+                index_management::IndexScope::Project(name.clone())
+            });
+        let skipped = run
+            .projects
+            .entry(project.to_string())
+            .or_insert_with(|| SkippedWorktrees {
+                root: project_root(&target.root),
+                reasons: BTreeMap::new(),
+            });
+        skipped.reasons.extend(run.work.skipped().clone());
+    }
     pruned.map(|pruned| PruneOutcome {
         revisions: u64::try_from(pruned.revisions).unwrap_or(u64::MAX),
         bytes_before: pruned.bytes_before,
@@ -1663,8 +1749,15 @@ struct StepProgress {
 /// The counted work or action currently drawn.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StepState {
-    Count { number: usize, total: usize },
-    Action(IndexCompactStep),
+    Count {
+        number: usize,
+        total: usize,
+    },
+    Action {
+        name: &'static str,
+        counts: Option<(usize, usize)>,
+        printed: Instant,
+    },
 }
 
 impl StepProgress {
@@ -1709,22 +1802,80 @@ impl StepProgress {
             self.step(done, total, step.action());
             return;
         }
+        self.action(step.action(), None, None);
+    }
+
+    fn action(&self, name: &'static str, label: Option<&str>, counts: Option<(usize, usize)>) {
+        if !self.shows() {
+            return;
+        }
+        let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(StepState::Action {
+            name: previous,
+            counts: prior,
+            printed,
+        }) = *shown
+            && name == previous
         {
-            let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
-            if *shown == Some(StepState::Action(step)) {
+            if prior == counts {
                 return;
             }
-            *shown = Some(StepState::Action(step));
+            // Redraw every batch on a terminal. On a pipe keep the first and
+            // last counts, and sample the rest twice a second.
+            if self.drawn.is_none()
+                && prior.is_some()
+                && counts.is_some_and(|(done, total)| done < total)
+                && printed.elapsed() < PRUNE_UPDATE
+            {
+                return;
+            }
         }
-        match &self.drawn {
-            Some((_, bar)) => {
+        *shown = Some(StepState::Action {
+            name,
+            counts,
+            printed: Instant::now(),
+        });
+        let message = label.map_or_else(|| name.to_owned(), |label| format!("{label} {name}"));
+        self.show_action(message, counts);
+    }
+
+    fn refresh(&self, label: &str, elapsed: Duration) {
+        let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(StepState::Action {
+            name,
+            counts,
+            printed,
+        }) = shown.as_mut()
+            && printed.elapsed() >= PRUNE_UPDATE
+        {
+            *printed = Instant::now();
+            let message = format!("{label} {name} ({:.1} s)", elapsed.as_secs_f64());
+            self.show_action(message, *counts);
+        }
+    }
+
+    fn show_action(&self, mut message: String, counts: Option<(usize, usize)>) {
+        if let Some((done, total)) = counts {
+            message = format!(
+                "{message} {} of {}",
+                thousands(done as u64),
+                thousands(total as u64)
+            );
+        }
+        if let Some((_, bar)) = &self.drawn {
+            if let Some((done, total)) = counts {
+                bar.set_style(
+                    ProgressStyle::with_template("   {bar:20} {wide_msg}")
+                        .unwrap_or_else(|_| ProgressStyle::default_bar()),
+                );
+                bar.set_length(total as u64);
+                bar.set_position(done as u64);
+            } else {
                 bar.set_style(running_style());
-                bar.set_message(step.action());
             }
-            None if self.shows() => {
-                self.print_step(&StatusLine::new(Glyph::Clean).text(step.action()));
-            }
-            None => {}
+            bar.set_message(message);
+        } else {
+            self.print_step(&StatusLine::new(Glyph::Clean).text(message));
         }
     }
 

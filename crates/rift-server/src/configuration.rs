@@ -33,6 +33,84 @@ pub fn load_configuration(root: &Path) -> Result<WorkspaceConfiguration, RiftErr
     load(None, root, &ConfigurationEnvironment::from_process())
 }
 
+/// Reads the settings that identify a linked checkout's history stores and select
+/// their commits. Old checkouts can still set options unrelated to history.
+///
+/// # Errors
+/// Reports an unreadable document or invalid history and index settings.
+pub fn load_history_configuration(root: &Path) -> Result<WorkspaceConfiguration, RiftError> {
+    let file = WORKSPACE_CONFIGURATION_FILE;
+    let environment = ConfigurationEnvironment::from_process();
+    let Some(raw) = read_document(root, file)? else {
+        return accept_workspace(file, None, &environment);
+    };
+    if raw.len() as u64 > CONFIGURATION_FILE_BYTES_MAX {
+        return errors::core::configuration_oversized()
+            .file(file)
+            .bytes(raw.len() as u64)
+            .bytes_max(CONFIGURATION_FILE_BYTES_MAX)
+            .fail();
+    }
+    let mut document = raw.parse::<toml_edit::DocumentMut>().map_err(|error| {
+        errors::core::configuration_malformed()
+            .diagnostic(error.to_string())
+            .remedy("correct the TOML syntax, then retry")
+            .file(file)
+            .location(file)
+            .error()
+    })?;
+    document.as_table_mut().retain(|key, _| {
+        matches!(
+            key,
+            "projects"
+                | "profiles"
+                | "source"
+                | "documentation"
+                | "languages"
+                | "lsp"
+                | "providers"
+                | "search"
+        )
+    });
+    for (name, keys) in [
+        ("search", ["text", "lexical"]),
+        ("providers", ["syntax", "history"]),
+    ] {
+        if let Some(table) = document
+            .get_mut(name)
+            .and_then(toml_edit::Item::as_table_like_mut)
+        {
+            keep_settings(table, &keys);
+        }
+    }
+    if let Some(profiles) = document
+        .get_mut("profiles")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        for (_, profile) in profiles.iter_mut() {
+            if let Some(table) = profile.as_table_like_mut() {
+                keep_settings(table, &["root", "source", "languages", "lsp"]);
+            }
+        }
+    }
+    let configuration = accept_workspace(file, Some(&document.to_string()), &environment)?;
+    let nested = nested_project_folders(root, &configuration);
+    Ok(configuration
+        .with_profile_exclusions()
+        .with_folder_exclusions(&nested))
+}
+
+fn keep_settings(table: &mut dyn toml_edit::TableLike, keys: &[&str]) {
+    let unused: Vec<_> = table
+        .iter()
+        .filter(|(key, _)| !keys.contains(key))
+        .map(|(key, _)| key.to_owned())
+        .collect();
+    for key in unused {
+        table.remove(&key);
+    }
+}
+
 /// Checks the file itself before starting a server. A refused variable is
 /// reported by the running server on the requests it affects.
 ///

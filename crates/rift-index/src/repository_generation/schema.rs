@@ -139,6 +139,11 @@ pub(crate) fn retire(tx: &Transaction<'_>, analyzer: &str) -> rusqlite::Result<(
 /// Deletes source payloads, semantic facts and lexical projections no generation path
 /// references.
 pub(crate) fn release_unreferenced(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    release_payloads(tx)?;
+    crate::repository_lexical::release_unreferenced(tx)
+}
+
+fn release_payloads(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
         "DELETE FROM repo_payloads WHERE source_key NOT IN (
             SELECT source FROM repo_paths WHERE source IS NOT NULL
@@ -149,8 +154,7 @@ pub(crate) fn release_unreferenced(tx: &Transaction<'_>) -> rusqlite::Result<()>
         DELETE FROM repo_semantic_contexts WHERE id NOT IN (
             SELECT context FROM repo_semantic
         );",
-    )?;
-    crate::repository_lexical::release_unreferenced(tx)
+    )
 }
 
 pub(crate) fn compact(
@@ -163,12 +167,7 @@ pub(crate) fn compact(
     retire(&tx)?;
     release_removed_checkouts(&tx, common_directory)?;
     super::stage::release_abandoned(&tx, database)?;
-    // Keep all checkout and retained commit parents visible while removing abandoned generations.
-    tx.execute_batch("WITH RECURSIVE live(id) AS (
-        SELECT generation FROM repo_views UNION SELECT generation FROM repo_commits
-        UNION SELECT generation FROM repo_stages
-        UNION SELECT g.parent FROM repo_generations g JOIN live ON g.id=live.id WHERE g.parent IS NOT NULL
-    ) DELETE FROM repo_generations WHERE id NOT IN (SELECT id FROM live);")?;
+    release_unreachable(&tx)?;
     fold(&tx, None)?;
     tx.execute("UPDATE repo_views SET depth=0,dead=0", [])?;
     tx.execute("DELETE FROM repo_paths WHERE source IS NULL AND generation IN (SELECT id FROM repo_generations WHERE parent IS NULL)", [])?;
@@ -177,25 +176,83 @@ pub(crate) fn compact(
     tx.commit()
 }
 
+fn release_unreachable(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    // Keep all checkout and retained commit parents visible while removing abandoned generations.
+    tx.execute_batch("WITH RECURSIVE live(id) AS (
+        SELECT generation FROM repo_views UNION SELECT generation FROM repo_commits
+        UNION SELECT generation FROM repo_stages
+        UNION SELECT g.parent FROM repo_generations g JOIN live ON g.id=live.id WHERE g.parent IS NOT NULL
+    ) DELETE FROM repo_generations WHERE id NOT IN (SELECT id FROM live);")
+}
+
+/// Check before taking a write lock, then check again in the transaction so a
+/// checkout published between the two reads survives. A history-only file has no views.
+pub(crate) fn prune_checkouts(
+    db: &mut Connection,
+    common: &std::path::Path,
+    action: &dyn Fn(&'static str),
+) -> rusqlite::Result<Option<&'static str>> {
+    use crate::repository_content::{AnalyzerRevision, foreign_rows, retire};
+
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='repo_views')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(None);
+    }
+    let analyzer = AnalyzerRevision::current();
+    let step = if foreign_rows(db, &analyzer)? {
+        "removing outdated index data"
+    } else if !stale_registrations(db, common)?.is_empty() {
+        "removing data from deleted worktrees"
+    } else {
+        return Ok(None);
+    };
+    action(step);
+
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let outdated = foreign_rows(&tx, &analyzer)?;
+    if outdated {
+        retire(&tx, &analyzer)?;
+    }
+    let removed = release_removed_checkouts(&tx, common)?;
+    if removed {
+        release_unreachable(&tx)?;
+    }
+    if removed || outdated {
+        release_payloads(&tx)?;
+        crate::repository_lexical::release_history(&tx)?;
+    }
+    tx.commit()?;
+    Ok((removed || outdated).then_some(step))
+}
+
 // The Git administrative directory survives a checkout move and a locked/offline worktree.
 // Hold the SQLite write transaction while comparing markers so a new published head cannot
 // appear between enumeration and removal.
 fn release_removed_checkouts(
     tx: &rusqlite::Transaction<'_>,
     common: &std::path::Path,
-) -> rusqlite::Result<()> {
-    let markers =
-        registrations(common).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-    let stale = tx
-        .prepare("SELECT DISTINCT registration FROM repo_views")?
-        .query_map([], |row| row.get::<_, [u8; 16]>(0))?
-        .filter(|entry| entry.as_ref().map_or(true, |id| !markers.contains(id)))
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+) -> rusqlite::Result<bool> {
+    let stale = stale_registrations(tx, common)?;
     let mut remove = tx.prepare("DELETE FROM repo_views WHERE registration=?1")?;
-    for id in stale {
+    for id in &stale {
         remove.execute([id])?;
     }
-    Ok(())
+    Ok(!stale.is_empty())
+}
+
+fn stale_registrations(
+    db: &Connection,
+    common: &std::path::Path,
+) -> rusqlite::Result<Vec<[u8; 16]>> {
+    let markers =
+        registrations(common).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    db.prepare("SELECT DISTINCT registration FROM repo_views")?
+        .query_map([], |row| row.get::<_, [u8; 16]>(0))?
+        .filter(|entry| entry.as_ref().map_or(true, |id| !markers.contains(id)))
+        .collect()
 }
 
 /// Reads checkout identities from Git administrative directories, including locked worktrees.
