@@ -1269,6 +1269,9 @@ pub(crate) struct IndexValidation {
     edit_during_comparison: OnceLock<fn(&Self)>,
     #[cfg(test)]
     check_context_locks: OnceLock<fn(&Self)>,
+    /// The epoch assigned by the native watcher to a path a test is waiting for.
+    #[cfg(test)]
+    watched_path: OnceLock<(ProjectPath, mpsc::Sender<u64>)>,
     paths_max: usize,
     /// Whether this validation serves reads. A one-shot sync serves none: it prepares no
     /// read and starts no dependency context read, whose probes nothing would wait for.
@@ -1774,6 +1777,8 @@ impl IndexValidation {
                 edit_during_comparison: OnceLock::new(),
                 #[cfg(test)]
                 check_context_locks: OnceLock::new(),
+                #[cfg(test)]
+                watched_path: OnceLock::new(),
                 paths_max,
                 serves_reads,
                 initial_preparation: SyncMutex::new(None),
@@ -3258,6 +3263,16 @@ pub(crate) fn report_watch_outcome(
     } else {
         validation.observe_event(roots, &event)
     };
+    #[cfg(test)]
+    if let Ok(Some(epoch)) = &observed
+        && let Some((path, sender)) = validation.watched_path.get()
+        && event
+            .paths
+            .iter()
+            .any(|name| roots.project_path(name).as_ref() == Some(path))
+    {
+        let _ = sender.try_send(*epoch);
+    }
     if let Err(error) = observed {
         validation.record_watch_failure(WatchStep::Observe, error);
     }
@@ -20677,11 +20692,21 @@ pub(crate) mod tests {
         validation: &IndexValidation,
         expected: &BTreeMap<ProjectPath, (String, bool)>,
     ) -> TestResult<Arc<PublishedWorkspace>> {
+        publication_matching_from(published, validation, expected, 0).await
+    }
+
+    async fn publication_matching_from(
+        published: &RwLock<IndexState>,
+        validation: &IndexValidation,
+        expected: &BTreeMap<ProjectPath, (String, bool)>,
+        epoch: u64,
+    ) -> TestResult<Arc<PublishedWorkspace>> {
         for _attempt in 0..LANE_ATTEMPTS_MAX {
             let current = Arc::clone(&published.read().await.current);
             // A publication that still awaits its dependency context is not the settled
             // one: the same files publish once more with the context.
-            if current.reads.workspace_index().held_bytes() == *expected
+            if current.epoch >= epoch
+                && current.reads.workspace_index().held_bytes() == *expected
                 && current.reads.dependency_context_state()
                     != rift_server::DependencyContextState::Pending
             {
@@ -20794,6 +20819,27 @@ pub(crate) mod tests {
         Ok((recorder, delivered))
     }
 
+    /// Only the edit can name the new file. A rebuild for a startup event
+    /// can already hold the edited bytes under the startup epoch.
+    fn edit_watched_tree(
+        root: &std::path::Path,
+        validation: &IndexValidation,
+    ) -> TestResult<tokio::sync::mpsc::Receiver<u64>> {
+        let (sender, added) = tokio::sync::mpsc::channel(1);
+        validation
+            .watched_path
+            .set((ProjectPath::new("src/added.rs")?, sender))
+            .expect("one watched path");
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub struct Beacon;\npub fn new() {}\n",
+        )?;
+        fs::remove_file(root.join("src/removed.rs"))?;
+        fs::write(root.join("src/added.rs"), "pub struct Added;\n")?;
+        fs::write(root.join("README.md"), "See [new](src/lib.rs#new).\n")?;
+        Ok(added)
+    }
+
     /// A native workspace watcher publishes complete facts equal to a cold build.
     ///
     /// The startup publication is the first whose held bytes equal a cold build's, read once
@@ -20859,13 +20905,7 @@ pub(crate) mod tests {
                 cold_a_facts,
                 "startup publication facts must equal an independent cold build"
             );
-            fs::write(
-                root.join("src/lib.rs"),
-                "pub struct Beacon;\npub fn new() {}\n",
-            )?;
-            fs::remove_file(root.join("src/removed.rs"))?;
-            fs::write(root.join("src/added.rs"), "pub struct Added;\n")?;
-            fs::write(root.join("README.md"), "See [new](src/lib.rs#new).\n")?;
+            let mut added = edit_watched_tree(root, &validation)?;
             let cold_b = stable_candidate(root, 0)?;
             assert!(
                 !cold_b
@@ -20878,7 +20918,13 @@ pub(crate) mod tests {
             );
             let expected_facts = published_facts(&cold_b)?;
             let expected = &expected_facts.held_bytes;
-            let publication = publication_matching(&state, &validation, expected).await?;
+            // Start the publication bound when the server observes the native event.
+            let epoch = tokio::time::timeout(LANE_WAIT_MAX, added.recv())
+                .await
+                .map_err(|_| "the native watcher did not observe src/added.rs")?
+                .ok_or("the native watcher stopped")?;
+            let publication =
+                publication_matching_from(&state, &validation, expected, epoch).await?;
             let watched_facts = published_facts(&publication)?;
 
             assert!(

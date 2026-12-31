@@ -5763,8 +5763,18 @@ mod tests {
                 .find(|entry| entry.root() == linked)
                 .ok_or("linked")?
                 .measured()?;
+            let path = rift_core::ProjectPath::new("lib.rs")?;
+            let mut saved = None;
             registry
-                .index_in_background(&wanted)
+                .index_saving(&wanted, async |workspace| {
+                    workspace.save_background_index().await?;
+                    saved = workspace
+                        .published_index()
+                        .await
+                        .file(&path)
+                        .map(|file| Arc::downgrade(file.syntax_facts()));
+                    Ok(())
+                })
                 .await
                 .map_err(|(_, message)| message)?;
             assert!(
@@ -5783,8 +5793,13 @@ mod tests {
                     .ok_or("linked")?
                     .is_current()?
             );
+            // A watcher still starting can hold the publication after the peer
+            // leaves. As long as its facts live, the cache can skip the database.
+            let saved = saved.ok_or("saved syntax for lib.rs")?;
             tokio::time::timeout(STEP_MAX, async {
-                while registry.peers.indexed_roots().await.contains(&linked) {
+                while saved.strong_count() > 0
+                    || registry.peers.indexed_roots().await.contains(&linked)
+                {
                     tokio::task::yield_now().await;
                 }
             })
