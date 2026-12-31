@@ -2,3 +2,4 @@
 crates/rift-cloud-client/src/generated.rs whitespace=-blank-at-eof
 *.snapshot text eol=lf
 crates/rift-mcp/tests/fixtures/symbols_sources/** text eol=lf
+plugins/claude/skills/rift/SKILL.md text eol=lf
