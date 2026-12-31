@@ -1680,7 +1680,7 @@ impl QueryRetention<'_> {
                 (_, stored) => stored.is_none(),
             };
             if same || !compares || comparisons == COMPARISONS_MAX {
-                return self.capture(views, input, (answer, bytes, display), cancellation);
+                return self.capture(views, input, (answer, bytes, display), paged, cancellation);
             }
             drop(storing);
             held = now;
@@ -1693,6 +1693,7 @@ impl QueryRetention<'_> {
         views: &rift_server::LocalSymbolViews,
         input: rift_server::LocalSymbolViewInput,
         (answer, bytes, display): (&QueryAnswer, Vec<u8>, QueryDisplay),
+        paged: bool,
         cancellation: &QueryCancellation,
     ) -> Result<QueryOutput, RiftError> {
         let expires = self
@@ -1701,7 +1702,7 @@ impl QueryRetention<'_> {
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .min();
-        let input = input.with_query(self.key.answer.clone(), bytes, expires);
+        let input = input.with_query(self.key.answer.clone(), bytes, expires, paged);
         let mut response = None;
         let limits = views.limits_for(self.configuration);
         views.capture_with(input, limits, |view| {
@@ -2535,6 +2536,47 @@ mod tests {
         };
         let pagination = answer.pagination.ok_or("a paged answer")?;
         Ok((rows, pagination))
+    }
+
+    #[tokio::test]
+    async fn memory_pressure_keeps_the_pages_of_the_current_search() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(directory.path(), "")?;
+        let root = directory.path().canonicalize()?;
+        let server =
+            RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+        let mut rows = Vec::new();
+        for page in 1..=3 {
+            // The workspace alone can exceed the budget, even after every release.
+            while server.validation.release_answer() {}
+            let request = QueryParams {
+                context: SymbolNamespace::Local,
+                query: "SELECT ?n { VALUES ?n { 4 2 1 5 3 } } ORDER BY ?n".to_owned(),
+                max_results: 2,
+                page,
+                ..Default::default()
+            };
+            let output = server
+                .graph_query(request)
+                .await
+                .map_err(|error| format!("{error:?}"))?
+                .0;
+            let QueryReadResult::Results(answer) = output.result else {
+                return Err("query result".into());
+            };
+            assert_eq!(answer.pagination, Some(Pagination::new(page, 2, 5)));
+            let QueryAnswer::Bindings { bindings, .. } = answer.answer else {
+                return Err("query bindings".into());
+            };
+            for row in bindings {
+                let rift_protocol::query::RdfTerm::Literal { value, .. } = &row["n"] else {
+                    return Err("literal".into());
+                };
+                rows.push(value.clone());
+            }
+        }
+        assert_eq!(rows, ["1", "2", "3", "4", "5"]);
+        Ok(())
     }
 
     /// The pages of one answer hold each of its rows once, whatever the form of the query and
