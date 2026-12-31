@@ -47,7 +47,7 @@ use tokio_util::sync::CancellationToken;
 /// compares it once more a moment after its first comparison.
 pub(crate) const CALM_TIME: Duration = Duration::from_millis(200);
 
-/// How long a thread that gives way sleeps before it looks at the gate again.
+/// How long a task that gives way sleeps before it looks at the gate again.
 const CALM_POLL: Duration = Duration::from_millis(5);
 
 /// How long one piece of background work waits for reads in all. Past it the work goes on
@@ -752,26 +752,23 @@ impl CollectionGate {
         }
     }
 
-    /// Blocks this thread while a build holds or waits for a turn, and while a read runs for
-    /// as long as `reads` allows. It holds no lock of the gate meanwhile, and goes on once
-    /// `ends` answers `true`. Not for a thread that runs async tasks.
-    pub(crate) fn blocking_give_way(&self, reads: &ReadsWait, ends: &dyn Fn() -> bool) {
+    /// A worker helping a build or read can take this job. Run other ready
+    /// jobs for it, but never wait here for the worker's own turn to end.
+    pub(crate) fn help_while_busy(&self, reads: &ReadsWait, ends: &dyn Fn() -> bool) {
         while !ends() {
-            let started = Instant::now();
             match self.occupant() {
                 None => return,
                 Some(Occupant::Read) if reads.is_spent() => return,
-                Some(_) if matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) => {}
-                Some(Occupant::Read) => {
-                    std::thread::sleep(CALM_POLL);
-                    reads.spend(started.elapsed());
-                }
-                Some(Occupant::Build) => std::thread::sleep(CALM_POLL),
+                Some(_) => {}
+            }
+            if !matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
+                return;
             }
         }
     }
 
-    /// As [`Self::blocking_give_way`], for a task. Answers `false` once `cancellation` fires.
+    /// Wait before submitting work to the pool. Stop waiting for reads once
+    /// their budget is spent. Answer false when cancellation fires.
     pub(crate) async fn give_way(
         &self,
         reads: &ReadsWait,
@@ -1347,8 +1344,39 @@ mod tests {
         let gave_way = gate.give_way(&reads, &cancellation);
         assert!(tokio::time::timeout(STEP_MAX, gave_way).await?);
         assert!(reads.is_spent());
-        gate.blocking_give_way(&reads, &|| false);
+        gate.help_while_busy(&reads, &|| false);
         assert!(gate.reads_run(), "the read still runs");
+        Ok(())
+    }
+
+    /// A build can take a fold queued before it got its turn.
+    #[tokio::test]
+    async fn a_fold_taken_by_a_build_leaves_the_worker_free() -> TestResult {
+        let lanes = WorkerLanes::isolated(1);
+        let gate = lanes.gate.clone();
+        let root = Path::new("/work/example-project");
+        let cancellation = CancellationToken::new();
+        let (start, ready) = std::sync::mpsc::channel::<()>();
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let pool = &lanes.collection.rayon_pool;
+        pool.spawn(move || {
+            if ready.recv().is_ok() {
+                let _ = done.send(rayon::yield_now());
+            }
+        });
+        let folding = gate.clone();
+        pool.spawn(move || folding.help_while_busy(&ReadsWait::new(STEP_MAX), &|| false));
+        let turn = gate
+            .turn(root, gate.priority(root), &cancellation)
+            .await
+            .ok_or("build turn")?;
+        start.send(())?;
+        let result = tokio::time::timeout(STEP_MAX, finished).await;
+        drop(turn);
+        assert_eq!(
+            result.map_err(|_| "the fold waited for its own worker's turn")??,
+            Some(rayon::Yield::Executed)
+        );
         Ok(())
     }
 

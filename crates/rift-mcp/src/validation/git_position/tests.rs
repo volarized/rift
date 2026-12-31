@@ -891,6 +891,35 @@ async fn a_commit_prepared_before_its_event_asks_for_no_turn() -> TestResult {
     Ok(())
 }
 
+/// A preparation can reach the only worker before the comparison holding the read lock.
+#[tokio::test]
+async fn a_commit_preparation_leaves_the_worker_free_for_a_comparison() -> TestResult {
+    let directory = pinned_workspace()?;
+    let root = fs::canonicalize(directory.path())?;
+    init(&root);
+    fs::write(root.join("lib.rs"), "pub fn before() {}\n")?;
+    commit_all(&root, "add the source");
+    fs::write(root.join("lib.rs"), "pub fn after() {}\n")?;
+    let (mut context, _invalidations) = initial_preparation_context(&root)?;
+    context.lanes = crate::blocking::WorkerLanes::isolated(1);
+    prepare_initial_workspace(&context).await?;
+    let reads = Arc::clone(&current(&context).await.reads);
+    compare_with_head(&root, &reads)?;
+    git(&root, &["commit", "-q", "--allow-empty", "-m", "second"]);
+    context.validation.observe_git_control()?;
+    compare_commits(&context).await?;
+    let comparing = reads.comparing().await;
+    let preparing = prepare_commit_behind(&context).await.ok_or("commit owed")?;
+    tokio::task::yield_now().await;
+    let compared = crate::blocking::on_pool(&context.lanes.read.rayon_pool, || ());
+    let result = tokio::time::timeout(STEP_MAX, compared).await;
+    drop(comparing);
+    result.map_err(|_| "commit preparation blocked the comparison")??;
+    tokio::time::timeout(STEP_MAX, preparing).await??;
+    assert!(reads.holds_commit(&head(&root)?));
+    Ok(())
+}
+
 /// The turn for a commit is refused while another commit is prepared. That preparation asks
 /// for the turn again when it ends, also when it failed.
 #[tokio::test]

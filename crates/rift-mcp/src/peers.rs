@@ -773,6 +773,7 @@ fn laid_near(
 }
 
 /// Work on the index of one checkout that gives way to its builds and reads.
+#[derive(Clone)]
 pub(crate) struct Yielding {
     pub(crate) gate: CollectionGate,
     /// How long the work still waits for reads.
@@ -784,10 +785,9 @@ pub(crate) struct Yielding {
 }
 
 impl Yielding {
-    /// Runs `work` on the shared server pool. Between two of its phases it waits while a
-    /// build or a read waits or runs, for reads as long as `reads` allows. It stops once the
-    /// checkout does or its publication lies over another index. The thread belongs to no
-    /// runtime, so a stopping server does not wait for the phase it is in.
+    /// Wait for builds and reads before starting work on the shared pool.
+    /// Between phases, help with queued jobs until the checkout stops or its
+    /// publication lies over another index.
     async fn run<Answer: Send + 'static>(
         self,
         work: impl FnOnce(&(dyn Fn() -> bool + Sync)) -> Result<Answer, rift_error::RiftError>
@@ -833,7 +833,7 @@ impl Yielding {
         crate::blocking::on_pool(&pool, move || {
             let gives_way = || {
                 let ends = || self.cancellation.is_cancelled() || is_awaited();
-                self.gate.blocking_give_way(&self.reads, &ends);
+                self.gate.help_while_busy(&self.reads, &ends);
                 self.cancellation.is_cancelled() || !lies_over(&self.validation, &self.found)
             };
             work(&gives_way)
