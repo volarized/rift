@@ -3928,6 +3928,11 @@ struct LeftOutReads {
 type Binding = (ProjectPath, usize);
 type DeclarationRows<K> = Vec<(K, Binding)>;
 
+#[cfg(test)]
+thread_local! {
+    static IDENTITY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Debug, Default)]
 struct SymbolDeclarations {
     /// The files holding a declaration without identity, by language segment and by the
@@ -4051,17 +4056,21 @@ impl SymbolDeclarations {
             .map(move |run| (identity(run[0]), (run.len() == 1).then_some(run[0])))
     }
 
+    fn object_identity(graph: &rift_provider::NormalizedGraph, position: usize) -> &SymbolAddress {
+        #[cfg(test)]
+        IDENTITY_READS.set(IDENTITY_READS.get() + 1);
+        graph
+            .record_state(position)
+            .and_then(|row| row.1)
+            .expect("named record")
+    }
+
     fn position<'a>(
         positions: &[usize],
         graph: &'a rift_provider::NormalizedGraph,
         id: &SymbolAddress,
     ) -> Option<(&'a SymbolAddress, Option<usize>)> {
-        let identity = |i| {
-            graph
-                .record_state(i)
-                .and_then(|row| row.1)
-                .expect("named record")
-        };
+        let identity = |i| Self::object_identity(graph, i);
         let start = positions.partition_point(|&i| identity(i) < id);
         let &position = positions.get(start)?;
         let address = identity(position);
@@ -5668,16 +5677,29 @@ impl WorkspaceIndex {
     /// that asks for it. The publication that completes preparation calls this before it
     /// is published, so its first `search` or `symbols` finds them built. The symbol
     /// view and the documentation layer both read the declaration inventory, so it is
-    /// built first and the two then build side by side on the calling pool.
+    /// built first, alongside the independent tables for edits and edge reads.
+    /// Both finish on the index workers before the view starts caching objects.
     ///
     /// An index that holds every file can also cache the presentation of each
     /// symbol. Leave at least half the server budget for publication, edits and
     /// queries. A read assembles any object we leave out, once, on demand.
     pub fn prepare_reads(&self) {
         self.content_cache.on_workers(|| {
-            let _ = self
-                .symbol_declarations
-                .get_or_init(|| self.build_symbol_declarations().map(Arc::new));
+            rayon::join(
+                || {
+                    let _ = self
+                        .symbol_declarations
+                        .get_or_init(|| self.build_symbol_declarations().map(Arc::new));
+                },
+                || {
+                    // Finish the shared directories before a first publication can race
+                    // a read of an edited symbol. Later overlays use the same base.
+                    if self.base().is_none() {
+                        self.prepare_edits();
+                    }
+                    self.prepare_uses();
+                },
+            );
             rayon::join(
                 || {
                     if let Ok(view) = self.symbol_view()
@@ -5701,12 +5723,6 @@ impl WorkspaceIndex {
                 },
             );
         });
-        // Finish the shared directories before a first publication can race
-        // a read of an edited symbol. Later overlays use the same base.
-        if self.base().is_none() {
-            self.prepare_edits();
-        }
-        self.prepare_uses();
     }
 
     /// Builds the symbol view behind the publication of an edit, so the first query over it
@@ -6275,14 +6291,15 @@ impl WorkspaceIndex {
             .count();
         files.grow(crate::WriteStep::Artifacts, written);
         let view = view.with_files(Arc::clone(files), crate::WriteStep::Rows);
-        let transaction = self.projection_bounds(work);
-        let groups = transaction.runs(changes, |change| (1, source_bytes(change)));
-        let whole = groups.len() == 1;
+        let projection = self.projection_bounds(work);
+        let groups = projection.runs(changes, |change| (1, source_bytes(change)));
         let wait = crate::repository_generation::BusyWait::new(cancelled);
         let mut staged = None;
         let mut replaced = BTreeSet::new();
         let mut latest = self.revision;
-        for mut group in groups {
+        let mut groups = groups.peekable();
+        while let Some(mut group) = groups.next() {
+            let whole = staged.is_none() && groups.peek().is_none();
             group.retain(|change| {
                 let skip = replaced.contains(change.path);
                 if skip && change.file.is_some() {
@@ -6292,6 +6309,14 @@ impl WorkspaceIndex {
                 !skip
             });
             let mut derived = self.derived_rows(&group, bounds, work, files)?;
+            if projection.units_max == 1 && work.transaction.units_max > 1 {
+                derived.gather(&mut group, &mut groups, &replaced, |next| {
+                    if cancelled() {
+                        return errors::index::workspace_cancelled().fail();
+                    }
+                    self.derived_rows(next, bounds, work, files)
+                })?;
+            }
             let mut batches = derived.batches(group, work.transaction);
             if whole && batches.len() == 1 {
                 return derived
@@ -6336,7 +6361,7 @@ impl WorkspaceIndex {
                 }
                 // Give one queued edit the next worker and write turn. Resume
                 // the original batches even if another edit arrives meanwhile.
-                if let Some((index, paths)) = work.edits.and_then(|edits| edits.pending(&latest)) {
+                if let Some((index, paths)) = derived.pending_edit(work.edits, &latest) {
                     latest = index.revision;
                     if !index.write_queued_edit(
                         &paths,
@@ -6373,8 +6398,8 @@ impl WorkspaceIndex {
     ) -> crate::repository_generation::TransactionBounds {
         let mut bounds = work.transaction;
         if work.capacity.is_some() {
-            bounds.units_max = bounds.units_max.min(256);
-            bounds.bytes_max = bounds.bytes_max.min(1024 * 1024);
+            bounds.units_max = bounds.units_max.min(PROJECTION_PATHS);
+            bounds.bytes_max = bounds.bytes_max.min(PROJECTION_BYTES);
         }
         if self.content_cache.under_pressure() {
             bounds.units_max = 1;
@@ -6826,6 +6851,7 @@ fn bounded_lexical_projections(
 #[cfg(test)]
 thread_local! {
     static PROJECTION_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static RETAINED_BEFORE_EDIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// Leaves out each document wider than `unit_bytes_max`, each with a warning.
@@ -7598,12 +7624,7 @@ impl WorkspaceIndex {
     ///
     /// Any case the records do not decide answers [`DeclaredRecord::Unknown`], and the caller
     /// assembles the declaration.
-    fn declared_record(
-        &self,
-        objects: &[usize],
-        records: &RecordObjects,
-        provider: &str,
-    ) -> DeclaredRecord<'_> {
+    fn declared_record(&self, records: &RecordObjects, provider: &str) -> DeclaredRecord<'_> {
         let graph = self.semantics.graph();
         let Some(position) = self
             .semantics
@@ -7614,10 +7635,7 @@ impl WorkspaceIndex {
         };
         match graph.record_state(position) {
             Some((_, None)) => DeclaredRecord::Unidentified,
-            Some((_, Some(identity)))
-                if SymbolDeclarations::position(objects, graph, identity).and_then(|row| row.1)
-                    == Some(position) =>
-            {
+            Some((_, Some(identity))) if records.unique(position) => {
                 DeclaredRecord::Identified(identity)
             }
             _ => DeclaredRecord::Unknown,
@@ -7629,10 +7647,9 @@ impl WorkspaceIndex {
     fn declaration_identity(
         &self,
         provider: &str,
-        objects: &[usize],
         records: &RecordObjects,
     ) -> Result<Option<SymbolAddress>, RiftError> {
-        Ok(match self.declared_record(objects, records, provider) {
+        Ok(match self.declared_record(records, provider) {
             DeclaredRecord::Identified(identity) => Some(identity.clone()),
             DeclaredRecord::Unidentified => None,
             DeclaredRecord::Unknown => Self::layer_symbol(&self.semantics, provider.to_owned())?
@@ -8004,7 +8021,7 @@ impl WorkspaceIndex {
         declarations.objects = SymbolDeclarations::object_positions(graph.record_count(), |i| {
             graph.record_state(i).and_then(|row| row.1)
         });
-        let records = RecordObjects::of(&self.semantics);
+        let records = RecordObjects::of(&self.semantics, &declarations.objects);
         let count = self
             .files
             .own()
@@ -8022,8 +8039,7 @@ impl WorkspaceIndex {
             let mut addresses = Vec::with_capacity(symbols.len());
             for (index, symbol) in symbols.iter().enumerate() {
                 let provider = symbol.provider_address(&segment, file.path().as_str());
-                let identity =
-                    self.declaration_identity(&provider, &declarations.objects, &records)?;
+                let identity = self.declaration_identity(&provider, &records)?;
                 let key = self.semantics.declaration_key(&provider)?;
                 declarations
                     .provider
@@ -8571,6 +8587,13 @@ fn source_bytes(change: &crate::repository_generation::GenerationChange<'_>) -> 
     change.file.as_ref().map_or(0, |file| file.source.len())
 }
 
+// Limits for a group projected with server capacity, independently of
+// the units and source bytes the database transaction accepts.
+const PROJECTION_PATHS: usize = 256;
+const PROJECTION_BYTES: usize = 1024 * 1024;
+
+type GenerationChanges<'a> = Vec<crate::repository_generation::GenerationChange<'a>>;
+
 /// The derived rows of one group of changed files.
 struct DerivedRows {
     /// The encoded rows of the files that are not large.
@@ -8581,21 +8604,69 @@ struct DerivedRows {
 }
 
 impl DerivedRows {
+    /// Pressure serializes projection, but SQLite can flush the completed
+    /// rows together. Charge retained rows against the same budget as source
+    /// bytes. Only the current file can overrun it. Never queue another file
+    /// beside a large one. The transaction bounds still apply afterwards.
+    fn gather<'a>(
+        &mut self,
+        group: &mut GenerationChanges<'a>,
+        groups: &mut std::iter::Peekable<impl Iterator<Item = GenerationChanges<'a>>>,
+        replaced: &BTreeSet<ProjectPath>,
+        mut derive: impl FnMut(
+            &[crate::repository_generation::GenerationChange<'a>],
+        ) -> Result<Self, RiftError>,
+    ) -> Result<(), RiftError> {
+        let source = group.first().map_or(0, source_bytes);
+        if source >= crate::repository_lexical::KEPT_SOURCE_BYTES_MIN {
+            return Ok(());
+        }
+        let mut left = PROJECTION_BYTES.saturating_sub(source.max(self.retained_bytes()));
+        while left > 0 && group.len() < PROJECTION_PATHS {
+            let Some(next) = groups.next_if(|next| {
+                matches!(next.as_slice(), [change] if !replaced.contains(change.path)
+                    && source_bytes(change) < crate::repository_lexical::KEPT_SOURCE_BYTES_MIN
+                    && source_bytes(change) <= left)
+            }) else {
+                break;
+            };
+            let rows = derive(&next)?;
+            left = left.saturating_sub(source_bytes(&next[0]).max(rows.retained_bytes()));
+            group.extend(next);
+            self.artifacts.extend(rows.artifacts);
+            self.projections.extend(rows.projections);
+            self.records.extend(rows.records);
+        }
+        Ok(())
+    }
+
+    fn retained_bytes(&self) -> usize {
+        let lexical = self.projections.values().map(Vec::capacity).sum::<usize>();
+        let artifacts = self
+            .artifacts
+            .values()
+            .map(|artifact| artifact.bytes.len())
+            .sum::<usize>();
+        lexical.saturating_add(artifacts)
+    }
+
     /// Split after deriving units. A single file stays together whatever its size.
     fn batches<'a>(
         &self,
-        changes: Vec<crate::repository_generation::GenerationChange<'a>>,
+        changes: GenerationChanges<'a>,
         transaction: crate::repository_generation::TransactionBounds,
-    ) -> Vec<Vec<crate::repository_generation::GenerationChange<'a>>> {
+    ) -> Vec<GenerationChanges<'a>> {
         let alone = changes.len() == 1;
-        transaction.runs(changes, |change| {
-            let units = if !alone && change.file.is_some() {
-                crate::repository_lexical::unit_count(self.lexical(change.path))
-            } else {
-                1
-            };
-            (units.max(1), source_bytes(change))
-        })
+        transaction
+            .runs(changes, |change| {
+                let units = if !alone && change.file.is_some() {
+                    crate::repository_lexical::unit_count(self.lexical(change.path))
+                } else {
+                    1
+                };
+                (units.max(1), source_bytes(change))
+            })
+            .collect()
     }
 
     fn lexical(&self, path: &ProjectPath) -> crate::repository_generation::LexicalRows<'_> {
@@ -8617,11 +8688,31 @@ impl DerivedRows {
         let paths = changes.iter().map(|change| change.path).collect::<Vec<_>>();
         let result = committed(changes.len(), || write(&self.attached_to(changes)))?;
         for path in paths {
-            self.projections.remove(path);
-            self.artifacts.remove(path);
-            self.records.remove(path);
+            self.release(path);
         }
         Ok(result)
+    }
+
+    /// A later batch may already hold rows for an edited path. Give them
+    /// back before the caller derives the replacements.
+    fn pending_edit(
+        &mut self,
+        edits: Option<&dyn crate::repository_generation::PublicationEdits>,
+        latest: &WorkspaceRevision,
+    ) -> Option<(Arc<WorkspaceIndex>, BTreeSet<ProjectPath>)> {
+        let (index, paths) = edits?.pending(latest)?;
+        for path in &paths {
+            self.release(path);
+        }
+        #[cfg(test)]
+        RETAINED_BEFORE_EDIT.set(Some(self.retained_bytes()));
+        Some((index, paths))
+    }
+
+    fn release(&mut self, path: &ProjectPath) {
+        self.projections.remove(path);
+        self.artifacts.remove(path);
+        self.records.remove(path);
     }
 
     /// `changes` with the rows derived for each written file.
@@ -21247,7 +21338,7 @@ mod tests {
                     + index.symbol_count() * std::mem::size_of::<usize>(),
             "object lookup retained {bytes} bytes"
         );
-        let records = RecordObjects::of(&index.semantics);
+        let records = RecordObjects::of(&index.semantics, &declarations.objects);
         let mut held = 0;
         for file in index.files() {
             for position in 0..file.syntax().symbols().len() {
@@ -21259,7 +21350,7 @@ mod tests {
                     file.path().as_str(),
                 );
                 let assembled = index.assembled_symbol(matched).expect("readable symbol");
-                match index.declared_record(&declarations.objects, &records, &provider) {
+                match index.declared_record(&records, &provider) {
                     DeclaredRecord::Identified(identity) => {
                         let (identity, object) =
                             declarations.object(identity).expect("the held object");
@@ -21281,6 +21372,32 @@ mod tests {
                 .chunk_by(|a, b| a.0 == b.0)
                 .any(|bindings| bindings.len() == 3),
             "three declarations of open share one record assembly"
+        );
+    }
+
+    #[test]
+    fn the_directory_checks_identity_uniqueness_in_one_pass() {
+        const COUNT: usize = 1_024;
+        let root = tempfile::tempdir().expect("workspace");
+        let mut source = String::new();
+        for at in 0..COUNT {
+            writeln!(source, "def item{at}(): pass").expect("write declaration");
+        }
+        fs::write(root.path().join("items.py"), source).expect("declarations");
+        let index = WorkspaceIndex::build(
+            root.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+        )
+        .expect("captured index");
+        IDENTITY_READS.set(0);
+        let directory = index.build_symbol_declarations().expect("directory");
+        let reads = IDENTITY_READS.get();
+        assert!(directory.canonical.len() >= COUNT);
+        assert!(
+            reads <= directory.objects.len() * 3,
+            "{reads} identity reads"
         );
     }
 

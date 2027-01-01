@@ -245,7 +245,7 @@ impl Imports {
 
     /// What gives `path`.
     pub(super) fn at(&self, path: &[String]) -> Option<&Exports> {
-        let found = self.named.find(|key| key.order(path));
+        let found = self.named.find(PathKey::order(path));
         record_row(
             TableName::Imports.into(),
             path,
@@ -329,12 +329,12 @@ impl Answering for Imports {
         let Key::Path(path) = key else {
             return None;
         };
-        let found = self.named.find(|held| held.order(path));
+        let found = self.named.find(PathKey::order(path));
         found.map(|(_, exports)| exports as &dyn Row)
     }
 
     fn below(&self, prefix: &[String]) -> bool {
-        let first = self.named.first_from(|key| key.order(prefix));
+        let first = self.named.first_from(PathKey::order(prefix));
         first.is_some_and(|(key, _)| key.starts_with(prefix))
     }
 

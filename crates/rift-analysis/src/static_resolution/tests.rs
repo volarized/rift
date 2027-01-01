@@ -1739,7 +1739,7 @@ fn test_edge_python_imports_keep_relative_bindings_and_reject_dotted_module_shad
     assert_eq!(calls(&result, "other.py").count(), 0);
 }
 
-fn syntax(path: &str, text: &str) -> SyntaxDocument {
+pub(super) fn syntax(path: &str, text: &str) -> SyntaxDocument {
     syntax_with_key(path, text, &crate::test_capture::captured_key(text))
 }
 
@@ -1783,7 +1783,7 @@ type Pass<'pass> = &'pass dyn Fn(
 ) -> StaticResolution;
 
 /// Resolves the fixture with `pass`.
-fn resolution_by(
+pub(super) fn resolution_by(
     language: &str,
     sources: &[(&str, &str)],
     metadata: &[(&str, &str)],

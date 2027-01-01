@@ -128,6 +128,9 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
         if groups.len() < 2 {
             continue;
         }
+        let Some(identity_for) = local_group_identities(first) else {
+            continue;
+        };
         let identities = groups
             .into_iter()
             .filter(|ordinals| {
@@ -138,7 +141,7 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
                     })
             })
             .map(|ordinals| {
-                let identity = local_group_identity(first, ordinals.first().copied()?)?;
+                let identity = identity_for(ordinals.first().copied()?)?;
                 (!occupied.contains(&identity)).then_some((ordinals, identity))
             })
             .collect::<Option<Vec<_>>>();
@@ -304,14 +307,23 @@ fn private_variable_declaration(symbol: &SyntaxSymbol) -> bool {
 }
 
 fn local_group_identity(original: &SymbolAddress, ordinal: usize) -> Option<SymbolAddress> {
+    local_group_identities(original)?(ordinal)
+}
+
+/// All scopes of one name share the same validated base address. Decode it
+/// once and check each distinct address made from it.
+fn local_group_identities(
+    original: &SymbolAddress,
+) -> Option<impl Fn(usize) -> Option<SymbolAddress>> {
     let original = SymbolAddress::parse(original.as_str()).ok()?;
-    let mut path = original.path().declarations().to_vec();
-    let name = path.last_mut()?;
-    *name = format!("{name}#{ordinal}");
-    let identity = original
-        .with_path(&original.path().with_declarations(path))
-        .ok()?;
-    SymbolAddress::parse(identity.as_str()).ok()
+    let base = original.path();
+    Some(move |ordinal| {
+        let mut path = base.declarations().to_vec();
+        let name = path.last_mut()?;
+        *name = format!("{name}#{ordinal}");
+        let identity = original.with_path(&base.with_declarations(path)).ok()?;
+        SymbolAddress::parse(identity.as_str()).ok()
+    })
 }
 
 pub(super) struct FileScopes<'source> {

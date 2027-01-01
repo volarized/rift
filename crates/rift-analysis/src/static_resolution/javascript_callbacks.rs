@@ -22,6 +22,13 @@ use super::{File, Index, StaticOccurrence, StaticResolution, Target, Work};
 /// a named type, and the type written for it.
 type DeclaredReturn = (Option<ByteRange>, ByteRange);
 
+/// The returns of one declaration. All calls see the same local declarations.
+#[derive(Default)]
+struct ReturnedValues {
+    values: Vec<StaticReturn>,
+    can_return_local: OnceLock<bool>,
+}
+
 /// Written facts that connect a callback parameter to its function type.
 #[derive(Default)]
 pub(super) struct Callbacks<'source> {
@@ -51,7 +58,7 @@ pub(super) struct Callbacks<'source> {
     /// absent when two functions share the owner.
     element_returns: BTreeMap<ByteRange, Option<ByteRange>>,
     /// Owning declaration name to what each `return` of its function gives.
-    returned_values: BTreeMap<ByteRange, Vec<StaticReturn>>,
+    returned_values: BTreeMap<ByteRange, ReturnedValues>,
     plain_return_objects: BTreeSet<ByteRange>,
 }
 
@@ -116,7 +123,9 @@ impl<'source> Callbacks<'source> {
 
     /// What each `return` of the function named at `owner` gives.
     pub(super) fn returned_values(&self, owner: ByteRange) -> &[StaticReturn] {
-        self.returned_values.get(&owner).map_or(&[], Vec::as_slice)
+        self.returned_values
+            .get(&owner)
+            .map_or(&[], |returns| returns.values.as_slice())
     }
 
     pub(super) fn member_type_shape(&self, name: ByteRange) -> Option<ByteRange> {
@@ -214,7 +223,11 @@ impl<'source> Callbacks<'source> {
     fn index_returns(&mut self, facts: &'source StaticFacts, work: &mut Work) {
         for &(owner, value) in facts.returned_values() {
             work.charge();
-            self.returned_values.entry(owner).or_default().push(value);
+            self.returned_values
+                .entry(owner)
+                .or_default()
+                .values
+                .push(value);
         }
         for &object in facts.plain_return_objects() {
             work.charge();
@@ -724,7 +737,7 @@ impl<'source> Index<'source> {
         let target = work.javascript_lookup(|work| {
             let (callee, declared, objects) =
                 self.javascript_call_returned_objects(file, call, work)?;
-            let [StaticReturn::Object(object)] = objects else {
+            let [StaticReturn::Object(object)] = objects.values.as_slice() else {
                 return None;
             };
             if ShippedLanguage::of(declared.document.facts.language())
@@ -767,7 +780,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         call: &StaticCall,
         work: &mut Work,
-    ) -> Option<(Target<'source>, &File<'source>, &[StaticReturn])> {
+    ) -> Option<(Target<'source>, &File<'source>, &ReturnedValues)> {
         let callee = self.javascript_call(file, call, work)?;
         let declared = self.files.of(callee)?;
         let owner = callee.symbol.name_range?;
@@ -830,7 +843,7 @@ impl<'source> Index<'source> {
                     == Some(ShippedLanguage::JavaScript))
                 && (ShippedLanguage::of(declared.document.facts.language())
                     == Some(ShippedLanguage::JavaScript));
-            for object in objects {
+            for object in &objects.values {
                 let object = object.object()?;
                 let target = Self::javascript_literal_member(declared, object, member, work)?;
                 if first.is_none() && resolve_pair {

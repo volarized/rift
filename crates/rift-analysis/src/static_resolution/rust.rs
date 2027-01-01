@@ -2846,15 +2846,15 @@ impl<'source> Namespaces<'source> {
                 scope = Some(inline.body);
             }
         }
-        for length in 1..=path.len() {
-            if self.module_unavailable(&path[..length]) {
-                return None;
-            }
-        }
-        Some((path, scope))
+        super::replay::module_available(path, || {
+            (1..=path.len()).all(|length| !self.module_unavailable(&path[..length]))
+        })
+        .then_some((path, scope))
     }
 
     fn module_unavailable(&self, path: &[String]) -> bool {
+        #[cfg(test)]
+        call_admission_tests::PREFIXES.set(call_admission_tests::PREFIXES.get() + 1);
         self.states(TableName::ConditionalModules, path)
             || self.states(TableName::InactiveModules, path)
                 && !self.has_item(TableName::Types, path)
@@ -3512,10 +3512,63 @@ fn namespace_visible(source: &[String], namespace: &[String], visibility: Option
 
 #[cfg(test)]
 mod call_admission_tests {
-    use super::{Namespaces, Work};
+    use super::{FileModulePaths, InlineModule, Namespaces, Work};
+    use crate::static_resolution::replay::record_step;
     use rift_syntax::{
         ByteRange, StaticCall, StaticCallee, StaticFacts, StaticFactsParts, SyntaxLimits,
     };
+
+    std::thread_local! {
+        pub(super) static PREFIXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn calls_in_one_module_check_each_prefix_once_per_pass() {
+        const CALLS: usize = 12_000;
+        let body = "leaf();\n".repeat(CALLS);
+        let source = format!("mod inner {{ fn run() {{ {body} }} }}\nfn run() {{ leaf(); }}");
+        let document = crate::static_resolution::tests::syntax("src/outer.rs", &source);
+        let calls = document
+            .facts()
+            .static_facts()
+            .expect("static facts")
+            .calls();
+        assert_eq!(calls.len(), CALLS + 1);
+        let end = u64::try_from(source.find("}\n").expect("module end")).expect("offset");
+        let outer = vec!["app".to_owned(), "outer".to_owned()];
+        let mut inner = outer.clone();
+        inner.push("inner".to_owned());
+        let scope = ByteRange { start: 0, end };
+        let paths = FileModulePaths {
+            base: outer,
+            inline: vec![InlineModule {
+                path: inner,
+                body: scope,
+            }],
+        };
+        let namespaces = Namespaces::default();
+        let run = || {
+            PREFIXES.set(0);
+            let mut work = Work::new();
+            for (at, call) in calls.iter().enumerate() {
+                let found = namespaces.module_in(&paths, call.range.start, &mut work);
+                let expected = if at < CALLS {
+                    (paths.inline[0].path.as_slice(), Some(scope))
+                } else {
+                    (paths.base.as_slice(), None)
+                };
+                assert_eq!(found, Some(expected));
+            }
+            PREFIXES.get()
+        };
+        let depth = paths.inline[0].path.len();
+        assert_eq!(run(), CALLS * depth + paths.base.len());
+        for _ in 0..2 {
+            let (checked, questions) = record_step("src/outer.rs", &std::sync::Arc::default(), run);
+            assert!(questions.is_some());
+            assert_eq!(checked, depth + paths.base.len());
+        }
+    }
 
     #[test]
     fn calls_become_visible_for_every_selected_file() {

@@ -81,14 +81,19 @@ pub(super) struct PathKey(Arc<str>);
 
 impl PathKey {
     pub(super) fn new<S: AsRef<str>>(path: &[S]) -> Self {
-        let mut text = String::new();
+        Self(Self::text(path).into())
+    }
+
+    fn text<S: AsRef<str>>(path: &[S]) -> String {
+        let bytes = path.iter().map(|part| part.as_ref().len()).sum::<usize>();
+        let mut text = String::with_capacity(bytes + path.len().saturating_sub(1));
         for (at, part) in path.iter().enumerate() {
             if at > 0 {
                 text.push(SEPARATOR);
             }
             text.push_str(part.as_ref());
         }
-        Self(text.into())
+        text
     }
 
     fn parts(&self) -> impl Iterator<Item = &str> {
@@ -99,8 +104,17 @@ impl PathKey {
         self.parts().map(str::to_owned).collect()
     }
 
-    pub(super) fn order<S: AsRef<str>>(&self, path: &[S]) -> Ordering {
-        self.parts().cmp(path.iter().map(AsRef::as_ref))
+    /// Encode the query on the first comparison. An empty table needs no
+    /// encoding, and all comparisons in a binary search share the same text.
+    pub(super) fn order<S: AsRef<str>>(path: &[S]) -> impl Fn(&Self) -> Ordering {
+        let text = std::cell::OnceCell::new();
+        move |key| {
+            if path.is_empty() {
+                Ordering::Greater
+            } else {
+                key.0.as_ref().cmp(text.get_or_init(|| Self::text(path)))
+            }
+        }
     }
 
     /// The last segment.
@@ -1137,13 +1151,13 @@ impl StatedRows {
         table: TableName,
         path: &[S],
     ) -> Option<&(PathKey, Contributors)> {
-        self.tables.get(&table)?.find(|key| key.order(path))
+        self.tables.get(&table)?.find(PathKey::order(path))
     }
 
     /// Whether `table` has a row at `prefix` or below.
     pub(super) fn below(&self, table: TableName, prefix: &[String]) -> bool {
         let rows = self.tables.get(&table);
-        rows.and_then(|rows| rows.first_from(|key| key.order(prefix)))
+        rows.and_then(|rows| rows.first_from(PathKey::order(prefix)))
             .is_some_and(|(key, _)| key.starts_with(prefix))
     }
 
@@ -1625,6 +1639,58 @@ mod tests {
         assert_eq!(named(&left), Some(("src/a.rs", 0)));
     }
 
+    struct Part<'a>(&'a str, &'a Counter<usize>);
+
+    impl AsRef<str> for Part<'_> {
+        fn as_ref(&self) -> &str {
+            self.1.set(self.1.get() + 1);
+            self.0
+        }
+    }
+
+    #[test]
+    fn empty_tables_record_misses_without_encoding_the_path() {
+        use crate::static_resolution::replay::{askers::Question, record_step};
+        use crate::static_resolution::rust::Imports;
+
+        let reads = Counter::new(0);
+        let path = ["a"; 128].map(|name| Part(name, &reads));
+        let table = SortedMap::<PathKey, ()>::default();
+        for end in 1..=path.len() {
+            assert!(table.find(PathKey::order(&path[..end])).is_none());
+            assert!(table.first_from(PathKey::order(&path[..end])).is_none());
+        }
+        let imports = Imports::default();
+        let missing = vec!["app".to_owned(), "missing".to_owned()];
+        let ((), questions) = record_step("src/main.rs", &Arc::default(), || {
+            assert!(imports.at(&missing).is_none());
+        });
+        let expected = Question::Row(TableName::Imports.into(), Key::Path(missing));
+        assert!(
+            questions
+                .expect("recorded")
+                .as_slice()
+                .iter()
+                .any(|q| **q == expected)
+        );
+        assert_eq!(reads.get(), 0);
+    }
+
+    #[test]
+    fn looking_up_a_path_reads_its_names_independently_of_the_number_of_rows() {
+        let rows = (0..12_000)
+            .map(|at| (PathKey::new(&["app", "inner", &format!("item{at:05}")]), at))
+            .collect();
+        let table = SortedMap::from_sorted(rows);
+        for (last, expected) in [("item08001", Some(8001)), ("item08001a", None)] {
+            let reads = Counter::new(0);
+            let path = ["app", "inner", last].map(|part| Part(part, &reads));
+            let found = table.find(PathKey::order(&path));
+            assert_eq!(found.map(|(_, at)| *at), expected);
+            assert!(reads.get() <= 2 * path.len(), "{} name reads", reads.get());
+        }
+    }
+
     #[test]
     fn keys_sort_and_match_as_lists_of_segments() {
         let paths = [
@@ -1643,7 +1709,7 @@ mod tests {
             assert_eq!(&key.to_path(), first);
             for second in &paths {
                 assert_eq!(key.cmp(&PathKey::new(second)), first.cmp(second));
-                assert_eq!(key.order(second), first.cmp(second));
+                assert_eq!(PathKey::order(second)(&key), first.cmp(second));
                 assert_eq!(key.starts_with(second), first.starts_with(second));
             }
         }

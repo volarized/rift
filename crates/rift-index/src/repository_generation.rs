@@ -153,24 +153,31 @@ impl TransactionBounds {
         self,
         items: Vec<Item>,
         cost: impl Fn(&Item) -> (usize, usize),
-    ) -> Vec<Vec<Item>> {
-        let mut runs = Vec::new();
-        let mut run = Vec::new();
-        let (mut units, mut bytes) = (0usize, 0usize);
-        for item in items {
-            let (more_units, more_bytes) = cost(&item);
-            let past = units.saturating_add(more_units) > self.units_max
-                || bytes.saturating_add(more_bytes) > self.bytes_max;
-            if past && !run.is_empty() {
-                runs.push(std::mem::take(&mut run));
-                (units, bytes) = (0, 0);
+    ) -> impl Iterator<Item = Vec<Item>> {
+        // Keep only the current run. Under pressure each file gets a run of
+        // its own, so preparing every vector up front duplicates the delta.
+        let mut items = items
+            .into_iter()
+            .map(move |item| (cost(&item), item))
+            .peekable();
+        let mut first = true;
+        std::iter::from_fn(move || {
+            if !first && items.peek().is_none() {
+                return None;
             }
-            units = units.saturating_add(more_units);
-            bytes = bytes.saturating_add(more_bytes);
-            run.push(item);
-        }
-        runs.push(run);
-        runs
+            first = false;
+            let mut run = Vec::new();
+            let (mut units, mut bytes) = (0usize, 0usize);
+            while let Some(((more_units, more_bytes), _)) = items.peek() {
+                units = units.saturating_add(*more_units);
+                bytes = bytes.saturating_add(*more_bytes);
+                if !run.is_empty() && (units > self.units_max || bytes > self.bytes_max) {
+                    break;
+                }
+                run.push(items.next().expect("peeked item").1);
+            }
+            Some(run)
+        })
     }
 }
 

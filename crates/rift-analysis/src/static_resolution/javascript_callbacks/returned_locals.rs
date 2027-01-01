@@ -3,7 +3,7 @@
 use rift_protocol::language::ShippedLanguage;
 use rift_syntax::EcmaScriptNodeKind;
 use rift_syntax::EcmaScriptWellKnownName;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use rift_core::ReferenceRole;
 use rift_provider::NormalizedTarget;
@@ -25,7 +25,6 @@ struct ReturnedObject<'index, 'source> {
 pub(super) struct SourceTree {
     nodes: Vec<SyntaxElement>,
     children: Vec<Vec<usize>>,
-    locations: BTreeMap<(ByteRange, &'static str), usize>,
     unchecked_bindings: BTreeSet<ByteRange>,
 }
 
@@ -46,10 +45,8 @@ impl SourceTree {
         }
         let nodes = document.syntax_elements().to_vec();
         let mut children = vec![Vec::new(); nodes.len()];
-        let mut locations = BTreeMap::new();
         let mut unchecked_bindings = BTreeSet::new();
         for (index, node) in nodes.iter().enumerate() {
-            locations.insert((node.range, node.kind), index);
             if node.kind == EcmaScriptNodeKind::WithStatement.as_str()
                 || (binding_token(node.kind)
                     && file.text(node.range).is_some_and(|name| {
@@ -67,13 +64,23 @@ impl SourceTree {
         Some(Self {
             nodes,
             children,
-            locations,
             unchecked_bindings,
         })
     }
 
     fn locate(&self, range: ByteRange, kind: &'static str) -> Option<usize> {
-        self.locations.get(&(range, kind)).copied()
+        // Named nodes are in source order. The last matching node is
+        // the innermost one, as when building the children above.
+        let first = self
+            .nodes
+            .partition_point(|node| node.range.start < range.start);
+        self.nodes[first..]
+            .iter()
+            .take_while(|node| node.range.start == range.start)
+            .enumerate()
+            .filter(|(_, node)| node.range == range && node.kind == kind)
+            .map(|(at, _)| first + at)
+            .last()
     }
 
     fn children(&self, node: usize) -> impl Iterator<Item = (usize, &SyntaxElement)> {
@@ -226,6 +233,36 @@ fn tree<'file>(file: &'file File<'_>) -> Option<&'file SourceTree> {
         .source_tree
         .get_or_init(|| SourceTree::capture(file).map(Box::new));
     held.as_deref()
+}
+
+/// A named return needs a variable in the function's own block. The
+/// initializer must be an object literal or a direct call. Consult the
+/// declaration ranges before requesting either file's complete tree.
+/// Scope, visibility and the exact return still need the syntax checks.
+fn can_return_local(file: &File<'_>, function: Target<'_>, work: &mut Work) -> bool {
+    let Some(body) = function.symbol.body_range else {
+        return false;
+    };
+    let start = ByteRange {
+        start: body.start,
+        end: body.start,
+    };
+    let end = ByteRange {
+        start: body.end,
+        end: body.end,
+    };
+    file.symbols_in_range(start..end).any(|local| {
+        work.charge();
+        local.syntax_element_kind == Some(EcmaScriptNodeKind::VariableDeclarator.as_str())
+            && local.body_range.is_some_and(|value| {
+                file.text(value).is_some_and(|text| text.starts_with('{'))
+                    || file
+                        .callbacks
+                        .calls
+                        .get(&value)
+                        .is_some_and(|call| call.callee == StaticCallee::Direct)
+            })
+    })
 }
 
 fn plain_function(file: &File<'_>, target: Target<'_>) -> bool {
@@ -422,9 +459,17 @@ impl<'source> Index<'source> {
             {
                 return None;
             }
-            let [StaticReturn::Other] = objects else {
+            let [StaticReturn::Other] = objects.values.as_slice() else {
                 return None;
             };
+            // Even a cached rejection depends on the body of this function.
+            record_tree(declared.document.path.as_str());
+            if !*objects
+                .can_return_local
+                .get_or_init(|| can_return_local(declared, function, work))
+            {
+                return None;
+            }
             self.checked_lexical_binding(file, call.callee_range, work)?;
             if !self.checked_function_binding(declared, function, work) {
                 return None;
@@ -526,4 +571,85 @@ fn forwarded_method<'source>(
     matches!(call.callee, StaticCallee::Member { receiver: written, .. }
         if receiver == written && call.callee_range == parsed.nodes[member].range)
     .then_some(call)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::static_resolution::{resolve_by, tests::resolution_by};
+
+    #[test]
+    fn unresolved_calls_check_the_returned_locals_once_per_function() {
+        use crate::static_resolution::replay::{askers::Question, record_step};
+        use rift_syntax::StaticCallee;
+        use std::fmt::Write as _;
+
+        const COUNT: usize = 512;
+        let mut source = String::from("function make() { const a0=0");
+        for at in 1..COUNT {
+            write!(source, ",a{at}=0").expect("declaration");
+        }
+        source.push_str("; return 0; }\n");
+        for at in 0..COUNT {
+            writeln!(source, "const r{at}=make(); r{at}.m();").expect("call");
+        }
+        resolution_by(
+            "javascript",
+            &[("main.js", &source)],
+            &[],
+            &|graph, documents, input| {
+                resolve_by(graph, (documents, &[]), input, |index, work, _| {
+                    let file = index.files.get("main.js").expect("the file");
+                    let before = work.used;
+                    let mut calls = 0;
+                    for call in file.facts.calls() {
+                        if call.callee != StaticCallee::Direct {
+                            continue;
+                        }
+                        calls += 1;
+                        let (found, questions) =
+                            record_step("reader.js", &std::sync::Arc::default(), || {
+                                index.checked_returned_object(file, call, work)
+                            });
+                        assert!(found.is_none());
+                        assert!(questions.expect("recorded").as_slice().iter().any(|question| {
+                            matches!(question.as_ref(), Question::Tree(path) if path.as_ref() == "main.js")
+                        }));
+                    }
+                    assert_eq!(calls, COUNT);
+                    let steps = work.used - before;
+                    assert!(steps <= 64 * COUNT, "{steps} steps for {calls} calls");
+                })
+            },
+        );
+    }
+
+    #[test]
+    fn only_a_possible_named_return_needs_a_tree() {
+        for (body, expected) in [
+            ("return input;", false),
+            ("const local = { run() {} }; return local;", true),
+        ] {
+            let source = format!("function make(input) {{ {body} }}\nconst result = make();");
+            resolution_by(
+                "javascript",
+                &[("main.js", &source)],
+                &[],
+                &|graph, documents, input| {
+                    resolve_by(graph, (documents, &[]), input, |index, work, _| {
+                        let file = index.files.get("main.js").expect("the file");
+                        let call = file.facts.calls().last().expect("call");
+                        let found = index.checked_returned_object(file, call, work);
+                        assert_eq!(found.is_some(), expected);
+                        let captured = file
+                            .callbacks
+                            .source_tree
+                            .get()
+                            .and_then(Option::as_ref)
+                            .map_or(0, |tree| tree.nodes.len());
+                        assert_eq!(captured > 0, expected, "{captured} syntax nodes");
+                    })
+                },
+            );
+        }
+    }
 }

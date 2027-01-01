@@ -68,6 +68,60 @@ fn calls(result: &StaticResolution, name: &str) -> bool {
 }
 
 #[test]
+fn computed_writes_do_not_walk_nested_subscripts() {
+    use crate::static_resolution::{AssignmentTargets, SUBSCRIPT_STEPS};
+
+    let mut source = "o.p.q[".repeat(256);
+    source.push('0');
+    source.push_str(&"]=0".repeat(256));
+    let mut targets = AssignmentTargets::default();
+    SUBSCRIPT_STEPS.set(0);
+    for at in 0..256 {
+        let start = at * "o.p.q[".len();
+        let end = source.len() - at * "]=0".len() - 2;
+        targets.add(&source[start..end], 0, at);
+    }
+    assert!(targets.member_writes.is_empty());
+    let steps = SUBSCRIPT_STEPS.get();
+    assert!(steps <= source.len(), "{steps} characters read");
+    for (at, literal) in ["o[ 'run' ]", r#"o?.["run"]"#, "o[`run`]"]
+        .iter()
+        .enumerate()
+    {
+        targets.add(literal, 0, at);
+    }
+    assert_eq!(targets.writes_to("run").collect::<Vec<_>>(), [0, 1, 2]);
+}
+
+#[test]
+fn member_calls_visit_only_writes_that_can_replace_the_member() {
+    let source = |count: usize| {
+        let mut source = String::from("class Task { run() {} }\n");
+        for at in 0..count {
+            writeln!(source, "other.p{at}=0;").expect("write assignment");
+        }
+        source.push_str("other.prototype = {}; other.run = 1; other.constructor = null;\n");
+        source.push_str("function go() { new Task().run(); }\n");
+        source
+    };
+    let small = javascript_work(&source(1));
+    let large = source(12_000);
+    let work = most_work(
+        ("javascript", "src/index.js", &large),
+        PACKAGE,
+        &|index, file, call, work| {
+            let writes = file.assignments.writes_to("run").collect::<Vec<_>>();
+            assert_eq!(writes, [12_000, 12_001, 12_002]);
+            index.javascript_call(file, call, work);
+            work.used
+        },
+    );
+    assert!(work <= small + 10, "{small} steps grew to {work}");
+    let result = resolution("javascript", &[("src/index.js", &large)], &[PACKAGE]);
+    assert!(calls(&result, "#Task/run"));
+}
+
+#[test]
 fn ecmascript_values_that_depend_on_themselves_end() {
     let rest = "class Zed { static read() {} }\nexport function run() { Zed.read(); A.go(); }\n";
     for source in [
