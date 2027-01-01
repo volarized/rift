@@ -26,6 +26,8 @@ from rift_dev.corpus_assertions import (
     SYMBOL_COUNT,
     active_stdout,
     build_records,
+    check_map_pages,
+    checkout_paths,
     chunked_answer,
     chunked_warnings,
     churn_answer,
@@ -749,7 +751,7 @@ class Corpus:
         ...     return {"type": "literal", "value": str(value), "datatype": "http://www.w3.org/2001/XMLSchema#" + datatype}
         >>> rows = [{**{key: term(value) for key, value in {"name": f"entry{index}", "kind": "function", "language": "typescript", "path": "src/test.ts"}.items()}, "start": term(index * 2, "integer"), "end": term(index * 2 + 1, "integer"), "symbol": {"type": "iri", "value": f"urn:fixture:sample:{index}"}} for index in range(SYMBOL_COUNT)]
         >>> def answer(bindings, page):
-        ...     return {"answer": {"result": "bindings", "variables": ["slot", *rows[0]], "bindings": [{**row, "slot": term(0, "integer")} for row in bindings]}, "revision": "0" * 16 + ".1", "pagination": {"page": page, "pages": 2, "max_results": 100, "total": 200}}
+        ...     return {"answer": {"result": "bindings", "variables": ["slot", *rows[0]], "bindings": [{**row, "slot": term(0, "integer")} for row in bindings]}, "page": page, "pages": 2, "total": 200}
         >>> languages = [{"language": language, "enabled": True, "syntax": True, "include": ["**"]} for language in ("rust", "typescript", "typescript:tsx", "markdown")]
         >>> orientation = {"languages": languages}
         >>> client = SimpleNamespace(resource=AsyncMock(return_value=orientation), call=AsyncMock(side_effect=[answer(rows[:100], 1), answer(rows[100:], 2)]))
@@ -785,6 +787,7 @@ class Corpus:
         represented: set[str] = set()
         orientation = await client.resource("rift://map")
         configured = objects(orientation, "languages")
+        # Sample Git paths independently of which declarations the map ranks.
         groups = sample_paths(
             self.visible_paths(
                 lambda path: Path(path).suffix in SAMPLE_LANGUAGE_BY_SUFFIX
@@ -947,6 +950,7 @@ class Corpus:
                 )
                 self.record("publication", symbols=len(candidates))
                 workspace_map = await client.resource("rift://map")
+                ranked = await check_map_pages(client, workspace_map, complete=False)
                 await self.dependencies(server)
                 if self.pin.name == "fastapi":
                     packages = objects(workspace_map, "packages")
@@ -959,7 +963,7 @@ class Corpus:
                 await self.oversized(client, server)
                 await self.unparsed(client, server)
                 if self.pin.name == "nextjs":
-                    await self.symlinks(client)
+                    await self.symlinks(client, workspace_map, ranked)
                 no_failed_builds(await logged(server, "index"))
             self.stop(server)
             self.record(
@@ -1454,8 +1458,17 @@ class Corpus:
             f"within {OBSERVATION_SECONDS}s"
         )
 
-    async def symlinks(self, client: Client) -> None:
-        workspace = map_paths(await client.resource("rift://map"))
+    async def symlinks(
+        self, client: Client, overview: JsonObject, ranked: set[str]
+    ) -> None:
+        workspace = map_paths(overview, ranked)
+        paths = checkout_paths(
+            self.root, string_value(overview.get("revision"), "map revision")
+        )
+        require(
+            "package.json" in paths, "checkout lost the regular package.json control"
+        )
+        workspace.update(paths)
         control = await client.call(
             "search",
             corpus_request(
@@ -1502,7 +1515,9 @@ class Corpus:
             not bindings(answer),
             f"search indexed symlink {path}: {answer}",
         )
-        require(path not in workspace, "workspace map lists a symlink")
+        require(
+            path not in workspace, f"map or published checkout lists symlink {path}"
+        )
         # A logical module need not spell its file path. Check the physical
         # path in the published index as well.
         require(lexical_unit_count(self.root, path) == 0, f"indexed symlink {path}")

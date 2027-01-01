@@ -923,44 +923,7 @@ class Client:
         return data
 
     async def resource(self, uri: str) -> JsonObject:
-        """Read every ranked symbol of the map at one revision."""
-        first = await self._resource_page(uri)
-        if uri != "rift://map":
-            return first
-        revision = string_value(first.get("revision"), "map revision")
-        counts = object_value(first.get("pagination"), "map pagination")
-        total = counts.get("total")
-        size = counts.get("max_results")
-        if type(total) is not int or total < 0 or type(size) is not int or size < 1:
-            raise AssertionError(f"invalid map pagination: {counts}")
-        pages = (total + size - 1) // size
-        hubs: list[Json] = []
-        current = first
-        for page in range(1, max(pages, 1) + 1):
-            require(current.get("revision") == revision, "map changed revision")
-            info = object_value(current.get("pagination"), "map pagination")
-            require(
-                info.get("page") == page
-                and info.get("pages") == pages
-                and info.get("max_results") == size
-                and info.get("total") == total,
-                f"map changed pagination at page {page}",
-            )
-            hubs.extend(array_value(current.get("hubs", []), "map hubs"))
-            require(len(hubs) == min(page * size, total), "map page changed size")
-            if page < pages:
-                address = string_value(info.get("next"), "next map address")
-                require(address == f"{uri}?page={page + 1}", "invalid next map address")
-                current = await self._resource_page(address)
-            else:
-                require("next" not in info, "last map page has a successor")
-        if hubs:
-            first["hubs"] = hubs
-        del first["pagination"]
-        return first
-
-    async def _resource_page(self, uri: str) -> JsonObject:
-        """Select JSON beside the compact text in the SDK resource envelope."""
+        """Read just the requested resource page and validate both representations."""
         async with asyncio.timeout(self.call_seconds):
             result = await self.session.read_resource(uri)
         require(len(result.contents) == 2, f"{uri}: expected two resource contents")

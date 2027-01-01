@@ -16,6 +16,7 @@ from rift_dev.check_artifact import (
     symbol_fqdn,
     symbol_hit,
 )
+from rift_dev.corpus_assertions import check_map_pages
 from rift_dev.log_records import parse_line
 from rift_dev.nextest_run import retained_collector
 from rift_dev.query import (
@@ -199,6 +200,22 @@ async def check_resources(client: Client) -> None:
     string_value(orientation.get("revision"), "map.revision")
 
 
+async def check_complete_map(client: Client, root: Path) -> None:
+    """Walk enough pages to check the ordering of ties across page boundaries."""
+    names = [f"map_item_{index:03}" for index in range(203)]
+    with (root / "lib.rs").open("a", encoding="utf-8", newline="") as source:
+        for name in names:
+            source.write(f"pub fn {name}() {{}}\n")
+    await symbol_hit(client, names[-1])
+    symbols = await check_map_pages(
+        client, await client.resource("rift://map"), complete=True
+    )
+    expected = {f"rift://symbol/rust/beacon#{name}" for name in names}
+    require(
+        expected <= symbols, f"map missed declarations: {sorted(expected - symbols)}"
+    )
+
+
 async def declaration_contribution(client: Client, name: str) -> str:
     """Prove symbol and syntax reads answer the searched declaration in one context."""
     hit = await symbol_hit(client, name)
@@ -300,6 +317,7 @@ async def check_agent(binary: Path, version: str | None = None) -> None:
                     await check_external_change(client, root)
                     await check_mixed_references(client)
                     await declaration_contribution(client, "beacon_one")
+                    await check_complete_map(client, root)
                     client.require_complete(READ_TOOLS)
                 server.stop()
                 logs = await asyncio.to_thread(server.read_records)
