@@ -292,3 +292,82 @@ fn interior(text: &str, open: u64) -> Option<ByteRange> {
     }
     None
 }
+
+/// The TypeScript grammar requires a name on a bodyless function. Borrow space from
+/// the default modifier for that name. Accept only complete top-level signatures,
+/// with every parameter and return type still at its original byte offset.
+pub(crate) fn anonymous_defaults(
+    parser: &mut Parser,
+    original: Node<'_>,
+    source: &str,
+    limits: SyntaxLimits,
+) -> Option<Tree> {
+    use crate::EcmaScriptKeyword::{Default, Export, Function};
+    let mut budget = RowBudget::new(limits);
+    let mut checked = source.as_bytes().to_vec();
+    let mut starts = Vec::new();
+    let mut cursor = original.walk();
+    let mut previous: [Option<Node<'_>>; 3] = [None; 3];
+    'tokens: loop {
+        budget.consume().ok()?;
+        let node = cursor.node();
+        let kind = EcmaScriptNodeKind::parse(node.kind());
+        if matches!(
+            kind,
+            Some(EcmaScriptNodeKind::String | EcmaScriptNodeKind::TemplateString)
+        ) {
+            previous = [None; 3];
+        } else if !node.is_missing() && (!node.is_extra() || node.is_error()) {
+            if cursor.goto_first_child() {
+                continue;
+            }
+            if matches!(
+                kind,
+                Some(EcmaScriptNodeKind::OpenParen | EcmaScriptNodeKind::LessThan)
+            ) && let [Some(export), Some(default), Some(function)] = previous
+                && Export.matches(source.get(export.byte_range())?)
+                && Default.matches(source.get(default.byte_range())?)
+                && Function.matches(source.get(function.byte_range())?)
+            {
+                let offset = default.start_byte();
+                let header = checked.get_mut(offset..function.end_byte())?;
+                header.fill(b' ');
+                header
+                    .get_mut(..Function.as_str().len())?
+                    .copy_from_slice(Function.as_str().as_bytes());
+                *header.last_mut()? = b'_';
+                starts.push((export.start_byte(), offset));
+            }
+            previous.rotate_left(1);
+            previous[2] = Some(node);
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                break 'tokens;
+            }
+        }
+    }
+    if starts.is_empty() {
+        return None;
+    }
+    let tree = crate::held_tree::parse(parser, std::str::from_utf8(&checked).ok()?, limits, None)?;
+    {
+        let root = tree.root_node();
+        if root.has_error() {
+            return None;
+        }
+        let mut cursor = root.walk();
+        let mut statements = root.named_children(&mut cursor);
+        for (start, offset) in starts {
+            let statement = statements.find(|node| node.start_byte() == start)?;
+            let declaration = statement.child_by_field_name("declaration")?;
+            if !EcmaScriptNodeKind::ExportStatement.matches(statement.kind())
+                || !EcmaScriptNodeKind::FunctionSignature.matches(declaration.kind())
+                || declaration.start_byte() != offset
+            {
+                return None;
+            }
+        }
+    }
+    Some(tree)
+}

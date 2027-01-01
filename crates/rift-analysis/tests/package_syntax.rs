@@ -1049,3 +1049,27 @@ fn a_member_name_no_record_retains_is_left_out_of_the_package() {
         }
     }
 }
+
+#[test]
+fn anonymous_default_signatures_publish_one_public_function() {
+    let package = analyze(
+        "1.0.0",
+        ShippedLanguage::TypeScript,
+        &[(
+            "index.d.ts",
+            "export default function (a: string): void; export default function (): { a: string };",
+        )],
+        SyntaxLimits::default(),
+        |_| None,
+    )
+    .expect("declaration package");
+    let functions = package
+        .publication()
+        .declarations
+        .iter()
+        .filter(|row| row.symbol.as_str() == "rift://symbol/typescript/beacon#default")
+        .collect::<Vec<_>>();
+    assert_eq!(functions.len(), 1);
+    assert!(functions[0].public);
+    assert_eq!(functions[0].signature_indices.len(), 2);
+}

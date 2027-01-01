@@ -316,7 +316,7 @@ fn calls_reach_the_declaration_behind_a_forwarded_property_or_condition() {
 #[test]
 fn a_named_reexport_keeps_the_written_file_for_a_name_its_declaration_file_lacks() {
     let files = [
-        // The grammar reads no declaration in an anonymous default signature (#1072).
+        // The signature declares `default`. The named function `only` exists in ar.js alone.
         ("ar.d.ts", "export default function (): { a: string };\n"),
         (
             "ar.js",
@@ -335,15 +335,19 @@ fn a_named_reexport_keeps_the_written_file_for_a_name_its_declaration_file_lacks
     for (entry, names) in [
         (
             "export { default as ar } from './ar.js';",
-            &[("ar", "beacon/ar.js/default")][..],
+            &[("ar", "beacon/ar.d.ts/default")][..],
         ),
         (
             "export * from './via.js';",
-            &[("ar", "beacon/ar.js/default")],
+            &[("ar", "beacon/ar.d.ts/default")],
         ),
         (
             "import ar from './ar.js';\nexport { ar };",
-            &[("ar", "beacon/ar.js/default")],
+            &[("ar", "beacon/ar.d.ts/default")],
+        ),
+        (
+            "export { only } from './ar.js';",
+            &[("only", "beacon/ar.js/only")],
         ),
         ("export { u } from './x.js';", &[("u", "beacon/x.d.ts/u")]),
         ("export * from './ar.js';", &[]),

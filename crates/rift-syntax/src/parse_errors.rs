@@ -66,8 +66,23 @@ fn checked_declarations(
     })?;
     // Validation reads the tree extraction read: a recovered ECMAScript document.
     let tree = if is_ecmascript(language) {
-        crate::ecmascript::recovery::parse(&mut parser, source.text, limits, None)
-            .map(|(tree, _)| tree)
+        crate::ecmascript::recovery::parse(&mut parser, source.text, limits, None).map(
+            |(tree, _)| {
+                if tree.root_node().has_error()
+                    && crate::ecmascript::syntax_cache_path_mode(language, source.path) != 0
+                {
+                    crate::ecmascript::recovery::anonymous_defaults(
+                        &mut parser,
+                        tree.root_node(),
+                        source.text,
+                        limits,
+                    )
+                    .unwrap_or(tree)
+                } else {
+                    tree
+                }
+            },
+        )
     } else if ShippedLanguage::Rust.language() == *language {
         crate::rust::parse_tree(&mut parser, source.text, limits, None)
     } else {
