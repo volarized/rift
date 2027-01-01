@@ -15,6 +15,8 @@ const PYTHON_RUNTIME_NAMES: [&str; 2] = ["python", "cpython"];
 pub enum PackageImportRootOrigin {
     /// A wheel's validated installed layout.
     Wheel,
+    /// A source distribution's `top_level.txt` and SOURCES.txt in one egg-info directory.
+    EggInfo,
     /// A statically captured `py_modules` list.
     PyModules,
     /// A statically captured literal Setuptools `packages` list: each listed package
@@ -41,6 +43,7 @@ pub struct PackageImportRoot {
     py_module_count: usize,
     origin: PackageImportRootOrigin,
     runtime: Option<SymbolNamespace>,
+    sources: Option<BTreeSet<String>>,
 }
 
 impl PackageImportRoot {
@@ -57,7 +60,9 @@ impl PackageImportRoot {
     ) -> Result<Self, RiftError> {
         if matches!(
             origin,
-            PackageImportRootOrigin::Runtime | PackageImportRootOrigin::Setuptools
+            PackageImportRootOrigin::Runtime
+                | PackageImportRootOrigin::EggInfo
+                | PackageImportRootOrigin::Setuptools
         ) || modules.is_empty()
             || prefix.as_ref().is_some_and(|path| path.as_str().is_empty())
         {
@@ -78,8 +83,31 @@ impl PackageImportRoot {
             modules,
             py_module_count: 0,
             origin,
+            sources: None,
             runtime: None,
         })
+    }
+
+    #[cfg(feature = "collector")]
+    pub(crate) fn egg_info(
+        prefix: Option<ProjectPath>,
+        modules: Vec<String>,
+        sources: BTreeSet<String>,
+    ) -> Result<Self, RiftError> {
+        if sources.is_empty() || modules.iter().any(|name| name.contains('.')) {
+            return invalid();
+        }
+        let mut root = Self::new(prefix, modules, PackageImportRootOrigin::Packages)?;
+        root.origin = PackageImportRootOrigin::EggInfo;
+        root.sources = Some(sources);
+        Ok(root)
+    }
+
+    #[cfg(feature = "collector")]
+    pub(crate) fn admits(&self, path: &str) -> bool {
+        self.sources
+            .as_ref()
+            .is_none_or(|sources| sources.contains(path))
     }
 
     /// Captures the two independent lists installed under a Setuptools root.
@@ -115,6 +143,7 @@ impl PackageImportRoot {
             PackageImportRootOrigin::PyModules => &self.modules,
             PackageImportRootOrigin::Setuptools => &self.modules[..self.py_module_count],
             PackageImportRootOrigin::Wheel
+            | PackageImportRootOrigin::EggInfo
             | PackageImportRootOrigin::Packages
             | PackageImportRootOrigin::Flit
             | PackageImportRootOrigin::Pdm
@@ -128,6 +157,7 @@ impl PackageImportRoot {
             PackageImportRootOrigin::Packages => &self.modules,
             PackageImportRootOrigin::Setuptools => &self.modules[self.py_module_count..],
             PackageImportRootOrigin::Wheel
+            | PackageImportRootOrigin::EggInfo
             | PackageImportRootOrigin::PyModules
             | PackageImportRootOrigin::Flit
             | PackageImportRootOrigin::Pdm
@@ -161,6 +191,7 @@ impl PackageImportRoot {
             modules: Vec::new(),
             py_module_count: 0,
             origin: PackageImportRootOrigin::Runtime,
+            sources: None,
             runtime: Some(owner),
         })
     }

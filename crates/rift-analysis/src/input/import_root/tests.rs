@@ -135,3 +135,15 @@ fn setuptools_lists_share_one_root() {
         );
     }
 }
+
+#[test]
+fn egg_info_needs_a_source_inventory() {
+    assert!(
+        PackageImportRoot::new(
+            None,
+            vec!["widget".into()],
+            PackageImportRootOrigin::EggInfo
+        )
+        .is_err()
+    );
+}

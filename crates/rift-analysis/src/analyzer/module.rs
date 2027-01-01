@@ -476,7 +476,11 @@ fn prepare_python(
     }
     let mut roots = input.import_roots().to_vec();
     for root in python::import_roots(input) {
-        if !roots.iter().any(|accepted| {
+        if root.origin() == PackageImportRootOrigin::EggInfo {
+            // An explicit root also has to respect the archive's file inventory.
+            roots.clear();
+            roots.push(root);
+        } else if !roots.iter().any(|accepted| {
             accepted.prefix() == root.prefix() && accepted.modules() == root.modules()
         }) {
             roots.push(root);
@@ -779,13 +783,15 @@ fn selected_python_script(
                 })
         })
         && roots.iter().any(|root| {
-            !matches!(
-                root.origin(),
-                PackageImportRootOrigin::PyModules | PackageImportRootOrigin::Runtime
-            ) && python_path_under_root(root, directory).is_some_and(|relative| {
-                relative.split('/').all(python_identifier_is_valid)
-                    && python_root_contains_directory(root, &relative.replace('/', "."))
-            })
+            root.admits(path)
+                && !matches!(
+                    root.origin(),
+                    PackageImportRootOrigin::PyModules | PackageImportRootOrigin::Runtime
+                )
+                && python_path_under_root(root, directory).is_some_and(|relative| {
+                    relative.split('/').all(python_identifier_is_valid)
+                        && python_root_contains_directory(root, &relative.replace('/', "."))
+                })
         })
 }
 
@@ -833,6 +839,9 @@ fn python_module_with_inventory(
 ) -> Option<Vec<String>> {
     let mut modules = BTreeSet::new();
     for root in roots {
+        if !root.admits(path) {
+            continue;
+        }
         let Some(relative) = python_path_under_root(root, path) else {
             continue;
         };
@@ -908,6 +917,7 @@ fn python_root_contains_module(root: &PackageImportRoot, spelling: &str) -> bool
                             && root.setuptools_packages().contains(module)
                     }
                     PackageImportRootOrigin::Wheel
+                    | PackageImportRootOrigin::EggInfo
                     | PackageImportRootOrigin::Flit
                     | PackageImportRootOrigin::Pdm
                     | PackageImportRootOrigin::Runtime => member.is_some(),

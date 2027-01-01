@@ -1150,3 +1150,31 @@ fn before_release_binding(
     }
     edge
 }
+
+#[test]
+fn explicit_python_root_respects_the_archive_inventory() {
+    for included in ["core", "extra"] {
+        let listing = format!("widget/{included}.py\n");
+        let result = publication(
+            &[
+                ("widget/core.py", "def core(): pass\n"),
+                ("widget/extra.py", "def extra(): pass\n"),
+                ("click.egg-info/top_level.txt", "widget\n"),
+                ("click.egg-info/SOURCES.txt", &listing),
+            ],
+            None,
+            &["widget"],
+        );
+        for name in ["core", "extra"] {
+            let id = format!("rift://symbol/python/widget/{name}#{name}");
+            assert_eq!(
+                result.objects.iter().any(|object| object
+                    .fqdn
+                    .as_ref()
+                    .is_some_and(|address| address.as_str() == id)),
+                name == included,
+                "{id}"
+            );
+        }
+    }
+}
