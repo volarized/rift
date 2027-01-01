@@ -149,6 +149,8 @@ pub struct StaticUsage<'a> {
     pub role: rift_core::ReferenceRole,
     /// Target declaration address when it was established by the resolver.
     pub target_source: Option<&'a rift_core::DeclarationBinding>,
+    /// The package or runtime selected by this use, even without a known release.
+    pub target_owner: Option<&'a rift_protocol::identity::SymbolNamespace>,
     /// Selected release when an admitted publication named the target.
     pub target_revision: Option<&'a rift_protocol::revision::Revision>,
 }
@@ -1338,6 +1340,7 @@ impl WorkspaceSemantics {
                 file_key: occurrence.source_identity.clone(),
                 role: occurrence.role,
                 target_source: occurrence.target_binding.as_ref(),
+                target_owner: None,
                 target_revision: None,
             })
     }
@@ -1356,6 +1359,7 @@ impl WorkspaceSemantics {
                 file_key: occurrence.source_identity.clone(),
                 role: occurrence.role,
                 target_source: occurrence.target_binding.as_ref(),
+                target_owner: Some(&occurrence.target_owner),
                 target_revision: occurrence.target_revision.as_ref(),
             })
     }
@@ -1971,6 +1975,7 @@ impl WorkspaceSemantics {
                         file_key: occurrence.source_identity.clone(),
                         role: occurrence.role,
                         target_source: occurrence.target_binding.as_ref(),
+                        target_owner: None,
                         target_revision: None,
                     },
                 )
@@ -1991,6 +1996,7 @@ impl WorkspaceSemantics {
                         file_key: occurrence.source_identity.clone(),
                         role: occurrence.role,
                         target_source: occurrence.target_binding.as_ref(),
+                        target_owner: Some(&occurrence.target_owner),
                         target_revision: occurrence.target_revision.as_ref(),
                     },
                 )

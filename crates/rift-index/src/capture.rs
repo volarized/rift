@@ -921,7 +921,8 @@ pub(crate) fn in_closed_folder(path: &Path) -> bool {
 }
 
 /// Whether `path` is a folder this process has no permission to list.
-pub(crate) fn closed_folder(path: &Path) -> bool {
+#[must_use]
+pub fn closed_folder(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
         && fs::read_dir(path)
             .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)

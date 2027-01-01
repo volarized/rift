@@ -151,3 +151,56 @@ async fn physical_source_sets_are_checked_once_outside_the_store_lock() -> TestR
     server.engine_pool().await.shutdown().await;
     Ok(())
 }
+
+/// A claim can still name an installed target when its declaration cannot be selected.
+#[tokio::test]
+async fn symbols_keep_an_engine_only_use_without_a_readable_declaration() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    retained_targets::workspace(&root, false)?;
+    let server =
+        RiftMcp::build_settled_unwatched(&root, rift_index::WorkspaceIndexLimits::default())
+            .await?;
+    let caller = "rift://symbol/python/app#hello";
+    let target = "rift://symbol/python/greeting/core#greet";
+    retained_targets::edges(&server, caller, "out").await?;
+    let published = Arc::clone(&server.published.read().await.current);
+    let store = &published.engine_inventory.targets;
+    let params: rift_protocol::mcp_symbol::SymbolsRequest =
+        serde_json::from_value(serde_json::json!({"fqdn":target}))?;
+    let address = &params.fqdn.as_slice()[0];
+    assert!(
+        published
+            .reads
+            .workspace_index()
+            .static_usage_evidence(address)
+            .next()
+            .is_none()
+    );
+    let checked = store.select(&[params.candidate(address)]);
+    let claims = checked.claims().rows;
+    assert!(
+        claims
+            .iter()
+            .any(|row| row.from.as_str() == caller && row.to == *address)
+    );
+    let mut record = (**checked.records().next().ok_or("retained record")?).clone();
+    // Keep the checked files and claims, but leave no exact declaration range to reread.
+    record.source = record.source.without_range();
+    while store.release_oldest() {}
+    store.remember(
+        &[Offered {
+            record: Some(Arc::new(record)),
+            claims,
+        }],
+        &[(address.clone(), None)],
+    );
+    let answer = server.read_symbols(params).await?.0;
+    let entry = &answer.symbols[0];
+    assert!(entry.candidates.is_empty(), "{entry:?}");
+    let library = entry.library.as_ref().ok_or("the retained package")?;
+    assert_eq!(library.name, "greeting");
+    assert_eq!(library.version.as_deref(), Some("1.0.0"));
+    server.engine_pool().await.shutdown().await;
+    Ok(())
+}

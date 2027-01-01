@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use rift_protocol::context::SelectionUnavailable;
+use rift_protocol::dependencies::{PackageAvailability, PackageSelector};
 use rift_protocol::identity::{Registry, SymbolAddressNamespace, SymbolNamespace};
 use rift_protocol::revision::Revision;
 
@@ -8,6 +9,49 @@ use super::DependencyContext;
 use crate::StandardLibrary;
 
 impl DependencyContext {
+    /// The selector recorded for one use. A caller can select one of several locked releases.
+    #[must_use]
+    pub fn selector_for_use(
+        &self,
+        owner: &SymbolNamespace,
+        caller: &str,
+    ) -> Option<PackageSelector> {
+        let SymbolNamespace::Package {
+            manager,
+            registry,
+            name,
+        } = owner
+        else {
+            return None;
+        };
+        let key = (manager, name);
+        let entries = self.entries();
+        let start = entries.partition_point(|entry| (&entry.manager, &entry.name) < key);
+        let mut matching = entries[start..]
+            .iter()
+            .take_while(|entry| (&entry.manager, &entry.name) == key)
+            .filter(|entry| {
+                entry.registry.as_ref() == Some(registry)
+                    && entry.availability == PackageAvailability::Canonical
+            });
+        let mut choices = matching.clone();
+        let first = choices.next()?;
+        let entry = if choices.next().is_some() {
+            if manager != "cargo" {
+                return None;
+            }
+            let version = crate::reading::cargo_pin(&self.readings, caller, name)?;
+            matching.find(|entry| entry.version.as_deref() == Some(version))?
+        } else {
+            first
+        };
+        entry
+            .version
+            .clone()
+            .map(PackageSelector::Version)
+            .or_else(|| entry.requirement.clone().map(PackageSelector::Requirement))
+    }
+
     /// Selects the single recorded release for a package or runtime owner.
     ///
     /// A names-only read can use its catalog default when no exact version was observed.

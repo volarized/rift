@@ -33,10 +33,12 @@ impl RiftMcp {
             .symbols
             .iter()
             .enumerate()
-            .filter(|(_, entry)| entry.candidates.is_empty())
+            .filter(|(_, entry)| entry.candidates.is_empty() && !entry.undeclared)
             .filter_map(|(index, entry)| {
                 let library = entry.library.as_ref()?;
-                Some((index, entry.fqdn.clone(), library.name.clone()))
+                let standard = rift_analysis::standard_library_of(&entry.fqdn)?;
+                (standard.name() == library.name)
+                    .then(|| (index, entry.fqdn.clone(), library.name.clone()))
             })
             .collect::<Vec<_>>();
         if wanted.is_empty() {

@@ -454,7 +454,13 @@ impl RiftMcp {
         let read = async {
             if let Some(selection) = named {
                 self.read_in_source_state(selection, move |reads, ended, _| {
-                    super::candidate_read(reads, &lookup, super::MissingSymbols::Places, ended)
+                    super::candidate_read(
+                        reads,
+                        &lookup,
+                        super::MissingSymbols::Places,
+                        |_| rift_index::ProviderClaims::default(),
+                        ended,
+                    )
                 })
                 .await
             } else {

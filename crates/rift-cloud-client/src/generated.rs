@@ -2004,8 +2004,7 @@ pub struct SymbolCandidatesResult {
     pub candidates: Vec<SymbolCandidate>,
     /// The requested page and the size of its complete result set.
     pub pagination: Pagination,
-    /// The standard library a symbol address belongs to, when Rift does not read that library
-    /// in the project.
+    /// The package or standard library a symbol belongs to when Rift cannot read its declaration.
     pub library: Option<SymbolLibrary>,
     /// The file or folder a symbol address points into, when Rift has no permission to open it, or
     /// the `Cargo.toml` with a syntax error that can hide the name of its crate.
@@ -2077,12 +2076,11 @@ pub struct Pagination {
     /// Total results within the server's result bound.
     pub total: u64,
 }
-/// The standard library a symbol address belongs to, when Rift does not read that library
-/// in the project.
+/// The package or standard library a symbol belongs to when Rift cannot read its declaration.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct SymbolLibrary {
-    /// The standard library entry of the dependency context, such as `rust`.
+    /// The package or standard library name, such as `anyhow` or `rust`.
     pub name: String,
     /// The version the dependency context names, such as `1.98.0`, or its version
     /// requirement, such as `~1.98`. Absent when no file states it.

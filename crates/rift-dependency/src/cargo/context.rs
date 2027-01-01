@@ -51,7 +51,7 @@ pub(super) fn cargo_context(
         answer.inputs.push(manifest.clone());
         match read_manifest(request.root, manifest, inputs) {
             Ok(Some(document)) => {
-                if let Some(ManifestPackage::Named { name }) = &document.package {
+                if let Some(name) = document.package_name() {
                     answer.declare_package_namespace(CARGO_MANAGER, name);
                 }
                 parsed.push((
@@ -361,6 +361,13 @@ struct ManifestWorkspace {
 }
 
 impl Manifest {
+    pub(crate) fn package_name(&self) -> Option<&str> {
+        match self.package.as_ref()? {
+            ManifestPackage::Named { name } => Some(name),
+            ManifestPackage::Unnamed(_) => None,
+        }
+    }
+
     /// Every package the dependency tables name, whatever selector each states, with
     /// the value naming it.
     ///
