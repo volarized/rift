@@ -24,6 +24,7 @@ pub(crate) use schema::{
     compact, compact_checkouts, initialize, prune_checkouts, release_unreferenced, retire,
 };
 pub(crate) use stage::{BusyWait, StagedGeneration};
+pub(crate) use write::CommitWindow;
 
 /// Drive the same write on a caller that owns its thread. These futures
 /// only suspend at explicit turn boundaries, never on an external event.
@@ -848,7 +849,7 @@ impl RepositoryView {
     /// Returns a database error if the commit cannot be read.
     pub fn commit(&self, oid: &str) -> Result<Option<GenerationHead>, RiftError> {
         self.read("read commit generation", |connection| {
-            self.committed(connection, oid)
+            Ok(self.committed(connection, oid)?.map(|(head, _)| head))
         })
     }
 
@@ -889,13 +890,17 @@ impl RepositoryView {
         .optional()
     }
 
-    fn committed(&self, db: &Connection, oid: &str) -> rusqlite::Result<Option<GenerationHead>> {
+    fn committed(
+        &self,
+        db: &Connection,
+        oid: &str,
+    ) -> rusqlite::Result<Option<(GenerationHead, Option<i64>)>> {
         db.query_row(
-            "SELECT g.id,g.revision,g.git_commit FROM repo_commits c
+            "SELECT g.id,g.revision,g.git_commit,g.parent FROM repo_commits c
             JOIN repo_generations g ON g.id=c.generation
             WHERE c.scope=?1 AND c.selection=?2 AND c.oid=?3",
             params![self.scope.as_ref(), self.selection, oid],
-            head,
+            |row| Ok((head(row)?, row.get(3)?)),
         )
         .optional()
     }

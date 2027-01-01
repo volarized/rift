@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rift_error::RiftError;
-use rusqlite::{OptionalExtension as _, Transaction, params};
+use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
 use super::write::Delta;
 use super::{GenerationChange, GenerationHead, LOCK_WAIT_MAX, POLL, PublishResult, RepositoryView};
@@ -141,7 +141,7 @@ fn conversion(error: std::io::Error) -> rusqlite::Error {
 /// The file lock that marks a staged generation as still being written. The operating
 /// system releases it with the process, so a stopped writer leaves no claim behind.
 #[derive(Debug)]
-struct StageClaim {
+pub(super) struct StageClaim {
     path: PathBuf,
     file: Option<File>,
 }
@@ -186,22 +186,67 @@ impl Drop for StageClaim {
     }
 }
 
-/// Deletes the staged generations whose writer stopped, and answers whether there was one.
-/// Their lexical rows are unreferenced from then on.
-pub(super) fn release_abandoned(tx: &Transaction<'_>, database: &Path) -> rusqlite::Result<bool> {
-    let staged = tx
-        .prepare("SELECT generation FROM repo_stages")?
-        .query_map([], |row| row.get::<_, i64>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut released = false;
-    for id in staged {
-        if !StageClaim::held(database, id).map_err(conversion)? {
-            tx.execute("DELETE FROM repo_generations WHERE id=?1", [id])?;
-            let _ = std::fs::remove_file(claim_path(database, id));
-            released = true;
+/// Stages whose writer stopped, oldest first.
+pub(super) fn abandoned(db: &Connection, database: &Path) -> rusqlite::Result<Vec<i64>> {
+    // One claim protects a run of new commits. The seed writes parents first
+    // and no other writer can choose a staged parent. Remove children first.
+    let mut active = std::collections::HashMap::new();
+    let mut abandoned = Vec::new();
+    let mut query = db.prepare(
+        "SELECT s.generation,g.parent FROM repo_stages s
+         CROSS JOIN repo_generations g ON g.id=s.generation ORDER BY s.generation",
+    )?;
+    let mut staged = query.query([])?;
+    while let Some(row) = staged.next()? {
+        let id = row.get::<_, i64>(0)?;
+        let parent = row.get::<_, Option<i64>>(1)?;
+        let held = if let Some(&held) = parent.and_then(|id| active.get(&id)) {
+            held
+        } else {
+            let held = StageClaim::held(database, id).map_err(conversion)?;
+            if !held {
+                let _ = std::fs::remove_file(claim_path(database, id));
+            }
+            held
+        };
+        active.insert(id, held);
+        if !held {
+            abandoned.push(id);
         }
     }
-    Ok(released)
+    Ok(abandoned)
+}
+
+/// Count paths as well as generations. A single root may hold a whole tree.
+fn release_batch(tx: &Transaction<'_>, pending: &mut Vec<i64>) -> rusqlite::Result<()> {
+    let mut left = 256_i64;
+    let mut removed = Vec::new();
+    let mut hide = tx.prepare("UPDATE repo_stages SET edited=NULL WHERE generation=?1")?;
+    let mut paths = tx.prepare(
+        "DELETE FROM repo_paths WHERE generation=?1 AND path IN (
+            SELECT path FROM repo_paths WHERE generation=?1 LIMIT ?2
+         ) RETURNING source,lexical,semantic",
+    )?;
+    let mut delete = tx.prepare("DELETE FROM repo_generations WHERE id=?1")?;
+    while left > 0
+        && let Some(&id) = pending.last()
+    {
+        // A writer may have published after the read snapshot but before
+        // we checked its lock. Only a stage still present can be removed.
+        if hide.execute([id])? != 0 {
+            for file in paths.query_map(params![id, left], super::schema::RemovedFile::read)? {
+                removed.push(file?);
+                left -= 1;
+            }
+            if left == 0 {
+                break;
+            }
+            delete.execute([id])?;
+        }
+        pending.pop();
+        left -= 1;
+    }
+    super::schema::release_files(tx, removed)
 }
 
 /// One checkout generation being written. Dropped before [`Self::publish`], it stays
@@ -218,6 +263,40 @@ pub(crate) struct StagedGeneration {
 }
 
 impl RepositoryView {
+    pub(super) fn mark_stage(&self, tx: &Transaction<'_>, id: i64) -> rusqlite::Result<()> {
+        tx.execute(
+            "INSERT INTO repo_stages(generation,registration) VALUES(?1,?2)",
+            params![id, self.registration],
+        )?;
+        Ok(())
+    }
+
+    /// Take the lock before the row commits, so no other process meets it unclaimed.
+    pub(super) fn claim_stage(&self, id: i64) -> rusqlite::Result<StageClaim> {
+        StageClaim::take(&self.store.path, id).map_err(conversion)
+    }
+
+    /// Discover abandoned writers outside the write turn. Release children
+    /// before parents and give a queued save a turn between transactions.
+    pub(crate) async fn reap_abandoned(
+        &self,
+        cancelled: impl Fn() -> bool,
+        between: &mut impl super::PendingSave,
+    ) -> Result<(), RiftError> {
+        let mut pending = self.read("find abandoned stages", |db| {
+            abandoned(db, &self.store.path)
+        })?;
+        while !pending.is_empty() {
+            self.transaction(
+                "release abandoned stages",
+                &BusyWait::new(&cancelled),
+                |tx| release_batch(tx, &mut pending),
+            )?;
+            super::next_turn(between).await?;
+        }
+        Ok(())
+    }
+
     /// Starts a generation over `base` that later transactions fill, `files` files in all,
     /// if `expected` is current. `None` when another publication advanced this checkout or
     /// compaction removed the base.
@@ -237,17 +316,12 @@ impl RepositoryView {
             {
                 return Ok(None);
             }
-            let abandoned = release_abandoned(tx, &self.store.path)?;
             let id = self.insert_generation(tx, base, revision, commit)?;
-            tx.execute(
-                "INSERT INTO repo_stages(generation,registration) VALUES(?1,?2)",
-                params![id, self.registration],
-            )?;
-            // Locked before the row commits, so no other process meets the row unclaimed.
-            let claim = StageClaim::take(&self.store.path, id).map_err(conversion)?;
-            Ok(Some((id, claim, abandoned)))
+            self.mark_stage(tx, id)?;
+            let claim = self.claim_stage(id)?;
+            Ok(Some((id, claim)))
         })?;
-        let Some((id, claim, abandoned)) = started else {
+        let Some((id, claim)) = started else {
             return Ok(None);
         };
         let stage = StagedGeneration {
@@ -259,9 +333,6 @@ impl RepositoryView {
             commit: commit.map(str::to_owned),
             _claim: claim,
         };
-        if abandoned {
-            self.release_projections(wait)?;
-        }
         if let Some((counted, step)) = self.files() {
             counted.grow(step, files);
         }

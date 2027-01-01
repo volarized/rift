@@ -71,6 +71,7 @@ impl RepositoryView {
                  JOIN repo_generations g ON g.id=p.generation
                  JOIN repo_semantic b ON b.id=p.semantic
                  WHERE p.path=?1 AND p.source=?2 AND p.semantic IS NOT NULL AND g.scope=?3 AND b.context=?4 AND length(b.replay_zstd)<=?5
+                 AND NOT EXISTS(SELECT 1 FROM repo_stages WHERE generation=p.generation)
                  ORDER BY p.generation DESC LIMIT 1",
             )?;
             lookup
@@ -197,6 +198,7 @@ impl RepositoryView {
                     .map_err(|_| rusqlite::Error::InvalidQuery)
             };
             let tx = db.transaction()?;
+            self.require_scope(&tx, generation)?;
             let view = checkout(&tx, generation)?;
             let ranked = ranked(view);
             let size = tx.query_row(
@@ -226,7 +228,7 @@ fn replay(frame: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The nearest file at `path` among `generation` and its ancestors.
-fn stored_file(
+pub(super) fn stored_file(
     db: &rusqlite::Connection,
     generation: i64,
     path: &ProjectPath,

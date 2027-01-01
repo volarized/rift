@@ -6663,6 +6663,7 @@ impl WorkspaceIndex {
                     })
                     .map(|result| matches!(result, PublishResult::Published(_)).then_some(latest));
             }
+            let opening = staged.is_none();
             let stage = if let Some(stage) = &mut staged {
                 stage
             } else {
@@ -6685,6 +6686,8 @@ impl WorkspaceIndex {
                 self.seed_in_turns(visibility, limit, seed_view, cancelled, &mut save)
                     .await?;
                 next_turn(&mut save).await?;
+            } else if opening {
+                view.reap_abandoned(cancelled, &mut save).await?;
             }
             let next = groups.peek().filter(|_| !gather);
             if !save.write_batches(self, batches, next, &mut ready).await? {

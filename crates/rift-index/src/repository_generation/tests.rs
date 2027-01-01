@@ -2863,6 +2863,177 @@ fn a_staged_publication_answers_as_one_transaction_does() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn only_the_writer_and_the_exact_edit_can_read_an_unfinished_checkout() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let writer = view(tmp.path(), "p")?;
+    let reader = view(tmp.path(), "p")?;
+    let (a, b) = (ProjectPath::new("a")?, ProjectPath::new("b")?);
+    let wait = super::BusyWait::new(&|| false);
+    let stage = writer
+        .stage((None, None), ("edit", None), 2, &wait)?
+        .ok_or("stage")?;
+    let saved = crate::test_capture("saved");
+    assert!(stage.write(&[put_key(&a, "saved", saved.clone())], &wait)?);
+    assert!(stage.expose_edit(&wait)?);
+
+    // Hand the id to an ordinary reader between the two file transactions.
+    let id = reader.read("find the stage", |db| {
+        db.query_row("SELECT generation FROM repo_stages", [], |row| {
+            row.get::<_, i64>(0)
+        })
+    })?;
+    let edit = reader.pin_edit("edit")?.ok_or("exposed edit")?;
+    assert_eq!(edit.generation(), id);
+    assert!(reader.file(id, &a).is_err());
+    assert!(reader.inventory(id, 2).is_err());
+    assert!(edit.second()?.is_none());
+    assert!(reader.generation_size(id).is_err());
+    assert!(reader.served_keys(id).is_err());
+    assert!(reader.history_gaps(id, &["a".to_owned()]).is_err());
+    assert!(reader.semantic_candidate(&a, &saved, context())?.is_none());
+    assert_eq!(
+        reader.publish(None, Some(id), "child", None, &[])?,
+        PublishResult::Conflict
+    );
+    assert!(
+        reader
+            .stage((None, Some(id)), ("child", None), 1, &wait)?
+            .is_none()
+    );
+    assert!(reader.publish_commit("child", Some(id), &[]).is_err());
+
+    assert!(stage.write(&[put(&b, "rest")], &wait)?);
+    let head = published(stage.publish(&wait, crate::repository_lexical::mark_ready)?);
+    assert_eq!(head.id, id);
+    assert_eq!(reader.inventory(id, 2)?.len(), 2);
+    assert_eq!(reader.file(id, &a)?.ok_or("saved file")?.source, "saved");
+    assert!(reader.semantic_candidate(&a, &saved, context())?.is_some());
+    reader.publish_commit("child", Some(id), &[])?;
+    Ok(())
+}
+
+#[test]
+fn a_second_snapshot_of_an_edit_cannot_open_its_replacement() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    std::fs::write(tmp.path().join("edited.rs"), "pub fn first() {}")?;
+    commit_all(tmp.path(), "first");
+    let index = crate::WorkspaceIndex::build(
+        tmp.path(),
+        crate::WorkspaceIndexLimits::default(),
+        &SourceVisibility::default(),
+        &TextFileInclusion::default(),
+    )?;
+    let view = view(tmp.path(), "p")?;
+    let path = ProjectPath::new("edited.rs")?;
+    let wait = super::BusyWait::new(&|| false);
+    let mut stage = view
+        .stage((None, None), ("start", None), 1, &wait)?
+        .ok_or("stage")?;
+    let first = index.revision();
+    assert!(stage.replace(&[put(&path, "first")], first, &wait)?);
+    assert!(stage.expose_edit(&wait)?);
+    let pin = view.pin_edit(&first.to_string())?.ok_or("first edit")?;
+
+    let next = first.successor();
+    assert!(stage.replace(&[put(&path, "second")], &next, &wait)?);
+    assert!(stage.expose_edit(&wait)?);
+    let head = published(stage.publish(&wait, crate::repository_lexical::mark_ready)?);
+    assert_eq!(pin.generation(), head.id);
+    assert_eq!(
+        view.file(head.id, &path)?.ok_or("published")?.source,
+        "second"
+    );
+    assert!(pin.second()?.is_none());
+    let published = view.pin_revision(&next.to_string())?.ok_or("second edit")?;
+    assert_eq!(
+        published.second()?.ok_or("second snapshot")?.generation(),
+        head.id
+    );
+    Ok(())
+}
+
+#[test]
+fn a_save_runs_between_batches_of_an_abandoned_import() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    std::fs::write(tmp.path().join("saved.rs"), "pub fn saved() {}")?;
+    commit_all(tmp.path(), "current");
+    let visibility = SourceVisibility::default();
+    let index = crate::WorkspaceIndex::build(
+        tmp.path(),
+        crate::WorkspaceIndexLimits::default(),
+        &visibility,
+        &TextFileInclusion::default(),
+    )?;
+    let view = view(tmp.path(), "p")?;
+    let wait = super::BusyWait::new(&|| false);
+    let total = 300_i64;
+    let paths = (0..total)
+        .map(|n| ProjectPath::new(format!("file{n}.rs")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let key = crate::test_capture("shared");
+    let files = paths
+        .iter()
+        .map(|path| GenerationChange {
+            path,
+            file: Some(GenerationFile::source("shared", key.clone(), false)),
+        })
+        .collect::<Vec<_>>();
+    let mut import = super::CommitWindow::new(&view);
+    let root = import.prepare("root", None, &files, &wait)?;
+    let child = import.prepare("child", Some(root.id), &[], &wait)?;
+    drop(import);
+
+    let mut checkout = view
+        .stage((None, None), ("start", None), 1, &wait)?
+        .ok_or("stage")?;
+    let db = Connection::open(&view.store.path)?;
+    assert_eq!(
+        rows(&db, "repo_stages")?,
+        3,
+        "opening a checkout must not reap the import"
+    );
+    let saved = ProjectPath::new("saved.rs")?;
+    let mut visible = false;
+    super::complete(
+        index.seed_in_turns(&visibility, 1, &view, || false, &mut || {
+            let (remaining, child_held) = view.read("check cleanup progress", |db| {
+                db.query_row(
+                    "SELECT count(*),EXISTS(SELECT 1 FROM repo_stages WHERE generation=?2)
+                     FROM repo_paths WHERE generation=?1",
+                    [root.id, child.id],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
+                )
+            })?;
+            // Queue the save only after cleanup has started, while the root still has files.
+            if !visible && remaining > 0 && remaining < total {
+                assert!(!child_held);
+                assert!(checkout.replace(
+                    &[put_key(&saved, "shared", key.clone())],
+                    index.revision(),
+                    &wait
+                )?);
+                assert!(checkout.expose_edit(&wait)?);
+                assert!(view.pin_edit(&index.tree_revision())?.is_some());
+                visible = true;
+                return Ok(true);
+            }
+            Ok(false)
+        }),
+    )?;
+    assert!(visible);
+    assert_eq!(rows(&db, "repo_stages")?, 1);
+    let head = published(checkout.publish(&wait, crate::repository_lexical::mark_ready)?);
+    assert_eq!(
+        view.file(head.id, &saved)?.ok_or("saved file")?.source,
+        "shared"
+    );
+    Ok(())
+}
+
 /// Compaction between two transactions of a staged generation keeps its rows and its base;
 /// a generation its writer left is deleted.
 #[test]
@@ -3061,7 +3232,7 @@ fn a_full_rewrite_leaves_out_the_paths_a_later_commit_wrote() -> TestResult {
 /// Two staged generations fill at once, over the rows a third writer left behind. The next
 /// stage deletes the abandoned rows, full-text rows included, and both others publish.
 #[test]
-fn a_stage_deletes_abandoned_rows_and_leaves_a_running_stage() -> TestResult {
+fn cleanup_deletes_abandoned_rows_and_leaves_a_running_stage() -> TestResult {
     let tmp = tempfile::tempdir()?;
     init(tmp.path());
     let (left, running, next) = (
@@ -3072,9 +3243,12 @@ fn a_stage_deletes_abandoned_rows_and_leaves_a_running_stage() -> TestResult {
     let (a, b) = (ProjectPath::new("a")?, ProjectPath::new("b")?);
     let (first, second) = (lexical_payload(&a, 2)?, lexical_payload(&b, 3)?);
     let wait = super::BusyWait::new(&|| false);
-    let start = |view: &RepositoryView| {
-        view.stage((None, None), ("tree", None), 2, &wait)
-            .map(|stage| stage.expect("the checkout has no head yet"))
+    let start = |view: &RepositoryView| -> Result<_, rift_error::RiftError> {
+        let stage = view
+            .stage((None, None), ("tree", None), 2, &wait)?
+            .expect("the checkout has no head yet");
+        super::complete(view.reap_abandoned(|| false, &mut || Ok(false)))?;
+        Ok(stage)
     };
     let abandoned = start(&left)?;
     assert!(abandoned.write(&[change(&a, "a0", &first)], &wait)?);

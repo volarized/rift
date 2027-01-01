@@ -1,6 +1,6 @@
 //! Imports the retained default branch revisions from immutable Git objects.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -11,8 +11,8 @@ use rift_protocol::source::{SOURCE_FILES_FIELD, SOURCE_WORKSPACE_SIZE_FIELD};
 
 use super::{RevisionPaths, directory_depth};
 use crate::repository_generation::{
-    BusyWait, GenerationChange, GenerationFile, GenerationHead, LOCK_WAIT_MAX, PendingSave,
-    RepositoryView, StoredFile, compute, next_turn,
+    BusyWait, CommitWindow, GenerationChange, GenerationFile, GenerationHead, LOCK_WAIT_MAX,
+    PendingSave, RepositoryView, StoredFile, compute, next_turn,
 };
 use crate::workspace::{CommittedFile, WorkspaceIndex};
 
@@ -38,7 +38,8 @@ impl WorkspaceIndex {
     /// Returns the newest generation selected while holding the seed lock.
     ///
     /// # Errors
-    /// Returns a Git, index, limit or cancellation error. A failed commit stays unpublished.
+    /// Returns a Git, index, limit or cancellation error. A failed import leaves
+    /// the previous window in place.
     pub fn seed_repository_generations(
         &self,
         visibility: &SourceVisibility,
@@ -86,6 +87,7 @@ impl WorkspaceIndex {
         let view = &view.selecting(visibility);
         let _seed = view.claim_seed(cancelled, between).await?;
         next_turn(between).await?;
+        view.reap_abandoned(cancelled, between).await?;
         let capacity = view.capacity.as_ref();
         let Some((window, paths)) = compute(capacity, || {
             let repository = Repository::open(self.root())?;
@@ -106,7 +108,8 @@ impl WorkspaceIndex {
         // The files and source bytes the generation of `prior` holds, once this pass counted
         // them.
         let mut counted = None;
-        let mut retained = BTreeSet::new();
+        let mut retained = BTreeMap::new();
+        let mut commits = CommitWindow::new(view);
         let newest = newest_position(view, &window)?;
         for (index, entry) in window.iter().enumerate().rev() {
             if counted.is_some() {
@@ -115,13 +118,14 @@ impl WorkspaceIndex {
             check_cancelled(cancelled)?;
             let revision = entry.revision();
             let oid = revision.commit_id();
-            retained.insert(oid.clone());
-            if let Some(existing) = view.commit(&oid)? {
+            let position = newest.saturating_sub(i64::try_from(index).unwrap_or(i64::MAX));
+            let parent = prior.as_ref().map(|(_, head)| head.id);
+            if let Some(existing) = commits.reuse(&oid, parent)? {
+                retained.insert(oid, (existing.id, position));
                 prior = Some((revision.clone(), existing));
                 counted = None;
                 continue;
             }
-            let parent = prior.as_ref().map(|(_, head)| head.id);
             let mut admitted = match (counted.take(), parent) {
                 (Some(size), _) => size,
                 (None, Some(parent)) => view.generation_size(parent)?,
@@ -129,7 +133,7 @@ impl WorkspaceIndex {
             };
             let changes = compute(capacity, || {
                 self.commit_changes(
-                    view,
+                    &commits,
                     prior.as_ref(),
                     revision,
                     &paths,
@@ -148,21 +152,21 @@ impl WorkspaceIndex {
                 })
                 .collect::<Vec<_>>();
             check_cancelled(cancelled)?;
-            let position = newest.saturating_sub(i64::try_from(index).unwrap_or(i64::MAX));
             let wait = BusyWait::new(cancelled);
-            let next = view.publish_commit_at_with_wait(&oid, parent, position, &delta, &wait)?;
+            let next = commits.prepare(&oid, parent, &delta, &wait)?;
+            retained.insert(oid, (next.id, position));
             prior = Some((revision.clone(), next));
             counted = Some(admitted);
         }
         next_turn(between).await?;
         check_cancelled(cancelled)?;
-        view.retain_commits_with_wait(&retained, &BusyWait::new(cancelled))?;
+        commits.publish(retained, &BusyWait::new(cancelled))?;
         Ok(prior.map(|(_, generation)| generation))
     }
 
     fn commit_changes(
         &self,
-        view: &RepositoryView,
+        commits: &CommitWindow<'_>,
         prior: Option<&(ResolvedRevision, GenerationHead)>,
         revision: &ResolvedRevision,
         paths: &RevisionPaths,
@@ -185,7 +189,7 @@ impl WorkspaceIndex {
             else {
                 continue;
             };
-            if let Some(file) = view.file(parent, &path)? {
+            if let Some(file) = commits.file(parent, &path)? {
                 admitted.0 = admitted.0.saturating_sub(1);
                 admitted.1 = admitted.1.saturating_sub(file.source.len());
                 replaced.insert(path, file);
@@ -553,6 +557,7 @@ mod tests {
     use crate::{WorkspaceContentCache, WorkspaceIndexLimits};
     use rift_history::fixture::{commit_all, git, init};
     use rift_protocol::identity::SymbolNamespace;
+    use std::collections::BTreeSet;
 
     /// Moves the modification time of each of `files` below `root` a minute back, so the
     /// Git index the next commit writes is never racy and each clean file names its blob.
@@ -946,6 +951,160 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_amend_keeps_the_old_window_until_the_whole_replacement_is_ready()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        init(root);
+        std::fs::write(root.join("base.rs"), "fn base() {}")?;
+        commit_all(root, "base");
+        let repo = Repository::open(root)?;
+        let base = repo.resolve("HEAD")?.commit_id();
+        std::fs::write(root.join("old.rs"), "fn old() {}")?;
+        commit_all(root, "old");
+        let old = repo.resolve("HEAD")?.commit_id();
+        let visibility = SourceVisibility::default();
+        let index = WorkspaceIndex::build(
+            root,
+            WorkspaceIndexLimits::default(),
+            &visibility,
+            &rift_core::TextFileInclusion::default(),
+        )?;
+        let view = WorkspaceContentCache::default()
+            .for_workspace(root)?
+            .repository_view(&SymbolNamespace::Local, "policy")?
+            .ok_or("repository")?;
+        let seed = || index.seed_repository_generations(&visibility, 3, &view, &|| false);
+        seed()?;
+        std::fs::remove_file(root.join("old.rs"))?;
+        std::fs::write(root.join("new.rs"), "fn new() {}")?;
+        git(root, &["add", "--all"]);
+        git(root, &["commit", "--amend", "-m", "replacement"]);
+        let amended = repo.resolve("HEAD")?.commit_id();
+        std::fs::write(root.join("new.rs"), "fn changed() {}")?;
+        commit_all(root, "later");
+        let later = repo.resolve("HEAD")?.commit_id();
+
+        let db = rusqlite::Connection::open(
+            WorkspaceContentCache::repository_database_path(root)?.ok_or("database")?,
+        )?;
+        let mut turn = 0usize;
+        let interrupted = crate::repository_generation::complete(index.seed_in_turns(
+            &visibility,
+            3,
+            &view,
+            || false,
+            &mut || {
+                turn += 1;
+                // Hand the database to a reader between commits and to
+                // compaction just before the retained window changes.
+                if turn > 1 {
+                    assert_eq!(view.commit_position(&old)?, Some(1));
+                    assert_eq!(view.commit_position(&amended)?, None);
+                    assert_eq!(view.commit_position(&later)?, None);
+                }
+                if turn == 3 {
+                    assert!(WorkspaceContentCache::compact_repository(root)?);
+                    let pending = view.read("count prepared commits", |db| {
+                        db.query_row("SELECT count(*) FROM repo_stages", [], |row| {
+                            row.get::<_, i64>(0)
+                        })
+                    })?;
+                    assert_eq!(pending, 2);
+                    db.execute_batch(
+                        "CREATE TRIGGER interrupt AFTER INSERT ON repo_commits
+                         WHEN (SELECT count(*) FROM repo_commits)=3
+                         BEGIN SELECT RAISE(ABORT,'interrupted'); END",
+                    )
+                    .expect("interrupt the final write");
+                }
+                Ok(false)
+            },
+        ));
+        assert_eq!(
+            interrupted.expect_err("interrupted").slug(),
+            errors::index::database_failed::SLUG
+        );
+        db.execute_batch("DROP TRIGGER interrupt")?;
+        assert_eq!(view.commit_position(&base)?, Some(0));
+        assert_eq!(view.commit_position(&old)?, Some(1));
+        assert!(view.commit(&amended)?.is_none());
+        assert!(WorkspaceContentCache::compact_repository(root)?);
+        seed()?;
+        assert!(view.commit(&old)?.is_none());
+        assert_eq!(view.commit_position(&amended)?, Some(1));
+        assert_eq!(view.commit_position(&later)?, Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn widening_from_b_c_to_a_b_c_restores_the_deletion_in_b()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use rift_ranking::{ParsedQuery, QueryPhase};
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        init(root);
+        std::fs::write(root.join("x.rs"), "pub fn x() {}")?;
+        std::fs::write(root.join("y.rs"), "pub fn y() {}")?;
+        commit_all(root, "A");
+        let repo = Repository::open(root)?;
+        let a = repo.resolve("HEAD")?.commit_id();
+        std::fs::remove_file(root.join("x.rs"))?;
+        commit_all(root, "B");
+        let b = repo.resolve("HEAD")?.commit_id();
+        std::fs::write(root.join("y.rs"), "pub fn changed_y() {}")?;
+        commit_all(root, "C");
+        let c = repo.resolve("HEAD")?.commit_id();
+        let visibility = SourceVisibility::default();
+        let index = WorkspaceIndex::build(
+            root,
+            WorkspaceIndexLimits::default(),
+            &visibility,
+            &rift_core::TextFileInclusion::default(),
+        )?;
+        let view = WorkspaceContentCache::default()
+            .for_workspace(root)?
+            .repository_view(&SymbolNamespace::Local, "policy")?
+            .ok_or("repository")?;
+        let first = index.seed_repository_generations(&visibility, 2, &view, &|| false)?;
+        let border = view.commit(&b)?.ok_or("B")?;
+        assert!(view.commit(&a)?.is_none());
+        assert_eq!(view.commit(&c)?, first);
+
+        index.seed_repository_generations(&visibility, 3, &view, &|| false)?;
+        let bounds = crate::repository_generation::RepositoryLexicalBounds {
+            unit_bytes_max: 65_536,
+        };
+        assert!(index.publish_repository_generation(
+            "policy",
+            bounds,
+            false,
+            None,
+            (&visibility, 3),
+            &|| false
+        )?);
+        index.fill_commit_history(&visibility, &view, (bounds.unit_bytes_max, None), &|| false)?;
+        for compact in [false, true] {
+            if compact {
+                assert!(WorkspaceContentCache::compact_repository(root)?);
+            }
+            let read = view
+                .pin_revision(&index.tree_revision())?
+                .ok_or("checkout")?;
+            let hits = read.search_history(&ParsedQuery::parse("x")?, QueryPhase::Precise, None)?;
+            let hit = hits
+                .iter()
+                .find(|row| row.declaration().name() == "x")
+                .ok_or("x")?;
+            assert_eq!(hit.commit(), a);
+        }
+        assert_ne!(view.commit(&b)?.ok_or("rebuilt B")?.id, border.id);
+        assert_eq!(view.commit(&c)?, first);
+        Ok(())
+    }
+
+    #[test]
     fn a_wider_window_keeps_history_naming_the_newest_holding_commit()
     -> Result<(), Box<dyn std::error::Error>> {
         use rift_ranking::{ParsedQuery, QueryPhase};
@@ -981,8 +1140,8 @@ mod tests {
         let view = cache
             .repository_view(&SymbolNamespace::Local, "policy")?
             .expect("versioned root");
-        // The wider window adds the oldest commit after the two newer ones: its generation
-        // id is the largest, its position the smallest.
+        // The wider window adds the oldest commit after the newest one was
+        // written. Their generation ids run in the opposite order to their positions.
         index.seed_repository_generations(&visibility, 2, &view, &|| false)?;
         index.seed_repository_generations(&visibility, 3, &view, &|| false)?;
         let bounds = crate::repository_generation::RepositoryLexicalBounds {
@@ -997,6 +1156,8 @@ mod tests {
             &|| false
         )?);
         index.fill_commit_history(&visibility, &view, (65_536, None), &|| false)?;
+        // A fold into the last commit would erase its deletion of old.rs.
+        assert!(WorkspaceContentCache::compact_repository(root)?);
         let read = view
             .pin_revision(&index.tree_revision())?
             .expect("served generation");

@@ -20351,12 +20351,17 @@ pub(crate) mod tests {
         let path = rift_index::WorkspaceContentCache::repository_database_path(root)?
             .ok_or("repository")?;
         let db = rusqlite::Connection::open(path)?;
-        let (commits, staged): (i64, i64) = db.query_row(
-            "SELECT (SELECT count(*) FROM repo_commits), count(*)
-             FROM repo_paths JOIN repo_stages USING(generation)",
+        // A commit has its Git id as its revision. Its files are durable
+        // between turns, but the retained set changes only after both commits.
+        let (published, commits, staged): (i64, i64, i64) = db.query_row(
+            "SELECT (SELECT count(*) FROM repo_commits),
+                    (SELECT count(*) FROM repo_generations WHERE revision=git_commit), count(*)
+             FROM repo_paths p JOIN repo_stages s USING(generation)
+             JOIN repo_generations g ON g.id=p.generation WHERE g.revision IS NOT g.git_commit",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
+        assert_eq!(published, 0);
         assert_eq!(commits, i64::try_from(expected.unwrap_or_default())?);
         assert_eq!(
             staged,
