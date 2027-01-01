@@ -2760,10 +2760,10 @@ fn a_required_build_holds_the_module_no_import_build_takes() {
 }
 
 #[test]
-fn an_observation_with_declarations_holds_its_module_before_an_import_build() {
+fn a_checked_join_does_not_displace_an_import_build() {
     let metadata = r#"{"name":"react","version":"19.3.0","exports":{".":{"require":{"types":"./index.d.ts","default":"./a.cjs"},"import":"./b.mjs"}}}"#;
     let files = [
-        ("a.cjs", "exports.load = function () {};"),
+        ("a.cjs", "function load() {} module.exports = { load };"),
         ("b.mjs", "export function load() {}"),
         ("index.d.ts", "export declare function load(): void;"),
     ];
@@ -2777,7 +2777,16 @@ fn an_observation_with_declarations_holds_its_module_before_an_import_build() {
         vec![import, joined, bare],
     ] {
         let prepared = observed_declarations(metadata, &files, &observed);
-        assert_eq!(module_holders(&prepared), ["a.cjs"], "{observed:?}");
+        let winner = if observed.contains(&import) {
+            "b.mjs"
+        } else {
+            "a.cjs"
+        };
+        assert_eq!(module_holders(&prepared), [winner], "{observed:?}");
+        assert_eq!(
+            prepared.mappings["index.d.ts"]["load"].identity,
+            prepared.anchors["a.cjs"]["load"]
+        );
     }
 }
 
@@ -2937,5 +2946,54 @@ fn local_object_arguments_and_returned_keys_keep_their_enclosing_address() {
             anchors.values().any(|id| id.as_str().ends_with(suffix)),
             "{suffix}: {anchors:?}"
         );
+    }
+}
+
+#[test]
+fn observed_join_and_require_choose_one_implementation_in_both_orders() {
+    let files = [
+        ("main.js", "exports.load = function () {};"),
+        ("esm.js", "export function load() {}"),
+        ("index.d.ts", "export declare function load(): void;"),
+    ];
+    let import: (&str, &[&str], bool) = ("esm.js", &["import"], true);
+    for metadata in [
+        r#"{"name":"react","version":"19.3.0","types":"./index.d.ts","main":"./main.js","module":"./esm.js"}"#,
+        r#"{"name":"react","version":"19.3.0","exports":{".":{"types":"./index.d.ts","require":"./main.js","import":"./esm.js"}}}"#,
+    ] {
+        for require in [
+            ("main.js", &["node", "require"][..], false),
+            ("main.js", &["require"][..], true),
+        ] {
+            for observed in [[import, require], [require, import]] {
+                let prepared = observed_declarations(metadata, &files, &observed);
+                assert_eq!(module_holders(&prepared), ["esm.js"], "{observed:?}");
+                assert_eq!(
+                    prepared.mappings["index.d.ts"]["load"].identity,
+                    prepared.anchors["esm.js"]["load"]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn conditional_substitution_precedes_the_runtime_file_probe() {
+    let manifest = r#"{"name":"prettier","version":"3.8.5","exports":{"./feature":{"import":"./feature.mjs"},"./lib/*":{"import":"./lib/*.js"},"./off":null}}"#;
+    let found = prepared(
+        ShippedLanguage::TypeScript,
+        &[("package.json", manifest)],
+        &[
+            ("feature.d.mts", "export interface Feature {}"),
+            ("lib/item.d.ts", "export interface Item {}"),
+            ("off.d.ts", "export interface Off {}"),
+        ],
+    );
+    for (path, module) in [
+        ("feature.d.mts", "prettier/feature"),
+        ("lib/item.d.ts", "prettier/lib/item"),
+        ("off.d.ts", "prettier/off.d.ts"),
+    ] {
+        assert_eq!(found.anchors[path]["."].path().specifier(), module);
     }
 }

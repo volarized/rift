@@ -150,7 +150,7 @@ fn prepare_with(
         { PackageFiles::captured(input) }
     );
     files.observe_placement(input);
-    let mut imported = BTreeSet::new();
+    let mut observed = BTreeMap::new();
     // Each file an entry names, with a module or without one the entries settle.
     let mut entry_files = BTreeSet::new();
     if let Some(metadata) = &metadata {
@@ -164,10 +164,10 @@ fn prepare_with(
             (language, modules)
         });
         // The file an admitted observation names holds its module before any file the
-        // manifest alone names. Two admitted observations of one module still share its
-        // identity (#995).
-        imported = observations::import_builds(input, &files, metadata, selected, &entries[1].1);
-        let observed = observations::observed_files(input, &files, metadata, selected, &imported);
+        // manifest alone names. Select the holder before either placement pass.
+        let imported =
+            observations::import_builds(input, &files, metadata, selected, &entries[1].1);
+        observed = observations::observed_files(input, &files, metadata, selected, &imported);
         let entries = entries.map(|(language, modules)| {
             let kept = modules
                 .into_iter()
@@ -219,7 +219,7 @@ fn prepare_with(
         &files,
         metadata.as_ref(),
         selected,
-        &imported,
+        &observed,
         &mut prepared,
     );
     if let Some(metadata) = &metadata {
@@ -231,6 +231,9 @@ fn prepare_with(
             selected,
             &mut prepared,
         );
+    }
+    if let Some(metadata) = &metadata {
+        observations::join_path_builds(input, &files, metadata, selected, &observed, &mut prepared);
     }
     prepare_local_files(input, &files, selected, &mut prepared, local_file);
     prepare_relative_augmentations(input, &files, selected, &mut prepared);
@@ -1188,10 +1191,17 @@ fn entry_modules(
     language: ShippedLanguage,
     has_files: bool,
 ) -> (BTreeMap<ProjectPath, Option<String>>, bool) {
-    let mut declaration_root = (language == ShippedLanguage::TypeScript)
-        .then(|| metadata.exports.as_ref()?.direct_root()?.strip_prefix("./"))
+    let declaration_root = (language == ShippedLanguage::TypeScript)
+        .then(|| {
+            metadata
+                .exports
+                .as_ref()?
+                .target(language)?
+                .strip_prefix("./")
+        })
         .flatten()
-        .and_then(|runtime| files.runtime_declaration(runtime));
+        .filter(|path| export_subpath_is_valid(path))
+        .and_then(|path| files.export_type_root(path));
     let Some(export_map @ Exports::Subpaths(exports)) = &metadata.exports else {
         let entry =
             declaration_root.map_or_else(|| entry::resolve(files, metadata, language), Entry::File);
@@ -1201,30 +1211,13 @@ fn entry_modules(
             Entry::Absent => (BTreeMap::new(), false),
         };
     };
-    let mut pattern_entries = exports
-        .0
-        .iter()
-        .filter(|(key, _)| key.contains('*'))
-        .map(|(key, target)| {
-            (
-                key.as_str(),
-                pattern_candidates(files, export_map, &metadata.name, key, target, language),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
     let mut candidates = BTreeMap::<ProjectPath, Vec<EntryCandidate>>::new();
-    let mut declaration_subpaths = if language == ShippedLanguage::TypeScript {
-        runtime_subpath_declarations(files, export_map, &pattern_entries)
-    } else {
-        BTreeMap::new()
-    };
     let mut unresolved = false;
     for (key, target) in &exports.0 {
         if key.contains('*') {
-            match pattern_entries.remove(key.as_str()).flatten() {
+            match pattern_candidates(files, export_map, &metadata.name, key, target, language) {
                 Some(entries) => {
                     for (path, entry) in entries {
-                        let path = declaration_subpaths.remove(&entry.key).unwrap_or(path);
                         candidates.entry(path).or_default().push(entry);
                     }
                 }
@@ -1244,32 +1237,36 @@ fn entry_modules(
             unresolved = true;
             continue;
         };
-        let path = (key == ".")
-            .then(|| declaration_root.take())
-            .flatten()
-            .or_else(|| declaration_subpaths.remove(key.as_str()))
-            .or_else(|| {
-                target
-                    .target(language)
-                    .and_then(|path| path.strip_prefix("./"))
-                    .filter(|relative| export_subpath_is_valid(relative))
-                    .and_then(|relative| ProjectPath::new(relative).ok())
-            });
+        let path = target
+            .target(language)
+            .and_then(|path| path.strip_prefix("./"))
+            .filter(|relative| export_subpath_is_valid(relative))
+            .and_then(|relative| ProjectPath::new(relative).ok());
         let Some(path) = path else {
             unresolved |= !target.excludes_all(language);
             continue;
         };
-        candidates.entry(path).or_default().push(EntryCandidate {
-            key: key.clone(),
-            module: format!("{}{suffix}", metadata.name),
-            unconditional: target.is_unconditional(language),
-            pattern: false,
-        });
+        let selected = entry_file(files, language, &path);
+        let inferred = selected != path;
+        candidates
+            .entry(selected)
+            .or_default()
+            .push(EntryCandidate {
+                inferred,
+                key: key.clone(),
+                module: format!("{}{suffix}", metadata.name),
+                unconditional: target.is_unconditional(language),
+                pattern: false,
+            });
     }
     let modules = candidates
         .into_iter()
         .map(|(path, candidates)| {
-            let (module, unresolved_aliases) = file_module(candidates);
+            let (module, unresolved_aliases) = if shared_inferred(&candidates) {
+                (Some(format!("{}/{}", metadata.name, path.as_str())), false)
+            } else {
+                file_module(candidates)
+            };
             unresolved |= unresolved_aliases || module.is_none();
             (path, module)
         })
@@ -1299,9 +1296,17 @@ fn pattern_candidates(
         return None;
     }
     let mut candidates = BTreeMap::new();
+    let mut patterns = vec![pattern.to_owned()];
+    if language == ShippedLanguage::TypeScript {
+        patterns.extend(entry::type_substitutions(pattern).into_iter().flatten());
+        patterns.sort_by_key(|pattern| std::cmp::Reverse(pattern.len()));
+    }
     for path in files.paths() {
         let spelled = format!("./{path}");
-        let Some(matched) = target_pattern_match(pattern, &spelled) else {
+        let Some(matched) = patterns
+            .iter()
+            .find_map(|pattern| target_pattern_match(pattern, &spelled))
+        else {
             continue;
         };
         let subpath = format!("{prefix}{matched}{suffix}");
@@ -1318,12 +1323,15 @@ fn pattern_candidates(
         {
             continue;
         }
-        let Ok(path) = ProjectPath::new(path) else {
-            continue;
-        };
+        let runtime =
+            expanded_pattern(pattern.strip_prefix("./")?, matched, PROJECT_PATH_BYTES_MAX)?;
+        let runtime = ProjectPath::new(runtime).ok()?;
+        let selected = entry_file(files, language, &runtime);
+        let inferred = selected != runtime;
         candidates.insert(
-            path,
+            selected,
             EntryCandidate {
+                inferred,
                 module: format!("{name}{}", &subpath[1..]),
                 key: subpath,
                 unconditional: target.is_unconditional(language),
@@ -1360,70 +1368,33 @@ fn target_pattern_match<'path>(pattern: &str, path: &'path str) -> Option<&'path
     (pattern.replace('*', matched) == path).then_some(matched)
 }
 
-/// A direct runtime subpath can seed a declaration only when no other route claims it.
-fn runtime_subpath_declarations(
+/// Substitution precedes the runtime file probe, including for declaration-only archives.
+fn entry_file(
     files: &PackageFiles<'_>,
-    exports: &Exports,
-    pattern_entries: &BTreeMap<&str, Option<BTreeMap<ProjectPath, EntryCandidate>>>,
-) -> BTreeMap<String, ProjectPath> {
-    let Exports::Subpaths(subpaths) = exports else {
-        return BTreeMap::new();
-    };
-    let mut explicit = BTreeSet::new();
-    let mut inferred = BTreeMap::new();
-    for (key, target) in &subpaths.0 {
-        let pattern = key.contains('*');
-        let paths = if pattern {
-            pattern_entries
-                .get(key.as_str())
-                .and_then(Option::as_ref)
-                .into_iter()
-                .flatten()
-                .map(|(path, entry)| (entry.key.clone(), path.clone()))
-                .collect::<Vec<_>>()
-        } else {
-            if key != "." && !key.strip_prefix("./").is_some_and(export_subpath_is_valid) {
-                continue;
-            }
-            let Some(path) = target
-                .target(ShippedLanguage::TypeScript)
-                .and_then(|path| path.strip_prefix("./"))
-                .filter(|path| export_subpath_is_valid(path))
-                .and_then(|path| ProjectPath::new(path).ok())
-            else {
-                continue;
-            };
-            vec![(key.clone(), path)]
-        };
-        for (key, path) in paths {
-            if crate::static_resolution::is_declaration_file(path.as_str()) {
-                explicit.insert(path);
-            } else if let Some(declaration) = files.runtime_declaration(path.as_str()) {
-                let candidate =
-                    (key != "." && matches!(target, ExportTarget::Direct(_))).then_some(key);
-                inferred
-                    .entry(declaration)
-                    .and_modify(|(prior_pattern, prior)| {
-                        if *prior_pattern == pattern {
-                            *prior = None;
-                        } else if *prior_pattern {
-                            // Authored routes keep priority over expanded pattern aliases.
-                            *prior_pattern = false;
-                            prior.clone_from(&candidate);
-                        }
-                    })
-                    .or_insert((pattern, candidate));
-            }
-        }
+    language: ShippedLanguage,
+    path: &ProjectPath,
+) -> ProjectPath {
+    if language == ShippedLanguage::TypeScript
+        && let Some(file) = files.export_type_root(path.as_str())
+    {
+        return file;
     }
-    inferred
-        .into_iter()
-        .filter_map(|(path, (_, key))| (!explicit.contains(&path)).then_some((key?, path)))
-        .collect()
+    path.clone()
+}
+
+/// Competing inferred routes previously left the declaration at its file address.
+fn shared_inferred(entries: &[EntryCandidate]) -> bool {
+    entries.len() > 1
+        && entries
+            .iter()
+            .all(|route| route.inferred && route.key != ".")
+        && (entries.iter().all(|route| route.pattern)
+            || entries.iter().filter(|route| !route.pattern).count() > 1)
 }
 
 /// One subpath whose target is a file.
 struct EntryCandidate {
+    inferred: bool,
     key: String,
     module: String,
     unconditional: bool,
@@ -1435,6 +1406,9 @@ struct EntryCandidate {
 /// Among unconditional routes only the authored package root can settle a shared file.
 /// Otherwise preserve the existing precedence of unconditional routes and ordered keys.
 fn file_module(mut candidates: Vec<EntryCandidate>) -> (Option<String>, bool) {
+    if candidates.iter().any(|entry| !entry.inferred) {
+        candidates.retain(|entry| !entry.inferred);
+    }
     let unresolved_patterns = candidates.iter().any(|candidate| candidate.pattern)
         && candidates
             .iter()
@@ -2234,17 +2208,6 @@ impl Exports {
         };
         let (_, target) = paths.0.iter().find(|(key, _)| key == ".")?;
         Some(target)
-    }
-
-    /// The single authored root path shared by both static consumers.
-    fn direct_root(&self) -> Option<&str> {
-        match self {
-            Self::Direct(path) => Some(path),
-            Self::Subpaths(_) => match self.entry()? {
-                ExportTarget::Direct(path) => Some(path),
-                _ => None,
-            },
-        }
     }
 
     /// Whether the conditions of the package entry name more than one file that is no

@@ -5909,24 +5909,41 @@ fn typescript_follows_declarations_from_an_exact_runtime_export_root() {
         let found = publication.declarations.iter().find(|row| {
             row.unit == detail.unit && declaration_ends_with(row.symbol.as_str(), "Entry")
         });
-        assert_eq!(found.is_some(), alternate.is_none());
-        if let Some(row) = found {
-            let start = DETAIL.find("interface").expect("written declaration");
-            assert_eq!(row.source, &DETAIL[start..]);
-            assert_eq!(row.range, module_runtime_range(start, &DETAIL[start..]));
-            assert!(publication.declarations.iter().any(|row| {
-                row.unit == detail.unit && declaration_ends_with(row.symbol.as_str(), "Entry/value")
-            }));
-        }
-        assert!(publication.declarations.iter().any(|row| {
-            row.unit == unit("index.js").unit && row.symbol.as_str().ends_with("beacon#runtime")
-        }));
+        // Both wildcard routes reach the declaration directly, even when
+        // index.ts wins the root. The shared member keeps its file address.
+        let row = found.expect("exported detail");
         assert!(
-            publication
-                .declarations
-                .iter()
-                .all(|row| row.unit != unit("branch/unused.d.ts").unit)
+            row.symbol
+                .as_str()
+                .ends_with("/beacon/branch/detail.d.ts#Entry")
         );
+        let start = DETAIL.find("interface").expect("written declaration");
+        assert_eq!(row.source, &DETAIL[start..]);
+        assert_eq!(row.range, module_runtime_range(start, &DETAIL[start..]));
+        assert!(publication.declarations.iter().any(|row| {
+            row.unit == detail.unit
+                && row
+                    .symbol
+                    .as_str()
+                    .ends_with("/beacon/branch/detail.d.ts#Entry/value")
+        }));
+        let root = if alternate.is_some() {
+            "index.ts"
+        } else {
+            "index.d.ts"
+        };
+        for (file, suffix) in [
+            (root, "/beacon"),
+            ("index.js", "/beacon#runtime"),
+            ("branch/unused.d.ts", "/beacon/branch/unused.d.ts#Unused"),
+        ] {
+            assert!(
+                publication.declarations.iter().any(|row| {
+                    row.unit == unit(file).unit && row.symbol.as_str().ends_with(suffix)
+                }),
+                "{file}: {suffix}"
+            );
+        }
     }
 }
 
@@ -5970,29 +5987,37 @@ fn typescript_follows_declarations_from_an_exact_runtime_subpath() {
         let found = publication.declarations.iter().find(|row| {
             row.unit == leaf.unit && declaration_ends_with(row.symbol.as_str(), "Detail")
         });
-        assert_eq!(found.is_some(), alternate.is_none());
-        if let Some(row) = found {
-            let declaration = LEAF.strip_prefix("export ").expect("written declaration");
-            assert_eq!(
-                row.range,
-                module_runtime_range("export ".len(), declaration)
-            );
-            assert_eq!(row.source, declaration);
-            assert!(publication.declarations.iter().any(|row| {
-                row.unit == unit("branch/feature.d.ts").unit
-                    && row.symbol.as_str().ends_with("/beacon/feature")
-            }));
-        }
-        assert!(publication.declarations.iter().any(|row| {
-            row.unit == unit("branch/feature.js").unit
-                && row.symbol.as_str().ends_with("/beacon/feature#enabled")
-        }));
+        // feature.ts can win the exact subpath. The wildcards independently
+        // select both leaf declarations, including the one with no import.
+        let row = found.expect("exported leaf");
         assert!(
-            publication
-                .declarations
-                .iter()
-                .all(|row| row.unit != unit("branch/unused.d.ts").unit)
+            row.symbol
+                .as_str()
+                .ends_with("/beacon/branch/detail.d.ts#Detail")
         );
+        let declaration = LEAF.strip_prefix("export ").expect("written declaration");
+        assert_eq!(
+            row.range,
+            module_runtime_range("export ".len(), declaration)
+        );
+        assert_eq!(row.source, declaration);
+        let feature = if alternate.is_some() {
+            "branch/feature.ts"
+        } else {
+            "branch/feature.d.ts"
+        };
+        for (file, suffix) in [
+            (feature, "/beacon/feature"),
+            ("branch/feature.js", "/beacon/feature#enabled"),
+            ("branch/unused.d.ts", "/beacon/branch/unused.d.ts#Unused"),
+        ] {
+            assert!(
+                publication.declarations.iter().any(|row| {
+                    row.unit == unit(file).unit && row.symbol.as_str().ends_with(suffix)
+                }),
+                "{file}: {suffix}"
+            );
+        }
     }
 }
 
@@ -6044,27 +6069,38 @@ fn typescript_relative_reexports_keep_checked_declarations_beside_runtime_wildca
     const DETAIL: &str = "export declare function read(input: string): string;";
     const UNUSED: &str = "export declare function unused(input: string): string;";
     const RUNTIME: &str = "export function kept() { return 1; }";
-    for (routes, alternate, admitted) in [
-        (r#""./*.js":"./*.js","./*":"./*.js""#, None, true),
+    // A runtime wildcard probes TypeScript siblings before the runtime file.
+    // A single match uses its public subpath. Two matches keep the file address.
+    for (routes, alternate, read, unused) in [
+        (
+            r#""./*.js":"./*.js","./*":"./*.js""#,
+            None,
+            Some("/beacon/detail.d.ts#read"),
+            Some("/beacon/unused.d.ts#unused"),
+        ),
         (
             r#""./detail.d.ts":{"types":"./other.d.ts"},"./*":"./*.js""#,
             None,
-            false,
+            Some("/beacon/detail#read"),
+            Some("/beacon/unused#unused"),
         ),
         (
             r#""./*":"./*.js""#,
             Some(("detail.d.ts.ts", "export const collision = 1;")),
-            false,
+            Some("/beacon/detail#read"),
+            Some("/beacon/unused#unused"),
         ),
         (
             r#""./*":"./*.js""#,
             Some(("detail.ts", "export const collision = 1;")),
-            false,
+            None,
+            Some("/beacon/unused#unused"),
         ),
         (
             r#""./*":{"types":"./types/*","default":"./*.js"}"#,
             None,
-            false,
+            None,
+            None,
         ),
     ] {
         let manifest = format!(
@@ -6101,8 +6137,13 @@ fn typescript_relative_reexports_keep_checked_declarations_beside_runtime_wildca
         let declaration = publication.declarations.iter().find(|row| {
             row.unit == detail.unit && declaration_ends_with(row.symbol.as_str(), "read")
         });
-        assert_eq!(declaration.is_some(), admitted, "{manifest}");
+        assert_eq!(declaration.is_some(), read.is_some(), "{manifest}");
         if let Some(row) = declaration {
+            assert!(
+                row.symbol.as_str().ends_with(read.expect("public name")),
+                "{manifest}: {}",
+                row.symbol
+            );
             let start = DETAIL.find("function read").expect("written declaration");
             assert_eq!(row.source, &DETAIL[start..]);
             assert_eq!(row.range, module_runtime_range(start, &DETAIL[start..]));
@@ -6115,13 +6156,18 @@ fn typescript_relative_reexports_keep_checked_declarations_beside_runtime_wildca
                 "written parameter"
             );
         }
-        assert!(
-            publication
-                .declarations
-                .iter()
-                .all(|row| row.unit != unit("unused.d.ts").unit),
-            "unreached declarations still follow the wildcard"
-        );
+        let mut rows = publication
+            .declarations
+            .iter()
+            .filter(|row| row.unit == unit("unused.d.ts").unit);
+        if let Some(suffix) = unused {
+            assert!(
+                rows.any(|row| row.symbol.as_str().ends_with(suffix)),
+                "{manifest}: {suffix}"
+            );
+        } else {
+            assert!(rows.next().is_none(), "{manifest}");
+        }
         assert!(
             publication.declarations.iter().any(|row| {
                 row.unit == unit("index.js").unit && row.symbol.as_str().ends_with("beacon#kept")
@@ -6254,15 +6300,21 @@ fn typescript_relative_imports_keep_checked_declarations_beside_runtime_wildcard
         "/options.d.ts#Options",
         EdgeKind::HasType
     ));
-    for path in ["collision.d.ts", "unreached.d.ts"] {
-        assert!(
-            publication
-                .declarations
-                .iter()
-                .all(|row| row.unit != unit(path).unit),
-            "{path}"
-        );
-    }
+    // collision.ts takes precedence. The wildcards publish unreached.d.ts
+    // even though the import inside the ambient module does not reach it.
+    assert!(
+        publication
+            .declarations
+            .iter()
+            .all(|row| row.unit != unit("collision.d.ts").unit)
+    );
+    assert!(publication.declarations.iter().any(|row| {
+        row.unit == unit("unreached.d.ts").unit
+            && row
+                .symbol
+                .as_str()
+                .ends_with("/beacon/unreached.d.ts#Unreached")
+    }));
     assert!(publication.declarations.iter().any(|row| {
         row.unit == unit("index.js").unit && row.symbol.as_str().ends_with("beacon#kept")
     }));
@@ -10178,6 +10230,45 @@ fn npm_require_checks_the_target_before_emitting_the_module_edge() {
                 .any(|edge| edge.kinds == [EdgeKind::Imports] && edge.to.as_str() == target),
             expected,
             "{file}"
+        );
+    }
+}
+
+#[test]
+fn conditional_runtime_exports_select_adjacent_declarations() {
+    let manifest = r#"{"name":"beacon","version":"1.0.0","types":"./old.d.ts","exports":{
+        ".":{"node":{"import":"./index.mjs","require":"./other.cjs"}},
+        "./feature":{"require":"./feature.cjs"},
+        "./lib/*":{"default":"./lib/*.js"}
+    }}"#;
+    let result = fixture::package_result_with_metadata(
+        ShippedLanguage::TypeScript,
+        vec![
+            ("index.mjs", "export const entry = true;"),
+            ("index.d.mts", "export interface Root {}"),
+            ("feature.cjs", "exports.enabled = true;"),
+            ("feature.d.cts", "export interface Feature {}"),
+            ("lib/a.js", "export const value = true;"),
+            ("lib/a.d.ts", "export interface Leaf {}"),
+            ("old.d.ts", "export interface Old {}"),
+        ],
+        None,
+        Some(("package.json", manifest)),
+    )
+    .expect("conditional package");
+    let publication = result.publication();
+    publication.validate_facts().expect("valid package facts");
+    for suffix in [
+        "/beacon#Root",
+        "/beacon/feature#Feature",
+        "/beacon/lib/a#Leaf",
+    ] {
+        assert!(
+            publication
+                .declarations
+                .iter()
+                .any(|row| row.symbol.as_str().ends_with(suffix)),
+            "{suffix}"
         );
     }
 }
