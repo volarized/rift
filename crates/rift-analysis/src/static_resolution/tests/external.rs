@@ -1338,7 +1338,8 @@ fn shadowed(encode: u8) { let _ = encode; let circle = 1; let _ = circle; }
             ("circle", "rift://symbol/rust/std/f64/consts#PI"),
             ("PI", "rift://symbol/rust/std/f64/consts#PI"),
             ("Some", "rift://symbol/rust/core/option#Option/Some"),
-            ("drop", "rift://symbol/rust/std/mem#drop"),
+            // The token is written through std, but core defines the function.
+            ("drop", "rift://symbol/rust/core/mem#drop"),
             ("Less", "rift://symbol/rust/core/cmp#Ordering/Less"),
         ]
     );

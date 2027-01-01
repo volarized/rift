@@ -56,6 +56,71 @@ pub fn standard_library_of(address: &SymbolAddress) -> Option<StandardLibrary> {
     }
 }
 
+// A known item establishes both the crate and the boundary before its members.
+// Match the module too: std::io::Result is a different item from std::result::Result.
+fn prelude_crate(module: &str, item: &str) -> Option<&'static str> {
+    let (root, rest) = names::rust_prelude(item)?.split_once("::")?;
+    let (expected, name) = rest.split_once("::")?;
+    (expected == module && name == item).then_some(root)
+}
+
+fn prelude_definition(parts: &[String]) -> Option<Vec<String>> {
+    match parts {
+        [root, module, version, item, tail @ ..]
+            if root == "std"
+                && module == "prelude"
+                && matches!(
+                    version.as_str(),
+                    "v1" | "rust_2015" | "rust_2018" | "rust_2021" | "rust_2024"
+                ) =>
+        {
+            if matches!(item.as_str(), "TryFrom" | "TryInto" | "FromIterator")
+                && !matches!(version.as_str(), "rust_2021" | "rust_2024")
+            {
+                return None;
+            }
+            let mut path = names::rust_prelude(item)?
+                .split("::")
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            path.extend_from_slice(tail);
+            Some(path)
+        }
+        [root, module, item, ..] => {
+            let defining = prelude_crate(module, item)?;
+            if root != "std" && root != defining {
+                return None;
+            }
+            let mut path = parts.to_vec();
+            defining.clone_into(&mut path[0]);
+            Some(path)
+        }
+        _ => None,
+    }
+}
+
+/// The defining address of a Rust standard library re-export known to the prelude.
+#[must_use]
+pub fn rust_standard_definition(address: &SymbolAddress) -> Option<SymbolAddress> {
+    if address.language().name != "rust" {
+        return None;
+    }
+    let path = address.path();
+    if !(matches!(path.module(), [root, _] if root == "std")
+        || matches!(path.module(), [root, module, _] if root == "std" && module == "prelude"))
+        || path.declarations().is_empty()
+    {
+        return None;
+    }
+    let parts = prelude_definition(path.as_components())?;
+    address
+        .with_path(&SymbolPath::declaration(
+            parts[..2].to_vec(),
+            parts[2..].to_vec(),
+        ))
+        .ok()
+}
+
 const CARGO_SECTIONS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
 const NPM_SECTIONS: [&str; 4] = [
     "dependencies",
@@ -1452,15 +1517,14 @@ impl<'source> Index<'source> {
         role: ReferenceRole,
         work: &mut Work,
     ) -> Option<ExternalTarget> {
-        let (owner, spelled) = self.owners.rust(file, parts)?;
-        let prelude = owner == StandardLibrary::Rust.symbol_namespace()
-            && parts.first().is_some_and(|head| {
-                names::rust_prelude(head).is_some_and(|path| {
-                    path.split("::")
-                        .zip(&spelled)
-                        .all(|(name, component)| name == component)
-                })
-            });
+        let (owner, mut spelled) = self.owners.rust(file, parts)?;
+        let mut prelude = false;
+        if owner == StandardLibrary::Rust.symbol_namespace()
+            && let Some(path) = prelude_definition(&spelled)
+        {
+            spelled = path;
+            prelude = true;
+        }
         self.owners.rust_identity(
             owner,
             file.document.facts.language(),

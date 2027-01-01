@@ -15,7 +15,7 @@ pub use adapter::{
 };
 pub use assembly::{
     AssembledSymbol, AssemblySources, CandidateContribution, PresentationDisagreement,
-    PresentationField, RankedMember, SymbolAssembler, SymbolCandidateCatalog,
+    PresentationField, RankedMember, RustDeclarationOrder, SymbolAssembler, SymbolCandidateCatalog,
     SymbolCandidateIdentity,
 };
 pub use fact::{DirectFactAdapter, DirectFactError, DirectFactInput, DirectFactViolation};

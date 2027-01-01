@@ -939,7 +939,7 @@ fn publish(
     for object in &mut records.objects {
         object.registry.clone_from(&registry);
     }
-    records.sort_publication();
+    records.sort_publication()?;
     log_publication_gaps(
         analyzed,
         &records,
@@ -1652,26 +1652,36 @@ fn javascript_declaration_scopes(syntax: &SyntaxFacts) -> Option<crate::Enclosin
 }
 
 impl Records {
-    fn sort_publication(&mut self) {
+    fn sort_publication(&mut self) -> Result<(), RiftError> {
         self.units.sort_by(|left, right| left.unit.cmp(&right.unit));
+        // A Rust record already arrives in definition order from the assembler.
         self.declarations.sort_by(|left, right| {
-            (
-                &left.symbol.as_str().to_owned(),
-                left.unit.as_str(),
-                left.range.start,
-                left.range.end,
-            )
-                .cmp(&(
-                    &right.symbol.as_str().to_owned(),
-                    right.unit.as_str(),
-                    right.range.start,
-                    right.range.end,
-                ))
+            left.symbol.cmp(&right.symbol).then_with(|| {
+                if left.symbol.as_str().starts_with("rift://symbol/rust/") {
+                    std::cmp::Ordering::Equal
+                } else {
+                    (&left.unit, left.range.start, left.range.end).cmp(&(
+                        &right.unit,
+                        right.range.start,
+                        right.range.end,
+                    ))
+                }
+            })
         });
         self.objects
             .sort_by(|left, right| left.fqdn.cmp(&right.fqdn));
         self.documents
             .sort_by(|left, right| (left.kind, &left.identity).cmp(&(right.kind, &right.identity)));
+        let additional = self
+            .declarations
+            .windows(2)
+            .filter(|pair| pair[0].symbol == pair[1].symbol)
+            .count();
+        self.charge_retained(
+            additional
+                .checked_mul(std::mem::size_of::<u32>())
+                .and_then(|bytes| u64::try_from(bytes).ok()),
+        )
     }
 
     fn static_occurrences(
@@ -1742,7 +1752,7 @@ impl Records {
         let utf8_to_original =
             rift_core::source_text::byte_map(std::path::Path::new(&path.0), source)?;
         if let Some(map) = &utf8_to_original {
-            self.charge_source(Some(map.charged_bytes()))?;
+            self.charge_retained(Some(map.charged_bytes()))?;
         }
         let mut retained = self.retained(source, &path, if needs_document { 2 } else { 1 })?;
 
@@ -2440,18 +2450,14 @@ impl Records {
         })?;
         let unit = wire_unit(binding.unit());
         let path = wire_path(held.file.path());
-        let public = held.is_public(facts.qualified_name())
-            || (held.can_publish_alias(facts.qualified_name())
-                && facts
-                    .symbol_kinds()
-                    .contains(&rift_protocol::read::SymbolKind::Alias)
-                && facts
-                    .symbol_kinds()
-                    .contains(&rift_protocol::read::SymbolKind::Public));
+        let public = Self::public_contribution(held, facts);
         let publishes_document = public
             && object.name_is_public()
             && self.symbol_documents.insert(id.as_str().to_owned());
         let retained = self.retained(source, &path, if publishes_document { 2 } else { 1 })?;
+        let implementation = facts.kind().0 == "impl_item"
+            && object.kind.0 != "impl_item"
+            && facts.language().name == "rust";
         let record = PackageSymbol {
             symbol: id.clone(),
             origin: rift_provider::AssembledSymbol::wire_origin(contribution.origin()),
@@ -2464,11 +2470,24 @@ impl Records {
             line: line_of(starts, binding.range().start()),
             signature_indices: fact_indices(owner, &object.signatures, facts.signatures_slice())?,
             type_indices: fact_indices(owner, &object.types, facts.type_bindings())?,
-            documentation_indices: fact_indices(
-                owner,
-                &object.documentation,
-                facts.documentation_blocks(),
-            )?,
+            documentation_indices: if implementation {
+                Vec::new()
+            } else {
+                fact_indices(owner, &object.documentation, facts.documentation_blocks())?
+            },
+            implementation_documentation: if implementation
+                && !facts.documentation_blocks().is_empty()
+            {
+                let docs = facts.documentation_blocks();
+                let bytes = docs
+                    .iter()
+                    .map(|doc| doc.text.len())
+                    .fold(std::mem::size_of_val(docs), usize::saturating_add);
+                self.charge_retained(u64::try_from(bytes).ok())?;
+                Some(docs.into())
+            } else {
+                None
+            },
             source: retained.text,
             source_complete: retained.complete,
             public,
@@ -2506,10 +2525,21 @@ impl Records {
         Ok(())
     }
 
-    fn charge_source(&mut self, amount: Option<u64>) -> Result<(), RiftError> {
+    fn public_contribution(held: &AnalyzedFile, facts: &rift_core::PortableSymbolFacts) -> bool {
+        held.is_public(facts.qualified_name())
+            || (held.can_publish_alias(facts.qualified_name())
+                && facts
+                    .symbol_kinds()
+                    .contains(&rift_protocol::read::SymbolKind::Alias)
+                && facts
+                    .symbol_kinds()
+                    .contains(&rift_protocol::read::SymbolKind::Public))
+    }
+
+    fn charge_retained(&mut self, cost: Option<u64>) -> Result<(), RiftError> {
         if let Some(limits) = self.retained_source {
-            let observed = amount.and_then(|bytes| self.retained_source_bytes.checked_add(bytes));
-            self.retained_source_bytes = observed
+            let observed = cost.and_then(|bytes| self.retained_source_bytes.checked_add(bytes));
+            let bytes = observed
                 .filter(|bytes| *bytes <= limits.total_bytes_max)
                 .ok_or_else(|| {
                     errors::analysis::package_retained_source_bytes_exceeded()
@@ -2517,6 +2547,7 @@ impl Records {
                         .observed(observed.unwrap_or(u64::MAX))
                         .error()
                 })?;
+            self.retained_source_bytes = bytes;
         }
         Ok(())
     }
@@ -2535,7 +2566,7 @@ impl Records {
         while kept > 0 && !source.is_char_boundary(kept) {
             kept -= 1;
         }
-        self.charge_source(
+        self.charge_retained(
             u64::try_from(kept)
                 .ok()
                 .and_then(|bytes| bytes.checked_mul(copies)),

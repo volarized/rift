@@ -7117,6 +7117,13 @@ fn repository_declarations(
     }
 }
 
+type DeclarationOrder<'a> = (
+    IdentifierMatch,
+    u8,
+    Option<rift_provider::RustDeclarationOrder<'a>>,
+    &'a str,
+);
+
 impl WorkspaceIndex {
     /// Selects the stored generation whose full source inventory matches this capture.
     /// The comparison also covers text-only paths and executable metadata.
@@ -8126,7 +8133,7 @@ impl WorkspaceIndex {
         &'index self,
         bindings: &[(ProjectPath, usize)],
         definition_ranks: impl FnOnce(&[&rift_core::Contribution]) -> Vec<u8>,
-    ) -> Vec<Option<(IdentifierMatch, u8, &'index str)>> {
+    ) -> Vec<Option<DeclarationOrder<'index>>> {
         let declared = bindings
             .iter()
             .map(|(path, index)| self.declaration_match(path, *index))
@@ -8149,9 +8156,14 @@ impl WorkspaceIndex {
             .zip(&contributions)
             .map(|(matched, contribution)| {
                 let rank = contribution.and_then(|_| ranks.next()).unwrap_or_default();
-                matched
-                    .as_ref()
-                    .map(|matched| (matched.rank, rank, matched.symbol.qualified_name.as_str()))
+                matched.as_ref().map(|matched| {
+                    (
+                        matched.rank,
+                        rank,
+                        contribution.and_then(rift_provider::RustDeclarationOrder::of),
+                        matched.symbol.qualified_name.as_str(),
+                    )
+                })
             })
             .collect()
     }

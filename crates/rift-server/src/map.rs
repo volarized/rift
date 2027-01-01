@@ -249,7 +249,7 @@ struct TreeRecord<'graph> {
 }
 
 impl<'graph> TreeRecord<'graph> {
-    /// The member that comes first by definition rank, then by provider key, among those
+    /// The member that comes first by definition rank, Rust source order and provider key among those
     /// `selected` accepts.
     fn first_member(
         &self,
@@ -259,8 +259,12 @@ impl<'graph> TreeRecord<'graph> {
             .iter()
             .copied()
             .filter(|(_, member)| selected(member))
-            .min_by(|(left_rank, left), (right_rank, right)| {
-                (left_rank, reference(left)).cmp(&(right_rank, reference(right)))
+            .min_by_key(|&(rank, member)| {
+                (
+                    rank,
+                    rift_provider::RustDeclarationOrder::of(member),
+                    reference(member),
+                )
             })
             .map(|(_, member)| member)
     }
@@ -1451,6 +1455,24 @@ mod tests {
         assert!(
             module_edges(&graph, &unit_paths).is_empty(),
             "a reference whose source unit maps to no project path contributes nothing"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn equal_rank_rust_definitions_count_in_source_order() -> TestResult {
+        let rows = declared_contributions(&[
+            ("first", "Task", "src/z/mod.rs", (1, 10)),
+            ("second", "Task", "src/a/mod.rs", (1, 10)),
+        ])?;
+        let record = super::TreeRecord {
+            identity: None,
+            members: rows.iter().map(|member| (0, member)).collect(),
+        };
+        let chosen = record.first_member(|_| true).expect("definition");
+        assert_eq!(
+            chosen.source().expect("source").unit(),
+            &source_unit("src/a/mod.rs")?
         );
         Ok(())
     }

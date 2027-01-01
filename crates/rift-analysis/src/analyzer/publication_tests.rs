@@ -1261,6 +1261,7 @@ fn dense_windows_maps_fit_the_budget_only_when_the_full_map_is_charged() {
         }),
         ..Records::default()
     };
-    records.charge_source(Some(bytes)).expect("exact fit");
-    assert!(records.charge_source(Some(bytes)).is_err());
+    records.charge_retained(Some(bytes)).expect("exact fit");
+    assert!(records.charge_retained(Some(1)).is_err());
+    assert_eq!(records.retained_source_bytes, bytes);
 }

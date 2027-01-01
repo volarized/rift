@@ -75,12 +75,15 @@ impl EngineTarget {
             EdgeProvider::Static => return None,
         }
         let revision = revision?;
-        matches!(
-            revision.owner()?,
-            SymbolNamespace::Runtime { .. } | SymbolNamespace::Package { .. }
-        )
-        .then(|| Self {
-            symbol: symbol.clone(),
+        let symbol = match revision.owner()? {
+            SymbolNamespace::Runtime { .. } => {
+                rift_analysis::rust_standard_definition(symbol).unwrap_or_else(|| symbol.clone())
+            }
+            SymbolNamespace::Package { .. } => symbol.clone(),
+            _ => return None,
+        };
+        Some(Self {
+            symbol,
             revision: revision.clone(),
             source: None,
         })
@@ -208,12 +211,19 @@ impl EngineTargets {
             return;
         }
         let place = self.place(place);
-        let claim = (symbol.clone(), revision.cloned());
+        let target = EngineTarget::of(provider, symbol, revision);
+        let claim = (
+            target
+                .as_ref()
+                .map_or(symbol, |found| &found.symbol)
+                .clone(),
+            revision.cloned(),
+        );
         let claims = self.claims.entry(place.clone()).or_default();
         if !claims.contains(&claim) {
             claims.push(claim);
         }
-        if let Some(mut target) = EngineTarget::of(provider, symbol, revision) {
+        if let Some(mut target) = target {
             if self.flow {
                 target.source = source.cloned();
             }

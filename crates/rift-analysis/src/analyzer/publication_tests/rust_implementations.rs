@@ -438,6 +438,15 @@ fn assert_defined(modules: &[(&str, &str)], defined: &Defined<'_>) {
     if let Some(documentation) = object.documentation.first() {
         assert_eq!(documentation.text, "The type.", "{modules:?}");
     }
+    if defined.symbol == "/task#Task" {
+        let first = publication
+            .declarations
+            .iter()
+            .find(|row| row.symbol.as_str() == id)
+            .expect("type");
+        assert!(first.unit.as_str().ends_with("/task.rs"), "{modules:?}");
+        assert_ne!(first.syntax_element_kind.as_deref(), Some("impl_item"));
+    }
     let document = publication
         .documents
         .iter()
@@ -1105,5 +1114,99 @@ fn assert_implementation_owners(source: &str, count: usize, local: bool) {
             &member,
             &format!("{ROOT}#Say/say")
         ));
+    }
+}
+
+#[test]
+fn conditional_type_and_document_start_with_the_public_definition() {
+    for (public, restricted) in [("zunix.rs", "awin.rs"), ("aunix.rs", "zwin.rs")] {
+        let root = format!(
+            "#[cfg(unix)] #[path = \"{public}\"] pub mod imp;\n#[cfg(windows)] #[path = \"{restricted}\"] pub mod imp;"
+        );
+        let analysis = fixture::package_result_with_metadata(
+            ShippedLanguage::Rust,
+            vec![
+                ("src/lib.rs", &root),
+                (
+                    &format!("src/{public}"),
+                    "/// unix type\npub struct Task { pub fd: i32 }",
+                ),
+                (
+                    &format!("src/{restricted}"),
+                    "/// win type\npub(crate) enum Task { Handle }",
+                ),
+            ],
+            None,
+            Some(("Cargo.toml", "[package]\nname='beacon'\nversion='1.0.0'\n")),
+        )
+        .expect("two conditional definitions");
+        let publication = analysis.publication();
+        let id = format!("{ROOT}/imp#Task");
+        let object = publication
+            .objects
+            .iter()
+            .find(|object| object.fqdn.as_ref().is_some_and(|held| held.as_str() == id))
+            .expect("type");
+        assert_eq!(object.kind.0, "struct");
+        assert_eq!(object.documentation[0].text, "unix type");
+        let first = publication
+            .declarations
+            .iter()
+            .find(|row| row.symbol.as_str() == id)
+            .expect("definition");
+        assert!(first.unit.as_str().ends_with(public));
+        assert_eq!(
+            publication
+                .documents
+                .iter()
+                .find(|doc| doc.identity == id)
+                .expect("document")
+                .unit,
+            first.unit
+        );
+    }
+}
+
+#[test]
+fn rust_impl_comments_belong_to_their_own_declarations() {
+    for module in ["facade", "zfacade"] {
+        for docs in ["", "/// The type.\n"] {
+            let root = format!("pub mod task; pub mod {module};");
+            let task = format!("{docs}pub struct Task;");
+            let path = format!("src/{module}.rs");
+            let analysis = fixture::package_result_with_metadata(
+                ShippedLanguage::Rust,
+                vec![("src/lib.rs", &root), ("src/task.rs", &task),
+                (&path, "use crate::task::Task;\n/// The first block.\nimpl Task {}\n/// The second block.\nimpl Task {}")],
+                None, Some(("Cargo.toml", "[package]\nname='beacon'\nversion='1.0.0'\n")),
+            ).expect("commented implementations");
+            let publication = analysis.publication();
+            let id = format!("{ROOT}/task#Task");
+            let object = publication
+                .objects
+                .iter()
+                .find(|object| object.fqdn.as_ref().is_some_and(|held| held.as_str() == id))
+                .expect("type");
+            assert_eq!(
+                object.documentation.first().map(|doc| doc.text.as_str()),
+                (!docs.is_empty()).then_some("The type.")
+            );
+            let blocks = publication
+                .declarations
+                .iter()
+                .filter(|row| {
+                    row.symbol.as_str() == id
+                        && row.syntax_element_kind.as_deref() == Some("impl_item")
+                })
+                .map(|row| {
+                    row.implementation_documentation
+                        .as_deref()
+                        .expect("impl docs")[0]
+                        .text
+                        .as_str()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(blocks, ["The first block.", "The second block."]);
+        }
     }
 }

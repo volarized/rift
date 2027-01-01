@@ -306,7 +306,7 @@ async fn every_call_has_its_place() -> TestResult {
     let rust = RiftMcp::build_settled(&root, limits).await?;
     for (server, outside) in [
         (&scripts, "rift://symbol/javascript/ext#tool"),
-        (&rust, "rift://symbol/rust/std/mem#drop"),
+        (&rust, "rift://symbol/rust/core/mem#drop"),
     ] {
         let (calls, _) = answered(server, "SELECT DISTINCT ?f ?t { ?f :calls ?t }").await?;
         assert!(calls.iter().any(|row| row.contains(outside)), "{calls:?}");

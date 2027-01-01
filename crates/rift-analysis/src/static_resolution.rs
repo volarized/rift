@@ -4,7 +4,7 @@ mod captured_rows;
 mod declarations;
 mod external;
 pub(crate) use external::{node_builtin_address, registry_crates};
-pub use external::{python_distributions, standard_library_of};
+pub use external::{python_distributions, rust_standard_definition, standard_library_of};
 mod javascript;
 mod javascript_callbacks;
 mod javascript_class_checks;
