@@ -67,6 +67,43 @@ struct BuildPathRequests {
     insertions_since_prune: usize,
 }
 
+type Turn = Arc<dyn Fn() + Send + Sync>;
+
+thread_local! {
+    static READ_TURN: std::cell::RefCell<Option<Turn>> = const { std::cell::RefCell::new(None) };
+}
+
+struct RestoreTurn(Option<Turn>);
+
+impl Drop for RestoreTurn {
+    fn drop(&mut self) {
+        READ_TURN.replace(self.0.take());
+    }
+}
+
+/// Let the calling worker answer one queued read between build batches.
+/// A read itself runs without this callback, including on unwind.
+pub fn with_read_turns<T>(turn: Option<Turn>, work: impl FnOnce() -> T) -> T {
+    let _restore = RestoreTurn(READ_TURN.replace(turn));
+    work()
+}
+
+/// Capture the build's callback once, before Rayon divides the files.
+/// A worker that takes a branch can offer a turn between files too.
+pub(crate) fn file_turn() -> impl Fn() + Sync {
+    let turn = READ_TURN.with_borrow(Clone::clone);
+    move || {
+        if let Some(run) = &turn {
+            run();
+        }
+    }
+}
+
+/// Offer a turn between phases, once the previous phase has released its locks.
+pub fn read_turn() {
+    file_turn()();
+}
+
 /// The server's CPU workers and the queue for building a published index's tables.
 pub trait WorkspaceWorkers: std::fmt::Debug + Send + Sync {
     /// Workers shared by the index and its readers.

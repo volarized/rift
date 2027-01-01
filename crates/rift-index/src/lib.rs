@@ -32,7 +32,7 @@ pub use capture::{LastCapture, closed_folder};
 #[cfg(any(test, feature = "fixtures"))]
 pub use capture::{ReadHook, on_capture_read, on_catalog_read};
 pub use change_set::{ChangeSet, FileKey, FileRecord, PathChange, PathChanges, WorkspaceFileKeys};
-pub use content_cache::{WorkspaceContentCache, WorkspaceWorkers};
+pub use content_cache::{WorkspaceContentCache, WorkspaceWorkers, read_turn, with_read_turns};
 pub use database::{
     DatabaseName, DatabasePool, DatabaseReadings, HeldConnection, LAYOUT_OBJECTS,
     WorkspaceDatabase, stale_layout_drops,

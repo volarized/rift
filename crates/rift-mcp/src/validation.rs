@@ -7545,6 +7545,7 @@ fn prepare_initial_batch(
         total,
     } = batch.initial;
     let mut index = preparation.advance_to(total, &cancelled)?;
+    rift_index::read_turn();
     let (captured, mut last) =
         preparation.capture_prepared_paths(&index, &LastCapture::default(), &cancelled)?;
     let changes = captured.into_changes();
@@ -7661,6 +7662,7 @@ fn finish_initial_capture(
         rift_tracing::traced!(component = "index", operation = "index.prepare_reads", {
             candidate.reads.prepare_reads();
         });
+        rift_index::read_turn();
         candidate.prepare_first_map(cancelled)?;
     }
     let discovery_epoch = validation.discovery_epoch();
@@ -9001,8 +9003,7 @@ async fn rebuild_on_turn<Capture: CaptureWorkspace + Send + 'static>(
         () = context.validation.cancellation.cancelled() => {
             return Ok(RebuildAttempt::Ended(RebuildOutcome::Cancelled));
         }
-        captured = context.lanes.collection.run("filesystem index rebuild", move || {
-            let _turn = capture_turn;
+        captured = context.lanes.collection.run_rebuild("filesystem index rebuild", capture_turn, move || {
             // Read HEAD on the edit worker, just before capturing files. The first
             // publication can still be using every Tokio blocking thread.
             let captured_at = crate::peers::main_head(&root).map(|head| {
@@ -9127,21 +9128,21 @@ async fn publish_captured(
     let root = context.root.clone();
     let published = Arc::clone(&context.published);
     let validation = Arc::clone(&context.validation);
-    let publication = context
-        .lanes
-        .collection
-        .run("filesystem index publication", move || {
-            let _turn = turn;
-            Ok(finish_rebuild(
-                &root,
-                &published,
-                &validation,
-                &candidate,
-                &change_set,
-                work,
-                lexical,
-            ))
-        });
+    let publication =
+        context
+            .lanes
+            .collection
+            .run_rebuild("filesystem index publication", turn, move || {
+                Ok(finish_rebuild(
+                    &root,
+                    &published,
+                    &validation,
+                    &candidate,
+                    &change_set,
+                    work,
+                    lexical,
+                ))
+            });
     tokio::select! {
         () = context.validation.cancellation.cancelled() => Ok(RebuildOutcome::Cancelled),
         outcome = publication => outcome,
@@ -21717,6 +21718,61 @@ pub(crate) mod tests {
             scan(root, limits, request)
         };
         (capture, started_receiver, release)
+    }
+
+    #[tokio::test]
+    async fn a_saved_edit_finishes_its_capture_before_a_queued_read() -> TestResult {
+        use std::sync::atomic::AtomicBool;
+        use tokio::time::timeout;
+
+        const WATCHDOG: Duration = Duration::from_secs(60);
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub fn first() {}")?;
+        let (validation, _events) =
+            IndexValidation::new(WorkspaceIndexLimits::default().files_max());
+        let published = Arc::new(RwLock::new(IndexState {
+            current: stable_candidate(root, 0)?,
+            failure: None,
+        }));
+        let lanes = WorkerLanes::isolated(1);
+        let context = cancellation_context(root, &validation, &published, &lanes);
+        fs::write(root.join("lib.rs"), "pub fn edited() {}")?;
+        validation.observe_paths([rift_core::ProjectPath::new("lib.rs")?])?;
+        let finished = Arc::new(AtomicBool::new(false));
+        let ended = Arc::clone(&finished);
+        let (scan, mut started, release) = held_capture();
+        let capture = move |root: &std::path::Path, limits, request: &RebuildRequest| {
+            let result = scan(root, limits, request)?;
+            rift_index::read_turn();
+            let _ = rayon::yield_now();
+            ended.store(true, Ordering::Release);
+            Ok(result)
+        };
+        let mut edit = Box::pin(super::rebuild_workspace(
+            &context,
+            validation.take_pending(),
+            capture,
+        ));
+        tokio::select! {
+            result = &mut edit => return Err(format!("edit ended before capture: {result:?}").into()),
+            signal = timeout(WATCHDOG, started.recv()) => signal?.ok_or("capture closed")?,
+        }
+        let mut read = Box::pin(
+            lanes
+                .read
+                .run("queued read", move || Ok(finished.load(Ordering::Acquire))),
+        );
+        tokio::select! {
+            biased;
+            result = &mut read => return Err(format!("edit holds the only worker: {result:?}").into()),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(lanes.read.operations.available_permits(), 0);
+        release.send(())?;
+        assert!(timeout(WATCHDOG, read).await??, "read interrupted the save");
+        assert_eq!(timeout(WATCHDOG, edit).await??, RebuildOutcome::Published);
+        Ok(())
     }
 
     #[tokio::test]

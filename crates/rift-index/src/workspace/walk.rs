@@ -72,7 +72,10 @@ fn walk<Selected: Send, Value: Send>(
     DIRECTORY_WALKS.add(1);
     let mut spellings = std::collections::BTreeMap::<PathBuf, usize>::new();
     let mut selected: Vec<(PathBuf, Selected)> = Vec::new();
-    for entry in builder.build() {
+    for (position, entry) in builder.build().enumerate() {
+        if position.is_multiple_of(64) {
+            crate::read_turn();
+        }
         check_cancelled(cancelled)?;
         if let Some(path) = entry
             .as_ref()
@@ -106,7 +109,11 @@ fn walk<Selected: Send, Value: Send>(
     check_cancelled(cancelled)?;
     selected
         .into_iter()
-        .map(|(path, value)| {
+        .enumerate()
+        .map(|(position, (path, value))| {
+            if position.is_multiple_of(64) {
+                crate::read_turn();
+            }
             check_cancelled(cancelled)?;
             let value = project(&path, value)?;
             Ok((path, value))
