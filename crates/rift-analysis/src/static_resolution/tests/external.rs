@@ -1020,6 +1020,34 @@ fn installed_exports_follow_the_site_loader_even_for_shared_imports() {
 }
 
 #[test]
+fn the_alias_folder_selects_the_export_and_the_registry_names_it() {
+    let source = "import { run } from 'local'; run();";
+    let app = ("package.json", r#"{"dependencies":{"local":"npm:real@1"}}"#);
+    let unrelated = (
+        "node_modules/real/package.json",
+        r#"{"name":"real","exports":{".":null}}"#,
+    );
+    for (installed, admitted) in [
+        (None, true),
+        (Some(r#"{"name":"real","exports":"./entry.ts"}"#), true),
+        (Some(r#"{"name":"real","exports":{".":null}}"#), false),
+    ] {
+        let mut metadata = vec![app, unrelated];
+        if let Some(manifest) = installed {
+            metadata.push(("node_modules/local/package.json", manifest));
+        }
+        for (language, path) in [("javascript", "app.mjs"), ("typescript", "app.mts")] {
+            let result = resolution(language, &[(path, source)], &metadata);
+            assert_eq!(
+                targets(&result, ReferenceRole::Call).contains("rift://symbol/javascript/real#run"),
+                admitted,
+                "{language} {installed:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn runtime_builtins_keep_commonjs_imports_and_calls() {
     let source = r"
         const { push, ondrain, text } = require('stream/iter');
@@ -1251,5 +1279,25 @@ fn runtime_builtins_keep_bun_modules_separate_from_node() {
             ("bun", "rift://symbol/javascript/bun:sqlite"),
             ("node", "rift://symbol/javascript/test"),
         ])
+    );
+}
+
+#[test]
+fn prefix_only_builtins_do_not_claim_bare_packages() {
+    let result = resolution(
+        "javascript",
+        &[(
+            "app.mjs",
+            "import 'node:sqlite'; import 'sqlite'; import 'node:unknown';",
+        )],
+        &[],
+    );
+    assert_eq!(
+        targets(&result, ReferenceRole::Import),
+        BTreeSet::from(["rift://symbol/javascript/sqlite"])
+    );
+    assert_eq!(
+        result.omitted.get(&rift_protocol::read::EdgeKind::Imports),
+        Some(&2)
     );
 }

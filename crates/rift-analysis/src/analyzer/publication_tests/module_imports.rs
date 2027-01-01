@@ -10275,7 +10275,7 @@ fn conditional_runtime_exports_select_adjacent_declarations() {
 
 #[test]
 fn destructured_receivers_read_fields_and_prototype_values_are_properties() {
-    let source = r#"
+    let source = r"
         class W {
             constructor() { this.buf = []; this.size = 0; }
             read() { const { buf, size: count = 0 } = this; return buf; }
@@ -10288,7 +10288,7 @@ fn destructured_receivers_read_fields_and_prototype_values_are_properties() {
         Old.prototype.run = function () { return 1; };
         function use() { const w = new W(); const { buf } = w; return buf; }
         module.exports = { W, Old, use };
-    "#;
+    ";
     let result = fixture::package_result_with_metadata(
         ShippedLanguage::JavaScript,
         vec![("index.js", source)],

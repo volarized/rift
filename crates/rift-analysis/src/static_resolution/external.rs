@@ -209,10 +209,22 @@ impl InstalledEntry {
         reader: ModuleReader,
         conditions: crate::analyzer::module::typescript::ConfiguredConditions<'_>,
         work: &mut Work,
+        cancellation: Option<&std::sync::atomic::AtomicBool>,
     ) -> Option<(String, &'static str)> {
+        let mut budget = rift_core::LoopBudget::new(
+            self.exports.as_ref().map_or(0, PackageRoutes::lookup_steps),
+        );
         let path = match &self.exports {
             Some(routes) if reader != ModuleReader::Folders => routes
-                .runtime_export(suffix, reader, conditions, || work.charge())?
+                .runtime_export(suffix, reader, conditions, || {
+                    work.charge();
+                    if cancellation
+                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        return None;
+                    }
+                    budget.consume().ok()
+                })?
                 .as_str()
                 .to_owned(),
             _ if suffix.is_empty() => self.main.clone(),
@@ -349,6 +361,7 @@ impl NpmPackages {
         specifier: &str,
         reader: ModuleReader,
         work: &mut Work,
+        cancellation: Option<&std::sync::atomic::AtomicBool>,
     ) -> Option<(String, &'static str)> {
         let directory = from.rsplit_once('/').map_or("", |(directory, _)| directory);
         let package = dependency_name(specifier)?;
@@ -360,7 +373,13 @@ impl NpmPackages {
         let Some(entry) = entry else {
             return Some((String::new(), ShippedLanguage::JavaScript.name()));
         };
-        entry.select(suffix, reader, modules.added_conditions(from, reader), work)
+        entry.select(
+            suffix,
+            reader,
+            modules.added_conditions(from, reader),
+            work,
+            cancellation,
+        )
     }
 
     pub(super) fn retained_size<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
@@ -530,6 +549,7 @@ impl PackageOwners {
 
 /// Dependency owners named by the manifests captured with one selection.
 pub(super) struct Owners<'source> {
+    cancellation: Option<&'source std::sync::atomic::AtomicBool>,
     owner: SymbolNamespace,
     dependencies: &'source [crate::PackageDependency<'source>],
     cargo: CargoPackages,
@@ -568,6 +588,7 @@ impl<'source> Owners<'source> {
         };
         work.used = work.used.saturating_add(packages.used);
         let mut owners = Self {
+            cancellation: namespace.package_cancellation,
             owner: namespace.namespace().clone(),
             dependencies: namespace.dependencies(),
             cargo: CargoPackages::default(),
@@ -1512,10 +1533,7 @@ impl<'source> Index<'source> {
                 if module == "events" && default && declarations.is_empty() {
                     declarations.push("EventEmitter".to_owned());
                 }
-                if module == "fs" && declarations.first().is_some_and(|name| name == "promises") {
-                    module.push_str("/promises");
-                    declarations.remove(0);
-                }
+                module = node_path(&module, &mut declarations).to_owned();
                 StandardLibrary::from_symbol_runtime(runtime)?.symbol_language()
             }
             SymbolNamespace::Package { manager, .. } if manager == "npm" => {
@@ -1536,6 +1554,7 @@ impl<'source> Index<'source> {
                     specifier,
                     reader,
                     work,
+                    self.owners.cancellation,
                 )?;
                 ShippedLanguage::JavaScript.name()
             }
@@ -1792,8 +1811,21 @@ fn installed_answers_ignore_unselected_keys_and_meter_patterns() {
             ModuleReader::Node(loader),
             ConfiguredConditions::Known(&[]),
             &mut work,
+            None,
         );
         assert!(work.used >= 2);
+        let stopped = std::sync::atomic::AtomicBool::new(true);
+        assert!(
+            entry
+                .select(
+                    "tools/a",
+                    ModuleReader::Node(loader),
+                    ConfiguredConditions::Known(&[]),
+                    &mut work,
+                    Some(&stopped)
+                )
+                .is_none()
+        );
         answer
     };
     let before = r#"{"exports":{"./tools/*":{"import":"./*.mts","require":"./*.cjs"}}}"#;

@@ -3037,3 +3037,245 @@ fn adjacent_declaration_aliases_share_the_existing_path() {
         );
     }
 }
+
+#[test]
+fn build_groups_match_names_and_kinds_only_below_one_export() {
+    use ShippedLanguage::{JavaScript as Js, TypeScript as Ts};
+    let files = [
+        ("i.js", "export function shared() {}"),
+        (
+            "i.cjs",
+            "function shared() {} function extra() {} module.exports = { shared, extra };",
+        ),
+        (
+            "i.d.cts",
+            "export interface Shared {} export interface Changed {} export interface Unique {}",
+        ),
+        (
+            "i.d.ts",
+            "export interface Shared {} export type Changed = string;",
+        ),
+        ("i.d.mts", "export interface Shared {}"),
+        ("src/i.d.ts", "export interface Shared {}"),
+    ];
+    for exports in [
+        r#"{"types":"./i.d.cts","import":"./i.js","require":"./i.cjs"}"#,
+        r#"{"require":{"types":"./i.d.cts","default":"./i.cjs"},"import":"./i.js"}"#,
+    ] {
+        let manifest =
+            format!(r#"{{"name":"prettier","version":"3.8.5","exports":{{".":{exports}}}}}"#);
+        let prepared = prepared_languages(
+            Ts,
+            &[("package.json", &manifest)],
+            &files,
+            Some(&[Js, Js, Ts, Ts, Ts, Ts]),
+        );
+        let types = &prepared.anchors["i.d.cts"];
+        for alternate in ["i.d.ts", "i.d.mts"] {
+            assert_eq!(
+                prepared.mappings[alternate]["Shared"].identity,
+                types["Shared"]
+            );
+        }
+        assert_eq!(types["Unique"].path().specifier(), "prettier");
+        for (path, name) in [
+            ("i.d.ts", "Changed"),
+            ("src/i.d.ts", "Shared"),
+            ("i.cjs", "extra"),
+        ] {
+            assert_eq!(
+                prepared.anchors[path][name].path().specifier(),
+                format!("prettier/{path}")
+            );
+            assert!(
+                !prepared
+                    .mappings
+                    .get(path)
+                    .is_some_and(|mapped| mapped.contains_key(name))
+            );
+        }
+        assert_eq!(
+            prepared.anchors["i.js"]["shared"].path().specifier(),
+            "prettier"
+        );
+        assert_eq!(
+            prepared.anchors["i.cjs"]["shared"].path().specifier(),
+            "prettier/i.cjs"
+        );
+    }
+}
+
+#[test]
+fn build_groups_follow_relative_exports_but_keep_unrelated_files() {
+    use ShippedLanguage::{JavaScript as Js, TypeScript as Ts};
+    let files = [
+        ("a.mjs", "export * from './lib/main.js';"),
+        (
+            "b.cjs",
+            "const other = require('./lib/main.cjs'); module.exports = other;",
+        ),
+        ("lib/main.js", "export function shared() {}"),
+        (
+            "lib/main.cjs",
+            "function shared() {} module.exports = { shared };",
+        ),
+        ("lib/main.d.ts", "export interface Shared {}"),
+        ("lib/main.d.cts", "export interface Shared {}"),
+    ];
+    for (fields, group) in [
+        (
+            r#""exports":{".":{"import":"./a.mjs","require":"./b.cjs"}}"#,
+            true,
+        ),
+        (r#""exports":{".":"./a.mjs","./other":"./b.cjs"}"#, false),
+        (r#""main":"./a.mjs""#, false),
+    ] {
+        let manifest = format!(r#"{{"name":"prettier","version":"3.8.5",{fields}}}"#);
+        let prepared = prepared_languages(
+            Ts,
+            &[("package.json", &manifest)],
+            &files,
+            Some(&[Js, Js, Js, Js, Ts, Ts]),
+        );
+        let mapped = prepared
+            .mappings
+            .get("lib/main.d.cts")
+            .and_then(|names| names.get("Shared"));
+        assert_eq!(mapped.is_some(), group, "{fields}");
+        if let Some(mapped) = mapped {
+            assert_eq!(mapped.identity, prepared.anchors["lib/main.d.ts"]["Shared"]);
+        }
+        for (path, name) in [("lib/main.js", "shared"), ("lib/main.d.ts", "Shared")] {
+            assert_eq!(
+                prepared.anchors[path][name].path().specifier(),
+                format!("prettier/{path}")
+            );
+        }
+    }
+}
+
+#[test]
+fn exact_types_route_precedes_a_pattern_for_the_same_build() {
+    use ShippedLanguage::{JavaScript as Js, TypeScript as Ts};
+    let files = [
+        ("lib/i.js", "export function open() {}"),
+        ("lib/i.cjs", "exports.extra = 1;"),
+        ("lib/i.d.ts", "export interface Shared {}"),
+        ("lib/i.d.cts", "export interface Shared {}"),
+    ];
+    let manifest = r#"{"name":"prettier","version":"3.8.5","exports":{
+        "./*":{"types":"./lib/*.d.ts","import":"./lib/*.js","require":"./lib/*.cjs"},
+        ".":{"types":"./lib/i.d.cts","import":"./lib/i.js","require":"./lib/i.cjs"}
+    }}"#;
+    let prepared = prepared_languages(
+        Ts,
+        &[("package.json", manifest)],
+        &files,
+        Some(&[Js, Js, Ts, Ts]),
+    );
+    let holder = &prepared.anchors["lib/i.d.cts"]["Shared"];
+    assert_eq!(holder.path().specifier(), "prettier");
+    assert_eq!(prepared.mappings["lib/i.d.ts"]["Shared"].identity, *holder);
+}
+
+#[test]
+fn build_membership_needs_an_unshadowed_load_in_the_same_package() {
+    use ShippedLanguage::{JavaScript as Js, TypeScript as Ts};
+    for (body, foreign, joined) in [
+        ("require('./lib/i.cjs');", false, true),
+        (
+            "function check(require) { require('./lib/i.cjs'); }",
+            false,
+            false,
+        ),
+        (
+            "function check(require) { require('./ignored.cjs'); } require('./lib/i.cjs');",
+            false,
+            true,
+        ),
+        ("require('./lib/i.cjs');", true, false),
+    ] {
+        let mut metadata = vec![(
+            "package.json",
+            r#"{"name":"prettier","version":"3.8.5","exports":{".":{"import":"./a.mjs","require":"./b.cjs"}}}"#,
+        )];
+        if foreign {
+            metadata.push(("lib/package.json", r#"{"name":"other"}"#));
+        }
+        let found = prepared_languages(
+            Ts,
+            &metadata,
+            &[
+                ("a.mjs", "export * from './lib/i.js';"),
+                ("b.cjs", body),
+                ("lib/i.js", "export const x = 1;"),
+                ("lib/i.cjs", "exports.x = 2;"),
+                ("lib/i.d.ts", "export interface Shared {}"),
+                ("lib/i.d.cts", "export interface Shared {}"),
+            ],
+            Some(&[Js, Js, Js, Js, Ts, Ts]),
+        );
+        assert_eq!(
+            found
+                .mappings
+                .get("lib/i.d.cts")
+                .is_some_and(|names| names.contains_key("Shared")),
+            joined,
+            "{body} {foreign}"
+        );
+    }
+}
+
+#[test]
+fn package_cancellation_returns_no_partial_publication() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let package = npm_package("prettier", "3.8.5");
+    let owner = package.namespace().expect("owner");
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Dependency { package }),
+        SourceKind::Authored,
+    )
+    .expect("origin");
+    let language = ShippedLanguage::JavaScript.language();
+    let path = ProjectPath::new("index.js").expect("path");
+    let files = [PackageSource::new(&path, "export function open() {}")];
+    let flag = AtomicBool::new(false);
+    let input = ExactPackageInput::new(
+        &owner,
+        &language,
+        &origin,
+        &files,
+        ExactPackageLimits::new(4, 4096),
+    )
+    .expect("package")
+    .with_cancellation(&flag);
+    assert!(crate::PackageAnalyzer::analyze(input, 1).is_ok());
+    let placement = input.module_placement_input();
+    let mut walk = super::builds::Walk::new(&placement);
+    assert_eq!(walk.step(), Some(()));
+    flag.store(true, Ordering::Relaxed);
+    assert_eq!(walk.step(), None);
+    assert!(crate::PackageAnalyzer::analyze(input, 1).is_err());
+}
+
+#[test]
+fn a_shadowed_types_condition_does_not_override_extension_priority() {
+    use ShippedLanguage::{JavaScript as Js, TypeScript as Ts};
+    let files = [
+        ("i.js", "export const x=1;"),
+        ("i.cjs", "exports.x=2;"),
+        ("i.d.ts", "export interface Shared {}"),
+        ("i.d.cts", "export interface Shared {}"),
+    ];
+    let manifest = r#"{"name":"prettier","version":"3.8.5","exports":{".":{"require":"./i.cjs","import":"./i.js","types":"./i.d.cts"}}}"#;
+    let found = prepared_languages(
+        Ts,
+        &[("package.json", manifest)],
+        &files,
+        Some(&[Js, Js, Ts, Ts]),
+    );
+    assert_eq!(
+        found.mappings["i.d.cts"]["Shared"].identity,
+        found.anchors["i.d.ts"]["Shared"]
+    );
+}

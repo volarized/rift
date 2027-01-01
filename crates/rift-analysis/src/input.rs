@@ -331,6 +331,7 @@ impl<'source> PackageSource<'source> {
 /// One exact package or runtime namespace and its selected source bytes.
 #[derive(Debug, Clone, Copy)]
 pub struct ExactPackageInput<'input> {
+    cancellation: Option<&'input std::sync::atomic::AtomicBool>,
     namespace: &'input SymbolNamespace,
     release_version: &'input str,
     #[cfg(feature = "collector")]
@@ -361,6 +362,19 @@ pub struct ExactPackageInput<'input> {
 }
 
 impl<'input> ExactPackageInput<'input> {
+    /// Stop package analysis when the caller sets this flag. No partial publication is returned.
+    #[must_use]
+    pub const fn with_cancellation(mut self, flag: &'input std::sync::atomic::AtomicBool) -> Self {
+        self.cancellation = Some(flag);
+        self
+    }
+
+    #[cfg(feature = "collector")]
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancellation
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
     /// Validates one exact package or runtime namespace, origin, and bounded source set.
     ///
     /// Paths must be unique. The source count and aggregate bytes must fit input limits,
@@ -396,6 +410,7 @@ impl<'input> ExactPackageInput<'input> {
             artifact: None,
             #[cfg(feature = "collector")]
             modules: &[],
+            cancellation: None,
             #[cfg(feature = "collector")]
             dependencies: &[],
             #[cfg(feature = "collector")]

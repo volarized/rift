@@ -3831,7 +3831,7 @@ impl RiftMcp {
         if references
             .package_callees()
             .iter()
-            .any(|callee| callee.needs_installed_position())
+            .any(rift_server::PackageCallee::needs_installed_position)
         {
             let accepted = resolved
                 .published

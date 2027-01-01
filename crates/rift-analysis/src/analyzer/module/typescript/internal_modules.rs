@@ -13,7 +13,7 @@ use rift_syntax::EcmaScriptExtension;
 use rift_syntax::ScopedIdentityAnchors;
 use serde::Deserialize;
 
-mod private_imports;
+pub(super) mod private_imports;
 mod scopes;
 pub(super) use scopes::{class_member_identities, private_local_identities};
 
@@ -541,7 +541,7 @@ fn declaration_targets<'a>(
     })
 }
 
-fn module_specifiers<'a>(
+pub(super) fn module_specifiers<'a>(
     file: &'a SelectedFile<'_>,
 ) -> impl Iterator<Item = rift_syntax::ByteRange> + 'a {
     let reexports = file
@@ -608,7 +608,10 @@ pub(super) struct NestedManifest {
 
 /// Directories below the package root whose own manifest names another package, or cannot
 /// be read.
-fn foreign_directories(input: &ModulePlacementInput<'_>, package: &str) -> BTreeSet<String> {
+pub(super) fn foreign_directories(
+    input: &ModulePlacementInput<'_>,
+    package: &str,
+) -> BTreeSet<String> {
     input
         .files()
         .iter()
@@ -625,7 +628,7 @@ fn foreign_directories(input: &ModulePlacementInput<'_>, package: &str) -> BTree
         .collect()
 }
 
-fn is_foreign(path: &str, foreign: &BTreeSet<String>) -> bool {
+pub(super) fn is_foreign(path: &str, foreign: &BTreeSet<String>) -> bool {
     path.split('/').any(|segment| segment == "node_modules")
         || path
             .match_indices('/')

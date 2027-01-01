@@ -476,7 +476,7 @@ impl PackageAnalyzer {
             &sources,
             input.frameworks(),
             input.limits().syntax(),
-            &|| false,
+            &|| input.cancelled(),
         )?;
         let mut warnings = context.warnings().to_vec();
         let mut syntax_work = crate::PackageSyntaxWork {
@@ -496,6 +496,9 @@ impl PackageAnalyzer {
         }
         analyzed.sort_by(|left, right| left.file.path().cmp(right.file.path()));
         let namespace = place_namespace(&input, &mut analyzed)?;
+        if input.cancelled() {
+            return errors::index::workspace_cancelled().fail();
+        }
         join::join_modules(&mut analyzed);
         let mut semantics = assemble_package_graph(&input, &analyzed, &namespace, revision)?;
         let (mut publication, notebook_cells) = publish(
@@ -508,6 +511,9 @@ impl PackageAnalyzer {
         publication
             .edges
             .sort_by(rift_protocol::index::StoredEdge::stored_order);
+        if input.cancelled() {
+            return errors::index::workspace_cancelled().fail();
+        }
         Ok(PackageAnalysis {
             publication,
             files: analyzed,

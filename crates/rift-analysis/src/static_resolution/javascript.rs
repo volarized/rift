@@ -196,12 +196,11 @@ impl ModuleContext {
             {
                 packages.record(directory, source.text(), manifest, &mut work);
             }
-            if let Some(manifest) = manifest.as_ref().filter(|_| is_local) {
-                if manifest.get("imports").is_some()
-                    && let Some(routes) = PackageRoutes::stated_imports(source.text())
-                {
-                    imports.entry(directory.to_owned()).or_insert(routes);
-                }
+            if let Some(manifest) = manifest.as_ref().filter(|_| is_local)
+                && manifest.get("imports").is_some()
+                && let Some(routes) = PackageRoutes::stated_imports(source.text())
+            {
+                imports.entry(directory.to_owned()).or_insert(routes);
             }
             modes
                 .entry(directory.to_owned())

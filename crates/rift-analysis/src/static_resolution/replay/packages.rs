@@ -222,10 +222,10 @@ impl JavaScriptContext {
                 specifier,
                 reader,
             } => {
-                packages.answer(modules, directory, specifier, *reader, work)
+                packages.answer(modules, directory, specifier, *reader, work, None)
                     == now
                         .packages
-                        .answer(&now.modules, directory, specifier, *reader, work)
+                        .answer(&now.modules, directory, specifier, *reader, work, None)
             }
         }
     }

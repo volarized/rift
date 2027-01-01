@@ -13,7 +13,8 @@ use super::{
     declaration_targets, is_declaration_file, is_foreign, is_script, selected_source_is_valid,
 };
 
-pub(super) type PackageScopes<'a> = BTreeMap<&'a str, Option<NestedManifest>>;
+pub(in crate::analyzer::module::typescript) type PackageScopes<'a> =
+    BTreeMap<&'a str, Option<NestedManifest>>;
 
 /// Retains the reached modules within each target's nearest package scope.
 pub(super) fn reached_modules(
@@ -38,7 +39,7 @@ pub(super) fn reached_modules(
     admitted
 }
 
-pub(super) fn package_scopes<'input>(
+pub(in crate::analyzer::module::typescript) fn package_scopes<'input>(
     input: &'input ModulePlacementInput<'_>,
 ) -> PackageScopes<'input> {
     input
@@ -61,11 +62,47 @@ pub(super) fn is_commonjs(
     metadata: &PackageMetadata,
     scopes: &PackageScopes<'_>,
 ) -> bool {
-    let loader = match nearest_scope(file.path.as_str(), scopes) {
+    file_loader(file, metadata, scopes) == Some(Loader::CommonJs)
+}
+
+fn file_loader(
+    file: &SelectedFile<'_>,
+    metadata: &PackageMetadata,
+    scopes: &PackageScopes<'_>,
+) -> Option<Loader> {
+    match nearest_scope(file.path.as_str(), scopes) {
         None => runtime::loader(file, metadata.module_type),
         Some((_, manifest)) => manifest.and_then(|manifest| runtime::nested_loader(file, manifest)),
+    }
+}
+
+/// Follow the same checked bindings as a private import. A dynamic import
+/// always uses the module loader, including in a `CommonJS` source.
+pub(in crate::analyzer::module::typescript) fn relative_targets(
+    files: &PackageFiles<'_>,
+    file: &SelectedFile<'_>,
+    metadata: &PackageMetadata,
+    scopes: &PackageScopes<'_>,
+) -> BTreeSet<ProjectPath> {
+    let Some(loader) = file_loader(file, metadata, scopes) else {
+        return BTreeSet::new();
     };
-    loader == Some(Loader::CommonJs)
+    let mut targets = runtime::specifiers(file, loader)
+        .into_iter()
+        .filter_map(|specifier| files.relative_runtime(file.path, &specifier, loader))
+        .collect::<BTreeSet<_>>();
+    if let Some(facts) = file.syntax.static_facts() {
+        targets.extend(
+            facts
+                .javascript_dynamic_imports()
+                .iter()
+                .filter_map(|range| {
+                    let specifier = super::super::binding_name(file.source, *range)?;
+                    files.relative_runtime(file.path, &specifier, Loader::Module)
+                }),
+        );
+    }
+    targets
 }
 
 fn declaration_modules(
