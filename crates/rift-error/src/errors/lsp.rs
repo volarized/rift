@@ -58,9 +58,11 @@ error_namespace! {
     }
 
     engine_launch_failed {
-        message = "language engine could not start",
-        action = "check the configured program and process limits",
+        message = "language server {program} could not start: {reason}",
+        action = "check the program and process limits or correct the language server setting",
         fields = {
+            program: required(string),
+            reason: required(string),
             source: required(source),
         },
     }

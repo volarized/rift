@@ -983,3 +983,21 @@ async fn with_the_global_index_off_a_flow_into_the_standard_library_ends_at_a_na
     task.await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn flows_and_ranked_flow_search_keep_the_language_server_start_refusal() -> TestResult {
+    use crate::engine_facts::{missing_server, start_refusal};
+
+    let (_directory, client, task) = missing_server().await?;
+    let main = captured_seed(&client, "main", "index.ts").await?;
+    let leaf = captured_seed(&client, "leaf", "index.ts").await?;
+    let request = serde_json::json!({"from": main, "to": leaf});
+    let failure = start_refusal(&client, "flows", &request).await?;
+    let ranked = serde_json::to_value(workspace_client::query::tool_params(&flows(""))?)?;
+    assert_eq!(start_refusal(&client, "search", &ranked).await?, failure);
+    let edges = serde_json::json!({"symbol": main, "direction": "out"});
+    assert_eq!(start_refusal(&client, "edges", &edges).await?, failure);
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}

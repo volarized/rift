@@ -561,7 +561,11 @@ impl EngineSession {
         let spawned = ProcessTree::spawn(&launch, workspace_root).await;
         let (child, stdin, stdout, stderr) = rift_tracing::traced!(
             "EngineSession::start",
-            spawned.map_err(|source| errors::lsp::engine_launch_failed().source(source).error())
+            spawned.map_err(|source| errors::lsp::engine_launch_failed()
+                .program(launch.program.as_str())
+                .reason(source.to_string())
+                .source(source)
+                .error())
         )?;
         rift_tracing::info!(
             component = "engine",
@@ -2054,6 +2058,8 @@ mod tests {
     #[test]
     fn engine_errors_keep_registered_identity_and_sources() {
         let launch = errors::lsp::engine_launch_failed()
+            .program("example-server")
+            .reason("spawn torn down")
             .source(std::io::Error::other("spawn torn down"))
             .error();
         assert_eq!(launch.slug(), errors::lsp::engine_launch_failed::SLUG);

@@ -211,10 +211,23 @@ async fn failed_starts_spend_the_restart_budget() {
         .expect_err("the program cannot be started");
     assert_eq!(error.slug(), errors::lsp::engine_launch_failed::SLUG);
     assert!(std::error::Error::source(&error).is_some());
+    let cause = std::error::Error::source(&error)
+        .expect("spawn error")
+        .to_string();
+    for detail in [
+        "rift_absent_engine",
+        cause.as_str(),
+        "[lsp.fake]",
+        "rift.toml",
+    ] {
+        assert!(error.to_string().contains(detail), "{error}");
+    }
     let refused = references_through(&pool, "rust")
         .await
         .expect_err("the spent budget refuses another start");
-    assert_eq!(refused.slug(), errors::lsp::engine_ended::SLUG);
+    assert_eq!(refused.slug(), errors::lsp::engine_launch_failed::SLUG);
+    assert_eq!(refused.to_string(), error.to_string());
+    assert_eq!(rift_error::causes(&refused), rift_error::causes(&error));
 }
 
 /// A restart that left the window stops counting against the budget.
@@ -235,7 +248,9 @@ async fn restart_budget_frees_once_its_window_passes() {
     let refused = references_through(&pool, "rust")
         .await
         .expect_err("the spent budget refuses another start");
-    assert_eq!(refused.slug(), errors::lsp::engine_ended::SLUG);
+    assert_eq!(refused.slug(), errors::lsp::engine_launch_failed::SLUG);
+    assert_eq!(refused.to_string(), failed.to_string());
+    assert_eq!(rift_error::causes(&refused), rift_error::causes(&failed));
     tokio::time::advance(std::time::Duration::from_secs(1)).await;
     let freed = references_through(&pool, "rust")
         .await
@@ -565,4 +580,50 @@ async fn shutdown_replaced_by_ends_only_the_engines_the_replacement_drops() {
         .await
         .expect("the shared engine keeps serving through the replacement pool");
     replacement.shutdown().await;
+}
+
+/// A server that spawns but refuses initialize has no session to answer any method.
+/// Its refusal stays with that server when another process in the pool fails too.
+#[tokio::test]
+async fn each_server_keeps_its_own_start_failure() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let mut broken = answers(&[], &["rust"]);
+    let refusal = refused_response(0, -32603, "toolchain unavailable");
+    broken.command = Some(
+        rift_protocol::configuration::CommandInput::ProgramAndArguments(vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            format!("printf '%s' '{refusal}'; sleep 0.2"),
+        ]),
+    );
+    broken.restart.attempts = 0;
+    let mut absent = absent_program(&["python"]);
+    absent.restart.attempts = 0;
+    let pool = pool_of(
+        workspace.path(),
+        vec![("first", broken), ("second", absent)],
+    );
+    for _ in 0..2 {
+        let rust = references_through(&pool, "rust")
+            .await
+            .expect_err("initialize refused");
+        assert_eq!(rust.slug(), errors::lsp::engine_launch_failed::SLUG);
+        for detail in [
+            "server sh",
+            "initialize",
+            "toolchain unavailable",
+            "[lsp.first]",
+        ] {
+            assert!(rust.to_string().contains(detail), "{rust}");
+        }
+        let python = references_through(&pool, "python")
+            .await
+            .expect_err("missing program");
+        assert!(python.to_string().contains("[lsp.second]"), "{python}");
+        assert!(
+            python.to_string().contains("rift_absent_engine"),
+            "{python}"
+        );
+    }
+    pool.shutdown().await;
 }

@@ -1614,3 +1614,36 @@ async fn the_edges_of_the_project_are_assembled_by_one_question_at_a_time()
     }
     Ok(())
 }
+
+#[test]
+fn engine_inventory_refuses_a_failed_start_before_admitting_static_edges() {
+    use rift_error::errors::lsp;
+
+    for failure in [
+        lsp::engine_program_absolute()
+            .program("/work/example-project/server")
+            .error(),
+        lsp::engine_program_empty().error(),
+        lsp::engine_launch_failed()
+            .program("server")
+            .reason("timed out writing initialized")
+            .source(std::io::Error::other("write timed out"))
+            .error(),
+    ] {
+        let expected = failure.to_string();
+        let mut read = InventoryRead::default();
+        let refused = EngineCoverage::default()
+            .admit(&mut read, Err(failure))
+            .expect_err("start failure");
+        assert_eq!(refused.to_string(), expected);
+    }
+    let mut read = InventoryRead::default();
+    let timeout = lsp::engine_timed_out()
+        .method("textDocument/references")
+        .timeout_ms(500_u64)
+        .error();
+    EngineCoverage::default()
+        .admit(&mut read, Err(timeout))
+        .expect("an exchange can leave partial edges");
+    assert!(read.partial);
+}
