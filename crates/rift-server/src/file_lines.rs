@@ -6,6 +6,8 @@ use rift_core::line::{line_of, line_starts};
 
 #[cfg(test)]
 thread_local! {
+    /// Most file tables held together by one scan.
+    pub(crate) static PEAK_LINE_TABLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The texts this thread scanned for their line starts.
     pub(crate) static SCANNED_TEXTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -29,7 +31,41 @@ impl FileLines {
         let starts = line_starts(text);
         let line = line_of(&starts, offset);
         self.starts.insert(path.to_owned(), starts);
+        #[cfg(test)]
+        PEAK_LINE_TABLES.set(PEAK_LINE_TABLES.get().max(self.starts.len()));
         line
+    }
+}
+
+/// Lines for offsets visited in file and byte order. Keep only the end
+/// of the current line, even in a file with millions of blank lines.
+#[derive(Default)]
+pub(crate) struct OrderedLines {
+    path: String,
+    end: usize,
+    line: u64,
+}
+
+impl OrderedLines {
+    pub(crate) fn line(&mut self, path: &str, text: &str, offset: u64) -> u64 {
+        if self.path != path {
+            #[cfg(test)]
+            SCANNED_TEXTS.set(SCANNED_TEXTS.get() + 1);
+            path.clone_into(&mut self.path);
+            self.end = 0;
+            self.line = 0;
+        }
+        let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+        if self.end <= offset {
+            for line in rift_core::line::lines_inclusive(&text[self.end..]) {
+                self.end += line.len();
+                self.line += 1;
+                if self.end > offset {
+                    break;
+                }
+            }
+        }
+        self.line.max(1)
     }
 }
 

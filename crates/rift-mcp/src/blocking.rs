@@ -1098,7 +1098,7 @@ impl<Kind: LaneKind> WorkCapacity for LentPermit<Kind> {
         let mut held = self.held();
         held.as_ref()?;
         let charge = self.lane.memory.listing();
-        charge(bytes).ok()?;
+        charge(bytes, 0).ok()?;
         Some((&self.lane.rayon_pool, Box::new((held.take()?, charge))))
     }
 

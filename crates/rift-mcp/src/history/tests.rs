@@ -365,6 +365,7 @@ async fn a_served_sync_pass_holds_every_selected_revision_across_worktrees() -> 
         .await?
         .ok_or("a committed workspace opens its history store")?;
     let work = super::PassWork {
+        memory: Arc::clone(&task.builds.memory),
         pool: task.builds.pool().ok_or("history worker pool")?,
         store: Arc::clone(&task.store),
         open: opened.open,
@@ -402,6 +403,7 @@ async fn a_pass_beside_another_filler_counts_the_held_revisions_within_its_bound
         .await?
         .ok_or("a committed workspace opens its history store")?;
     let work = super::PassWork {
+        memory: Arc::clone(&task.builds.memory),
         pool: task.builds.pool().ok_or("history worker pool")?,
         store: Arc::clone(&task.store),
         open: opened.open,
@@ -939,6 +941,90 @@ fn rebuilding_gate(
     (rebuild, gate)
 }
 
+/// A history comparison must reserve its rows, but never pause behind itself.
+#[tokio::test]
+async fn comparison_memory_counts_history_and_releases_it_after_the_turn() -> TestResult {
+    let directory = committed_workspace("")?;
+    let (starts, gate) = counting_gate();
+    let mut task = history_task(directory.path(), Some(gate))?;
+    let budget = Arc::new(crate::memory::MemoryBudget::new(1).with_usage(|| 0));
+    task.builds.memory = Arc::clone(&budget);
+    task.fill(None, &CancellationToken::new()).await;
+    assert_eq!(held(&task)?, 2);
+    assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(budget.peak_reservations(), 1);
+    assert!(budget.syntax(1).is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn comparison_budget_served_sync_returns_the_turn_before_waiting() -> TestResult {
+    let directory = committed_workspace("")?;
+    let root = directory.path();
+    let task = history_task(root, None)?;
+    let configuration = ConfigurationState::accept(root);
+    let opened = OpenedStore::open_with_owner(
+        local_workspace(root)?,
+        &configuration,
+        &configuration.history_configuration(),
+        ANALYZER_A,
+    )()
+    .ok_or("history store")?;
+    let memory = Arc::new(crate::memory::MemoryBudget::new(100).with_usage(|| 0));
+    let client = memory.admit(70, false).await?;
+    let work = super::PassWork {
+        pool: task.builds.pool().ok_or("pool")?,
+        memory: Arc::clone(&memory),
+        store: Arc::clone(&task.store),
+        open: opened.open,
+        stop: CancellationToken::new(),
+    };
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    let pass = super::HistoryPass {
+        revisions: None,
+        full: true,
+        answer,
+    };
+    let mut running = std::pin::pin!(super::run_pass(None, &work, pass));
+    tokio::select! {
+        biased;
+        () = memory.released_reservation() => {}
+        _ = &mut running => return Err("sync finished beside a conflicting client".into()),
+    }
+    let turn = rift_server::AnalysisTurn::acquire().await.ok_or("turn")?;
+    assert_eq!(held(&task)?, 0);
+    drop(turn);
+    drop(client);
+    assert!(running.await.is_some());
+    assert_eq!(answered.await??, 2);
+    Ok(())
+}
+
+/// A charge can fail after analysis starts, while the client alone still fits.
+#[tokio::test]
+async fn comparison_budget_returns_the_worker_and_retries_the_pending_commit() -> TestResult {
+    let directory = committed_workspace("")?;
+    let (starts, gate) = counting_gate();
+    let mut task = history_task(directory.path(), Some(gate))?;
+    task.builds = crate::blocking::WorkerLanes::isolated(1).gate;
+    task.bounds.reads_wait = Duration::ZERO;
+    let budget = Arc::new(crate::memory::MemoryBudget::new(100).with_usage(|| 0));
+    task.builds.memory = Arc::clone(&budget);
+    let client = budget.admit(70, false).await?;
+    let stop = CancellationToken::new();
+    let filler = task.fill(None, &stop).await;
+    assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(task.store.reader().connect()?.held()?.is_empty());
+    assert!(task.resume.is_some());
+    assert!(budget.syntax(30).is_some());
+    drop(client);
+    task.fill(filler, &stop).await;
+    let commits = task.store.reader().connect()?.held()?;
+    assert_eq!(commits.len(), 2);
+    assert!(commits.values().all(|commit| commit.failure.is_none()));
+    Ok(())
+}
+
 #[tokio::test]
 async fn memory_pressure_hands_back_the_fill_until_the_request_ends() -> TestResult {
     let directory = committed_workspace("")?;
@@ -1088,9 +1174,10 @@ async fn a_started_commit_finishes_when_the_read_wait_is_spent() -> TestResult {
             101
         }
     }));
-    let _memory = task.builds.memory.admit(1, false).await?;
+    let memory = task.builds.memory.admit(1, false).await?;
     let _read = task.builds.reading();
     let pause = super::BuildPause {
+        blocked: Arc::default(),
         builds: task.builds.clone(),
         reads: ReadsWait::new(Duration::ZERO),
         writer: Arc::clone(&task.writer),
@@ -1100,7 +1187,23 @@ async fn a_started_commit_finishes_when_the_read_wait_is_spent() -> TestResult {
     let result = task
         .analyze(&plan.pending()[0], (&pause, task.bounds.build_pause))
         .await;
+    assert!(matches!(result, super::TriedCommit::Paused));
+    assert!(
+        pause.blocked.get().is_some(),
+        "only the charge can pause this commit"
+    );
+    assert!(task.builds.memory.blocks_history());
+    drop(memory);
+    // The read is still active, but the client has returned its memory.
+    let resumed = super::BuildPause {
+        blocked: Arc::default(),
+        ..pause
+    };
+    let result = task
+        .analyze(&plan.pending()[0], (&resumed, task.bounds.build_pause))
+        .await;
     assert!(matches!(result, super::TriedCommit::Analyzed(_)));
+    let _next = task.builds.memory.admit(1, false).await?;
     assert!(
         task.builds.memory.blocks_history(),
         "the next commit must wait"
@@ -1241,6 +1344,7 @@ async fn the_fill_finishes_during_an_endless_series_of_reads() -> TestResult {
 async fn an_edit_holds_the_fill_until_the_reads_after_it_ended() -> TestResult {
     let builds = CollectionGate::new(None);
     let pause = super::BuildPause {
+        blocked: Arc::default(),
         builds: builds.clone(),
         reads: ReadsWait::new(READS_WAIT_MAX),
         writer: Arc::new(super::StoreWriter::unserved().0),
@@ -2213,13 +2317,15 @@ fn a_served_pass_goes_on_past_a_commit_it_cannot_analyze() -> TestResult {
         .ok_or("analysis turn")?;
     let selected = super::write_pass(
         &mut turn,
+        &task.builds.memory,
         &mut filler,
         &*opened.open,
         (None, false),
+        None,
         &|| false,
     )?;
 
-    assert_eq!(selected, 3);
+    assert!(matches!(selected, super::PassStep::Written(3)));
     let stored = filler.held()?;
     assert_eq!(stored.len(), 4);
     assert!(stored[&side].failure.is_some());

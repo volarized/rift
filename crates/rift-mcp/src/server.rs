@@ -4942,6 +4942,7 @@ impl RiftMcp {
                 let reads = if let Some(held) = held {
                     Ok(held)
                 } else {
+                    let listing = memory.listing();
                     ReadService::at_source_state(
                         (&root, rift_protocol::identity::SymbolNamespace::Local),
                         &selection,
@@ -4953,7 +4954,7 @@ impl RiftMcp {
                         (&cancelled, &|| {
                             files.fetch_add(1, Ordering::Relaxed);
                         }),
-                        &memory.listing(),
+                        &|bytes| listing(bytes, 0),
                     )
                 };
                 let reads = match reads {

@@ -244,11 +244,12 @@ impl CommitPair {
     /// Returns selection, comparison and cancellation failures.
     pub fn build(
         &self,
+        charge: &super::Charge<'_>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<CommitComparison, RiftError> {
         let compared = Comparison::compare(
             self.sides(None, cancelled)?,
-            self.reads(),
+            self.reads().with_listing(charge),
             self.checkout.reads.workspace_limits(),
             cancelled,
         )?;

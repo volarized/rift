@@ -24,7 +24,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use rift_error::errors;
@@ -171,6 +171,7 @@ pub(crate) struct HistoryLane {
 /// process fills it, the lane's selected history, and the lane's stop.
 #[derive(Clone)]
 struct PassWork {
+    memory: Arc<crate::memory::MemoryBudget>,
     pool: Arc<crate::blocking::BuildPool>,
     store: Arc<HistoryStore>,
     open: AnalysisFactory,
@@ -376,6 +377,8 @@ impl StoreWriter {
 /// What a running fill gives way to, and what ends its pause.
 #[derive(Clone)]
 struct BuildPause {
+    /// Set only when the comparison needs space held by another operation.
+    blocked: Arc<OnceLock<u64>>,
     builds: CollectionGate,
     /// How long the fill still waits for reads.
     reads: ReadsWait,
@@ -617,29 +620,47 @@ async fn run_pass(
         let _ = answer.send(observed);
         return None;
     };
-    let stop = work.stop.clone();
-    let pool = Arc::clone(&work.pool);
-    let Some(mut turn) = (tokio::select! {
-        () = stop.cancelled() => None,
-        turn = AnalysisTurn::acquire() => turn,
-    }) else {
-        let _ = answer.send(Err("the history lane stopped".to_owned()));
-        return Some(filler);
-    };
-    let done = crate::blocking::on_build(&pool, move || {
-        if stop.is_cancelled() {
-            return (filler, Err("the history lane stopped".to_owned()));
+    let mut filler = filler;
+    let mut resume = None;
+    let outcome = loop {
+        let Some(mut turn) = (tokio::select! {
+            () = work.stop.cancelled() => None,
+            turn = AnalysisTurn::acquire() => turn,
+        }) else {
+            break Err("the history lane stopped".to_owned());
+        };
+        let pass = work.clone();
+        let done = crate::blocking::on_build(&work.pool, move || {
+            let outcome = write_pass(
+                &mut turn,
+                &pass.memory,
+                &mut filler,
+                &*pass.open,
+                (revisions, full),
+                resume,
+                &|| pass.stop.is_cancelled(),
+            );
+            (filler, outcome)
+        })
+        .await;
+        let Ok((returned, step)) = done else {
+            let _ = answer.send(Err("the history pass panicked".to_owned()));
+            return None;
+        };
+        filler = returned;
+        match step {
+            Ok(PassStep::Written(count)) => break Ok(count),
+            Err(error) => break Err(error),
+            Ok(PassStep::Waiting(plan, blocked)) => {
+                // Both the worker and the process-wide analysis turn are free.
+                // Keep the cursor even for a full sync, which rewrites held commits.
+                resume = Some(plan);
+                tokio::select! {
+                    () = work.stop.cancelled() => break Err("the history lane stopped".to_owned()),
+                    () = work.memory.history_ready(Some(blocked)) => {}
+                }
+            }
         }
-        let mut filler = filler;
-        let outcome = write_pass(&mut turn, &mut filler, &*open, (revisions, full), &|| {
-            stop.is_cancelled()
-        });
-        (filler, outcome)
-    })
-    .await;
-    let Ok((filler, outcome)) = done else {
-        let _ = answer.send(Err("the history pass panicked".to_owned()));
-        return None;
     };
     let _ = answer.send(outcome);
     Some(filler)
@@ -788,6 +809,7 @@ impl HistoryLane {
         let writer = StoreWriter::of(&opened.store);
         let store = Arc::new(opened.store);
         let pass = PassWork {
+            memory: Arc::clone(&builds.memory),
             pool: builds.pool()?,
             store: Arc::clone(&store),
             open: Arc::clone(&opened.open),
@@ -1009,6 +1031,7 @@ struct HistoryTask {
 
 /// What a new plan cannot read from the store after a handback.
 struct InterruptedFill {
+    blocked: Option<u64>,
     reads: ReadsWait,
     next: Option<rift_history::ResolvedRevision>,
     build_pause: Duration,
@@ -1110,7 +1133,7 @@ impl HistoryTask {
                 let started = tokio::time::Instant::now();
                 tokio::select! {
                     () = cancellation.cancelled() => return,
-                    () = self.builds.memory.history_ready() => {}
+                    () = self.builds.memory.history_ready(resume.blocked) => {}
                 }
                 resume.reads.spend(started.elapsed());
                 continue;
@@ -1225,6 +1248,7 @@ impl HistoryTask {
             .map_or(self.bounds.build_pause, |held| held.build_pause);
         let mut carried: Option<AnalyzedCommit> = None;
         let pause = BuildPause {
+            blocked: Arc::default(),
             builds: self.builds.clone(),
             reads: resume.map_or_else(|| ReadsWait::new(self.bounds.reads_wait), |held| held.reads),
             writer: Arc::clone(&self.writer),
@@ -1269,9 +1293,7 @@ impl HistoryTask {
                 );
             }
             let first = carried.take();
-            let remaining = &mut pending;
-            let (pause, left) = (&pause, &mut left);
-            let task = &*self;
+            let (task, remaining, pause, left) = (&*self, &mut pending, &pause, &mut left);
             let batch = rift_tracing::traced!(
                 component = "history",
                 operation = "history.batch",
@@ -1332,7 +1354,7 @@ impl HistoryTask {
         if pause.cancellation.is_cancelled() {
             return true;
         }
-        let busy = self.builds.memory.blocks_history();
+        let busy = pause.blocked.get().is_some() || self.builds.memory.blocks_history();
         if busy {
             self.analysis.clear_objects();
         }
@@ -1348,6 +1370,7 @@ impl HistoryTask {
                 .chain(carried.map(|commit| commit.record().id.clone()))
                 .collect();
             self.resume = Some(InterruptedFill {
+                blocked: pause.blocked.get().copied(),
                 reads: pause.reads.clone(),
                 next: pending.first().map(PendingCommit::revision).cloned(),
                 build_pause: left,
@@ -1476,7 +1499,10 @@ impl HistoryTask {
             match self.analyze(next, (pause, *left)).await {
                 TriedCommit::Paused => {
                     // This commit is still pending. Keep what remains of its pause.
-                    if single || self.builds.memory.blocks_history() {
+                    if single
+                        || pause.blocked.get().is_some()
+                        || self.builds.memory.blocks_history()
+                    {
                         break;
                     }
                     *left = pause.give_way(*left).await;
@@ -1569,7 +1595,8 @@ impl HistoryTask {
                 component = "history",
                 operation = "history.analyze",
                 {
-                    analysis.analyze_on_turn(&mut turn, &commit, &stopped)
+                    let charge = pause.builds.memory.history_comparison(&pause.blocked);
+                    analysis.analyze_on_turn(&mut turn, &commit, &charge, &stopped)
                 }
             );
             match analyzed {
@@ -1579,6 +1606,7 @@ impl HistoryTask {
                     analysis.clear_objects();
                     Ok(TriedCommit::Ended)
                 }
+                Err(_) if pause.blocked.get().is_some() => Ok(TriedCommit::Paused),
                 Err(error) => TriedCommit::failed(&analysis, &commit, Some(&error)),
             }
         })
@@ -1777,28 +1805,58 @@ fn fill_failed(error: &str) {
     );
 }
 
+struct PassPlan {
+    analysis: HistoryAnalysis,
+    plan: FillPlan,
+    next: usize,
+}
+
+enum PassStep {
+    Written(usize),
+    Waiting(Box<PassPlan>, u64),
+}
+
 /// Plans the selected history against what `filler` holds, writes each owed commit in a
 /// transaction of its own, and answers how many selected commits the store then holds
 /// analyzed.
 fn write_pass(
     turn: &mut AnalysisTurn,
+    memory: &Arc<crate::memory::MemoryBudget>,
     filler: &mut StoreFiller,
     open: &(dyn Fn(Option<u64>) -> Result<HistoryAnalysis, RiftError> + Send + Sync),
     (revisions, full): (Option<u64>, bool),
+    resume: Option<Box<PassPlan>>,
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<usize, String> {
-    let analysis = open(revisions).map_err(|error| error.to_string())?;
-    let held = if full {
-        std::collections::HashMap::new()
+) -> Result<PassStep, String> {
+    if cancelled() {
+        return Err("the history lane stopped".to_owned());
+    }
+    let mut pass = if let Some(pass) = resume {
+        pass
     } else {
-        filler.held().map_err(|error| error.to_string())?
+        let analysis = open(revisions).map_err(|error| error.to_string())?;
+        let held = if full {
+            std::collections::HashMap::new()
+        } else {
+            filler.held().map_err(|error| error.to_string())?
+        };
+        let plan = analysis.plan(&held).map_err(|error| error.to_string())?;
+        Box::new(PassPlan {
+            analysis,
+            plan,
+            next: 0,
+        })
     };
-    let plan = analysis.plan(&held).map_err(|error| error.to_string())?;
-    for pending in plan.pending() {
+    while let Some(pending) = pass.plan.pending().get(pass.next) {
         if cancelled() {
             break;
         }
-        match analysis.analyze_on_turn(turn, pending, cancelled) {
+        let blocked = OnceLock::new();
+        let charge = memory.history_comparison(&blocked);
+        match pass
+            .analysis
+            .analyze_on_turn(turn, pending, &charge, cancelled)
+        {
             Ok(Some(analyzed)) => {
                 filler
                     .write_batch(&[analyzed.into_record()])
@@ -1806,12 +1864,19 @@ fn write_pass(
                 crate::metrics::HISTORY_REVISIONS.add(1);
             }
             Ok(None) => break,
-            Err(error) => record_unanalyzed(filler, &analysis, pending, &error)
-                .map_err(|error| error.to_string())?,
+            Err(error) => {
+                if let Some(&wait) = blocked.get() {
+                    pass.analysis.clear_objects();
+                    return Ok(PassStep::Waiting(pass, wait));
+                }
+                record_unanalyzed(filler, &pass.analysis, pending, &error)
+                    .map_err(|error| error.to_string())?;
+            }
         }
+        pass.next += 1;
     }
     let held = filler.held().map_err(|error| error.to_string())?;
-    Ok(selected_held(&plan, &held))
+    Ok(PassStep::Written(selected_held(&pass.plan, &held)))
 }
 
 /// How many selected commits the store holds analyzed, read through a read

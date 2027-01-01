@@ -180,12 +180,13 @@ impl RiftMcp {
                     None
                 };
                 let inputs = Arc::clone(&selected);
+                let charge = lanes.memory.listing();
                 lanes
                     .comparison_step(token.clone(), move |stop| {
                         let _held = (guard, awaited);
                         let ended = || stop.is_cancelled();
                         check()?;
-                        let answer = inputs.build(&ended)?;
+                        let answer = inputs.build(&charge, &ended)?;
                         check()?;
                         if ended() || !inputs.current() {
                             return errors::server::read_cancelled().fail();

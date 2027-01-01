@@ -211,9 +211,8 @@ impl<'a> Held<'a> {
 
     /// Whether it is certain that this side, which names no file at `path`, has none there.
     fn lacks(&self, path: &ProjectPath, unreadable: &Unreadable) -> bool {
-        let selected = self.side.selected.as_ref();
         !self.side.leaves_out(path)
-            && selected.is_none_or(|selected| selected.covers(path.as_str()))
+            && self.side.git_covers(path)
             && !unreadable.names(path.as_str())
     }
 
