@@ -901,7 +901,25 @@ fn references(
             locations.push(json!({ "uri": uri, "range": range }));
         }
     }
+    sort_locations(&mut locations);
     Ok(Value::Array(locations))
+}
+
+fn sort_locations(locations: &mut [Value]) {
+    fn key(value: &Value) -> (&str, [Option<u64>; 4], Option<&str>) {
+        let range = &value["range"];
+        (
+            value["uri"].as_str().unwrap_or_default(),
+            [
+                range["start"]["line"].as_u64(),
+                range["start"]["character"].as_u64(),
+                range["end"]["line"].as_u64(),
+                range["end"]["character"].as_u64(),
+            ],
+            value["name"].as_str(),
+        )
+    }
+    locations.sort_by(|left, right| key(left).cmp(&key(right)));
 }
 
 /// Keeps semantic reads from resetting ty's open-file inputs for an already open file.

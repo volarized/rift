@@ -98,6 +98,7 @@ fn navigation_locations(
             locations.push(json!({"uri": uri, "range": range}));
         }
     }
+    super::sort_locations(&mut locations);
     Ok(Value::Array(locations))
 }
 
@@ -149,6 +150,7 @@ fn type_items(
             "selectionRange": range_at(text.as_str(), item.selection_range)?,
         }));
     }
+    super::sort_locations(&mut prepared);
     Ok(Value::Array(prepared))
 }
 
@@ -350,6 +352,75 @@ mod tests {
         assert_eq!(type_targets_after(FUNCTION_FIRST, LEAF), [BUILTINS; 3]);
         assert_eq!(type_targets_after(ALIAS_FIRST, ITEM), [""; 0]);
         assert_eq!(type_targets_after(FUNCTION_FIRST, ITEM), [""; 0]);
+    }
+
+    #[test]
+    fn cross_module_aliases_keep_navigation_and_references_in_both_orders() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        std::fs::write(root.join("m1.py"), "from typing import Dict, TYPE_CHECKING\nif TYPE_CHECKING:\n    from m2 import B\n\nA = Dict[str, \"B\"]\n\ndef make_a() -> A: ...\n").expect("m1");
+        std::fs::write(root.join("m2.py"), "from typing import List, Tuple, Union\nimport m1\n\nB = Union[str, List[\"m1.A\"], Tuple[\"B\"]]\n\ndef make_b() -> B: ...\n").expect("m2");
+        std::fs::write(root.join("m3.py"), "from m1 import make_a, A\nfrom m2 import make_b, B\n\ndef use(a: A, b: B):\n    return make_a()[\"k\"]\n").expect("m3");
+        let at = |file: &str, line, character| {
+            json!({
+                "textDocument": {"uri": super::super::path_to_uri(&root.join(file)).expect("URI")},
+                "position": {"line": line, "character": character},
+                "context": {"includeDeclaration":true},
+            })
+        };
+        let run = |first: Value, cold: bool| {
+            if cold {
+                super::super::lock_recovered(super::super::databases())
+                    .remove(&root.canonicalize().expect("root"));
+            }
+            super::super::with_database(root, |db, canonical_root| {
+                let exchange = Exchange {
+                    spelled_root: root,
+                    canonical_root,
+                    sent_text: None,
+                };
+                definitions(db, &exchange, &first)?;
+                let mut answers = Vec::new();
+                for params in [at("m3.py", 3, 11), at("m1.py", 4, 0), at("m1.py", 6, 16)] {
+                    answers.push(definitions(db, &exchange, &params)?);
+                    answers.push(prepare_types(db, &exchange, &params)?);
+                    answers.push(super::super::references(db, &exchange, &params)?);
+                }
+                Ok(answers)
+            })
+            .expect("navigation")
+        };
+        let direct = run(at("m1.py", 4, 0), true);
+        assert_ne!(direct[0], json!([]));
+        assert_ne!(direct[2], json!([]));
+        assert_eq!(direct, run(at("m3.py", 4, 11), true));
+        let path = root.join("m3.py");
+        let text = std::fs::read_to_string(&path).expect("before");
+        std::fs::write(&path, format!("{text}\n# saved\n")).expect("save");
+        super::super::opened_document(root, &at("m3.py", 0, 0));
+        assert_eq!(direct, run(at("m3.py", 4, 11), false));
+    }
+
+    #[test]
+    fn navigation_order_breaks_ties_by_end_and_name() {
+        let location = |uri: &str, end: u64, name: &str| json!({"uri":uri,"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":end}},"name":name});
+        let mut rows = [
+            location("b", 1, "A"),
+            location("a", 2, "B"),
+            location("a", 2, "A"),
+            location("a", 1, "B"),
+        ];
+        let expected = [
+            rows[3].clone(),
+            rows[2].clone(),
+            rows[1].clone(),
+            rows[0].clone(),
+        ];
+        super::super::sort_locations(&mut rows);
+        assert_eq!(rows, expected);
+        rows.reverse();
+        super::super::sort_locations(&mut rows);
+        assert_eq!(rows, expected);
     }
 
     /// A request ty does not end cannot be canceled from inside the process, so each
