@@ -391,7 +391,7 @@ impl CargoDependency {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{ExactPackageInput, ExactPackageLimits, PackageAnalyzer};
     use rift_core::{ContributionOrigin, SourceKind, SourceLocation, SourceUnitId};
@@ -399,7 +399,7 @@ mod tests {
 
     const TARGET: &str = "pub trait Serialize {}";
 
-    fn fixture(check: impl FnOnce(PackageDependency<'_>, ModulePlacementInput<'_>)) {
+    pub(crate) fn fixture(check: impl FnOnce(PackageDependency<'_>, ModulePlacementInput<'_>)) {
         let package = PackageIdentity {
             manager: "cargo".to_owned(),
             registry: "crates.io".to_owned(),

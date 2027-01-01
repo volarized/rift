@@ -5569,6 +5569,28 @@ mod tests {
     }
 
     #[test]
+    fn rust_dependency_publications_are_outside_local_replay() {
+        crate::input::with_dependency_fixture(|dependency, input| {
+            assert!(RustContext::captured(&input, &[]).is_none());
+            let dependencies = [dependency];
+            let package = input
+                .with_dependencies(&dependencies)
+                .expect("package witness");
+            assert!(RustContext::captured(&package, &[]).is_none());
+            let local = ModulePlacementInput::project(
+                &rift_protocol::identity::SymbolNamespace::Local,
+                input.language(),
+                input.files(),
+                input.context_sources(),
+                &[],
+                crate::ExactPackageLimits::new(8, 1_048_576),
+            )
+            .expect("local project");
+            assert!(local.with_dependencies(&dependencies).is_err());
+        });
+    }
+
+    #[test]
     fn rust_replay_context_holds_manifests_wherever_the_input_lists_them()
     -> Result<(), rift_error::RiftError> {
         let path = ProjectPath::new("Cargo.toml")?;

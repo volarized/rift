@@ -8032,3 +8032,46 @@ fn the_crate_root_distinguishes_a_test_and_library_named_check() {
     assert_eq!(prepared.rust_packages["a/b/src/wide.rs"], "a");
     assert_eq!(prepared.rust_packages["a/b/src/narrow.rs"], "a/b");
 }
+
+#[test]
+fn dependency_value_reads_share_the_defining_binding_in_both_passes() {
+    use rift_protocol::read::{EdgeDerivation, EdgeKind};
+    let target = local_alias_analysis(
+        &[
+            ("src/lib.rs", "pub mod imp; pub use crate::imp::FLAG;"),
+            (
+                "src/imp.rs",
+                "pub const FLAG: u8 = 1; pub trait NotValue {}",
+            ),
+        ],
+        "[package]\nname='serde_core'\nversion='1.0.228'\n[lib]\npath='src/lib.rs'\n",
+    );
+    let manifest = "[package]\nname='serde'\nversion='1.0.228'\n[lib]\npath='src/lib.rs'\n[dependencies]\nserde_core='=1.0.228'\n";
+    let source = "fn take(_: u8) {} pub fn run() { let _ = serde_core::FLAG; take(serde_core::FLAG); let _ = serde_core::imp::FLAG; let _ = serde_core::MISSING; let _ = serde_core::imp::NotValue; }";
+    for admitted in [false, true, false] {
+        let analysis = external_alias_analysis(
+            target.publication(),
+            &[("src/lib.rs", source)],
+            manifest,
+            admitted,
+        );
+        let reads = analysis
+            .publication()
+            .edges
+            .iter()
+            .filter(|edge| {
+                edge.kinds.contains(&EdgeKind::Reads) && edge.to.as_str().contains("/serde_core")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(reads.len(), if admitted { 3 } else { 0 });
+        for edge in reads {
+            assert_eq!(edge.to.as_str(), "rift://symbol/rust/serde_core/imp#FLAG");
+            assert_eq!(edge.derivation, EdgeDerivation::Resolution);
+            assert!(edge.target_source.is_some());
+            assert_eq!(
+                edge.target_revision.as_ref(),
+                Some(&target.publication().revision)
+            );
+        }
+    }
+}

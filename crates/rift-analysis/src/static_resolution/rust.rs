@@ -1417,20 +1417,13 @@ impl<'source> Namespaces<'source> {
         field: Target<'source>,
         work: &mut Work,
     ) -> Option<NamedType<'source>> {
-        // Function-pointer annotations describe an invocation's return owner,
-        // not a nominal value stored in the field itself.
-        if field
-            .symbol
-            .name_range
-            .is_some_and(|name| file.declared_types.contains_key(&name))
-        {
+        let [annotation] = file.facts.rust_pattern_bindings(field.symbol.name_range?) else {
             return None;
-        }
-        let reference = file.facts.references().iter().find(|reference| {
-            reference.role == rift_core::ReferenceRole::Type
-                && field.symbol.item_range.encloses(reference.target)
-        })?;
-        self.named_edge_type(file, reference.target, work)
+        };
+        let rift_syntax::StaticRustPatternSource::Type(head) = annotation.source else {
+            return None;
+        };
+        self.named_edge_type(file, head, work)
     }
 
     /// The nominal type of the field `field` at `path`, read in the crate `declared` that

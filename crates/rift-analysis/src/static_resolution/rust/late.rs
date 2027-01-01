@@ -22,7 +22,7 @@ use crate::analyzer::module::RustConfigurations;
 /// The stages in the order their rows join a publication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::static_resolution) enum RustStage {
-    /// Its external rows are the only ones of all stages.
+    /// External rows of this stage and argument values join together.
     ExternAliases,
     Receivers,
     Generics,

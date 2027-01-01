@@ -109,7 +109,7 @@ impl<'index, 'source> BehindAliases<'index, 'source> {
 
     /// Goes on with the argument where the type is a parameter of the innermost alias, and
     /// tells whether it is one. `None` for a parameter whose argument is not known.
-    fn take_argument(&mut self, work: &mut Work) -> Option<bool> {
+    pub(super) fn take_argument(&mut self, work: &mut Work) -> Option<bool> {
         let (file, range) = self.written;
         let name = file.text(range)?;
         let Some(alias) = self.aliases.last_mut() else {
@@ -582,8 +582,13 @@ impl<'source> Namespaces<'source> {
         // A nongeneric constructor also starts a scope. Its fields
         // cannot refer to a type parameter of the enclosing pattern.
         let (file, range) = behind.written;
-        let arguments = arguments_after(file, range, work)
-            .and_then(|range| argument_ranges(file, range))
+        let arguments = file
+            .facts
+            .rust_generics(range)
+            .map(<[ByteRange]>::to_vec)
+            .or_else(|| {
+                arguments_after(file, range, work).and_then(|range| argument_ranges(file, range))
+            })
             .unwrap_or_default();
         behind.aliases.push(AliasUse {
             used: Some(behind.written),
@@ -645,9 +650,9 @@ impl<'source> Namespaces<'source> {
                 continue;
             }
             if purpose == WrittenUse::Method
-                && let Some(field) = self.field_read(file, value, work)
+                && let Some(written) = self.field_annotation(file, value, work)
             {
-                return Some((self.field_type_text(field)?, tries));
+                return Some((written, tries));
             }
             let name = file.text(value)?;
             let Binding::Found(binding) = file.binding(name, value.start, is_value_binding, work)

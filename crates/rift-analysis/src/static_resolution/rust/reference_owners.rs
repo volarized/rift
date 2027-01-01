@@ -564,8 +564,21 @@ impl<'source> Namespaces<'source> {
         read: &mut ValueReferences,
         work: &mut Work,
     ) -> Option<Step> {
-        let field = self.field_read(file, value, work)?;
-        self.type_step(self.field_type_text(field)?, "", read, work)
+        let written = self.field_annotation(file, value, work)?;
+        self.type_step(written, "", read, work)
+    }
+
+    pub(super) fn field_annotation<'index>(
+        &'index self,
+        file: &'index File<'source>,
+        value: ByteRange,
+        work: &mut Work,
+    ) -> Option<Written<'index, 'source>> {
+        let (_, member) = file.text(value)?.rsplit_once('.')?;
+        if member.trim().starts_with(|c: char| c.is_ascii_digit()) {
+            return self.numbered_field_type(file, value, work);
+        }
+        self.field_type_text(self.field_read(file, value, work)?)
     }
 
     /// The field that `value` reads; `None` where its type is read in another crate than

@@ -43,6 +43,8 @@ pub use rust_target::RustTarget;
 mod dependency;
 #[cfg(feature = "collector")]
 pub use dependency::PackageDependency;
+#[cfg(all(test, feature = "collector"))]
+pub(crate) use dependency::tests::fixture as with_dependency_fixture;
 
 pub use import_root::{PackageImportRoot, PackageImportRootOrigin};
 

@@ -596,7 +596,7 @@ fn resolve_late<'source>(
 ) -> StaticResolution {
     append_deferred_ecmascript(&mut resolution);
     resolve_rust_late(index, shared, namespace, &mut work, &mut resolution);
-    external::admit_declared(namespace, &mut resolution.external);
+    external::admit_declared(&index.owners, &mut resolution.external);
     resolution.python_comprehension_start =
         resolution.append_python_rows(PythonStage::Comprehensions);
     resolution.javascript_callback_pattern_start = append_late_occurrences(

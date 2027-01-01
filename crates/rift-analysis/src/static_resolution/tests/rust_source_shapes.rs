@@ -2321,3 +2321,140 @@ impl std::ops::Neg for J {type Output=J;fn neg(self)->J{self}}";
     }
     assert!(calls(&format!("{ops} pub fn run(k:K){{let _=k+1;}}"), "+").is_empty());
 }
+
+#[test]
+fn rust_field_methods_take_the_head_of_the_annotation() {
+    let source = r"
+pub struct Item;
+impl Item { pub fn len(&self) -> usize { 1 } }
+pub struct Holder<T> {
+    array: [Item; 4], other: [Item; 2], slice: &'static [Item], pair: (Item, u8),
+    pointer: *const Item, callback: fn(Item) -> Item, generic: [T; 4],
+    direct: Item, borrowed: &'static Item, grouped: (Item), boxed: Box<Item>,
+}
+impl<T> Holder<T> {
+    pub fn run(&self) {
+        self.array.len(); self.slice.len(); self.pair.len();
+        self.pointer.len(); self.callback.len(); self.generic.len();
+        self.direct.len(); self.borrowed.len(); self.grouped.len(); self.boxed.len();
+        self.other.iter().for_each(|item| { item.len(); });
+    }
+}
+pub enum State { Named { items: [Item; 2] } }
+pub fn read(state: State) {
+    let State::Named { items } = state;
+    items.len();
+}";
+    let result = rust(source);
+    for field in ["array", "slice", "pair", "pointer", "callback", "generic"] {
+        let read = format!("self.{field}");
+        assert_eq!(
+            targets(&result, source, ReferenceRole::Read, &read),
+            [format!("{ROOT}#Holder/{field}")]
+        );
+        assert!(
+            call(&result, source, &format!("{read}.len()")).is_empty(),
+            "{read}"
+        );
+    }
+    assert!(call(&result, source, "items.len()").is_empty());
+    for receiver in [
+        "self.direct",
+        "self.borrowed",
+        "self.grouped",
+        "self.boxed",
+        "item",
+    ] {
+        assert_eq!(
+            call(&result, source, &format!("{receiver}.len()")),
+            [format!("{ROOT}#Item/len")],
+            "{receiver}"
+        );
+    }
+}
+
+#[test]
+fn rust_numbered_fields_select_the_declared_position() {
+    for (first, second) in [("B", "C"), ("C", "B")] {
+        let source = format!(
+            r"
+pub struct B;
+pub struct C;
+impl B {{ pub fn go(&self) {{}} }}
+impl C {{ pub fn go(&self) {{}} }}
+pub struct A({first}, &'static {second});
+impl A {{
+    pub fn first(&self) {{ self.0.go(); }}
+    pub fn second(&self) {{ self.1.go(); }}
+}}
+pub struct Named {{ pair: ({first}, {second}) }}
+pub fn run(a: A, named: Named) {{
+    a.0.go(); a.1.go(); named.pair.0.go(); named.pair.1.go();
+    a.2.go(); named.pair.go();
+}}
+"
+        );
+        let result = rust(&source);
+        for receiver in ["self", "a", "named.pair"] {
+            for (position, owner) in [first, second].into_iter().enumerate() {
+                let site = format!("{receiver}.{position}.go()");
+                assert_eq!(
+                    call(&result, &source, &site),
+                    [format!("{ROOT}#{owner}/go")],
+                    "{site}"
+                );
+            }
+        }
+        assert!(call(&result, &source, "a.2.go()").is_empty());
+        assert!(call(&result, &source, "named.pair.go()").is_empty());
+    }
+}
+
+#[test]
+fn rust_numbered_fields_keep_their_visibility_and_pointer_rules() {
+    let source = r"
+pub struct B;
+impl B { pub fn go(&self) {} }
+mod inner { pub struct Pair(pub Box<crate::B>, crate::B); }
+pub fn run(a: inner::Pair) { a.0.go(); a.1.go(); }
+";
+    let result = rust(source);
+    assert_eq!(call(&result, source, "a.0.go()"), [format!("{ROOT}#B/go")]);
+    assert!(call(&result, source, "a.1.go()").is_empty());
+}
+
+#[test]
+fn rust_numbered_fields_substitute_arguments_and_keep_visibility_across_comments() {
+    for (argument, other) in [("A", "B"), ("B", "A")] {
+        let source = format!(
+            r"
+pub struct A;
+pub struct B;
+impl A {{ pub fn go(&self) {{}} }}
+impl B {{ pub fn go(&self) {{}} }}
+mod inner {{
+    pub struct Pair<T>(pub /* visible */ T, /* private */ T);
+    pub struct Plain(pub /* comment */ crate::{other}, /* private */ crate::{other});
+}}
+fn run(p: inner::Pair<{argument}>, q: inner::Plain) {{
+    p.0.go(); p.1.go(); q.0.go(); q.1.go();
+}}
+"
+        );
+        let result = rust(&source);
+        assert_eq!(
+            call(&result, &source, "p.0.go()"),
+            [format!("{ROOT}#{argument}/go")]
+        );
+        assert_eq!(
+            call(&result, &source, "q.0.go()"),
+            [format!("{ROOT}#{other}/go")]
+        );
+        assert!(call(&result, &source, "p.1.go()").is_empty());
+        assert!(call(&result, &source, "q.1.go()").is_empty());
+        assert_eq!(
+            result.omitted.get(&rift_protocol::read::EdgeKind::Calls),
+            Some(&2)
+        );
+    }
+}

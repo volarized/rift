@@ -1026,7 +1026,7 @@ fn qualifier_kind(target: Target<'_>) -> bool {
 }
 
 impl<'source> Namespaces<'source> {
-    fn access(
+    pub(super) fn access(
         &self,
         file: &File<'source>,
         range: ByteRange,
@@ -1198,6 +1198,12 @@ impl<'source> Namespaces<'source> {
             };
         }
         if let Some((receiver, member)) = file.text(range)?.rsplit_once('.') {
+            if member.trim().starts_with(|c: char| c.is_ascii_digit()) {
+                let written = self.numbered_field_type(file, range, work)?;
+                let (declaring, ty) = self.type_behind(written, work)?.written;
+                let (owner, ended) = self.edge_type_target_in_crate(declaring, ty, work)?;
+                return (!structural_owner(owner)).then_some(ReceiverOwner::Target(owner, ended));
+            }
             let receiver = ByteRange {
                 start: range.start,
                 end: range
