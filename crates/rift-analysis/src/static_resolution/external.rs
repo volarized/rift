@@ -31,6 +31,7 @@ use crate::analyzer::module::typescript::{
     ModuleReader, PACKAGE_MANIFEST, PackageFileField, PackageRoutes,
 };
 use crate::analyzer::module::{CargoManifest, CargoManifests, RustConfigurations};
+use crate::input::DependencyUse;
 
 mod names;
 mod sites;
@@ -664,12 +665,19 @@ struct Admitted {
 #[derive(Default)]
 struct Publications<'source> {
     entries: Vec<crate::PackageDependency<'source>>,
-    paths: Mutex<BTreeMap<Vec<String>, Witness>>,
+    paths: Mutex<BTreeMap<DependencyUse, BTreeMap<Vec<String>, Witness>>>,
 }
 
 impl Publications<'_> {
-    fn lookup(&self, tail: &[String], language: &Language, spent: &mut usize) -> Witness {
-        let mut paths = self.paths.lock().unwrap_or_else(PoisonError::into_inner);
+    fn lookup(
+        &self,
+        tail: &[String],
+        language: &Language,
+        usage: DependencyUse,
+        spent: &mut usize,
+    ) -> Witness {
+        let mut cache = self.paths.lock().unwrap_or_else(PoisonError::into_inner);
+        let paths = cache.entry(usage).or_default();
         if let Some(answer) = paths.get(tail) {
             return answer.clone();
         }
@@ -677,7 +685,8 @@ impl Publications<'_> {
         for dependency in &self.entries {
             let mut path = vec![dependency.name().to_owned()];
             path.extend_from_slice(tail);
-            let Some((written, declaration, _)) = dependency.target(&path, language, spent) else {
+            let Some((written, declaration, _)) = dependency.target(&path, language, usage, spent)
+            else {
                 continue;
             };
             if !matches!(answer, Witness::Missing) {
@@ -991,7 +1000,12 @@ impl<'source> Owners<'source> {
         }
         if let Some(publications) = self.dependencies.get(&owner) {
             let mut spent = 0;
-            let answer = publications.lookup(&spelled[1..], language, &mut spent);
+            let answer = publications.lookup(
+                &spelled[1..],
+                language,
+                DependencyUse::for_role(role),
+                &mut spent,
+            );
             work.used = work.used.saturating_add(spent);
             match answer {
                 Witness::Found(row) => {
@@ -1991,12 +2005,15 @@ pub(super) fn admit_declared(
         |row: &ExternalOccurrence| owners.dependencies.contains_key(&row.target_owner);
     occurrences.change(names_dependency, |occurrence| {
         let publications = &owners.dependencies[&occurrence.target_owner];
-        let Ok(identity) = SymbolAddress::parse(occurrence.target.as_str()) else {
+        let identity = &occurrence.target;
+        let usage = DependencyUse::for_role(occurrence.role);
+        let Some(path) = usage.source_path(identity) else {
             return;
         };
-        let path = identity.qualified_path();
         let Some(tail) = path.get(1..) else { return };
-        if let Witness::Found(row) = publications.lookup(tail, &identity.language(), &mut work) {
+        if let Witness::Found(row) =
+            publications.lookup(tail, &identity.language(), usage, &mut work)
+        {
             occurrence.target_binding.clone_from(&row.binding);
             occurrence.target_revision = row
                 .revision
@@ -2065,11 +2082,13 @@ fn rust_publications_memoize_both_hits_and_misses() {
         for (name, found) in [("Serialize", true), ("Absent", false)] {
             let tail = [name.to_owned()];
             let mut spent = 0;
-            let answer = publications.lookup(&tail, input.language(), &mut spent);
+            let answer =
+                publications.lookup(&tail, input.language(), DependencyUse::Type, &mut spent);
             assert_eq!(matches!(answer, Witness::Found(_)), found);
             assert!(spent > 0);
             let mut repeated = 0;
-            let again = publications.lookup(&tail, input.language(), &mut repeated);
+            let again =
+                publications.lookup(&tail, input.language(), DependencyUse::Type, &mut repeated);
             assert_eq!(matches!(again, Witness::Found(_)), found);
             assert_eq!(repeated, 0);
         }

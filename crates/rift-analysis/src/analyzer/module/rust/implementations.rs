@@ -33,6 +33,7 @@ pub(super) struct FileTypes {
     /// The paths its `use` declarations bind, with their target when it is known.
     bindings: Vec<(String, Option<Vec<String>>)>,
     written: Vec<Written>,
+    pub(super) repeated: Box<[usize]>,
 }
 
 /// One type declaration of a file.
@@ -58,7 +59,7 @@ struct Written {
 /// Declarations of the captured library modules that a written type path can name, each
 /// path as its [`path_key`].
 #[derive(Default)]
-struct Types<'rows> {
+pub(super) struct Types<'rows> {
     /// Paths of the type declarations of modules that are not inactive.
     declared: BTreeMap<&'rows str, Declared<'rows>>,
     /// Paths of the modules with whether the configuration admits one declaration of each:
@@ -416,6 +417,8 @@ impl FileTypes {
             globs: BTreeSet::new(),
             bindings: Vec::new(),
             written: Vec::new(),
+            repeated: super::namespaces::repeated(file.syntax.symbols(), anchors)
+                .into_boxed_slice(),
         };
         types.declare(file, anchors, modules);
         types.import((file, facts), (module, anchors), modules);
@@ -597,12 +600,25 @@ impl FileTypes {
             .fold(strings(paths), usize::saturating_add)
             .saturating_add(strings(&self.module))
             .saturating_add(symbol_paths)
+            .saturating_add(std::mem::size_of_val(self.repeated.as_ref()))
     }
 }
 
 impl<'rows> Types<'rows> {
-    /// Adds what one file declares and imports to what the files before it do.
-    fn join(&mut self, file: &'rows FileTypes) {
+    /// Resolve a trait from the module of its implementation, following local imports.
+    pub(super) fn trait_name(&self, module: &[String], name: &str) -> Option<String> {
+        let segments = name
+            .split("::")
+            .map(|part| part.trim().to_owned())
+            .collect::<Vec<_>>();
+        let requested = requested_path(module, &segments)?;
+        let followed = self.followed(&requested);
+        let path = followed.last()?;
+        let (_, relative) = path.split_once(super::file_rows::SEPARATOR)?;
+        Some(relative.replace(super::file_rows::SEPARATOR, "::"))
+    }
+
+    pub(super) fn join(&mut self, file: &'rows FileTypes) {
         for (path, admitted) in &file.modules {
             self.declare_module(path, *admitted);
         }

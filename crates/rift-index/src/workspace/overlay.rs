@@ -2462,7 +2462,33 @@ impl SymbolDeclarations {
 
     /// Whether independent records share `identity`, so no one object answers for it.
     pub(super) fn ambiguous(&self, identity: &SymbolAddress) -> bool {
-        matches!(self.held(identity), Held::Ambiguous)
+        matches!(self.held(identity), Held::Ambiguous) || self.rust_namespace_ambiguous(identity)
+    }
+
+    pub(super) fn rust_namespace_ambiguous(&self, identity: &SymbolAddress) -> bool {
+        if identity.as_str().starts_with("rift://symbol/rust/")
+            && matches!(self.held(identity), Held::Absent)
+        {
+            let path = identity.path();
+            let mut members = path.declarations().to_vec();
+            let Some(last) = members.last_mut() else {
+                return false;
+            };
+            last.push('@');
+            let Ok(prefix) = identity.with_path(&path.with_declarations(members)) else {
+                return false;
+            };
+            self.held_objects_from(Bound::Included(&prefix))
+                .map_while(|(candidate, _)| candidate.as_str().strip_prefix(prefix.as_str()))
+                .filter(|suffix| {
+                    matches!(*suffix, "field" | "value" | "type" | "variant" | "macro")
+                        || (suffix.starts_with("trait(") && suffix.ends_with(')'))
+                })
+                .nth(1)
+                .is_some()
+        } else {
+            false
+        }
     }
 
     /// The object of `identity` with the key the directory holds it under.

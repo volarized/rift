@@ -8,6 +8,52 @@ use std::collections::BTreeMap;
 
 use super::{ModulePlacementInput, PackageSource};
 
+/// Rust imports can bind several namespaces. Calls and reads share the value
+/// namespace, independently of any type written with the same path.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum DependencyUse {
+    Import,
+    Type,
+    Value,
+}
+
+impl DependencyUse {
+    pub(crate) fn for_role(role: rift_core::ReferenceRole) -> Self {
+        use rift_core::ReferenceRole;
+        match role {
+            ReferenceRole::Read | ReferenceRole::Call | ReferenceRole::Write => Self::Value,
+            ReferenceRole::Type => Self::Type,
+            _ => Self::Import,
+        }
+    }
+
+    /// Only a declaration's final component can carry a namespace suffix.
+    fn name(self, member: &str) -> Option<&str> {
+        let Some((name, suffix)) = member.rsplit_once('@') else {
+            return Some(member);
+        };
+        match suffix {
+            "type" if self != Self::Value => Some(name),
+            "value" | "variant" if self != Self::Type => Some(name),
+            "field" | "macro" if self == Self::Import => Some(name),
+            _ if self == Self::Import && suffix.starts_with("trait(") && suffix.ends_with(')') => {
+                Some(name)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn source_path(self, identity: &SymbolAddress) -> Option<Vec<String>> {
+        let path = identity.path();
+        let mut parts = path.as_components().to_vec();
+        if !path.declarations().is_empty() {
+            let member = parts.last_mut()?;
+            member.truncate(self.name(member)?.len());
+        }
+        Some(parts)
+    }
+}
+
 /// An admitted dependency publication and its original selected sources.
 ///
 /// The caller supplies a publication accepted from the selected immutable release.
@@ -145,6 +191,7 @@ impl<'input> PackageDependency<'input> {
         self,
         path: &[String],
         language: &rift_protocol::read::Language,
+        usage: DependencyUse,
         work: &mut usize,
     ) -> Option<(
         rift_protocol::identity::SymbolAddress,
@@ -163,7 +210,9 @@ impl<'input> PackageDependency<'input> {
             charge(work, identity.as_str().len());
             if crate::analyzer::object_has_owner(object, &self.publication.namespace)
                 && identity.language() == *language
-                && identity.qualified_path().get(1..) == path.get(1..)
+                && usage
+                    .source_path(identity)
+                    .is_some_and(|source| source.get(1..) == path.get(1..))
                 && found.replace(identity).is_some()
             {
                 return None;
@@ -236,7 +285,7 @@ impl<'input> PackageDependency<'input> {
             object.fqdn.as_ref() == Some(identity)
         })?;
         if object.language != parsed.language()
-            || parsed.qualified_path().last() != Some(&object.name)
+            || DependencyUse::Import.source_path(&parsed)?.last() != Some(&object.name)
         {
             return None;
         }

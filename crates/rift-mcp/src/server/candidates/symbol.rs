@@ -23,6 +23,43 @@ use rift_protocol::symbol_read::{SymbolReadErrorContext, SymbolUnavailableReason
 
 pub(super) mod release;
 
+/// Only addresses published for a collision carry a namespace suffix.
+fn rust_alternative(bare: &SymbolAddress, candidate: &SymbolAddress) -> bool {
+    if bare.language().name != "rust" || bare.path().declarations().is_empty() {
+        return false;
+    }
+    candidate
+        .as_str()
+        .strip_prefix(bare.as_str())
+        .and_then(|tail| tail.strip_prefix('@'))
+        .is_some_and(|suffix| {
+            matches!(suffix, "field" | "value" | "type" | "variant" | "macro")
+                || (suffix.starts_with("trait(") && suffix.ends_with(')') && !suffix.contains('/'))
+        })
+}
+
+fn rust_namespace_probes(bare: &SymbolAddress) -> Vec<SymbolAddress> {
+    let path = bare.path();
+    if bare.language().name != "rust"
+        || path
+            .declarations()
+            .last()
+            .is_none_or(|name| name.contains('@'))
+    {
+        return Vec::new();
+    }
+    ["field", "value", "type", "variant", "macro"]
+        .into_iter()
+        .filter_map(|suffix| {
+            let mut members = path.declarations().to_vec();
+            let member = members.last_mut()?;
+            member.push('@');
+            member.push_str(suffix);
+            bare.with_path(&path.with_declarations(members)).ok()
+        })
+        .collect()
+}
+
 /// What a snapshot of a commit holds of the documentation when symbols, their edges or their
 /// flows are read from it: they show the text of the source files alone.
 const SNAPSHOT_DOCUMENTATION: rift_index::SnapshotDocumentation =
@@ -308,7 +345,7 @@ impl RiftMcp {
             });
         if remote {
             match self.indexed_symbols(resolved, &params).await {
-                Ok(mut answer) => {
+                Ok(Some(mut answer)) => {
                     if answer
                         .symbols
                         .iter()
@@ -318,6 +355,16 @@ impl RiftMcp {
                         fill_kept_symbols(&mut answer, &held);
                     }
                     return Ok(Json(answer));
+                }
+                Ok(None) => {
+                    return Err(read_failure(
+                        errors::server::read_unavailable()
+                            .operation("symbols")
+                            .detail(
+                                "ambiguous Rust address requires a namespace or trait qualifier",
+                            )
+                            .error(),
+                    ));
                 }
                 Err(error) => {
                     if let Some(held) = self.kept_symbols(resolved, &params).await
@@ -352,11 +399,13 @@ impl RiftMcp {
         Ok(answer)
     }
 
+    /// A missing bare Rust address with qualified alternatives is ambiguous.
+    /// Return Ok(None) so retained records cannot hide that ambiguity.
     async fn indexed_symbols(
         &self,
         resolved: &crate::server::ResolvedWorkspace,
         params: &SymbolsRequest,
-    ) -> Result<SymbolCandidateReads, super::ToolFailure> {
+    ) -> Result<Option<SymbolCandidateReads>, super::ToolFailure> {
         let configuration = resolved.published.configuration.global_configuration();
         let slot = self
             .global
@@ -377,7 +426,52 @@ impl RiftMcp {
             client.symbols_with_evidence(params),
         )
         .await?;
-        Ok(answer.value)
+        if matches!(params.context, SymbolNamespace::Package { .. })
+            && params.source.is_none()
+            && params.binding.is_none()
+            && params.page == 1
+        {
+            let mut probes = std::collections::BTreeSet::new();
+            for entry in answer
+                .value
+                .symbols
+                .iter()
+                .filter(|entry| entry.candidates.is_empty())
+            {
+                if entry
+                    .closest
+                    .iter()
+                    .any(|other| rust_alternative(&entry.fqdn, other))
+                {
+                    return Ok(None);
+                }
+                probes.extend(rust_namespace_probes(&entry.fqdn));
+            }
+            let probes = probes.into_iter().collect::<Vec<_>>();
+            for group in probes.chunks(rift_protocol::symbol_read::SYMBOL_FQDNS_MAX) {
+                let mut lookup = params.clone();
+                lookup.fqdn = rift_protocol::symbol_read::SymbolFqdns::new(group.to_vec())
+                    .expect("bounded distinct alternatives");
+                lookup.include.clear();
+                lookup.max_results = 1;
+                let alternatives = within_deadline(
+                    &client,
+                    deadline,
+                    "symbols",
+                    client.symbols_with_evidence(&lookup),
+                )
+                .await?;
+                if alternatives
+                    .value
+                    .symbols
+                    .iter()
+                    .any(|row| row.candidates.iter().any(|c| c.symbol.fqdn == row.fqdn))
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(answer.value))
     }
 
     /// Reads edges as [`Self::read_edges_held`] does, without the evidence.
@@ -1644,6 +1738,26 @@ mod tests {
             "one requested id answers one entry"
         );
         Ok(answer.symbols.remove(0))
+    }
+
+    #[test]
+    fn release_rust_alternatives_are_siblings_of_the_exact_missing_path() {
+        let parse = |tail: &str| {
+            rift_protocol::identity::SymbolAddress::parse(&format!(
+                "rift://symbol/rust/beacon#A/{tail}"
+            ))
+            .expect("address")
+        };
+        let bare = parse("name");
+        for name in ["name@field", "name@value", "name@trait(P)"] {
+            let other = parse(name);
+            assert!(super::rust_alternative(&bare, &other));
+            assert!(super::rust_namespace_probes(&other).is_empty());
+        }
+        assert!(super::rust_namespace_probes(&bare).contains(&parse("name@value")));
+        for name in ["name", "name2@field", "name@field/child"] {
+            assert!(!super::rust_alternative(&bare, &parse(name)));
+        }
     }
 
     fn request() -> TestResult<SymbolsRequest> {

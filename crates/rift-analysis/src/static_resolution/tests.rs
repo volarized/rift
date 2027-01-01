@@ -6519,7 +6519,10 @@ fn test_rust_enclosing_trait_calls_keep_the_implementation_binding() {
         u64::try_from(start).expect("start")
     );
     assert_eq!(binding.range().end(), u64::try_from(end).expect("end"));
-    assert_eq!(target(call), "rift://symbol/rust/fixture#Error/make");
+    assert_eq!(
+        target(call),
+        "rift://symbol/rust/fixture#Error/make@trait(t::A)"
+    );
 }
 
 #[test]

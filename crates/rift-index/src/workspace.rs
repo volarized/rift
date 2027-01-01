@@ -13508,7 +13508,7 @@ mod tests {
         )
         .expect("manifest");
         fs::create_dir(root.join("src")).expect("source directory");
-        fs::write(root.join("src/lib.rs"), "pub mod sibling; pub fn caller() -> u8 { sibling::callee() } pub fn ambiguous() {} pub fn ambiguous() {}").expect("library source");
+        fs::write(root.join("src/lib.rs"), "pub mod sibling; pub fn caller() -> u8 { sibling::callee() } pub fn ambiguous() {} pub fn ambiguous() {} pub struct A { pub name: u8 }\n/// Only this impl.\nimpl A { pub fn name(&self) {} }").expect("library source");
         fs::write(root.join("src/sibling.rs"), "pub fn callee() -> u8 { 1 }")
             .expect("sibling source");
         let index = indexed(root, &TextFileInclusion::default());
@@ -13545,6 +13545,38 @@ mod tests {
             "pub fn caller() -> u8 { sibling::callee() }"
         );
         assert_eq!(sources("ambiguous").len(), 2);
+        let docs: rift_protocol::symbol_read::SymbolCandidatesParams = serde_json::from_value(
+            serde_json::json!({"fqdn":"rift://symbol/rust/beacon#A", "include":["documentation"]}),
+        )
+        .expect("documentation");
+        let page = index
+            .symbol_candidates(&docs)
+            .expect("catalog")
+            .read(&docs)
+            .expect("page");
+        let sources_with_docs = page
+            .candidates
+            .iter()
+            .flat_map(|row| &row.sources)
+            .collect::<Vec<_>>();
+        assert_eq!(sources_with_docs.len(), 2);
+        let mut docs = sources_with_docs
+            .iter()
+            .map(|row| {
+                row.documentation
+                    .iter()
+                    .map(|doc| doc.text.as_str())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        docs.sort();
+        assert_eq!(docs, [vec![], vec!["Only this impl."]]);
+        assert_eq!(sources("A/name@field").len(), 1);
+        assert_eq!(sources("A/name@value").len(), 1);
+        let bare: rift_protocol::symbol_read::SymbolCandidatesParams =
+            serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/rust/beacon#A/name"}))
+                .expect("request");
+        assert!(index.symbol_candidates(&bare).is_err());
         assert!(
             crate::test_occurrences::owned_occurrences(&index)
                 .iter()

@@ -1058,6 +1058,15 @@ impl Target<'_> {
     }
 
     fn admitted_path(self) -> Option<Vec<String>> {
+        // Namespace suffixes select a physical declaration after Rust name lookup.
+        if ShippedLanguage::of(self.file.facts.language()) == Some(ShippedLanguage::Rust)
+            && let Some(anchor) = self
+                .file
+                .placement
+                .logical_identity(&self.symbol.qualified_name)
+        {
+            return Some(anchor.path().as_components().to_vec());
+        }
         Some(self.admitted_identity()?.path().as_components().to_vec())
     }
 
@@ -2499,9 +2508,19 @@ impl<'source> File<'source> {
                 .filter(|symbol| !RustSymbolKind::Impl.matches(symbol.kind));
             let selected = declarations.next().or_else(|| candidates.next())?;
             if declarations.next().is_some() {
-                return None;
+                let mut owners = candidates.filter(|symbol| {
+                    RustSymbolKind::Module.matches(symbol.kind)
+                        || (!RustSymbolKind::Impl.matches(symbol.kind)
+                            && symbol.kinds.contains(&SymbolKind::Type))
+                });
+                let owner = owners.next()?;
+                if owners.next().is_some() {
+                    return None;
+                }
+                owner
+            } else {
+                selected
             }
-            selected
         } else if language != Some(ShippedLanguage::Python) && candidates.len() != 1 {
             member_contribution(candidates)?
         } else {

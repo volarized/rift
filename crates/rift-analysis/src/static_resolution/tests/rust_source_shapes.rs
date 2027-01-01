@@ -376,7 +376,7 @@ fn rust_paths_through_a_trait_cast_name_the_method_of_the_trait_implementation()
     let result = rust(source);
     assert_eq!(
         call(&result, source, "<Item>::name()"),
-        [format!("{ROOT}#Item/name")]
+        [format!("{ROOT}#Item/name@value")]
     );
     assert_eq!(
         called_declarations(&result, source, "<Item>::name()"),
@@ -385,7 +385,7 @@ fn rust_paths_through_a_trait_cast_name_the_method_of_the_trait_implementation()
     // The trait cast selects the implementation of `Named`, not the inherent method.
     assert_eq!(
         call(&result, source, "<Item as Named>::name()"),
-        [format!("{ROOT}#Item/name")]
+        [format!("{ROOT}#Item/name@trait(Named)")]
     );
     assert_eq!(
         called_declarations(&result, source, "<Item as Named>::name()"),
@@ -1267,7 +1267,7 @@ fn rust_calls_select_the_function_in_the_value_namespace_beside_a_type_alias() {
     let result = rust(source);
     assert_eq!(
         call(&result, source, "Beacon()"),
-        [format!("{ROOT}#Beacon")]
+        [format!("{ROOT}#Beacon@value")]
     );
     assert_eq!(
         called_declarations(&result, source, "Beacon()"),

@@ -164,7 +164,7 @@ impl<'source> Index<'source> {
             let parent = file.enclosing_callable(range)?;
             file.document
                 .placement
-                .logical_identity(&parent.symbol.qualified_name)
+                .logical_identity_for_symbol(parent.symbol)
                 .cloned()
         };
         let occurrence = target.and_then(|target| {

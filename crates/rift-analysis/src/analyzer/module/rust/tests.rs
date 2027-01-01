@@ -8079,6 +8079,57 @@ fn the_crate_root_distinguishes_a_test_and_library_named_check() {
 }
 
 #[test]
+fn dependency_calls_reads_and_types_select_the_matching_declaration() {
+    use rift_protocol::read::{EdgeDerivation, EdgeKind};
+
+    let target = local_alias_analysis(
+        &[("src/lib.rs", "pub struct Make {} pub fn Make() {}")],
+        LOCAL_ALIAS_MANIFEST,
+    );
+    let manifest = "[package]\nname='serde'\nversion='1.0.228'\n[lib]\npath='src/lib.rs'\n[dependencies]\nserde_core='=1.0.228'\n";
+    let source =
+        "pub fn run(_: serde_core::Make) { serde_core::Make(); let _ = serde_core::Make; }";
+    let analysis = external_alias_analysis(
+        target.publication(),
+        &[("src/lib.rs", source)],
+        manifest,
+        true,
+    );
+    for (kind, name) in [
+        (EdgeKind::Calls, "Make@value"),
+        (EdgeKind::Reads, "Make@value"),
+        (EdgeKind::HasType, "Make@type"),
+    ] {
+        let address = format!("rift://symbol/rust/serde_core#{name}");
+        let declaration = target
+            .publication()
+            .declarations
+            .iter()
+            .find(|row| row.symbol.as_str() == address)
+            .expect("declaration in the selected namespace");
+        let edges = analysis
+            .publication()
+            .edges
+            .iter()
+            .filter(|edge| {
+                edge.kinds.contains(&kind) && edge.to.as_str().contains("/serde_core#Make")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(edges.len(), 1, "{kind:?} {edges:?}");
+        let edge = edges[0];
+        assert_eq!(edge.to, declaration.symbol);
+        assert_eq!(edge.derivation, EdgeDerivation::Resolution);
+        assert_eq!(
+            edge.target_revision.as_ref(),
+            Some(&target.publication().revision)
+        );
+        let binding = edge.target_source.as_ref().expect("defining contribution");
+        assert_eq!(binding.unit, declaration.unit);
+        assert_eq!(binding.range, declaration.range);
+    }
+}
+
+#[test]
 fn dependency_value_reads_share_the_defining_binding_in_both_passes() {
     use rift_protocol::read::{EdgeDerivation, EdgeKind};
     let target = local_alias_analysis(

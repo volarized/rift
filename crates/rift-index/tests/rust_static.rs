@@ -316,9 +316,17 @@ fn test_rust_definition_is_the_first_declaration_in_every_file_order() {
             ],
         );
         let view = index.symbol_view().expect("symbols");
-        for (name, kind, total) in [
-            ("task#Task", "struct", 4),
-            ("task#Task/size", "field_declaration", 2),
+        // Only the type has several declarations. The field and method have distinct owners in source.
+        let facade = format!("src/{module}.rs");
+        for (name, kind, total, path) in [
+            ("task#Task", "struct", 4, "src/task.rs"),
+            (
+                "task#Task/size@field",
+                "field_declaration",
+                1,
+                "src/task.rs",
+            ),
+            ("task#Task/size@value", "function", 1, facade.as_str()),
         ] {
             let id = rift_protocol::identity::SymbolAddress::parse(&format!(
                 "rift://symbol/rust/fixture/{name}"
@@ -342,7 +350,7 @@ fn test_rust_definition_is_the_first_declaration_in_every_file_order() {
                 (total, kind),
                 "{module}: {name}"
             );
-            assert_eq!(held[0].file.path().as_str(), "src/task.rs");
+            assert_eq!(held[0].file.path().as_str(), path);
             let mut spans = candidate_source_spans(&index, &id);
             spans.sort();
             assert_eq!(spans.len(), count);
@@ -473,7 +481,12 @@ fn test_rust_local_type_keeps_its_members_and_nested_callables() {
         &TextFileInclusion::default(),
     )
     .expect("index");
-    for (from, to) in [("#root/Task", "/Task/open"), ("/Task/open", "/open/next")] {
+    // The inherent method owns next. The trait method is a separate member of Task.
+    for (from, to) in [
+        ("#root/Task", "#root/Task/open@value"),
+        ("#root/Task", "#root/Task/open@trait(root::Run)"),
+        ("#root/Task/open@value", "#root/Task/open/next"),
+    ] {
         assert!(
             owned_occurrences(&index)
                 .into_iter()
@@ -1004,19 +1017,19 @@ fn test_rust_field_reads_keep_stored_calls_and_refuse_method_values() {
             .iter()
             .all(|record| record.identity().is_some())
     );
-    for from in ["#Item/value", "#Item/call"] {
+    // self.value reads the field. In self.value() both the read of the callee and
+    // the call select the method, even though its name also denotes a field.
+    for (from, to) in [
+        ("#Item/value@value", "#Item/value@field"),
+        ("#Item/call", "#Item/value@value"),
+    ] {
         assert!(
             owned_occurrences(&index)
                 .into_iter()
                 .any(|edge| edge.kinds[0] == EdgeKind::Reads
                     && occurrence_owner(&edge).as_str().ends_with(from)
-                    && edge
-                        .target
-                        .candidate
-                        .owner
-                        .as_str()
-                        .ends_with("#Item/value")),
-            "missing read from {from}"
+                    && edge.target.candidate.owner.as_str().ends_with(to)),
+            "missing read from {from} to {to}"
         );
     }
     assert!(owned_occurrences(&index).into_iter().any(|edge| {
@@ -1027,11 +1040,18 @@ fn test_rust_field_reads_keep_stored_calls_and_refuse_method_values() {
                 .candidate
                 .owner
                 .as_str()
-                .ends_with("#Item/value")
+                .ends_with("#Item/value@value")
     }));
     assert!(!owned_occurrences(&index).into_iter().any(|edge| {
         edge.kinds[0] == EdgeKind::Reads
-            && occurrence_owner(&edge).as_str().ends_with("#Item/invalid")
+            && (occurrence_owner(&edge).as_str().ends_with("#Item/invalid")
+                || (occurrence_owner(&edge).as_str().ends_with("#Item/call")
+                    && edge
+                        .target
+                        .candidate
+                        .owner
+                        .as_str()
+                        .ends_with("#Item/value@field")))
     }));
 }
 
@@ -1944,7 +1964,7 @@ fn test_rust_enclosing_trait_implementation_selects_its_member() {
         &index,
         EdgeKind::Calls,
         "#Error/wrap",
-        "#Error/make"
+        "#Error/make@trait(t::A)"
     ));
     let calls = owned_occurrences(&index)
         .into_iter()
@@ -1960,7 +1980,7 @@ fn test_rust_enclosing_trait_implementation_selects_its_member() {
             .candidate
             .owner
             .as_str()
-            .ends_with("#Error/make")
+            .ends_with("#Error/make@trait(t::B)")
     );
 }
 
@@ -1999,13 +2019,13 @@ fn test_rust_trait_path_calls_select_the_argument_implementation() {
         &index,
         EdgeKind::Calls,
         "#Reader/fmt",
-        "#Inner/fmt"
+        "#Inner/fmt@trait(std::fmt::Display)"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
         "#Reader/debug",
-        "#Inner/fmt"
+        "#Inner/fmt@trait(std::fmt::Debug)"
     ));
     // No local implementation answers them; the trait method itself is a standard-library
     // target (D23), spelled through `use std::fmt`.

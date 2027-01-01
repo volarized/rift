@@ -428,6 +428,7 @@ fn finish_context(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(PreparedModule, Option<Arc<PythonModuleCache>>), rift_error::RiftError> {
     prepared.anchors.extend(rust.anchors);
+    prepared.scoped_anchors.extend(rust.scoped_anchors);
     prepared.rust_package_roots = rust.rust_package_roots;
     prepared.rust_modules = rust.rust_modules;
     prepared.rust_packages = rust.rust_packages;

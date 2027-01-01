@@ -1115,6 +1115,45 @@ fn the_methods_of_a_shared_module_follow_a_second_file_for_it() {
     case.check("a second file for a module");
 }
 
+#[test]
+fn shared_fields_and_methods_keep_their_own_edges_in_each_crate() {
+    let files = [
+        source_file("src/lib.rs", "pub fn alone() {}"),
+        source_file(
+            "tests/common/mod.rs",
+            "pub const LIMIT: u8 = 5;
+             pub struct A { pub name: u8 }
+             impl A { pub fn name(&self) -> u8 {
+                 let x = self.name;
+                 match x { LIMIT => 1, _ => 0 }
+             } }
+             pub fn run(a: &A) { a.name(); }",
+        ),
+        source_file("tests/one.rs", "mod common;"),
+        source_file("tests/two.rs", "mod common;"),
+    ];
+    let view = build(&files.each_ref(), false, 1, (None, None));
+    for name in ["one", "two"] {
+        let root = format!("rift://symbol/rust/{name}/common#");
+        for (role, from, to) in [
+            (ReferenceRole::Call, "run", "A/name@value"),
+            (ReferenceRole::Read, "A/name@value", "A/name@field"),
+            (ReferenceRole::Read, "A/name@value", "LIMIT"),
+        ] {
+            let from = format!("{root}{from}");
+            let to = format!("{root}{to}");
+            assert!(
+                view.static_occurrences().any(|row| {
+                    row.role == role
+                        && row.edge_from.as_ref().is_some_and(|id| id.as_str() == from)
+                        && matches!(&row.target, NormalizedTarget::Symbol(id) if id.as_str() == to)
+                }),
+                "missing {role:?} from {from} to {to}"
+            );
+        }
+    }
+}
+
 /// Two test crates compile a module that calls a method of a trait it declares. The trait is
 /// in scope in the module of each crate, so each call reaches the copy of its own crate.
 #[test]

@@ -34,6 +34,7 @@ mod manifest_changes;
 mod manifests;
 mod module_scope;
 mod module_sources;
+mod namespaces;
 mod reexports;
 mod shared;
 mod thread_locals;
@@ -196,6 +197,7 @@ pub(super) fn prepare_with(
             retain_root_anchor(input, path, &inventory, namespace, &mut prepared);
         }
     }
+    namespaces::separate(selected, &mut prepared, rows);
     prepared
 }
 
@@ -3460,8 +3462,12 @@ fn external_target(
         if dependency.name() != path.first()?.as_str() {
             continue;
         }
-        let (identity, declaration, unit) =
-            dependency.target(path, &ShippedLanguage::Rust.language(), work)?;
+        let (identity, declaration, unit) = dependency.target(
+            path,
+            &ShippedLanguage::Rust.language(),
+            crate::input::DependencyUse::Import,
+            work,
+        )?;
         let name = SymbolAddress::parse(identity.as_str())
             .ok()?
             .qualified_path()
