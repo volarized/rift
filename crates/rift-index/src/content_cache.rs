@@ -48,6 +48,9 @@ struct ContentCacheState {
 
 const CACHE_PRUNE_INTERVAL: usize = 1_024;
 
+/// Estimated space for a declaration in the graph and its read tables.
+const DECLARATION_BYTES: u64 = 3 << 10;
+
 /// What the build manifest at one path requests, for the text it was read from.
 #[derive(Debug)]
 struct HeldRequest {
@@ -529,13 +532,32 @@ impl WorkspaceContentCache {
         }
     }
 
-    /// Evict optional walks before assembling a large graph. The graph and
-    /// its read tables take about 3 KiB per declaration alongside the files.
+    /// A single file may use up to an eighth of the budget for declarations.
+    /// Apply this to the complete file, including facts from an earlier build.
+    pub(crate) fn check_declarations(
+        &self,
+        path: &ProjectPath,
+        count: usize,
+    ) -> Result<(), RiftError> {
+        let declarations = u64::try_from(count).unwrap_or(u64::MAX);
+        let limit = self
+            .memory_limit
+            .unwrap_or(rift_protocol::configuration::SERVER_MEMORY_DEFAULT);
+        if declarations.saturating_mul(DECLARATION_BYTES) > limit / 8 {
+            return errors::index::workspace_syntax()
+                .path(path)
+                .cause(errors::core::server_memory_limit().error())
+                .fail();
+        }
+        Ok(())
+    }
+
+    /// Evict optional walks before assembling a large graph across all files.
     pub(crate) fn make_room_for_graph(&self, declarations: u64) {
         if self.under_pressure()
             || self
                 .memory_limit
-                .is_some_and(|limit| declarations.saturating_mul(3 << 10) > limit / 2)
+                .is_some_and(|limit| declarations.saturating_mul(DECLARATION_BYTES) > limit / 2)
         {
             let mut trees = self.held_trees();
             trees.release_ahead();

@@ -934,6 +934,12 @@ class Corpus:
                 await await_startup_publication(
                     server, seconds=self.preparation_seconds
                 )
+                if path := self.pin.unparsed_path:
+                    # Later map pages can displace the startup warning from the log.
+                    found = await observed(
+                        server, "index", lambda rows: bool(build_records(rows, path))
+                    )
+                    held_unparsed_records(found, path)
                 candidates = await self.symbol_candidates(client)
                 require(
                     len(candidates) >= SYMBOL_COUNT,
@@ -1104,13 +1110,24 @@ class Corpus:
                 and claimed[0].get("syntax") is True,
                 "Bun's pinned C source must have an enabled syntax provider",
             )
-            # A bound left the file's declarations out, so no answer names it; the build
-            # records it in the log instead.
             require(not named, f"{path}: named by {named}, expected no answer warning")
-            found = await observed(
-                server, "index", lambda rows: bool(build_records(rows, path))
+            # This declaration is near the end of the pinned file, past the first part.
+            name = "stmtBestIndex"
+            symbols = await settled_local(
+                client,
+                "search",
+                retrieval_request(sample_path_request(path, name), SAMPLE_COLUMNS),
             )
-            held_unparsed_records(found, path, len(data), SYNTAX_FILE_BYTES)
+            warnings(symbols)
+            require(
+                any(
+                    literal(hit, "path") == path
+                    and literal(hit, "name") == name
+                    and int(literal(hit, "start")) > SYNTAX_FILE_BYTES
+                    for hit in bindings(symbols)
+                ),
+                f"{path}: missing {name} beyond the first syntax part",
+            )
         else:
             require(
                 not named, f"{path}: named by {named} although split holds it whole"
@@ -1120,12 +1137,7 @@ class Corpus:
         )
 
     async def unparsed(self, client: Client, server: Server) -> None:
-        """Search the pinned file past `[providers.syntax] max_file` held as text.
-
-        The provider refuses its source for its size alone, so under the default `split`
-        its text answers search, no answer names it, and the build that reads it records
-        it as held unparsed rather than left out.
-        """
+        """The file over the declaration budget stays searchable through its last line."""
         if not self.pin.unparsed_path:
             return
         path = self.pin.unparsed_path
@@ -1148,17 +1160,6 @@ class Corpus:
         chunked_answer(answer, path, len(data), offset)
         named = chunked_warnings(await pattern_warnings(server, started, ended), path)
         require(not named, f"{path}: named by {named}, expected no answer warning")
-        found = await observed(
-            server,
-            "index",
-            lambda rows: bool(build_records(rows, path)),
-        )
-        # One record per build that read the file; a rebuild of the whole tree reads it again.
-        messages = build_records(found, path)
-        require(
-            set(messages) == {HELD_UNPARSED_RECORD},
-            f"{path}: build records {messages}, expected {HELD_UNPARSED_RECORD!r} alone",
-        )
         self.record(
             "unparsed", path=path, bytes=len(data), pattern=pattern, offset=offset
         )
@@ -2194,41 +2195,35 @@ async def logged(
     return records(text)
 
 
-def held_unparsed_records(
-    found: list[Line], path: str, size: int, maximum: int
-) -> None:
-    """Require a size refusal while the index retains the complete source text.
+def held_unparsed_records(found: list[Line], path: str) -> None:
+    """Require the memory warning for the file kept as text.
 
     >>> from rift_dev.log_records import parse_line
-    >>> path = "src/jsc/bindings/sqlite/sqlite3.c"
-    >>> reason = f"syntax analysis failed: cause source bytes 9508000 exceed accepted limit 4194304: path {path}; reduce source bytes below 4194304 and retry"
-    >>> line = parse_line(f'2026-10-09 17:50:00.852Z WARN rift_index::workspace::OmittedFileRecords::record component=index operation=index.build path={path} reason="{reason}"  file held unparsed in the index')
+    >>> path = "src/generated.js"
+    >>> line = parse_line(f'2026-10-09 17:50:00.852Z INFO rift_index::workspace component=index operation=index.build path={path} reason="exceeds server.limits.memory"  file held unparsed in the index')
     >>> assert line is not None
-    >>> held_unparsed_records([line], path, 9508000, 4194304)
-    >>> held_unparsed_records([line], path, 9508000, 8388608)
+    >>> held_unparsed_records([line], path)
+    >>> held_unparsed_records([line], "other.js")
     Traceback (most recent call last):
     ...
-    AssertionError: src/jsc/bindings/sqlite/sqlite3.c: size refusal must name 9508000 bytes and accepted limit 8388608
-    >>> held_unparsed_records([line], "other.c", 9508000, 4194304)
+    AssertionError: other.js: expected held unparsed build records alone, received []
+    >>> wrong = parse_line(f'2026-10-09 17:50:00.852Z INFO rift_index::workspace component=index operation=index.build path={path} reason="file too large"  file held unparsed in the index')
+    >>> assert wrong is not None
+    >>> held_unparsed_records([wrong], path)
     Traceback (most recent call last):
     ...
-    AssertionError: other.c: expected held unparsed build records alone, received []
-    >>> held_unparsed_records([line], path, 9508001, 4194304)
-    Traceback (most recent call last):
-    ...
-    AssertionError: src/jsc/bindings/sqlite/sqlite3.c: size refusal must name 9508001 bytes and accepted limit 4194304
+    AssertionError: src/generated.js: refusal must name server.limits.memory
     """
     messages = build_records(found, path)
     require(
         bool(messages) and set(messages) == {HELD_UNPARSED_RECORD},
         f"{path}: expected held unparsed build records alone, received {messages}",
     )
-    expected = f"source bytes {size} exceed accepted limit {maximum}: path {path};"
     for row in found:
         if row.operation == "index.build" and row.label("path") == path:
             require(
-                expected in row.label("reason"),
-                f"{path}: size refusal must name {size} bytes and accepted limit {maximum}",
+                "server.limits.memory" in row.label("reason"),
+                f"{path}: refusal must name server.limits.memory",
             )
 
 
