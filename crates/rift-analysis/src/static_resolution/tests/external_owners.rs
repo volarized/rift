@@ -94,3 +94,103 @@ fn typescript_bare_node_module_names_select_the_node_runtime() {
     );
     assert!(targets.contains("rift://symbol/javascript/path/posix#join"));
 }
+
+#[test]
+fn python_imports_use_the_installed_distribution_or_count_a_conflict() {
+    let capture = |imports: &[(String, String)]| {
+        super::resolution_by(
+            "python",
+            &[(
+                "app.py",
+                "import yaml\ndef load(text): return yaml.safe_load(text)\n",
+            )],
+            &[(
+                "pyproject.toml",
+                "[project]\ndependencies=['PyYAML', 'second']\n",
+            )],
+            &|graph, documents, input| {
+                super::resolve_unshared(
+                    graph,
+                    documents,
+                    &input.with_python_imports(&[(String::new(), imports.to_vec())]),
+                )
+            },
+        )
+    };
+    let owners = [
+        ("yaml".to_owned(), "pyyaml".to_owned()),
+        ("yaml".to_owned(), "second".to_owned()),
+    ];
+    let unique = capture(&owners[..1]);
+    let owner =
+        rift_protocol::identity::SymbolNamespace::registry_package("pypi", "pypi.org", "pyyaml")
+            .expect("distribution");
+    for target in [
+        "rift://symbol/python/yaml",
+        "rift://symbol/python/yaml#safe_load",
+    ] {
+        assert!(
+            unique
+                .external
+                .iter()
+                .any(|row| row.target.as_str() == target && row.target_owner == owner)
+        );
+    }
+    for imports in [&owners[..], &[][..]] {
+        let missing = capture(imports);
+        assert!(
+            missing
+                .external
+                .iter()
+                .all(|row| !row.target.as_str().contains("/yaml"))
+        );
+        assert!(missing.unresolved_sites > unique.unresolved_sites);
+    }
+}
+
+#[test]
+fn installed_owners_are_local_to_the_importer_and_rule_out_an_unlisted_name() {
+    let source = "import yaml\nimport pyyaml\n";
+    let environments = [
+        (
+            "a".to_owned(),
+            vec![("yaml".to_owned(), "pyyaml".to_owned())],
+        ),
+        (
+            "b".to_owned(),
+            vec![
+                ("yaml".to_owned(), "second".to_owned()),
+                (String::new(), "pyyaml".to_owned()),
+            ],
+        ),
+    ];
+    let result = super::resolution_by(
+        "python",
+        &[("a/app.py", source), ("b/other.py", source)],
+        &[],
+        &|graph, documents, input| {
+            super::resolve_unshared(graph, documents, &input.with_python_imports(&environments))
+        },
+    );
+    for (name, count) in [("pyyaml", 2), ("second", 1)] {
+        let owner =
+            rift_protocol::identity::SymbolNamespace::registry_package("pypi", "pypi.org", name)
+                .expect("owner");
+        assert_eq!(
+            result
+                .external
+                .iter()
+                .filter(|row| row.target_owner == owner)
+                .count(),
+            count
+        );
+    }
+    assert_eq!(
+        result
+            .external
+            .iter()
+            .filter(|row| row.target.as_str().ends_with("/pyyaml"))
+            .count(),
+        1
+    );
+}

@@ -731,6 +731,19 @@ impl PythonTables {
     /// Puts the distributions of the manifests in place of the earlier ones.
     fn replace_owners(&mut self, owners: PythonOwners, changed: &mut Option<ChangedRows>) {
         let held = &self.owners;
+        for root in held.installed.keys().chain(owners.installed.keys()) {
+            let before = held.installed.get(root);
+            let after = owners.installed.get(root);
+            if before != after {
+                state(
+                    changed,
+                    TableName::PythonInstalledRoots,
+                    root.as_str(),
+                    before,
+                    after,
+                );
+            }
+        }
         for (table, before, after) in [
             (
                 TableName::PythonDistributions,

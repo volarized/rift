@@ -1609,7 +1609,13 @@ impl ConfigurationState {
             usize::try_from(source.workspace_size.bytes()).unwrap_or(usize::MAX);
         let directory_depth_max = usize::try_from(source.directory_depth).unwrap_or(usize::MAX);
         let syntax = self.syntax_configuration();
-        base.with_workspace_bounds(files_max, workspace_bytes_max)
+        let collection = self
+            .accepted
+            .as_ref()
+            .map(|config| config.dependencies.collection)
+            .unwrap_or_default();
+        base.with_record_size(collection.record_size)
+            .with_workspace_bounds(files_max, workspace_bytes_max)
             .and_then(|limits| limits.with_read_bounds(directory_depth_max))
             .and_then(|limits| limits.with_syntax_configuration(&syntax))
     }
@@ -2766,15 +2772,26 @@ impl IndexValidation {
         let requested = rift_protocol::read::ProjectPath(relative.as_str().to_owned());
         let current = self.current_publication();
         let published = current.as_ref()?;
-        if !published.reads.build_path_requests().contains(&requested) {
-            return None;
-        }
         let modified = matches!(
             kind,
             EventKind::Modify(
                 ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Metadata(_) | ModifyKind::Other
             )
         );
+        if !matches!(kind, EventKind::Access(_))
+            && published.reads.python_inputs().keys().any(|entry| {
+                let target = root.join(entry);
+                // A write to an ancestor directory leaves the observed entry in place.
+                target == path
+                    || (!modified && target.starts_with(path))
+                    || path.parent() == Some(target.as_path())
+            })
+        {
+            return Some(WatchImpact::WholeWorkspace);
+        }
+        if !published.reads.build_path_requests().contains(&requested) {
+            return None;
+        }
         let held = published.reads.build_paths().get(&requested);
         // The build reads the kind of the entry alone, which a write to a file leaves, and
         // so does a save that renames a new file over it: both are an edit of that file,
@@ -3806,6 +3823,21 @@ pub(crate) fn watch_path_impact(
     };
     let path = placed.as_ref();
     let root = roots.canonical();
+    let modified = matches!(
+        kind,
+        EventKind::Modify(
+            ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Metadata(_) | ModifyKind::Other,
+        )
+    );
+    // A changed entry reports its own event. The workspace directory can
+    // also report a timestamp change above every observed build input.
+    if modified
+        && path == root
+        && validation.current_publication().is_some()
+        && !validation.published_folder_opened(path)
+    {
+        return WatchImpact::None;
+    }
     if let Some(impact) = validation.build_path_impact(root, path, kind) {
         return impact;
     }
@@ -3836,12 +3868,6 @@ pub(crate) fn watch_path_impact(
             WatchImpact::None
         };
     }
-    let modified = matches!(
-        kind,
-        EventKind::Modify(
-            ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Metadata(_) | ModifyKind::Other,
-        )
-    );
     // The files of a folder that opens report no event, so the folder is named whatever else
     // the publication holds below it, and though the policy includes no file of its name.
     let opened = modified && validation.published_folder_opened(path);
@@ -4006,6 +4032,19 @@ pub(crate) fn captured_build_paths_match(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<bool, RiftError> {
     let mut observed = BTreeMap::new();
+    for (path, held) in reads.python_inputs() {
+        if cancelled() {
+            return errors::server::read_cancelled().fail();
+        }
+        if std::fs::symlink_metadata(root.join(path))
+            .ok()
+            .as_ref()
+            .map(rift_core::FileStat::of)
+            != *held
+        {
+            return Ok(false);
+        }
+    }
     let mut names = rift_index::StoredNames::default();
     for path in reads.build_path_requests() {
         if cancelled() {
@@ -12231,6 +12270,100 @@ pub(crate) mod tests {
             "the moved selection is observed as it publishes"
         );
         assert!(context.validation.locked_pending().covers_whole_workspace());
+        Ok(())
+    }
+
+    #[test]
+    fn configured_record_size_controls_installed_python_owners() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        fs::write(
+            root.join("pyproject.toml"),
+            "[project]\ndependencies=['PyYAML>=6']\n",
+        )?;
+        fs::write(
+            root.join("app.py"),
+            "import yaml\ndef run(): return yaml.safe_load('a')\n",
+        )?;
+        let dist = root.join(".venv/lib/python3.12/site-packages/pyyaml-6.dist-info");
+        fs::create_dir_all(&dist)?;
+        let record = dist.join("RECORD");
+        let target =
+            rift_protocol::identity::SymbolAddress::parse("rift://symbol/python/yaml#safe_load")?;
+        for (limit, length, admitted) in [
+            ("8mb", 5 << 20, true),
+            ("1kb", 1025, false),
+            ("1kb", 1024, true),
+        ] {
+            fs::write(
+                root.join("rift.toml"),
+                format!("[dependencies.collection]\nrecord_size = '{limit}'\n"),
+            )?;
+            fs::write(&record, "yaml/__init__.py,,\n")?;
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&record)?
+                .set_len(length)?;
+            let current = stable_candidate(&root, 0)?;
+            assert!(current.configuration.is_accepted());
+            assert_eq!(
+                current
+                    .reads
+                    .workspace_index()
+                    .external_target_owner(&target)
+                    .is_some(),
+                admitted,
+                "{limit} with {length} bytes"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn excluded_distribution_metadata_is_a_watched_input() -> TestResult {
+        check_distribution_watch("")?;
+        check_distribution_watch("cafe\u{301}")
+    }
+
+    fn check_distribution_watch(folder: &str) -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let project = root.join(folder);
+        fs::create_dir_all(&project)?;
+        fs::write(
+            project.join("pyproject.toml"),
+            "[project]\nname='app'\nversion='1'\ndependencies=['PyYAML']\n",
+        )?;
+        fs::write(project.join("app.py"), "import yaml\n")?;
+        let dist = project.join(".venv/lib/python3.12/site-packages/pyyaml-6.dist-info");
+        fs::create_dir_all(&dist)?;
+        let record = dist.join("RECORD");
+        fs::write(&record, "yaml/__init__.py,,\n")?;
+        let current = stable_candidate(&root, 0)?;
+        let (validation, _events) =
+            IndexValidation::new(WorkspaceIndexLimits::default().files_max());
+        validation.install_publication(&current);
+        let roots = super::WatchRoots::resolve(&root)?;
+        assert!(super::captured_build_paths_match(
+            &root,
+            &current.reads,
+            &|| false
+        )?);
+        fs::write(&record, "other.py,,\n")?;
+        assert!(!super::captured_build_paths_match(
+            &root,
+            &current.reads,
+            &|| false
+        )?);
+        assert_eq!(
+            super::watch_path_impact(
+                &roots,
+                &validation,
+                EventKind::Modify(ModifyKind::Any),
+                &record
+            ),
+            super::WatchImpact::WholeWorkspace
+        );
         Ok(())
     }
 

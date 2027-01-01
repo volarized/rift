@@ -4487,6 +4487,7 @@ dependencies = [
  "regex-syntax",
  "rift-analysis",
  "rift-core",
+ "rift-dependency",
  "rift-error",
  "rift-history",
  "rift-protocol",

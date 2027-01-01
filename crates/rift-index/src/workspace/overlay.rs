@@ -749,6 +749,7 @@ impl WorkspaceIndex {
         Arc::ptr_eq(base.index(), prior_base.index())
             && self.root == prior.root
             && self.build_path_requests == prior.build_path_requests
+            && self.python_imports == prior.python_imports
             && self.build_paths == prior.build_paths
             && (Arc::ptr_eq(shadowed, prior_shadowed) || shadowed == prior_shadowed)
             && prior_invalidated.is_superset(invalidated)
@@ -1139,6 +1140,7 @@ impl WorkspaceIndex {
                     files: self.files.clone(),
                     text_files: self.text_files.clone(),
                     framework_sources: self.framework_sources.flattened().into_owned(),
+                    python_imports: Arc::clone(&self.python_imports),
                     build_path_requests,
                     build_paths,
                     raw_syntax: self.raw_syntax.flattened().into_owned(),
@@ -1299,6 +1301,7 @@ impl WorkspaceIndex {
             files: self.files.flattened().into_owned().into(),
             text_files: self.text_files.flattened().into_owned().into(),
             framework_sources: self.framework_sources.flattened().into_owned(),
+            python_imports: Arc::clone(&self.python_imports),
             build_path_requests,
             build_paths: BTreeMap::new(),
             raw_syntax: self.raw_syntax.flattened().into_owned(),
@@ -1311,7 +1314,13 @@ impl WorkspaceIndex {
         // The base observed the paths of packages this tree removed as well. The fold asks for
         // what its own manifests state, as the edit that follows it does, and keeps the kinds
         // this tree was resolved with.
-        contents.capture_build_paths(&self.root, self.limits, (&self.content_cache, cancelled))?;
+        let inputs = contents.build_inputs();
+        self.incremental_build_paths(
+            &mut contents,
+            &inputs,
+            &super::PathChanges::default(),
+            cancelled,
+        )?;
         for (path, kind) in &mut contents.build_paths {
             if let Some(held) = build_paths.get(path) {
                 *kind = *held;
@@ -1684,6 +1693,7 @@ impl IndexContents {
             files,
             text_files,
             framework_sources,
+            python_imports: Arc::clone(&self.python_imports),
             build_path_requests: self.build_path_requests.clone(),
             build_paths: self.build_paths.clone(),
             raw_syntax: self.raw_syntax.clone(),
@@ -1718,7 +1728,9 @@ impl IndexContents {
             frameworks: None,
             framework_warnings: Vec::new(),
             base: Some(Arc::clone(base)),
-            differs: !changed.is_empty() || self.build_paths != base.build_paths,
+            differs: !changed.is_empty()
+                || self.build_paths != base.build_paths
+                || self.python_imports != base.python_imports,
             files: LayeredMap::over(BTreeMap::new(), base, &sources, |base| &base.files),
             texts,
         };

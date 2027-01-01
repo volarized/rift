@@ -452,6 +452,27 @@ impl Answering for CargoPackages {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Environment {
+    known: BTreeMap<String, Option<String>>,
+    unknown: BTreeSet<String>,
+}
+
+impl Row for Environment {
+    fn cells(&self, cells: &mut Vec<Cell>) {
+        for (root, owner) in &self.known {
+            root.cells(cells);
+            owner.cells(cells);
+        }
+        cells.push(Cell::Nothing);
+        for name in &self.unknown {
+            name.cells(cells);
+        }
+    }
+
+    fn files(&self, _: &mut dyn FnMut(&str)) {}
+}
+
 /// What a Python target outside the selection reads of the owners.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct PythonOwners {
@@ -461,11 +482,22 @@ pub(super) struct PythonOwners {
     pub(super) selected: BTreeSet<String>,
     /// Those a manifest selects from another source.
     pub(super) foreign: BTreeSet<String>,
+    pub(super) installed: BTreeMap<String, Environment>,
 }
 
 impl PythonOwners {
     pub(super) fn bytes(&self) -> usize {
-        let names = self.selected.iter().chain(&self.foreign);
+        let names = self
+            .selected
+            .iter()
+            .chain(&self.foreign)
+            .chain(self.installed.keys())
+            .chain(self.installed.values().flat_map(|env| {
+                env.known
+                    .keys()
+                    .chain(env.known.values().flatten())
+                    .chain(&env.unknown)
+            }));
         names.fold(std::mem::size_of::<Self>(), |bytes, name| {
             bytes
                 .saturating_add(name.capacity())
@@ -556,6 +588,7 @@ pub(super) struct Owners<'source> {
     /// What the npm and Python manifests state.
     pub(super) packages: Arc<PackageOwners>,
     /// Normalized distribution names.
+    installed: Table<String, Environment>,
     pypi: Table<String, ()>,
     /// Normalized distribution names a manifest selects from another source.
     pypi_foreign: Table<String, ()>,
@@ -571,6 +604,7 @@ impl<'source> Owners<'source> {
         let names = |table: &Table<String, ()>| table.prepared_rows().keys().cloned().collect();
         PythonOwners {
             owner: Some(self.owner.clone()),
+            installed: self.installed.prepared_rows().clone(),
             selected: names(&self.pypi),
             foreign: names(&self.pypi_foreign),
         }
@@ -593,9 +627,34 @@ impl<'source> Owners<'source> {
             dependencies: namespace.dependencies(),
             cargo: CargoPackages::default(),
             packages,
+            installed: Table::new(TableName::PythonInstalledRoots),
             pypi: Table::new(TableName::PythonDistributions),
             pypi_foreign: Table::new(TableName::PythonForeignDistributions),
         };
+        let mut installed = BTreeMap::new();
+        for (directory, claims) in namespace.python_imports {
+            let mut env = Environment::default();
+            for (root, name) in claims {
+                work.charge();
+                if root.is_empty() {
+                    env.unknown.insert(name.clone());
+                } else {
+                    // A namespace itself is unique only when all portions agree.
+                    let parent = root.split_once('/').map(|(head, _)| head);
+                    for key in std::iter::once(root.as_str()).chain(parent) {
+                        let owner = env
+                            .known
+                            .entry(key.to_owned())
+                            .or_insert_with(|| Some(name.clone()));
+                        if owner.as_ref() != Some(name) {
+                            *owner = None;
+                        }
+                    }
+                }
+            }
+            installed.insert(directory.clone(), env);
+        }
+        owners.installed.set_rows(installed);
         for name in &owners.packages.pypi {
             owners.pypi.insert(name.clone(), ());
         }
@@ -669,13 +728,34 @@ impl<'source> Owners<'source> {
     }
 
     /// Owner of a Python module path whose root no selected source declares.
-    fn python(&self, path: &[String]) -> Option<SymbolNamespace> {
+    fn python(&self, importer: &str, path: &[String]) -> Option<SymbolNamespace> {
         let root = path.first()?;
         if names::PYTHON_STANDARD_MODULES
             .binary_search(&root.as_str())
             .is_ok()
         {
             return Some(StandardLibrary::Python.symbol_namespace());
+        }
+        let mut directory = importer;
+        loop {
+            directory = directory.rsplit_once('/').map_or("", |(parent, _)| parent);
+            if let Some(environment) = self.installed.get(directory) {
+                let module = path.join("/");
+                let mut prefix = module.as_str();
+                let name = loop {
+                    if let Some(owner) = environment.known.get(prefix) {
+                        break owner.as_ref()?;
+                    }
+                    let Some((parent, _)) = prefix.rsplit_once('/') else {
+                        break environment.unknown.get(&normalized_distribution(root))?;
+                    };
+                    prefix = parent;
+                };
+                return registry_package("pypi", name);
+            }
+            if directory.is_empty() {
+                break;
+            }
         }
         let distribution = normalized_distribution(root);
         if !self.pypi.contains_key(distribution.as_str())
@@ -1001,6 +1081,19 @@ fn npm_entry_language(path: &str) -> &'static str {
     }
 }
 
+/// Distribution names a captured manifest selects from the default registry.
+#[must_use]
+pub fn python_distributions(text: &str) -> BTreeSet<String> {
+    let mut owners = PackageOwners::default();
+    if let Ok(manifest) = toml::from_str::<toml::Table>(text) {
+        pypi_dependencies(&manifest, &mut owners, &mut Work::new());
+    }
+    owners
+        .pypi
+        .retain(|name| !owners.pypi_foreign.contains(name));
+    owners.pypi
+}
+
 fn pypi_dependencies(manifest: &toml::Table, owners: &mut PackageOwners, work: &mut Work) {
     let project = manifest.get("project").and_then(toml::Value::as_table);
     let direct = project
@@ -1218,7 +1311,12 @@ impl<'source> Index<'source> {
         if self.python.declares_root(root) {
             return None;
         }
-        let owner = self.owners.python(path.module())?;
+        // In a from-import the exported name can itself be an installed
+        // package. Keep the written address, including its declaration boundary.
+        let end = path.module().len() + usize::from(!path.declarations().is_empty());
+        let owner = self
+            .owners
+            .python(file.document.path.as_str(), &path.as_components()[..end])?;
         self.owners
             .identity(owner, file.document.facts.language(), path)
     }

@@ -82,6 +82,7 @@ pub struct ModulePlacementInput<'input> {
     library: Option<(PackageSource<'input>, PackageSource<'input>)>,
     modules: &'input [ModuleObservation<'input>],
     dependencies: &'input [super::PackageDependency<'input>],
+    pub(crate) python_imports: &'input [(String, Vec<(String, String)>)],
     build_paths:
         Option<&'input BTreeMap<rift_protocol::read::ProjectPath, Option<ArchiveMemberKind>>>,
     resolution_paths: Option<&'input BTreeSet<ProjectPath>>,
@@ -111,6 +112,17 @@ impl<'input> ModulePlacementInput<'input> {
                 .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
     }
 
+    /// Adds each project directory and its import names and distribution owners.
+    /// An empty import name marks a declared distribution with unknown roots.
+    #[must_use]
+    pub const fn with_python_imports(
+        mut self,
+        imports: &'input [(String, Vec<(String, String)>)],
+    ) -> Self {
+        self.python_imports = imports;
+        self
+    }
+
     /// The identity key one of this input's sources stands under.
     pub(crate) fn source_identity(&self, source: PackageSource<'_>) -> rift_core::FileKey {
         source.release_identity(self.namespace, self.release_version.unwrap_or_default())
@@ -133,6 +145,7 @@ impl<'input> ModulePlacementInput<'input> {
             modules: input.modules,
             package_cancellation: input.cancellation,
             dependencies: input.dependencies,
+            python_imports: &[],
             build_paths: input.build_paths,
             cancellation: None,
             resolution_paths: None,
@@ -239,6 +252,7 @@ impl<'input> ModulePlacementInput<'input> {
             modules: &[],
             package_cancellation: None,
             dependencies: &[],
+            python_imports: &[],
             build_paths: None,
             cancellation: None,
             resolution_paths: None,

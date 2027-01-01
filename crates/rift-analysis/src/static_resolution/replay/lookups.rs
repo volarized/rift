@@ -91,6 +91,7 @@ pub(in crate::static_resolution) enum TableName {
     PythonInstanceWriteNames,
     /// The distributions a manifest selects from the package registry.
     PythonDistributions,
+    PythonInstalledRoots,
     /// The distributions a manifest selects from another source.
     PythonForeignDistributions,
 }
@@ -166,6 +167,7 @@ impl TableName {
             | Self::PythonWrites
             | Self::PythonInstanceWrites
             | Self::PythonInstanceWriteNames
+            | Self::PythonInstalledRoots
             | Self::PythonDistributions
             | Self::PythonForeignDistributions => TableGroup::Python,
         }

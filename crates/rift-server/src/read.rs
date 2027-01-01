@@ -273,6 +273,7 @@ impl ReadService {
             cancelled,
             content_cache,
         } = build;
+        let limits = limits.with_record_size(dependencies.collection.record_size);
         let span = rift_tracing::info_span!(
             "index.build",
             component = "index",
@@ -1782,6 +1783,12 @@ impl ReadService {
         limit: usize,
     ) -> Result<Vec<rift_protocol::identity::SymbolAddress>, RiftError> {
         self.index.canonical_examples(limit)
+    }
+
+    /// Relative metadata paths, including absent files and directory listings.
+    #[must_use]
+    pub fn python_inputs(&self) -> &BTreeMap<std::path::PathBuf, Option<rift_core::FileStat>> {
+        self.index.python_inputs()
     }
 
     /// Paths whose captured entry kinds decide the Python import roots.
