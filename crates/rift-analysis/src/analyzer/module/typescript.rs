@@ -1,7 +1,7 @@
 //! TypeScript and JavaScript module identities from captured package metadata.
 
-use rift_syntax::EcmaScriptExtension;
 use rift_syntax::ShippedLanguage;
+use rift_syntax::{EcmaScriptExtension, EcmaScriptSymbolKind as Kind};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -972,7 +972,7 @@ fn owned_exports(
         .symbols()
         .iter()
         .filter(|symbol| {
-            (symbol.syntax_element_kind == Some("pair")
+            (symbol.syntax_element_kind == Some(EcmaScriptNodeKind::Pair.as_str())
                 || symbol.container.as_deref() == Some(EXPORTS_NAME))
                 && anchors.contains_key(&symbol.qualified_name)
         })
@@ -1580,16 +1580,16 @@ fn map_files(
         };
         let declared_callable = declared.kinds.contains(&SymbolKind::Callable);
         let target_callable = target.kinds.contains(&SymbolKind::Callable);
-        let category_matches = match (declared.kind, target.kind) {
-            ("variable", "variable") => {
+        let category_matches = match (Kind::parse(declared.kind), Kind::parse(target.kind)) {
+            (Some(Kind::Variable), Some(Kind::Variable)) => {
                 declared.kinds.contains(&SymbolKind::Value)
                     && target.kinds.contains(&SymbolKind::Value)
                     && declared_callable == target_callable
             }
-            ("function" | "variable", "function") => {
+            (Some(Kind::Function | Kind::Variable), Some(Kind::Function)) => {
                 declared_callable
                     && target_callable
-                    && (declared.kind == "variable" || !declared.signatures.is_empty())
+                    && (Kind::Variable.matches(declared.kind) || !declared.signatures.is_empty())
                     && !target.signatures.is_empty()
             }
             _ => false,
@@ -2857,7 +2857,7 @@ fn declaration_anchors_in(
         .symbols()
         .iter()
         .filter(|symbol| {
-            symbol.syntax_element_kind != Some("assignment_expression")
+            symbol.syntax_element_kind != Some(EcmaScriptNodeKind::AssignmentExpression.as_str())
                 || member_assignment(symbol)
                 || symbol.kinds.contains(&SymbolKind::Public)
                 || public.contains(&symbol.qualified_name)
@@ -2939,7 +2939,6 @@ fn declaration_anchors_in(
 
 fn report_unaddressed_members(file: &SelectedFile<'_>, anchors: &BTreeMap<String, SymbolAddress>) {
     for symbol in file.syntax.symbols() {
-        use rift_syntax::EcmaScriptSymbolKind as Kind;
         if matches!(
             Kind::parse(symbol.kind),
             Some(Kind::Property | Kind::Method | Kind::Field | Kind::EnumMember)
@@ -2991,7 +2990,9 @@ fn assignment_name_conflicts<'source>(
     let lexical = syntax
         .symbols()
         .iter()
-        .filter(|symbol| symbol.syntax_element_kind != Some("assignment_expression"))
+        .filter(|symbol| {
+            symbol.syntax_element_kind != Some(EcmaScriptNodeKind::AssignmentExpression.as_str())
+        })
         .map(|symbol| symbol.qualified_name.as_str())
         .collect::<BTreeSet<_>>();
     // A member assigned to a class or a constructor function is another contribution of a
@@ -3000,7 +3001,7 @@ fn assignment_name_conflicts<'source>(
         .symbols()
         .iter()
         .filter(|symbol| {
-            symbol.syntax_element_kind == Some("assignment_expression")
+            symbol.syntax_element_kind == Some(EcmaScriptNodeKind::AssignmentExpression.as_str())
                 && !member_assignment(symbol)
         })
         .map(|symbol| symbol.qualified_name.as_str())
@@ -3009,14 +3010,18 @@ fn assignment_name_conflicts<'source>(
     let literal = syntax
         .symbols()
         .iter()
-        .filter(|symbol| symbol.syntax_element_kind == Some("assignment_expression"))
+        .filter(|symbol| {
+            symbol.syntax_element_kind == Some(EcmaScriptNodeKind::AssignmentExpression.as_str())
+        })
         .filter(|symbol| assignment_name_is_literal(symbol, source))
         .map(|symbol| symbol.qualified_name.as_str())
         .collect::<BTreeSet<_>>();
     let generated = syntax
         .symbols()
         .iter()
-        .filter(|symbol| symbol.syntax_element_kind == Some("assignment_expression"))
+        .filter(|symbol| {
+            symbol.syntax_element_kind == Some(EcmaScriptNodeKind::AssignmentExpression.as_str())
+        })
         .filter(|symbol| !assignment_name_is_literal(symbol, source))
         .map(|symbol| symbol.qualified_name.as_str());
     assignments
@@ -3028,7 +3033,10 @@ fn assignment_name_conflicts<'source>(
 /// Whether an assignment declares a member of the declaration it belongs to: a method
 /// or a field assigned to a class, a constructor function or its prototype.
 fn member_assignment(symbol: &SyntaxSymbol) -> bool {
-    matches!(symbol.kind, "method" | "property") && symbol.container.is_some()
+    matches!(
+        Kind::parse(symbol.kind),
+        Some(Kind::Method | Kind::Property)
+    ) && symbol.container.is_some()
 }
 
 fn assignment_name_is_literal(symbol: &SyntaxSymbol, source: &str) -> bool {
@@ -3091,7 +3099,7 @@ fn defining_name(symbol: &SyntaxSymbol) -> String {
 /// literal its declaration names. As TypeScript's `isAmbientModule` does, the kind of the
 /// `name` node decides, whatever comment precedes the declaration.
 pub(crate) fn declared_module_name(symbol: &SyntaxSymbol, source: &str) -> Option<String> {
-    if symbol.kind != "namespace"
+    if !Kind::Namespace.matches(symbol.kind)
         || symbol.container.is_some()
         || !symbol
             .syntax_element_kind
@@ -3104,7 +3112,7 @@ pub(crate) fn declared_module_name(symbol: &SyntaxSymbol, source: &str) -> Optio
 
 /// The container the syntax provider gives an export assignment that shares its name with
 /// a declaration of the module.
-const EXPORTS_NAME: &str = "exports";
+const EXPORTS_NAME: &str = rift_syntax::EcmaScriptWellKnownName::Exports.as_str();
 
 /// The container of an export the symbol declares: `exports` is the module itself.
 fn export_container(symbol: &SyntaxSymbol) -> Option<&str> {

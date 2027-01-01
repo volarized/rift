@@ -583,10 +583,16 @@ impl<'source> Exports<'_, 'source> {
                 continue;
             }
             let literal = file.facts.commonjs_export()?.literal?;
-            let owner = file.qualified_target("default")?;
+            let owner = file.qualified_target(EcmaScriptKeyword::Default.as_str())?;
             return (owner.symbol.kind == EcmaScriptSymbolKind::Object.as_str()
                 && owner.symbol.body_range == Some(literal))
-            .then(|| file.qualified_target(&format!("default.{}", name?)))?
+            .then(|| {
+                file.qualified_target(&format!(
+                    "{}.{}",
+                    EcmaScriptKeyword::Default.as_str(),
+                    name?
+                ))
+            })?
             .filter(|member| {
                 member.symbol.syntax_element_kind == Some(EcmaScriptNodeKind::Pair.as_str())
                     && file.exported_pair_is_settled(*member)
@@ -751,7 +757,7 @@ impl<'source> Exports<'_, 'source> {
                 module: file.text(module)?,
                 name: export
                     .and_then(|range| file.text(range))
-                    .unwrap_or("default"),
+                    .unwrap_or(EcmaScriptKeyword::Default.as_str()),
             }),
             StaticBindingKind::JavaScriptEdgeNamespace { module } => Some(Export::Module {
                 module: file.text(module)?,
@@ -914,7 +920,7 @@ impl<'source> Exports<'_, 'source> {
                 .facts
                 .commonjs_export()
                 .and_then(|export| export.literal)
-                .and_then(|_| supplied.qualified_target("default")),
+                .and_then(|_| supplied.qualified_target(EcmaScriptKeyword::Default.as_str())),
         };
         let Some(owner) = owner else {
             return false;

@@ -8,6 +8,7 @@
 
 use rift_syntax::ShippedLanguage;
 use rift_syntax::{EcmaScriptExtension, EcmaScriptPackageCondition};
+use rift_syntax::{EcmaScriptKeyword, EcmaScriptWellKnownName};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -773,10 +774,14 @@ fn npm_dependencies(
 /// Declaration files and the `types` condition describe types alone; they never decide
 /// what a call runs.
 fn npm_entry_language(manifest: &serde_json::Value, work: &mut Work) -> &'static str {
-    let mut pending = [PackageFileField::Main.name(), "module", "exports"]
-        .iter()
-        .filter_map(|key| manifest.get(key))
-        .collect::<Vec<_>>();
+    let mut pending = [
+        PackageFileField::Main.name(),
+        EcmaScriptWellKnownName::Module.as_str(),
+        EcmaScriptWellKnownName::Exports.as_str(),
+    ]
+    .iter()
+    .filter_map(|key| manifest.get(key))
+    .collect::<Vec<_>>();
     while let Some(entry) = pending.pop() {
         work.charge();
         match entry {
@@ -1302,8 +1307,10 @@ impl<'source> Index<'source> {
         let (owner, module) = self
             .owners
             .javascript(file.document.path.as_str(), specifier)?;
-        let export = export
-            .filter(|name| *name != "default" || !matches!(owner, SymbolNamespace::Runtime { .. }));
+        let export = export.filter(|name| {
+            *name != EcmaScriptKeyword::Default.as_str()
+                || !matches!(owner, SymbolNamespace::Runtime { .. })
+        });
         let declarations = export
             .map(str::to_owned)
             .into_iter()
@@ -1340,7 +1347,7 @@ impl<'source> Index<'source> {
                 file.text(module)?,
                 Some(match export {
                     Some(export) => file.text(export)?,
-                    None => "default",
+                    None => EcmaScriptKeyword::Default.as_str(),
                 }),
             )),
             StaticBindingKind::JavaScriptEdgeNamespace { module } => {

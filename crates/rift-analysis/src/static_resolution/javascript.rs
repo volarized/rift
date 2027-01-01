@@ -1565,7 +1565,7 @@ impl<'source> Index<'source> {
             StaticBindingKind::JavaScriptImport { module, export } => {
                 let name = match export {
                     Some(range) => file.text(range)?,
-                    None => "default",
+                    None => EcmaScriptKeyword::Default.as_str(),
                 };
                 if self.javascript.mode(file.document.path.as_str(), work) == ModuleMode::CommonJs {
                     return None;
@@ -1934,7 +1934,7 @@ impl<'source> Index<'source> {
         }
         record_file(supplied.document.path.as_str());
         let literal = supplied.facts.commonjs_export()?.literal?;
-        let owner = supplied.qualified_target("default")?;
+        let owner = supplied.qualified_target(EcmaScriptKeyword::Default.as_str())?;
         if !EcmaScriptSymbolKind::Object.matches(owner.symbol.kind)
             || owner.symbol.syntax_element_kind != Some(EcmaScriptNodeKind::Object.as_str())
             || owner.symbol.body_range != Some(literal)
@@ -1961,7 +1961,7 @@ impl<'source> Index<'source> {
     }
 
     /// A whole-module binding can mutate the selected literal. Every such alias in the
-    /// caller must stay inside direct named calls of the property being resolved.
+    /// caller must stay inside direct named calls of known properties.
     fn javascript_direct_require_calls(
         &self,
         file: &File<'source>,
@@ -2016,7 +2016,19 @@ impl<'source> Index<'source> {
             &receiver_names,
             &receiver_ranges,
             &requires,
-            property,
+            |name| {
+                // Calling another settled function of this literal does not let the
+                // receiver escape. An unknown member could have been replaced.
+                name == property
+                    || supplied
+                        .qualified_target(&rift_syntax::ecmascript_qualified_name(
+                            EcmaScriptKeyword::Default.as_str(),
+                            name,
+                        ))
+                        .is_some_and(|pair| {
+                            pair.callable().is_some() && supplied.exported_pair_is_settled(pair)
+                        })
+            },
             work,
         )
     }
@@ -2034,7 +2046,7 @@ impl<'source> Index<'source> {
         };
         let name = export
             .and_then(|range| file.text(range))
-            .unwrap_or("default");
+            .unwrap_or(EcmaScriptKeyword::Default.as_str());
         let resolver = super::javascript_exports::Exports {
             files: &self.files,
             modes: &self.javascript,
@@ -2227,7 +2239,7 @@ impl File<'_> {
         names: &BTreeSet<&str>,
         receivers: &BTreeSet<ByteRange>,
         requires: &BTreeSet<ByteRange>,
-        property: &str,
+        accepts: impl Fn(&str) -> bool,
         work: &mut Work,
     ) -> bool {
         for reference in self.facts.references() {
@@ -2250,7 +2262,7 @@ impl File<'_> {
             }
             if !self
                 .callbacks
-                .has_named_member_call(range, |member| self.text(member) == Some(property))
+                .has_named_member_call(range, |member| self.text(member).is_some_and(&accepts))
             {
                 return false;
             }

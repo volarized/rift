@@ -1112,7 +1112,7 @@ impl<'source> Index<'source> {
             StaticBindingKind::JavaScriptImport { module, export } => {
                 let name = export
                     .and_then(|range| file.text(range))
-                    .unwrap_or("default");
+                    .unwrap_or(EcmaScriptKeyword::Default.as_str());
                 let super::javascript_exports::ResolvedExport::Module(imported) = resolver
                     .resolve(
                         file,

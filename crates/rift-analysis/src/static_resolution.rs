@@ -61,6 +61,7 @@ use rift_syntax::{
     RustSymbolKind, SYNTAX_PROVIDER_ID, ShippedLanguage, StaticBinding, StaticBindingKind,
     StaticCall, StaticFacts, StaticParameter, SyntaxFacts, SyntaxSymbol,
 };
+use rift_syntax::{EcmaScriptKeyword, EcmaScriptNodeKind, EcmaScriptSymbolKind};
 
 pub(crate) use captured_rows::{CapturedRows, ProjectSymbolOrdinals};
 pub(crate) use external::ExternalOccurrence;
@@ -1081,12 +1082,16 @@ const SCANNED_BINDINGS_MAX: usize = 16;
 fn member_contribution<'source>(
     mut candidates: impl Iterator<Item = &'source SyntaxSymbol> + Clone,
 ) -> Option<&'source SyntaxSymbol> {
-    let assigned =
-        |symbol: &SyntaxSymbol| symbol.syntax_element_kind == Some("assignment_expression");
+    let assigned = |symbol: &SyntaxSymbol| {
+        symbol.syntax_element_kind == Some(EcmaScriptNodeKind::AssignmentExpression.as_str())
+    };
     if !candidates.clone().any(assigned)
-        || !candidates
-            .clone()
-            .all(|symbol| matches!(symbol.kind, "method" | "property"))
+        || !candidates.clone().all(|symbol| {
+            matches!(
+                EcmaScriptSymbolKind::parse(symbol.kind),
+                Some(EcmaScriptSymbolKind::Method | EcmaScriptSymbolKind::Property)
+            )
+        })
     {
         return None;
     }
@@ -2154,7 +2159,9 @@ impl<'source> File<'source> {
                 }
                 _ => candidates.push(ordinal),
             }
-            if symbol.name == "default" && symbol.name_range != Some(symbol.item_range) {
+            if symbol.name == EcmaScriptKeyword::Default.as_str()
+                && symbol.name_range != Some(symbol.item_range)
+            {
                 ranges
                     .entry(symbol.item_range)
                     .and_modify(|entry| *entry = None)
