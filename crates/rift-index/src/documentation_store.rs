@@ -647,27 +647,6 @@ mod tests {
             .expect("metadata")
     }
 
-    /// The statements the index database's transactions ran so far, read from
-    /// `sqlite.transaction.statement.count`.
-    fn statements_run(recorder: &rift_tracing::ScopedRecorder) -> u64 {
-        let metrics = recorder.metrics();
-        match metrics
-            .find(
-                "sqlite.transaction.statement.count",
-                &[("db.namespace", "index")],
-            )
-            .map(rift_tracing::MetricSeries::value)
-        {
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "a statement count is a small whole number"
-            )]
-            Some(rift_tracing::SeriesValue::Buckets { sum, .. }) => sum.round() as u64,
-            _ => 0,
-        }
-    }
-
     /// `count` one-line Markdown notes of one `generation`, as `(path, text)`.
     fn note_files(count: usize, generation: usize) -> Vec<(String, String)> {
         (0..count)
@@ -724,6 +703,7 @@ mod tests {
         use crate::lexical::{LEXICAL_DELETE_PATHS_MAX, STORE_INSERT_ROWS_MAX};
         use crate::{LexicalIndexLimits, LexicalSearchIndex, RevisionScoped};
         use rift_ranking::DocumentIdentity;
+        use std::sync::Arc;
 
         /// Files one write names: three delete batches and ten insert batches.
         const FILES: usize = 600;
@@ -739,7 +719,6 @@ mod tests {
         /// manifest's delete and insert, and the stamp.
         const WRITE_STATEMENTS: usize = 8;
 
-        let (recorder, _drain) = rift_tracing::ScopedRecorder::builder().install()?;
         let temp = tempfile::tempdir()?;
         let database = crate::WorkspaceDatabase::open(
             &temp.path().join("index.db"),
@@ -748,8 +727,9 @@ mod tests {
         )
         .await?;
         // The open's own transaction creates the layout of the new file.
-        let opened = statements_run(&recorder);
-        let store = LexicalSearchIndex::attached(database, LexicalIndexLimits::default());
+        let opened = database.statements_run();
+        let store =
+            LexicalSearchIndex::attached(Arc::clone(&database), LexicalIndexLimits::default());
         let bound = u64::try_from(
             DELETE_BATCH_STATEMENTS * FILES.div_ceil(LEXICAL_DELETE_PATHS_MAX)
                 + INSERT_BATCH_STATEMENTS * FILES.div_ceil(STORE_INSERT_ROWS_MAX)
@@ -764,11 +744,36 @@ mod tests {
                 &collection_of(&first),
             )
             .await?;
-        let written = statements_run(&recorder) - opened;
+        let written = database.statements_run() - opened;
         assert!(
             (1..=bound).contains(&written),
             "a write of {FILES} files into an empty store ran {written} statements, past its \
              bound of {bound}"
+        );
+
+        let other_database = crate::WorkspaceDatabase::open(
+            &temp.path().join("other-index.db"),
+            crate::DatabaseName::Index,
+            crate::DatabasePool::new(2, 1000),
+        )
+        .await?;
+        let other_store = LexicalSearchIndex::attached(
+            Arc::clone(&other_database),
+            LexicalIndexLimits::default(),
+        );
+        let other_opened = other_database.statements_run();
+        other_store
+            .apply_with_documentation(
+                &note_change(&first)?,
+                &LexicalStamp::published("other", "derivation"),
+                &collection_of(&first),
+            )
+            .await?;
+        assert_eq!(other_database.statements_run() - other_opened, written);
+        assert_eq!(
+            database.statements_run(),
+            opened + written,
+            "another index database adds no statements to this database"
         );
 
         // The second write replaces every stored row of every file.
@@ -781,7 +786,7 @@ mod tests {
                 &metadata,
             )
             .await?;
-        let replaced = statements_run(&recorder) - opened - written;
+        let replaced = database.statements_run() - opened - written;
         assert!(
             (1..=bound).contains(&replaced),
             "a write replacing {FILES} stored files ran {replaced} statements, past its bound \

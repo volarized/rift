@@ -580,6 +580,12 @@ impl WorkspaceDatabase {
             .record();
     }
 
+    /// Statements run by this database's completed transactions.
+    #[cfg(test)]
+    pub(crate) fn statements_run(&self) -> u64 {
+        self.thread.statements_run()
+    }
+
     /// Which database this is.
     #[must_use]
     pub const fn name(&self) -> DatabaseName {

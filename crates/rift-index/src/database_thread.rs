@@ -188,6 +188,8 @@ pub(crate) struct DatabaseThread {
     queue_refused: AtomicBool,
     /// Transactions begun on the database's connections and not yet ended.
     transactions_active: AtomicU64,
+    #[cfg(test)]
+    statements_run: AtomicU64,
     /// What the write-ahead log held when the worker closed, until one close records it.
     left_log: LeftLog,
 }
@@ -308,6 +310,8 @@ impl DatabaseThread {
             queue_timeout,
             queue_refused: AtomicBool::new(false),
             transactions_active: AtomicU64::new(0),
+            #[cfg(test)]
+            statements_run: AtomicU64::new(0),
             left_log,
         }))
     }
@@ -468,6 +472,12 @@ impl DatabaseThread {
                 observation.observe([name.label()], active);
             }
         })
+    }
+
+    /// Statements run by this database's completed transactions.
+    #[cfg(test)]
+    pub(crate) fn statements_run(&self) -> u64 {
+        self.statements_run.load(Ordering::Relaxed)
     }
 
     /// Counts one transaction begun, or with `begun` false one ended.
@@ -784,6 +794,10 @@ impl SqliteThreadConnection {
         let Some(open) = self.transaction.take() else {
             return;
         };
+        #[cfg(test)]
+        self.actor
+            .statements_run
+            .fetch_add(open.statements, Ordering::Relaxed);
         let database = self.actor.name.label();
         TRANSACTION_DURATION
             .labeled([database, result])
