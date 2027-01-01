@@ -101,7 +101,6 @@ impl SourceFiles {
         cache: &WorkspaceContentCache,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(SourceAddress, Arc<Vec<u8>>), RiftError> {
-        let address = &address.without_range();
         let relative = relative_path(address, local_path(address)?);
         self.served
             .select_source(&relative)
@@ -126,7 +125,7 @@ impl SourceFiles {
             }
         };
         let file = selected_file(address, policy, cache, cancelled, &mut self.pauses)?;
-        Ok((file.address, file.bytes))
+        Ok((file.address.without_range(), file.bytes))
     }
 }
 
@@ -274,7 +273,8 @@ fn selected_file(
             if let Some(submodule) = submodule {
                 rift_history::validate_saved_submodule(root, submodule)?;
             }
-            let read = policy.settled_source_bytes(&relative, pauses, cancelled);
+            let end = address.range().map_or(0, |range| range.end);
+            let read = policy.settled_source_bytes(&relative, end, pauses, cancelled);
             let (bytes, stat) = read.map_err(|error| {
                 if absent(&absolute) || hides_folder && !absolute.is_file() {
                     not_found(address)

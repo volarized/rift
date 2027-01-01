@@ -72,6 +72,48 @@ fn saved_index_and_commit_read_distinct_bytes_and_refs_replay_after_movement() -
 }
 
 #[test]
+fn a_range_read_between_truncation_and_write_gets_the_saved_bytes() -> TestResult {
+    use std::cell::Cell;
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("file");
+    fs::write(&path, "old\n")?;
+    let (policy, cache) = reader(directory.path());
+    let whole = address(&[], "file");
+    let range = whole.with_range(rift_protocol::read::TextRange { start: 0, end: 3 })?;
+    fs::write(&path, "")?;
+
+    // Let the first read finish while the file is empty. Count its cancellation
+    // checks so the writer finishes on the next try, without racing a timer.
+    let checks = Cell::new(0);
+    let empty = super::local_source_bytes(&whole, &policy, &cache, &|| {
+        checks.set(checks.get() + 1);
+        false
+    })?;
+    assert!(empty.bytes().is_empty());
+    for batch in [false, true] {
+        fs::write(&path, "")?;
+        let seen = Cell::new(0);
+        let save = || {
+            if seen.replace(seen.get() + 1) == checks.get() {
+                fs::write(&path, "new\n").expect("finish the save");
+            }
+            false
+        };
+        if batch {
+            let mut files = super::SourceFiles::new(reader(directory.path()).0);
+            let (file, bytes) = files.read(&range, &cache, &save)?;
+            assert_eq!(file, whole);
+            assert_eq!(bytes.as_slice(), b"new\n");
+        } else {
+            let read = super::local_source_bytes(&range, &policy, &cache, &save)?;
+            assert_eq!(read.bytes(), b"new");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn slices_use_original_bytes_including_empty_and_non_utf8_ranges() -> TestResult {
     let directory = tempfile::tempdir()?;
     init(directory.path());

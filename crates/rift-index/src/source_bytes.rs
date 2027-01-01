@@ -258,37 +258,51 @@ impl WorkspaceSourcePolicy {
     const READ_PAUSE: Duration = Duration::from_millis(20);
 
     /// As [`Self::source_bytes`], and again after a pause while the file is written or replaced:
-    /// every try checks it anew. The reads of one request share the `pauses` they have left.
+    /// every try checks it anew. A file shorter than the requested `range_end` may have just
+    /// been truncated. Confirm its length before the caller checks the range. The reads of
+    /// one request share the `pauses` they have left.
     ///
     /// # Errors
     /// As [`Self::source_bytes`]; `read_source_changing` when no pause is left.
     pub fn settled_source_bytes(
         &self,
         path: &str,
+        range_end: u64,
         pauses: &mut u32,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(Vec<u8>, FileStat), RiftError> {
-        self.settled_source_bytes_with(path, pauses, cancelled, |_| {})
+        self.settled_source_bytes_with(path, range_end, pauses, cancelled, |_| {})
     }
 
     fn settled_source_bytes_with(
         &self,
         path: &str,
+        range_end: u64,
         pauses: &mut u32,
         cancelled: &dyn Fn() -> bool,
         mut observe: impl FnMut(SourceReadStep),
     ) -> Result<(Vec<u8>, FileStat), RiftError> {
+        let mut short = None;
         loop {
-            match self.source_bytes_with(path, cancelled, &mut observe) {
-                Err(error)
-                    if *pauses > 0
-                        && error.slug() == errors::server::read_source_changing::SLUG =>
-                {
-                    *pauses -= 1;
-                    std::thread::sleep(Self::READ_PAUSE);
-                }
-                read => return read,
+            let read = self.source_bytes_with(path, cancelled, &mut observe);
+            if *pauses == 0 {
+                return read;
             }
+            match &read {
+                Ok((_, stat))
+                    if stat.length < range_end
+                        && range_end <= self.source_limits().file_bytes_max() as u64
+                        && short != Some(*stat) =>
+                {
+                    short = Some(*stat);
+                }
+                Err(error) if error.slug() == errors::server::read_source_changing::SLUG => {
+                    short = None;
+                }
+                _ => return read,
+            }
+            *pauses -= 1;
+            std::thread::sleep(Self::READ_PAUSE);
         }
     }
 }
@@ -1469,6 +1483,7 @@ mod contract_tests {
                 let mut pauses = WorkspaceSourcePolicy::READ_PAUSES_MAX;
                 let (bytes, stat) = policy.settled_source_bytes_with(
                     "file",
+                    0,
                     &mut pauses,
                     &|| false,
                     |observed| {
@@ -1501,7 +1516,7 @@ mod contract_tests {
         for tries in [WorkspaceSourcePolicy::READ_PAUSES_MAX + 1, 1] {
             let mut saves = 0;
             let refused = policy
-                .settled_source_bytes_with("file", &mut pauses, &|| false, |observed| {
+                .settled_source_bytes_with("file", 0, &mut pauses, &|| false, |observed| {
                     if observed == SourceReadStep::Read {
                         saves += 1;
                         let length = std::fs::metadata(&file).expect("file length").len();
@@ -1532,7 +1547,7 @@ mod contract_tests {
                 let mut tries = 0;
                 let mut pauses = WorkspaceSourcePolicy::READ_PAUSES_MAX;
                 let refused = policy
-                    .settled_source_bytes_with("file", &mut pauses, &|| false, |observed| {
+                    .settled_source_bytes_with("file", 0, &mut pauses, &|| false, |observed| {
                         tries += u32::from(observed == SourceReadStep::Validated);
                         if tries == linked_try && observed == step {
                             std::fs::remove_file(&file).expect("remove the file");
