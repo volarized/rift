@@ -13987,6 +13987,15 @@ done
     /// repository dropped it, and that moves nothing an earlier capture observed.
     #[tokio::test]
     async fn a_save_in_a_checkout_its_repository_dropped_finds_its_files() -> TestResult {
+        dropped_checkout_after_save(false).await
+    }
+
+    #[tokio::test]
+    async fn lost_events_while_a_scan_waits_discover_a_dropped_checkout() -> TestResult {
+        dropped_checkout_after_save(true).await
+    }
+
+    async fn dropped_checkout_after_save(gaps: bool) -> TestResult {
         let (directory, assembled) = Box::pin(shallow_unsupervised_fixture()).await?;
         let server = &assembled.server;
         let main = tempfile::tempdir()?;
@@ -14001,12 +14010,29 @@ done
         assert_eq!(search_symbols(server, "beacon").await?.results.len(), 1);
         let current = Arc::clone(&server.published.read().await.current);
         let source = CoreProjectPath::new("linked/other.rs")?;
+        let roots = crate::validation::WatchRoots::resolve(directory.path())?;
+        let report_gap = || {
+            let gap =
+                notify::Event::new(notify::EventKind::Other).set_flag(notify::event::Flag::Rescan);
+            crate::validation::report_watch_outcome(&roots, &server.validation, Ok(gap));
+        };
+        if gaps {
+            report_gap();
+        }
         let (before, _) = server.capture_tree(&current).await?;
         assert!(before.get(&source).is_none(), "{before:?}");
 
         fs::remove_dir_all(main.path().join(".git/worktrees"))?;
         fs::write(linked.join("other.rs"), "pub fn lantern() {}\n")?;
-        server.validation.observe_paths([source.clone()])?;
+        if gaps {
+            let scan = server.validation.observed_epoch();
+            let discovery = server.validation.discovery_epoch();
+            report_gap();
+            assert_eq!(server.validation.observed_epoch(), scan);
+            assert_eq!(server.validation.discovery_epoch(), discovery + 1);
+        } else {
+            server.validation.observe_paths([source.clone()])?;
+        }
         let (saved, _) = server.capture_tree(&current).await?;
         assert!(saved.get(&source).is_some(), "{saved:?}");
         Ok(())

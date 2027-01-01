@@ -94,10 +94,10 @@ impl IndexValidation {
             .iter()
             .any(|path| Self::path_requires_discovery(current.as_deref(), path));
         drop(current);
-        if discovery_required {
+        pending.retain(paths, self.paths_max);
+        if discovery_required && !pending.covers_whole_workspace() {
             self.invalidate_discovery_locked();
         }
-        pending.retain(paths, self.paths_max);
         pending.commit = Some(commit);
         let observed = self.observe_locked(&mut pending, super::WATCH_ROUTE_PATHS);
         drop(pending);
@@ -113,7 +113,7 @@ impl IndexValidation {
             commit.clone_into(owed);
             return false;
         }
-        !pending.whole_workspace
+        !pending.covers_whole_workspace()
     }
 }
 
