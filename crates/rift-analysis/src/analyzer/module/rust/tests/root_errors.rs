@@ -98,7 +98,11 @@ fn rust_a_damaged_body_keeps_the_cargo_root_address() {
         ("src/lib.rs", "pub mod a;\npub fn draft() { if true {}\n"),
         ("src/a.rs", "pub fn leaf() {}\n"),
     ]);
-    let (path, address) = prepared.rust_package_root.expect("captured Cargo root");
+    assert_eq!(prepared.rust_package_roots.len(), 1);
+    let (path, address) = prepared
+        .rust_package_roots
+        .first_key_value()
+        .expect("captured Cargo root");
     assert_eq!(path, "src/lib.rs");
     assert_eq!(address.as_str(), "rift://symbol/rust/crate_root");
 }

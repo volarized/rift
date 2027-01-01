@@ -2786,3 +2786,46 @@ fn hidden() { let _ = format_args!("{}", leaf()); }
         Some(&1)
     );
 }
+
+#[test]
+fn initializer_block_items_do_not_shadow_reexports() {
+    for block in [
+        "const _: () = { ITEMS };",
+        "const N: u8 = { ITEMS 1 };",
+        "static X: u8 = { ITEMS 1 };",
+        "type A = [u8; { ITEMS 1 }];",
+        "enum E { A = { ITEMS 1 } }",
+    ] {
+        let local = block.replace(
+            "ITEMS",
+            "pub fn leaf() {} pub struct Item; impl Item { pub fn read(&self) {} }",
+        );
+        let facade = format!("pub use crate::other::{{leaf, Item}}; {local}");
+        let result = resolution(
+            "rust",
+            &[
+                ("src/lib.rs", "pub mod other; pub mod facade; pub mod user;"),
+                (
+                    "src/other.rs",
+                    "pub struct Item; impl Item { pub fn read(&self) {} } pub fn leaf() {}",
+                ),
+                ("src/facade.rs", &facade),
+                (
+                    "src/user.rs",
+                    "use crate::facade::{leaf, Item}; pub fn run(x: &Item) { leaf(); x.read(); }",
+                ),
+            ],
+            &[MANIFEST],
+        );
+        for suffix in ["other#leaf", "other#Item/read"] {
+            assert!(
+                result
+                    .occurrences
+                    .iter()
+                    .any(|row| row.role == ReferenceRole::Call
+                        && target(row) == format!("{ROOT}/{suffix}")),
+                "{block}: {suffix}"
+            );
+        }
+    }
+}

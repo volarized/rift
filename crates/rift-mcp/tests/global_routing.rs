@@ -420,11 +420,20 @@ async fn await_local_caller(
     let results = answer["results"]
         .as_array()
         .ok_or("the local caller walk returns results")?;
-    assert_eq!(results.len(), 1, "{answer:#}");
-    assert_eq!(
-        results[0]["hit"]["symbol"]["fqdn"], "rift://symbol/rust/walk#caller",
-        "{answer:#}"
-    );
+    assert_eq!(results.len(), 2, "{answer:#}");
+    for (hit, (from, kind)) in results.iter().zip([
+        ("rift://symbol/rust/walk", "contains"),
+        ("rift://symbol/rust/walk#caller", "references"),
+    ]) {
+        assert_eq!(hit["hit"]["symbol"]["fqdn"], from, "{answer:#}");
+        let path = hit["traversal_path"].as_array().ok_or("incoming path")?;
+        assert_eq!(path.len(), 1);
+        assert_eq!(path[0]["direction"], "in");
+        let edge = &path[0]["edge"];
+        assert_eq!(edge["from"], from);
+        assert_eq!(edge["to"], "rift://symbol/rust/walk#beacon");
+        assert_eq!(edge["kinds"], json!([kind]));
+    }
     assert!(
         logged_warnings.iter().all(|warning| !warning["code"]
             .as_str()

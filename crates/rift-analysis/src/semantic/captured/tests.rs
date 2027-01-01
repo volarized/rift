@@ -8980,6 +8980,43 @@ fn rust_readers_with_a_short_list_meet_every_edit_of_a_returned_type_and_the_roo
 }
 
 #[test]
+fn every_cargo_root_owns_its_top_level_items_and_inner_docs() {
+    let manifest = ProjectPath::new("Cargo.toml").expect("path");
+    let metadata = [PackageSource::new(
+        &manifest,
+        "[package]\nname='beacon'\nversion='1.0.0'\nedition='2021'\n[lib]\nname='engine'\npath='src/root.rs'\n",
+    )];
+    let roots = [
+        ("src/root.rs", "engine"),
+        ("src/main.rs", "beacon"),
+        ("tests/check.rs", "check"),
+        ("examples/show.rs", "show"),
+    ];
+    let files = roots.map(|(path, _)| local_file(path, "//! Crate docs.\npub fn top() {}"));
+    let view = project_with_metadata(&files.iter().collect::<Vec<_>>(), &metadata, 1, None);
+    for (file, (_, name)) in files.iter().zip(roots) {
+        let facts = view.placed_syntax(file);
+        let root = facts
+            .symbols()
+            .iter()
+            .find(|symbol| symbol.is_rust_library_root())
+            .expect("crate root");
+        assert_eq!(root.name, name);
+        assert_eq!(root.documentation[0].text, "Crate docs.");
+        assert_eq!(
+            root.documentation_ranges,
+            [rift_syntax::ByteRange { start: 0, end: 15 }]
+        );
+        let id = format!("rift://symbol/rust/{name}");
+        assert!(view.static_uses().any(|used| {
+            used.kind == rift_protocol::read::EdgeKind::Contains
+            && used.owner.is_some_and(|owner| owner.as_str() == id)
+            && matches!(used.target, rift_provider::NormalizedTarget::Symbol(target) if target.as_str() == format!("{id}#top"))
+        }), "{name}");
+    }
+}
+
+#[test]
 fn a_local_crate_calls_a_method_written_inside_a_macro() {
     let manifest = ProjectPath::new("Cargo.toml").expect("path");
     let metadata = [PackageSource::new(

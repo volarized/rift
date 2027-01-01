@@ -710,9 +710,7 @@ fn place_namespace(
         public_names.retain(|name| !held.is_withdrawn_ambient_name(name));
         held.public_names = public_names;
         let mut assigned = namespace.anchors.remove(held.file.path().as_str());
-        if let Some((path, root)) = namespace.rust_package_root.as_ref()
-            && path == held.file.path().as_str()
-        {
+        if let Some(root) = namespace.rust_package_roots.get(path.as_str()) {
             std::sync::Arc::make_mut(assigned.get_or_insert_with(Default::default))
                 .insert(".".to_owned(), root.clone());
             place_rust_library_root(held, root);

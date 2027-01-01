@@ -207,7 +207,9 @@ async def check_missing_executable(client: Client, name: str) -> None:
             configuration,
         ],
     )
-    hit = await symbol_hit(client, "beacon_cold")
+    # The crate root and the function now share the name from Cargo.toml.
+    function = "rift://symbol/rust/beacon_cold#beacon_cold"
+    hit = await symbol_hit(client, "beacon_cold", identity=function)
     try:
         await incoming_references(client, symbol_fqdn(hit))
     except ToolFailure as launch_error:
@@ -228,9 +230,9 @@ async def check_missing_executable(client: Client, name: str) -> None:
         )
     else:
         raise AssertionError("missing configured engine answered references")
+    after = await symbol_hit(client, "beacon_cold", identity=function)
     require(
-        literal(await symbol_hit(client, "beacon_cold"), "source")
-        == SOURCE.rstrip("\n"),
+        literal(after, "source") == SOURCE.rstrip("\n"),
         "engine failure removed syntax reads",
     )
     logs = await container_logs(

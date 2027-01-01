@@ -1011,7 +1011,10 @@ mod tests {
             .find(|module| module.path.0 == "src")
             .expect("src is a top-level module");
         assert_eq!(src.files, 2, "lib.rs and the nested leaf.rs");
-        assert_eq!(src.symbols, 6, "5 functions in lib.rs plus leaf_fn");
+        assert_eq!(
+            src.symbols, 7,
+            "the crate, 5 functions in lib.rs and leaf_fn"
+        );
 
         let nested = src
             .children
@@ -1216,7 +1219,7 @@ mod tests {
         let map = service.workspace_map();
         assert!(map.entry_points.is_empty());
         assert_eq!(map.referenced_symbols, 0);
-        assert_eq!(map.hubs.len(), 5);
+        assert_eq!(map.hubs.len(), 6);
         assert!(map.hubs.iter().all(|hub| hub.references == 0));
         assert!(
             map.hubs
@@ -1228,7 +1231,7 @@ mod tests {
                 .as_array()
                 .expect("hubs")
                 .len(),
-            5
+            6
         );
         let view = service.workspace_index().symbol_view()?;
         let names = view
@@ -1245,6 +1248,7 @@ mod tests {
         assert_eq!(
             names,
             [
+                "beacon",
                 "alpha",
                 "beta",
                 "package",

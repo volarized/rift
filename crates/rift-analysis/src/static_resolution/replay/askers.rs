@@ -194,6 +194,22 @@ impl Questions {
             | Question::Module(path, _)
             | Question::Declaration(path, ..)
             | Question::Bindings(path) => Arc::new(Question::Any(Arc::clone(path))),
+            // Every publication lists the changes to the crate layout. A pass
+            // without a record can ask for each of these tables once, whatever
+            // the number of paths it follows through the modules.
+            Question::Row(form, _) | Question::Present(form, _) | Question::Below(form, _)
+                if matches!(
+                    form.table,
+                    TableName::Files
+                        | TableName::Bases
+                        | TableName::Modules
+                        | TableName::ModuleAdmission
+                        | TableName::CrateContexts
+                        | TableName::CrateKeys
+                ) =>
+            {
+                Arc::new(Question::Whole(*form))
+            }
             _ => Arc::clone(question),
         });
         brief.collect::<Vec<_>>().into()

@@ -192,10 +192,15 @@ impl WorkspaceSymbolView {
         (!under.shadowed.contains(path)).then_some(under.base.as_ref())
     }
 
+    fn holding(&self, path: &ProjectPath) -> Option<&Self> {
+        if self.files.contains_key(path) {
+            return Some(self);
+        }
+        self.below(path)?.holding(path)
+    }
+
     fn held_file(&self, path: &ProjectPath) -> Option<&Arc<IndexedFile>> {
-        self.files
-            .get(path)
-            .or_else(|| self.below(path)?.held_file(path))
+        self.holding(path)?.files.get(path)
     }
 
     fn held_text(&self, path: &ProjectPath) -> Option<&Arc<TextSourceFile>> {
@@ -563,8 +568,9 @@ impl WorkspaceSymbolView {
         let (bindings, total) = self.declarations.page(identity, offset, limit);
         let page = bindings
             .filter_map(|(path, index)| {
-                let file = self.file(path)?;
-                let symbol = file.syntax().symbols().get(*index)?;
+                let view = self.holding(path)?;
+                let file = view.file(path)?;
+                let symbol = view.semantics.placed_syntax(file).symbols().get(*index)?;
                 let rank = symbol_rank(symbol, &IdentifierMatcher::new(&symbol.qualified_name))?;
                 Some(SymbolMatch { file, symbol, rank })
             })

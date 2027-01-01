@@ -302,7 +302,7 @@ impl<'source> WrittenOwners<'source> {
     ) -> Option<Vec<String>> {
         let range = symbol.item_range;
         let written = macros::text_range(file.source, *self.implementations.get(&range)?)?;
-        let segments = written
+        let mut segments = written
             .split("::")
             .map(|segment| segment.trim().to_owned())
             .collect::<Vec<_>>();
@@ -318,6 +318,73 @@ impl<'source> WrittenOwners<'source> {
             Some(container) if self.inline_modules.contains(container) => {
                 anchored = anchored_path(anchors, container)?;
                 anchored.as_slice()
+            }
+            Some(container) if container.contains("@block") => {
+                let mut local = container;
+                let facts = file.syntax.static_facts()?;
+                let scopes = ModuleScope::new(file, self.module, anchors);
+                let mut imported_path = None;
+                loop {
+                    if super::is_path_keyword(&segments) || segments[0].is_empty() {
+                        break;
+                    }
+                    let Some(block) = local.rsplit("::").next()?.strip_prefix("@block") else {
+                        break;
+                    };
+                    let start = block.parse::<u64>().ok()?;
+                    let key = format!("{local}::{}", segments[0]);
+                    if file.syntax.symbols().iter().any(|candidate| {
+                        candidate.qualified_name == key && RustSymbolKind::nominal(candidate.kind)
+                    }) {
+                        return anchored_path(anchors, &key);
+                    }
+                    let mut glob = false;
+                    for imported in facts.rust_uses() {
+                        if !matches!(imported.scope, rift_syntax::ScopeRange::Inner(scope) if scope.start == start && scope.encloses(range))
+                        {
+                            continue;
+                        }
+                        glob |= imported.glob;
+                        if scopes.name(file.source, imported).as_ref() == segments.first() {
+                            if imported_path.is_some() {
+                                return None;
+                            }
+                            let mut path = import_segments(file, &imported.path)?;
+                            if path.global && !self.crate_rooted_globals {
+                                return None;
+                            }
+                            if path.global {
+                                path.segments.insert(0, "crate".into());
+                            }
+                            path.segments.extend_from_slice(&segments[1..]);
+                            imported_path = Some(path.segments);
+                        }
+                    }
+                    if imported_path.is_some() {
+                        break;
+                    }
+                    if glob {
+                        return None;
+                    }
+                    let Some((parent, _)) = local.rsplit_once("::") else {
+                        break;
+                    };
+                    local = parent;
+                }
+                if let Some(target) = imported_path {
+                    segments = target;
+                }
+                let mut prefix = container;
+                loop {
+                    if self.inline_modules.contains(prefix) {
+                        anchored = anchored_path(anchors, prefix)?;
+                        break anchored.as_slice();
+                    }
+                    let Some((parent, _)) = prefix.rsplit_once("::") else {
+                        break self.module;
+                    };
+                    prefix = parent;
+                }
             }
             Some(_) => return None,
         };
@@ -363,7 +430,14 @@ impl FileTypes {
         anchors: &BTreeMap<String, SymbolAddress>,
         modules: &Modules<'_, '_>,
     ) {
-        for symbol in module_items(file) {
+        let locals = file.syntax.symbols().iter().filter(|symbol| {
+            RustSymbolKind::nominal(symbol.kind)
+                && symbol
+                    .container
+                    .as_deref()
+                    .is_some_and(|parent| parent.contains("@block"))
+        });
+        for symbol in module_items(file).chain(locals) {
             let module = RustSymbolKind::Module.matches(symbol.kind);
             if !module
                 && (RustSymbolKind::Impl.matches(symbol.kind)
@@ -453,7 +527,13 @@ impl FileTypes {
         let mut names = BTreeMap::<&str, Option<Vec<Option<Vec<String>>>>>::new();
         for symbol in file.syntax.symbols() {
             let name = symbol.qualified_name.as_str();
-            if !implements(symbol) || !items.contains(&symbol.item_range) {
+            if !implements(symbol)
+                || (!items.contains(&symbol.item_range)
+                    && !symbol
+                        .container
+                        .as_deref()
+                        .is_some_and(|scope| scope.contains("@block")))
+            {
                 // A declaration of the name in this file owns it already, and an
                 // implementation in a block reads the block's own names.
                 names.insert(name, None);

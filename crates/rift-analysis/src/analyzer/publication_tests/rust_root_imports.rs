@@ -732,7 +732,7 @@ fn library_root_requires_a_checked_source_even_when_edges_are_available() {
         // The manifest still identifies the library and the preceding items are complete.
         ("src/lib.rs", malformed, MANIFEST, true),
         ("src/lib.rs", SOURCE, missing.as_str(), false),
-        ("src/main.rs", SOURCE, binary.as_str(), false),
+        ("src/main.rs", SOURCE, binary.as_str(), true),
         ("src/lib.rs", local, MANIFEST, true),
         ("src/lib.rs", unresolved, MANIFEST, true),
     ] {
@@ -1004,7 +1004,9 @@ path='sources/library.rs'
         publication
             .edges
             .iter()
-            .all(|edge| { edge.from.as_str() != ROOT || !edge.to.as_str().ends_with("#main") })
+            .any(|edge| edge.from.as_str() == ROOT
+                && edge.to.as_str() == format!("{ROOT}#main")
+                && edge.kinds == [EdgeKind::Contains])
     );
     publication.validate_facts().expect("covered publication");
 }
@@ -1080,12 +1082,13 @@ pub fn run() { crate::leaf(); imported(); }
             && edge.to.as_str().ends_with("#leaf")
             && edge.kinds == [EdgeKind::Calls]
     }));
-    assert!(publication.edges.iter().all(|edge| {
-        edge.to.as_str() != ROOT
-            || edge
+    assert!(publication.edges.iter().any(|edge| {
+        edge.to.as_str() == ROOT
+            && edge.kinds == [EdgeKind::Reads]
+            && edge
                 .occurrence
                 .as_ref()
-                .is_none_or(|span| !span.unit.as_str().ends_with("src/main.rs"))
+                .is_some_and(|span| span.unit.as_str().ends_with("src/main.rs"))
     }));
 }
 
@@ -1809,4 +1812,66 @@ fn macro_use_module_call_leads_to_the_file_that_declares_the_macro() {
             && edge.to.as_str() == format!("{ROOT}/defs#pick")
             && edge.kinds == [EdgeKind::Calls]
     }));
+}
+
+#[test]
+fn a_package_keeps_both_crate_root_declarations() {
+    let manifest = format!("{MANIFEST}[lib]\nname='engine'\npath='src/root.rs'\n");
+    let analysis = analyze_rust_root(
+        vec![
+            ("src/root.rs", "//! Library docs.\npub fn top() {}"),
+            ("src/main.rs", "//! Binary docs.\nfn main() {}"),
+        ],
+        &manifest,
+    );
+    let publication = analysis.publication();
+    for (name, path, docs) in [
+        ("engine", "root.rs", "Library docs."),
+        ("beacon", "main.rs", "Binary docs."),
+    ] {
+        let root = format!("rift://symbol/rust/{name}");
+        let object = publication
+            .objects
+            .iter()
+            .find(|object| object.fqdn.as_ref().is_some_and(|id| id.as_str() == root))
+            .expect("root");
+        assert_eq!(object.documentation[0].text, docs);
+        assert!(
+            publication
+                .declarations
+                .iter()
+                .any(|row| row.symbol.as_str() == root && row.unit.as_str().ends_with(path))
+        );
+    }
+}
+
+#[test]
+fn crate_visibility_uses_the_physical_root_of_each_same_named_target() {
+    let analysis = analyze_rust_root(
+        vec![
+            ("src/lib.rs", "pub mod lib_child;"),
+            ("src/main.rs", "mod bin_child; fn main() {}"),
+            ("src/lib_child.rs", "pub(crate) fn from_lib() {}"),
+            ("src/bin_child.rs", "pub(crate) fn from_bin() {}"),
+        ],
+        MANIFEST,
+    );
+    for (child, root) in [
+        ("lib_child.rs", "src/lib.rs"),
+        ("bin_child.rs", "src/main.rs"),
+    ] {
+        assert!(
+            analysis
+                .publication()
+                .occurrences
+                .iter()
+                .any(|row| row.unit.as_str().ends_with(child)
+                    && row.symbol.as_str() == ROOT
+                    && row
+                        .target_source
+                        .as_ref()
+                        .is_some_and(|span| span.unit.as_str().ends_with(root))),
+            "{child}"
+        );
+    }
 }

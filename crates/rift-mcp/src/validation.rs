@@ -21672,9 +21672,21 @@ pub(crate) mod tests {
 
         let index = reads.workspace_index();
         let context = reads.local_context()?;
+        // Cargo can establish a root module after the syntax documents
+        // were created. Read its candidates as well as the parsed names.
+        let mut modules = BTreeMap::<String, BTreeSet<_>>::new();
+        for id in index.symbol_view()?.established_identities() {
+            let path = id.path();
+            if path.declarations().is_empty()
+                && let Some(name) = path.module().last()
+            {
+                names.insert(name.clone());
+                modules.entry(name.clone()).or_default().insert(id.clone());
+            }
+        }
         let mut symbol_reads = BTreeMap::new();
         for name in &names {
-            let mut declared = BTreeSet::new();
+            let mut declared = modules.remove(name).unwrap_or_default();
             for matched in index.symbols(name)? {
                 if let Some(id) = index.assembled_symbol(matched)?.identity() {
                     declared.insert(id.clone());
@@ -21893,6 +21905,23 @@ pub(crate) mod tests {
         Ok(added)
     }
 
+    fn assert_crate_members(facts: &PublishedFacts, function: &str) {
+        let root = "rift://symbol/rust/beacon";
+        let members = facts
+            .edges
+            .iter()
+            .map(|(from, to, kind, ..)| {
+                assert_eq!(from, root);
+                assert_eq!(kind, r#""contains""#);
+                to.as_str()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            members,
+            [format!("{root}#Beacon"), format!("{root}#{function}")]
+        );
+    }
+
     /// A native workspace watcher publishes complete facts equal to a cold build.
     ///
     /// The startup publication is the first whose held bytes equal a cold build's, read once
@@ -21926,10 +21955,7 @@ pub(crate) mod tests {
             "fixture must carry documentation references"
         );
         let cold_a_facts = published_facts(&cold_a)?;
-        assert!(
-            cold_a_facts.edges.is_empty(),
-            "fixture semantic edges are empty"
-        );
+        assert_crate_members(&cold_a_facts, "old");
 
         let (context, invalidations) = initial_preparation_context(root)?;
         let validation = Arc::clone(&context.validation);
@@ -21970,6 +21996,7 @@ pub(crate) mod tests {
                 "changed fixture must retain documentation references"
             );
             let expected_facts = published_facts(&cold_b)?;
+            assert_crate_members(&expected_facts, "new");
             let expected = &expected_facts.held_bytes;
             // Start the publication bound when the server observes the native event.
             let epoch = tokio::time::timeout(LANE_WAIT_MAX, added.recv())

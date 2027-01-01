@@ -130,8 +130,8 @@ pub(crate) struct RustMacroExpansion {
 pub(crate) struct PreparedModule {
     pub(crate) anchors: Anchors,
     pub(crate) scoped_anchors: BTreeMap<String, Arc<ScopedIdentityAnchors>>,
-    /// The source path and accepted crate module of a Cargo library root.
-    pub(crate) rust_package_root: Option<(String, SymbolAddress)>,
+    /// The module addressed by each admitted Cargo crate root.
+    pub(crate) rust_package_roots: BTreeMap<String, SymbolAddress>,
     /// The module of each Rust file a captured library's module tree reaches.
     pub(crate) rust_modules: BTreeMap<String, SymbolAddress>,
     pub(crate) rust_packages: Arc<BTreeMap<String, String>>,
@@ -428,7 +428,7 @@ fn finish_context(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(PreparedModule, Option<Arc<PythonModuleCache>>), rift_error::RiftError> {
     prepared.anchors.extend(rust.anchors);
-    prepared.rust_package_root = rust.rust_package_root;
+    prepared.rust_package_roots = rust.rust_package_roots;
     prepared.rust_modules = rust.rust_modules;
     prepared.rust_packages = rust.rust_packages;
     prepared.rust_module_sources = rust.rust_module_sources;

@@ -1342,6 +1342,29 @@ impl GrammarRules for RustGrammarRules {
                 let name = syntax_element.child_by_field_name(RustGrammarField::Name.as_str())?;
                 text.get(name.byte_range()).map(Into::into)
             }
+            RustGrammarSyntaxKind::Block => {
+                // Initializer blocks have their own item scope. In particular two
+                // anonymous constants in one module do not share their local types.
+                let mut ancestor = syntax_element.parent();
+                while let Some(node) = ancestor {
+                    match RustGrammarSyntaxKind::from_id(node.kind_id()) {
+                        Some(
+                            RustGrammarSyntaxKind::ConstItem
+                            | RustGrammarSyntaxKind::StaticItem
+                            | RustGrammarSyntaxKind::EnumVariant
+                            | RustGrammarSyntaxKind::ArrayType
+                            | RustGrammarSyntaxKind::ConstBlock,
+                        ) => return Some(format!("@block{}", syntax_element.start_byte())),
+                        Some(
+                            RustGrammarSyntaxKind::FunctionItem
+                            | RustGrammarSyntaxKind::ModItem
+                            | RustGrammarSyntaxKind::ImplItem,
+                        ) => break,
+                        _ => ancestor = node.parent(),
+                    }
+                }
+                None
+            }
             RustGrammarSyntaxKind::LetDeclaration | RustGrammarSyntaxKind::ImplItem => {
                 self.item_name(syntax_element, text)
             }

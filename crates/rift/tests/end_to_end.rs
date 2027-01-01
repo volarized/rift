@@ -127,7 +127,12 @@ const DECLARATION_READS: &[(&str, &str, Option<&str>)] = &[
         "field_declaration",
         Some("rust/rift_live_fixture#Point"),
     ),
-    ("rust/rift_live_fixture#Bits", "union_item", None),
+    // The Cargo library root contains top-level declarations such as this union.
+    (
+        "rust/rift_live_fixture#Bits",
+        "union_item",
+        Some("rust/rift_live_fixture"),
+    ),
     (
         "rust/rift_live_fixture#Shape/Unit",
         "associated_type",

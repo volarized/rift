@@ -811,7 +811,8 @@ impl SyntaxPublicationBuilder {
         let mut classes = HashMap::new();
         for symbol in syntax.symbols() {
             if symbol.is_package_binding()
-                && (!package_bindings || placement.logical_identity_for_symbol(symbol).is_none())
+                && ((!package_bindings && !symbol.is_rust_library_root())
+                    || placement.logical_identity_for_symbol(symbol).is_none())
             {
                 continue;
             }
