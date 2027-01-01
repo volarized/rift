@@ -13391,6 +13391,28 @@ done
     }
 
     #[tokio::test]
+    async fn project_symbols_and_a_typo_do_not_wait_for_rustc() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (server, release) = server_with_held_context(directory.path()).await?;
+        let params = serde_json::from_value(json!({
+            "symbol": ["rift://symbol/rust/beacon#beacon", "rift://symbol/rust/beacon#typo"]
+        }))?;
+        let read = server.symbols(Parameters(params), rmcp::model::Extensions::new());
+        let answer = Box::pin(server.timed_request(tokio::time::Instant::now(), "symbols", read))
+            .await??
+            .0;
+        drop(release);
+        assert_eq!(answer.symbols[0].sources.len(), 1);
+        assert!(
+            answer.symbols[1]
+                .closest
+                .as_ref()
+                .is_some_and(|ids| { ids.contains(&answer.symbols[0].symbol) })
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn package_reads_and_map_wait_until_the_deadline_for_version_commands() -> TestResult {
         let directory = tempfile::tempdir()?;
         let (server, release) = server_with_held_context(directory.path()).await?;

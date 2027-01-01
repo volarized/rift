@@ -195,7 +195,7 @@ impl RiftMcp {
                     )
                     .await?;
                 if let Some(held) = self
-                    .project_symbols_before_context(&resolved, &params)
+                    .project_symbols_before_context(&resolved, &params, missing)
                     .await
                 {
                     return Ok(held);
@@ -211,14 +211,13 @@ impl RiftMcp {
         .await
     }
 
-    /// The candidates `params` names when the project holds each of them and `resolved` still
-    /// awaits its dependency context: such an answer takes nothing from the context, so it
-    /// does not wait for it. `None` leaves the read to one that waits: a symbol the project
-    /// does not hold can be a library's, whose release the context names.
+    /// The project can answer a misspelling in one of its own modules before the
+    /// compiler reports its version. A missing library address still needs the context.
     async fn project_symbols_before_context(
         &self,
         resolved: &super::super::ResolvedWorkspace,
         params: &SymbolsRequest,
+        missing: MissingSymbols,
     ) -> Option<Json<SymbolCandidateReads>> {
         let project = params.context.is_local()
             && params.source.as_ref().is_none_or(|source| {
@@ -229,15 +228,29 @@ impl RiftMcp {
         if !project || !pending {
             return None;
         }
+        let view = resolved
+            .published
+            .reads
+            .workspace_index()
+            .symbol_view()
+            .ok()?;
+        let local = missing.explains()
+            && params
+                .fqdn
+                .iter()
+                .all(|id| view.declares_module(id).unwrap_or(false));
+        let mode = if local {
+            MissingSymbols::Explained
+        } else {
+            MissingSymbols::Unexplained
+        };
         let answer = self
-            .symbols_in_publication(resolved, params.clone(), MissingSymbols::Unexplained)
+            .symbols_in_publication(resolved, params.clone(), mode)
             .await
             .ok()?;
-        let held = answer
-            .0
-            .symbols
-            .iter()
-            .all(|entry| entry.pagination.total > 0);
+        let held = answer.0.symbols.iter().all(|entry| {
+            entry.pagination.total > 0 || (local && !entry.undeclared && entry.library.is_none())
+        });
         held.then_some(answer)
     }
 
