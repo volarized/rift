@@ -389,6 +389,26 @@ impl WorkspaceContentCache {
         RepositoryContent::path(repository.common_directory())
     }
 
+    /// Removes outdated analyzer data and views of deleted checkouts once a read
+    /// finds either. Reports removal and disk reclamation through `action`.
+    ///
+    /// # Errors
+    /// Reports an unreadable registration or repository index.
+    pub fn prune_checkouts(
+        repository: &rift_history::Repository,
+        action: &dyn Fn(&'static str, Option<(usize, usize)>),
+    ) -> Result<(), RiftError> {
+        let path = Self::index_path_in(repository);
+        if !path.try_exists().map_err(|error| {
+            crate::repository_content::storage_error(&path, "locate index", error)
+        })? {
+            return Ok(());
+        }
+        RepositoryContent::prune(&path, repository.common_directory(), action).map_err(|error| {
+            crate::repository_content::storage_error(&path, "prune checkouts", error)
+        })
+    }
+
     /// Compacts the saved provider facts and generations of the repository containing `root`.
     ///
     /// # Errors

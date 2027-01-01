@@ -419,8 +419,14 @@ pub(crate) fn release_unreferenced(tx: &Transaction<'_>) -> rusqlite::Result<()>
                 (SELECT piece FROM repo_lexical_pieces));
         DELETE FROM repo_lexical_piece_fts WHERE rowid IN (
             SELECT id FROM repo_lexical_piece_fts_docsize WHERE id NOT IN
-                (SELECT piece FROM repo_lexical_pieces));
-        DELETE FROM repo_history_versions WHERE generation NOT IN
+                (SELECT piece FROM repo_lexical_pieces));",
+    )?;
+    release_history(tx)
+}
+
+pub(crate) fn release_history(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "DELETE FROM repo_history_versions WHERE generation NOT IN
             (SELECT generation FROM repo_commits);
         DELETE FROM repo_history_fts WHERE rowid IN (
             SELECT id FROM repo_history_documents d WHERE NOT EXISTS
@@ -429,6 +435,94 @@ pub(crate) fn release_unreferenced(tx: &Transaction<'_>) -> rusqlite::Result<()>
             (SELECT 1 FROM repo_history_versions v
              WHERE v.id=repo_history_documents.version);",
     )
+}
+
+const PRUNE_PROJECTION: &str = "DELETE FROM repo_lexical_projections WHERE id=?1
+     AND NOT EXISTS (SELECT 1 FROM repo_paths WHERE lexical=?1)";
+
+/// Choose once. Each write checks the current paths, including any published
+/// since the read. `AUTOINCREMENT` prevents reuse of a projection id.
+pub(crate) fn prune(
+    path: &std::path::Path,
+    step: &'static str,
+    action: &dyn Fn(&'static str, Option<(usize, usize)>),
+) -> rusqlite::Result<()> {
+    const BATCH: usize = 64;
+    let candidates = crate::compaction::run(path, |db| {
+        db.prepare(
+            "SELECT id FROM repo_lexical_projections WHERE NOT EXISTS
+            (SELECT 1 FROM repo_paths WHERE lexical=repo_lexical_projections.id) ORDER BY id",
+        )?
+        .query_map([], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+    })?;
+    let mut removed = Vec::new();
+    for (i, batch) in candidates.chunks(BATCH).enumerate() {
+        removed.extend(crate::compaction::run(path, |db| {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let deleted = detach(&tx, batch)?;
+            tx.commit()?;
+            Ok(deleted)
+        })?);
+        action(step, Some((i * BATCH + batch.len(), candidates.len())));
+    }
+    if removed.is_empty() {
+        return Ok(());
+    }
+
+    // Keep documents and pieces with their postings until they can be released
+    // together. Publishers allocate ids from the highest document and piece.
+    action("clearing unused search data", None);
+    if crate::compaction::run(path, clear_if_empty)? {
+        return Ok(());
+    }
+    // A surviving or newly published projection may keep runs of old documents.
+    for (i, batch) in removed.chunks(BATCH).enumerate() {
+        crate::compaction::run(path, |db| {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            release_detached(&tx, batch)?;
+            tx.commit()
+        })?;
+        action(
+            "clearing unused search data",
+            Some((i * BATCH + batch.len(), removed.len())),
+        );
+    }
+    Ok(())
+}
+
+fn detach(tx: &Transaction<'_>, batch: &[i64]) -> rusqlite::Result<Vec<i64>> {
+    let mut delete = tx.prepare(PRUNE_PROJECTION)?;
+    let mut removed = Vec::new();
+    for &id in batch {
+        if delete.execute([id])? != 0 {
+            removed.push(id);
+        }
+    }
+    Ok(removed)
+}
+
+/// `FTS5` records a tombstone per deleted document. If no projection survives,
+/// clear the whole table instead. Check under the same lock as the clear.
+fn clear_if_empty(db: &mut Connection) -> rusqlite::Result<bool> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if tx
+        .prepare("SELECT 1 FROM repo_lexical_projections LIMIT 1")?
+        .exists([])?
+    {
+        return Ok(false);
+    }
+    tx.execute_batch(
+        "INSERT INTO repo_lexical_trigram(repo_lexical_trigram) VALUES('delete-all');
+         INSERT INTO repo_lexical_fts(repo_lexical_fts) VALUES('delete-all');
+         INSERT INTO repo_lexical_piece_trigram(repo_lexical_piece_trigram) VALUES('delete-all');
+         INSERT INTO repo_lexical_piece_fts(repo_lexical_piece_fts) VALUES('delete-all');
+         DELETE FROM repo_lexical_runs;
+         DELETE FROM repo_lexical_pieces;
+         DELETE FROM repo_lexical_documents;",
+    )?;
+    tx.commit()?;
+    Ok(true)
 }
 
 /// Deletes at most `projections_max` projections no generation path references, with the
@@ -456,6 +550,17 @@ pub(crate) fn release_selected(
     if projections.is_empty() {
         return Ok(0);
     }
+    {
+        let mut delete = tx.prepare("DELETE FROM repo_lexical_projections WHERE id=?1")?;
+        for id in projections {
+            delete.execute([id])?;
+        }
+    }
+    release_detached(tx, projections)?;
+    Ok(projections.len())
+}
+
+fn release_detached(tx: &Transaction<'_>, projections: &[i64]) -> rusqlite::Result<()> {
     // The projections whose documents may have no reader left: the deleted ones, and those
     // deleted earlier whose documents they kept.
     let mut origins = projections.iter().copied().collect::<BTreeSet<_>>();
@@ -480,7 +585,6 @@ pub(crate) fn release_selected(
     for statement in [
         "DELETE FROM repo_lexical_runs WHERE projection=?1",
         "DELETE FROM repo_lexical_pieces WHERE projection=?1",
-        "DELETE FROM repo_lexical_projections WHERE id=?1",
     ] {
         let mut delete = tx.prepare(statement)?;
         for id in projections {
@@ -510,7 +614,7 @@ pub(crate) fn release_selected(
             delete.execute([piece])?;
         }
     }
-    Ok(projections.len())
+    Ok(())
 }
 
 /// Merges the segments of the full-text indexes.

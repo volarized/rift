@@ -312,6 +312,15 @@ pub(super) fn regular_file(path: &Path) -> Result<bool, RiftError> {
     file_bytes(path).map(|bytes| bytes.is_some())
 }
 
+/// History and checkout data share the repository database and its write-ahead log.
+pub(super) fn index_file_bytes(path: &Path) -> Result<u64, RiftError> {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    Ok(file_bytes(path)?
+        .unwrap_or(0)
+        .saturating_add(file_bytes(Path::new(&wal))?.unwrap_or(0)))
+}
+
 fn file_bytes(path: &Path) -> Result<Option<u64>, RiftError> {
     match path.symlink_metadata() {
         Ok(data) if data.is_file() => Ok(Some(data.len())),

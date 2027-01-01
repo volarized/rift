@@ -7,7 +7,7 @@ use rift_error::{RiftError, errors};
 use rift_history::Repository;
 use rift_history_store::{HistoryStore, StoreFiller, StoreLocation};
 use rift_index::WorkspaceIndexLimits;
-use rift_protocol::configuration::HistoryConfiguration;
+use rift_protocol::configuration::{HistoryConfiguration, WorkspaceConfiguration};
 use rift_server::HistoryAnalysis;
 use tokio_util::sync::CancellationToken;
 
@@ -74,115 +74,189 @@ pub(super) fn sync(
     Ok(written)
 }
 
-pub(super) fn prune(
-    root: &Path,
-    progress: &dyn Fn(usize, usize),
-) -> Result<super::Pruned, RiftError> {
-    let repository = match Repository::open(root) {
-        Ok(repository) => repository,
-        // A project outside Git holds no indexed revision.
-        Err(error) if error.slug() == errors::history::unversioned::SLUG => {
+/// The linked checkouts and repositories already visited by one prune across profiles.
+#[derive(Default)]
+pub struct PruneRun {
+    configurations: BTreeMap<PathBuf, Result<WorkspaceConfiguration, String>>,
+    skipped: BTreeMap<PathBuf, String>,
+    cleaned: BTreeSet<PathBuf>,
+}
+
+impl PruneRun {
+    /// Worktrees whose history window could not be determined for the last index.
+    #[must_use]
+    pub fn skipped(&self) -> &BTreeMap<PathBuf, String> {
+        &self.skipped
+    }
+
+    /// Prunes one served index. Reports visits to worktrees and the work that follows.
+    ///
+    /// # Errors
+    /// As [`super::prune`].
+    pub fn prune(
+        &mut self,
+        root: &Path,
+        progress: &dyn Fn(usize, usize),
+        action: &dyn Fn(&'static str, Option<(usize, usize)>),
+    ) -> Result<super::Pruned, RiftError> {
+        self.skipped.clear();
+        let repository = match Repository::open(root) {
+            Ok(repository) => repository,
+            // A project outside Git holds no indexed revision.
+            Err(error) if error.slug() == errors::history::unversioned::SLUG => {
+                return Ok(super::Pruned::default());
+            }
+            Err(error) => return Err(error),
+        };
+        let (roots, offline) = repository.registered_worktree_roots()?;
+        for path in offline {
+            self.skipped
+                .insert(path, "the registered worktree is unreachable".to_owned());
+        }
+        let relative = workspace_prefix(&repository);
+        let current = ConfigurationState::accept(root);
+        if let Err(error) = &current.accepted {
+            return Err((**error).clone());
+        }
+        let mut stores = BTreeMap::<String, ConfigurationState>::new();
+        let total = roots.len();
+        for (visited, checkout) in roots.into_iter().enumerate() {
+            progress(visited + 1, total);
+            let worktree = checkout.join(relative);
+            let configuration = if checkout == repository.worktree_root() {
+                current.clone()
+            } else if let Some(configuration) = self.linked(&checkout, &worktree) {
+                configuration
+            } else {
+                continue;
+            };
+            // One scope has one strategy and release list. Its widest window includes
+            // every narrower window, and the plan already visits all live heads.
+            let revision = scoped_revision(&worktree, &configuration)?;
+            if stores
+                .get(&revision)
+                .is_none_or(|held| held.revisions_max() < configuration.revisions_max())
+            {
+                stores.insert(revision, configuration);
+            }
+        }
+        // A locked checkout must still name a readable commit even when its folder is offline.
+        let heads = repository.checkouts()?;
+        let path = rift_index::WorkspaceContentCache::index_path_in(&repository);
+        let before = state::index_file_bytes(&path)?;
+        // A window length is not part of the scope key. An unreadable checkout
+        // could share any of these stores, so none of them can be shortened safely.
+        let revisions = if self.skipped.is_empty() {
+            let checkouts = heads
+                .iter()
+                .map(rift_history::ResolvedRevision::commit_id)
+                .collect();
+            trim_stores(&repository, stores, &checkouts, &|step| action(step, None))?
+        } else {
+            0
+        };
+        let first = !self.cleaned.contains(repository.common_directory());
+        if first {
+            super::prune_removed_worktrees(root)?;
+            rift_index::WorkspaceContentCache::prune_checkouts(&repository, action)?;
+            self.cleaned
+                .insert(repository.common_directory().to_path_buf());
+        }
+        if !first && revisions == 0 {
             return Ok(super::Pruned::default());
         }
-        Err(error) => return Err(error),
-    };
-    let roots = workspace_roots(&repository)?;
-    // Every live worktree's checked-out commit stays, with or without a count, a locked one
-    // whose folder is gone included. A checkout that cannot be read refuses the prune rather
-    // than lose its revisions; an unborn branch has nothing checked out yet.
-    let checkouts: BTreeSet<String> = repository
-        .checkouts()?
-        .iter()
-        .map(rift_history::ResolvedRevision::commit_id)
-        .collect();
-    // A refused configuration at `root` itself refuses the prune; only the other worktrees'
-    // refusals are skipped below.
-    if let Err(error) = ConfigurationState::accept(root).accepted {
-        return Err((*error).clone());
+        Ok(super::Pruned {
+            revisions,
+            bytes_before: before,
+            bytes_after: state::index_file_bytes(&path)?,
+            free_bytes: rift_tracing::PageCounts::read(&path)
+                .map_or(0, rift_tracing::PageCounts::free_bytes),
+        })
     }
-    // A repository may have more than one derivation for different configurations. Worktrees
-    // sharing one derivation read one store, which keeps what any of them selects.
-    let mut stores: BTreeMap<String, (StoreLocation, BTreeSet<String>)> = BTreeMap::new();
-    let total = roots.len();
-    for (visited, worktree) in roots.into_iter().enumerate() {
-        progress(visited + 1, total);
-        let configuration = ConfigurationState::accept(&worktree);
-        if let Err(error) = &configuration.accepted {
-            // A refused configuration names no store; the other worktrees go on, and this
-            // worktree's checked-out commit still stays through `checkouts`.
-            rift_tracing::warn!(
-                component = "history",
-                operation = "history.prune",
-                worktree = %worktree.display(),
-                error = %error,
-                "the worktree's configuration is refused, so the prune skips its history store"
-            );
-            continue;
-        }
-        let revision = scoped_revision(&worktree, &configuration)?;
+
+    fn linked(&mut self, root: &Path, workspace: &Path) -> Option<ConfigurationState> {
+        let loaded = self
+            .configurations
+            .entry(root.to_owned())
+            .or_insert_with(|| {
+                rift_server::load_history_configuration(root).map_err(|error| error.to_string())
+            });
+        let configuration = match loaded {
+            Ok(configuration) => configuration,
+            Err(error) => {
+                self.skipped.insert(root.to_owned(), error.clone());
+                return None;
+            }
+        };
+        let selected = if workspace == root {
+            configuration.clone()
+        } else {
+            let (name, _) = configuration
+                .profiles
+                .iter()
+                .find(|(_, profile)| root.join(&profile.root) == workspace)?;
+            if !workspace.is_dir() {
+                self.skipped.insert(
+                    root.to_owned(),
+                    "the profile folder is unreachable".to_owned(),
+                );
+                return None;
+            }
+            configuration.for_profile(name)?
+        };
+        Some(ConfigurationState {
+            path_rules: std::sync::Arc::default(),
+            accepted: Ok(selected),
+            file_state: crate::validation::configuration_file_state(workspace),
+        })
+    }
+}
+
+/// Plan once per stored scope. A store holding only checkouts needs no Git walk.
+fn trim_stores(
+    repository: &Repository,
+    stores: BTreeMap<String, ConfigurationState>,
+    checkouts: &BTreeSet<String>,
+    action: &dyn Fn(&'static str),
+) -> Result<usize, RiftError> {
+    let mut revisions = 0_usize;
+    for (revision, configuration) in stores {
         let location = StoreLocation::repository(repository.common_directory(), &revision);
         state::ensure_directory(location.folder())?;
-        let database = location.database();
-        if !state::regular_file(&database)? || !location.has_scope()? {
+        if !state::regular_file(&location.database())? || !location.has_scope()? {
             continue;
         }
-        let history = configuration.history_configuration();
-        let plan = analysis(&worktree, &configuration, &history)?.plan(&HashMap::new())?;
-        let (_, keep) = stores
-            .entry(revision)
-            .or_insert_with(|| (location, checkouts.clone()));
-        keep.extend(plan.keep().iter().cloned());
-    }
-    trim_stores(stores.into_values())
-}
-
-/// Removes every commit outside each store's kept set and checkpoints the store.
-fn trim_stores(
-    stores: impl Iterator<Item = (StoreLocation, BTreeSet<String>)>,
-) -> Result<super::Pruned, RiftError> {
-    let mut pruned = super::Pruned::default();
-    for (location, keep) in stores {
         let store = HistoryStore::open(&location)?;
         let mut writer = filler(&store, "prune index history")?;
-        let before = store_bytes();
-        let removed = writer.trim(&keep)?;
-        writer.checkpoint()?;
-        let after = store_bytes();
-        drop(writer);
-        drop(store);
-        pruned.revisions = pruned.revisions.saturating_add(removed);
-        pruned.bytes_before = pruned.bytes_before.saturating_add(before);
-        pruned.bytes_after = pruned.bytes_after.saturating_add(after);
-        pruned.free_bytes = pruned.free_bytes.saturating_add(
-            rift_tracing::PageCounts::read(&location.database())
-                .map_or(0, rift_tracing::PageCounts::free_bytes),
-        );
+        let held = writer.held()?;
+        if held.keys().any(|id| !checkouts.contains(id)) {
+            action("selecting Git revisions to keep");
+            let history = configuration.history_configuration();
+            let plan = analysis(repository.root(), &configuration, &history)?.plan(&held)?;
+            let keep = plan
+                .keep()
+                .union(checkouts)
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            if held.keys().any(|id| !keep.contains(id)) {
+                action("trimming old Git revisions");
+                revisions = revisions.saturating_add(writer.trim(&keep)?);
+                writer.checkpoint()?;
+            }
+        }
     }
-    Ok(pruned)
+    Ok(revisions)
 }
 
-/// The bytes of the history store's database file and write-ahead log while its filler is
-/// open: the filler's `sqlite.file.size` reading through the process's in-process readings,
-/// so the CLI line and an OTLP collector read one instrument. `rift index prune` installs
-/// the readings; a process that installed none reads no size.
-fn store_bytes() -> u64 {
-    rift_tracing::process_readings()
-        .and_then(|readings| {
-            readings
-                .collect()
-                .sum("sqlite.file.size", &[("db.namespace", HISTORY_NAMESPACE)])
-        })
-        .unwrap_or(0)
-}
-
-/// The `db.namespace` the history store's instruments carry.
-const HISTORY_NAMESPACE: &str = "history";
-
-pub(super) fn workspace_roots(repository: &Repository) -> Result<Vec<PathBuf>, RiftError> {
-    let relative = repository
+fn workspace_prefix(repository: &Repository) -> &Path {
+    repository
         .root()
         .strip_prefix(repository.worktree_root())
-        .expect("repository root is inside its worktree");
+        .expect("repository root is inside its worktree")
+}
+
+pub(super) fn workspace_roots(repository: &Repository) -> Result<Vec<PathBuf>, RiftError> {
+    let relative = workspace_prefix(repository);
     Ok(repository
         .worktree_roots()?
         .into_iter()

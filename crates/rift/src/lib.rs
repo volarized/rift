@@ -189,7 +189,7 @@ impl Cli {
     }
 
     /// Whether this command reads the `rift-tracing` instruments it records while it runs: a
-    /// foreground sync shows its counts, a prune reads its store sizes, and a foreground server
+    /// foreground sync shows its counts, and a foreground server
     /// answers its status request from its own readings.
     const fn reads_counters(&self) -> bool {
         self.records_logs()
@@ -199,7 +199,7 @@ impl Cli {
                     command: index::IndexCommand::Sync {
                         background: false,
                         ..
-                    } | index::IndexCommand::Prune { .. }
+                    }
                 })
             )
     }

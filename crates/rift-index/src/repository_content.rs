@@ -501,6 +501,27 @@ impl RepositoryContent {
         Ok(())
     }
 
+    pub(crate) fn prune(
+        path: &Path,
+        common: &Path,
+        action: &dyn Fn(&'static str, Option<(usize, usize)>),
+    ) -> rusqlite::Result<()> {
+        let Some(step) = crate::compaction::run(path, |db| {
+            crate::repository_generation::prune_checkouts(db, common, &|step| action(step, None))
+        })?
+        else {
+            return Ok(());
+        };
+        crate::repository_lexical::prune(path, step, action)?;
+        crate::compaction::run(path, release_unheld_saves)?;
+        action("freeing disk space", None);
+        reclaim_after_prune(path, &|done, total| {
+            action("freeing disk space", Some((done, total)));
+        })?;
+        crate::compaction::checkpoint(path)?;
+        Ok(())
+    }
+
     pub(crate) fn compact(
         path: &Path,
         common_directory: &Path,
@@ -580,7 +601,7 @@ fn holds_schema(db: &Connection) -> rusqlite::Result<bool> {
 
 /// Whether rows of another analyzer revision remain: syntax facts it saved, or a generation
 /// whose scope `analyzer` did not register.
-fn foreign_rows(db: &Connection, analyzer: &AnalyzerRevision) -> rusqlite::Result<bool> {
+pub(crate) fn foreign_rows(db: &Connection, analyzer: &AnalyzerRevision) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM source_syntax WHERE analyzer<?1)
             OR EXISTS(SELECT 1 FROM source_syntax WHERE analyzer>?1)
@@ -592,7 +613,7 @@ fn foreign_rows(db: &Connection, analyzer: &AnalyzerRevision) -> rusqlite::Resul
 }
 
 /// Deletes the syntax facts and generation scopes of every analyzer revision but `analyzer`.
-fn retire(tx: &Transaction<'_>, analyzer: &AnalyzerRevision) -> rusqlite::Result<()> {
+pub(crate) fn retire(tx: &Transaction<'_>, analyzer: &AnalyzerRevision) -> rusqlite::Result<()> {
     tx.execute(
         "DELETE FROM source_syntax WHERE analyzer<?1 OR analyzer>?1",
         [analyzer.as_str()],
@@ -621,6 +642,42 @@ fn release_unheld_saves(db: &mut Connection) -> rusqlite::Result<()> {
 /// `PRAGMA auto_vacuum` value of a file that records the page back-pointers incremental
 /// vacuum needs.
 const AUTO_VACUUM_INCREMENTAL: i64 = 2;
+
+fn reclaim_after_prune(path: &Path, progress: &dyn Fn(usize, usize)) -> rusqlite::Result<()> {
+    // Keep less than 1 MiB of free pages for the next update. Above that, return
+    // the space in batches of at most 512 pages, releasing the write turn each time.
+    let pages = crate::compaction::run(path, |db| {
+        let free: u32 = db.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
+        let size: u32 = db.pragma_query_value(None, "page_size", |row| row.get(0))?;
+        if u64::from(free) * u64::from(size) < 1024 * 1024 {
+            return Ok(0);
+        }
+        let mode: i64 = db.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
+        if mode != AUTO_VACUUM_INCREMENTAL {
+            reclaim_free_pages(db)?;
+            return Ok(0);
+        }
+        Ok(free)
+    })?;
+    let mut done = 0;
+    for _ in 0..pages.div_ceil(512) {
+        let released = crate::compaction::run(path, |db| {
+            let mut statement = db.prepare("PRAGMA incremental_vacuum(512)")?;
+            let mut count = 0;
+            let mut rows = statement.query([])?;
+            while rows.next()?.is_some() {
+                count += 1;
+            }
+            Ok(count)
+        })?;
+        done += released;
+        progress(done, pages as usize);
+        if released < 512 {
+            break;
+        }
+    }
+    Ok(())
+}
 
 // Compaction deletes rows, which leaves their pages on the freelist inside the file. An
 // incremental-vacuum file truncates them in place. A file created before that mode is

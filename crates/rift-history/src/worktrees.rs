@@ -123,6 +123,35 @@ impl Repository {
         Ok((usize::from(main) + linked).max(1))
     }
 
+    /// Lists reachable checkout roots and, separately, registered checkouts whose
+    /// settings cannot be read. An unreadable location is identified by its Git directory.
+    ///
+    /// # Errors
+    /// Returns a storage refusal when Git cannot list the registrations.
+    pub fn registered_worktree_roots(&self) -> Result<(Vec<PathBuf>, Vec<PathBuf>), RiftError> {
+        let mut roots = std::collections::BTreeSet::from([self.worktree_root().to_owned()]);
+        let mut offline = Vec::new();
+        if let Some(main) = self.main_worktree_root() {
+            roots.insert(main);
+        } else if let Ok(main) = self.inner.main_repo()
+            && let Some(path) = main.workdir()
+        {
+            offline.push(path.to_owned());
+        }
+        let linked = self
+            .inner
+            .worktrees()
+            .map_err(|error| storage("list worktrees", &error))?;
+        for proxy in linked {
+            if let Some(path) = live_root(&proxy) {
+                roots.insert(path);
+            } else {
+                offline.push(proxy.base().unwrap_or_else(|_| proxy.git_dir().to_owned()));
+            }
+        }
+        Ok((roots.into_iter().collect(), offline))
+    }
+
     /// The live checkouts of this repository: the main worktree first, unless the
     /// repository is bare, then each linked worktree whose folder exists, by name.
     ///

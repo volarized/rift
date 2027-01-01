@@ -140,7 +140,7 @@ pub(super) async fn served_targets() -> Result<Vec<Target>, RiftError> {
 /// index is announced on stderr before `act` runs, where the stage lines print.
 pub(super) async fn for_each_index<T>(
     output: &Output,
-    act: impl AsyncFnMut(&Path) -> Result<T, RiftError>,
+    act: impl AsyncFnMut(&Target) -> Result<T, RiftError>,
 ) -> Result<Vec<IndexEntry<T>>, RiftError> {
     let targets = served_targets().await?;
     Ok(for_each_target(output, targets, act).await)
@@ -150,7 +150,7 @@ pub(super) async fn for_each_index<T>(
 pub(super) async fn for_each_target<T>(
     output: &Output,
     targets: Vec<Target>,
-    mut act: impl AsyncFnMut(&Path) -> Result<T, RiftError>,
+    mut act: impl AsyncFnMut(&Target) -> Result<T, RiftError>,
 ) -> Vec<IndexEntry<T>> {
     let shows =
         output.stderr.format == Format::Human && output.stderr.verbosity != Verbosity::Quiet;
@@ -170,7 +170,7 @@ pub(super) async fn for_each_target<T>(
                 &format!("{prefix}{}\n", line.render(output.stderr)),
             );
         }
-        let result = match act(&target.root).await {
+        let result = match act(&target).await {
             Ok(done) => EntryResult::Done(done),
             Err(error) => EntryResult::Failed(Failed::from_error(error)),
         };

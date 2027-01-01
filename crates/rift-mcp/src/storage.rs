@@ -437,6 +437,17 @@ fn database_failure(
         .error()
 }
 
+/// Writes command diagnostics to the same metrics store a server would use,
+/// without opening its index or taking the workspace election.
+pub(crate) async fn command_logs(root: &Path) -> Result<Arc<LogStore>, rift_error::RiftError> {
+    let directory = state_directory(root).await?;
+    keep_state_out_of_git(&directory)
+        .await
+        .map_err(|error| database_failure(METRICS_DATABASE_FILE_NAME, &directory, error))?;
+    let paths = database_paths(root, directory).await?;
+    open_log_store(&paths.metrics, None, paths.lease).await
+}
+
 /// Opens the metrics database, setting aside a corrupt file before creating a new one.
 async fn open_log_store(
     state_directory: &Path,
