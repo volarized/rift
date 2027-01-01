@@ -556,6 +556,7 @@ fn resolve_by_prepared<'source>(
             coverage.unavailable = true;
         }
         let unavailable = StaticResolution {
+            cancelled: namespace.cancelled(),
             edge_calls,
             ..StaticResolution::default()
         };
@@ -873,6 +874,7 @@ type PythonAppends = Vec<(ByteRange, ByteRange)>;
 struct Work {
     used: usize,
     python_depth: u8,
+    python_importing: bool,
     /// Python expressions whose stated type is being read, by file and range.
     python_expressions: Vec<(usize, ByteRange)>,
     /// The `append` calls read for each Python list, by file and name.
@@ -895,6 +897,7 @@ impl Work {
         Self {
             used: 0,
             python_depth: 0,
+            python_importing: false,
             python_expressions: Vec::new(),
             python_appends: BTreeMap::new(),
             python_comparing: false,
@@ -2983,7 +2986,12 @@ impl<'source> Index<'source> {
             .unwrap_or_default();
         let jvm = replay::jvm::Names::prepare(&index, previous);
         index.jvm = jvm;
-        replay::python::prepare(&mut index, previous, &mut succession, work);
+        replay::python::prepare(&mut index, previous, &mut succession, work, &|| {
+            namespace.cancelled()
+        });
+        if namespace.cancelled() {
+            return None;
+        }
         Some((index, succession))
     }
 

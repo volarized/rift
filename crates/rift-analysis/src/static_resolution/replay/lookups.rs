@@ -86,6 +86,7 @@ pub(in crate::static_resolution) enum TableName {
     /// The writes to a member through a receiver that has to be looked up, by the member's
     /// name.
     PythonWrites,
+    PythonDeferred,
     /// The members the methods of a class write through their own receiver.
     PythonInstanceWrites,
     PythonInstanceWriteNames,
@@ -164,6 +165,7 @@ impl TableName {
             | Self::PythonMembers
             | Self::PythonMemberNames
             | Self::PythonClassOrders
+            | Self::PythonDeferred
             | Self::PythonWrites
             | Self::PythonInstanceWrites
             | Self::PythonInstanceWriteNames

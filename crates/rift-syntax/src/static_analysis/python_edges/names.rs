@@ -627,7 +627,7 @@ impl EdgePythonKinds {
                 available_from: binding.scope.start,
                 ..binding
             });
-            if scope.kind_id() == self.scopes[1]
+            if self.definitions.contains(&scope.kind_id())
                 && let Some(block) = block.map(|at| visited.enclosing(at).syntax_element())
             {
                 facts.python_deletions.push(PythonDeletion {

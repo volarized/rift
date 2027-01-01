@@ -384,7 +384,9 @@ pub(crate) fn prepare_context(
         || typescript::prepare(input, selected),
         || rust::prepare(input, selected),
     );
-    finish_context(input, selected, prepared, rust, None).0
+    finish_context(input, selected, prepared, rust, None, &|| false)
+        .expect("package preparation cannot be cancelled")
+        .0
 }
 
 fn prepare_partitions<T: Send, R: Send>(
@@ -422,7 +424,8 @@ fn finish_context(
     mut prepared: PreparedModule,
     rust: PreparedModule,
     workspace: Option<&CapturedWorkspace<'_>>,
-) -> (PreparedModule, Option<Arc<PythonModuleCache>>) {
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<(PreparedModule, Option<Arc<PythonModuleCache>>), rift_error::RiftError> {
     prepared.anchors.extend(rust.anchors);
     prepared.rust_package_root = rust.rust_package_root;
     prepared.rust_modules = rust.rust_modules;
@@ -454,8 +457,15 @@ fn finish_context(
         .collect::<BTreeMap<_, _>>();
     let python = prepare_python(input, selected, &captured, workspace, &mut prepared);
     jvm::prepare(input, selected, &mut prepared, workspace);
-    prepare_documents(input, selected, &captured, &mut prepared, workspace);
-    (prepared, python)
+    prepare_documents(
+        input,
+        selected,
+        &captured,
+        &mut prepared,
+        workspace,
+        cancelled,
+    )?;
+    Ok((prepared, python))
 }
 
 /// Places the Python files at their modules, with their re-exports. A captured file whose
@@ -553,9 +563,13 @@ fn prepare_documents(
     captured: &BTreeMap<&str, crate::PackageSource<'_>>,
     prepared: &mut PreparedModule,
     workspace: Option<&CapturedWorkspace<'_>>,
-) {
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<(), rift_error::RiftError> {
     let mut reused = 0usize;
     for file in selected {
+        if cancelled() {
+            return rift_error::errors::index::workspace_cancelled().fail();
+        }
         let language = file.syntax.language();
         let document = matches!(
             ShippedLanguage::of(language),
@@ -615,6 +629,7 @@ fn prepare_documents(
         reused,
         "Prepared document modules"
     );
+    Ok(())
 }
 
 /// The module a selected Python file is imported as, or its script path when it has none.

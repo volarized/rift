@@ -1290,3 +1290,27 @@ fn a_publication_without_earlier_python_tables_replays_no_python_file() {
     let warm = tree.warm(2, &first, "no tables");
     assert_eq!(counts(&warm).0, TREE.len());
 }
+
+#[test]
+fn import_call_changes_wake_the_base_but_unrelated_edits_reuse_calls() {
+    let mut tree = Tree::of(&[
+        ("base.py", "class Base: pass\n"),
+        ("child.py", "import base\nclass Child(base.Base): pass\n"),
+        ("writer.py", "import base\ndef inject(): base.Base=None\n"),
+        ("run.py", "from writer import inject\nsaved=inject\n"),
+        ("other.py", TOOLS),
+    ]);
+    let first = tree.publish(1, None);
+    tree.edit((
+        "other.py",
+        Some("def helper(): return 2\ndef other(): return helper()\n"),
+    ));
+    let next = tree.warm(2, &first, "unrelated edit");
+    assert!(counts(&next).2 <= 4);
+    tree.edit(("run.py", Some("from writer import inject\ninject()\n")));
+    let active = tree.warm(3, &next, "invoke");
+    assert_ne!(used_by(&active, "child.py"), used_by(&next, "child.py"));
+    tree.edit(("run.py", Some("from writer import inject\nsaved=inject\n")));
+    let restored = tree.warm(4, &active, "store");
+    assert_eq!(used_by(&restored, "child.py"), used_by(&next, "child.py"));
+}

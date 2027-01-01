@@ -691,9 +691,10 @@ impl<'source> Index<'source> {
             let file = self.files.declaring(class)?;
             return self.export_value(file, name, work);
         }
-        let member = self
-            .python_own_member(class, name, work)
-            .or_else(|| self.python_base_member(class, name, work));
+        let member = match self.python_own_slot(class, name, work).ok()? {
+            Some(target) => Some(target),
+            None => self.python_base_member(class, name, work),
+        };
         let assigned = member.is_some_and(|target| self.python_assigned_member(target));
         if member.is_some() && !assigned {
             if !self.python_member_slot_available(class, instance, name, member?, work) {
@@ -807,6 +808,8 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         self.python_member_behind(class, class, name, work)
+            .ok()
+            .flatten()
     }
 
     /// The member that the class body of the nearest class behind `behind` declares, in the
@@ -817,36 +820,59 @@ impl<'source> Index<'source> {
         behind: Target<'source>,
         name: &str,
         work: &mut Work,
-    ) -> Option<Target<'source>> {
-        if !self.python.names_member(name) {
-            return None;
+    ) -> Result<Option<Target<'source>>, ()> {
+        if !self.python.names_member(name) && !self.python.names_member("*") {
+            return Ok(None);
         }
-        let order = self.python_class_order(class)?;
+        let Some(order) = self.python_class_order(class) else {
+            return Ok(None);
+        };
         let mut ancestors = order.classes();
-        ancestors.find(|ancestor| *ancestor == key(behind))?;
+        if !ancestors.any(|ancestor| ancestor == key(behind)) {
+            return Ok(None);
+        }
         for ancestor in ancestors {
             work.charge();
             if ancestor.blocks_member(name) {
-                return None;
+                return Ok(None);
             }
             let ClassKey::Declaration(path, qualified) = ancestor else {
                 continue;
             };
-            if !self.python.declares(path, qualified, name) {
+            // super starts after the named class. Only replacements in the
+            // remaining search, up to and including the owner, can hide this slot.
+            if self.python.writes(name).any(|(writer, range)| {
+                work.charge();
+                matches!(self.python_written_receiver(writer, range, work), Some(Value::Symbol(written)) if key(written) == ancestor)
+            }) { return Err(()); }
+            if !self.python.declares(path, qualified, name)
+                && !self.python.declares(path, qualified, "*")
+            {
                 continue;
             }
-            let base = self.files.names(path)?.qualified_target(qualified)?;
-            let Some(target) = self.python_own_member(base, name, work) else {
+            let base = self
+                .files
+                .names(path)
+                .and_then(|file| file.qualified_target(qualified))
+                .ok_or(())?;
+            let Some(target) = self.python_own_slot(base, name, work)? else {
                 continue;
             };
             if !self.python_assigned_member(target) {
-                return Some(target);
+                return Ok(Some(target));
             }
             if let Some(method) = self.python_method_slot(base, name, work) {
-                return Some(method);
+                return Ok(Some(method));
+            }
+            if self
+                .files
+                .declaring(base)
+                .is_some_and(|file| python_slot_bindings(file, base, name).next().is_some())
+            {
+                return Err(());
             }
         }
-        None
+        Ok(None)
     }
 
     /// The callable a class body declares under a name its methods assign too.
@@ -1347,6 +1373,45 @@ impl<'source> Index<'source> {
         }
     }
 
+    /// Ok(None) alone permits lookup to proceed to another class.
+    fn python_own_slot(
+        &self,
+        class: Target<'source>,
+        name: &str,
+        work: &mut Work,
+    ) -> Result<Option<Target<'source>>, ()> {
+        let file = self.files.declaring(class).ok_or(())?;
+        if file.python_class_unread(class.symbol) {
+            return Err(());
+        }
+        if let Some(deletions) = file.python_deletions.get(&(name, class.symbol.item_range))
+            && let Some(last) = deletions.iter().max_by_key(|row| row.name.start)
+            && !python_slot_bindings(file, class, name)
+                .any(|binding| binding.name.start > last.name.end)
+        {
+            return if Some(last.block) == class.symbol.body_range {
+                Ok(None)
+            } else {
+                Err(())
+            };
+        }
+        if let Some(target) = self.python_own_member(class, name, work) {
+            // A plain function outside the direct class suite can be skipped.
+            if matches!(
+                target.symbol.python_overload.as_deref(),
+                Some(rift_syntax::PythonOverload::Unknown)
+            ) && target.symbol.range.start == target.symbol.item_range.start
+            {
+                return Err(());
+            }
+            return Ok(Some(target));
+        }
+        if python_slot_bindings(file, class, name).next().is_some() {
+            return Err(());
+        }
+        Ok(None)
+    }
+
     pub(super) fn python_own_member(
         &self,
         class: Target<'source>,
@@ -1367,9 +1432,17 @@ impl<'source> Index<'source> {
         file.by_name.get(name)?;
         // Getter, setter and deleter contributions of one property are one member slot.
         let mut property = true;
+        let mut ordinary = true;
         for binding in bindings.clone() {
             work.charge();
-            property &= file.target_at(binding.name).is_some_and(|contribution| {
+            let contribution = file.target_at(binding.name);
+            ordinary &= contribution.is_some_and(|method| {
+                matches!(
+                    method.symbol.python_overload.as_deref(),
+                    Some(rift_syntax::PythonOverload::Ordinary)
+                )
+            });
+            property &= contribution.is_some_and(|contribution| {
                 contribution.symbol.kinds.contains(&SymbolKind::Property)
                     && contribution.symbol.qualified_name == target.symbol.qualified_name
             });
@@ -1377,7 +1450,18 @@ impl<'source> Index<'source> {
         if property {
             return Some(target);
         }
-        let binding = self.python_binding_group(file, bindings, work)?;
+        let binding = self
+            .python_binding_group(file, bindings.clone(), work)
+            .or_else(|| {
+                // Only plain redefinitions use the last method. An overload group
+                // whose decorator could not be verified remains unresolved.
+                if !ordinary {
+                    return None;
+                }
+                let last = bindings.max_by_key(|binding| binding.name.start)?;
+                let method = file.target_at(last.name)?;
+                (method.symbol.qualified_name == target.symbol.qualified_name).then_some(last)
+            })?;
         file.target_at(binding.name)
     }
 
@@ -1399,11 +1483,13 @@ impl<'source> Index<'source> {
             let ClassKey::Declaration(path, qualified) = ancestor else {
                 continue;
             };
-            if !self.python.declares(path, qualified, name) {
+            if !self.python.declares(path, qualified, name)
+                && !self.python.declares(path, qualified, "*")
+            {
                 continue;
             }
             let base = self.files.names(path)?.qualified_target(qualified)?;
-            if let Some(target) = self.python_own_member(base, name, work) {
+            if let Some(target) = self.python_own_slot(base, name, work).ok()? {
                 return Some(target);
             }
         }
@@ -1422,6 +1508,7 @@ fn python_slot_bindings<'index, 'source>(
         .filter(move |binding| {
             binding.scope == class.symbol.item_range
                 && !file.python_module_binding(binding)
+                && !matches!(binding.kind, StaticBindingKind::PythonMemberWrite { .. })
                 && match binding.kind {
                     StaticBindingKind::PythonAnnotation { annotation } => {
                         usize::try_from(annotation.end)

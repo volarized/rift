@@ -33,6 +33,7 @@ use super::{
 enum Chain {
     /// From an imported name to the name of the module it is imported from.
     Imports,
+    Calls,
     /// From a class to its bases.
     Bases,
     /// From a module alias to what it is assigned.
@@ -40,11 +41,12 @@ enum Chain {
 }
 
 impl Chain {
-    const ALL: [Self; 3] = [Self::Imports, Self::Bases, Self::Aliases];
+    const ALL: [Self; 4] = [Self::Imports, Self::Calls, Self::Bases, Self::Aliases];
 
     /// The stage of the steps that state this chain.
     const fn stage(self) -> Stage {
         Stage(match self {
+            Self::Calls => 131,
             Self::Imports => 128,
             Self::Bases => 129,
             Self::Aliases => 130,
@@ -124,8 +126,87 @@ pub(in crate::static_resolution) struct Alias {
     pub(in crate::static_resolution) target: AliasTarget,
 }
 
+/// A caller is empty for module execution. An empty path denotes a possible
+/// callback known only by spelling.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::static_resolution) enum Invocation {
+    Writer(Box<str>),
+    Function(Box<str>, Box<str>),
+    Call(Box<str>, Box<str>, Box<str>),
+}
+
+impl ChainRow for Invocation {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Writer(a) => a.len(),
+            Self::Function(a, b) => a.len() + b.len(),
+            Self::Call(a, b, c) => a.len() + b.len() + c.len(),
+        }
+    }
+}
+
+type Function = (Arc<str>, Arc<str>);
+
+/// Invert only the rows of an edited file. The empty path is a name-only
+/// call, linked to each function of that name. An empty caller is a module.
+#[derive(Clone, Debug, Default)]
+struct Callers {
+    incoming: SharedMap<Function, Arc<BTreeSet<Function>>>,
+    writers: BTreeSet<Function>,
+    bytes: usize,
+}
+
+impl Callers {
+    fn update(&mut self, path: &Arc<str>, rows: &[Invocation], add: bool) {
+        let local = |name: &str| (Arc::clone(path), Arc::<str>::from(name));
+        let size = |key: &Function| {
+            ENTRY_BYTES + std::mem::size_of::<Function>() + key.0.len() + key.1.len()
+        };
+        for row in rows {
+            let (target, caller) = match row {
+                Invocation::Writer(name) => {
+                    let key = local(name);
+                    if !add {
+                        if self.writers.remove(&key) {
+                            self.bytes -= size(&key);
+                        }
+                    } else if self.writers.insert(key.clone()) {
+                        self.bytes += size(&key);
+                    }
+                    continue;
+                }
+                Invocation::Function(name, qualified) => {
+                    (local(qualified), (Arc::from(""), Arc::from(&**name)))
+                }
+                Invocation::Call(caller, to, name) => {
+                    ((Arc::from(&**to), Arc::from(&**name)), local(caller))
+                }
+            };
+            if add && self.incoming.get(&target).is_none() {
+                self.incoming.insert(target.clone(), Arc::default());
+                self.bytes += size(&target);
+            }
+            if let Some(callers) = self.incoming.get_mut(&target) {
+                let callers = Arc::make_mut(callers);
+                if add {
+                    if callers.insert(caller.clone()) {
+                        self.bytes += size(&caller);
+                    }
+                } else if callers.remove(&caller) {
+                    self.bytes -= size(&caller);
+                    if callers.is_empty() {
+                        self.incoming.remove(&target);
+                        self.bytes -= size(&target);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// What one step states.
 enum Stated {
+    Calls(Vec<Invocation>),
     Imports(Vec<Link>),
     Bases(Vec<ClassBases>),
     Aliases(Vec<Alias>),
@@ -134,6 +215,7 @@ enum Stated {
 impl Stated {
     const fn nothing(chain: Chain) -> Self {
         match chain {
+            Chain::Calls => Self::Calls(Vec::new()),
             Chain::Imports => Self::Imports(Vec::new()),
             Chain::Bases => Self::Bases(Vec::new()),
             Chain::Aliases => Self::Aliases(Vec::new()),
@@ -240,6 +322,9 @@ const ENTRY_BYTES: usize = 48;
 pub(in crate::static_resolution) struct PythonTables {
     /// The last chain that is stated. The lookups find the later ones empty.
     stated: Option<Chain>,
+    calls: SharedMap<Arc<str>, Arc<[Invocation]>>,
+    calls_changed: bool,
+    callers: Callers,
     files: SharedMap<Arc<str>, Arc<FileRows>>,
     imports: SharedMap<Arc<str>, Arc<[Link]>>,
     bases: SharedMap<Arc<str>, Arc<[ClassBases]>>,
@@ -257,6 +342,7 @@ pub(in crate::static_resolution) struct PythonTables {
     /// The files that write to a member through another receiver, by the name of the member
     /// and in path order.
     writers: SharedMap<Arc<str>, Arc<Vec<Arc<str>>>>,
+    deferred: BTreeSet<(String, String)>,
     owners: PythonOwners,
     /// The steps that read more than a list holds. They run whenever a Python row can change.
     unlisted: BTreeSet<(Chain, ProjectPath)>,
@@ -338,6 +424,95 @@ impl PythonTables {
 
     pub(in crate::static_resolution) fn same_module(&self, left: &str, right: &str) -> bool {
         left == right || self.stub(left) == Some(right) || self.stub(right) == Some(left)
+    }
+
+    pub(in crate::static_resolution) fn deferred(&self, path: &str, function: &str) -> bool {
+        let held = self.deferred.get(&(path.to_owned(), function.to_owned()));
+        record_held(TableName::PythonDeferred, &(path, function), held);
+        held.is_some()
+    }
+
+    fn deferred_writers(
+        &self,
+        work: &mut Work,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> BTreeSet<(String, String)> {
+        // Only callers that can reach a writer matter. First walk backwards
+        // to module bodies, then propagate their reachability through this
+        // subgraph. Cyclic functions without a module caller stay deferred.
+        let mut pending = Vec::new();
+        for writer in &self.callers.writers {
+            if cancelled() {
+                return BTreeSet::new();
+            }
+            pending.push(writer);
+        }
+        let mut visited = BTreeSet::new();
+        let mut next = BTreeMap::<&Function, Vec<&Function>>::new();
+        let mut active = Vec::new();
+        while let Some(target) = pending.pop() {
+            if cancelled() {
+                return BTreeSet::new();
+            }
+            work.charge();
+            if !visited.insert(target) {
+                continue;
+            }
+            if let Some(callers) = self.callers.incoming.get(target) {
+                for caller in callers.iter() {
+                    if cancelled() {
+                        return BTreeSet::new();
+                    }
+                    if caller.1.is_empty() {
+                        active.push(target);
+                    } else {
+                        next.entry(caller).or_default().push(target);
+                        pending.push(caller);
+                    }
+                }
+            }
+        }
+        while let Some(caller) = active.pop() {
+            if cancelled() {
+                return BTreeSet::new();
+            }
+            work.charge();
+            if visited.remove(&caller)
+                && let Some(targets) = next.remove(&caller)
+            {
+                active.extend(targets);
+            }
+        }
+        visited
+            .into_iter()
+            .filter(|key| self.callers.writers.contains(*key))
+            .map(|(path, name)| (path.to_string(), name.to_string()))
+            .collect()
+    }
+
+    fn replace_deferred(
+        &mut self,
+        next: BTreeSet<(String, String)>,
+        changed: &mut Option<ChangedRows>,
+    ) {
+        for key in self.deferred.symmetric_difference(&next) {
+            state(
+                changed,
+                TableName::PythonDeferred,
+                key,
+                self.deferred.contains(key).then_some(&()),
+                next.contains(key).then_some(&()),
+            );
+        }
+        let bytes = |rows: &BTreeSet<(String, String)>| {
+            rows.iter()
+                .map(|(path, name)| {
+                    path.len() + name.len() + ENTRY_BYTES + std::mem::size_of::<(String, String)>()
+                })
+                .sum()
+        };
+        self.recharge(bytes(&self.deferred), bytes(&next));
+        self.deferred = next;
     }
 
     /// Whether any file writes to a member named `name` through a receiver that has to be
@@ -691,6 +866,17 @@ impl PythonTables {
         changed: &mut Option<ChangedRows>,
     ) {
         let (before, after) = match stated {
+            Stated::Calls(rows) => {
+                let (before, after) = replace(&mut self.calls, path, rows);
+                if before != after {
+                    self.calls_changed = true;
+                    let previous = self.callers.bytes;
+                    self.callers.update(path, &before, false);
+                    self.callers.update(path, &after, true);
+                    self.recharge(previous, self.callers.bytes);
+                }
+                (bytes(&before), bytes(&after))
+            }
             Stated::Imports(links) => {
                 let (before, after) = replace(&mut self.imports, path, links);
                 let order = |left: &Link, right: &Link| left.name.cmp(&right.name);
@@ -1057,6 +1243,7 @@ pub(in crate::static_resolution) fn prepare(
     previous: Option<&StaticReplay>,
     succession: &mut Succession,
     work: &mut Work,
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) {
     let owners = index.owners.python_owners();
     let prior = previous
@@ -1082,6 +1269,7 @@ pub(in crate::static_resolution) fn prepare(
     }
     let mut tables = prior.map_or_else(PythonTables::default, |prior| PythonTables::clone(prior));
     tables.stated = None;
+    tables.calls_changed = false;
     tables.replace_owners(owners, &mut changed);
     let present = touched
         .present
@@ -1100,7 +1288,44 @@ pub(in crate::static_resolution) fn prepare(
     index.python = Arc::new(tables);
     let mut steps = 0;
     for chain in Chain::ALL {
-        steps += state_chain(chain, &touched, index, succession, &mut changed, work);
+        if cancelled() {
+            return;
+        }
+        if chain == Chain::Calls && index.python.writers.len() == 0 {
+            let tables = Arc::make_mut(&mut index.python);
+            if tables.calls.len() != 0 {
+                let held = tables
+                    .calls
+                    .parts()
+                    .iter()
+                    .flat_map(|part| part.iter())
+                    .map(|(_, _, rows)| bytes(rows))
+                    .sum();
+                tables.recharge(held, 0);
+                tables.recharge(tables.callers.bytes, 0);
+                tables.callers = Callers::default();
+                tables.calls = SharedMap::default();
+                tables.calls_changed = true;
+            }
+            continue;
+        }
+        if chain == Chain::Bases && index.python.calls_changed {
+            let deferred = if index.python.writers.len() == 0 {
+                BTreeSet::new()
+            } else {
+                index.python.deferred_writers(work, cancelled)
+            };
+            Arc::make_mut(&mut index.python).replace_deferred(deferred, &mut changed);
+        }
+        let all;
+        let due =
+            if chain == Chain::Calls && prior.is_some_and(|previous| previous.writers.len() == 0) {
+                all = Touched::of(index, None, &succession.changed);
+                &all
+            } else {
+                &touched
+            };
+        steps += state_chain(chain, due, index, succession, &mut changed, work, cancelled);
     }
     succession.python = Some(PythonSuccession {
         tables: Arc::clone(&index.python),
@@ -1118,6 +1343,7 @@ fn state_chain(
     succession: &mut Succession,
     changed: &mut Option<ChangedRows>,
     work: &mut Work,
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> usize {
     let alike = (&succession.shifted, &succession.edited);
     let due = touched.due(
@@ -1136,6 +1362,9 @@ fn state_chain(
             let run = || {
                 let mut work = Work::new();
                 let stated = match chain {
+                    Chain::Calls => {
+                        Stated::Calls(index.python_invocations(file, &mut work, cancelled))
+                    }
                     Chain::Imports => Stated::Imports(index.python_links(file, &mut work)),
                     Chain::Bases => Stated::Bases(index.python_bases(file, &mut work)),
                     Chain::Aliases => Stated::Aliases(index.python_alias_links(file, &mut work)),
@@ -1192,4 +1421,49 @@ fn forget_steps(askers: &mut Askers) {
     for asker in held {
         askers.forget(&asker);
     }
+}
+
+#[test]
+fn traversal_stops_before_visiting_cancelled_writers() {
+    let mut tables = PythonTables::default();
+    tables.replace_chain(
+        &Arc::from("patch.py"),
+        Stated::Calls(vec![Invocation::Writer("inject".into())]),
+        &mut None,
+    );
+    let mut work = Work::new();
+    assert!(tables.deferred_writers(&mut work, &|| true).is_empty());
+    assert_eq!(work.used, 0);
+    assert_eq!(tables.deferred_writers(&mut work, &|| false).len(), 1);
+    assert!(work.used > 0);
+}
+
+#[test]
+fn unrelated_calls_do_not_enter_the_writer_traversal() {
+    let mut tables = PythonTables::default();
+    let path: Arc<str> = Arc::from("patch.py");
+    let call = |caller: &str, target: &str| {
+        Invocation::Call(caller.into(), "patch.py".into(), target.into())
+    };
+    let rows = || {
+        vec![
+            Invocation::Writer("inject".into()),
+            call("inject", "run"),
+            call("run", "inject"),
+        ]
+    };
+    tables.replace_chain(&path, Stated::Calls(rows()), &mut None);
+    let mut work = Work::new();
+    assert_eq!(tables.deferred_writers(&mut work, &|| false).len(), 1);
+    let unrelated = (0..1000).map(|i| call("", &i.to_string())).collect();
+    tables.replace_chain(&Arc::from("other.py"), Stated::Calls(unrelated), &mut None);
+    let mut edited = Work::new();
+    assert_eq!(tables.deferred_writers(&mut edited, &|| false).len(), 1);
+    assert_eq!(work.used, edited.used);
+    let mut invoked = rows();
+    invoked.push(call("", "run"));
+    tables.replace_chain(&path, Stated::Calls(invoked), &mut None);
+    assert!(tables.deferred_writers(&mut edited, &|| false).is_empty());
+    tables.replace_chain(&path, Stated::Calls(rows()), &mut None);
+    assert_eq!(tables.deferred_writers(&mut edited, &|| false).len(), 1);
 }

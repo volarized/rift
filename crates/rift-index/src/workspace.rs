@@ -9337,6 +9337,22 @@ fn placement_metadata(contents: &IndexContents) -> Vec<rift_analysis::PackageSou
         .collect()
 }
 
+/// A stopped preparation can return through several callers that check why
+/// it stopped. Preserve the first cancellation as they unwind.
+fn remember_cancellation(cancelled: &(dyn Fn() -> bool + Sync)) -> impl Fn() -> bool + Sync {
+    let stopped = std::sync::atomic::AtomicBool::new(false);
+    move || {
+        if stopped.load(Ordering::Relaxed) {
+            return true;
+        }
+        let stop = cancelled();
+        if stop {
+            stopped.store(true, Ordering::Relaxed);
+        }
+        stop
+    }
+}
+
 fn captured_project_semantics(
     owner: &SymbolNamespace,
     contents: &IndexContents,
@@ -9345,6 +9361,7 @@ fn captured_project_semantics(
     (content_cache, cancelled): (&WorkspaceContentCache, &(dyn Fn() -> bool + Sync)),
     resolution: Resolution<'_>,
 ) -> Result<ProjectSemanticsAdmission, RiftError> {
+    let cancelled = &remember_cancellation(cancelled);
     let revision = next_semantic_revision()?;
     let documents = contents.files.values().map(Arc::as_ref).collect::<Vec<_>>();
 
@@ -9374,12 +9391,8 @@ fn captured_project_semantics(
     };
     // A tree can differ from its base by the files it lost alone. Then no document is built,
     // and the files it shares are still placed: one of them can publish a lost name.
-    let shared = contents
-        .shared
-        .differs
-        .then(|| placing.first().copied())
-        .flatten();
-    let Some(first) = documents.first().copied().or(shared) else {
+    let shared = placing.first().filter(|_| contents.shared.differs);
+    let Some(first) = documents.first().or(shared) else {
         return rift_tracing::traced!(
             component = "index",
             operation = "WorkspaceSemantics::build_project_facts",
@@ -9436,8 +9449,8 @@ fn captured_project_semantics(
         component = "index",
         operation = "index.prepare_semantics",
         {
-            WorkspaceSemantics::prepare_captured_project_facts_after(
-                input, &documents, revision, previous,
+            WorkspaceSemantics::prepare_captured_project_facts_cancellable(
+                input, &documents, revision, previous, cancelled,
             )
         }
     )?;
@@ -24398,9 +24411,11 @@ mod tests {
         // and symbol document boundaries in the order a complete rebuild reaches them.
         // The build-path step looks once at each build manifest; this one names its library,
         // so it asks for no path to look at.
-        // Static resolution also checks before its group, at the ordered join of
-        // the one file and before resolving the remaining references.
-        const CHECKS: usize = 12;
+        // Preparation checks the selected documents and their admission, then the
+        // prepared Python tables. Static resolution checks before the group, at the
+        // ordered join and before the remaining references. Publication checks again
+        // before returning the completed semantics.
+        const CHECKS: usize = 19;
         const MANIFEST: &str =
             "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n\n[lib]\npath = \"a.rs\"\n";
 

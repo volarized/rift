@@ -89,6 +89,28 @@ pub(super) fn file_rows(file: &File<'_>) -> FileRows {
             classes.entry(class).or_default().insert(&symbol.name);
         }
     }
+    // Imports, loop targets and with targets can hide a method without a symbol.
+    let scopes = file
+        .document
+        .facts
+        .symbols()
+        .iter()
+        .filter(|symbol| symbol.kinds.contains(&SymbolKind::Constructible))
+        .map(|symbol| (symbol.item_range, symbol.qualified_name.as_str()))
+        .collect::<BTreeMap<_, _>>();
+    for binding in file.facts.bindings() {
+        if let Some(&class) = scopes.get(&binding.scope)
+            && !matches!(binding.kind, StaticBindingKind::PythonMemberWrite { .. })
+            && let Some(name) = file.text(binding.name)
+        {
+            classes.entry(class).or_default().insert(name);
+        }
+    }
+    for scope in file.unsupported() {
+        if let Some(&class) = scopes.get(scope) {
+            classes.entry(class).or_default().insert("*");
+        }
+    }
     FileRows {
         module: module_file(file),
         writes,
@@ -310,6 +332,19 @@ impl<'source> Index<'source> {
         call: &StaticCall,
         work: &mut Work,
     ) -> Option<Target<'source>> {
+        let previous = work.python_importing;
+        work.python_importing = file.python_function_body(call.callee_range).is_none();
+        let result = self.python_call_target(file, call, work);
+        work.python_importing = previous;
+        result
+    }
+
+    fn python_call_target(
+        &self,
+        file: &File<'source>,
+        call: &StaticCall,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
         if matches!(call.callee, StaticCallee::Unsupported) {
             return None;
         }
@@ -413,9 +448,14 @@ impl<'source> Index<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        let target = self.edge_python_name(file, range, work)?;
-        self.python_callable_alias(target, work)
-            .filter(|target| target.symbol.kinds.contains(&SymbolKind::Constructible))
+        let earlier = work.python_importing;
+        work.python_importing = file.python_function_body(range).is_none();
+        let base = self
+            .edge_python_name(file, range, work)
+            .and_then(|target| self.python_callable_alias(target, work))
+            .filter(|target| target.symbol.kinds.contains(&SymbolKind::Constructible));
+        work.python_importing = earlier;
+        base
     }
 
     /// Follows unchanged variable aliases (`alias = target`) to the callable or class they name.
@@ -491,7 +531,10 @@ impl<'source> Index<'source> {
                 // which can put another one between the class and its bases.
                 let own = self.python_own_receiver(class, caller, work)?;
                 // `super()` reads class slots; an attribute of the instance is none of them.
-                return self.python_member_behind(own, class, file.text(member)?, work);
+                return self
+                    .python_member_behind(own, class, file.text(member)?, work)
+                    .ok()
+                    .flatten();
             }
         }
         None
@@ -585,6 +628,19 @@ impl<'source> Index<'source> {
     }
 
     pub(super) fn edge_python_binding_target(
+        &self,
+        file: &File<'source>,
+        binding: &StaticBinding,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let earlier = work.python_importing;
+        work.python_importing = file.python_function_body(binding.name).is_none();
+        let found = self.python_import_target_binding(file, binding, work);
+        work.python_importing = earlier;
+        found
+    }
+
+    fn python_import_target_binding(
         &self,
         file: &File<'source>,
         binding: &StaticBinding,

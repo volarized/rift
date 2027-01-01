@@ -61,6 +61,7 @@ pub(super) struct EdgePythonKinds {
     annotation: u16,
     member_type: u16,
     string_content: u16,
+    subscript: u16,
     superclasses: u16,
     augmented: u16,
     named: u16,
@@ -103,7 +104,11 @@ pub(super) struct EdgePythonKinds {
 
 pub(super) fn edge_python_kinds() -> &'static EdgePythonKinds {
     static KINDS: OnceLock<EdgePythonKinds> = OnceLock::new();
-    KINDS.get_or_init(|| {
+    KINDS.get_or_init(EdgePythonKinds::new)
+}
+
+impl EdgePythonKinds {
+    fn new() -> Self {
         let grammar = tree_sitter_python::LANGUAGE.into();
         let id = |name: PythonNodeKind| kind(&grammar, name.as_str());
         let field = |name| field(&grammar, name);
@@ -141,6 +146,7 @@ pub(super) fn edge_python_kinds() -> &'static EdgePythonKinds {
             annotation: id(PythonNodeKind::Type),
             member_type: id(PythonNodeKind::MemberType),
             string_content: id(PythonNodeKind::StringContent),
+            subscript: id(PythonNodeKind::Subscript),
             superclasses: field("superclasses"),
             augmented: id(PythonNodeKind::AugmentedAssignment),
             named: id(PythonNodeKind::NamedExpression),
@@ -202,7 +208,7 @@ pub(super) fn edge_python_kinds() -> &'static EdgePythonKinds {
             ],
             block: id(PythonNodeKind::Block),
         }
-    })
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -1083,6 +1089,29 @@ impl EdgePythonKinds {
                         self.scope_range(scope)?.start,
                         kind,
                     )?);
+                }
+            } else if target.kind_id() == self.subscript
+                && scope.kind_id() == self.definitions[1]
+                && let Some(call) = target.child_by_field_name("value")
+                && call.kind_id() == self.call
+                && call
+                    .child_by_field_id(self.function)
+                    .and_then(|name| source.get(name.byte_range()))
+                    .is_some_and(|name| crate::PythonBuiltin::Locals.matches(name))
+            {
+                if let Some(key) = target.child_by_field_name("subscript")
+                    && let Some(name) = key.named_child(1)
+                    && name.kind_id() == self.string_content
+                    && key.named_child_count() == 3
+                {
+                    facts.bindings.push(self.scoped_binding(
+                        name,
+                        scope,
+                        byte_range(statement)?.end,
+                        StaticBindingKind::Shadow,
+                    )?);
+                } else {
+                    facts.unsupported_bindings.push(self.scope_range(scope)?);
                 }
             } else if self.patterns.contains(&target.kind_id()) {
                 self.edge_pattern_targets(target, place, &mut pending);
