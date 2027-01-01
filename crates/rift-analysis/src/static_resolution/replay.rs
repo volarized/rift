@@ -984,6 +984,7 @@ impl RustContext {
                     held.unit() == current.unit()
                         && held.module() == current.module()
                         && held.module_path() == current.module_path()
+                        && held.rust_package() == current.rust_package()
                 } else {
                     held.agrees_beside_alias_places(current)
                 }
@@ -1922,6 +1923,7 @@ pub(super) struct Carrier<'replay> {
     moved: Cow<'replay, BTreeSet<SourceUnitId>>,
     /// Whether the features, target and flags of every Rust file are the same.
     same_configuration: bool,
+    manifests: Option<Arc<CargoManifests>>,
 }
 
 impl<'replay> Carrier<'replay> {
@@ -1940,7 +1942,19 @@ impl<'replay> Carrier<'replay> {
         let admitted = !source.package_binding_admission.contains(&true)
             || !self.moved.contains(document.placement.unit());
         let configured = document.language() != Some(ShippedLanguage::Rust)
-            || (self.same_configuration && source.chain_modules.is_empty());
+            || (self.same_configuration
+                && source.chain_modules.is_empty()
+                && self
+                    .replay
+                    .rust
+                    .as_ref()
+                    .zip(self.manifests.as_ref())
+                    .is_some_and(|(held, now)| {
+                        document.placement.rust_package().map_or_else(
+                            || Arc::ptr_eq(&held.manifests, now),
+                            |directory| held.manifests.same_package_configuration(now, directory),
+                        )
+                    }));
         (admitted
             && configured
             && source.same_syntax_and_content(document)
@@ -4382,7 +4396,19 @@ impl StaticReplay {
             .iter()
             .filter(|path| !files.get(path.as_str()).is_some_and(rust));
         let moved = self.moved_units(graph);
-        let replaced = held.replaced_placements(shared, moved.as_deref());
+        let mut replaced = held.replaced_placements(shared, moved.as_deref());
+        let same_manifests = held.manifests == context.manifests;
+        if !same_manifests {
+            for source in shared {
+                if source.placement.rust_package().is_none_or(|directory| {
+                    !held
+                        .manifests
+                        .same_package_configuration(&context.manifests, directory)
+                }) {
+                    replaced.insert(source.path.clone());
+                }
+            }
+        }
         let changed = files
             .values()
             .filter(|file| rust(file))
@@ -4399,7 +4425,6 @@ impl StaticReplay {
             .collect::<BTreeSet<_>>();
         // The crates and their dependencies follow from every manifest, and so do the items
         // of a file that its features admit.
-        let same_manifests = held.manifests == context.manifests;
         let (others, bodies) = if same_manifests {
             self.split_changes(files, (held, shared), &changed)
         } else {
@@ -4599,13 +4624,16 @@ impl StaticReplay {
     ) -> Option<Carrier<'replay>> {
         let moved = self.moved_units(graph)?;
         let context = RustContext::captured(namespace, &[]);
-        let same_configuration = self.rust.as_ref().zip(context).is_some_and(|(held, now)| {
-            held.agrees_beside_files(&now) && held.manifests == now.manifests
-        });
+        let same_configuration = self
+            .rust
+            .as_ref()
+            .zip(context.as_ref())
+            .is_some_and(|(held, now)| held.agrees_beside_files(now));
         Some(Carrier {
             replay: self,
             moved,
             same_configuration,
+            manifests: context.map(|context| context.manifests),
         })
     }
 

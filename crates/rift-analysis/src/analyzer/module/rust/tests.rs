@@ -7935,3 +7935,100 @@ fn unnamed_modules_cannot_place_children_in_the_parent_directory() {
         assert!(!found.contains_key("src/child.rs"));
     }
 }
+
+#[test]
+fn shared_module_paths_follow_the_features_of_each_compiling_package() {
+    const COMMON: &str = r#"#[cfg_attr(feature="wide", path="wide.rs")]
+        #[cfg_attr(not(feature="wide"), path="narrow.rs")]
+        pub mod leaf;"#;
+    for (library, test, wide) in [
+        (
+            r#"#[path="right/src/shared.rs"] pub mod shared;"#,
+            "pub fn check() {}",
+            "outer/shared/leaf#Wide",
+        ),
+        (
+            "pub fn helper() {}",
+            r#"#[path="../right/src/shared.rs"] pub mod shared;"#,
+            "check/shared/leaf#Wide",
+        ),
+    ] {
+        let prepared = prepared_workspace(
+            &[
+                ("Cargo.toml", "[workspace]\nmembers=['left','left/right']\n"),
+                (
+                    "left/Cargo.toml",
+                    "[package]\nname='left'\nversion='0.1.0'\n[lib]\nname='outer'\npath='lib.rs'\n[features]\nwide=[]\ndefault=['wide']\n",
+                ),
+                (
+                    "left/right/Cargo.toml",
+                    "[package]\nname='right'\nversion='0.1.0'\n[features]\nwide=[]\n",
+                ),
+            ],
+            &[
+                ("left/lib.rs", library),
+                ("left/tests/check.rs", test),
+                ("left/right/src/lib.rs", "pub mod shared;"),
+                ("left/right/src/shared.rs", COMMON),
+                ("left/right/src/wide.rs", "pub struct Wide;"),
+                ("left/right/src/narrow.rs", "pub struct Narrow;"),
+            ],
+        );
+        assert_addresses(
+            &prepared,
+            &[
+                ("left/right/src/wide.rs", "Wide", wide),
+                (
+                    "left/right/src/narrow.rs",
+                    "Narrow",
+                    "right/shared/leaf#Narrow",
+                ),
+            ],
+        );
+        assert_projected(&prepared, "left/right/src/wide.rs", "Wide", &[]);
+        assert_projected(&prepared, "left/right/src/narrow.rs", "Narrow", &[]);
+    }
+}
+
+#[test]
+fn the_crate_root_distinguishes_a_test_and_library_named_check() {
+    let prepared = prepared_workspace(
+        &[
+            ("Cargo.toml", "[workspace]\nmembers=['a','a/b']\n"),
+            (
+                "a/Cargo.toml",
+                "[package]\nname='a'\nversion='0.1.0'\n[features]\nwide=[]\ndefault=['wide']\n",
+            ),
+            (
+                "a/b/Cargo.toml",
+                "[package]\nname='b'\nversion='0.1.0'\n[lib]\nname='check'\n[features]\nwide=[]\n",
+            ),
+        ],
+        &[
+            ("a/src/lib.rs", "pub fn a() {}"),
+            (
+                "a/tests/check.rs",
+                r#"#[path="../b/src/common.rs"] pub mod taken;"#,
+            ),
+            ("a/b/src/lib.rs", "pub mod common;"),
+            (
+                "a/b/src/common.rs",
+                r#"#[cfg_attr(feature="wide", path="wide.rs")]
+                #[cfg_attr(not(feature="wide"), path="narrow.rs")] pub mod leaf;"#,
+            ),
+            ("a/b/src/wide.rs", "pub struct Wide;"),
+            ("a/b/src/narrow.rs", "pub struct Narrow;"),
+        ],
+    );
+    assert_addresses(
+        &prepared,
+        &[
+            ("a/b/src/wide.rs", "Wide", "check/taken/leaf#Wide"),
+            ("a/b/src/narrow.rs", "Narrow", "check/common/leaf#Narrow"),
+        ],
+    );
+    assert_projected(&prepared, "a/b/src/wide.rs", "Wide", &[]);
+    assert_projected(&prepared, "a/b/src/narrow.rs", "Narrow", &[]);
+    assert_eq!(prepared.rust_packages["a/b/src/wide.rs"], "a");
+    assert_eq!(prepared.rust_packages["a/b/src/narrow.rs"], "a/b");
+}

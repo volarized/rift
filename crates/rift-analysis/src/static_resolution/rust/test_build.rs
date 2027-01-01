@@ -45,39 +45,21 @@ pub(super) fn same_module(left: &[String], right: &[String]) -> bool {
             })
 }
 
-impl File<'_> {
-    pub(super) fn admission_at(&self, position: u64) -> RustAdmission {
-        let admission = self.item_admission(position);
-        self.rust_placement
-            .get()
-            .map_or(admission, |placement| admission.inside(*placement))
-    }
+/// Effective conditions for one reading of the file, shared with the test build.
+#[derive(Clone)]
+pub(in crate::static_resolution) struct Admissions(std::sync::Arc<[(u64, RustAdmission)]>);
 
-    /// The condition written in this file, independent of the parent module.
-    pub(super) fn item_admission(&self, position: u64) -> RustAdmission {
-        let all = RustAdmission::both(Some(true));
-        if self.facts.conditional_items().is_empty() {
-            return all;
-        }
-        let starts = self.rust_admissions.get_or_init(|| self.rust_admission());
-        let end = starts.partition_point(|&(start, _)| start <= position);
-        starts[..end].last().map_or(all, |&(_, item)| item)
-    }
-
+impl Admissions {
     /// A condition changes the answer only at an item boundary. Count equal
     /// predicates separately so ending an inner item restores the outer one.
     /// Even overlapping items in damaged source have at most nine distinct
     /// (normal, test) readings. Parent module selection stays outside this table.
-    fn rust_admission(&self) -> std::sync::Arc<[(u64, RustAdmission)]> {
+    pub(super) fn new(items: &[(ByteRange, RustAdmission)]) -> Self {
         #[cfg(test)]
         {
             use super::call_admission_tests::ADMISSIONS;
             ADMISSIONS.set(ADMISSIONS.get() + 1);
         }
-        let items = match &self.carried {
-            Some(carried) => &*carried.source.conditions,
-            None => self.conditions.as_slice(),
-        };
         let mut events = Vec::new();
         for &(range, item) in items {
             if range.start < range.end {
@@ -111,7 +93,40 @@ impl File<'_> {
                 previous = item;
             }
         }
-        starts.into()
+        Self(starts.into())
+    }
+
+    pub(super) fn at(&self, position: u64) -> RustAdmission {
+        let end = self.0.partition_point(|&(start, _)| start <= position);
+        self.0[..end]
+            .last()
+            .map_or(RustAdmission::both(Some(true)), |&(_, item)| item)
+    }
+}
+
+impl File<'_> {
+    pub(super) fn admission_at(&self, position: u64) -> RustAdmission {
+        let admission = self.item_admission(position);
+        self.rust_placement
+            .get()
+            .map_or(admission, |placement| admission.inside(*placement))
+    }
+
+    /// The condition written in this file, independent of the parent module.
+    pub(super) fn item_admission(&self, position: u64) -> RustAdmission {
+        let all = RustAdmission::both(Some(true));
+        if self.facts.conditional_items().is_empty() {
+            return all;
+        }
+        self.rust_admissions
+            .get_or_init(|| {
+                let items = match &self.carried {
+                    Some(carried) => &*carried.source.conditions,
+                    None => self.conditions.as_slice(),
+                };
+                Admissions::new(items)
+            })
+            .at(position)
     }
 
     pub(in crate::static_resolution) fn visible_from(

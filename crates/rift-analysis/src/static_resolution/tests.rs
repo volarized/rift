@@ -2108,6 +2108,7 @@ fn resolution_with_contents(
                     namespaces.scoped_anchors.remove(source.path.as_str()),
                 )
                 .with_module(namespaces.rust_modules.remove(source.path.as_str()))
+                .with_rust_package(namespaces.rust_packages.get(source.path.as_str()).cloned())
                 .with_logical_declarations(
                     namespaces
                         .mappings

@@ -143,7 +143,8 @@ impl<'source> Index<'source> {
             let Some(facts) = admitted_facts(document) else {
                 continue;
             };
-            let configuration = configurations.file(document.path.as_str());
+            let configuration =
+                configurations.for_file(document.path.as_str(), document.placement.rust_package());
             let file = File::new(document, facts, Some(&configuration), &admitted, &mut work);
             let Some(file) = file else {
                 break;
@@ -175,7 +176,7 @@ impl<'source> Index<'source> {
         }
         let configuration = configurations
             .get_or_init(|| RustConfigurations::new(&self.rust_input))
-            .file(path);
+            .for_file(path, primary.document.placement.rust_package());
         let admitted = |target| {
             Self::admitted_binding(
                 self.graph,

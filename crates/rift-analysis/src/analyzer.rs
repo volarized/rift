@@ -655,12 +655,8 @@ fn primary_retained_source_max(file: &AnalyzedFile, record_limit: u32) -> u64 {
 
 use crate::static_resolution::edge_kind;
 
-fn place_namespace(
-    input: &ExactPackageInput<'_>,
-    analyzed: &mut [AnalyzedFile],
-) -> Result<module::PreparedModule, RiftError> {
-    let package = input.namespace();
-    let selected = analyzed
+fn selected_files(analyzed: &[AnalyzedFile]) -> Vec<module::SelectedFile<'_>> {
+    analyzed
         .iter()
         .map(|held| module::SelectedFile {
             path: held.file.path(),
@@ -668,7 +664,15 @@ fn place_namespace(
             syntax: held.file.syntax(),
             identity: held.file.file_key().clone(),
         })
-        .collect::<Vec<_>>();
+        .collect::<Vec<_>>()
+}
+
+fn place_namespace(
+    input: &ExactPackageInput<'_>,
+    analyzed: &mut [AnalyzedFile],
+) -> Result<module::PreparedModule, RiftError> {
+    let package = input.namespace();
+    let selected = selected_files(analyzed);
     let mut namespace = module::prepare(input, &selected);
     let placements = analyzed
         .iter()
@@ -738,6 +742,12 @@ fn place_namespace(
             .clone()
             .with_shared_identity_anchors(assigned, None)
             .with_module(namespace.rust_modules.remove(held.file.path().as_str()))
+            .with_rust_package(
+                namespace
+                    .rust_packages
+                    .get(held.file.path().as_str())
+                    .cloned(),
+            )
             .with_rust_replaced_scopes(
                 namespace
                     .rust_replaced_scopes

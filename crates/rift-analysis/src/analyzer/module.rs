@@ -134,6 +134,7 @@ pub(crate) struct PreparedModule {
     pub(crate) rust_package_root: Option<(String, SymbolAddress)>,
     /// The module of each Rust file a captured library's module tree reaches.
     pub(crate) rust_modules: BTreeMap<String, SymbolAddress>,
+    pub(crate) rust_packages: Arc<BTreeMap<String, String>>,
     /// Rust units with an authored module declaration and a unique checked source.
     pub(crate) rust_module_sources: BTreeSet<String>,
     /// Written declarations selected by a verified Rust macro.
@@ -429,6 +430,7 @@ fn finish_context(
     prepared.anchors.extend(rust.anchors);
     prepared.rust_package_root = rust.rust_package_root;
     prepared.rust_modules = rust.rust_modules;
+    prepared.rust_packages = rust.rust_packages;
     prepared.rust_module_sources = rust.rust_module_sources;
     prepared.rust_macro_items = rust.rust_macro_items;
     prepared.rust_macro_expansions = rust.rust_macro_expansions;

@@ -160,6 +160,9 @@ pub(super) fn type_sources(
     if missing.is_empty() {
         return BTreeSet::new();
     }
+    let mut scoped = configurations.clone();
+    scoped.primary = std::sync::Arc::clone(&prepared.rust_packages);
+    let configurations = &scoped;
     let admitted = BTreeMap::new();
     let modules = Modules {
         configurations,

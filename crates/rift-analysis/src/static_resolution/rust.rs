@@ -32,6 +32,7 @@ mod returns;
 pub(super) mod sorted_map;
 mod stated_rows;
 mod test_build;
+pub(super) use test_build::Admissions;
 mod trait_implementations;
 mod trait_scope;
 
@@ -685,6 +686,7 @@ impl<'source> Namespaces<'source> {
             { Arc::new(crate::analyzer::module::cargo_targets(input, files)) }
         );
         namespaces.cargo_targets = Arc::clone(&targets);
+        let configurations = RustConfigurations::new(input);
         let modules = modules.map(|modules| PriorModules {
             manifests: modules.manifests.with_targets(modules.targets, &targets),
             ..modules
@@ -731,7 +733,13 @@ impl<'source> Namespaces<'source> {
                             shared,
                             modules.as_ref().map(|prior| prior.selection.as_ref()),
                         );
-                        namespaces.state_rows(files, admitted_binding, work, previous);
+                        namespaces.state_rows(
+                            files,
+                            admitted_binding,
+                            work,
+                            previous,
+                            &configurations,
+                        );
                     }
                 );
             }
@@ -749,7 +757,7 @@ impl<'source> Namespaces<'source> {
             { namespaces.place_aliases(files, work, modules.as_ref()) }
         );
         let capture = input.namespace().is_local();
-        let opening = Opening::new(RustConfigurations::new(input), admitted_binding);
+        let opening = Opening::new(configurations, admitted_binding);
         let steps = (capture, is_in_pass);
         let earlier = (&tables, modules.as_ref());
         namespaces.prepare_tables(files, work, earlier, (&opening, steps))?;
@@ -961,6 +969,7 @@ impl<'source> Namespaces<'source> {
         admitted: &impl Fn(Target<'source>) -> bool,
         work: &mut Work,
         previous: Option<(&Arc<StatedRows>, &[ProjectPath])>,
+        configurations: &RustConfigurations<'_>,
     ) {
         let rust = |file: &&File<'source>| file.language == Some(ShippedLanguage::Rust);
         let every = || {
@@ -985,6 +994,7 @@ impl<'source> Namespaces<'source> {
                 (keys, selected),
                 &self.module_selection,
                 admitted,
+                configurations,
             )
         };
         let sources = Sources {
@@ -1315,7 +1325,8 @@ impl<'source> Namespaces<'source> {
             .0
             .iter()
             .map(|(&path, file)| {
-                let configuration = configurations.file(path);
+                let configuration =
+                    configurations.for_file(path, file.document.placement.rust_package());
                 let fresh = File::new(
                     file.document,
                     file.facts,

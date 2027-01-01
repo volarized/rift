@@ -238,7 +238,9 @@ impl<'source> PreparedFile<'source> {
         let file = File::with_declarations(
             document,
             facts,
-            Some(&configurations.file(document.path.as_str())),
+            Some(
+                &configurations.for_file(document.path.as_str(), document.placement.rust_package()),
+            ),
             admitted_binding,
             work,
             previous.filter(|_| Declarations::reusable(document, facts)),

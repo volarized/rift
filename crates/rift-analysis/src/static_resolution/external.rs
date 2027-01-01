@@ -30,7 +30,7 @@ use crate::ModulePlacementInput;
 use crate::analyzer::module::typescript::{
     ModuleReader, PACKAGE_MANIFEST, PackageFileField, PackageRoutes,
 };
-use crate::analyzer::module::{CargoManifest, CargoManifests};
+use crate::analyzer::module::{CargoManifest, CargoManifests, RustConfigurations};
 
 mod names;
 mod sites;
@@ -704,12 +704,15 @@ impl<'source> Owners<'source> {
     }
 
     /// Owner and public path of a Rust path whose root no selected source declares.
-    fn rust(&self, file: &str, path: &[String]) -> Option<(SymbolNamespace, Vec<String>)> {
+    fn rust(&self, file: &File<'_>, path: &[String]) -> Option<(SymbolNamespace, Vec<String>)> {
         let (head, tail) = path.split_first()?;
         if names::RUST_RUNTIME_CRATES.contains(&head.as_str()) {
             return Some((StandardLibrary::Rust.symbol_namespace(), path.to_vec()));
         }
-        let directory = file.rsplit_once('/').map_or("", |(directory, _)| directory);
+        let directory = RustConfigurations::lookup_directory(
+            file.document.path.as_str(),
+            file.document.placement.rust_package(),
+        );
         record_answer(TableName::CargoPackages, || {
             Key::Pair(directory.to_owned(), head.clone())
         });
@@ -1376,7 +1379,7 @@ impl<'source> Index<'source> {
         role: ReferenceRole,
         work: &mut Work,
     ) -> Option<ExternalTarget> {
-        let (owner, spelled) = self.owners.rust(file.document.path.as_str(), parts)?;
+        let (owner, spelled) = self.owners.rust(file, parts)?;
         let prelude = owner == StandardLibrary::Rust.symbol_namespace()
             && parts.first().is_some_and(|head| {
                 names::rust_prelude(head).is_some_and(|path| {

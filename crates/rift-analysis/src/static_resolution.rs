@@ -1126,7 +1126,7 @@ struct File<'source> {
     /// The builds that select this module file.
     rust_placement: OnceLock<crate::analyzer::module::RustAdmission>,
     /// Effective conditions by boundary, also for carried files without lookup tables.
-    rust_admissions: OnceLock<Arc<[(u64, crate::analyzer::module::RustAdmission)]>>,
+    rust_admissions: OnceLock<rust::Admissions>,
     /// Rust modules this file's conditional item chains declare, with their admission.
     chain_modules: BTreeMap<&'source str, crate::analyzer::module::RustAdmission>,
     /// The Rust implementations around a position, each by its place in the file. Built by
@@ -1586,21 +1586,28 @@ impl<'source> File<'source> {
                 configuration,
             );
         }
+        work.used = work.used.saturating_add(facts.conditional_items().len());
+        file.conditions = file.read_conditions(configuration);
+        file.index(admitted_binding, work, previous)?;
+        file.prepared = work.used.saturating_sub(before);
+        Some(file)
+    }
+
+    fn read_conditions(
+        &self,
+        configuration: Option<&crate::analyzer::module::RustConfiguration<'_>>,
+    ) -> Vec<(ByteRange, crate::analyzer::module::RustAdmission)> {
         let mut conditions = Vec::new();
-        for item in facts.conditional_items() {
-            work.charge();
+        for item in self.facts.conditional_items() {
             conditions.push((
                 item.range,
-                file.text(item.attribute)
+                self.text(item.attribute)
                     .zip(configuration)
                     .map(|(text, configuration)| configuration.readings(text))
                     .unwrap_or_default(),
             ));
         }
-        file.conditions = conditions;
-        file.index(admitted_binding, work, previous)?;
-        file.prepared = work.used.saturating_sub(before);
-        Some(file)
+        conditions
     }
 
     /// A file that is as `source`, captured for the previous publication, describes it.
