@@ -95,6 +95,8 @@ from rift_dev.trace import (
     PID_KEY,
     TEST_CASE_KEY,
     Collector,
+    LogEntry,
+    LogStore,
     resource_attribute,
 )
 
@@ -427,6 +429,14 @@ class Corpus:
         self.last_action: str | None = None
         # The OTLP collector every server of the case exports to; None outside `run`.
         self.telemetry: Collector | None = None
+        self.dependency_logs = LogStore()
+
+    def observe_dependency(self, entry: LogEntry) -> None:
+        # Map pages can evict the startup records from the collector before
+        # the last page arrives. Keep the resolver's evidence separately.
+        if entry.body in (CONTEXT_SPAN, CONTEXT_DEGRADED):
+            with self.dependency_logs.lock:
+                self.dependency_logs.keep(entry)
 
     def record(self, action: str, **values: Json) -> None:
         """Append one finished action.
@@ -447,6 +457,9 @@ class Corpus:
         self.actions.append(entry)
 
     def server(self, root: Path | None = None) -> Server:
+        if self.case == "workspace" and self.telemetry is not None and not self.servers:
+            with self.telemetry.logs.lock:
+                self.telemetry.logs.observe = self.observe_dependency
         self.sequence += 1
         server = Server(
             self.binary,
@@ -958,9 +971,16 @@ class Corpus:
         async with asyncio.timeout(OBSERVATION_SECONDS):
             while True:
                 await asyncio.to_thread(collector.settle)
+                # Read whole exports, including any that arrived after settle.
+                with collector.logs.lock:
+                    require(
+                        not self.dependency_logs.dropped.logs,
+                        "the collector lost dependency records",
+                    )
+                    entries = self.dependency_logs.between(None, None)
                 found = [
                     entry
-                    for entry in collector.logs.between(None, None)
+                    for entry in entries
                     if process in entry.resource
                     and ("component", "dependency") in entry.attributes
                 ]
