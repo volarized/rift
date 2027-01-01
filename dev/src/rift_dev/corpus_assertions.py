@@ -15,6 +15,7 @@ from urllib.parse import unquote
 from rift_dev.log_records import Line, closes_span, lines, parse_line
 from rift_dev.query import bindings, iri, literal, project_source_unit
 from rift_dev.rift_test_client import (
+    Client,
     Json,
     JsonObject,
     array_value,
@@ -67,7 +68,66 @@ INDEX_PUBLISH = "index.publish"
 INDEX_PUBLISHED = "index snapshot published"
 
 
-def map_paths(answer: JsonObject) -> set[str]:
+async def check_map_pages(
+    client: Client, first: JsonObject, *, complete: bool
+) -> set[str]:
+    """Check one ranking in full or at the start, middle and end of a large map."""
+    revision = string_value(first.get("revision"), "map revision")
+    counts = object_value(first.get("pagination"), "map pagination")
+    total = number(counts.get("total"), "map total")
+    size = number(counts.get("max_results"), "map page size")
+    require(1 <= size <= 20, f"invalid map page size: {size}")
+    pages = (total + size - 1) // size
+    # An empty map still serves the overview at page one.
+    last = max(1, pages)
+    selected = (
+        range(1, last + 1)
+        if complete
+        else sorted({1, min(2, last), (last + 1) // 2, last})
+    )
+    previous: tuple[int, str] | None = None
+    symbols: set[str] = set()
+    for page in selected:
+        current = (
+            first if page == 1 else await client.resource(f"rift://map?page={page}")
+        )
+        require(
+            current.get("revision") == revision, f"map changed revision at page {page}"
+        )
+        info = object_value(current.get("pagination"), "map pagination")
+        require(
+            number(info.get("page"), "map page") == page
+            and number(info.get("pages"), "map pages") == pages
+            and number(info.get("max_results"), "map page size") == size
+            and number(info.get("total"), "map total") == total,
+            f"map changed pagination at page {page}",
+        )
+        if page < pages:
+            require(
+                info.get("next") == f"rift://map?page={page + 1}",
+                f"invalid next map address at page {page}",
+            )
+        else:
+            require("next" not in info, "last map page has a successor")
+        hubs = array_value(current.get("hubs", []), "map hubs")
+        require(
+            len(hubs) == min(size, total - (page - 1) * size),
+            f"wrong map size at page {page}",
+        )
+        for value in hubs:
+            hub = object_value(value, "map hub")
+            symbol = symbol_address(string_value(hub.get("symbol"), "map symbol"))
+            rank = (-number(hub.get("references"), "map references"), symbol)
+            require(
+                previous is None or previous < rank, f"map out of order at {symbol}"
+            )
+            require(symbol not in symbols, f"duplicate map symbol: {symbol}")
+            symbols.add(symbol)
+            previous = rank
+    return symbols
+
+
+def map_paths(answer: JsonObject, ranked: set[str]) -> set[str]:
     """Read map paths and the module portion of logical symbol addresses."""
     string_value(answer.get("revision"), "map revision")
     found = {
@@ -91,10 +151,7 @@ def map_paths(answer: JsonObject) -> set[str]:
         )
         pending.extend(object_value(child, "map module") for child in children)
     symbols = list(array_value(answer.get("entry_points", []), "map entry points"))
-    symbols.extend(
-        object_value(value, "map hub").get("symbol")
-        for value in array_value(answer.get("hubs", []), "map hubs")
-    )
+    symbols.extend(ranked)
     for value in symbols:
         identity = string_value(value, "map symbol FQDN")
         # The fragment names members, including nested members separated
@@ -500,17 +557,41 @@ def index_database(root: Path) -> Path:
     return directories[1] / ".rift" / "index"
 
 
-def checkout_generation(connection: sqlite3.Connection, root: Path) -> int:
-    """The generation the checkout at `root` serves from the repository index."""
+def _checkout_view(connection: sqlite3.Connection, root: Path) -> tuple[int, int]:
+    """The view and generation the checkout at `root` serves."""
     directories = git_directories(root)
     if directories is None:
         raise AssertionError(f"{root} is not a Git checkout")
     registration = (directories[0] / "rift-worktree-id").read_bytes()
     heads = connection.execute(
-        "SELECT generation FROM repo_views WHERE registration = ?", (registration,)
+        "SELECT id, generation FROM repo_views WHERE registration = ?", (registration,)
     ).fetchall()
     require(len(heads) == 1, f"expected one published checkout head, found {heads}")
-    return int(heads[0][0])
+    return int(heads[0][0]), int(heads[0][1])
+
+
+def checkout_generation(connection: sqlite3.Connection, root: Path) -> int:
+    """The generation the checkout at `root` serves from the repository index."""
+    return _checkout_view(connection, root)[1]
+
+
+def checkout_paths(root: Path, revision: str) -> set[str]:
+    """Read every published path, including inherited files and files without symbols."""
+    with closing(_read_only(index_database(root))) as connection:
+        connection.execute("BEGIN")
+        view, generation = _checkout_view(connection, root)
+        row = connection.execute(
+            "SELECT revision FROM repo_generations WHERE id = ?", (generation,)
+        ).fetchone()
+        require(
+            row == (revision,), f"checkout differs from map revision {revision}: {row}"
+        )
+        return {
+            path
+            for (path,) in connection.execute(
+                "SELECT path FROM repo_live WHERE view = ?", (view,)
+            )
+        }
 
 
 def _read_only(database: Path) -> sqlite3.Connection:

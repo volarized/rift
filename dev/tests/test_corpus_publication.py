@@ -197,6 +197,6 @@ class MapPathsTests(unittest.TestCase):
                 "rift://symbol/rust/app#main",
                 "rift://symbol/java#Main/main",
             ],
-            "hubs": [{"symbol": "rift://symbol/python/src/my%20module#Outer/inner"}],
         }
-        self.assertEqual(map_paths(answer), {"app", "src/my module"})
+        ranked = {"rift://symbol/python/src/my%20module#Outer/inner"}
+        self.assertEqual(map_paths(answer, ranked), {"app", "src/my module"})

@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from rift_dev.corpus_assertions import index_database
+from rift_dev.corpus_assertions import checkout_paths, index_database
 from rift_dev.corpus_cache import git as corpus_git
 from rift_dev.perf import edit
 from rift_dev.query import project_source_unit
@@ -153,7 +153,8 @@ class EditLexicalTests(unittest.TestCase):
             with closing(sqlite3.connect(database)) as connection:
                 connection.executescript("""
                     CREATE TABLE repo_generations(id INTEGER PRIMARY KEY, parent INTEGER, revision TEXT);
-                    CREATE TABLE repo_views(scope BLOB, registration BLOB, generation INTEGER);
+                    CREATE TABLE repo_views(id INTEGER PRIMARY KEY, scope BLOB, registration BLOB, generation INTEGER);
+                    CREATE TABLE repo_live(view INTEGER, path TEXT, generation INTEGER, lexical INTEGER);
                     CREATE TABLE repo_paths(generation INTEGER, path TEXT, lexical INTEGER);
                     CREATE TABLE repo_lexical_ready(generation INTEGER PRIMARY KEY);
                     CREATE TABLE repo_lexical_documents(id INTEGER PRIMARY KEY, projection INTEGER, identity TEXT);
@@ -162,11 +163,19 @@ class EditLexicalTests(unittest.TestCase):
                     INSERT INTO repo_lexical_ready VALUES(1),(2),(3);
                 """)
                 connection.executemany(
-                    "INSERT INTO repo_views VALUES(?,?,?)",
-                    [(b"owner", registrations[0], 2), (b"owner", registrations[1], 3)],
+                    "INSERT INTO repo_views VALUES(?,?,?,?)",
+                    [
+                        (4, b"owner", registrations[0], 2),
+                        (5, b"owner", registrations[1], 3),
+                    ],
                 )
                 connection.executemany(
-                    "INSERT INTO repo_paths VALUES(?,?,?)", [(1, PATH, 1), (3, PATH, 3)]
+                    "INSERT INTO repo_live VALUES(?,?,?,?)",
+                    [(4, PATH, 1, 1), (4, "plain", 1, None), (5, PATH, 3, 3)],
+                )
+                connection.executemany(
+                    "INSERT INTO repo_paths VALUES(?,?,?)",
+                    [(1, PATH, 1), (1, "plain", None), (3, PATH, 3)],
                 )
                 connection.executemany(
                     "INSERT INTO repo_lexical_documents VALUES(?,?,?)",
@@ -177,6 +186,10 @@ class EditLexicalTests(unittest.TestCase):
                     [(1, MARKER), (3, MARKER)],
                 )
                 connection.commit()
+                self.assertEqual(checkout_paths(root, "main"), {PATH, "plain"})
+                self.assertEqual(checkout_paths(linked, "linked"), {PATH})
+                with self.assertRaisesRegex(AssertionError, "map revision"):
+                    checkout_paths(root, "linked")
                 self.assertEqual(
                     edit.lexical_state(root, MARKER, PATH), (LEXICAL_SYMBOL, "main")
                 )
@@ -224,7 +237,7 @@ class EditLexicalTests(unittest.TestCase):
                     (LEXICAL_SYMBOL, "linked"),
                 )
                 connection.execute(
-                    "INSERT INTO repo_views VALUES(?,?,3)",
+                    "INSERT INTO repo_views VALUES(6,?,?,3)",
                     (b"other-owner", registrations[0]),
                 )
                 connection.commit()
