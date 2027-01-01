@@ -143,15 +143,15 @@ pub const HISTORY_BATCH_BYTES_MIN: u64 = 1 << 10;
 pub const HISTORY_BATCH_BYTES_MAX: u64 = 1 << 30;
 /// Bytes one `providers.history.releases` pattern may hold, at most.
 pub const HISTORY_RELEASE_PATTERN_BYTES_MAX: usize = 256;
-/// Bytes of one source a syntax provider parses when `providers.syntax.max_file` is absent.
+/// Bytes in one indexed syntax part when `providers.syntax.max_file` is absent.
 pub const SYNTAX_FILE_BYTES_DEFAULT: u64 = 4 << 20;
 /// Bytes `providers.syntax.max_file` may hold, at most.
 pub const SYNTAX_FILE_BYTES_MAX: u64 = 64 << 20;
-/// Syntax syntax elements one source may produce when `providers.syntax.max_syntax_elements` is absent.
+/// Syntax elements per part when `providers.syntax.max_syntax_elements` is absent.
 pub const SYNTAX_ELEMENTS_DEFAULT: u64 = 250_000;
-/// Syntax syntax elements `providers.syntax.max_syntax_elements` may allow, at most.
+/// Syntax elements `providers.syntax.max_syntax_elements` may allow, at most.
 pub const SYNTAX_ELEMENTS_MAX: u64 = 100_000_000;
-/// Nesting one source may reach when `providers.syntax.max_depth` is absent.
+/// Nesting per part when `providers.syntax.max_depth` is absent.
 pub const SYNTAX_DEPTH_DEFAULT: u64 = 512;
 /// Nesting `providers.syntax.max_depth` may allow, at most.
 pub const SYNTAX_DEPTH_MAX: u64 = 65_536;
@@ -1280,25 +1280,22 @@ impl LogsConfiguration {
 pub struct ProvidersConfiguration {
     /// The history provider's budget.
     pub history: HistoryConfiguration,
-    /// The bounds every syntax provider parses one source under.
+    /// The bounds for each part of an indexed source.
     pub syntax: SyntaxConfiguration,
 }
 
-/// The `[providers.syntax]` table. A syntax provider's cost scales with the
-/// source it parses, so each source is bounded by size, syntax element count, and
-/// nesting depth. A source past one of them has no declarations in the index and keeps
-/// its text there, except that `[search.text] large_files = "skip"` leaves a source past
-/// `max_file` out.
+/// The `[providers.syntax]` table. Each bound applies to one part of an indexed
+/// source. Declarations and references can span parts.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(transform = crate::schema::declare_syntax_ranges)]
 pub struct SyntaxConfiguration {
-    /// Bytes of one source a provider parses, 1b to 64mb.
+    /// Bytes per part, 1b to 64mb.
     pub max_file: ByteSize,
-    /// Syntax syntax elements one source may produce.
+    /// Syntax elements per part.
     #[schemars(range(min = 1, max = 100_000_000))]
     pub max_syntax_elements: u64,
-    /// Nesting one source's syntax tree may reach.
+    /// Nesting levels per part.
     #[schemars(range(min = 1, max = 65_536))]
     pub max_depth: u64,
     /// Explicit framework context for matching source paths. Automatic context reads
@@ -1962,13 +1959,10 @@ pub const LOCKFILE_NAME_BYTES_MAX: usize = 255;
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LargeFileStrategy {
-    /// The file's text is indexed as whole-line chunks of at most `max_chunk` bytes, and a
-    /// file past `[providers.syntax] max_file` is held as text the syntax provider does
-    /// not parse, up to `[source] workspace_size`.
+    /// Index the text in whole-line chunks of at most `max_chunk` bytes.
     #[default]
     Split,
-    /// The file leaves the text index: no search reads its text, and a file past
-    /// `[providers.syntax] max_file` leaves the index entirely.
+    /// Skip the file in text search. Its declarations and references remain available.
     Skip,
 }
 
@@ -1989,10 +1983,8 @@ pub struct TextSearchConfiguration {
     /// several chunks of at most this size, or left out of the text index, as
     /// `large_files` decides.
     pub max_chunk: ByteSize,
-    /// What the text index does with a file past `max_chunk`: `split` indexes it in
-    /// chunks and holds a file past `[providers.syntax] max_file` as unparsed text;
-    /// `skip` leaves it out of the text index, and every search answer whose `paths`
-    /// reach one counts it in a `large_file_skipped` warning. Omitted, `split`.
+    /// How to handle text past `max_chunk`. The default `split` indexes it in chunks.
+    /// With `skip`, search counts matching paths in a `large_file_skipped` warning.
     pub large_files: LargeFileStrategy,
     /// File names of the lockfiles the index leaves out of search, matched against
     /// each visible file's final path segment. Such a file answers no search and no

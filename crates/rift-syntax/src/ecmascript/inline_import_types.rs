@@ -46,18 +46,22 @@ pub(crate) fn check(
         return Ok(Vec::new());
     }
     let mut parser = parser_for_ranges(grammar, &[])?;
-    let original = parser
-        .parse(source.text, None)
+    let original = crate::held_tree::parse(&mut parser, source.text, limits, None)
         .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
-    let Some((tree, candidates)) =
-        comparison_tree(&mut parser, original.root_node(), source, candidates)?
+    let Some((tree, candidates)) = comparison_tree(
+        &mut parser,
+        original.root_node(),
+        source,
+        limits,
+        candidates,
+    )?
     else {
         return Ok(Vec::new());
     };
     let root = tree.root_node();
     let mut checked = Vec::new();
     for candidate in &candidates {
-        if let Some(import) = checked_candidate(root, candidate, limits.syntax_depth_max()) {
+        if let Some(import) = checked_candidate(root, candidate, limits.ancestor_steps(root)) {
             checked.push(import);
         }
     }
@@ -287,7 +291,12 @@ fn bounded_candidates(
     limits: SyntaxLimits,
     module_prefix: impl Fn(&[u8]) -> bool,
 ) -> Result<Vec<Candidate>, RiftError> {
-    candidates(source.text, limits.syntax_elements_max(), module_prefix).ok_or_else(|| {
+    let maximum = if limits.by_part() {
+        source.text.len()
+    } else {
+        limits.syntax_elements_max()
+    };
+    candidates(source.text, maximum, module_prefix).ok_or_else(|| {
         errors::syntax::too_many_syntax_elements()
             .path(source.path)
             .syntax_elements_max(limits.syntax_elements_max())
@@ -299,6 +308,7 @@ fn comparison_tree(
     parser: &mut Parser,
     root: Node<'_>,
     source: SyntaxSource<'_>,
+    limits: SyntaxLimits,
     mut candidates: Vec<Candidate>,
 ) -> Result<Option<(Tree, Vec<Candidate>)>, RiftError> {
     if root.kind() != EcmaScriptNodeKind::Program.as_str() || root.is_error() {
@@ -309,8 +319,9 @@ fn comparison_tree(
         return Ok(None);
     }
     let comparison = mask_candidates(source.text, &candidates);
-    let tree = parser
-        .parse(&comparison, None)
+    let comparison = std::str::from_utf8(&comparison)
+        .map_err(|_| errors::syntax::parse_cancelled().path(source.path).error())?;
+    let tree = crate::held_tree::parse(parser, comparison, limits, None)
         .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
     let root = tree.root_node();
     Ok(

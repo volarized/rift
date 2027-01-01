@@ -101,46 +101,45 @@ impl<'walk, 'tree> Clause<'walk, 'tree> {
     }
 }
 
+pub(super) fn holds_target(kind: u16) -> bool {
+    kinds().targets.contains(&kind)
+}
+
 fn clause<'walk, 'tree>(name: Visited<'walk, 'tree>) -> Option<Clause<'walk, 'tree>> {
     let kinds = kinds();
     let token = name.syntax_element();
     if token.kind_id() != kinds.identifier {
         return None;
     }
-    let mut target = name;
-    loop {
-        let holder = target.parent()?;
-        let node = holder.syntax_element();
-        if node.kind_id() == kinds.handler && target.syntax_element() == token {
-            return (node.child_by_field_id(kinds.alias.get()) == Some(token))
-                .then_some(Clause::Handler(holder));
-        }
-        if node.kind_id() == kinds.as_target {
-            let pattern = holder.parent()?;
-            let pattern_node = pattern.syntax_element();
-            if pattern_node.kind_id() != kinds.as_pattern
-                || pattern_node.child_by_field_id(kinds.alias.get()) != Some(node)
-            {
-                return None;
-            }
-            let owner = pattern.parent()?;
-            let owner_node = owner.syntax_element();
-            if owner_node.child_by_field_id(kinds.value.get()) != Some(pattern_node) {
-                return None;
-            }
-            return if owner_node.kind_id() == kinds.with_item {
-                Some(Clause::Context(owner))
-            } else if owner_node.kind_id() == kinds.handler && target.syntax_element() == token {
-                Some(Clause::Handler(owner))
-            } else {
-                None
-            };
-        }
-        if !kinds.targets.contains(&node.kind_id()) {
+    let target = name.outer().unwrap_or(name);
+    let holder = target.parent()?;
+    let node = holder.syntax_element();
+    if node.kind_id() == kinds.handler && target.syntax_element() == token {
+        return (node.child_by_field_id(kinds.alias.get()) == Some(token))
+            .then_some(Clause::Handler(holder));
+    }
+    if node.kind_id() == kinds.as_target {
+        let pattern = holder.parent()?;
+        let pattern_node = pattern.syntax_element();
+        if pattern_node.kind_id() != kinds.as_pattern
+            || pattern_node.child_by_field_id(kinds.alias.get()) != Some(node)
+        {
             return None;
         }
-        target = holder;
+        let owner = pattern.parent()?;
+        let owner_node = owner.syntax_element();
+        if owner_node.child_by_field_id(kinds.value.get()) != Some(pattern_node) {
+            return None;
+        }
+        return if owner_node.kind_id() == kinds.with_item {
+            Some(Clause::Context(owner))
+        } else if owner_node.kind_id() == kinds.handler && target.syntax_element() == token {
+            Some(Clause::Handler(owner))
+        } else {
+            None
+        };
     }
+    None
 }
 
 pub(super) fn declaration(name: Visited<'_, '_>, source: &str) -> Option<Declaration> {

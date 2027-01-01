@@ -182,11 +182,7 @@ impl RepositoryContent {
             identity,
             self.analyzer.as_str(),
             path_mode,
-            [
-                limits.source_bytes_max(),
-                limits.syntax_elements_max(),
-                limits.syntax_depth_max(),
-            ],
+            limits,
             provider.language().identity_segment(),
         ))
         .ok()

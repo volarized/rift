@@ -56,9 +56,9 @@ impl SyntaxProvider for NativeSyntaxProvider {
         let rules = NativeRules {
             kinds: kinds(self.shipped),
             cython: self.shipped == ShippedLanguage::Cython,
-            depth_max: limits.syntax_depth_max(),
+            limits,
             carriers: RefCell::new(BTreeMap::new()),
-            carriers_left: Cell::new(limits.syntax_elements_max()),
+            carriers_used: Cell::new(0),
             cython_functions: RefCell::new(BTreeMap::new()),
         };
         crate::parse::document(source, limits, &self.language, &grammar, &rules, &[])
@@ -217,7 +217,7 @@ impl NativeKinds {
     fn declared_name<'tree>(
         &self,
         syntax_element: Node<'tree>,
-        depth_max: usize,
+        limits: SyntaxLimits,
     ) -> Option<Node<'tree>> {
         if self
             .declaration_identifiers
@@ -232,7 +232,7 @@ impl NativeKinds {
             .declarator
             .and_then(|field| syntax_element.child_by_field_id(field.get()))
         {
-            return self.declarator_name(declarator, depth_max);
+            return self.declarator_name(declarator, limits);
         }
         let mut cursor = syntax_element.walk();
         syntax_element
@@ -251,9 +251,11 @@ impl NativeKinds {
     fn declarator_name<'tree>(
         &self,
         mut syntax_element: Node<'tree>,
-        depth_max: usize,
+        limits: SyntaxLimits,
     ) -> Option<Node<'tree>> {
-        for _ in 0..depth_max {
+        let mut depth = 0;
+        while let Some(next) = limits.advance(depth, 1, limits.syntax_depth_max()) {
+            depth = next;
             if self
                 .declaration_identifiers
                 .contains(&syntax_element.kind_id())
@@ -271,10 +273,17 @@ impl NativeKinds {
         None
     }
 
-    fn function_declaration(&self, name: Node<'_>, carrier: Node<'_>, depth_max: usize) -> bool {
+    fn function_declaration(
+        &self,
+        name: Node<'_>,
+        carrier: Node<'_>,
+        limits: SyntaxLimits,
+    ) -> bool {
         let mut syntax_element = carrier;
         let mut function = false;
-        for _ in 0..depth_max {
+        let mut depth = 0;
+        while let Some(next) = limits.advance(depth, 1, limits.syntax_depth_max()) {
+            depth = next;
             if syntax_element == name {
                 return function;
             }
@@ -314,9 +323,9 @@ fn kinds(shipped: ShippedLanguage) -> &'static NativeKinds {
 struct NativeRules {
     kinds: &'static NativeKinds,
     cython: bool,
-    depth_max: usize,
+    limits: SyntaxLimits,
     carriers: RefCell<BTreeMap<usize, BTreeSet<usize>>>,
-    carriers_left: Cell<usize>,
+    carriers_used: Cell<usize>,
     cython_functions: RefCell<BTreeMap<usize, bool>>,
 }
 
@@ -346,16 +355,17 @@ impl NativeRules {
     }
 
     fn additional_carriers(&self, parent: Node<'_>) -> BTreeSet<usize> {
-        let first = self.kinds.declared_name(parent, self.depth_max);
+        let first = self.kinds.declared_name(parent, self.limits);
         let mut cursor = parent.walk();
         let mut carriers = BTreeSet::new();
         if !cursor.goto_first_child() {
             return carriers;
         }
-        loop {
-            if self.carriers_left.get() == 0 {
-                break;
-            }
+        while let Some(next) = self.limits.advance(
+            self.carriers_used.get(),
+            1,
+            self.limits.syntax_elements_max(),
+        ) {
             let child = cursor.node();
             let owned = if self.cython {
                 child.kind_id() == self.kinds.identifier && self.follows_comma(child)
@@ -365,11 +375,11 @@ impl NativeRules {
             if owned
                 && self
                     .kinds
-                    .declared_name(child, self.depth_max)
+                    .declared_name(child, self.limits)
                     .is_some_and(|name| Some(name) != first)
             {
                 carriers.insert(child.id());
-                self.carriers_left.set(self.carriers_left.get() - 1);
+                self.carriers_used.set(next);
             }
             if !cursor.goto_next_sibling() {
                 break;
@@ -380,7 +390,12 @@ impl NativeRules {
 
     fn follows_comma(&self, syntax_element: Node<'_>) -> bool {
         let mut sibling = syntax_element.prev_sibling();
-        for _ in 0..self.depth_max {
+        let mut depth = 0;
+        while let Some(next) = self
+            .limits
+            .advance(depth, 1, self.limits.syntax_depth_max())
+        {
+            depth = next;
             let Some(previous) = sibling else {
                 return false;
             };
@@ -407,7 +422,7 @@ impl NativeRules {
                 .and_then(|field| syntax_element.child_by_field_id(field.get()))
                 .or_else(|| syntax_element.named_child(0));
         }
-        self.kinds.declared_name(syntax_element, self.depth_max)
+        self.kinds.declared_name(syntax_element, self.limits)
     }
 }
 
@@ -445,7 +460,7 @@ impl GrammarRules for NativeRules {
         } else if kind == VARIABLE
             && self
                 .kinds
-                .function_declaration(name_syntax_element, carrier, self.depth_max)
+                .function_declaration(name_syntax_element, carrier, self.limits)
         {
             kind = FUNCTION;
         }
@@ -477,7 +492,7 @@ impl GrammarRules for NativeRules {
             .contains(&syntax_element.kind_id())
             .then(|| {
                 self.kinds
-                    .declared_name(syntax_element, self.depth_max)
+                    .declared_name(syntax_element, self.limits)
                     .and_then(|name| text.get(name.byte_range()))
                     .map(str::to_owned)
             })
@@ -493,7 +508,7 @@ impl GrammarRules for NativeRules {
     }
     fn name_range(&self, syntax_element: Node<'_>) -> Result<Option<crate::ByteRange>, RiftError> {
         self.kinds
-            .declared_name(syntax_element, self.depth_max)
+            .declared_name(syntax_element, self.limits)
             .map(extract::byte_range)
             .transpose()
     }

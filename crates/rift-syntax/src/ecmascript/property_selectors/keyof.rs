@@ -253,7 +253,7 @@ impl Kinds {
         };
         let mut routes = BTreeSet::new();
         let mut members = Vec::new();
-        let mut remaining = limits.syntax_elements_max();
+        let mut visited = 0;
         let mut cursor = object.walk();
         for field in object
             .named_children(&mut cursor)
@@ -272,10 +272,10 @@ impl Kinds {
             else {
                 return Ok(None);
             };
-            let Some(after) = remaining.checked_sub(1 + nested.named_child_count()) else {
+            visited += 1 + nested.named_child_count();
+            if !limits.accepts_rows(visited) {
                 return Ok(None);
-            };
-            remaining = after;
+            }
             let Some(selected) = self.nested_member(nested, member, source) else {
                 return Ok(None);
             };

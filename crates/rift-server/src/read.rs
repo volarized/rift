@@ -1596,7 +1596,7 @@ impl ReadService {
         visibility: &SourceVisibility,
         window: (usize, &str),
         cache: &WorkspaceContentCache,
-        progress: (&rift_index::FileProgress, &dyn Fn() -> bool),
+        progress: (&rift_index::FileProgress, &(dyn Fn() -> bool + Sync)),
     ) -> Result<(), RiftError> {
         self.index
             .seed_repository_syntax(visibility, window, cache, progress)
@@ -1612,7 +1612,7 @@ impl ReadService {
         (visibility, policy): (&SourceVisibility, &str),
         derive: (usize, Option<&rayon::ThreadPool>),
         cache: &WorkspaceContentCache,
-        cancelled: &dyn Fn() -> bool,
+        cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<rift_index::HistoryFill, RiftError> {
         match cache.repository_view(self.index.namespace(), policy)? {
             Some(view) => self
@@ -1852,16 +1852,10 @@ impl ReadService {
 
     /// Report unavailable sources up to [`SOURCE_WARNINGS_MAX`].
     ///
-    /// The declarations of a file past a bound are outside the indexed set, as those of a
-    /// file the source policy excludes are: the build names the file in the log, and it is
-    /// not among these warnings. The text of a file past a syntax bound is in the index.
+    /// Report parser address refusals with the searchable source.
+    /// Other configured exclusions are recorded when the index is built.
     pub(crate) fn warnings(&self) -> Vec<ReadWarning> {
-        selected_source_warnings(
-            self.index
-                .warnings()
-                .iter()
-                .filter(|warning| !warning.is_left_out_by_bound()),
-        )
+        published_source_warnings(self.index.warnings())
     }
 
     /// Files omitted from this publication because they kept changing.
@@ -2335,6 +2329,13 @@ pub(crate) fn source_warnings(warnings: &[WorkspaceIndexWarning]) -> Vec<ReadWar
     selected_source_warnings(warnings.iter())
 }
 
+fn published_source_warnings(warnings: &[WorkspaceIndexWarning]) -> Vec<ReadWarning> {
+    selected_source_warnings(warnings.iter().filter(|warning| {
+        !warning.is_left_out_by_bound()
+            || matches!(warning, WorkspaceIndexWarning::ParserOffsets(_))
+    }))
+}
+
 /// [`source_warnings`] for the files `warnings` selects.
 pub(crate) fn selected_source_warnings<'warning>(
     warnings: impl Iterator<Item = &'warning WorkspaceIndexWarning> + Clone,
@@ -2396,21 +2397,26 @@ fn unparsed_warning(unparsed: &[&WorkspaceIndexWarning]) -> Option<ReadWarning> 
         .take(SOURCE_WARNINGS_MAX)
         .map(|warning| file_id(warning.path()))
         .collect();
-    let mut past = BTreeMap::<Option<&str>, usize>::new();
+    let mut past = BTreeMap::<String, usize>::new();
     for warning in unparsed {
-        *past.entry(warning.syntax_limit_key()).or_default() += 1;
+        let reason = match warning {
+            WorkspaceIndexWarning::ParserOffsets(_) => {
+                "at or above the parser's 4 GiB limit for 32-bit byte offsets".to_owned()
+            }
+            _ => warning.syntax_limit_key().map_or_else(
+                || "past a fixed limit of the parser".to_owned(),
+                |key| format!("past [providers.syntax] {key}"),
+            ),
+        };
+        *past.entry(reason).or_default() += 1;
     }
     let limits = past
         .iter()
-        .map(|(key, count)| match key {
-            Some(key) => format!("{count} past [providers.syntax] {key}"),
-            None => format!("{count} past a fixed limit of the parser"),
-        })
+        .map(|(reason, count)| format!("{count} {reason}"))
         .collect::<Vec<_>>()
         .join(", ");
     let detail = format!(
-        "the index holds the text of these files and none of their declarations: {limits}; \
-         a file past a [providers.syntax] limit is parsed once that limit is raised above it"
+        "The index holds the text of these files but could not extract their declarations ({limits})."
     );
     Some(ReadWarning::LargeFileUnparsed { files, detail })
 }
@@ -4474,12 +4480,8 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A committed file the syntax provider refuses under its depth bound is held as text in
-    /// the revision index the way the workspace scan holds it, so `symbols` at the revision
-    /// still answers from the file beside it. A bound left its declarations out, so the
-    /// answer carries nothing for it (D37) while the revision index keeps the omission.
     #[test]
-    fn revision_read_holds_a_file_past_a_syntax_bound_as_text_and_serves_the_rest() -> TestResult {
+    fn revision_read_includes_declarations_across_depth_bands() -> TestResult {
         let directory = committed_fixture()?;
         let deep = format!(
             "pub fn deep() -> i32 {{ {open}1{close} }}\n",
@@ -4495,14 +4497,13 @@ pub(crate) mod tests {
         assert_eq!(
             declared(&service, "beacon")?.as_array().map(Vec::len),
             Some(1),
-            "the committed declaration beside the refused file answers"
+            "the committed declaration beside the deep file answers"
         );
         let deep_path = rift_core::ProjectPath::new("src/deep.rs")?;
-        assert!(
-            service.file_warning(&deep_path).is_some_and(
-                |warning| warning.is_left_out_by_bound() && warning.reason().contains("depth")
-            ),
-            "the revision index keeps the omission and its bound"
+        assert!(service.file_warning(&deep_path).is_none());
+        assert_eq!(
+            declared(&service, "deep")?.as_array().map(Vec::len),
+            Some(1)
         );
         Ok(())
     }
@@ -4862,6 +4863,20 @@ pub(crate) mod tests {
             &[rift_core::ProviderId::new("syntax").expect("provider")],
         )
         .expect("assembled symbol")
+    }
+
+    #[test]
+    fn held_text_names_the_fixed_offset_limit() {
+        let path = rift_core::ProjectPath::new("source.rs").expect("path");
+        let warning = super::WorkspaceIndexWarning::ParserOffsets(path.clone());
+        let warnings = super::published_source_warnings(&[warning]);
+        let [super::ReadWarning::LargeFileUnparsed { files, detail }] = warnings.as_slice() else {
+            panic!("expected unparsed text warning");
+        };
+        assert_eq!(files.as_slice(), &[super::file_id(&path)]);
+        for part in ["4 GiB", "32-bit"] {
+            assert!(detail.contains(part), "{detail}");
+        }
     }
 
     #[test]

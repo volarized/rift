@@ -88,12 +88,15 @@ impl CapturedSymbol {
     }
 }
 
-fn bounds(limits: SyntaxLimits) -> [usize; 3] {
-    [
-        limits.source_bytes_max(),
-        limits.syntax_elements_max(),
-        limits.syntax_depth_max(),
-    ]
+fn bounds(limits: SyntaxLimits) -> ([usize; 3], bool) {
+    (
+        [
+            limits.source_bytes_max(),
+            limits.syntax_elements_max(),
+            limits.syntax_depth_max(),
+        ],
+        limits.by_part(),
+    )
 }
 
 struct FactBytes(Vec<u8>);
@@ -147,10 +150,10 @@ impl SyntaxFacts {
         if bytes.len() > SYNTAX_FACTS_BYTES_MAX {
             return errors::syntax::facts_count_exceeded().fail();
         }
-        if source.len() > limits.source_bytes_max() {
+        if !limits.accepts_bytes(source.len()) {
             return errors::syntax::facts_source_too_large().fail();
         }
-        let (captured_bounds, facts): ([usize; 3], CapturedFacts) =
+        let (captured_bounds, facts): (([usize; 3], bool), CapturedFacts) =
             serde_json::from_slice(bytes)
                 .map_err(|_| errors::syntax::facts_structure_invalid().error())?;
         if captured_bounds != bounds(limits) {
@@ -159,7 +162,7 @@ impl SyntaxFacts {
         let names = SyntaxNames::new(&facts.language)
             .ok_or_else(|| errors::syntax::facts_kind_invalid().error())?;
         let restore = |symbols: Vec<CapturedSymbol>| {
-            if symbols.len() > limits.syntax_elements_max() {
+            if !limits.accepts_rows(symbols.len()) {
                 return errors::syntax::facts_count_exceeded().fail();
             }
             symbols
@@ -230,6 +233,9 @@ mod tests {
         assert!(SyntaxFacts::decode(text, identity.clone(), changed, &bytes).is_err());
         assert!(decode(&bytes[..bytes.len() - 1]).is_err());
         let mut value: serde_json::Value = serde_json::from_slice(&bytes).expect("record");
+        let unscoped = serde_json::json!([value[0][0], value[1]]);
+        assert!(decode(&serde_json::to_vec(&unscoped).expect("record")).is_err());
+        assert!(SyntaxFacts::decode(text, identity.clone(), limits.for_index(), &bytes).is_err());
         value[1]["symbols"][0]["kind"] = serde_json::json!("unknown");
         assert!(decode(&serde_json::to_vec(&value).expect("record")).is_err());
         value[1]["symbols"][0]["kind"] = serde_json::json!("function");
@@ -254,7 +260,7 @@ mod tests {
             )
             .expect("document");
         let bytes = document.facts().encode().expect("encoded");
-        let (captured_bounds, facts): ([usize; 3], serde_json::Value) =
+        let (captured_bounds, facts): (([usize; 3], bool), serde_json::Value) =
             serde_json::from_slice(&bytes).expect("bounds and facts");
         assert_eq!(captured_bounds, bounds(limits));
         assert_eq!(facts["symbols"][0]["name"], "beacon");

@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_core::LoopBudget;
-use rift_error::{RiftError, errors};
+use crate::provider::RowBudget;
+use rift_error::RiftError;
 use rift_protocol::read::SymbolKind;
 
 use crate::{ByteRange, StaticBindingKind, StaticFacts, SyntaxLimits, SyntaxSymbol};
@@ -26,10 +26,10 @@ pub(super) fn apply(
     {
         return Ok(());
     }
-    let mut work = LoopBudget::new(limits.syntax_elements_max());
+    let mut work = RowBudget::new(limits);
     let mut scopes = Scopes::new();
     for symbol in symbols.iter() {
-        charge(&mut work)?;
+        work.consume()?;
         if matches!(
             symbol.kind,
             FUNCTION_KIND_WORD | METHOD_KIND_WORD | super::CLASS_KIND_WORD
@@ -44,7 +44,7 @@ pub(super) fn apply(
     let mut declarations = BTreeMap::new();
     let mut bindings = BTreeMap::new();
     for binding in facts.bindings() {
-        charge(&mut work)?;
+        work.consume()?;
         let Some(name) = text(source, binding.name) else {
             continue;
         };
@@ -58,7 +58,7 @@ pub(super) fn apply(
     }
     let mut updates = Vec::new();
     for (index, symbol) in symbols.iter().enumerate() {
-        charge(&mut work)?;
+        work.consume()?;
         if symbol.kind != VARIABLE_KIND_WORD {
             continue;
         }
@@ -82,7 +82,7 @@ pub(super) fn apply(
         return Ok(());
     }
     for (index, container) in updates {
-        charge(&mut work)?;
+        work.consume()?;
         let symbol = &mut symbols[index];
         symbol.qualified_name = container.as_ref().map_or_else(
             || symbol.name.clone(),
@@ -93,7 +93,7 @@ pub(super) fn apply(
     }
     let mut ordinals = BTreeMap::new();
     for symbol in symbols {
-        charge(&mut work)?;
+        work.consume()?;
         let ordinal = ordinals.entry(symbol.qualified_name.as_str()).or_insert(0);
         symbol.declaration_ordinal = *ordinal;
         *ordinal += 1;
@@ -107,11 +107,11 @@ fn nonlocal_container(
     scopes: &Scopes<'_>,
     names: &BTreeSet<(ByteRange, &str)>,
     declarations: &BTreeMap<(ByteRange, &str), StaticBindingKind>,
-    work: &mut LoopBudget,
+    work: &mut RowBudget,
 ) -> Result<Option<String>, RiftError> {
     let mut parent = symbol.container.as_deref();
     while let Some(name) = parent {
-        charge(work)?;
+        work.consume()?;
         let Some(candidates) = scopes.get(name) else {
             break;
         };
@@ -147,9 +147,4 @@ fn scope_declaration(kind: StaticBindingKind) -> bool {
 
 fn text(source: &str, range: ByteRange) -> Option<&str> {
     source.get(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
-}
-
-fn charge(work: &mut LoopBudget) -> Result<(), RiftError> {
-    work.consume()
-        .map_err(|_| errors::syntax::facts_count_exceeded().error())
 }

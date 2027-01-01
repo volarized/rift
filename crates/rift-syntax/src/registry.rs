@@ -122,14 +122,6 @@ pub fn source_file_extensions() -> &'static [&'static str] {
     &registry().extensions
 }
 
-/// The per-source byte bound every provider parses under by default. The
-/// workspace's default per-file bound derives from it, so the scan admits
-/// every file a provider accepts.
-#[must_use]
-pub const fn file_bytes_max_default() -> usize {
-    crate::provider::SOURCE_BYTES_MAX_DEFAULT
-}
-
 #[cfg(test)]
 mod tests {
     use rift_core::ProjectPath;

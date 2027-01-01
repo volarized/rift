@@ -218,7 +218,7 @@ impl WorkspaceIndex {
             unread.into_iter(),
             (language.as_ref(), limits, &held.content_cache),
             &mut |file, bytes_max| repository.blob_bytes(file, bytes_max).map(Some),
-            cancelled,
+            (cancelled, cancelled),
         )?;
         contents.sort_warnings();
         let earlier = earlier.iter().map(|tree| tree.index).collect::<Vec<_>>();

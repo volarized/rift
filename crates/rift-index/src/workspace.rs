@@ -95,10 +95,13 @@ use crate::content_cache::WorkspaceContentCache;
 use crate::documentation::{
     AcceptedDeclarations, AttachmentSelection, DeclarationFiles, HeldNotebook, NotebookFiles,
 };
-use crate::held_trees::{HELD_AHEAD_FILE_BYTES_MAX, HELD_FILE_BYTES_MIN};
+use crate::held_trees::HELD_FILE_BYTES_MIN;
+#[cfg(test)]
+use crate::held_trees::HELD_ON_BUILD_BYTES_MIN;
 use crate::language::{ClassifiedPath, WorkspaceLanguagePolicy};
 use crate::lexical::LexicalSource;
 use crate::semantic::{BuiltSemantics, WorkspaceSemantics};
+use crate::syntax_memory::SyntaxMemory;
 use rift_analysis::{DocumentationSelection, ForceIncludeReach, PathMatcher, PathVerdict};
 
 #[derive(Debug)]
@@ -113,11 +116,10 @@ pub(crate) struct ReadIndex;
 #[allow(clippy::struct_field_names)]
 pub struct WorkspaceIndexLimits {
     files_max: usize,
-    file_bytes_max: usize,
+    file_bytes_max: Option<usize>,
     workspace_bytes_max: usize,
     directory_depth_max: usize,
     syntax: SyntaxLimits,
-    large_files: LargeFileStrategy,
 }
 
 impl WorkspaceIndexLimits {
@@ -134,11 +136,10 @@ impl WorkspaceIndexLimits {
     ) -> Result<Self, RiftError> {
         Self {
             files_max,
-            file_bytes_max,
+            file_bytes_max: Some(file_bytes_max),
             workspace_bytes_max,
             directory_depth_max,
-            syntax: SyntaxLimits::default(),
-            large_files: LargeFileStrategy::default(),
+            syntax: SyntaxLimits::default().for_index(),
         }
         .validated()
     }
@@ -158,13 +159,13 @@ impl WorkspaceIndexLimits {
     const fn bounds(self) -> [usize; 4] {
         [
             self.files_max,
-            self.file_bytes_max,
+            self.file_bytes_max(),
             self.workspace_bytes_max,
             self.directory_depth_max,
         ]
     }
 
-    /// The same per-file, depth, and result bounds under the `[source]` table's own
+    /// Preserves an explicit file bound and directory depth under the `[source]` table's
     /// `files` and `workspace_size`.
     ///
     /// # Errors
@@ -202,10 +203,13 @@ impl WorkspaceIndexLimits {
         self.files_max
     }
 
-    /// Returns maximum bytes accepted for one source file.
+    /// One file may fill the workspace unless the caller gave an explicit file bound.
     #[must_use]
     pub const fn file_bytes_max(self) -> usize {
-        self.file_bytes_max
+        match self.file_bytes_max {
+            Some(bytes) => bytes,
+            None => self.workspace_bytes_max,
+        }
     }
 
     /// Returns maximum directory depth an index reaches below the root.
@@ -218,12 +222,13 @@ impl WorkspaceIndexLimits {
         self.workspace_bytes_max
     }
 
-    /// Parses every source under `syntax`; the per-file byte bound follows its source bound
-    /// under the large-file strategy these bounds carry, as [`Self::with_large_files`]
-    /// states.
+    /// Applies the syntax bounds to each part of an indexed source.
     #[must_use]
     pub const fn with_syntax(self, syntax: SyntaxLimits) -> Self {
-        Self { syntax, ..self }.with_large_files(self.large_files)
+        Self {
+            syntax: syntax.for_index(),
+            ..self
+        }
     }
 
     /// Parses every source under a `[providers.syntax]` table's bounds, as
@@ -246,27 +251,6 @@ impl WorkspaceIndexLimits {
     pub const fn syntax(self) -> SyntaxLimits {
         self.syntax
     }
-
-    /// The per-file byte bound `[search.text] large_files` sets: under `split`, the default,
-    /// a file is held as text up to the workspace byte bound whatever its size, and one past
-    /// the syntax source bound is held unparsed; under `skip` a file past the syntax source
-    /// bound is left out, as the provider cannot parse it. [`Self::with_syntax`] keeps the
-    /// strategy and derives the bound again from the new source bound.
-    #[must_use]
-    pub const fn with_large_files(self, strategy: LargeFileStrategy) -> Self {
-        let parsed = self.syntax.source_bytes_max();
-        let file_bytes_max = match strategy {
-            LargeFileStrategy::Split if self.workspace_bytes_max > parsed => {
-                self.workspace_bytes_max
-            }
-            LargeFileStrategy::Split | LargeFileStrategy::Skip => parsed,
-        };
-        Self {
-            file_bytes_max,
-            large_files: strategy,
-            ..self
-        }
-    }
 }
 
 impl WorkspaceIndexLimits {
@@ -283,21 +267,18 @@ impl WorkspaceIndexLimits {
 }
 
 impl Default for WorkspaceIndexLimits {
-    /// The served defaults: `[source]` and `[providers.syntax]` at their defaults, and the
-    /// per-file byte bound the default `[search.text] large_files`, `split`, sets.
+    /// One source can take up to the configured workspace budget.
     fn default() -> Self {
         Self {
             files_max: WORKSPACE_FILES_MAX_DEFAULT,
-            file_bytes_max: registry::file_bytes_max_default(),
+            file_bytes_max: None,
             workspace_bytes_max: WORKSPACE_BYTES_MAX_DEFAULT,
             directory_depth_max: usize::try_from(
                 rift_protocol::source::SOURCE_DIRECTORY_DEPTH_DEFAULT,
             )
             .unwrap_or(usize::MAX),
-            syntax: SyntaxLimits::default(),
-            large_files: LargeFileStrategy::default(),
+            syntax: SyntaxLimits::default().for_index(),
         }
-        .with_large_files(LargeFileStrategy::default())
     }
 }
 
@@ -1370,6 +1351,8 @@ pub enum WorkspaceIndexWarning {
         /// Which bound the provider's refusal names.
         error: Arc<RiftError>,
     },
+    /// Tree-sitter cannot represent this source's byte offsets.
+    ParserOffsets(ProjectPath),
     /// The Contribution contract refused one of the file's declarations.
     Contribution {
         /// The file left out.
@@ -1439,7 +1422,8 @@ impl PartialEq for WorkspaceIndexWarning {
                     error: right_error,
                 },
             ) => left_path == right_path && same_error(left_error, right_error),
-            (Self::Rewritten(left), Self::Rewritten(right))
+            (Self::ParserOffsets(left), Self::ParserOffsets(right))
+            | (Self::Rewritten(left), Self::Rewritten(right))
             | (Self::BinarySource(left), Self::BinarySource(right))
             | (Self::UnreadableSource(left), Self::UnreadableSource(right))
             | (Self::UnreadableFolder(left), Self::UnreadableFolder(right)) => left == right,
@@ -1526,7 +1510,8 @@ fn source_rift_error(error: &RiftError) -> Option<&RiftError> {
 fn is_syntax_bound(slug: ErrorSlug) -> bool {
     matches!(
         slug,
-        errors::syntax::source_too_large::SLUG
+        errors::core::server_memory_limit::SLUG
+            | errors::syntax::source_too_large::SLUG
             | errors::syntax::too_many_syntax_elements::SLUG
             | errors::syntax::too_deep::SLUG
             | errors::syntax::too_many_captures::SLUG
@@ -2037,8 +2022,14 @@ impl IndexContents {
         content_cache: &WorkspaceContentCache,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(BuiltContents, Arc<rift_analysis::FrameworkContext>), RiftError> {
-        let context =
-            self.apply_frameworks(root, language, limits.syntax(), previous, cancelled)?;
+        let context = self.apply_frameworks(
+            root,
+            language,
+            limits.syntax(),
+            previous,
+            &content_cache.syntax_memory,
+            cancelled,
+        )?;
         self.capture_build_paths(root, limits, (content_cache, cancelled))?;
         built_contents_with_owner(
             (root, owner),
@@ -2111,6 +2102,7 @@ impl IndexContents {
         language: &WorkspaceLanguagePolicy,
         limits: SyntaxLimits,
         previous: Option<&WorkspaceIndex>,
+        memory: &SyntaxMemory,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Arc<rift_analysis::FrameworkContext>, RiftError> {
         self.warnings.retain(|warning| {
@@ -2167,25 +2159,16 @@ impl IndexContents {
                         && facts.language() == provider.language()
                 });
             let raw = retained.map_or_else(|| Arc::clone(file.syntax_facts()), Arc::clone);
-            let indexed = |path, syntax| {
-                Arc::new(
-                    IndexedFile::new_with_shared_syntax(
-                        path,
-                        Arc::clone(file.source_content()),
-                        file.file_key().clone(),
-                        file.executable(),
-                        syntax,
-                    )
-                    .with_capture_identity(file.capture_identity()),
-                )
-            };
+            let indexed = |path, syntax| with_framework_syntax(&file, path, syntax);
             if context.for_path(&path).is_none() {
                 self.raw_syntax.remove(&path);
                 self.files.insert(path.clone(), indexed(path, raw));
                 continue;
             }
 
-            match framework_syntax(&context, &file, &absolute, provider, limits) {
+            match framework_syntax(
+                &context, &file, &absolute, provider, limits, memory, cancelled,
+            ) {
                 Ok((document, warnings)) => {
                     let warnings = framework_warnings(&path, &warnings);
                     self.warnings.extend(warnings.iter().cloned());
@@ -2250,15 +2233,41 @@ impl IndexContents {
     }
 }
 
+fn with_framework_syntax(
+    file: &IndexedFile,
+    path: ProjectPath,
+    syntax: Arc<rift_syntax::SyntaxFacts>,
+) -> Arc<IndexedFile> {
+    Arc::new(
+        IndexedFile::new_with_shared_syntax(
+            path,
+            Arc::clone(file.source_content()),
+            file.file_key().clone(),
+            file.executable(),
+            syntax,
+        )
+        .with_capture_identity(file.capture_identity()),
+    )
+}
+
 fn framework_syntax(
     context: &rift_analysis::FrameworkContext,
     file: &IndexedFile,
     absolute: &Path,
     provider: &dyn SyntaxProvider,
     limits: SyntaxLimits,
+    memory: &SyntaxMemory,
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(SyntaxDocument, Vec<rift_protocol::read::ReadWarning>), RiftError> {
     let source = file.syntax_source();
-    let document = analyze_source(source, absolute, provider, limits)?;
+    let document = analyze_source(
+        source,
+        absolute,
+        provider,
+        limits,
+        &memory.for_publication(),
+        cancelled,
+    )?;
     context
         .apply_for_publication(source, limits, document)
         .map(|(document, warnings, _)| (document, warnings))
@@ -3003,6 +3012,10 @@ impl WorkspaceIndexPreparation {
                     self.advance_lockfiles(&paths, target, cancelled)?;
                 }
             }
+            if target == total && self.base.is_none() {
+                self.content_cache
+                    .make_room_for_graph(self.progress.symbols().unwrap_or_default());
+            }
             let index = self.snapshot(previous, target == total)?;
             self.progress.assembled(&index);
             Ok(index)
@@ -3362,6 +3375,7 @@ impl IndexContents {
             (syntax, WORKSPACE_FILES_MAX_DEFAULT),
             None,
             &WorkspaceContentCache::default(),
+            &|| false,
         );
         self.hold_parsed_source(parsed.text_file, parsed.parsed?);
         Ok(())
@@ -3374,10 +3388,12 @@ impl IndexContents {
         sources: Vec<UnparsedSource>,
         limits: WorkspaceIndexLimits,
         cache: &WorkspaceContentCache,
+        cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), RiftError> {
         let context = (limits.syntax(), limits.files_max());
         let parse = |(at, (text_file, path, provider)): (usize, UnparsedSource)| {
-            let parsed = ParsedSource::parse(text_file, &path, provider, context, None, cache);
+            let parsed =
+                ParsedSource::parse(text_file, &path, provider, context, None, cache, cancelled);
             (at, parsed)
         };
         let parsers = source_parsers().min(sources.len());
@@ -3489,6 +3505,7 @@ impl IndexContents {
                 (limits, read),
                 previous,
                 content_cache,
+                cancelled,
             )
         };
         let ahead = read.ahead(bytes_left(*workspace_bytes, limits));
@@ -3756,7 +3773,7 @@ impl WorkspaceIndexWarning {
     pub const fn is_left_out_by_bound(&self) -> bool {
         matches!(
             self,
-            Self::FileTooLarge { .. } | Self::SyntaxTooLarge { .. }
+            Self::FileTooLarge { .. } | Self::SyntaxTooLarge { .. } | Self::ParserOffsets(_)
         )
     }
 
@@ -3771,7 +3788,7 @@ impl WorkspaceIndexWarning {
     /// its bounds, so the file is held as text no declaration was extracted from.
     #[must_use]
     pub const fn holds_text(&self) -> bool {
-        matches!(self, Self::SyntaxTooLarge { .. })
+        matches!(self, Self::SyntaxTooLarge { .. } | Self::ParserOffsets(_))
     }
 
     /// The `[providers.syntax]` key whose limit the file is past, or `None` when the bound
@@ -3805,6 +3822,7 @@ impl WorkspaceIndexWarning {
             | Self::UnreadableSource(path)
             | Self::UnreadableFolder(path)
             | Self::FileTooLarge { path, .. }
+            | Self::ParserOffsets(path)
             | Self::SyntaxTooLarge { path, .. }
             | Self::Contribution { path, .. } => path,
         }
@@ -3824,6 +3842,9 @@ impl WorkspaceIndexWarning {
             Self::BinarySource(_) => "contains a NUL byte".to_owned(),
             Self::UnreadableSource(_) | Self::UnreadableFolder(_) => {
                 "cannot be read: permission denied".to_owned()
+            }
+            Self::ParserOffsets(_) => {
+                "reaches the parser's 4 GiB limit for 32-bit byte offsets".to_owned()
             }
             Self::FileTooLarge { error, .. }
             | Self::SyntaxTooLarge { error, .. }
@@ -5070,6 +5091,7 @@ impl WorkspaceIndex {
                         &self.language,
                         self.limits.syntax(),
                         Some(self),
+                        &self.content_cache.syntax_memory,
                         cancelled,
                     ),
                 }
@@ -5171,11 +5193,11 @@ impl WorkspaceIndex {
                 .par_iter()
                 .map(|path| {
                     check_cancelled(cancelled)?;
-                    self.read_changed_path(path, &ahead)
+                    self.read_changed_path(path, &ahead, cancelled)
                 })
                 .collect::<Vec<_>>();
             for (path, file) in batch.iter().zip(files) {
-                match read_in_turn(file, || self.read_changed_path(path, read))? {
+                match read_in_turn(file, || self.read_changed_path(path, read, cancelled))? {
                     None => {}
                     Some(IndexRead::Skipped(warning)) => contents.leave_out(warning),
                     Some(IndexRead::Included(file)) => {
@@ -5200,19 +5222,18 @@ impl WorkspaceIndex {
         Ok(())
     }
 
-    /// The large Rust sources whose first edit gains from a tree made ahead, the largest first.
-    ///
-    /// Rust files parse slowest per byte, and large sources of the other languages are mostly
-    /// tests and generated text.
+    /// Large sources eligible for a tree ahead of the first edit, largest first.
     #[must_use]
     pub fn large_sources(&self) -> Vec<ProjectPath> {
-        let bounds = HELD_FILE_BYTES_MIN..=HELD_AHEAD_FILE_BYTES_MAX;
         let mut large = self
             .files
             .iter()
-            .filter(|(_, file)| bounds.contains(&file.source().len()))
+            .filter(|(_, file)| file.source().len() >= HELD_FILE_BYTES_MIN)
             .filter(|(_, file)| {
-                ShippedLanguage::of(file.syntax().language()) == Some(ShippedLanguage::Rust)
+                ShippedLanguage::of(file.syntax().language()).is_some_and(|language| {
+                    matches!(language, ShippedLanguage::Rust | ShippedLanguage::Python)
+                        || language.is_ecmascript()
+                })
             })
             .map(|(path, file)| (std::cmp::Reverse(file.source().len()), path))
             .collect::<Vec<_>>();
@@ -5249,6 +5270,7 @@ impl WorkspaceIndex {
         &self,
         path: &ProjectPath,
         read: &BuildRead,
+        cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Option<IndexRead<ChangedFile>>, RiftError> {
         let absolute = self.root.join(path.as_str());
         let closed = match fs::symlink_metadata(&absolute) {
@@ -5286,6 +5308,7 @@ impl WorkspaceIndex {
                         (self.limits.syntax(), self.limits.files_max()),
                         Some(self),
                         &self.content_cache,
+                        cancelled,
                     ))
                 })
             }
@@ -5429,19 +5452,15 @@ impl WorkspaceIndex {
         // them depends on the root. A previous index of the same preparation's root is
         // checked by `WorkspaceIndexPreparation::accepts_previous`, root included.
         let previous = previous.filter(|index| index.owner == owner);
-        let frameworks =
-            contents.apply_frameworks(&root, &language, limits.syntax(), previous, cancelled)?;
-        let BuiltContents {
-            files,
-            text_files,
-            framework_sources,
-            build_path_requests,
-            build_paths,
-            raw_syntax,
-            left_out,
-            warnings,
-            semantics,
-        } = built_contents_with_owner(
+        let frameworks = contents.apply_frameworks(
+            &root,
+            &language,
+            limits.syntax(),
+            previous,
+            &content_cache.syntax_memory,
+            cancelled,
+        )?;
+        let built = built_contents_with_owner(
             (&root, &owner),
             contents.sorted(),
             limits,
@@ -5450,8 +5469,8 @@ impl WorkspaceIndex {
         )?;
         check_cancelled(cancelled)?;
         let (declarations, canonical_examples) = accepted_declarations(
-            &files,
-            &semantics,
+            &built.files,
+            &built.semantics,
             &owner,
             AttachmentSelection::DuringAdmission,
             previous.map(|index| &index.documentation_declarations),
@@ -5461,8 +5480,8 @@ impl WorkspaceIndex {
         let chunk_bytes_max = checked_chunk_bytes_max(text_inclusion.chunk_bytes_max());
         let (documentation, notebooks) = match held {
             SnapshotDocumentation::Collected => crate::documentation::build(
-                &files,
-                &text_files,
+                &built.files,
+                &built.text_files,
                 declarations.inputs(),
                 &selection,
                 chunk_bytes_max,
@@ -5486,19 +5505,19 @@ impl WorkspaceIndex {
         let lexical_projection_changes = previous
             .filter(|prior| prior.root == root)
             .map_or_else(Vec::new, |prior| {
-                prior.projection_changes(&files, &raw_syntax, &frameworks)
+                prior.projection_changes(&built.files, &built.raw_syntax, &frameworks)
             });
         Ok(Self {
             layer: IndexLayer::Whole,
             root,
             owner,
-            files: files.into(),
-            text_files: text_files.into(),
-            framework_sources: framework_sources.into(),
-            build_path_requests,
-            build_paths,
-            raw_syntax: raw_syntax.into(),
-            left_out: left_out.into(),
+            files: built.files.into(),
+            text_files: built.text_files.into(),
+            framework_sources: built.framework_sources.into(),
+            build_path_requests: built.build_path_requests,
+            build_paths: built.build_paths,
+            raw_syntax: built.raw_syntax.into(),
+            left_out: built.left_out.into(),
             composition,
             limits,
             language,
@@ -5511,7 +5530,7 @@ impl WorkspaceIndex {
             text_revision: revision,
             lineage,
             read_proof: proof,
-            semantics: Arc::new(semantics),
+            semantics: Arc::new(built.semantics),
             documentation: Arc::new(documentation),
             documentation_declarations,
             documentation_layer: OnceLock::new(),
@@ -5522,7 +5541,7 @@ impl WorkspaceIndex {
             canonical_examples,
             split_line_files: OnceLock::new(),
             notebooks: notebooks.into(),
-            warnings,
+            warnings: built.warnings,
             leftover: release::Leftover::default(),
         })
     }
@@ -6586,9 +6605,42 @@ impl WorkspaceIndex {
         path: &ProjectPath,
         unit_bytes_max: usize,
     ) -> Result<Vec<crate::lexical::LexicalDocumentRecord>, RiftError> {
-        let mut documents = self.index_documents_for([path]);
-        leave_out_wide_units(&mut documents, unit_bytes_max);
-        crate::lexical::lexical_records(&documents)
+        // The store needs the records together for one atomic replacement.
+        // Project a block at a time so their source documents need not coexist.
+        let mut other = Vec::new();
+        let mut left_out = LeftOut::default();
+        self.push_file_documents(
+            None,
+            self.text_files.get(path).map(AsRef::as_ref),
+            &mut other,
+            &mut left_out,
+        );
+        other.extend(crate::documentation::cell_documents_for(
+            &self.notebooks.flattened(),
+            self.text_chunk_bytes_max_usize(),
+            &BTreeSet::from([path.clone()]),
+            &mut left_out,
+        ));
+        let file = self.file(path);
+        let mut records =
+            Vec::with_capacity(other.len() + file.map_or(0, |f| f.syntax().symbols().len()));
+        let mut documents = Vec::new();
+        if let Some(file) = file {
+            let segment = file.syntax().language().identity_segment();
+            for symbols in file.syntax().symbols().chunks(SYMBOLS_PER_TASK) {
+                documents.extend(
+                    symbols.iter().filter_map(|symbol| {
+                        symbol_document(file, &segment, symbol, &mut left_out)
+                    }),
+                );
+                leave_out_wide_units(&mut documents, unit_bytes_max);
+                records.extend(crate::lexical::lexical_records(&documents)?);
+                documents.clear();
+            }
+        }
+        leave_out_wide_units(&mut other, unit_bytes_max);
+        records.extend(crate::lexical::lexical_records(&other)?);
+        Ok(records)
     }
 
     fn repository_lexical_rows<'a>(
@@ -6639,6 +6691,7 @@ impl WorkspaceIndex {
         &self,
         files: &[CommittedFile<'_>],
         unit_bytes_max: usize,
+        cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<BTreeMap<ProjectPath, Vec<u8>>, RiftError> {
         const PATHS_PER_BATCH: usize = 16;
         let batches = files
@@ -6648,7 +6701,7 @@ impl WorkspaceIndex {
                 let mut declarations = HashMap::new();
                 let mut left_out = LeftOut::default();
                 for file in files {
-                    let (text, facts) = self.committed_static_facts(file);
+                    let (text, facts) = self.committed_static_facts(file, cancelled)?;
                     if let Some(facts) = &facts {
                         repository_declarations(facts, file.source, &mut declarations);
                     }
@@ -6672,11 +6725,13 @@ impl WorkspaceIndex {
     /// The static facts of one committed file, parsed the way a checkout read parses it.
     /// Returns the text a search reads, when the file holds text, and the parsed file,
     /// when a provider claims it and its syntax bounds admit it. A file whose
-    /// classification or parse fails is left out with a warning; the commit goes on.
-    pub(crate) fn committed_static_facts(
+    /// classification or parse fails is left out with a warning. Contention
+    /// leaves the batch unfilled so a later attempt can index all its rows.
+    fn committed_static_facts(
         &self,
         file: &CommittedFile<'_>,
-    ) -> (Option<TextSourceFile>, Option<IndexedFile>) {
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(Option<TextSourceFile>, Option<IndexedFile>), RiftError> {
         let absolute = self.root.join(file.path.as_str());
         let text = TextSourceFile::keyed(
             file.path.clone(),
@@ -6691,16 +6746,35 @@ impl WorkspaceIndex {
             .language
             .classifies(&absolute)
             .and_then(|class| match class {
-                Some(ClassifiedPath::Source(provider)) => {
-                    syntax_read(&text, &absolute, provider, self.limits.syntax()).map(Some)
-                }
+                Some(ClassifiedPath::Source(provider)) => syntax_read(
+                    &text,
+                    &absolute,
+                    provider,
+                    self.limits.syntax(),
+                    &self.content_cache,
+                    &|| cancelled() || self.content_cache.under_pressure(),
+                    false,
+                )
+                .map(Some),
                 Some(ClassifiedPath::Text) | None => Ok(None),
             });
-        match read {
+        Ok(match read {
             Ok(None) => (Some(text), None),
             Ok(Some(IndexRead::Included(parsed))) => (Some(text), Some(parsed)),
-            Ok(Some(IndexRead::Skipped(warning))) if warning.holds_text() => (Some(text), None),
+            Ok(Some(IndexRead::Skipped(warning))) if warning.holds_text() => {
+                record_omitted(&warning);
+                (Some(text), None)
+            }
             Ok(Some(IndexRead::Skipped(_))) => (None, None),
+            Err(error)
+                if matches!(
+                    error.slug(),
+                    errors::core::server_memory_limit::SLUG
+                        | errors::index::workspace_cancelled::SLUG
+                ) =>
+            {
+                return Err(error);
+            }
             Err(error) => {
                 rift_tracing::warn!(
                     component = "index",
@@ -6711,7 +6785,7 @@ impl WorkspaceIndex {
                 );
                 (None, None)
             }
-        }
+        })
     }
 }
 
@@ -6735,8 +6809,15 @@ fn bounded_lexical_projections(
     crate::lexical::repository_lexical_projections(&documents, declarations)
 }
 
+#[cfg(test)]
+thread_local! {
+    static PROJECTION_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Leaves out each document wider than `unit_bytes_max`, each with a warning.
 fn leave_out_wide_units(documents: &mut Vec<IndexDocument>, unit_bytes_max: usize) {
+    #[cfg(test)]
+    PROJECTION_PEAK.set(PROJECTION_PEAK.get().max(documents.len()));
     documents.retain(|document| {
         let observed = document.content().len();
         if observed <= unit_bytes_max {
@@ -8034,10 +8115,7 @@ impl WorkspaceIndex {
             .filter(|file| self.text_inclusion.skips(file.content().len()))
     }
 
-    /// Every file `[search.text] large_files = "skip"` keeps out of text search: the held
-    /// files past `max_chunk`, then the files past the per-file byte bound the build left
-    /// out, which under `skip` is `[providers.syntax] max_file`. Under `split` there are
-    /// none.
+    /// Under `skip` report paths past `max_chunk` and those past an explicit file bound.
     pub fn skipped_paths(&self) -> impl Iterator<Item = &ProjectPath> {
         let skip = self.text_inclusion.large_files() == LargeFileStrategy::Skip;
         let past_file_bound = self
@@ -8103,7 +8181,14 @@ impl WorkspaceIndex {
             text: file.source(),
             identity: Some(file.file_key()),
         };
-        let syntax = analyze_source(source, &absolute, provider, self.limits.syntax())?;
+        let syntax = analyze_source(
+            source,
+            &absolute,
+            provider,
+            self.limits.syntax(),
+            &self.content_cache.syntax_memory,
+            &|| false,
+        )?;
         let (syntax, _, _) = self
             .frameworks
             .apply(source, self.limits.syntax(), syntax)
@@ -8228,6 +8313,7 @@ impl WorkspaceIndex {
                 provider,
                 self.limits,
                 &mut extra_bytes,
+                &self.content_cache.syntax_memory,
             )?);
         }
         Ok(files)
@@ -8320,11 +8406,18 @@ impl WorkspaceIndex {
             if let Some(ClassifiedPath::Source(provider)) =
                 self.language.classifies(&context_path)?
             {
-                let parsed =
-                    match syntax_read(&file, &context_path, provider, self.limits.syntax())? {
-                        IndexRead::Included(indexed) => IndexRead::Included(Arc::new(indexed)),
-                        IndexRead::Skipped(warning) => IndexRead::Skipped(warning),
-                    };
+                let parsed = match syntax_read(
+                    &file,
+                    &context_path,
+                    provider,
+                    self.limits.syntax(),
+                    &self.content_cache,
+                    &|| false,
+                    false,
+                )? {
+                    IndexRead::Included(indexed) => IndexRead::Included(Arc::new(indexed)),
+                    IndexRead::Skipped(warning) => IndexRead::Skipped(warning),
+                };
                 contents.hold_parsed_source((*file).clone(), parsed);
             } else {
                 contents.text_files.insert(path, file);
@@ -11461,6 +11554,7 @@ fn read_file(
     provider: &dyn SyntaxProvider,
     limits: WorkspaceIndexLimits,
     workspace_bytes: &mut usize,
+    memory: &SyntaxMemory,
 ) -> Result<IndexedFile, RiftError> {
     let handle = fs::File::open(path).map_err(|error| {
         errors::index::workspace_filesystem()
@@ -11481,7 +11575,7 @@ fn read_file(
         bytes,
         path,
         provider,
-        limits,
+        (limits, memory),
         workspace_bytes,
         (
             FileIdentity::Stat(FileStat::of(&metadata)),
@@ -11497,26 +11591,32 @@ fn syntax_read(
     context_path: &Path,
     provider: &dyn SyntaxProvider,
     limits: SyntaxLimits,
+    cache: &WorkspaceContentCache,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    edited: bool,
 ) -> Result<IndexRead<IndexedFile>, RiftError> {
-    syntax_outcome(
-        file,
-        indexed_file_from_catalog(file, context_path, provider, limits),
-    )
+    if let Some(warning) = parser_offset_warning(file.path(), file.content().len()) {
+        return Ok(IndexRead::held_unparsed(warning));
+    }
+    let document = cache.analyze_edited(file.syntax_source(), provider, limits, cancelled, edited);
+    let syntax = match document {
+        Err(error)
+            if matches!(
+                error.slug(),
+                errors::core::server_memory_limit::SLUG
+                    | errors::index::workspace_cancelled::SLUG
+                    | errors::index::workspace_syntax::SLUG
+            ) =>
+        {
+            Err(error)
+        }
+        result => analyzed(result, context_path),
+    };
+    syntax_outcome(file, syntax.map(|syntax| indexed_file(file, syntax)))
 }
 
-/// Reads an edited file as [`syntax_read`] does, through the tree `cache` holds for it.
-fn edited_syntax_read(
-    file: &TextSourceFile,
-    context_path: &Path,
-    provider: &dyn SyntaxProvider,
-    limits: SyntaxLimits,
-    cache: &WorkspaceContentCache,
-) -> Result<IndexRead<IndexedFile>, RiftError> {
-    let syntax = analyzed(
-        cache.analyze_edited(file.syntax_source(), provider, limits),
-        context_path,
-    );
-    syntax_outcome(file, syntax.map(|syntax| indexed_file(file, syntax)))
+fn parser_offset_warning(path: &ProjectPath, bytes: usize) -> Option<WorkspaceIndexWarning> {
+    (bytes > u32::MAX as usize).then(|| WorkspaceIndexWarning::ParserOffsets(path.clone()))
 }
 
 /// A provider's answer, or the warning for a file it refused under one of its bounds.
@@ -11535,14 +11635,22 @@ fn syntax_outcome(
     }
 }
 
-pub(crate) fn indexed_file_from_catalog(
+#[cfg(test)]
+fn indexed_file_from_catalog(
     file: &TextSourceFile,
     context_path: &Path,
     provider: &dyn SyntaxProvider,
     limits: SyntaxLimits,
 ) -> Result<IndexedFile, RiftError> {
-    analyze_source(file.syntax_source(), context_path, provider, limits)
-        .map(|syntax| indexed_file(file, syntax))
+    analyze_source(
+        file.syntax_source(),
+        context_path,
+        provider,
+        limits,
+        &SyntaxMemory::default(),
+        &|| false,
+    )
+    .map(|syntax| indexed_file(file, syntax))
 }
 
 fn indexed_file(file: &TextSourceFile, syntax: SyntaxDocument) -> IndexedFile {
@@ -11561,8 +11669,19 @@ fn analyze_source(
     context_path: &Path,
     provider: &dyn SyntaxProvider,
     limits: SyntaxLimits,
+    memory: &SyntaxMemory,
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<rift_syntax::SyntaxDocument, RiftError> {
-    analyzed(provider.analyze(source, limits), context_path)
+    let parse = || analyzed(provider.analyze(source, limits), context_path);
+    if source.text.len() < HELD_FILE_BYTES_MIN {
+        return parse();
+    }
+    memory.analyze(
+        source,
+        cancelled,
+        &mut rift_syntax::HeldTree::default(),
+        |_| parse(),
+    )
 }
 
 /// A provider's facts as the index keeps them, or its refusal naming `context_path`.
@@ -11584,21 +11703,21 @@ fn analyzed(
 ///
 /// The file is keyed by `identity`, the stat its handle reported before the read, so a
 /// later change to the file changes its key.
-pub(crate) fn included_file(
+fn included_file(
     project_path: ProjectPath,
     bytes: Vec<u8>,
     context_path: &Path,
     provider: &dyn SyntaxProvider,
-    limits: WorkspaceIndexLimits,
+    (limits, memory): (WorkspaceIndexLimits, &SyntaxMemory),
     workspace_bytes: &mut usize,
     (identity, executable): (FileIdentity, bool),
 ) -> Result<IndexedFile, RiftError> {
-    if bytes.len() > limits.file_bytes_max {
+    if bytes.len() > limits.file_bytes_max() {
         return errors::index::workspace_file_too_large()
             .path(context_path)
             .field("source.file_bytes")
             .observed(bytes.len() as u64)
-            .maximum(limits.file_bytes_max as u64)
+            .maximum(limits.file_bytes_max() as u64)
             .fail();
     }
     *workspace_bytes = workspace_bytes.checked_add(bytes.len()).ok_or_else(|| {
@@ -11628,6 +11747,8 @@ pub(crate) fn included_file(
         context_path,
         provider,
         limits.syntax(),
+        memory,
+        &|| false,
     )?;
     Ok(IndexedFile::new(
         project_path,
@@ -11759,6 +11880,7 @@ impl ParsedSource {
         (limits, read): (WorkspaceIndexLimits, &BuildRead),
         previous: Option<&WorkspaceIndex>,
         content_cache: &WorkspaceContentCache,
+        cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<IndexRead<Self>, RiftError> {
         Ok(
             catalog_file_beside(root, path, (limits, read), previous, content_cache)?.map(|file| {
@@ -11769,6 +11891,7 @@ impl ParsedSource {
                     (limits.syntax(), limits.files_max()),
                     previous,
                     content_cache,
+                    cancelled,
                 )
             }),
         )
@@ -11781,6 +11904,7 @@ impl ParsedSource {
         (limits, entries_max): (SyntaxLimits, usize),
         previous: Option<&WorkspaceIndex>,
         cache: &WorkspaceContentCache,
+        cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Self {
         let file_key = text_file.file_key().clone();
         let identity = text_file.cache_identity();
@@ -11820,12 +11944,15 @@ impl ParsedSource {
             )))
         } else {
             parsed_new = true;
-            // Only a build beside another index follows an edit.
-            if previous.is_some() {
-                edited_syntax_read(&text_file, path, provider, limits, cache)
-            } else {
-                syntax_read(&text_file, path, provider, limits)
-            }
+            syntax_read(
+                &text_file,
+                path,
+                provider,
+                limits,
+                cache,
+                cancelled,
+                previous.is_some(),
+            )
             .map(|read| read.map(Arc::new))
         };
         let parsed = parsed.map(|read| {
@@ -12510,7 +12637,8 @@ mod tests {
             | WorkspaceIndexWarning::FileTooLarge { path, error }
             | WorkspaceIndexWarning::SyntaxTooLarge { path, error }
             | WorkspaceIndexWarning::Contribution { path, error } => (path, error),
-            WorkspaceIndexWarning::Rewritten(_)
+            WorkspaceIndexWarning::ParserOffsets(_)
+            | WorkspaceIndexWarning::Rewritten(_)
             | WorkspaceIndexWarning::BinarySource(_)
             | WorkspaceIndexWarning::UnreadableSource(_)
             | WorkspaceIndexWarning::UnreadableFolder(_)
@@ -16597,6 +16725,7 @@ mod tests {
             &RustSyntaxProvider::default(),
             WorkspaceIndexLimits::default(),
             &mut 0,
+            &SyntaxMemory::default(),
         )
         .expect("read");
         assert_eq!(
@@ -16611,6 +16740,7 @@ mod tests {
             &RustSyntaxProvider::default(),
             WorkspaceIndexLimits::default(),
             &mut 0,
+            &SyntaxMemory::default(),
         )
         .expect("read edited");
         assert_ne!(edited.file_key(), file.file_key());
@@ -16632,6 +16762,7 @@ mod tests {
             &parser,
             strict_limits,
             &mut bytes,
+            &SyntaxMemory::default(),
         )
         .expect_err("syntax byte bound");
         assert_eq!(syntax_error.slug(), errors::index::workspace_syntax::SLUG);
@@ -16646,8 +16777,15 @@ mod tests {
         let decomposed = directory.path().join("src/cafe\u{301}.rs");
         fs::write(&decomposed, "fn accent() {}").expect("decomposed source");
         let limits = WorkspaceIndexLimits::default();
-        let path_error = read_file(directory.path(), &decomposed, &parser, limits, &mut bytes)
-            .expect_err("non-NFC project path");
+        let path_error = read_file(
+            directory.path(),
+            &decomposed,
+            &parser,
+            limits,
+            &mut bytes,
+            &SyntaxMemory::default(),
+        )
+        .expect_err("non-NFC project path");
         assert_eq!(
             path_error.slug(),
             errors::index::workspace_invalid_path::SLUG
@@ -16741,9 +16879,16 @@ mod tests {
         let mut bytes = 0;
         let missing = directory.path().join("missing.rs");
         assert_eq!(
-            read_file(directory.path(), &missing, &parser, limits, &mut bytes)
-                .expect_err("missing source")
-                .slug(),
+            read_file(
+                directory.path(),
+                &missing,
+                &parser,
+                limits,
+                &mut bytes,
+                &SyntaxMemory::default()
+            )
+            .expect_err("missing source")
+            .slug(),
             errors::index::workspace_filesystem::SLUG,
         );
 
@@ -16751,18 +16896,32 @@ mod tests {
         let outside_file = outside.path().join("outside.rs");
         fs::write(&outside_file, "fn outside() {}").expect("outside source");
         assert_eq!(
-            read_file(directory.path(), &outside_file, &parser, limits, &mut bytes,)
-                .expect_err("outside project path")
-                .slug(),
+            read_file(
+                directory.path(),
+                &outside_file,
+                &parser,
+                limits,
+                &mut bytes,
+                &SyntaxMemory::default()
+            )
+            .expect_err("outside project path")
+            .slug(),
             errors::index::workspace_invalid_path::SLUG,
         );
 
         let invalid = directory.path().join("src/invalid.rs");
         fs::write(&invalid, [0xff]).expect("invalid UTF-8");
         assert_eq!(
-            read_file(directory.path(), &invalid, &parser, limits, &mut bytes)
-                .expect_err("the file's own read refuses rather than returning empty content")
-                .slug(),
+            read_file(
+                directory.path(),
+                &invalid,
+                &parser,
+                limits,
+                &mut bytes,
+                &SyntaxMemory::default()
+            )
+            .expect_err("the file's own read refuses rather than returning empty content")
+            .slug(),
             errors::index::workspace_invalid_source::SLUG,
         );
 
@@ -16774,6 +16933,7 @@ mod tests {
                 &parser,
                 limits,
                 &mut overflow,
+                &SyntaxMemory::default()
             )
             .expect_err("workspace byte overflow")
             .slug(),
@@ -17615,7 +17775,7 @@ mod tests {
     /// Parenthesis nesting past the shipped syntax depth bound of 512.
     const DEEP_NESTING: usize = 600;
 
-    /// A Rust source whose syntax tree runs deeper than the provider accepts.
+    /// A Rust source whose syntax tree spans two depth bands.
     fn deep_source() -> String {
         format!(
             "pub fn deep() -> i32 {{ {open}1{close} }}\n",
@@ -17644,7 +17804,7 @@ mod tests {
         assert_eq!(
             paths,
             ["notes.txt", "src/deep.rs", "src/lib.rs"],
-            "the text file, the file held as text, and the parsed file each carry a key"
+            "the text file and both sources each carry a key"
         );
         for (path, file_key) in file_keys.iter() {
             assert_eq!(index.file_key(path), Some(&file_key));
@@ -17654,7 +17814,7 @@ mod tests {
     }
 
     #[test]
-    fn test_build_holds_a_file_past_a_syntax_bound_as_text_and_keeps_the_rest() {
+    fn test_build_keeps_declarations_across_depth_bands() {
         let directory = tempfile::tempdir().expect("workspace");
         let root = directory.path();
         fs::create_dir_all(root.join("src")).expect("fixture directory");
@@ -17662,15 +17822,16 @@ mod tests {
         fs::write(root.join("src/deep.rs"), deep_source()).expect("deep source");
         let index = indexed(root, &TextFileInclusion::default());
         let deep = ProjectPath::new("src/deep.rs").expect("path");
-        assert!(index.file(&deep).is_none(), "the deep file is not parsed");
+        assert!(index.file(&deep).is_some());
+        assert!(has_symbol(&index, "deep"));
         assert_eq!(
             index.text_file(&deep).map(TextSourceFile::content),
             Some(deep_source().as_str()),
             "the deep file is held as text"
         );
         assert!(has_symbol(&index, "kept"), "the normal file still serves");
-        assert_eq!(index.file_count(), 1);
-        assert_eq!(index.left_out_file_count(), 1);
+        assert_eq!(index.file_count(), 2);
+        assert_eq!(index.left_out_file_count(), 0);
         // A request-time capture reads the deep file without parsing it, so the index
         // keeps that file's record or every read would see a tree that never settles.
         let capture = capture_changes(
@@ -17687,14 +17848,13 @@ mod tests {
                 .get(&deep)
                 .map(|(bytes, _)| bytes.as_str()),
             Some(deep_source().as_str()),
-            "the unparsed file's bytes still resolve an observation"
+            "the deep file's bytes still resolve an observation"
         );
-        assert!(matches!(index.warnings(), [warning]
-            if warning_matches(warning, &deep, errors::syntax::too_deep::SLUG)));
+        assert!(index.warnings().is_empty());
     }
 
     #[test]
-    fn test_rebuild_holds_a_file_turned_deep_as_text_and_parses_it_again_once_repaired() {
+    fn test_rebuild_keeps_a_file_turned_deep_and_updates_its_declarations() {
         let directory = fixture();
         let root = directory.path();
         let index = indexed(root, &TextFileInclusion::default());
@@ -17706,20 +17866,20 @@ mod tests {
         let deep = index
             .rebuilt(&changes)
             .expect("one deep file must not fail rebuild");
-        assert!(deep.file(&lib_path).is_none());
+        assert!(deep.file(&lib_path).is_some());
+        assert!(has_symbol(&deep, "deep"));
         assert_eq!(
             deep.text_file(&lib_path).map(TextSourceFile::content),
             Some(deep_source().as_str())
         );
-        assert_eq!(deep.left_out_file_count(), 1);
+        assert_eq!(deep.left_out_file_count(), 0);
         assert_eq!(
             deep.held_bytes()
                 .get(&lib_path)
                 .map(|(bytes, _)| bytes.as_str()),
             Some(deep_source().as_str())
         );
-        assert!(matches!(deep.warnings(), [warning]
-            if warning_matches(warning, &lib_path, errors::syntax::too_deep::SLUG)));
+        assert!(deep.warnings().is_empty());
 
         fs::write(root.join("src/lib.rs"), "pub struct Rift;\n").expect("repaired source");
         let changes = resolved(&deep, root, &["src/lib.rs"]);
@@ -18033,6 +18193,208 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn parser_offsets_end_at_four_gibibytes() {
+        let path = project("huge.rs");
+        assert!(parser_offset_warning(&path, (1 << 32) - 1).is_none());
+        let warning = parser_offset_warning(&path, 1 << 32).expect("offset limit");
+        assert_eq!(warning.path(), &path);
+        assert!(warning.holds_text());
+        assert_eq!(warning.syntax_limit_key(), None);
+        assert!(warning.reason().contains("4 GiB"));
+    }
+
+    #[test]
+    fn index_the_rest_of_the_project_when_one_file_needs_more_than_the_budget() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let text = format!("{}fn large() {{}}\n", " ".repeat(HELD_FILE_BYTES_MIN));
+        let path = project("large.rs");
+        fs::write(directory.path().join(path.as_str()), &text).expect("source");
+        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}").expect("source");
+        let initial = crate::syntax_memory::parser_allowance(&text);
+        for limit in [initial - 1, initial] {
+            let mut cache = WorkspaceContentCache::default();
+            cache.syntax_memory = SyntaxMemory::new(limit, |_| Some(Box::new(())));
+            let index = WorkspaceIndex::build_with_languages_cancellable_and_cache(
+                directory.path(),
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &TextFileInclusion::default(),
+                &LanguageFileSelections::default(),
+                &cache,
+                &|| false,
+            )
+            .expect("publication");
+            assert_eq!(index.symbols("beacon").expect("symbols").len(), 1);
+            assert_eq!(index.text_file(&path).expect("text").content(), text);
+            assert!(index.file(&path).is_none());
+            assert_eq!(index.warnings().len(), 1);
+            let warning = &index.warnings()[0];
+            assert_eq!(warning.path(), &path);
+            assert!(warning.holds_text());
+            assert!(warning.reason().contains("server.limits.memory"));
+        }
+    }
+
+    #[test]
+    fn a_template_over_budget_keeps_its_text_when_raw_facts_are_cached() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        let text = format!("<p>{{{{title}}}}</p>{}", " ".repeat(HELD_FILE_BYTES_MIN));
+        fs::write(root.join("package.json"), "{}").expect("manifest");
+        fs::write(root.join("component.ts"), "import {Component} from '@angular/core'; @Component({templateUrl:'./view.html'}) export class Beacon {}").expect("component");
+        fs::write(root.join("view.html"), &text).expect("template");
+        commit_settled(
+            root,
+            &["package.json", "component.ts", "view.html"].map(|name| root.join(name)),
+        );
+        let mut cache = WorkspaceContentCache::default();
+        let build = |cache: &WorkspaceContentCache| {
+            WorkspaceIndex::build_with_languages_cancellable_and_cache(
+                root,
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &TextFileInclusion::default(),
+                &LanguageFileSelections::default(),
+                cache,
+                &|| false,
+            )
+            .expect("index")
+        };
+        let path = project("view.html");
+        let first = build(&cache);
+        assert!(first.raw_syntax.contains_key(&path));
+        cache.syntax_memory = SyntaxMemory::new(1, |_| None);
+        let index = build(&cache);
+        assert_eq!(index.text_file(&path).expect("template").content(), text);
+        assert!(index.file(&path).is_none());
+        assert_eq!(index.symbols("Beacon").expect("component").len(), 1);
+        assert!(
+            index
+                .warnings()
+                .iter()
+                .any(|warning| warning.path() == &path && warning.holds_text())
+        );
+    }
+
+    #[test]
+    fn sustained_pressure_leaves_a_complete_file_for_the_next_publication() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let text = format!("fn beacon() {{}}\n{}", " ".repeat(HELD_FILE_BYTES_MIN));
+        fs::write(directory.path().join("lib.rs"), text).expect("source");
+        let mut cache = WorkspaceContentCache::default();
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&attempts);
+        cache.syntax_memory = SyntaxMemory::new(1 << 30, move |_| {
+            (count.fetch_add(1, Ordering::Relaxed) >= 32).then(|| Box::new(()) as Box<dyn Send>)
+        });
+        let build = || {
+            WorkspaceIndex::build_with_languages_cancellable_and_cache(
+                directory.path(),
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &TextFileInclusion::default(),
+                &LanguageFileSelections::default(),
+                &cache,
+                &|| false,
+            )
+        };
+        let error = build().expect_err("retry publication later");
+        assert_eq!(error.slug(), errors::core::server_memory_limit::SLUG);
+        assert!((2..=32).contains(&attempts.load(Ordering::Relaxed)));
+        attempts.store(32, Ordering::Relaxed);
+        let index = build().expect("publication");
+        assert_eq!(index.symbols("beacon").expect("symbol").len(), 1);
+        assert!(index.warnings().is_empty());
+    }
+
+    #[test]
+    fn history_pressure_cannot_mark_an_unparsed_version_as_filled() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let text = format!(
+            "export function beacon() {{}}\n//{}",
+            "x".repeat(HELD_ON_BUILD_BYTES_MIN)
+        );
+        let path = project("lib.ts");
+        let mut index = indexed(directory.path(), &TextFileInclusion::default());
+        let committed = super::CommittedFile {
+            path: &path,
+            source: &text,
+            file_key: rift_core::FileKey::released(
+                "fixture".into(),
+                "1".into(),
+                path.as_str().into(),
+            ),
+            executable: false,
+        };
+        index.content_cache.syntax_memory = SyntaxMemory::new(1, |_| None);
+        let rows = index
+            .committed_lexical_rows(std::slice::from_ref(&committed), 2 << 20, &|| false)
+            .expect("committed text");
+        assert!(
+            !serde_json::from_slice::<Vec<serde_json::Value>>(&rows[&path])
+                .expect("text rows")
+                .is_empty()
+        );
+        index.content_cache.syntax_memory =
+            SyntaxMemory::new(1 << 30, |_| None).with_competition(|| false);
+        let error = index
+            .committed_lexical_rows(std::slice::from_ref(&committed), 2 << 20, &|| false)
+            .expect_err("no history batch fits");
+        assert_eq!(
+            error.slug(),
+            rift_error::errors::core::server_memory_limit::SLUG
+        );
+        index.content_cache.syntax_memory = crate::syntax_memory::SyntaxMemory::default();
+        let rows = index
+            .committed_lexical_rows(&[committed], 2 << 20, &|| false)
+            .expect("retry");
+        let records = serde_json::from_slice::<Vec<serde_json::Value>>(&rows[&path]).expect("rows");
+        assert!(records.iter().any(|row| row["name"] == "beacon"));
+    }
+
+    #[test]
+    fn parser_memory_pressure_retries_the_whole_file_before_publishing() {
+        use std::sync::atomic::AtomicBool;
+        let directory = tempfile::tempdir().expect("workspace");
+        let text = format!(
+            "export function lantern() {{}}\nexport function caller() {{ lantern(); }}\n//{}",
+            "x".repeat(HELD_ON_BUILD_BYTES_MIN)
+        );
+        fs::write(directory.path().join("lib.ts"), &text).expect("source");
+        for recheck in [false, true] {
+            let refused = Arc::new(AtomicBool::new(false));
+            let seen = Arc::clone(&refused);
+            let mut cache = WorkspaceContentCache::default();
+            cache.syntax_memory = crate::syntax_memory::SyntaxMemory::new(1 << 30, move |bytes| {
+                if (bytes == 0) == recheck && !seen.swap(true, Ordering::AcqRel) {
+                    return None;
+                }
+                Some(Box::new(()) as Box<dyn Send>)
+            });
+            let index = WorkspaceIndex::build_with_languages_cancellable_and_cache(
+                directory.path(),
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &TextFileInclusion::default(),
+                &LanguageFileSelections::default(),
+                &cache,
+                &|| false,
+            )
+            .expect("complete publication");
+            assert!(refused.load(Ordering::Acquire));
+            assert_eq!(index.text_matches("lantern", 3).expect("search").len(), 2);
+            assert_eq!(index.symbols("lantern").expect("symbols").len(), 1);
+            assert!(
+                index
+                    .static_uses()
+                    .any(|row| row.kind == rift_protocol::read::EdgeKind::Calls)
+            );
+            assert!(index.warnings().is_empty());
+        }
+    }
+
+    #[test]
     fn test_a_file_past_a_syntax_limit_keeps_its_text_and_names_the_setting() {
         let path = ProjectPath::new("src/deep.rs").expect("path");
         let context = Path::new("src/deep.rs");
@@ -18144,6 +18506,9 @@ mod tests {
             Path::new("/workspace/lib.rs"),
             &provider,
             SyntaxLimits::default(),
+            &WorkspaceContentCache::default(),
+            &|| false,
+            false,
         ) else {
             panic!("a provider fault outside its bounds fails the build");
         };
@@ -18329,9 +18694,15 @@ mod tests {
             assert_eq!(identities, expected);
 
             // A large file hands over the same rows without encoding them.
+            super::PROJECTION_PEAK.set(0);
             let records = index
                 .large_file_records(&path, UNIT_BYTES_MAX)
                 .expect("derived records");
+            let peak = super::PROJECTION_PEAK.get();
+            assert!(
+                (1..=super::SYMBOLS_PER_TASK).contains(&peak),
+                "{peak} documents held"
+            );
             let records = serde_json::to_value(&records).expect("record values");
             assert_eq!(records, serde_json::Value::Array(rows));
         }
@@ -19094,7 +19465,7 @@ mod tests {
             b"12345".to_vec(),
             Path::new("big.rs"),
             &RustSyntaxProvider::default(),
-            limits,
+            (limits, &SyntaxMemory::default()),
             &mut workspace_bytes,
             (
                 FileIdentity::Stat(FileStat::of(&fs::metadata(".").expect("a stat record"))),
@@ -19170,30 +19541,16 @@ mod tests {
     }
 
     #[test]
-    fn test_default_limits_hold_large_files_as_the_served_default_does() {
+    fn syntax_parts_leave_the_workspace_byte_bound_intact() {
         let limits = WorkspaceIndexLimits::default();
-        let served = TextFileInclusion::default().large_files();
-        assert_eq!(served, LargeFileStrategy::Split);
-        assert_eq!(limits, limits.with_large_files(served));
-        assert_eq!(
-            limits.file_bytes_max(),
-            limits.workspace_bytes_max(),
-            "split holds a file as text up to the workspace byte bound"
-        );
+        assert_eq!(limits.file_bytes_max(), limits.workspace_bytes_max());
         let syntax = SyntaxLimits::new(4_096, 250_000, 512).expect("syntax bounds");
-        assert_eq!(
-            limits.with_syntax(syntax).file_bytes_max(),
-            limits.workspace_bytes_max(),
-            "a new source bound keeps the strategy the bounds carry"
-        );
-        let skipped = limits
-            .with_large_files(LargeFileStrategy::Skip)
-            .with_syntax(syntax);
-        assert_eq!(
-            skipped.file_bytes_max(),
-            4_096,
-            "skip follows the source bound"
-        );
+        let bounded = limits
+            .with_syntax(syntax)
+            .with_workspace_bounds(100, 8_192)
+            .expect("workspace bounds");
+        assert_eq!(bounded.file_bytes_max(), 8_192);
+        assert_eq!(bounded.syntax(), syntax.for_index());
     }
 
     #[test]
@@ -24460,7 +24817,7 @@ mod tests {
     /// file as a cold build does, and so does the edit that undoes it.
     #[cfg(unix)]
     #[test]
-    fn test_an_overlay_holds_a_file_past_a_syntax_bound_as_text_and_parses_it_below_it() {
+    fn test_an_overlay_parses_both_sides_of_a_depth_boundary() {
         /// Files the edit does not reach: a tree with more than half of its files to
         /// resolve again is built whole.
         const OTHERS: [&str; 8] = [
@@ -24487,7 +24844,8 @@ mod tests {
             let peer = Arc::new(indexed(first.path(), &TextFileInclusion::default()));
             let seeded = seeded_publication(&second, &peer);
             let assert_held = |index: &WorkspaceIndex, text: &String, case: &str| {
-                assert_eq!(index.file(&path).is_some(), text == &shallow, "{case}");
+                assert!(index.file(&path).is_some(), "{case}");
+                assert!(has_symbol(index, "deep"));
                 assert_eq!(
                     index.text_file(&path).map(TextSourceFile::content),
                     Some(text.as_str()),
@@ -24506,7 +24864,7 @@ mod tests {
     }
 
     /// A source past a syntax bound, unchanged, keeps its text, file key, record and
-    /// warning, as it does in a cold build, though the worktree changed another file.
+    /// declarations, as it does in a cold build, though the worktree changed another file.
     #[cfg(unix)]
     #[test]
     fn test_an_overlay_keeps_the_records_of_an_unchanged_file_past_a_syntax_bound() {
@@ -24532,11 +24890,16 @@ mod tests {
             .expect("index")
         };
         let peer = Arc::new(build(first.path()));
-        let omitted = project("large.rs");
-        assert!(
-            peer.file(&omitted).is_none() && peer.text_file(&omitted).is_some(),
-            "the bound leaves it its text alone"
+        let unchanged = project("large.rs");
+        assert_eq!(
+            peer.file(&unchanged)
+                .expect("parsed")
+                .syntax()
+                .symbols()
+                .len(),
+            80
         );
+        assert!(peer.text_file(&unchanged).is_some());
         let mut preparation = WorkspaceIndexPreparation::new(
             &second,
             limits,
@@ -24553,13 +24916,16 @@ mod tests {
             .expect("seeded publication");
 
         let cold = build(&second);
-        assert!(!seeded.shadows(&omitted), "an unchanged file is the base's");
+        assert!(
+            !seeded.shadows(&unchanged),
+            "an unchanged file is the base's"
+        );
         assert_eq!(seeded.warnings(), cold.warnings());
-        assert_eq!(seeded.file_key(&omitted), cold.file_key(&omitted));
-        assert!(seeded.file_key(&omitted).is_some());
-        assert_eq!(seeded.record(&omitted), cold.record(&omitted));
+        assert_eq!(seeded.file_key(&unchanged), cold.file_key(&unchanged));
+        assert!(seeded.file_key(&unchanged).is_some());
+        assert_eq!(seeded.record(&unchanged), cold.record(&unchanged));
         assert_eq!(
-            seeded.text_file(&omitted).map(TextSourceFile::content),
+            seeded.text_file(&unchanged).map(TextSourceFile::content),
             Some(large.as_str())
         );
     }
@@ -24885,7 +25251,7 @@ mod tests {
         next
     }
 
-    /// Trees are made ahead for the large Rust sources alone. The first edit of one with such a
+    /// Trees are made ahead for large sources. The first edit of one with such a
     /// tree is parsed through it, and publishes what a cold index holds.
     #[test]
     fn the_first_edit_of_a_large_source_is_parsed_through_the_tree_made_ahead() {
@@ -24897,7 +25263,7 @@ mod tests {
             ("large.rs", HELD_FILE_BYTES_MIN),
             ("larger.rs", 2 * HELD_FILE_BYTES_MIN),
             ("small.rs", 1),
-            ("huge.rs", HELD_AHEAD_FILE_BYTES_MAX),
+            ("huge.rs", HELD_ON_BUILD_BYTES_MIN),
         ] {
             fs::write(root.join(name), text(bytes)).expect("source");
         }
@@ -24907,15 +25273,30 @@ mod tests {
         fs::write(root.join("large.py"), python).expect("source");
         let published = indexed(root, &TextFileInclusion::default());
         let large = published.large_sources();
-        assert_eq!(large, [project("larger.rs"), project("large.rs")]);
+        assert_eq!(
+            large,
+            [
+                project("huge.rs"),
+                project("larger.rs"),
+                project("large.py"),
+                project("large.rs")
+            ]
+        );
+        assert!(!published.hold_ahead(&large[0]), "held on the first parse");
+        let large = [
+            project("larger.rs"),
+            project("large.rs"),
+            project("huge.rs"),
+        ];
 
         assert!(published.hold_ahead(&large[0]));
         assert!(!published.hold_ahead(&large[0]), "one tree per file");
         assert!(!published.hold_ahead(&project("absent.rs")));
-        for (path, bytes) in large
-            .iter()
-            .zip([2 * HELD_FILE_BYTES_MIN, HELD_FILE_BYTES_MIN])
-        {
+        for (path, bytes) in large.iter().zip([
+            2 * HELD_FILE_BYTES_MIN,
+            HELD_FILE_BYTES_MIN,
+            HELD_ON_BUILD_BYTES_MIN,
+        ]) {
             let edited = text(bytes) + "pub fn lantern() {}\n";
             fs::write(root.join(path.as_str()), edited).expect("edited source");
         }
@@ -24923,8 +25304,8 @@ mod tests {
         let through_a_tree = &published.content_cache.edits_through_a_tree;
         assert_eq!(
             through_a_tree.load(Ordering::Relaxed),
-            1,
-            "one of the two edited files had a tree"
+            2,
+            "the first parse and the idle worker kept one tree each"
         );
     }
 

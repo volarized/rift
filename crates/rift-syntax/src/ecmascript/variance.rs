@@ -46,8 +46,8 @@ pub(super) fn accounts_for_parse_errors(
             return false;
         };
         if node.is_missing()
-            || depth > limits.syntax_depth_max()
-            || visited + pending.len() + children > limits.syntax_elements_max()
+            || !limits.accepts_depth(depth)
+            || !limits.accepts_rows(visited + pending.len() + children)
         {
             return false;
         }

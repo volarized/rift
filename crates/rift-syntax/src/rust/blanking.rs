@@ -71,16 +71,16 @@ fn blank_keyword(
 pub(super) fn blank_empty_trait_bounds(
     text: &str,
     root: tree_sitter::Node<'_>,
-    nodes_max: usize,
+    limits: crate::SyntaxLimits,
 ) -> Option<String> {
     if !root.has_error() || !text.contains(RustKeyword::Where.as_str()) {
         return None;
     }
     let mut pending = vec![root];
-    let mut budget = nodes_max;
+    let mut budget = 0;
     let mut result = None;
     while let Some(node) = pending.pop() {
-        budget = budget.checked_sub(1)?;
+        budget = limits.advance(budget, 1, limits.syntax_elements_max())?;
         if node.is_error()
             && node
                 .parent()
@@ -93,7 +93,7 @@ pub(super) fn blank_empty_trait_bounds(
         }
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
-            budget = budget.checked_sub(1)?;
+            budget = limits.advance(budget, 1, limits.syntax_elements_max())?;
             if child.has_error() {
                 pending.push(child);
             }

@@ -281,14 +281,14 @@ pub(crate) fn parse_markdown_trees(
 ) -> Result<MarkdownTrees, RiftError> {
     let block_language: tree_sitter::Language = tree_sitter_md::LANGUAGE.into();
     let inline_language: tree_sitter::Language = tree_sitter_md::INLINE_LANGUAGE.into();
-    let mut callback_budget = ProgressBudget::new(bounds.progress_callbacks_max);
+    let mut callback_budget = ProgressBudget::new(bounds.progress_callbacks_max, limits);
     let block = parse_block_tree(source, &block_language, &mut callback_budget)?;
     let fact_kinds = markdown_fact_kinds(&block_language, &inline_language);
     let block_syntax_elements = bounded_tree_syntax_elements(
         block.root_node(),
         0,
         source.path,
-        ElementBound::whole(limits.syntax_elements_max()),
+        ElementBound::whole(limits),
         limits.syntax_depth_max(),
     )?;
     let (inline_syntax_elements, inline_ranges) =
@@ -317,8 +317,8 @@ fn parse_block_tree(
             .runtime_abi_max(tree_sitter::LANGUAGE_VERSION)
             .error()
     })?;
-    let mut input =
-        |byte: usize, _point: Point| source.text.as_bytes().get(byte..).unwrap_or_default();
+    let limits = callback_budget.limits;
+    let mut input = |byte: usize, _point: Point| crate::held_tree::input(source.text, byte, limits);
     let tree = {
         let mut progress = |_: &ParseState| callback_budget.call();
         parser.parse_with_options(
@@ -417,8 +417,8 @@ fn parse_inline_tree(
             .path(source.path)
             .error()
     })?;
-    let mut input =
-        |byte: usize, _point: Point| source.text.as_bytes().get(byte..).unwrap_or_default();
+    let limits = callback_budget.limits;
+    let mut input = |byte: usize, _point: Point| crate::held_tree::input(source.text, byte, limits);
     let tree = {
         let mut progress = |_: &ParseState| callback_budget.call();
         parser.parse_with_options(
@@ -445,7 +445,7 @@ fn check_combined_syntax_element_bound(
             tree.tree.root_node(),
             tree.base_depth,
             path,
-            ElementBound::after(limits.syntax_elements_max(), syntax_element_count),
+            ElementBound::after(limits, syntax_element_count),
             limits.syntax_depth_max(),
         )?;
         syntax_element_count = syntax_element_count.saturating_add(syntax_elements.len());
@@ -518,7 +518,7 @@ fn extract_block_facts(
         trees.block.root_node(),
         0,
         source.path,
-        ElementBound::whole(limits.syntax_elements_max()),
+        ElementBound::whole(limits),
         limits.syntax_depth_max(),
     )?;
     let line_starts = rift_core::line::line_starts(source.text);
@@ -649,7 +649,7 @@ fn extract_authored_facts(
             root,
             inline_tree.base_depth,
             source.path,
-            ElementBound::whole(limits.syntax_elements_max()),
+            ElementBound::whole(limits),
             limits.syntax_depth_max(),
         )?;
         for (index, entry) in inline_syntax_elements.iter().enumerate() {
@@ -677,14 +677,16 @@ fn extract_authored_facts(
 
 #[derive(Debug, Clone, Copy)]
 struct ProgressBudget {
+    limits: SyntaxLimits,
     callbacks_max: usize,
     callbacks: usize,
     exhausted: bool,
 }
 
 impl ProgressBudget {
-    const fn new(callbacks_max: usize) -> Self {
+    const fn new(callbacks_max: usize, limits: SyntaxLimits) -> Self {
         Self {
+            limits,
             callbacks_max,
             callbacks: 0,
             exhausted: false,
@@ -821,24 +823,18 @@ struct ElementBound {
     /// Syntax elements this walk may take: the configured bound less the syntax elements earlier
     /// trees of the same source already took.
     remaining: usize,
-    /// The configured `syntax_elements_max`.
-    syntax_elements_max: usize,
+    limits: SyntaxLimits,
 }
 
 impl ElementBound {
-    /// A walk that may take the whole configured bound.
-    fn whole(syntax_elements_max: usize) -> Self {
-        Self {
-            remaining: syntax_elements_max,
-            syntax_elements_max,
-        }
+    fn whole(limits: SyntaxLimits) -> Self {
+        Self::after(limits, 0)
     }
 
-    /// A walk after earlier trees of the same source took `taken` syntax elements.
-    fn after(syntax_elements_max: usize, taken: usize) -> Self {
+    fn after(limits: SyntaxLimits, taken: usize) -> Self {
         Self {
-            remaining: syntax_elements_max.saturating_sub(taken),
-            syntax_elements_max,
+            remaining: limits.syntax_elements_max().saturating_sub(taken),
+            limits,
         }
     }
 }
@@ -854,16 +850,16 @@ fn bounded_tree_syntax_elements<'tree>(
     let mut pending = vec![(root, base_depth, None)];
     let mut cursor = root.walk();
     while let Some((syntax_element, depth, parent)) = pending.pop() {
-        if depth > depth_max {
+        if depth > depth_max && !bound.limits.by_part() {
             return errors::syntax::too_deep()
                 .path(path)
                 .syntax_depth_max(depth_max)
                 .fail();
         }
-        if result.len() == bound.remaining {
+        if result.len() == bound.remaining && !bound.limits.by_part() {
             return errors::syntax::too_many_syntax_elements()
                 .path(path)
-                .syntax_elements_max(bound.syntax_elements_max)
+                .syntax_elements_max(bound.limits.syntax_elements_max())
                 .fail();
         }
         let index = result.len();
@@ -872,10 +868,12 @@ fn bounded_tree_syntax_elements<'tree>(
             depth,
             parent,
         });
-        if result.len() + pending.len() + syntax_element.named_child_count() > bound.remaining {
+        if result.len() + pending.len() + syntax_element.named_child_count() > bound.remaining
+            && !bound.limits.by_part()
+        {
             return errors::syntax::too_many_syntax_elements()
                 .path(path)
-                .syntax_elements_max(bound.syntax_elements_max)
+                .syntax_elements_max(bound.limits.syntax_elements_max())
                 .fail();
         }
         extract::push_named_children(&mut pending, &mut cursor, syntax_element, |child| {
@@ -1398,9 +1396,14 @@ mod tests {
             .set_language(&tree_sitter_md::INLINE_LANGUAGE.into())
             .expect("pinned grammar");
         assert!(
-            parse_inline_tree(source, &mut parser, &[], &mut ProgressBudget::new(0))
-                .expect("empty ranges need no parse")
-                .is_none()
+            parse_inline_tree(
+                source,
+                &mut parser,
+                &[],
+                &mut ProgressBudget::new(0, SyntaxLimits::DEFAULT)
+            )
+            .expect("empty ranges need no parse")
+            .is_none()
         );
         let range = Range {
             start_byte: 0,
@@ -1412,7 +1415,7 @@ mod tests {
             source,
             &mut parser,
             &[range, range],
-            &mut ProgressBudget::new(10),
+            &mut ProgressBudget::new(10, SyntaxLimits::DEFAULT),
         )
         .expect_err("overlapping ranges refused");
         assert_eq!(
@@ -1423,9 +1426,13 @@ mod tests {
             invalid.context().collect::<Vec<_>>(),
             vec![("path", "docs/facts.md".to_owned())]
         );
-        let exhausted =
-            parse_inline_tree(source, &mut parser, &[range], &mut ProgressBudget::new(0))
-                .expect_err("inline parse exceeds shared callback bound");
+        let exhausted = parse_inline_tree(
+            source,
+            &mut parser,
+            &[range],
+            &mut ProgressBudget::new(0, SyntaxLimits::DEFAULT),
+        )
+        .expect_err("inline parse exceeds shared callback bound");
         assert_eq!(
             exhausted.slug(),
             rift_error::errors::syntax::markdown_progress_exceeded::SLUG
@@ -1526,9 +1533,16 @@ mod tests {
             .set_language(&tree_sitter_md::LANGUAGE.into())
             .expect("pinned grammar");
         let tree = parser.parse("", None).expect("empty document parses");
-        let Err(error) =
-            bounded_tree_syntax_elements(tree.root_node(), 0, &path, ElementBound::whole(0), 16)
-        else {
+        let Err(error) = bounded_tree_syntax_elements(
+            tree.root_node(),
+            0,
+            &path,
+            ElementBound::after(
+                SyntaxLimits::DEFAULT,
+                SyntaxLimits::DEFAULT.syntax_elements_max(),
+            ),
+            16,
+        ) else {
             panic!("root exceeds zero syntax element bound");
         };
         assert_eq!(
@@ -1634,7 +1648,7 @@ mod tests {
             block.root_node(),
             0,
             &path,
-            ElementBound::whole(1024),
+            ElementBound::whole(SyntaxLimits::declared(1024, 1024, 16)),
             16,
         )
         .expect("the block tree fits")

@@ -815,21 +815,22 @@ impl RustQuery {
         self.captures_in(&tree, source, captures_max)
     }
 
-    /// Executes query over `tree`, already parsed from `source`, under the bounds
-    /// [`Self::captures`] applies.
+    /// Executes the query on an already admitted tree, counting its captures.
     ///
     /// The answer equals the one [`Self::captures`] gives when `tree` is the tree it parses.
     ///
     /// # Errors
     ///
-    /// Returns [`RiftError`] for zero bound, oversized source, or capture overflow.
+    /// Returns [`RiftError`] for zero bound or capture overflow.
     pub(crate) fn captures_in(
         &self,
         tree: &tree_sitter::Tree,
         source: &str,
         captures_max: usize,
     ) -> Result<Vec<RustQueryCapture>, RiftError> {
-        admit_query(source, captures_max)?;
+        if captures_max == 0 {
+            return errors::syntax::zero_limit().bound("captures_max").fail();
+        }
         let mut cursor = QueryCursor::new();
         let mut query_captures = cursor.captures(&self.inner, tree.root_node(), source.as_bytes());
         let mut captures = Vec::new();
@@ -910,7 +911,7 @@ impl RustSyntaxProvider {
             rules: &rules,
         };
         let capture = || crate::static_analysis::Capture::for_rust(source.text, limits);
-        let ((syntax_elements, mut symbols, _), capture, _) =
+        let ((syntax_elements, mut symbols, _), capture) =
             extract::extract_held(walk, capture, held)?;
         let mut facts = capture.finish();
         local_bindings::prepare(
@@ -1354,12 +1355,8 @@ pub(crate) fn parse_tree(
     mut held: Option<&mut crate::HeldTree>,
 ) -> Option<tree_sitter::Tree> {
     let prepared = blanking::blank_unknown_keywords(text);
-    let tree = crate::held_tree::parse(parser, prepared.as_ref(), held.as_deref_mut())?;
-    let repaired = blanking::blank_empty_trait_bounds(
-        prepared.as_ref(),
-        tree.root_node(),
-        limits.syntax_elements_max(),
-    );
+    let tree = crate::held_tree::parse(parser, prepared.as_ref(), limits, held.as_deref_mut())?;
+    let repaired = blanking::blank_empty_trait_bounds(prepared.as_ref(), tree.root_node(), limits);
     // The walk reads the authored text, and the repaired tree when there is one.
     if (matches!(prepared, std::borrow::Cow::Owned(_)) || repaired.is_some())
         && let Some(held) = held
@@ -1369,7 +1366,7 @@ pub(crate) fn parse_tree(
     let Some(repaired) = repaired else {
         return Some(tree);
     };
-    parser.parse(repaired, None).or(Some(tree))
+    crate::held_tree::parse(parser, &repaired, limits, None).or(Some(tree))
 }
 
 fn rust_parser() -> Result<Parser, RiftError> {
@@ -1404,34 +1401,22 @@ const MACRO_INVOCATIONS: &str = "(macro_invocation) @invocation";
 
 /// Ranges of every Rust macro invocation in `source`, in source order.
 ///
-/// Reads `tree` when the caller holds the tree [`RustQuery::captures`] parses, and parses
-/// `source` otherwise. `None` is a refusal, as [`RustQuery::captures`] refuses.
+/// Uses the tree from extraction or reads the indexed source again after restoration.
 pub(crate) fn macro_invocation_ranges(
     source: &str,
     tree: Option<&tree_sitter::Tree>,
     ranges_max: usize,
 ) -> Option<std::sync::Arc<[ByteRange]>> {
     static QUERY: OnceLock<Option<RustQuery>> = OnceLock::new();
+    if ranges_max == 0 {
+        return None;
+    }
+    if !source.contains('!') && tree.is_some_and(|tree| !tree.root_node().has_error()) {
+        return Some(std::sync::Arc::from([]));
+    }
     let query = QUERY
         .get_or_init(|| RustQuery::new(MACRO_INVOCATIONS).ok())
         .as_ref()?;
-    match tree {
-        Some(tree) => query.captures_in(tree, source, ranges_max),
-        None => query.captures(source, ranges_max),
-    }
-    .ok()
-    .map(|captures| captures.into_iter().map(|capture| capture.range).collect())
-}
-
-/// Ranges of the inner attributes `source` writes for its own module, in source order.
-///
-/// Reads `tree` when the caller holds the tree [`RustQuery::captures`] parses, and parses
-/// `source` otherwise. `None` is a refusal, as [`RustQuery::captures`] refuses.
-pub(crate) fn inner_attribute_ranges(
-    source: &str,
-    tree: Option<&tree_sitter::Tree>,
-) -> Option<Box<[ByteRange]>> {
-    admit_query(source, usize::MAX).ok()?;
     let parsed;
     let tree = if let Some(tree) = tree {
         tree
@@ -1439,7 +1424,32 @@ pub(crate) fn inner_attribute_ranges(
         parsed = parse_tree(
             &mut rust_parser().ok()?,
             source,
-            SyntaxLimits::DEFAULT,
+            SyntaxLimits::DEFAULT.for_index(),
+            None,
+        )?;
+        &parsed
+    };
+    query
+        .captures_in(tree, source, ranges_max)
+        .ok()
+        .map(|captures| captures.into_iter().map(|capture| capture.range).collect())
+}
+
+/// Ranges of the inner attributes `source` writes for its own module, in source order.
+///
+/// Uses the tree from extraction or reads the indexed source again after restoration.
+pub(crate) fn inner_attribute_ranges(
+    source: &str,
+    tree: Option<&tree_sitter::Tree>,
+) -> Option<Box<[ByteRange]>> {
+    let parsed;
+    let tree = if let Some(tree) = tree {
+        tree
+    } else {
+        parsed = parse_tree(
+            &mut rust_parser().ok()?,
+            source,
+            SyntaxLimits::DEFAULT.for_index(),
             None,
         )?;
         &parsed

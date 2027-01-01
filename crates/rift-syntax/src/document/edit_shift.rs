@@ -79,6 +79,37 @@ impl Mapped {
     }
 }
 
+/// Compare long equal runs as slices. Only the block containing the first
+/// difference needs a byte-by-byte search.
+fn common(old: &[u8], new: &[u8], backwards: bool) -> usize {
+    const BLOCK: usize = 4096;
+    let length = old.len().min(new.len());
+    let mut matched = 0;
+    while matched < length {
+        let end = (matched + BLOCK).min(length);
+        let range = |len| {
+            if backwards {
+                len - end..len - matched
+            } else {
+                matched..end
+            }
+        };
+        let left = &old[range(old.len())];
+        let right = &new[range(new.len())];
+        if left != right {
+            let mut pairs = left.iter().zip(right);
+            let mismatch = if backwards {
+                pairs.rev().position(|(a, b)| a != b)
+            } else {
+                pairs.position(|(a, b)| a != b)
+            };
+            return matched + mismatch.unwrap_or_default();
+        }
+        matched = end;
+    }
+    length
+}
+
 impl EditShift {
     /// Compares the two held sources byte by byte. `None` when they are equal or a length
     /// does not fit a position.
@@ -88,17 +119,8 @@ impl EditShift {
             return None;
         }
         let (old_bytes, new_bytes) = (old.as_bytes(), new.as_bytes());
-        let prefix = old_bytes
-            .iter()
-            .zip(new_bytes)
-            .take_while(|(old, new)| old == new)
-            .count();
-        let suffix = old_bytes[prefix..]
-            .iter()
-            .rev()
-            .zip(new_bytes[prefix..].iter().rev())
-            .take_while(|(old, new)| old == new)
-            .count();
+        let prefix = common(old_bytes, new_bytes, false);
+        let suffix = common(&old_bytes[prefix..], &new_bytes[prefix..], true);
         Some(Self {
             prefix: u64::try_from(prefix).ok()?,
             suffix: u64::try_from(suffix).ok()?,
@@ -123,8 +145,7 @@ impl EditShift {
         if last.prefix + last.suffix < length {
             return vec![last];
         }
-        let common = old.bytes().rev().zip(new.bytes().rev());
-        let common = common.take_while(|(old, new)| old == new).count();
+        let common = common(old.as_bytes(), new.as_bytes(), true);
         let first = shorter.len() - common;
         let mut line = shorter.as_bytes()[first..prefix].iter();
         let line = line.position(|byte| *byte == b'\n').map(|at| first + at);

@@ -102,7 +102,11 @@ pub(super) fn accepted_owner(kind: &str) -> bool {
 }
 
 /// Names in patterns enter the scope of the function that writes the pattern.
-pub(super) fn destructured_name(name: Node<'_>, typed: bool) -> Option<Node<'_>> {
+pub(super) fn destructured_name<'tree>(
+    mut visited: extract::Visited<'_, 'tree>,
+    typed: bool,
+) -> Option<Node<'tree>> {
+    let name = visited.syntax_element();
     if !matches!(
         EcmaScriptNodeKind::parse(name.kind()),
         Some(
@@ -112,9 +116,19 @@ pub(super) fn destructured_name(name: Node<'_>, typed: bool) -> Option<Node<'_>>
     {
         return None;
     }
-    let mut current = name;
     let mut inside_pattern = false;
-    while let Some(parent) = current.parent() {
+    if let Some(outer) = visited.outer()
+        && matches!(
+            EcmaScriptNodeKind::parse(outer.syntax_element().kind()),
+            Some(EcmaScriptNodeKind::ObjectPattern | EcmaScriptNodeKind::ArrayPattern)
+        )
+    {
+        visited = outer;
+        inside_pattern = true;
+    }
+    while let Some(outer) = visited.parent() {
+        let current = visited.syntax_element();
+        let parent = outer.syntax_element();
         match EcmaScriptNodeKind::parse(parent.kind()) {
             Some(EcmaScriptNodeKind::ObjectPattern | EcmaScriptNodeKind::ArrayPattern) => {
                 inside_pattern = true;
@@ -130,7 +144,7 @@ pub(super) fn destructured_name(name: Node<'_>, typed: bool) -> Option<Node<'_>>
             Some(EcmaScriptNodeKind::FormalParameters)
                 if inside_pattern && !current.has_error() =>
             {
-                let owner = parent.parent()?;
+                let owner = outer.parent()?.syntax_element();
                 return (accepted_owner(owner.kind())
                     && owner.child_by_field_name("parameters") == Some(parent)
                     && owner.child_by_field_name("body").is_some())
@@ -138,7 +152,7 @@ pub(super) fn destructured_name(name: Node<'_>, typed: bool) -> Option<Node<'_>>
             }
             _ => return None,
         }
-        current = parent;
+        visited = outer;
     }
     None
 }

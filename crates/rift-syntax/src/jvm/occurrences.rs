@@ -86,7 +86,7 @@ pub(super) fn collect(
     let mut pending = vec![Visit::root(root)];
     let mut cursor = root.walk();
     while let Some(mut visit) = pending.pop() {
-        if visit.depth > limits.syntax_depth_max() {
+        if !limits.accepts_depth(visit.depth) {
             return errors::syntax::too_deep()
                 .path(source.path)
                 .syntax_depth_max(limits.syntax_depth_max())

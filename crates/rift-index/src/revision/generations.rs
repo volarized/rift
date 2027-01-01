@@ -159,7 +159,7 @@ impl WorkspaceIndex {
         visibility: &SourceVisibility,
         view: &RepositoryView,
         (unit_bytes_max, pool): (usize, Option<&rayon::ThreadPool>),
-        cancelled: &dyn Fn() -> bool,
+        cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<HistoryFill, RiftError> {
         let view = &view.selecting(visibility);
         let mut fill = HistoryFill::default();
@@ -198,7 +198,7 @@ impl WorkspaceIndex {
             for paths in batches {
                 check_cancelled(cancelled)?;
                 let written = self
-                    .history_rows(view, generation, &paths, (unit_bytes_max, pool))
+                    .history_rows(view, generation, &paths, (unit_bytes_max, pool), cancelled)
                     .and_then(|rows| {
                         check_cancelled(cancelled)?;
                         view.fill_history(generation, &rows)
@@ -234,6 +234,7 @@ impl WorkspaceIndex {
         generation: i64,
         paths: &[String],
         (unit_bytes_max, pool): (usize, Option<&rayon::ThreadPool>),
+        cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<BTreeMap<ProjectPath, Vec<u8>>, RiftError> {
         let gaps = view.history_gaps(generation, paths)?;
         let committed = gaps
@@ -245,7 +246,7 @@ impl WorkspaceIndex {
                 executable: gap.executable,
             })
             .collect::<Vec<_>>();
-        let derive = || self.committed_lexical_rows(&committed, unit_bytes_max);
+        let derive = || self.committed_lexical_rows(&committed, unit_bytes_max, cancelled);
         let mut rows = match pool {
             Some(pool) => pool.install(derive),
             None => derive(),

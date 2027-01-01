@@ -281,13 +281,16 @@ pub(crate) fn remaining_limits(
     count: usize,
     depth: usize,
 ) -> Result<SyntaxLimits, RiftError> {
+    if limits.by_part() {
+        return Ok(limits);
+    }
     if count >= limits.syntax_elements_max() {
         return errors::syntax::too_many_syntax_elements()
             .path(source.path)
             .syntax_elements_max(limits.syntax_elements_max())
             .fail();
     }
-    if depth > limits.syntax_depth_max() {
+    if !limits.accepts_depth(depth) {
         return errors::syntax::too_deep()
             .path(source.path)
             .syntax_depth_max(limits.syntax_depth_max())
@@ -439,7 +442,7 @@ pub(crate) fn admit_depth(
         let depth = syntax_element
             .parent
             .map_or(host_depth, |parent| depths[parent] + 1);
-        if depth > limits.syntax_depth_max() {
+        if !limits.accepts_depth(depth) {
             return errors::syntax::too_deep()
                 .path(source.path)
                 .syntax_depth_max(limits.syntax_depth_max())

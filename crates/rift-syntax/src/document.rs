@@ -1169,6 +1169,12 @@ impl SyntaxDocument {
         &self.facts
     }
 
+    /// Bytes held by the document's syntax rows and declarations.
+    #[must_use]
+    pub fn row_bytes(&self) -> usize {
+        get_size2::GetSize::get_size(self.facts())
+    }
+
     /// Returns the identity key of the source these facts were parsed from.
     #[must_use]
     pub fn source_identity(&self) -> Option<&FileKey> {

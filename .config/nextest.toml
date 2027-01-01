@@ -51,6 +51,12 @@ threads-required = "num-test-threads"
 filter = 'package(=rift-syntax) & test(/^wide_syntax_element_extraction::/)'
 threads-required = "num-test-threads"
 
+# Each edit must publish within one second. Run the measurement alone so
+# other tests do not compete with the index for CPU time.
+[[profile.default.overrides]]
+filter = 'package(=rift-index) & test(=large_files::edits_across_all_three_syntax_limits_publish_within_one_second)'
+threads-required = "num-test-threads"
+
 # The first answer of a stored worktree, and its saved facts, must arrive within one
 # second. Run the measurement alone so other tests do not compete with it for CPU time.
 [[profile.default.overrides]]

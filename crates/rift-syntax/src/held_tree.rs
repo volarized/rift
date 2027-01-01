@@ -15,8 +15,8 @@
 
 use tree_sitter::{InputEdit, Parser, Point, Tree};
 
-use crate::EditShift;
 use crate::extract::{Change, EditedWalk, KeptWalk, Walks};
+use crate::{EditShift, SyntaxLimits};
 
 /// The last tree without a syntax error that one file's sources were parsed to.
 ///
@@ -51,15 +51,36 @@ impl HeldTree {
         self.parsed.is_none()
     }
 
+    /// Length of the actual retained text, which can predate an unsuccessful parse.
+    #[must_use]
+    pub fn source_bytes(&self) -> usize {
+        self.parsed.as_ref().map_or(0, |parsed| parsed.text.len())
+    }
+
+    /// Estimated tree storage. Tree-sitter reports descendants but no allocation size.
+    /// Allow a heap subtree and child slot per descendant, including anonymous tokens.
+    #[must_use]
+    pub fn tree_bytes(&self) -> usize {
+        self.parsed.as_ref().map_or(0, |parsed| {
+            parsed
+                .tree
+                .root_node()
+                .descendant_count()
+                .saturating_mul(128)
+        })
+    }
+
     /// Bytes of the rows kept to walk the next text.
     #[must_use]
     pub fn row_bytes(&self) -> usize {
         let walk = self.parsed.as_ref().and_then(|parsed| parsed.walk.as_ref());
         walk.map_or(0, KeptWalk::retained_bytes)
+            .saturating_add(self.previous.as_ref().map_or(0, KeptWalk::retained_bytes))
     }
 
     /// Drops the kept rows. The next text is walked whole.
     pub fn drop_rows(&mut self) {
+        self.previous = None;
         if let Some(parsed) = &mut self.parsed {
             parsed.walk = None;
         }
@@ -94,7 +115,7 @@ impl HeldTree {
     }
 
     /// Parses `text`, reusing what the edit since the held tree left unchanged.
-    fn parse(&mut self, parser: &mut Parser, text: &str) -> Option<Tree> {
+    fn parse(&mut self, parser: &mut Parser, text: &str, limits: SyntaxLimits) -> Option<Tree> {
         self.previous = None;
         self.change = None;
         self.current = false;
@@ -105,11 +126,11 @@ impl HeldTree {
         let (tree, change) = if let Some((tree, change)) = self
             .parsed
             .as_ref()
-            .and_then(|parsed| parsed.reparse(parser, text))
+            .and_then(|parsed| parsed.reparse(parser, text, limits))
         {
             (tree, Some(change))
         } else {
-            let tree = parser.parse(text, None)?;
+            let tree = parse_parts(parser, text, limits, None)?;
             let change = self
                 .parsed
                 .as_ref()
@@ -133,7 +154,12 @@ impl HeldTree {
 impl ParsedText {
     /// The tree of `text` parsed from this one, with what changed in it; `None` when it holds
     /// a syntax error or `parser` reads another grammar.
-    fn reparse(&self, parser: &mut Parser, text: &str) -> Option<(Tree, Change)> {
+    fn reparse(
+        &self,
+        parser: &mut Parser,
+        text: &str,
+        limits: SyntaxLimits,
+    ) -> Option<(Tree, Change)> {
         if !parser
             .language()
             .is_some_and(|language| *language == *self.tree.language())
@@ -150,8 +176,7 @@ impl ParsedText {
             };
             return Some((self.tree.clone(), change));
         };
-        let tree = parser
-            .parse(text, Some(&edited))
+        let tree = parse_parts(parser, text, limits, Some(&edited))
             .filter(|tree| !tree.root_node().has_error())?;
         let change = changed(&edited, &edit, &tree);
         Some((tree, change))
@@ -191,10 +216,58 @@ fn changed(edited: &Tree, edit: &InputEdit, tree: &Tree) -> Change {
 }
 
 /// Parses `text` whole, or through the tree `held` keeps.
-pub(crate) fn parse(parser: &mut Parser, text: &str, held: Option<&mut HeldTree>) -> Option<Tree> {
+pub(crate) fn parse(
+    parser: &mut Parser,
+    text: &str,
+    limits: SyntaxLimits,
+    held: Option<&mut HeldTree>,
+) -> Option<Tree> {
     match held {
-        Some(held) => held.parse(parser, text),
-        None => parser.parse(text, None),
+        Some(held) => held.parse(parser, text, limits),
+        None => parse_parts(parser, text, limits, None),
+    }
+}
+
+/// Feed one part at a time, keeping the parser stack and absolute positions across reads.
+/// Tree-sitter can seek backwards and can skip over entire unchanged subtrees.
+fn parse_parts(
+    parser: &mut Parser,
+    text: &str,
+    limits: SyntaxLimits,
+    old: Option<&Tree>,
+) -> Option<Tree> {
+    use crate::{SyntaxProgress, work::proceed};
+    use std::ops::ControlFlow;
+    let mut progress = |_: &tree_sitter::ParseState| {
+        if proceed(SyntaxProgress::Parsing) {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    };
+    let options = tree_sitter::ParseOptions::new().progress_callback(&mut progress);
+    let tree = parser.parse_with_options(
+        &mut |offset, _| input(text, offset, limits),
+        old,
+        Some(options),
+    )?;
+    proceed(SyntaxProgress::Parsed(tree.root_node().descendant_count())).then_some(tree)
+}
+
+/// The lexer needs a complete scalar even when it spans several one-byte parts.
+/// A seek into a scalar (for example during recovery) still starts at the requested byte.
+pub(crate) fn input(text: &str, offset: usize, limits: SyntaxLimits) -> &[u8] {
+    let Some(rest) = text.as_bytes().get(offset..) else {
+        return &[];
+    };
+    let end = offset
+        .saturating_add(limits.source_bytes_max())
+        .min(text.len());
+    let boundary = text.floor_char_boundary(end);
+    if boundary > offset {
+        &rest[..boundary - offset]
+    } else {
+        &rest[..text.ceil_char_boundary(end) - offset]
     }
 }
 
@@ -242,6 +315,176 @@ mod tests {
     use crate::{SyntaxDocument, SyntaxLimits, SyntaxProvider, SyntaxSource, registry};
     use rift_core::ProjectPath;
     use std::ops::Range;
+
+    #[test]
+    fn input_edits_keep_both_equal_runs_across_many_blocks() {
+        for offset in [0, 4095, 4096, 4097, 16384] {
+            let prefix = "x".repeat(offset);
+            let suffix = "y".repeat(16384 - offset);
+            let edit = input_edit(
+                &format!("{prefix}é{suffix}"),
+                &format!("{prefix}è\n!{suffix}"),
+            )
+            .expect("edit");
+            assert_eq!(edit.start_byte, offset);
+            assert_eq!(edit.old_end_byte, offset + 2);
+            assert_eq!(edit.new_end_byte, offset + 4);
+            assert_eq!(edit.new_end_position, Point::new(1, 1));
+        }
+    }
+
+    #[test]
+    fn cancellation_stops_parser_walk_and_row_join() {
+        use crate::{SyntaxProgress, with_syntax_work};
+        use std::fmt::Write as _;
+        let path = ProjectPath::new("source.rs").expect("path");
+        let provider = registry::provider_for_extension("rs").expect("Rust");
+        let mut text = String::new();
+        for i in 0..2048 {
+            writeln!(text, "fn item{i}() {{}}").expect("source");
+        }
+        let limits = SyntaxLimits::DEFAULT.for_index();
+        let source = SyntaxSource {
+            path: &path,
+            text: &text,
+            identity: None,
+        };
+        for stop in [
+            SyntaxProgress::Parsing,
+            SyntaxProgress::Walking,
+            SyntaxProgress::Joining,
+        ] {
+            let mut held = HeldTree::default();
+            if stop == SyntaxProgress::Joining {
+                provider
+                    .analyze_held(source, limits, &mut held)
+                    .expect("held rows");
+            }
+            let changed = text.replace("item1000", "renamed");
+            let result = with_syntax_work(
+                move |stage| {
+                    if stage == stop {
+                        return rift_error::errors::index::workspace_cancelled().fail();
+                    }
+                    Ok(())
+                },
+                || {
+                    provider.analyze_held(
+                        SyntaxSource {
+                            text: &changed,
+                            ..source
+                        },
+                        limits,
+                        &mut held,
+                    )
+                },
+            );
+            assert_eq!(
+                result.expect_err("cancelled").slug(),
+                rift_error::errors::index::workspace_cancelled::SLUG
+            );
+        }
+    }
+
+    #[test]
+    fn secondary_walks_renew_their_allowances() {
+        for (extension, text, names) in [
+            (
+                "rs",
+                "macro_rules! id { ($i:item) => { $i } } id! { pub fn beacon() {} }",
+                &["beacon"][..],
+            ),
+            (
+                "rs",
+                "pub trait Café: where for<'a> &'a Self: IntoIterator { fn open(&self); }",
+                &["Café", "open"],
+            ),
+            ("c", "int a, b, c; int ***deep;", &["a", "b", "c", "deep"]),
+        ] {
+            let path = ProjectPath::new(format!("sample.{extension}")).expect("path");
+            let provider = registry::provider_for_extension(extension).expect("provider");
+            let source = SyntaxSource {
+                path: &path,
+                text,
+                identity: None,
+            };
+            let limits = SyntaxLimits::new(16, 1, 1).expect("limits").for_index();
+            let document = provider.analyze(source, limits).expect("indexed parts");
+            assert!(!document.has_errors(), "{text}");
+            for name in names {
+                assert!(
+                    document.symbols().iter().any(|row| row.name == *name),
+                    "{name}"
+                );
+            }
+            assert_eq!(
+                document.symbols(),
+                provider
+                    .analyze(source, SyntaxLimits::default())
+                    .expect("one part")
+                    .symbols()
+            );
+        }
+    }
+
+    #[test]
+    fn small_parts_keep_scopes_and_follow_edits_across_utf8_boundaries() {
+        for (extension, text) in [
+            (
+                "rs",
+                "fn start() { end(); }\nfn middle() { let _ = \"é🦊\"; }\nfn end() {}\n",
+            ),
+            (
+                "ts",
+                "function start() { end(); }\nfunction middle() { return \"é🦊\"; }\nfunction end() {}\n",
+            ),
+            (
+                "py",
+                "def start():\n    end()\ndef middle():\n    return \"é🦊\"\ndef end():\n    pass\n",
+            ),
+        ] {
+            let path = ProjectPath::new(format!("sample.{extension}")).expect("path");
+            let provider = registry::provider_for_extension(extension).expect("provider");
+            let limits = SyntaxLimits::new(1, 2, 1)
+                .expect("positive limits")
+                .for_index();
+            let mut held = HeldTree::default();
+            let identity =
+                rift_core::FileKey::released("fixture".into(), "1".into(), path.as_str().into());
+            for (edit, text) in [
+                text.to_owned(),
+                text.replace('é', "éè"),
+                text.replace("middle", "other"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let source = SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(&identity),
+                };
+                let expected = provider
+                    .analyze(source, SyntaxLimits::DEFAULT)
+                    .expect("one part");
+                let document = provider
+                    .analyze_held(source, limits, &mut held)
+                    .expect("parts");
+                assert!(!document.has_errors(), "{extension}");
+                assert_eq!(document.syntax_elements(), expected.syntax_elements());
+                assert_eq!(document.symbols(), expected.symbols());
+                assert_eq!(
+                    document.facts().static_facts(),
+                    expected.facts().static_facts()
+                );
+                assert_eq!(held.followed, edit != 0, "{extension} edit {edit}");
+                let encoded = document.facts().encode().expect("encode");
+                let restored = crate::SyntaxFacts::decode(text, identity.clone(), limits, &encoded)
+                    .expect("restore");
+                assert_eq!(&restored, document.facts());
+            }
+        }
+    }
 
     /// Rounds of random edits per language. Each changes one declaration and then breaks the
     /// result in a few places.
@@ -330,7 +573,7 @@ mod tests {
         let edited = held
             .parsed
             .as_ref()
-            .and_then(|parsed| parsed.reparse(&mut parser, text))
+            .and_then(|parsed| parsed.reparse(&mut parser, text, SyntaxLimits::DEFAULT))
             .map(|(tree, _)| tree);
         if let Some(edited) = &edited {
             assert_eq!(

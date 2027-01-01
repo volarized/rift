@@ -4,17 +4,17 @@ use std::fs;
 use std::path::Path;
 
 use rift_core::{LanguageFileSelections, ProjectPath, SourceVisibility, TextFileInclusion};
-use rift_index::{WorkspaceIndex, WorkspaceIndexLimits, WorkspaceIndexWarning};
+use rift_index::{WorkspaceIndex, WorkspaceIndexLimits};
 use rift_protocol::configuration::{SyntaxFrameworkConfiguration, WorkspaceConfiguration};
 use rift_protocol::read::PathPattern;
 use rift_syntax::{ShippedLanguage, SyntaxLimits, SyntaxOrigin, SyntaxSource};
 
 #[test]
-fn inline_template_aggregate_bound_refuses_partial_workspace_publication() {
+fn inline_template_keeps_its_interpolations_across_parts() {
     let fixture_file_key_1 = rift_core::FileKey::released(
         concat!(
             module_path!(),
-            "::inline_template_aggregate_bound_refuses_partial_workspace_publication"
+            "::inline_template_keeps_its_interpolations_across_parts"
         )
         .to_owned(),
         "1".to_owned(),
@@ -54,7 +54,7 @@ fn inline_template_aggregate_bound_refuses_partial_workspace_publication() {
         &LanguageFileSelections::from(&configuration),
     )
     .expect("bounded workspace index");
-    assert!(index.file(&path).is_none());
+    assert!(index.file(&path).is_some());
     assert_eq!(
         index.text_file(&path).expect("held text").content(),
         text,
@@ -68,12 +68,12 @@ fn inline_template_aggregate_bound_refuses_partial_workspace_publication() {
                 .into_iter()
                 .cloned()
                 .collect::<Vec<_>>()))
-            .expect("refused source syntax elements")
-            .is_none()
+            .expect("source syntax elements")
+            .expect("selected source")
+            .iter()
+            .any(|element| element.kind == "interpolation")
     );
-    assert!(index.warnings().iter().any(|warning| {
-        matches!(warning, WorkspaceIndexWarning::SyntaxTooLarge { path: refused, .. } if refused == &path)
-    }));
+    assert!(index.warnings().is_empty());
 
     let accepted = build(root, &WorkspaceConfiguration::default());
     let file = accepted.file(&path).expect("accepted source");

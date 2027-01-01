@@ -208,14 +208,14 @@ pub fn append_angular_templates(
     if !document.facts().parsed_from(source) {
         return errors::syntax::facts_range_invalid().fail();
     }
-    if document.syntax_elements().len() > limits.syntax_elements_max() {
+    if !limits.accepts_rows(document.syntax_elements().len()) {
         return errors::syntax::too_many_syntax_elements()
             .path(source.path)
             .syntax_elements_max(limits.syntax_elements_max())
             .fail();
     }
     crate::embedded::admit_depth(source, limits, 0, document)?;
-    if ranges.len() > limits.syntax_elements_max() {
+    if !limits.accepts_rows(ranges.len()) {
         return errors::syntax::too_many_syntax_elements()
             .path(source.path)
             .syntax_elements_max(limits.syntax_elements_max())

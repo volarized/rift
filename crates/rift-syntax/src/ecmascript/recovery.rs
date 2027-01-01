@@ -6,7 +6,7 @@
 //! again without that body's interior keeps every byte offset and loses only what the body
 //! declares.
 
-use rift_core::LoopBudget;
+use crate::provider::RowBudget;
 use tree_sitter::{Node, Parser, Tree};
 
 use crate::EcmaScriptNodeKind;
@@ -24,9 +24,10 @@ const BODIES_MAX: usize = 64;
 pub(crate) fn parse(
     parser: &mut Parser,
     text: &str,
+    limits: SyntaxLimits,
     mut held: Option<&mut crate::HeldTree>,
 ) -> Option<(Tree, bool)> {
-    let first = crate::held_tree::parse(parser, text, held.as_deref_mut())?;
+    let first = crate::held_tree::parse(parser, text, limits, held.as_deref_mut())?;
     if !first.root_node().is_error() {
         return Some((first, false));
     }
@@ -69,7 +70,7 @@ pub(crate) fn parse(
         if parser.set_included_ranges(&included).is_err() {
             break;
         }
-        let Some(tree) = parser.parse(text, None) else {
+        let Some(tree) = crate::held_tree::parse(parser, text, limits, None) else {
             break;
         };
         if !tree.root_node().has_error() {
@@ -98,7 +99,7 @@ pub(super) fn parse_typescript(
     limits: SyntaxLimits,
     mut held: Option<&mut crate::HeldTree>,
 ) -> Option<(Tree, bool)> {
-    let (tree, omitted_bodies) = parse(parser, source, held.as_deref_mut())?;
+    let (tree, omitted_bodies) = parse(parser, source, limits, held.as_deref_mut())?;
     if omitted_bodies || !tree.root_node().has_error() {
         return Some((tree, omitted_bodies));
     }
@@ -118,13 +119,13 @@ fn contextual_reexports(
     source: &str,
     limits: SyntaxLimits,
 ) -> Option<Tree> {
-    let mut budget = LoopBudget::new(limits.syntax_elements_max());
+    let mut budget = RowBudget::new(limits);
     budget.consume().ok()?;
     let mut pending = vec![(root, 0)];
     let mut names = Vec::new();
     let mut cursor = root.walk();
     while let Some((node, depth)) = pending.pop() {
-        if depth > limits.syntax_depth_max() {
+        if !limits.accepts_depth(depth) {
             return None;
         }
         let reexport = node.kind() == EcmaScriptNodeKind::ExportStatement.as_str()
@@ -151,15 +152,14 @@ fn contextual_reexports(
     for start in names {
         checked[start] = b'_';
     }
-    parser
-        .parse(&checked, None)
+    crate::held_tree::parse(parser, std::str::from_utf8(&checked).ok()?, limits, None)
         .filter(|tree| !tree.root_node().has_error())
 }
 
 fn contextual_names(
     clause: Node<'_>,
     source: &str,
-    budget: &mut LoopBudget,
+    budget: &mut RowBudget,
     names: &mut Vec<usize>,
     depth: usize,
     limits: SyntaxLimits,
@@ -177,7 +177,7 @@ fn contextual_names(
     let mut after_separator = false;
     let mut name = None;
     while let Some((node, depth)) = pending.pop() {
-        if depth > limits.syntax_depth_max() {
+        if !limits.accepts_depth(depth) {
             return None;
         }
         let kind = node.kind_id();

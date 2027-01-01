@@ -1,15 +1,14 @@
 //! The bounds a large workspace meets first, proven through the served surface: the
 //! lexical publication, the `[source] workspace_size` key,
-//! one file a syntax provider refuses under its own bounds, one file the Contribution
+//! one file spanning two depth bands, one file the Contribution
 //! contract refuses, and the file bound on `search`'s `paths.force_include`.
 //!
 //! A workspace past `workspace_size` refuses to build naming the key and its maximum, and
 //! the same workspace under the default serves; lowering `workspace_size` on a served
 //! workspace fails the rebuild. A read reports indexing progress while the rebuild is
 //! pending and the size violation once the rebuild fails.
-//! A workspace holding one file past the syntax depth bound still answers
-//! `search` from its other file, and from the deep file's text alone; raising
-//! `[providers.syntax] max_depth` parses it. A force-included file the
+//! A deep file answers by text and declaration under different part sizes.
+//! A force-included file the
 //! Contribution contract refuses is left out, and the answer names it. A
 //! `force_include` matching more files than its bound refuses naming the field, the bound,
 //! and the count.
@@ -57,7 +56,7 @@ fn borrowed(files: &[(String, String)]) -> Vec<(&str, &str)> {
         .collect()
 }
 
-/// A Rust source whose syntax tree runs deeper than the provider accepts.
+/// A Rust source whose syntax tree spans two depth bands.
 fn deep_source() -> String {
     format!(
         "pub fn deep() -> i32 {{ {open}1{close} }}\n",
@@ -170,7 +169,7 @@ async fn a_workspace_serves_all_lexical_files() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_file_past_a_syntax_bound_answers_by_its_text_and_the_rest_serves() -> TestResult {
+async fn a_deep_file_answers_by_text_and_declaration() -> TestResult {
     let deep = deep_source();
     let (_directory, client, server_task) = served_workspace(
         &[
@@ -187,12 +186,14 @@ async fn a_file_past_a_syntax_bound_answers_by_its_text_and_the_rest_serves() ->
         &client,
         "deep",
         "the deep file's text never answered search",
-        |answer, _| hit_paths(answer).contains(&"src/deep.rs"),
+        |answer, _| {
+            hit_paths(answer).contains(&"src/deep.rs") && declares(answer, "src/deep.rs", "deep")
+        },
     )
     .await?;
     assert!(
-        !declares(&held, "src/deep.rs", "deep"),
-        "no declaration of the deep file is extracted: {held:#}"
+        declares(&held, "src/deep.rs", "deep"),
+        "the deep declaration answers: {held:#}"
     );
 
     client.cancel().await?;
@@ -201,7 +202,7 @@ async fn a_file_past_a_syntax_bound_answers_by_its_text_and_the_rest_serves() ->
 }
 
 #[tokio::test]
-async fn a_raised_providers_syntax_bound_parses_the_file_the_default_refuses() -> TestResult {
+async fn a_single_depth_band_gives_the_same_declaration() -> TestResult {
     let deep = deep_source();
     let (_directory, client, server_task) = served_workspace(
         &[

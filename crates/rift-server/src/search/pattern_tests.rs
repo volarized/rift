@@ -940,12 +940,11 @@ async fn paths_narrow_the_verified_files() -> TestResult {
     Ok(())
 }
 
-/// A service over `root` whose syntax provider parses at most 2kb of one source, under
+/// A service over `root` whose syntax provider reads 2kb at a time, under
 /// `strategy`.
 fn service_under(root: &std::path::Path, strategy: LargeFileStrategy) -> TestResult<ReadService> {
     let limits = WorkspaceIndexLimits::default()
-        .with_syntax(rift_syntax::SyntaxLimits::new(2_048, 250_000, 512)?)
-        .with_large_files(strategy);
+        .with_syntax(rift_syntax::SyntaxLimits::new(2_048, 250_000, 512)?);
     let include = TextFileInclusion::default().include().to_vec();
     Ok(ReadService::build(
         root,
@@ -978,11 +977,8 @@ fn large_tree() -> TestResult<TempDir> {
     Ok(directory)
 }
 
-/// Under `split`, a file past the parse bound answers a pattern from its held text. A bound
-/// left its declarations out, so no answer names it (D37); a request that names the file
-/// itself still gets the `large_file_unparsed` warning that says why it holds no declaration.
 #[test]
-fn split_verifies_unparsed_text_and_names_it_only_where_selected() -> TestResult {
+fn split_verifies_text_and_declarations_across_parts() -> TestResult {
     let directory = large_tree()?;
     let service = service_under(directory.path(), LargeFileStrategy::Split)?;
     let result = service.search(
@@ -1006,25 +1002,13 @@ fn split_verifies_unparsed_text_and_names_it_only_where_selected() -> TestResult
         result.warnings
     );
     assert_eq!(
-        crate::read::tests::declared(&service, "HUGE")?,
-        json!([]),
-        "no declaration of huge.rs was extracted"
+        crate::read::tests::declared(&service, "HUGE")?
+            .as_array()
+            .map(Vec::len),
+        Some(1),
+        "a file past the syntax boundary still declares HUGE"
     );
-    let selected = crate::read::source_warnings(service.index().warnings());
-    let [ReadWarning::LargeFileUnparsed { files, detail }] = selected.as_slice() else {
-        return Err(format!("one warning names the unparsed file: {selected:?}").into());
-    };
-    assert_eq!(
-        files,
-        &[
-            rift_protocol::read::SourceAddress::parse("rift://source?namespace=local&path=huge.rs")
-                .expect("source address")
-        ]
-    );
-    assert!(
-        detail.contains("1 past [providers.syntax] max_file;"),
-        "{detail}"
-    );
+    assert!(crate::read::source_warnings(service.index().warnings()).is_empty());
     Ok(())
 }
 
@@ -1065,6 +1049,12 @@ fn skip_counts_the_selected_files_text_search_leaves_out() -> TestResult {
             .map(Vec::len),
         Some(1),
         "a skipped file's declaration still answers"
+    );
+    assert_eq!(
+        crate::read::tests::declared(&service, "HUGE")?
+            .as_array()
+            .map(Vec::len),
+        Some(1)
     );
     Ok(())
 }

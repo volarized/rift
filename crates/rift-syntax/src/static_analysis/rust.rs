@@ -1,5 +1,7 @@
 mod attributes;
 mod imports;
+#[cfg(test)]
+pub(super) use imports::IMPORT_STEPS;
 mod macro_scopes;
 mod macros;
 mod references;
@@ -351,28 +353,19 @@ fn resolve_value_kinds() -> ValueKinds {
 }
 
 impl Kinds {
+    pub(super) fn opaque(&self, node: tree_sitter::Node<'_>) -> bool {
+        node.kind_id() == self.macro_definition
+    }
+
     pub(super) fn record<'source>(
         &self,
         visited: Visited<'_, '_>,
         source: &'source str,
         facts: &mut StaticFactsParts,
-        budget: &mut rift_core::LoopBudget,
+        budget: &mut crate::provider::RowBudget,
         macros: &mut Macros<'source>,
     ) -> Result<(), RiftError> {
         let syntax_element = visited.syntax_element();
-        let mut ancestor = Some(visited);
-        // The shared walk already bounds parent depth. Opaque macro contents and
-        // parser recovery subtrees cannot establish executable facts.
-        while let Some(current) = ancestor {
-            let element = current.syntax_element();
-            if (element.kind_id() == self.macro_definition && element != syntax_element)
-                || element.is_error()
-                || element.is_missing()
-            {
-                return Ok(());
-            }
-            ancestor = current.parent();
-        }
         let id = syntax_element.kind_id();
         if id == self.macro_definition {
             self.record_macro_definition(visited, source, macros)?;

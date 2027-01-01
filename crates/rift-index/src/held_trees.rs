@@ -10,21 +10,10 @@ use rift_syntax::{HeldTree, SyntaxProvider};
 /// the bytes of its source, which a smaller file does not repay in parse time.
 pub(crate) const HELD_FILE_BYTES_MIN: usize = 256 << 10;
 
-/// Source bytes up to which the tree of a file is made ahead of its first edit. A larger one
-/// would take the room of several files, and is made at the first edit.
-pub(crate) const HELD_AHEAD_FILE_BYTES_MAX: usize = 1 << 20;
+/// From this size keep the tree on the initial parse instead of parsing again at idle.
+pub(crate) const HELD_ON_BUILD_BYTES_MIN: usize = 1 << 20;
 
-/// Source bytes of all files whose trees are kept together. The file edited last keeps its
-/// tree at any size.
-const HELD_BYTES_MAX: usize = 4 << 20;
-
-/// Bytes of the rows all held files keep together to walk their next text. A walk without them
-/// still reads the held tree, so the rows of a file go before its tree. The file edited last
-/// keeps its rows at any size.
-const HELD_ROW_BYTES_MAX: usize = 64 << 20;
-
-/// `cache.held.size`: bytes the held files keep between two edits, as source text and as the
-/// rows of their walks. The memory of the parse trees themselves has no reading.
+/// The retained source, estimated tree and measured walk bytes.
 static HELD_SIZE: rift_tracing::ObservableUpDownCounter<1> =
     rift_tracing::ObservableUpDownCounter::declare(
         crate::database_thread::SCOPE,
@@ -37,6 +26,7 @@ static HELD_SIZE: rift_tracing::ObservableUpDownCounter<1> =
 #[derive(Debug, Default)]
 struct HeldSize {
     source: AtomicU64,
+    trees: AtomicU64,
     rows: AtomicU64,
 }
 
@@ -54,6 +44,7 @@ impl Default for HeldSizeReading {
         let reading = HELD_SIZE.observe(move |observation| {
             if let Some(size) = observed.upgrade() {
                 observation.observe(["HeldSources"], size.source.load(Ordering::Relaxed));
+                observation.observe(["HeldTrees"], size.trees.load(Ordering::Relaxed));
                 observation.observe(["HeldRows"], size.rows.load(Ordering::Relaxed));
             }
         });
@@ -70,6 +61,9 @@ impl HeldSizeReading {
             u64::try_from(held.0.iter().map(bytes).sum::<usize>()).unwrap_or(u64::MAX)
         };
         let source = total(|file| file.bytes);
+        self.size
+            .trees
+            .store(total(|file| file.tree.tree_bytes()), Ordering::Relaxed);
         let rows = total(|file| file.row_bytes);
         self.size.source.store(source, Ordering::Relaxed);
         self.size.rows.store(rows, Ordering::Relaxed);
@@ -92,6 +86,7 @@ struct FileTree {
     provider: usize,
     bytes: usize,
     row_bytes: usize,
+    ahead: bool,
     tree: HeldTree,
 }
 
@@ -106,82 +101,91 @@ impl HeldTrees {
             .map_or_else(HeldTree::default, |index| self.0.remove(index).tree)
     }
 
-    /// Holds the tree of a file of `bytes` as the last one, and drops the files edited longest
-    /// ago while all together exceed `HELD_BYTES_MAX`.
+    /// Keep recently edited files first in priority. Drop older rows before trees.
     pub(crate) fn hold(
         &mut self,
         path: &ProjectPath,
         provider: &dyn SyntaxProvider,
-        bytes: usize,
+        limit: u64,
         tree: HeldTree,
     ) {
-        if tree.is_empty() {
+        let file = FileTree::new(path, provider, tree);
+        if file.tree.is_empty() || file.charge() > limit {
             return;
         }
         drop(self.take(path, provider));
-        self.0.push(FileTree::new(path, provider, bytes, tree));
-        drop_rows(&mut self.0, HELD_ROW_BYTES_MAX);
-        let mut total = self.0.iter().map(|held| held.bytes).sum::<usize>();
-        while total > HELD_BYTES_MAX && self.0.len() > 1 {
-            total -= self.0.remove(0).bytes;
+        self.0.push(file);
+        let trees = self.0.iter().map(FileTree::tree_charge).sum::<u64>();
+        drop_rows(
+            &mut self.0,
+            usize::try_from(limit.saturating_sub(trees)).unwrap_or(usize::MAX),
+        );
+        let mut total = self.total();
+        while total > limit {
+            total -= self.0.remove(0).charge();
         }
     }
 
-    /// Whether [`Self::hold_ahead`] would hold a tree of `path`: none is held yet, and it fits
-    /// beside all others.
-    pub(crate) fn has_room(
-        &self,
-        path: &ProjectPath,
-        provider: &dyn SyntaxProvider,
-        bytes: usize,
-    ) -> bool {
-        let provider = address(provider);
-        let mut total = bytes;
-        for held in &self.0 {
-            if held.provider == provider && held.path == *path {
-                return false;
-            }
-            total += held.bytes;
-        }
-        total <= HELD_BYTES_MAX
+    /// Reclaim speculative parses across the server before building a large graph.
+    pub(crate) fn release_ahead(&mut self) {
+        self.0.retain(|file| !file.ahead);
     }
 
-    /// Holds the tree of a file nobody edited yet, as the first one to go. It replaces and
-    /// drops no other tree. Answers whether it is held.
+    pub(crate) fn total(&self) -> u64 {
+        self.0.iter().map(FileTree::charge).sum()
+    }
+
+    pub(crate) fn contains(&self, path: &ProjectPath, provider: &dyn SyntaxProvider) -> bool {
+        self.0
+            .iter()
+            .any(|file| file.provider == address(provider) && file.path == *path)
+    }
+
+    /// An idle parse can take free space only.
     pub(crate) fn hold_ahead(
         &mut self,
         path: &ProjectPath,
         provider: &dyn SyntaxProvider,
-        bytes: usize,
-        mut tree: HeldTree,
+        limit: u64,
+        tree: HeldTree,
     ) -> bool {
-        if tree.is_empty() || !self.has_room(path, provider, bytes) {
+        if tree.is_empty() || self.contains(path, provider) {
             return false;
         }
-        let rows = self.0.iter().map(|held| held.row_bytes).sum::<usize>();
-        if rows + tree.row_bytes() > HELD_ROW_BYTES_MAX {
-            tree.drop_rows();
+        let file = FileTree::new(path, provider, tree);
+        if self.total().saturating_add(file.charge()) > limit {
+            return false;
         }
-        let ahead = FileTree::new(path, provider, bytes, tree);
-        self.0.insert(0, ahead);
+        self.0.insert(
+            0,
+            FileTree {
+                ahead: true,
+                ..file
+            },
+        );
         true
     }
 }
 
 impl FileTree {
-    fn new(
-        path: &ProjectPath,
-        provider: &dyn SyntaxProvider,
-        bytes: usize,
-        tree: HeldTree,
-    ) -> Self {
+    fn new(path: &ProjectPath, provider: &dyn SyntaxProvider, tree: HeldTree) -> Self {
         Self {
             path: path.clone(),
             provider: address(provider),
-            bytes,
+            bytes: tree.source_bytes(),
             row_bytes: tree.row_bytes(),
+            ahead: false,
             tree,
         }
+    }
+
+    fn tree_charge(&self) -> u64 {
+        u64::try_from(self.bytes.saturating_add(self.tree.tree_bytes())).unwrap_or(u64::MAX)
+    }
+
+    fn charge(&self) -> u64 {
+        self.tree_charge()
+            .saturating_add(u64::try_from(self.row_bytes).unwrap_or(u64::MAX))
     }
 }
 
@@ -240,7 +244,7 @@ mod tests {
         });
         let mut held = HeldTrees::default();
         for (path, tree) in paths {
-            held.hold(&path, provider, 1, tree);
+            held.hold(&path, provider, u64::MAX, tree);
         }
         let rows = held.0[0].row_bytes;
         assert!(rows > 0, "a walk keeps its rows");
@@ -261,22 +265,42 @@ mod tests {
         let provider = registry::provider_for_extension("rs").expect("the Rust provider");
         let [first, second, third] =
             ["first.rs", "second.rs", "third.rs"].map(|path| ProjectPath::new(path).expect("path"));
-        let half = HELD_BYTES_MAX / 2;
+        let one = FileTree::new(&first, provider, tree(&first, provider));
+        let limit = one.tree_charge() * 2 + u64::try_from(one.row_bytes).expect("rows");
         let mut held = HeldTrees::default();
         for path in [&first, &second, &first, &third] {
-            held.hold(path, provider, half, tree(path, provider));
+            held.hold(path, provider, limit, tree(path, provider));
         }
         assert!(held.take(&second, provider).is_empty());
         assert!(!held.take(&first, provider).is_empty());
         assert!(!held.take(&third, provider).is_empty());
         assert!(held.take(&third, provider).is_empty());
-        held.hold(
-            &second,
-            provider,
-            2 * HELD_BYTES_MAX,
-            tree(&second, provider),
-        );
-        assert!(!held.take(&second, provider).is_empty());
+        held.hold(&second, provider, one.charge() - 1, tree(&second, provider));
+        assert!(held.take(&second, provider).is_empty());
+    }
+
+    #[test]
+    fn a_failed_parse_charges_the_original_source() {
+        let provider = registry::provider_for_extension("rs").expect("Rust");
+        let path = ProjectPath::new("source.rs").expect("path");
+        let mut held = HeldTree::default();
+        let original = format!("//{}\nfn kept() {{}}", "x".repeat(5 << 20));
+        for text in [original.as_str(), "fn broken("] {
+            provider
+                .analyze_held(
+                    SyntaxSource {
+                        path: &path,
+                        text,
+                        identity: None,
+                    },
+                    SyntaxLimits::DEFAULT.for_index(),
+                    &mut held,
+                )
+                .expect("document");
+        }
+        let file = FileTree::new(&path, provider, held);
+        assert_eq!(file.bytes, original.len());
+        assert!(file.charge() > u64::try_from(original.len()).expect("bytes"));
     }
 
     /// A tree made ahead takes free room alone, and gives it up before any edited file does.
@@ -285,21 +309,31 @@ mod tests {
         let provider = registry::provider_for_extension("rs").expect("the Rust provider");
         let [first, second, third] =
             ["first.rs", "second.rs", "third.rs"].map(|path| ProjectPath::new(path).expect("path"));
-        let half = HELD_BYTES_MAX / 2;
+        let sample = FileTree::new(&first, provider, tree(&first, provider));
+        let one = sample.charge();
+        let limit = one * 2;
         let mut held = HeldTrees::default();
-        let ahead = |held: &mut HeldTrees, path: &ProjectPath, bytes: usize| {
-            held.hold_ahead(path, provider, bytes, tree(path, provider))
+        let ahead = |held: &mut HeldTrees, path: &ProjectPath, budget| {
+            held.hold_ahead(path, provider, budget, tree(path, provider))
         };
-        held.hold(&first, provider, half, tree(&first, provider));
+        assert!(!ahead(&mut held, &first, one - 1));
+        assert!(ahead(&mut held, &first, one));
+        assert!(!held.take(&first, provider).is_empty());
+        held.hold(&first, provider, limit, tree(&first, provider));
         assert!(
-            !ahead(&mut held, &first, 1),
+            !ahead(&mut held, &first, limit),
             "an edited file keeps its tree"
         );
-        assert!(!ahead(&mut held, &second, half + 1), "no room");
-        assert!(ahead(&mut held, &second, half));
-        assert!(!ahead(&mut held, &third, 1), "no room is left");
+        assert!(!ahead(&mut held, &second, limit - 1), "no room");
+        assert!(ahead(&mut held, &second, limit));
+        assert!(!ahead(&mut held, &third, limit), "no room is left");
 
-        held.hold(&third, provider, half, tree(&third, provider));
+        held.hold(
+            &third,
+            provider,
+            one + sample.tree_charge(),
+            tree(&third, provider),
+        );
         assert!(held.take(&second, provider).is_empty());
         assert!(!held.take(&first, provider).is_empty());
         assert!(!held.take(&third, provider).is_empty());

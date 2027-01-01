@@ -33,7 +33,7 @@ pub(crate) fn document_held(
     held: Option<&mut crate::HeldTree>,
 ) -> Result<SyntaxDocument, RiftError> {
     let mut parser = parser(source, limits, grammar, &[])?;
-    let tree = crate::held_tree::parse(&mut parser, source.text, held)
+    let tree = crate::held_tree::parse(&mut parser, source.text, limits, held)
         .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
     extracted(&tree, source, limits, language, rules)
 }
@@ -64,9 +64,13 @@ pub(crate) fn tree(
     grammar: &Grammar,
     included: &[Range],
 ) -> Result<Tree, RiftError> {
-    parser(source, limits, grammar, included)?
-        .parse(source.text, None)
-        .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())
+    crate::held_tree::parse(
+        &mut parser(source, limits, grammar, included)?,
+        source.text,
+        limits,
+        None,
+    )
+    .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())
 }
 
 /// The parser of `grammar` over `included` for a source `limits` admit.

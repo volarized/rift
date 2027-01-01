@@ -25,11 +25,11 @@ pub enum SyntaxBound {
     CapturesMax,
 }
 
-/// Bytes accepted from one source under the default `[providers.syntax]` table.
+/// Bytes accepted in one part under the default `[providers.syntax]` table.
 pub(crate) const SOURCE_BYTES_MAX_DEFAULT: usize = bound(SYNTAX_FILE_BYTES_DEFAULT);
-/// Syntax syntax elements accepted from one source under the default `[providers.syntax]` table.
+/// Syntax elements accepted in one part under the default `[providers.syntax]` table.
 pub(crate) const SYNTAX_ELEMENTS_MAX_DEFAULT: usize = bound(SYNTAX_ELEMENTS_DEFAULT);
-/// Syntax depth accepted from one source under the default `[providers.syntax]` table.
+/// Syntax depth accepted in one part under the default `[providers.syntax]` table.
 pub(crate) const SYNTAX_DEPTH_MAX_DEFAULT: usize = bound(SYNTAX_DEPTH_DEFAULT);
 
 /// One configured bound as an in-memory count. A bound past the address space
@@ -63,12 +63,13 @@ pub struct SyntaxSource<'a> {
 }
 
 /// Bounded syntax acceptance limits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[allow(clippy::struct_field_names)]
 pub struct SyntaxLimits {
     source_bytes_max: usize,
     syntax_elements_max: usize,
     syntax_depth_max: usize,
+    by_part: bool,
 }
 
 impl SyntaxLimits {
@@ -102,6 +103,7 @@ impl SyntaxLimits {
             source_bytes_max,
             syntax_elements_max,
             syntax_depth_max,
+            by_part: false,
         })
     }
 
@@ -153,6 +155,7 @@ impl SyntaxLimits {
             source_bytes_max,
             syntax_elements_max,
             syntax_depth_max,
+            by_part: false,
         }
     }
 
@@ -174,20 +177,106 @@ impl SyntaxLimits {
         self.syntax_depth_max
     }
 
-    /// Refuses a source larger than these bounds accept, before any parse.
+    /// Applies the bounds to successive parts of an indexed file. A standalone
+    /// request for one bounded unit still has to fit in that unit.
+    #[must_use]
+    pub const fn for_index(self) -> Self {
+        Self {
+            by_part: true,
+            ..self
+        }
+    }
+
+    pub(crate) const fn by_part(self) -> bool {
+        self.by_part
+    }
+
+    pub(crate) const fn accepts_bytes(self, bytes: usize) -> bool {
+        bytes <= u32::MAX as usize && (self.by_part || bytes <= self.source_bytes_max)
+    }
+
+    pub(crate) const fn accepts_rows(self, rows: usize) -> bool {
+        self.by_part || rows <= self.syntax_elements_max
+    }
+
+    pub(crate) const fn accepts_depth(self, depth: usize) -> bool {
+        self.by_part || depth <= self.syntax_depth_max
+    }
+
+    /// A parent chain on a joined tree cannot visit more nodes than the tree holds.
+    pub(crate) fn ancestor_steps(self, root: tree_sitter::Node<'_>) -> usize {
+        if self.by_part {
+            root.descendant_count()
+        } else {
+            self.syntax_depth_max
+        }
+    }
+
+    /// Charge work across part boundaries. A standalone unit has only one allowance.
+    pub(crate) fn advance(self, used: usize, amount: usize, maximum: usize) -> Option<usize> {
+        let next = used.checked_add(amount)?;
+        if self.by_part {
+            Some(next % maximum)
+        } else {
+            (next <= maximum).then_some(next)
+        }
+    }
+
+    /// Checks the input before handing byte offsets to Tree-sitter.
     ///
     /// # Errors
     ///
     /// Returns [`RiftError`] naming the source's size and the bound when it is larger.
     pub(crate) fn admit_source(self, source: SyntaxSource<'_>) -> Result<(), RiftError> {
-        if source.text.len() > self.source_bytes_max {
+        if !self.accepts_bytes(source.text.len()) {
             return errors::syntax::source_too_large()
                 .path(source.path)
                 .source_bytes(source.text.len())
-                .source_bytes_max(self.source_bytes_max)
+                .source_bytes_max(if self.by_part {
+                    u32::MAX as usize
+                } else {
+                    self.source_bytes_max
+                })
                 .fail();
         }
         Ok(())
+    }
+}
+
+/// Work on rows that a single visit can expand into (for instance the leaves
+/// of a Rust use group). Charge copies of path components as well as visits.
+pub(crate) struct RowBudget {
+    limits: SyntaxLimits,
+    part: rift_core::LoopBudget,
+    completed: usize,
+    repeated: crate::extract::RepeatedNames,
+}
+
+impl RowBudget {
+    pub(crate) fn new(limits: SyntaxLimits) -> Self {
+        Self {
+            limits,
+            part: rift_core::LoopBudget::new(limits.syntax_elements_max()),
+            completed: 0,
+            repeated: crate::extract::RepeatedNames::within(limits),
+        }
+    }
+
+    pub(crate) fn consume(&mut self) -> Result<(), RiftError> {
+        if self.part.remaining() == 0 && self.limits.by_part() {
+            let count = self.part.consumed();
+            self.repeated
+                .count(std::mem::size_of::<crate::ByteRange>(), count)?;
+            self.completed += count;
+            self.part = rift_core::LoopBudget::new(count);
+        }
+        self.part
+            .consume()
+            .map_err(|_| errors::syntax::facts_count_exceeded().error())
+    }
+
+    pub(crate) fn consumed(&self) -> usize {
+        self.completed + self.part.consumed()
     }
 }
 
@@ -279,6 +368,29 @@ mod tests {
         assert_eq!(accepted.source_bytes_max(), 3);
         assert_eq!(accepted.syntax_elements_max(), 4);
         assert_eq!(accepted.syntax_depth_max(), 5);
+    }
+
+    #[test]
+    fn indexed_parts_use_the_configured_sizes() {
+        let limits = SyntaxLimits::from_configuration(&SyntaxConfiguration {
+            max_file: rift_protocol::configuration::ByteSize::from_bytes(7),
+            max_syntax_elements: 3,
+            max_depth: 2,
+            ..SyntaxConfiguration::default()
+        })
+        .expect("bounds")
+        .for_index();
+        assert_eq!(limits.source_bytes_max(), 7);
+        assert_eq!(limits.syntax_elements_max(), 3);
+        assert_eq!(limits.syntax_depth_max(), 2);
+        let text = "123456éabcdefghi";
+        let first = crate::held_tree::input(text, 0, limits);
+        assert_eq!(first, b"123456");
+        assert_eq!(
+            crate::held_tree::input(text, first.len(), limits),
+            "éabcde".as_bytes()
+        );
+        assert!(crate::held_tree::input(text, text.len(), limits).is_empty());
     }
 
     #[test]

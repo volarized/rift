@@ -450,11 +450,17 @@ impl Join {
         for part in Part::all() {
             let range = bounds.rows(part);
             match part {
-                Part::Walked(_) => rows.extend(walked.by_ref().take(range.len())),
+                Part::Walked(_) => {
+                    for row in walked.by_ref().take(range.len()) {
+                        crate::work::joining(rows.len())?;
+                        rows.push(row);
+                    }
+                }
                 Part::Kept(_) => {
                     kept.by_ref().take(range.start - taken).for_each(drop);
                     taken = range.end;
                     for row in kept.by_ref().take(range.len()) {
+                        crate::work::joining(rows.len())?;
                         rows.push(row.moved(self.place)?);
                     }
                 }

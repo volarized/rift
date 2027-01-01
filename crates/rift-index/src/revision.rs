@@ -77,7 +77,7 @@ impl WorkspaceIndex {
         visibility: &SourceVisibility,
         (commits_max, policy): (usize, &str),
         cache: &crate::WorkspaceContentCache,
-        (files_written, cancelled): (&crate::FileProgress, &dyn Fn() -> bool),
+        (files_written, cancelled): (&crate::FileProgress, &(dyn Fn() -> bool + Sync)),
     ) -> Result<(), RiftError> {
         if !cache.has_repository() {
             files_written.skip(crate::WriteStep::Syntax);
@@ -135,7 +135,12 @@ impl WorkspaceIndex {
                         (cache, true),
                         &mut |file, limit| repository.blob_bytes(file, limit).map(Some),
                     )?;
-                    batch.hold_unparsed_sources(source.into_iter().collect(), bounds, cache)?;
+                    batch.hold_unparsed_sources(
+                        source.into_iter().collect(),
+                        bounds,
+                        cache,
+                        cancelled,
+                    )?;
                 }
                 // A batch's facts are written by one flush, so its files count together.
                 cache.flush_repository()?;
@@ -358,7 +363,7 @@ impl WorkspaceIndex {
     /// Builds one selected Git index or commit through the shared source selection.
     ///
     /// The first signal is asked on the calling thread, before each file, so a caller can also
-    /// pause there. The second is asked on many threads, by the work after the last file.
+    /// pause there. The second is asked by workers during parsing and after the last file.
     ///
     /// # Errors
     /// Refuses incomplete inventories, invalid paths, configuration or analysis bounds, and a
@@ -472,7 +477,7 @@ impl WorkspaceIndex {
                         repository.blob_bytes(file, bytes_max).map(Some)
                     }
                 },
-                cancelled,
+                (cancelled, ended),
             )?;
             refuse_cancelled(cancelled)?;
             let requested = contents.module_source_paths(
@@ -722,7 +727,7 @@ pub(crate) fn hold_revision_files(
         &crate::WorkspaceContentCache,
     ),
     read: &mut CommittedBytes<'_>,
-    cancelled: &dyn Fn() -> bool,
+    (cancelled, ended): BuildSignals<'_>,
 ) -> Result<(), RiftError> {
     let batch_files = if source_parsers() > 1 {
         PARSE_BATCH_FILES
@@ -745,7 +750,7 @@ pub(crate) fn hold_revision_files(
             Ok(source) => unparsed.extend(source),
             Err(error) => {
                 // A file before this one that does not parse fails the build first.
-                contents.hold_unparsed_sources(unparsed, limits, cache)?;
+                contents.hold_unparsed_sources(unparsed, limits, cache, ended)?;
                 return Err(error);
             }
         }
@@ -753,10 +758,10 @@ pub(crate) fn hold_revision_files(
         // the limit is asked of parsed files.
         let is_full = contents.held_count().saturating_add(unparsed.len()) >= limits.files_max();
         if unparsed.len() >= batch_files || is_full {
-            contents.hold_unparsed_sources(std::mem::take(&mut unparsed), limits, cache)?;
+            contents.hold_unparsed_sources(std::mem::take(&mut unparsed), limits, cache, ended)?;
         }
     }
-    contents.hold_unparsed_sources(unparsed, limits, cache)
+    contents.hold_unparsed_sources(unparsed, limits, cache, ended)
 }
 
 /// Refuses the file at `path` when the `held_count` files held before it reach the limit.
@@ -1228,6 +1233,47 @@ path = "src/lib.rs"
 
     /// The documentation of a commit asks the second signal at each file it can come from.
     #[test]
+    fn a_revision_checks_cancellation_before_another_parser_reservation() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let directory = committed_module_workspace();
+        fs::write(
+            directory.path().join("src/from.rs"),
+            format!("pub fn beacon() {{}}\n{}", " ".repeat(1 << 19)),
+        )
+        .expect("source");
+        commit_all(directory.path(), "extend source");
+        let (repository, head) = open_head(directory.path());
+        let selected = repository
+            .select_source(rift_history::GitSourceState::Commit(head), None)
+            .expect("selected commit");
+        let listed = selected.files(&|_| true).expect("every file");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&attempts);
+        let mut cache = crate::WorkspaceContentCache::default();
+        cache.syntax_memory = crate::syntax_memory::SyntaxMemory::new(1 << 30, move |_| {
+            (count.fetch_add(1, Ordering::Relaxed) > 0).then(|| Box::new(()) as Box<dyn Send>)
+        });
+        let error = WorkspaceIndex::at_source_selection(
+            &selected,
+            WorkspaceIndexLimits::default(),
+            (&listed, &SourceVisibility::default()),
+            (
+                &rift_core::TextFileInclusion::default(),
+                &rift_core::LanguageFileSelections::default(),
+            ),
+            cache,
+            &|_| true,
+            (&|| false, &|| attempts.load(Ordering::Relaxed) > 0),
+        )
+        .expect_err("cancelled");
+        assert_eq!(error.slug(), errors::index::workspace_cancelled::SLUG);
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn the_documentation_of_a_commit_ends_with_its_build() {
         let directory = committed_module_workspace();
         let (repository, head) = open_head(directory.path());
@@ -1313,7 +1359,8 @@ path = "src/lib.rs"
         let limits = WorkspaceIndexLimits::default();
         let one = build(limits).expect("a build on one thread");
         let held = one.1.len();
-        assert!(one.2.contains("f07_deep.rs") && one.2.contains("f08_bytes.rs"));
+        assert!(one.0.iter().any(|file| file.contains("f07_deep.rs")));
+        assert!(!one.2.contains("f07_deep.rs") && one.2.contains("f08_bytes.rs"));
         assert_eq!(on_workers(|| build(limits)), Ok(one));
         for (files_max, is_built) in [(held, true), (held - 1, false)] {
             let limits = WorkspaceIndexLimits::new(files_max, 4096, 1 << 20, 8).expect("limits");
@@ -1857,11 +1904,8 @@ path = "src/lib.rs"
         );
     }
 
-    /// A committed file the syntax provider refuses under its depth bound is held as text,
-    /// the way the workspace scan holds it: the revision index still serves the file beside
-    /// it, and its warnings name the refused one.
     #[test]
-    fn test_at_revision_holds_a_file_past_a_syntax_bound_as_text_and_serves_the_rest() {
+    fn test_at_revision_indexes_both_sides_of_a_depth_boundary() {
         let directory = committed_workspace();
         let deep = format!(
             "pub fn deep() -> i32 {{ {open}1{close} }}\n",
@@ -1878,27 +1922,21 @@ path = "src/lib.rs"
             WorkspaceIndexLimits::default(),
             &SourceVisibility::default(),
         )
-        .expect("a refused syntax tree must not fail the revision build");
+        .expect("revision build");
         assert!(
             has_symbol(&index, "committed"),
             "the file beside it answers"
         );
-        assert!(
-            !has_symbol(&index, "deep"),
-            "the refused file has no declarations"
-        );
+        assert!(has_symbol(&index, "deep"));
         let deep_path = ProjectPath::new("src/deep.rs").expect("path");
-        assert!(index.file(&deep_path).is_none());
+        assert!(index.file(&deep_path).is_some());
         assert_eq!(
             index
                 .text_file(&deep_path)
                 .map(crate::TextSourceFile::content),
             Some(deep.as_str())
         );
-        assert_eq!(index.left_out_file_count(), 1);
-        assert!(matches!(
-            index.warnings(),
-            [crate::WorkspaceIndexWarning::SyntaxTooLarge { path, .. }] if *path == deep_path
-        ));
+        assert_eq!(index.left_out_file_count(), 0);
+        assert!(index.warnings().is_empty());
     }
 }

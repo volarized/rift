@@ -1,9 +1,14 @@
 //! Retains literal module ranges witnessed by the original Rust token-tree rows.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::{ByteRange, ScopeRange, SyntaxElement};
 use crate::rust::{RustGrammarSyntaxKind, RustKeyword};
+
+#[cfg(test)]
+std::thread_local! {
+    static SCAN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 pub(super) fn capture(
     source: &str,
@@ -15,6 +20,9 @@ pub(super) fn capture(
         &mut Vec<super::SyntaxSymbol>,
     )>,
 ) {
+    if invocations.is_empty() {
+        return;
+    }
     let indices = invocations
         .iter()
         .enumerate()
@@ -44,7 +52,8 @@ pub(super) fn capture(
             continue;
         };
         direct.entry(index).or_default().push(syntax_element.range);
-        if syntax_element.has_error || parent.has_error || invocation.has_error {
+        let malformed = syntax_element.has_error || parent.has_error || invocation.has_error;
+        if malformed {
             unknown.insert(index);
         }
         if let Some(functions) = functions.as_mut()
@@ -74,11 +83,7 @@ pub(super) fn capture(
         ) else {
             continue;
         };
-        if functions.is_some()
-            && !syntax_element.has_error
-            && !parent.has_error
-            && !invocation.has_error
-        {
+        if functions.is_some() && !malformed {
             let trimmed = prefix.trim();
             let public = RustKeyword::PubFn.matches(trimmed);
             if public || RustKeyword::Fn.matches(trimmed) {
@@ -197,17 +202,14 @@ fn capture_function(
             end: syntax_element.range.start,
         };
         let width = usize::try_from(syntax_element.range.end.saturating_sub(header.start)).ok();
-        if let Some(next) = width
-            .and_then(|width| work.checked_add(width))
-            .filter(|next| *next <= limits.source_bytes_max())
+        if let Some(next) =
+            width.and_then(|width| limits.advance(*work, width, limits.source_bytes_max()))
         {
             *work = next;
-            if symbols.len() < limits.syntax_elements_max()
+            if limits.accepts_rows(symbols.len().saturating_add(1))
                 && function_header(source, header, name, *limits, token_work)
                 && tokens(source, syntax_element.range, *limits, |_| {
-                    let Some(next) = token_work
-                        .checked_add(1)
-                        .filter(|next| *next <= limits.syntax_elements_max())
+                    let Some(next) = limits.advance(*token_work, 1, limits.syntax_elements_max())
                     else {
                         return false;
                     };
@@ -257,6 +259,8 @@ pub(crate) struct Context<'source> {
     stack: Vec<u8>,
     boundary: Option<usize>,
     depth_max: Option<usize>,
+    groups: Option<&'source ScopeGroups>,
+    peak: usize,
     valid: bool,
 }
 
@@ -270,6 +274,8 @@ impl<'source> Context<'source> {
             stack: Vec::new(),
             boundary: None,
             depth_max: None,
+            groups: None,
+            peak: 0,
             valid: true,
         })
     }
@@ -320,19 +326,36 @@ impl<'source> Context<'source> {
         mut callback: Option<&mut dyn FnMut(ByteRange) -> bool>,
     ) -> bool {
         let bytes = prefix.as_bytes();
+        let mut checkpoint = 1024;
         while self.offset < bytes.len() {
+            #[cfg(test)]
+            SCAN_STEPS.set(SCAN_STEPS.get() + 1);
             let start = self.offset;
-            let mut retained = true;
-            match raw_string_end(prefix, self.offset) {
-                Ok(Some(end)) => {
-                    self.offset = end;
-                    if !self.record(start, &mut callback) {
-                        return false;
-                    }
-                    continue;
+            if start >= checkpoint {
+                if !crate::work::proceed(crate::SyntaxProgress::Walking) {
+                    return false;
                 }
-                Err(()) => return false,
-                Ok(None) => {}
+                checkpoint = start.saturating_add(1024);
+            }
+            let mut retained = true;
+            // Whitespace never emits a token or changes the scope stack.
+            // Skip the run before looking for a literal or calling the visitor.
+            if bytes[start].is_ascii_whitespace() {
+                self.offset = bytes.len() - bytes[start..].trim_ascii_start().len();
+                continue;
+            }
+            if matches!(bytes[start], b'r' | b'b' | b'c') {
+                match raw_string_end(prefix, self.offset) {
+                    Ok(Some(end)) => {
+                        self.offset = end;
+                        if !self.record(start, &mut callback) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    Err(()) => return false,
+                    Ok(None) => {}
+                }
             }
             match bytes[self.offset] {
                 b'"' => {
@@ -375,7 +398,27 @@ impl<'source> Context<'source> {
                     }
                 }
                 open @ (b'(' | b'[' | b'{') => {
+                    if open == b'{'
+                        && let Some(groups) = self.groups
+                    {
+                        let at = self.invocation.start + start as u64;
+                        if let Some(&(end, depth)) = groups.0.get(&at)
+                            && end <= self.invocation.end
+                        {
+                            self.peak = self.peak.max(self.stack.len().saturating_add(depth));
+                            if depth_max
+                                .or(self.depth_max)
+                                .is_some_and(|limit| self.peak > limit)
+                            {
+                                return false;
+                            }
+                            self.offset = usize::try_from(end - self.invocation.start)
+                                .expect("a checked group lies inside the source");
+                            continue;
+                        }
+                    }
                     self.stack.push(open);
+                    self.peak = self.peak.max(self.stack.len());
                     if depth_max
                         .or(self.depth_max)
                         .is_some_and(|limit| self.stack.len() > limit)
@@ -416,10 +459,6 @@ impl<'source> Context<'source> {
                     {
                         self.offset += 1;
                     }
-                }
-                byte if callback.is_some() && byte.is_ascii_whitespace() => {
-                    retained = false;
-                    self.offset += 1;
                 }
                 byte if callback.is_some() && !byte.is_ascii() => return false,
                 _ => self.offset += 1,
@@ -814,8 +853,10 @@ pub(super) fn capture_scope(
         RustGrammarSyntaxKind::SourceFile.matches(syntax_element.kind)
             && syntax_element.parent.is_none()
     })?;
-    let mut rows = BTreeMap::<usize, (ScopeRange, Vec<ByteRange>, bool)>::new();
+    let mut rows = Vec::new();
+    let mut parents = HashMap::new();
     for (index, syntax_element) in syntax_elements.iter().enumerate() {
+        crate::work::check(index).ok()?;
         let root = RustGrammarSyntaxKind::SourceFile.matches(syntax_element.kind)
             && syntax_element.parent.is_none();
         let module = RustGrammarSyntaxKind::DeclarationList.matches(syntax_element.kind)
@@ -830,108 +871,128 @@ pub(super) fn capture_scope(
             } else {
                 ScopeRange::Inner(syntax_element.range)
             };
-            rows.insert(index, (range, Vec::new(), !syntax_element.has_error));
+            parents.insert(index, rows.len());
+            rows.push((range, Vec::new(), !syntax_element.has_error));
         }
     }
-    for syntax_element in syntax_elements {
+    for (index, syntax_element) in syntax_elements.iter().enumerate() {
+        crate::work::check(index).ok()?;
         // Comments hold no token: a comment edit leaves the scope rows equal.
         if RustGrammarSyntaxKind::LineComment.matches(syntax_element.kind)
             || RustGrammarSyntaxKind::BlockComment.matches(syntax_element.kind)
         {
             continue;
         }
-        if let Some(parent) = syntax_element.parent.and_then(|index| rows.get_mut(&index)) {
+        if let Some(&row) = syntax_element.parent.and_then(|index| parents.get(&index)) {
+            let parent = &mut rows[row];
             parent.1.push(syntax_element.range);
             parent.2 &= !syntax_element.has_error;
         }
     }
-    let mut scopes = rows
-        .into_values()
-        .map(|(range, children, valid)| {
-            let complete = !has_errors
-                && valid
-                && scope_children_valid(source, range, &children, syntax_elements.len());
-            (range, complete.then_some(children))
-        })
-        .collect::<Vec<_>>();
-    scopes.sort_by_key(|(range, _)| {
-        range
-            .resolve(source)
-            .map(|range| (range.start, std::cmp::Reverse(range.end)))
-    });
+    // The walk records parents before children. Check each body before
+    // using its delimiters in the enclosing item.
+    let mut groups = ScopeGroups::default();
+    let mut scopes = Vec::with_capacity(rows.len());
+    for (index, (range, children, valid)) in rows.into_iter().rev().enumerate() {
+        crate::work::check(index).ok()?;
+        let complete = !has_errors
+            && valid
+            && groups.children_valid(source, range, &children, syntax_elements.len());
+        scopes.push((range, complete.then_some(children)));
+    }
+    scopes.reverse();
     Some(scopes)
 }
 
-pub(crate) fn scope_children_valid(
-    source: &str,
-    scope: ScopeRange,
-    children: &[ByteRange],
-    depth_max: usize,
-) -> bool {
-    let (start, end) = match scope {
-        ScopeRange::File => {
-            let Ok(end) = u64::try_from(source.len()) else {
-                return false;
-            };
-            (
-                after_file_bom(source, ByteRange { start: 0, end }).start,
-                end,
-            )
-        }
-        ScopeRange::Inner(range) => {
-            let Some(scope) = text(source, range) else {
-                return false;
-            };
-            if !scope.starts_with('{')
-                || !scope.ends_with('}')
-                || group_end(scope, depth_max) != Some(scope.len())
-            {
+/// The closing offset and greatest relative delimiter depth of each module body.
+#[derive(Default)]
+pub(crate) struct ScopeGroups(HashMap<u64, (u64, usize)>);
+
+impl ScopeGroups {
+    pub(crate) fn children_valid(
+        &mut self,
+        source: &str,
+        scope: ScopeRange,
+        children: &[ByteRange],
+        depth_max: usize,
+    ) -> bool {
+        let (start, end) = match scope {
+            ScopeRange::File => {
+                let Ok(end) = u64::try_from(source.len()) else {
+                    return false;
+                };
+                (
+                    after_file_bom(source, ByteRange { start: 0, end }).start,
+                    end,
+                )
+            }
+            ScopeRange::Inner(range) => {
+                let Some(scope) = text(source, range) else {
+                    return false;
+                };
+                let Some(mut context) = Context::new(source, range) else {
+                    return false;
+                };
+                context.groups = Some(self);
+                let balanced = scope.starts_with('{')
+                    && scope.ends_with('}')
+                    && context.scan_to(scope, Some(depth_max), None)
+                    && context.stack.is_empty()
+                    && context.offset == scope.len();
+                let peak = if balanced { context.peak } else { usize::MAX };
+                self.0.insert(range.start, (range.end, peak));
+                if !balanced {
+                    return false;
+                }
+                let Some(start) = range.start.checked_add(1) else {
+                    return false;
+                };
+                let Some(end) = range.end.checked_sub(1) else {
+                    return false;
+                };
+                (start, end)
+            }
+        };
+        let mut previous = start;
+        for (index, child) in children.iter().enumerate() {
+            if index != 0 && crate::work::check(index).is_err() {
                 return false;
             }
-            let Some(start) = range.start.checked_add(1) else {
+            if child.start < previous || child.start >= child.end || child.end > end {
+                return false;
+            }
+            if !gap_holds_no_token(
+                source,
+                ByteRange {
+                    start: previous,
+                    end: child.start,
+                },
+                depth_max,
+            ) {
+                return false;
+            }
+            let Some(value) = text(source, *child) else {
                 return false;
             };
-            let Some(end) = range.end.checked_sub(1) else {
+            let Some(mut context) = Context::new(source, *child) else {
                 return false;
             };
-            (start, end)
+            context.depth_max = Some(depth_max);
+            context.groups = Some(self);
+            if !context.scan(value) || !context.stack.is_empty() {
+                return false;
+            }
+            previous = child.end;
         }
-    };
-    let mut previous = start;
-    for child in children {
-        if child.start < previous || child.start == child.end || child.end > end {
-            return false;
-        }
-        if !gap_holds_no_token(
+        gap_holds_no_token(
             source,
             ByteRange {
                 start: previous,
-                end: child.start,
+                end,
             },
             depth_max,
-        ) {
-            return false;
-        }
-        let Some(value) = text(source, *child) else {
-            return false;
-        };
-        let Some(mut context) = Context::new(source, *child) else {
-            return false;
-        };
-        context.depth_max = Some(depth_max);
-        if !context.scan(value) || !context.stack.is_empty() {
-            return false;
-        }
-        previous = child.end;
+        )
     }
-    gap_holds_no_token(
-        source,
-        ByteRange {
-            start: previous,
-            end,
-        },
-        depth_max,
-    )
 }
 
 /// Whether `gap` holds only whitespace and comments: the scanner visits no token in it, so
@@ -961,7 +1022,7 @@ pub fn tokens(
     limits: crate::SyntaxLimits,
     mut callback: impl FnMut(ByteRange) -> bool,
 ) -> bool {
-    if source.len() > limits.source_bytes_max() {
+    if !limits.accepts_bytes(source.len()) {
         return false;
     }
     let range = after_file_bom(source, range);
@@ -971,13 +1032,10 @@ pub fn tokens(
     let Some(mut context) = Context::new(source, range) else {
         return false;
     };
-    context.depth_max = Some(limits.syntax_depth_max());
+    context.depth_max = (!limits.by_part()).then_some(limits.syntax_depth_max());
     let mut count = 0_usize;
     let mut bounded = |range| {
-        let Some(next) = count
-            .checked_add(1)
-            .filter(|count| *count <= limits.syntax_elements_max())
-        else {
+        let Some(next) = limits.advance(count, 1, limits.syntax_elements_max()) else {
             return false;
         };
         count = next;
@@ -995,10 +1053,7 @@ fn function_header(
 ) -> bool {
     let mut rows = Vec::new();
     if !tokens(source, range, limits, |range| {
-        let Some(next) = work
-            .checked_add(1)
-            .filter(|next| *next <= limits.syntax_elements_max())
-        else {
+        let Some(next) = limits.advance(*work, 1, limits.syntax_elements_max()) else {
             return false;
         };
         *work = next;
@@ -1164,5 +1219,52 @@ fn literal_path(input: &mut &[&str]) -> bool {
             return true;
         }
         *input = &input[2..];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{SyntaxLimits, SyntaxSource, registry};
+
+    #[test]
+    fn nested_module_scopes_keep_delimiter_work_linear() {
+        let path = rift_core::ProjectPath::new("sample.rs").expect("path");
+        let text = format!(
+            "{}fn leaf() {{ let _ = \"}}\"; }}{}",
+            "mod m {".repeat(800),
+            "}".repeat(800)
+        );
+        SCAN_STEPS.set(0);
+        let doc = registry::provider_for_extension("rs")
+            .expect("Rust")
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text: &text,
+                    identity: None,
+                },
+                SyntaxLimits::DEFAULT.for_index(),
+            )
+            .expect("modules");
+        let steps = SCAN_STEPS.get();
+        let scopes = doc.facts().scope().expect("scopes");
+        assert_eq!(scopes.len(), 801);
+        assert!(scopes.iter().all(|(_, children)| children.is_some()));
+        assert!(
+            steps <= 4 * text.len(),
+            "{steps} steps for {} bytes",
+            text.len()
+        );
+    }
+
+    #[test]
+    fn delimiter_scan_checks_progress_inside_one_group() {
+        let text = format!("{{{}}}", "a;".repeat(5000));
+        let result = crate::with_syntax_work(
+            |_| rift_error::errors::index::workspace_cancelled().fail(),
+            || Ok(group_end(&text, 10)),
+        );
+        assert!(result.is_err());
     }
 }

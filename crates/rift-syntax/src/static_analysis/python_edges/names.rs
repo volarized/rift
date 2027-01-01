@@ -6,7 +6,7 @@ use rift_core::ReferenceRole;
 use rift_error::RiftError;
 use tree_sitter::{Language, Node};
 
-use super::{EdgePythonKinds, edge_enclosing};
+use super::EdgePythonKinds;
 use crate::extract::{Visited, byte_range};
 use crate::static_analysis::{
     PythonDeletion, StaticBinding, StaticBindingKind, StaticFactsParts, StaticReference, kind,
@@ -17,7 +17,7 @@ use crate::{ByteRange, PythonKeyword, PythonNodeKind};
 /// Syntax elements around a name that state its use.
 pub(super) struct NameKinds {
     /// Patterns and displays that hold more than one target.
-    containers: [u16; 10],
+    pub(super) containers: [u16; 10],
     as_target: u16,
     as_pattern: u16,
     except: u16,
@@ -134,6 +134,7 @@ impl NameRows {
 #[derive(Default)]
 pub(in crate::static_analysis) struct Names<'source> {
     pub(in crate::static_analysis) rows: NameRows,
+    pub(super) path: Vec<super::Enclosing>,
     direct_locals: BTreeMap<&'source str, BTreeMap<ByteRange, DirectLocal>>,
     body_locals: BTreeMap<&'source str, BTreeMap<ByteRange, BodyLocal>>,
     scoped_aliases: BTreeMap<&'source str, BTreeMap<ByteRange, BodyLocal>>,
@@ -427,7 +428,11 @@ impl EdgePythonKinds {
     }
 
     /// A plain value is read in its nearest named function or lambda body.
-    fn direct_local_read_scope<'tree>(&self, visited: Visited<'_, 'tree>) -> Option<Node<'tree>> {
+    fn direct_local_read_scope<'tree>(
+        &self,
+        visited: Visited<'_, 'tree>,
+        names: &Names<'_>,
+    ) -> Option<Node<'tree>> {
         let mut value = visited;
         while let Some(parent) = value.parent() {
             let node = parent.syntax_element();
@@ -442,11 +447,17 @@ impl EdgePythonKinds {
             }
             break;
         }
-        self.callable_body_scope(visited)
+        self.callable_body_scope(visited, names)
     }
 
-    fn callable_body_scope<'tree>(&self, visited: Visited<'_, 'tree>) -> Option<Node<'tree>> {
-        let scope = edge_enclosing(visited, &self.scopes)?;
+    fn callable_body_scope<'tree>(
+        &self,
+        visited: Visited<'_, 'tree>,
+        names: &Names<'_>,
+    ) -> Option<Node<'tree>> {
+        let scope = visited
+            .enclosing(names.path.last()?.scope?)
+            .syntax_element();
         let body = scope.child_by_field_id(self.body)?;
         ([self.definitions[0], self.scopes[3]].contains(&scope.kind_id())
             && byte_range(body)
@@ -456,12 +467,16 @@ impl EdgePythonKinds {
     }
 
     /// A named function declared directly in another function's authored body.
-    fn enclosing_local_function<'tree>(&self, scope: Node<'tree>) -> Option<Node<'tree>> {
-        let block = scope
-            .parent()
-            .filter(|parent| parent.kind_id() == self.block)?;
-        let outer = block.parent()?;
-        (outer.kind_id() == self.definitions[0]
+    fn enclosing_local_function<'tree>(
+        &self,
+        visited: Visited<'_, 'tree>,
+        names: &Names<'_>,
+    ) -> Option<Node<'tree>> {
+        let block = visited.enclosing(names.path.last()?.scope?).parent()?;
+        let outer = block.parent()?.syntax_element();
+        let block = block.syntax_element();
+        (block.kind_id() == self.block
+            && outer.kind_id() == self.definitions[0]
             && outer.child_by_field_id(self.body) == Some(block))
         .then_some(outer)
     }
@@ -488,7 +503,7 @@ impl EdgePythonKinds {
         {
             return Ok(());
         }
-        let Some(scope) = self.direct_local_read_scope(visited) else {
+        let Some(scope) = self.direct_local_read_scope(visited, names) else {
             return Ok(());
         };
         let inner = byte_range(scope)?;
@@ -516,7 +531,7 @@ impl EdgePythonKinds {
                 };
                 reads.push((range, local.name));
             }
-        } else if let Some(outer) = self.enclosing_local_function(scope)
+        } else if let Some(outer) = self.enclosing_local_function(visited, names)
             && let Some(local) = assignments.get(&byte_range(outer)?)
             && local.kind == DirectBindingKind::Local
             && local.end <= inner.start
@@ -537,7 +552,7 @@ impl EdgePythonKinds {
         if names.receivers.is_empty() {
             return Ok(());
         }
-        if let Some(scope) = self.callable_body_scope(visited)
+        if let Some(scope) = self.callable_body_scope(visited, names)
             && scope.kind_id() == self.definitions[0]
             && let Some(&name) = names.receivers.get(&byte_range(scope)?)
             && text(source, read) == text(source, name)
@@ -557,7 +572,8 @@ impl EdgePythonKinds {
     ) -> Result<(), RiftError> {
         let name = visited.syntax_element();
         let range = byte_range(name)?;
-        let name_use = self.name_use(visited);
+        let context = names.path.last().expect("entered name");
+        let name_use = self.name_use(visited, context.container);
         let callee = name_use == NameUse::Stated
             && visited.parent().is_some_and(|parent| {
                 let parent = parent.syntax_element();
@@ -576,14 +592,15 @@ impl EdgePythonKinds {
             NameUse::Assigned | NameUse::Bound | NameUse::Augmented | NameUse::Deleted => {}
         }
         let target = visited.parent().map(Visited::syntax_element);
-        let scopes = if target.is_some_and(|target| target.kind_id() == self.named) {
-            &self.scopes[..4]
+        let owner = if target.is_some_and(|target| target.kind_id() == self.named) {
+            context.outer
         } else {
-            &self.scopes[..]
+            context.scope
         };
-        let Some(scope) = edge_enclosing(visited, scopes) else {
+        let Some(scope) = owner.map(|at| visited.enclosing(at).syntax_element()) else {
             return Ok(());
         };
+        let block = context.block;
         let entered = match name_use {
             NameUse::Bound => self.operations.entered(visited, facts)?,
             _ => None,
@@ -611,7 +628,7 @@ impl EdgePythonKinds {
                 ..binding
             });
             if scope.kind_id() == self.scopes[1]
-                && let Some(block) = edge_enclosing(visited, &[self.block])
+                && let Some(block) = block.map(|at| visited.enclosing(at).syntax_element())
             {
                 facts.python_deletions.push(PythonDeletion {
                     name: binding.name,
@@ -647,17 +664,17 @@ impl EdgePythonKinds {
     /// Binds the name a `type` statement declares.
     pub(super) fn edge_type_alias(
         &self,
-        visited: Visited<'_, '_>,
+        alias: Node<'_>,
+        scope: Option<Node<'_>>,
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
-        let alias = visited.syntax_element();
         let Some((name, parameters)) = crate::python::type_alias_parts(alias) else {
             return Ok(());
         };
         if let Some(parameters) = parameters {
             self.edge_type_parameters(alias, parameters, facts)?;
         }
-        if let Some(scope) = edge_enclosing(visited, &self.scopes) {
+        if let Some(scope) = scope {
             let end = byte_range(name)?.end;
             let binding = self.scoped_binding(name, scope, end, StaticBindingKind::Shadow)?;
             facts.bindings.push(binding);
@@ -665,45 +682,40 @@ impl EdgePythonKinds {
         Ok(())
     }
 
-    fn name_use(&self, visited: Visited<'_, '_>) -> NameUse {
+    fn name_use(&self, visited: Visited<'_, '_>, container: Option<usize>) -> NameUse {
         let names = &self.names;
-        let mut current = visited;
-        // Each step climbs one syntax element the shared walk has admitted.
-        while let Some(parent) = current.parent() {
-            let element = current.syntax_element();
-            let holder = parent.syntax_element();
-            let id = holder.kind_id();
-            if names.containers.contains(&id) {
-                current = parent;
-                continue;
-            }
-            let at = |field| {
-                holder
-                    .child_by_field_id(field)
-                    .is_some_and(|child| child.id() == element.id())
-            };
-            return if id == names.delete {
-                NameUse::Deleted
-            } else if id == names.as_target || (id == names.except && at(self.alias)) {
-                NameUse::Bound
-            } else if id == self.augmented && at(self.left) {
-                NameUse::Augmented
-            } else if (self.assignment.contains(&id) && at(self.left))
-                || (id == self.named && at(self.name.get()))
-            {
-                NameUse::Assigned
-            } else if names.named.contains(&id) && at(self.name.get())
-                || self.parameters.contains(&id)
-                || names.stated.contains(&id)
-            {
-                NameUse::Stated
-            } else if element.id() == visited.syntax_element().id() {
-                self.own_use(element, parent)
-            } else {
-                NameUse::Read
-            };
+        let current = container.map_or(visited, |at| visited.enclosing(at));
+        let Some(parent) = current.parent() else {
+            return NameUse::Read;
+        };
+        let element = current.syntax_element();
+        let holder = parent.syntax_element();
+        let id = holder.kind_id();
+        let at = |field| {
+            holder
+                .child_by_field_id(field)
+                .is_some_and(|child| child.id() == element.id())
+        };
+        if id == names.delete {
+            NameUse::Deleted
+        } else if id == names.as_target || (id == names.except && at(self.alias)) {
+            NameUse::Bound
+        } else if id == self.augmented && at(self.left) {
+            NameUse::Augmented
+        } else if (self.assignment.contains(&id) && at(self.left))
+            || (id == self.named && at(self.name.get()))
+        {
+            NameUse::Assigned
+        } else if names.named.contains(&id) && at(self.name.get())
+            || self.parameters.contains(&id)
+            || names.stated.contains(&id)
+        {
+            NameUse::Stated
+        } else if container.is_none() {
+            self.own_use(element, parent)
+        } else {
+            NameUse::Read
         }
-        NameUse::Read
     }
 
     /// The use a name has in the element that holds it directly.
