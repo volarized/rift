@@ -55,8 +55,7 @@ pub struct WorkspaceSemantics {
     /// External occurrences by target, then position.
     external_occurrence_order: ExternalOrder,
     /// Static-use rows by the file that states them, made on the first read by file.
-    static_use_files:
-        std::sync::OnceLock<std::collections::BTreeMap<rift_core::SourceUnitId, Vec<UseRun>>>,
+    static_use_files: Arc<FileRuns>,
     /// How many files of each caller language state a call without a target, counted on the
     /// first read.
     static_call_gaps: std::sync::OnceLock<std::collections::BTreeMap<ShippedLanguage, usize>>,
@@ -410,6 +409,7 @@ impl PreparedSemantics {
                 .and_then(|input| owners::UnitDefinitions::reuse(&graph, input))
                 .unwrap_or_else(|| owners::UnitDefinitions::build(&graph)),
         );
+        drop(self.definition_reuse);
         let static_resolution = match static_inputs {
             Some((sources, shared, input)) if self.refused_contributions.is_empty() => {
                 rift_tracing::traced!(
@@ -432,6 +432,9 @@ impl PreparedSemantics {
             }
             _ => StaticResolution::default(),
         };
+        if static_resolution.cancelled {
+            return rift_error::errors::index::workspace_cancelled().fail();
+        }
         let mut modules = definitions.edge_modules.clone();
         modules.extend(self.modules);
         let mut semantics = WorkspaceSemantics {
@@ -441,7 +444,7 @@ impl PreparedSemantics {
             static_resolution: StaticResolution::default(),
             static_occurrence_order: Arc::default(),
             external_occurrence_order: Arc::default(),
-            static_use_files: std::sync::OnceLock::new(),
+            static_use_files: Arc::default(),
             static_call_gaps: std::sync::OnceLock::new(),
             static_use_file_counts: std::sync::OnceLock::new(),
             use_units: std::sync::OnceLock::new(),
@@ -476,7 +479,17 @@ type ExternalOrder =
 
 /// The usages of one publication by the declaration they name: one of the workspace, and one
 /// of a package or runtime.
-pub(crate) type UsageOrders = (Arc<crate::static_resolution::UsageOrder>, ExternalOrder);
+#[derive(Debug)]
+pub(crate) struct UsageOrders {
+    internal: Arc<crate::static_resolution::UsageOrder>,
+    external: ExternalOrder,
+    lengths: (usize, usize),
+    boundaries: crate::static_resolution::BatchBoundaries,
+    files: Arc<FileRuns>,
+}
+
+type FileRuns =
+    std::sync::OnceLock<std::collections::BTreeMap<rift_core::SourceUnitId, Vec<UseRun>>>;
 
 type ExternalTarget<'input> = dyn Fn(&rift_core::ContributionReference) -> Option<rift_protocol::identity::SymbolAddress>
     + 'input;
@@ -544,6 +557,25 @@ impl WorkspaceSemantics {
             .replay
             .as_ref()?
             .encode_path(path, Some(&self.graph))
+    }
+
+    /// Encodes the replay facts of an edited file with the unit stamps of
+    /// the base that established its declaration claims.
+    #[must_use]
+    pub fn overlay_replay_artifact(
+        &self,
+        path: &rift_core::ProjectPath,
+        base: &Self,
+    ) -> Option<crate::StaticReplayArtifact> {
+        let replay = self.static_resolution.replay.as_ref()?;
+        if !replay.lies_over(base.graph.publications()) {
+            return None;
+        }
+        replay.encode_with_units(
+            path,
+            base.static_resolution.replay.as_ref()?,
+            Some(&base.graph),
+        )
     }
 
     /// The files an overlay of this publication must resolve again for `changed`: the
@@ -1171,11 +1203,12 @@ impl WorkspaceSemantics {
         previous: Option<&UsageOrders>,
     ) {
         use crate::static_resolution::UsageOrder;
-        let (previous, external) = previous.map(|(own, external)| (own, external)).unzip();
+        let external = previous.map(|held| &held.external);
+        let internal = previous.map(|held| &held.internal);
         self.static_occurrence_order = rift_tracing::traced!(
             component = "analysis",
             operation = "analysis.static_usage_index",
-            { UsageOrder::build(&resolution.occurrences, previous) }
+            { UsageOrder::build(&resolution.occurrences, internal) }
         );
         self.external_occurrence_order = rift_tracing::traced!(
             component = "analysis",
@@ -1184,10 +1217,26 @@ impl WorkspaceSemantics {
         );
         self.static_resolution = resolution;
         self.forget_occurrence_files();
+        // UsageOrder shares its allocation only when all row chunks match.
+        // Equal batch boundaries then put every file run at the same offsets.
+        if let Some(held) = previous
+            && (self.static_resolution.occurrences.is_empty()
+                || Arc::ptr_eq(&held.internal, &self.static_occurrence_order))
+            && (self.static_resolution.external.is_empty()
+                || Arc::ptr_eq(&held.external, &self.external_occurrence_order))
+            && held.lengths
+                == (
+                    self.static_resolution.occurrences.len(),
+                    self.static_resolution.external.len(),
+                )
+            && held.boundaries == self.static_resolution.batch_boundaries()
+        {
+            self.static_use_files = Arc::clone(&held.files);
+        }
     }
 
     fn forget_occurrence_files(&mut self) {
-        self.static_use_files = std::sync::OnceLock::new();
+        self.static_use_files = Arc::default();
         self.static_call_gaps = std::sync::OnceLock::new();
         self.static_use_file_counts = std::sync::OnceLock::new();
         self.use_units = std::sync::OnceLock::new();
@@ -1712,10 +1761,10 @@ impl WorkspaceSemantics {
         &'a self,
         rows: impl Iterator<Item = (usize, StaticUse<'a>)> + 'a,
     ) -> impl Iterator<Item = StaticUse<'a>> + 'a {
-        let mut seen = std::collections::BTreeSet::new();
-        let mut current = std::collections::BTreeSet::new();
-        let mut batch_seen = std::collections::BTreeSet::new();
-        let mut position = 0;
+        // The usual case is a single occurrence. Remember its first batch
+        // and evidence together. Only a second spelling needs a separate set.
+        let mut seen = std::collections::BTreeMap::new();
+        let mut additional = std::collections::BTreeSet::new();
         rows.filter_map(move |(batch, row)| {
             let target = match &row.target {
                 rift_provider::NormalizedTarget::Symbol(target) => (Some(target.clone()), None),
@@ -1723,11 +1772,6 @@ impl WorkspaceSemantics {
                     (None, Some(target.clone()))
                 }
             };
-            if batch != position {
-                seen.append(&mut current);
-                batch_seen.clear();
-                position = batch;
-            }
             let owner = self.use_owner(&row);
             // The target binding tells apart the declarations of one address in each
             // crate that compiles a shared module, so each crate keeps its occurrence.
@@ -1744,14 +1788,23 @@ impl WorkspaceSemantics {
                 row.target_revision,
                 evidence,
             );
-            let equal = (
-                key.clone(),
+            let spelling = (
                 row.callee.map(|range| (range.start, range.end)),
                 row.derivation,
             );
-            let retain = !seen.contains(&key) && batch_seen.insert(equal);
-            current.insert(key);
-            retain.then_some(row)
+            match seen.entry(key) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert((batch, spelling));
+                    Some(row)
+                }
+                std::collections::btree_map::Entry::Occupied(slot) => {
+                    let (first, original) = slot.get();
+                    (*first == batch
+                        && spelling != *original
+                        && additional.insert((slot.key().clone(), spelling)))
+                    .then_some(row)
+                }
+            }
         })
     }
 
@@ -1809,27 +1862,56 @@ impl WorkspaceSemantics {
         &self,
         target: &rift_protocol::identity::SymbolAddress,
     ) -> impl Iterator<Item = StaticUsage<'_>> {
+        self.ordered_static_usage_evidence(target)
+            .map(|(_, usage)| usage)
+    }
+
+    /// The order within a target is by owner, resolution pass and source file.
+    /// Two layers can merge these positions without looking at unrelated rows.
+    pub fn ordered_static_usage_evidence(
+        &self,
+        target: &rift_protocol::identity::SymbolAddress,
+    ) -> impl Iterator<Item = (impl Ord + '_, StaticUsage<'_>)> {
+        let boundaries = self.static_resolution.batch_boundaries();
         let declared = self
             .static_occurrence_order
-            .for_target(&self.static_resolution.occurrences, target)
-            .map(|occurrence| StaticUsage {
-                binding: &occurrence.binding,
-                range: occurrence.callee_range,
-                file_key: occurrence.source_identity.clone(),
-                role: occurrence.role,
-                target_source: occurrence.target_binding.as_ref(),
-                target_revision: None,
+            .positioned(&self.static_resolution.occurrences, target)
+            .map(move |(position, occurrence)| {
+                (
+                    (
+                        None,
+                        boundaries.order(false, position),
+                        occurrence.binding.unit(),
+                    ),
+                    StaticUsage {
+                        binding: &occurrence.binding,
+                        range: occurrence.callee_range,
+                        file_key: occurrence.source_identity.clone(),
+                        role: occurrence.role,
+                        target_source: occurrence.target_binding.as_ref(),
+                        target_revision: None,
+                    },
+                )
             });
         let external = self
             .external_occurrence_order
-            .for_target(&self.static_resolution.external, target)
-            .map(|occurrence| StaticUsage {
-                binding: &occurrence.binding,
-                range: occurrence.callee_range,
-                file_key: occurrence.source_identity.clone(),
-                role: occurrence.role,
-                target_source: occurrence.target_binding.as_ref(),
-                target_revision: occurrence.target_revision.as_ref(),
+            .positioned(&self.static_resolution.external, target)
+            .map(move |(position, occurrence)| {
+                (
+                    (
+                        Some(&occurrence.target_owner),
+                        boundaries.order(true, position),
+                        occurrence.binding.unit(),
+                    ),
+                    StaticUsage {
+                        binding: &occurrence.binding,
+                        range: occurrence.callee_range,
+                        file_key: occurrence.source_identity.clone(),
+                        role: occurrence.role,
+                        target_source: occurrence.target_binding.as_ref(),
+                        target_revision: occurrence.target_revision.as_ref(),
+                    },
+                )
             });
         declared.chain(external)
     }
@@ -1876,7 +1958,7 @@ impl WorkspaceSemantics {
             static_resolution: StaticResolution::default(),
             static_occurrence_order: Arc::default(),
             external_occurrence_order: Arc::default(),
-            static_use_files: std::sync::OnceLock::new(),
+            static_use_files: Arc::default(),
             static_call_gaps: std::sync::OnceLock::new(),
             static_use_file_counts: std::sync::OnceLock::new(),
             use_units: std::sync::OnceLock::new(),

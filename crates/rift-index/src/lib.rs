@@ -3,6 +3,7 @@
 mod capture;
 mod change_set;
 mod chunk;
+mod compaction;
 mod content_cache;
 mod database;
 mod database_thread;

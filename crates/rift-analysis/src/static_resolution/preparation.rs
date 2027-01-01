@@ -38,10 +38,14 @@ impl<'source> PreparedFiles<'source> {
         (previous, carrier): (Option<&StaticReplay>, Option<&replay::Carrier<'_>>),
     ) -> Option<Self> {
         let prepare = |document: &'source StaticSource<'source>, work: &mut Work| {
-            let declarations = previous.and_then(|previous| previous.declarations_for(document));
-            if let Some(source) = carrier.and_then(|carrier| carrier.source(document)) {
+            // The carrier proved the syntax and placement together. The
+            // declaration lookup belongs to those same facts.
+            if let Some((source, declarations)) =
+                carrier.and_then(|carrier| carrier.source(document))
+            {
                 return Some(PreparedFile::carried(document, source, declarations, work));
             }
+            let declarations = previous.and_then(|previous| previous.declarations_for(document));
             PreparedFile::new(
                 document,
                 configurations,

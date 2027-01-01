@@ -22,14 +22,17 @@ const LAYOUT: &[&str] = &[
         generation INTEGER NOT NULL REFERENCES repo_generations,
         documents INTEGER NOT NULL DEFAULT 0, tokens INTEGER NOT NULL DEFAULT 0,
         file_rows INTEGER NOT NULL DEFAULT 0,
+        depth INTEGER NOT NULL DEFAULT 0, dead INTEGER NOT NULL DEFAULT 0,
         UNIQUE(scope,registration)
     )",
-    // The projection a checkout's head serves at each path, moved with the head.
+    "CREATE INDEX repo_views_generation ON repo_views(generation)",
+    // The file a checkout's head serves at each path, moved with the head.
     "CREATE TABLE repo_live(
         view INTEGER NOT NULL REFERENCES repo_views ON DELETE CASCADE,
-        path TEXT NOT NULL, lexical INTEGER NOT NULL,
+        path TEXT NOT NULL, generation INTEGER NOT NULL, lexical INTEGER,
         PRIMARY KEY(view,path)
     ) WITHOUT ROWID",
+    "CREATE INDEX repo_live_generation ON repo_live(generation)",
     "CREATE UNIQUE INDEX repo_live_lexical ON repo_live(view,lexical)",
     // The files `selection` admits of each retained commit.
     "CREATE TABLE repo_commits(
@@ -42,6 +45,7 @@ const LAYOUT: &[&str] = &[
     // Generations their writer has not published yet, with the change in lexical documents
     // counted so far. No view names them, so compaction keeps them by this table.
     "CREATE TABLE repo_stages(
+        registration BLOB, edited TEXT,
         generation INTEGER PRIMARY KEY REFERENCES repo_generations ON DELETE CASCADE,
         documents INTEGER NOT NULL DEFAULT 0
     )",
@@ -54,7 +58,7 @@ const LAYOUT: &[&str] = &[
         UNIQUE(scope,language,bytes)
     )",
     "CREATE TABLE repo_semantic(
-        id INTEGER PRIMARY KEY, bytes BLOB NOT NULL,
+        id INTEGER PRIMARY KEY, replay_zstd BLOB NOT NULL,
         context INTEGER NOT NULL REFERENCES repo_semantic_contexts
     )",
     "CREATE TABLE repo_paths(
@@ -65,6 +69,9 @@ const LAYOUT: &[&str] = &[
         PRIMARY KEY(generation,path),
         CHECK (source IS NOT NULL OR (executable=0 AND lexical IS NULL AND semantic IS NULL))
     ) WITHOUT ROWID",
+    "CREATE INDEX repo_paths_lexical ON repo_paths(lexical) WHERE lexical IS NOT NULL",
+    "CREATE INDEX repo_paths_source ON repo_paths(source) WHERE source IS NOT NULL",
+    "CREATE INDEX repo_paths_semantic ON repo_paths(semantic) WHERE semantic IS NOT NULL",
     "CREATE INDEX repo_paths_path ON repo_paths(path,generation)",
     "CREATE TABLE repo_lexical_contexts(
         generation INTEGER NOT NULL, path TEXT NOT NULL,
@@ -150,7 +157,6 @@ pub(crate) fn compact(
     db: &mut Connection,
     (database, common_directory): (&std::path::Path, &std::path::Path),
     retire: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<()>,
-    progress: &dyn Fn(rift_protocol::lock::IndexCompactStep),
 ) -> rusqlite::Result<()> {
     initialize(db)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -163,42 +169,11 @@ pub(crate) fn compact(
         UNION SELECT generation FROM repo_stages
         UNION SELECT g.parent FROM repo_generations g JOIN live ON g.id=live.id WHERE g.parent IS NOT NULL
     ) DELETE FROM repo_generations WHERE id NOT IN (SELECT id FROM live);")?;
-    // Fold an unpinned parent into its only child. Preserve shared ancestry across branches.
-    // A staged child still takes paths, and its count is relative to the parent it started
-    // from, so its parent stays as it is.
-    let candidates = {
-        let mut query = tx.prepare(
-            "SELECT p.id,c.id FROM repo_generations p
-            JOIN repo_generations c ON c.parent=p.id
-            WHERE NOT EXISTS(SELECT 1 FROM repo_views WHERE generation=p.id)
-            AND NOT EXISTS(SELECT 1 FROM repo_commits WHERE generation=p.id)
-            AND NOT EXISTS(SELECT 1 FROM repo_stages WHERE generation=c.id)
-            AND NOT EXISTS(SELECT 1 FROM repo_generations s WHERE s.parent=p.id AND s.id!=c.id)
-            ORDER BY p.id DESC",
-        )?;
-        query
-            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?
-    };
-    // Later parents fold first, so a long chain does not copy a full baseline at every step.
-    let mut folded = std::collections::HashMap::new();
-    for (parent, child) in candidates {
-        let child = folded.get(&child).copied().unwrap_or(child);
-        tx.execute(
-            "INSERT INTO repo_lexical_contexts SELECT ?1,prior.path,prior.context
-             FROM repo_lexical_contexts prior WHERE prior.generation=?2
-             AND NOT EXISTS(SELECT 1 FROM repo_paths chosen WHERE chosen.generation=?1 AND chosen.path=prior.path)",
-            [child, parent],
-        )?;
-        tx.execute("INSERT OR IGNORE INTO repo_paths SELECT ?1,path,source,executable,lexical,semantic FROM repo_paths WHERE generation=?2",[child,parent])?;
-        tx.execute("UPDATE repo_generations SET parent=(SELECT parent FROM repo_generations WHERE id=?2) WHERE id=?1",[child,parent])?;
-        tx.execute("DELETE FROM repo_generations WHERE id=?1", [parent])?;
-        folded.insert(parent, child);
-    }
+    fold(&tx, None)?;
+    tx.execute("UPDATE repo_views SET depth=0,dead=0", [])?;
     tx.execute("DELETE FROM repo_paths WHERE source IS NULL AND generation IN (SELECT id FROM repo_generations WHERE parent IS NULL)", [])?;
     crate::repository_lexical::repair(&tx)?;
     release_unreferenced(&tx)?;
-    crate::repository_lexical::optimize(&tx, progress)?;
     tx.commit()
 }
 
@@ -251,4 +226,159 @@ pub(super) fn registrations(
         }
     }
     Ok(markers)
+}
+
+/// Retain a short line of recent snapshots for readers. Once 16 edits have
+/// accumulated, fold if over three quarters of the documents are dead. At
+/// depth 33 fold even a line of additions. A shared parent stays in place.
+const DUE: &str = "depth>32 OR (depth>=16 AND dead>3*documents)";
+
+pub(super) fn due(tx: &Transaction<'_>, view: i64) -> rusqlite::Result<bool> {
+    tx.query_row(
+        &format!("SELECT {DUE} FROM repo_views WHERE id=?1"),
+        [view],
+        |row| row.get(0),
+    )
+}
+
+pub(crate) fn compact_checkouts(db: &mut Connection) -> rusqlite::Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let heads = tx
+        .prepare(&format!("SELECT id,generation FROM repo_views WHERE {DUE}"))?
+        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (view, head) in heads {
+        fold(&tx, Some(head))?;
+        tx.execute("UPDATE repo_views SET depth=0,dead=0 WHERE id=?1", [view])?;
+    }
+    tx.commit()
+}
+
+fn fold(tx: &Transaction<'_>, head: Option<i64>) -> rusqlite::Result<()> {
+    // Fold an unpinned parent into its only child. Preserve shared ancestry across branches.
+    // A staged child still takes paths, and its count is relative to the parent it started
+    // from, so its parent stays as it is.
+    let candidates = {
+        let mut query = tx.prepare(&format!(
+            "{} SELECT p.id,c.id FROM repo_generations p
+            JOIN repo_generations c ON c.parent=p.id
+            WHERE NOT EXISTS(SELECT 1 FROM repo_views WHERE generation=p.id)
+            AND NOT EXISTS(SELECT 1 FROM repo_commits WHERE generation=p.id)
+            AND NOT EXISTS(SELECT 1 FROM repo_stages WHERE generation=c.id)
+            AND NOT EXISTS(SELECT 1 FROM repo_generations s WHERE s.parent=p.id AND s.id!=c.id)
+            AND (?1 IS NULL OR c.id IN (SELECT id FROM ancestors))",
+            super::read::ANCESTORS
+        ))?;
+        query
+            .query_map([head], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    // A stage reserves its ID before an edit can become its parent. Walk
+    // each unbranched run from its surviving child back to the oldest parent.
+    let parents = candidates
+        .into_iter()
+        .map(|(parent, child)| (child, parent))
+        .collect::<std::collections::HashMap<_, _>>();
+    let removed = parents
+        .values()
+        .copied()
+        .collect::<std::collections::HashSet<_>>();
+    for child in parents.keys().copied().filter(|id| !removed.contains(id)) {
+        let mut current = child;
+        while let Some(&parent) = parents.get(&current) {
+            current = parent;
+            if head.is_some() {
+                release_replaced(tx, child, parent)?;
+            }
+            tx.execute(
+            "INSERT INTO repo_lexical_contexts SELECT ?1,prior.path,prior.context
+             FROM repo_lexical_contexts prior WHERE prior.generation=?2
+             AND NOT EXISTS(SELECT 1 FROM repo_paths chosen WHERE chosen.generation=?1 AND chosen.path=prior.path)",
+            [child, parent],
+        )?;
+            tx.execute("INSERT OR IGNORE INTO repo_paths SELECT ?1,path,source,executable,lexical,semantic FROM repo_paths WHERE generation=?2",[child,parent])?;
+            tx.execute("UPDATE repo_generations SET parent=(SELECT parent FROM repo_generations WHERE id=?2) WHERE id=?1",[child,parent])?;
+            tx.execute(
+                "UPDATE repo_live SET generation=?1 WHERE generation=?2",
+                [child, parent],
+            )?;
+            tx.execute("DELETE FROM repo_generations WHERE id=?1", [parent])?;
+        }
+    }
+    Ok(())
+}
+
+/// Only the parent's shadowed files can lose their last reference during a fold.
+fn release_replaced(tx: &Transaction<'_>, child: i64, parent: i64) -> rusqlite::Result<()> {
+    let removed = tx
+        .prepare(
+            "DELETE FROM repo_paths WHERE generation=?1 AND path IN
+        (SELECT path FROM repo_paths WHERE generation=?2) RETURNING source,lexical,semantic",
+        )?
+        .query_map([parent, child], RemovedFile::read)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    release_files(tx, removed)
+}
+
+pub(super) struct RemovedFile {
+    source: Option<String>,
+    lexical: Option<i64>,
+    semantic: Option<i64>,
+}
+
+impl RemovedFile {
+    pub(super) fn take(
+        tx: &Transaction<'_>,
+        generation: i64,
+        path: &str,
+    ) -> rusqlite::Result<Option<Self>> {
+        use rusqlite::OptionalExtension as _;
+        tx.prepare_cached(
+            "DELETE FROM repo_paths WHERE generation=?1 AND path=?2 RETURNING source,lexical,semantic",
+        )?.query_row(rusqlite::params![generation,path], Self::read).optional()
+    }
+
+    pub(super) fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            source: row.get(0)?,
+            lexical: row.get(1)?,
+            semantic: row.get(2)?,
+        })
+    }
+}
+
+/// Check references after writing the new paths. A staged edit can keep
+/// the source or a run of lexical documents from the file it supersedes.
+pub(super) fn release_files(
+    tx: &Transaction<'_>,
+    removed: Vec<RemovedFile>,
+) -> rusqlite::Result<()> {
+    if removed.is_empty() {
+        return Ok(());
+    }
+    let mut projections = Vec::new();
+    let mut source = tx.prepare_cached("DELETE FROM repo_payloads WHERE source_key=?1 AND NOT EXISTS(SELECT 1 FROM repo_paths WHERE source=?1)")?;
+    let mut semantic = tx.prepare_cached("DELETE FROM repo_semantic WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM repo_paths WHERE semantic=?1)")?;
+    let mut used = tx.prepare_cached("SELECT 1 FROM repo_paths WHERE lexical=?1")?;
+    for RemovedFile {
+        source: key,
+        lexical,
+        semantic: facts,
+    } in removed
+    {
+        if let Some(key) = key {
+            source.execute([key])?;
+        }
+        if let Some(id) = facts {
+            semantic.execute([id])?;
+        }
+        if let Some(id) = lexical
+            && !used.exists([id])?
+        {
+            projections.push(id);
+        }
+    }
+    crate::repository_lexical::release_selected(tx, &projections).map(|_| ())
 }

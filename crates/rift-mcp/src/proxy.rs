@@ -6490,14 +6490,120 @@ mod tests {
             "sample".to_owned(),
             registered_root.to_string_lossy().into_owned(),
         );
-        let registrations = super::projects::Registrations::accept(root, &saved, &[], None)?;
+        configured_proxy(
+            root,
+            &saved,
+            &rift_protocol::configuration::ServerConfiguration::default(),
+        )
+    }
+
+    fn configured_proxy(
+        root: &std::path::Path,
+        projects: &rift_protocol::configuration::ProjectsConfiguration,
+        server: &rift_protocol::configuration::ServerConfiguration,
+    ) -> TestResult<RiftProxy> {
+        let registrations = super::projects::Registrations::accept(root, projects, &[], None)?;
         Ok(RiftProxy::with_configuration(
             root,
             test_identity(),
             OutputPolicy::All,
-            &rift_protocol::configuration::ServerConfiguration::default(),
+            server,
             registrations,
         ))
+    }
+
+    #[tokio::test]
+    async fn a_project_waits_only_for_its_own_held_publication() -> TestResult {
+        use rmcp::ServiceExt as _;
+        let primary = tempfile::tempdir()?;
+        let edited = tempfile::tempdir()?;
+        let ready = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(
+            primary.path(),
+            &format!(
+                "[projects]\nchanged = '{}'\nstable = '{}'\n",
+                edited.path().display(),
+                ready.path().display()
+            ),
+        )?;
+        let settings = rift_server::load_configuration(primary.path())?;
+        let proxy = configured_proxy(primary.path(), &settings.projects, &settings.server)?;
+        let mut serving = Vec::new();
+        let mut held = None;
+        for (name, tree) in [("", &primary), ("changed", &edited), ("stable", &ready)] {
+            if !name.is_empty() {
+                crate::server::hermetic_workspace(tree.path(), "")?;
+                std::fs::write(
+                    tree.path().join("index.ts"),
+                    format!("export function {name}() {{}}\n"),
+                )?;
+            }
+            let server = crate::server::RiftMcp::build_settled_unwatched(
+                tree.path(),
+                rift_index::WorkspaceIndexLimits::default(),
+            )
+            .await?;
+            server.lexical_committed().await?;
+            if name == "changed" {
+                held = Some((server.clone(), server.hold_fixture().await?));
+            } else if name.is_empty() {
+                server.publish_preparing_fixture().await?;
+            }
+            let (half, client) = tokio::io::duplex(64 * 1024);
+            let (session, running) =
+                tokio::join!(Box::pin(server.serve(half)), Box::pin(().serve(client)));
+            serving.push(session?);
+            let upstream = Upstream {
+                running: running?,
+                generation: 0,
+            };
+            if name.is_empty() {
+                proxy.upstream.lock().await.connected = Some(upstream);
+            } else {
+                proxy
+                    .backends
+                    .get(name)
+                    .ok_or("registered project")?
+                    .upstream
+                    .lock()
+                    .await
+                    .connected = Some(upstream);
+            }
+        }
+        let proxy = &proxy;
+        let read = |name: &'static str| async move {
+            let request = CallToolRequestParams::new("symbols").with_arguments(serde_json::from_value(json!({
+                "symbol": format!("rift://symbol/typescript/index#{name}"),
+                "source": format!("rift://source?namespace=local&project={name}&worktree=local&path=index.ts")
+            }))?);
+            let CallToolResponse::Complete(answer) =
+                proxy.routed_read(&request).await?.ok_or("routed read")??
+            else {
+                return Err("complete symbol answer".into());
+            };
+            assert_ne!(answer.is_error, Some(true), "{answer:?}");
+            let value = answer.structured_content.ok_or("symbols")?;
+            assert_eq!(value["symbols"][0]["name"], name);
+            TestResult::Ok(())
+        };
+        let (control, publication) = held.ok_or("edited publication")?;
+        let mut waiting = Box::pin(read("changed"));
+        tokio::select! {
+            biased;
+            result = &mut waiting => panic!("edited project returned before waiting: {result:?}"),
+            () = control.waiting_for_preparation.notified() => {},
+        }
+        tokio::select! {
+            biased;
+            result = &mut waiting => panic!("edited project answered during its preparation: {result:?}"),
+            result = Box::pin(read("stable")) => result?,
+        }
+        control.finish_fixture(publication).await;
+        waiting.await?;
+        for service in serving {
+            service.cancel().await?;
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -6505,9 +6611,13 @@ mod tests {
     -> TestResult {
         use rmcp::ServiceExt as _;
         let primary = tempfile::tempdir()?;
+        let registered = tempfile::tempdir()?;
         crate::server::hermetic_workspace(
             primary.path(),
-            "[server]\ntimeouts.index = \"1s\"\nvalidation_interval = \"1h\"\n",
+            &format!(
+                "[projects]\nsample = '{}'\n[server]\ntimeouts.index = \"1s\"\nvalidation_interval = \"1h\"\n",
+                registered.path().display()
+            ),
         )?;
         let preparing = crate::server::RiftMcp::build_settled_unwatched(
             primary.path(),
@@ -6515,7 +6625,6 @@ mod tests {
         )
         .await?;
         let root_control = preparing.clone();
-        let registered = tempfile::tempdir()?;
         crate::server::hermetic_workspace(registered.path(), "")?;
         std::fs::write(
             registered.path().join("index.ts"),
@@ -6530,7 +6639,8 @@ mod tests {
         // lexical commit lands; until then they answer that the index is preparing.
         root_control.lexical_committed().await?;
         server.lexical_committed().await?;
-        let proxy = named_proxy(primary.path(), registered.path())?;
+        let settings = rift_server::load_configuration(primary.path())?;
+        let proxy = configured_proxy(primary.path(), &settings.projects, &settings.server)?;
         let (root_half, root_client) = tokio::io::duplex(64 * 1024);
         let (root_serving, root_running) = tokio::join!(
             Box::pin(preparing.serve(root_half)),

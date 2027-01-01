@@ -84,6 +84,10 @@ fn symbol_facts(root: &Path) -> TestResult<BTreeSet<SymbolAddress>> {
         &SourceVisibility::default(),
         &TextFileInclusion::default(),
     )?;
+    index_symbols(&index)
+}
+
+fn index_symbols(index: &WorkspaceIndex) -> TestResult<BTreeSet<SymbolAddress>> {
     let mut ids = BTreeSet::new();
     for file in index.files() {
         for symbol in file.syntax().symbols() {
@@ -444,5 +448,317 @@ async fn persisted_incremental_facts_match_cold_after_restart_and_restore() -> T
         keyless(initial),
         "restored source restores all stored facts"
     );
+    Ok(())
+}
+
+fn check_graph(index: &WorkspaceIndex, cold: &WorkspaceIndex) {
+    let records = |tree: &WorkspaceIndex| {
+        let mut rows = tree
+            .graph_layers()
+            .flat_map(|layer| {
+                layer.records().map(move |position| {
+                    // Publication revisions are local to a build. Compare the resolution,
+                    // address and all member bindings and facts in contribution order.
+                    let graph = layer.graph();
+                    let state = graph.record_state(position).expect("record");
+                    let members = graph.record_member_facts(position).collect::<Vec<_>>();
+                    format!("{state:?} {members:?}")
+                })
+            })
+            .collect::<Vec<_>>();
+        rows.sort();
+        rows
+    };
+    let uses = |tree: &WorkspaceIndex| {
+        let mut rows = tree
+            .static_uses()
+            .map(|row| format!("{row:?}"))
+            .collect::<Vec<_>>();
+        rows.sort();
+        rows
+    };
+    let expected = cold
+        .undeclared_file_modules(|| Ok(()))
+        .collect::<Result<std::collections::BTreeSet<_>, _>>()
+        .expect("module inventory");
+    assert!(
+        expected
+            .iter()
+            .any(|module| module.path().specifier() == "empty")
+    );
+    let mut named = BTreeSet::new();
+    for module in &expected {
+        named.extend(index.undeclared_file_modules_named(&module.path().specifier()));
+    }
+    assert_eq!(named, expected);
+    assert_eq!(records(index), records(cold));
+    assert_eq!(uses(index), uses(cold));
+    assert_eq!(index.usage_counts(), cold.usage_counts());
+    assert!(!cold.usage_counts().is_empty());
+    for target in cold.usage_counts().keys() {
+        let occurrences = |tree: &WorkspaceIndex| {
+            tree.static_usage_evidence(target)
+                .map(|row| format!("{row:?}"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(occurrences(index), occurrences(cold), "{target:?}");
+    }
+}
+
+fn check_repository(index: &WorkspaceIndex, cold: &WorkspaceIndex) -> TestResult {
+    use rift_ranking::{ParsedQuery, QueryPhase};
+
+    let read = |tree: &WorkspaceIndex, policy: &str| -> TestResult<_> {
+        let view = tree
+            .content_cache()
+            .repository_view(tree.namespace(), policy)?
+            .ok_or("view")?;
+        let generation = tree
+            .repository_generation(policy)?
+            .ok_or("published revision")?;
+        let inventory = view.inventory(generation.generation(), tree.limits().files_max())?;
+        let query = ParsedQuery::parse("leaf caller introduced")?;
+        let matches = generation.search_lexical(&query, QueryPhase::Broad, None)?;
+        assert!(!matches.matches().is_empty());
+        Ok((inventory, matches))
+    };
+    assert_eq!(read(index, "edited")?, read(cold, "cold")?);
+    Ok(())
+}
+
+fn compare_publication(service: &ReadService, cold: &ReadService) -> TestResult {
+    let ids = index_symbols(cold.workspace_index())?;
+    assert_eq!(index_symbols(service.workspace_index())?, ids);
+    assert_eq!(edge_rows(service, &ids)?, edge_rows(cold, &ids)?);
+    check_graph(service.workspace_index(), cold.workspace_index());
+    check_repository(service.workspace_index(), cold.workspace_index())
+}
+
+fn edit_sources(
+    root: &Path,
+    names: &mut Vec<String>,
+    step: usize,
+    random: &mut impl FnMut() -> usize,
+    source: impl Fn(usize) -> String,
+) -> TestResult {
+    let selected = random() % names.len();
+    let name = format!("introduced{step}.ts");
+    match step {
+        20 | 21 => {
+            for number in 100..300 {
+                let text = source(number);
+                let formatted = if step == 21 {
+                    text.replace(" return leaf(); ", "\n  return leaf();\n")
+                } else {
+                    text
+                };
+                fs::write(root.join(format!("format{number}.ts")), formatted)?;
+            }
+        }
+        _ => match random() % 5 {
+            0 if names.len() > 2 => fs::remove_file(root.join(names.swap_remove(selected)))?,
+            1 => {
+                fs::rename(root.join(&names[selected]), root.join(&name))?;
+                names[selected] = name;
+            }
+            2 => {
+                fs::write(root.join(&name), source(step + 10))?;
+                names.push(name);
+            }
+            3 => fs::write(
+                root.join("package.json"),
+                format!(
+                    r#"{{"name":"example","main":"{}","version":"1.0.{step}"}}"#,
+                    names[selected]
+                ),
+            )?,
+            _ => fs::write(root.join(&names[selected]), source(step + 40))?,
+        },
+    }
+    Ok(())
+}
+
+#[test]
+fn randomized_edits_and_formatting_match_cold_before_and_after_compaction() -> TestResult {
+    use rift_index::WorkspaceContentCache;
+    use rift_index::repository_generation::RepositoryLexicalBounds;
+
+    let directory = TempDir::new()?;
+    let root = directory.path();
+    rift_history::fixture::init(root);
+    let bounds = RepositoryLexicalBounds {
+        unit_bytes_max: 16 << 20,
+    };
+    let visibility = SourceVisibility::default();
+    let source = |number: usize| {
+        format!(
+            "import {{ leaf }} from './target';\nexport function caller{number}() {{ return leaf(); }}\n"
+        )
+    };
+    fs::write(
+        root.join("target.ts"),
+        "export function leaf() { return 1; }\n",
+    )?;
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"example","main":"target.ts"}"#,
+    )?;
+    fs::write(root.join("empty.ts"), "// no declarations\n")?;
+    let mut names = (0..8)
+        .map(|number| format!("file{number}.ts"))
+        .collect::<Vec<_>>();
+    for (number, name) in names.iter().enumerate() {
+        fs::write(root.join(name), source(number))?;
+    }
+    let mut service = build(root)?;
+    assert!(service.publish_repository_generation(
+        "edited",
+        bounds,
+        false,
+        None,
+        (&visibility, 1),
+        &|| false
+    )?);
+    let mut random = edit_sequence();
+    for step in 0..22 {
+        edit_sources(root, &mut names, step, &mut random, source)?;
+        let changes = capture_changes(
+            root,
+            WorkspaceIndexLimits::default(),
+            &visibility,
+            service.workspace_index(),
+        )?
+        .into_changes();
+        assert!(!changes.is_empty());
+        let next = service.edited_cancellable(&changes, &|| false)?;
+        let paths = changes
+            .paths()
+            .chain(next.workspace_index().lexical_projection_changes())
+            .cloned()
+            .collect();
+        let publish = || {
+            next.publish_repository_generation(
+                "edited",
+                bounds,
+                false,
+                Some((service.workspace_revision(), &paths)),
+                (&visibility, 1),
+                &|| false,
+            )
+        };
+        if matches!(step, 4 | 14) {
+            rewrite_during_compaction(&service, root, bounds, &visibility, &|| {
+                assert!(publish().expect("edit during compaction"));
+            })?;
+        } else {
+            assert!(publish()?);
+        }
+        service = next;
+        let cold = build(root)?;
+        assert!(cold.publish_repository_generation(
+            "cold",
+            bounds,
+            true,
+            None,
+            (&visibility, 1),
+            &|| false
+        )?);
+        compare_publication(&service, &cold)?;
+        if matches!(step, 9 | 19 | 21) {
+            assert!(WorkspaceContentCache::compact_repository(root)?);
+            let folded = service.workspace_index().folded(&|| false)?;
+            let folded = ReadService::from_prepared_index(
+                folded,
+                service.source_policy_handle(),
+                std::sync::Arc::clone(service.dependency_context()),
+                HistoryConfiguration::default(),
+                service.dependency_configuration().clone(),
+            );
+            compare_publication(&folded, &cold)?;
+        }
+    }
+    Ok(())
+}
+
+fn edit_sequence() -> impl FnMut() -> usize {
+    let mut seed = 1448_u32;
+    move || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) as usize
+    }
+}
+
+/// Leave an older path outside the rewrite. The next edits put several
+/// generations between it and the head before the oracle folds them.
+fn rewrite_during_compaction(
+    service: &ReadService,
+    root: &Path,
+    bounds: rift_index::repository_generation::RepositoryLexicalBounds,
+    visibility: &SourceVisibility,
+    publish: &(dyn Fn() + Sync),
+) -> TestResult {
+    use rift_index::repository_generation::{PublicationEdits, PublicationWork, TransactionBounds};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct During<'a>(&'a (dyn Fn() + Sync), AtomicBool);
+    impl std::fmt::Debug for During<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("During")
+        }
+    }
+    impl PublicationEdits for During<'_> {
+        fn pending(
+            &self,
+            _: &rift_index::WorkspaceRevision,
+        ) -> Option<(
+            std::sync::Arc<WorkspaceIndex>,
+            BTreeSet<rift_core::ProjectPath>,
+        )> {
+            if !self.1.swap(true, Ordering::SeqCst) {
+                (self.0)();
+            }
+            None
+        }
+    }
+    let written = AtomicBool::new(false);
+    let compact = || {
+        assert!(
+            rift_index::WorkspaceContentCache::compact_repository_with_progress(root, &|step| {
+                if matches!(
+                    step,
+                    rift_protocol::lock::IndexCompactStep::Tables { done: 1, .. }
+                ) {
+                    publish();
+                    written.store(true, Ordering::SeqCst);
+                }
+            })
+            .expect("compact while staged")
+        );
+    };
+    let edits = During(&compact, AtomicBool::new(false));
+    let work = PublicationWork {
+        transaction: TransactionBounds {
+            units_max: 1,
+            bytes_max: usize::MAX,
+        },
+        edits: Some(&edits),
+        ..Default::default()
+    };
+    let paths = ["empty.ts", "target.ts"]
+        .into_iter()
+        .map(rift_core::ProjectPath::new)
+        .collect::<Result<_, _>>()?;
+    assert!(
+        service
+            .publish_repository_generation_on(
+                "edited",
+                (bounds, work),
+                true,
+                Some((service.workspace_revision(), &paths)),
+                (visibility, 1),
+                (&std::sync::Arc::default(), &|| false)
+            )?
+            .is_some()
+    );
+    assert!(written.load(Ordering::SeqCst));
     Ok(())
 }

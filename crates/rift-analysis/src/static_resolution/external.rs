@@ -405,6 +405,7 @@ impl<'source> Owners<'source> {
         let mut workspace = Vec::new();
         let mut inherited = Vec::new();
         let manifests = namespace.cargo_manifests();
+        work.used = work.used.saturating_add(namespace.shared_sources());
         for source in namespace.files().iter().chain(namespace.context_sources()) {
             work.charge();
             let path = source.path().as_str();

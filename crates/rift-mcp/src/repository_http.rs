@@ -566,10 +566,16 @@ impl RepositoryWorkspaceRegistry {
 
     /// Forwards one MCP request to the service of the workspace it names.
     async fn route(self: &Arc<Self>, mut request: Request) -> Response {
-        let (mut service, _activity) = match self
-            .requested_workspace(&mut request, |workspace| workspace.service.clone())
-            .await
-        {
+        let admission = rift_tracing::traced!(
+            component = "mcp",
+            operation = "mcp.workspace_admission",
+            async {
+                self.requested_workspace(&mut request, |workspace| workspace.service.clone())
+                    .await
+            }
+        )
+        .await;
+        let (mut service, _activity) = match admission {
             Ok(admitted) => admitted,
             Err(refusal) => return self.refusal_response(refusal).await,
         };
@@ -738,11 +744,17 @@ impl RepositoryWorkspaceRegistry {
                     .await
                     .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "workspace build failed"))??
             };
-            let answer = self
-                .active_workspace(&root, &cell, |workspace| {
-                    select.take().expect("a request takes its workspace once")(workspace)
-                })
-                .await;
+            let active = self.active_workspace(&root, &cell, |workspace| {
+                select.take().expect("a request takes its workspace once")(workspace)
+            });
+            let answer = tokio::time::timeout_at(deadline, active)
+                .await
+                .map_err(|_| {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "repository admission timed out",
+                    )
+                })?;
             if answer.is_ok() || !is_storing(&cell) || Instant::now() >= deadline {
                 return answer;
             }
@@ -1305,16 +1317,12 @@ impl RepositoryWorkspaceRegistry {
         let current_root = root.to_path_buf();
         // These two file identity checks must reach the handler even when publication
         // and syntax writes occupy every Tokio blocking thread. Take no read permit.
-        let same_root = crate::blocking::on_pool(&self.lanes.read.rayon_pool, move || {
-            identity.matches(&current_root)
-        })
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "workspace identity check failed",
-            )
-        })?;
+        let same_root = tokio::select! {
+            biased;
+            () = self.stop.cancelled() => return Err(Self::stopping()),
+            result = crate::blocking::on_pool(&self.lanes.read.rayon_pool, move || identity.matches(&current_root)) =>
+                result.map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "workspace identity check failed"))?,
+        };
         let mut workspaces = self.workspaces.lock().await;
         if !workspaces
             .get(root)
@@ -3179,6 +3187,85 @@ mod tests {
             BuildCheckout::Unversioned,
         )
         .await?)
+    }
+
+    /// The proxy has its own runtime, just as when it is a separate process.
+    /// Both server blocking threads stay occupied until the current answers arrive.
+    #[test]
+    fn proxy_reads_an_edit_while_both_server_blocking_threads_are_busy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = committed_workspace(directory.path())?;
+        let source = root.join("index.ts");
+        std::fs::write(&source, "export function before() {}\n")?;
+        rift_history::fixture::commit_all(&root, "add function");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(2)
+            .enable_all()
+            .build()?;
+        let server = runtime.block_on(repository_server(&root))?;
+        let proxy = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let result: Result<(), Box<dyn std::error::Error + Send + Sync>> = proxy.block_on(async {
+            let upstream = crate::proxy::connect_recorded_for_root(
+                &recorded_lock(&server), STEP_MAX, &root,
+            ).await?;
+            let (client, connection) = crate::proxy::proxied_client(
+                &root, server.product_identity().clone(), upstream, vec![],
+            ).await?;
+            let call = |tool: &'static str, arguments| {
+                let client = &client;
+                async move {
+                    let request = CallToolRequestParams::new(tool)
+                        .with_arguments(serde_json::from_value(arguments)?);
+                    let answer = client.call_tool(request).await?;
+                    assert_ne!(answer.is_error, Some(true), "{answer:?}");
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                        answer.structured_content.ok_or("structured answer")?)
+                }
+            };
+            let symbol = |name| serde_json::json!({
+                "context":"worktree=.", "symbol":format!("rift://symbol/typescript/index#{name}")
+            });
+            let before = call("symbols", symbol("before")).await?;
+            assert!(before["symbols"][0]["sources"][0]["source"].is_string());
+            let mut releases = Vec::new();
+            for _ in 0..2 {
+                let (release, held) = std::sync::mpsc::channel::<()>();
+                let (started, waiting) = tokio::sync::oneshot::channel();
+                drop(runtime.spawn_blocking(move || {
+                    let _ = started.send(());
+                    let _ = held.recv();
+                }));
+                releases.push(release);
+                tokio::time::timeout(STEP_MAX, waiting).await??;
+            }
+            std::fs::write(&source, "export function birch() {}\nexport function caller() { birch(); }\n")?;
+            let reads = tokio::time::timeout(STEP_MAX, async {
+                let after = call("symbols", symbol("birch")).await?;
+                let address = after["symbols"][0]["sources"][0]["source"]
+                    .as_str().ok_or("edited symbol")?;
+                let text = call("sources", serde_json::json!({"source":address})).await?;
+                assert!(text.to_string().contains("function birch"), "{text}");
+                let change = call("change", serde_json::json!({"from":"revision=HEAD"})).await?;
+                assert!(change.to_string().contains("birch"), "{change}");
+                let mut incoming = symbol("birch");
+                incoming["direction"] = serde_json::json!("in");
+                let edges = call("edges", incoming).await?;
+                assert!(edges.to_string().contains("#caller"), "{edges}");
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+            }).await;
+            drop(releases);
+            client.cancel().await?;
+            connection.await??;
+            reads?
+        });
+        server.stop.cancel();
+        let (_deadline, stopped) = runtime.block_on(server.stopped(STEP_MAX));
+        stopped?;
+        result.map_err(|error| error as Box<dyn std::error::Error>)
     }
 
     fn recorded_lock(server: &HttpServer) -> ServerLock {

@@ -26,6 +26,11 @@ pub struct StaticReplayArtifact {
     pub bytes: Arc<[u8]>,
 }
 
+impl StaticReplayArtifact {
+    /// Maximum bytes of the encoded file pass before compression.
+    pub const BYTES_MAX: usize = 16 << 20;
+}
+
 /// Loads a file pass only from storage with exactly these structural resolver inputs.
 pub type StaticReplaySource<'a> =
     dyn Fn(&ProjectPath, &Arc<StaticReplayContext>) -> Option<Arc<[u8]>> + Sync + 'a;

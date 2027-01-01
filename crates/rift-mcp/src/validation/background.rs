@@ -1144,6 +1144,45 @@ mod tests {
     }
 
     #[test]
+    fn a_check_inside_a_read_leaves_the_pause_budget_for_later() {
+        let gate = CollectionGate::new(None);
+        let _request = gate.reading();
+        let _comparison = gate.comparing();
+        let pause = CheckPause {
+            gate: &gate,
+            can_pause: true,
+            yielded: AtomicBool::new(false),
+            cancellation: &CancellationToken::new(),
+        };
+        assert!(pause.is_cancelled());
+        assert!(pause.yielded.load(Ordering::Relaxed));
+        assert!(!pause.cancellation.is_cancelled());
+    }
+
+    #[test]
+    fn validation_can_run_another_part_of_itself_while_yielding() {
+        let gate = CollectionGate::new(None);
+        let comparison = gate.comparing();
+        let pause = CheckPause {
+            gate: &gate,
+            can_pause: true,
+            yielded: AtomicBool::new(false),
+            cancellation: &CancellationToken::new(),
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("one worker");
+        pool.scope(|scope| {
+            scope.spawn(|_| assert!(pause.is_cancelled()));
+            assert!(pause.is_cancelled());
+            drop(comparison);
+            assert_eq!(rayon::yield_now(), Some(rayon::Yield::Executed));
+        });
+        assert!(!pause.cancellation.is_cancelled());
+    }
+
+    #[test]
     fn all_parts_of_a_check_give_way_together() {
         let gate = CollectionGate::new(None);
         let pause = CheckPause {

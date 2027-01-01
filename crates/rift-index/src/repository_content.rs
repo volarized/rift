@@ -92,6 +92,7 @@ pub(crate) struct RepositoryContent {
     /// threads, off the async runtime, and take it with `blocking_lock`.
     pub(crate) writer: Arc<tokio::sync::Mutex<()>>,
     syntax_flush: Mutex<()>,
+    pub(crate) folds: crate::compaction::Folds,
     scheduled: AtomicBool,
     /// Set once a write of this handle commits; that write retired other analyzer revisions.
     retired: AtomicBool,
@@ -114,7 +115,9 @@ impl RepositoryContent {
             // or a publication writing the file instead of failing busy past OPEN_WAIT, and
             // one immediate transaction takes the write lock once for every statement.
             if !holds_schema(&connection)? {
+                let waiting = crate::compaction::Waiting::new(&writer);
                 let _turn = writer.blocking_lock();
+                drop(waiting);
                 let schema =
                     connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 create_schema(&schema)?;
@@ -133,6 +136,7 @@ impl RepositoryContent {
             reader: Mutex::new(reader),
             pending: Mutex::default(),
             syntax_flush: Mutex::default(),
+            folds: crate::compaction::Folds::default(),
             scheduled: AtomicBool::default(),
             retired: AtomicBool::default(),
         })
@@ -196,20 +200,21 @@ impl RepositoryContent {
         provider: &dyn SyntaxProvider,
     ) -> Option<Arc<SyntaxFacts>> {
         let key = self.key(identity, context, provider)?;
-        let bytes_max = i64::try_from(SYNTAX_FACTS_BYTES_MAX).ok()?;
+        let bytes_max = i64::try_from(zstd::compress_bound(SYNTAX_FACTS_BYTES_MAX)).ok()?;
         let bytes: Option<Vec<u8>> = self
             .reader
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .prepare_cached(
-                "SELECT facts FROM source_syntax WHERE inputs = ?1 AND length(facts) <= ?2",
+                "SELECT facts_zstd FROM source_syntax WHERE inputs = ?1 AND length(facts_zstd) <= ?2",
             )
             .and_then(|mut read| {
                 read.query_row(params![key, bytes_max], |row| row.get(0))
                     .optional()
             })
             .ok()?;
-        let facts = SyntaxFacts::decode(source, file_key, context.0, &bytes?).ok()?;
+        let decoded = zstd::bulk::decompress(&bytes?, SYNTAX_FACTS_BYTES_MAX).ok()?;
+        let facts = SyntaxFacts::decode(source, file_key, context.0, &decoded).ok()?;
         (facts.language() == provider.language()
             && facts.origin() == rift_syntax::SyntaxOrigin::Provider)
             .then(|| Arc::new(facts))
@@ -244,13 +249,15 @@ impl RepositoryContent {
         let Some(key) = self.key(identity, context, provider) else {
             return false;
         };
-        let Ok(bytes_max) = i64::try_from(SYNTAX_FACTS_BYTES_MAX) else {
+        let Ok(bytes_max) = i64::try_from(zstd::compress_bound(SYNTAX_FACTS_BYTES_MAX)) else {
             return false;
         };
         self.reader
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .prepare_cached("SELECT 1 FROM source_syntax WHERE inputs = ?1 AND length(facts) <= ?2")
+            .prepare_cached(
+                "SELECT 1 FROM source_syntax WHERE inputs = ?1 AND length(facts_zstd) <= ?2",
+            )
             .and_then(|mut read| read.exists(params![key, bytes_max]))
             .unwrap_or(false)
     }
@@ -294,7 +301,7 @@ impl RepositoryContent {
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             self.retire_other_analyzers(&transaction)?;
             transaction.prepare_cached(
-                "INSERT OR IGNORE INTO source_syntax(inputs, analyzer, facts) VALUES (?1, ?2, x'')",
+                "INSERT OR IGNORE INTO source_syntax(inputs, analyzer, facts_zstd) VALUES (?1, ?2, x'')",
             )?
             .execute(params![key, self.analyzer.as_str()])?;
             transaction.commit()?;
@@ -402,9 +409,10 @@ impl RepositoryContent {
                 let encoded = batch
                     .iter()
                     .filter_map(|(key, facts)| {
-                        facts.upgrade()?.encode().ok().map(|bytes| (key, bytes))
+                        let plain = facts.upgrade()?.encode().ok()?;
+                        Some(compress(&plain).map(|frame| (key, frame)))
                     })
-                    .collect::<Vec<_>>();
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
                 let stored = encoded.iter().map(|(key, _)| *key).collect::<Vec<_>>();
                 if !encoded.is_empty() {
                     // Only the database write competes with generation publication.
@@ -416,9 +424,9 @@ impl RepositoryContent {
                     self.retire_other_analyzers(&transaction)?;
                     {
                         let mut insert = transaction.prepare_cached(
-                            "INSERT INTO source_syntax(inputs, analyzer, facts) VALUES (?1, ?2, ?3)
-                             ON CONFLICT(inputs) DO UPDATE SET facts = excluded.facts
-                             WHERE source_syntax.facts != excluded.facts",
+                            "INSERT INTO source_syntax(inputs, analyzer, facts_zstd) VALUES (?1, ?2, ?3)
+                             ON CONFLICT(inputs) DO UPDATE SET facts_zstd = excluded.facts_zstd
+                             WHERE source_syntax.facts_zstd != excluded.facts_zstd",
                         )?;
                         for (key, bytes) in encoded {
                             insert.execute(params![key, self.analyzer.as_str(), bytes])?;
@@ -489,45 +497,31 @@ impl RepositoryContent {
         common_directory: &Path,
         progress: &dyn Fn(rift_protocol::lock::IndexCompactStep),
     ) -> Result<(), RiftError> {
-        let mut connection = open_connection(path, false)
-            .map_err(|source| storage_error(path, "compact", source))?;
-        let turn = rift_core::write_turn(path);
-        let _turn = turn.blocking_lock();
-        // The file may hold only the history store's tables until a workspace publishes; the
-        // generation tables compaction reads are made the way an open makes them.
-        let prepared = (|| -> rusqlite::Result<()> {
-            if !holds_schema(&connection)? {
+        crate::compaction::run(path, |connection| {
+            if !holds_schema(connection)? {
                 let schema =
                     connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 create_schema(&schema)?;
                 schema.commit()?;
             }
-            Ok(())
-        })();
-        prepared.map_err(|source| storage_error(path, "compact schema", source))?;
-        crate::repository_generation::compact(
-            &mut connection,
-            (path, common_directory),
-            |tx| retire(tx, &AnalyzerRevision::current()),
-            progress,
-        )
-        .map_err(|source| storage_error(path, "compact generations", source))?;
-        release_unheld_saves(&mut connection)
-            .map_err(|source| storage_error(path, "compact syntax facts", source))?;
-        reclaim_free_pages(&connection)
-            .map_err(|source| storage_error(path, "reclaim free pages", source))?;
-        let (busy, frames, checkpointed): (bool, i64, i64) = connection
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            crate::repository_generation::compact(connection, (path, common_directory), |tx| {
+                retire(tx, &AnalyzerRevision::current())
             })
-            .map_err(|source| storage_error(path, "compact", source))?;
-        if busy {
+        })
+        .map_err(|source| storage_error(path, "compact generations", source))?;
+        crate::repository_lexical::optimize(path, progress)
+            .map_err(|source| storage_error(path, "compact search tables", source))?;
+        crate::compaction::run(path, release_unheld_saves)
+            .map_err(|source| storage_error(path, "compact syntax facts", source))?;
+        crate::compaction::run(path, |db| reclaim_free_pages(db))
+            .map_err(|source| storage_error(path, "reclaim free pages", source))?;
+        if crate::compaction::checkpoint(path)
+            .map_err(|source| storage_error(path, "compact", source))?
+        {
             rift_tracing::debug!(
                 component = "index",
                 operation = "repository.compact.checkpoint",
-                frames,
-                checkpointed,
-                "generation compaction committed; WAL truncation deferred"
+                "generation compaction committed; WAL pages remain in use"
             );
         }
         Ok(())
@@ -535,7 +529,7 @@ impl RepositoryContent {
 }
 
 const SYNTAX_LAYOUT: &[&str] = &[
-    "CREATE TABLE source_syntax (inputs BLOB PRIMARY KEY, analyzer TEXT NOT NULL, facts BLOB NOT NULL) WITHOUT ROWID",
+    "CREATE TABLE source_syntax (inputs BLOB PRIMARY KEY, analyzer TEXT NOT NULL, facts_zstd BLOB NOT NULL) WITHOUT ROWID",
     "CREATE INDEX source_syntax_analyzer ON source_syntax(analyzer)",
 ];
 
@@ -732,6 +726,14 @@ pub(crate) fn carry_log_over(path: &Path) -> Result<(), RiftError> {
     carry().map_err(|source| storage_error(path, "carry the log over", source))
 }
 
+/// Store one independently readable frame per file. The bulk encoder reserves
+/// the input bound, so release its spare capacity before queuing the batch.
+pub(crate) fn compress(plain: &[u8]) -> rusqlite::Result<Box<[u8]>> {
+    zstd::bulk::compress(plain, 1)
+        .map(Vec::into_boxed_slice)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+}
+
 pub(crate) fn storage_error(
     path: &Path,
     operation: &'static str,
@@ -788,16 +790,13 @@ mod tests {
         ))
     }
 
-    /// Another store of this process, as the history store does, holds the file's write
-    /// turn and its write lock past `OPEN_WAIT` while the repository content opens a file
-    /// that lacks its tables. The open waits for the turn instead of failing busy, and
-    /// creates its tables once the other store commits.
+    /// Rebuild the syntax table on open while keeping unrelated tables.
     #[test]
     fn a_different_syntax_layout_rebuilds_and_stores_captured_facts() -> TestResult {
         let directory = tempfile::tempdir()?;
         let path = directory.path().canonicalize()?.join("index.db");
         let previous = Connection::open(&path)?;
-        previous.execute_batch("CREATE TABLE source_syntax(key BLOB PRIMARY KEY, analyzer TEXT NOT NULL, facts BLOB NOT NULL) WITHOUT ROWID; CREATE TABLE other_store(value INTEGER); INSERT INTO other_store VALUES(7)")?;
+        previous.execute_batch("CREATE TABLE source_syntax (inputs BLOB PRIMARY KEY, analyzer TEXT NOT NULL, facts BLOB NOT NULL) WITHOUT ROWID; CREATE INDEX source_syntax_analyzer ON source_syntax(analyzer); CREATE TABLE other_store(value INTEGER); INSERT INTO other_store VALUES(7)")?;
         drop(previous);
         let store = RepositoryContent::open(path)?;
         let source = "pub fn beacon() {}\n";
@@ -949,6 +948,34 @@ mod tests {
     }
 
     #[test]
+    fn stored_syntax_fits_in_a_frame_and_refuses_excess_output() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let store = RepositoryContent::open(directory.path().canonicalize()?.join("index.db"))?;
+        let source = "pub fn beacon() {}\n";
+        let (file_key, facts) = analyzed(source, 7)?;
+        remember(&store, &file_key, &facts);
+        store.flush()?;
+        let db = Connection::open(&store.path)?;
+        let frame: Vec<u8> =
+            db.query_row("SELECT facts_zstd FROM source_syntax", [], |row| row.get(0))?;
+        let mut plain = facts.encode()?;
+        assert!(frame.len() < plain.len());
+        assert_eq!(
+            zstd::bulk::decompress(&frame, SYNTAX_FACTS_BYTES_MAX)?,
+            plain
+        );
+        assert!(restored(&store, &file_key, source));
+        // Trailing whitespace is valid JSON. Only the size limit rejects this record.
+        plain.resize(SYNTAX_FACTS_BYTES_MAX + 1, b' ');
+        db.execute(
+            "UPDATE source_syntax SET facts_zstd=?1",
+            [zstd::bulk::compress(&plain, 1)?],
+        )?;
+        assert!(!restored(&store, &file_key, source));
+        Ok(())
+    }
+
+    #[test]
     fn an_undecodable_record_is_rebuilt_from_source() -> TestResult {
         let directory = tempfile::tempdir()?;
         let store = RepositoryContent::open(directory.path().canonicalize()?.join("index.db"))?;
@@ -960,8 +987,8 @@ mod tests {
         incomplete.as_array_mut().ok_or("record")?.pop();
         let db = Connection::open(&store.path)?;
         db.execute(
-            "UPDATE source_syntax SET facts = ?1",
-            [serde_json::to_vec(&incomplete)?],
+            "UPDATE source_syntax SET facts_zstd = ?1",
+            [compress(&serde_json::to_vec(&incomplete)?)?],
         )?;
         assert!(!restored(&store, &file_key, source));
 
@@ -970,8 +997,11 @@ mod tests {
         store.flush()?;
         assert!(restored(&store, &file_key, source));
         let bytes: Vec<u8> =
-            db.query_row("SELECT facts FROM source_syntax", [], |row| row.get(0))?;
-        assert_eq!(bytes, rebuilt.encode()?);
+            db.query_row("SELECT facts_zstd FROM source_syntax", [], |row| row.get(0))?;
+        assert_eq!(
+            zstd::bulk::decompress(&bytes, SYNTAX_FACTS_BYTES_MAX)?,
+            rebuilt.encode()?
+        );
         Ok(())
     }
 

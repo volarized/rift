@@ -337,6 +337,7 @@ impl ReadService {
             &mut answer.warnings,
             &mut lines,
         )?;
+        drop(precise);
         answer.broad = projected_inputs(
             &screen,
             store.broad(),

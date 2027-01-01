@@ -85,7 +85,7 @@ pub(super) enum IndexLayer {
         /// What this tree's own read of each file it shares with the base observed: the
         /// stat and the identity a capture of the tree compares the file against. The
         /// base's records are its own checkout's.
-        reads: Arc<BTreeMap<ProjectPath, ReadRecord>>,
+        reads: Arc<CheckoutReads>,
     },
 }
 
@@ -117,7 +117,26 @@ impl IndexLayer {
     }
 }
 
+/// The original checkout observation is shared by all edits. Only paths
+/// read again can move to or from the base. A checkout laid over its own
+/// first publication already has the original observations on the files.
+#[derive(Clone, Debug, Default)]
+pub(super) struct CheckoutReads {
+    captured: Arc<BTreeMap<ProjectPath, ReadRecord>>,
+    changed: BTreeMap<ProjectPath, Option<ReadRecord>>,
+    inherited: bool,
+}
+
+impl CheckoutReads {
+    pub(super) fn get(&self, path: &ProjectPath) -> Option<&ReadRecord> {
+        self.changed
+            .get(path)
+            .map_or_else(|| self.captured.get(path), Option::as_ref)
+    }
+}
+
 /// The base side of one layered map.
+#[derive(Clone)]
 struct Under<Value> {
     base: Arc<WorkspaceIndex>,
     shadowed: Arc<BTreeSet<ProjectPath>>,
@@ -138,6 +157,7 @@ impl<Value> Under<Value> {
 /// Every read answers for both layers, so a reader never tells an overlay index from a
 /// whole one. An own entry and a visible base entry never share a path, because every
 /// own path the base holds is shadowed.
+#[derive(Clone)]
 pub(super) struct LayeredMap<Value> {
     own: BTreeMap<ProjectPath, Value>,
     under: Option<Under<Value>>,
@@ -191,7 +211,7 @@ impl<Value> LayeredMap<Value> {
     }
 
     /// Lays `own` over the base map `field` selects, less the `shadowed` paths.
-    fn over(
+    pub(super) fn over(
         own: BTreeMap<ProjectPath, Value>,
         base: &Arc<WorkspaceIndex>,
         shadowed: &Arc<BTreeSet<ProjectPath>>,
@@ -244,17 +264,45 @@ impl<Value> LayeredMap<Value> {
     }
 
     /// The entries this index holds itself, none of them read from a base.
+    pub(super) fn placement_base(&self) -> Option<&WorkspaceIndex> {
+        self.under.as_ref().map(|under| under.base.as_ref())
+    }
+
     pub(super) const fn own(&self) -> &BTreeMap<ProjectPath, Value> {
         &self.own
     }
 
-    #[cfg(test)]
     pub(super) const fn own_mut(&mut self) -> &mut BTreeMap<ProjectPath, Value> {
         &mut self.own
     }
 
+    /// Hide a shared entry before replacing or removing it in a build.
+    fn hide(&mut self, path: &ProjectPath) {
+        if let Some(under) = &mut self.under
+            && under.map().contains_key(path)
+            && !under.shadowed.contains(path)
+        {
+            Arc::make_mut(&mut under.shadowed).insert(path.clone());
+            under.visible -= 1;
+        }
+    }
+
+    pub(super) fn insert(&mut self, path: ProjectPath, value: Value) {
+        self.hide(&path);
+        self.own.insert(path, value);
+    }
+
+    pub(super) fn remove(&mut self, path: &ProjectPath) -> Option<Value>
+    where
+        Value: Clone,
+    {
+        let value = self.own.remove(path).or_else(|| self.get(path).cloned());
+        self.hide(path);
+        value
+    }
+
     /// Takes the entries this index holds itself and drops the base side.
-    fn into_own(self) -> BTreeMap<ProjectPath, Value> {
+    pub(super) fn into_own(self) -> BTreeMap<ProjectPath, Value> {
         self.own
     }
 
@@ -301,6 +349,12 @@ pub(super) fn paths_below<'map, Value>(
         .take_while(move |path| path.as_str().starts_with(prefix))
 }
 
+impl<Value> FromIterator<(ProjectPath, Value)> for LayeredMap<Value> {
+    fn from_iter<I: IntoIterator<Item = (ProjectPath, Value)>>(iter: I) -> Self {
+        Self::from(BTreeMap::from_iter(iter))
+    }
+}
+
 impl<Value: Sync> LayeredMap<Value> {
     /// Every entry of both layers in project-path order.
     pub(super) fn iter(&self) -> Iter<'_, Value> {
@@ -330,6 +384,14 @@ impl<Value: Sync> LayeredMap<Value> {
 }
 
 impl<Value: Sync + Clone> LayeredMap<Value> {
+    pub(super) fn materialized(self) -> BTreeMap<ProjectPath, Value> {
+        if self.under.is_none() {
+            self.own
+        } else {
+            self.flattened().into_owned()
+        }
+    }
+
     /// Both layers as one map: this index's own map when it has no base, else a copy
     /// that holds every entry.
     pub(super) fn flattened(&self) -> Cow<'_, BTreeMap<ProjectPath, Value>> {
@@ -420,6 +482,7 @@ impl WorkspaceIndex {
         removed: BTreeSet<ProjectPath>,
         republished: &BTreeSet<ProjectPath>,
     ) -> Self {
+        self.build_inputs = OnceLock::new();
         let files = std::mem::take(&mut self.files).into_own();
         let text_files = std::mem::take(&mut self.text_files).into_own();
         let framework_sources = std::mem::take(&mut self.framework_sources).into_own();
@@ -571,7 +634,6 @@ impl WorkspaceIndex {
                 contents.differing_from(base.index(), (&changed, &promoted), edit);
             delta.shared.frameworks = Some(frameworks);
             delta.shared.framework_warnings = carried;
-            delta.shared.base = Some(Arc::clone(base.index()));
             let index = Self::from_parts_cancellable(
                 (root.clone(), owner.clone()),
                 delta,
@@ -734,9 +796,9 @@ impl WorkspaceIndex {
     /// Records `reads` as this overlay's own reads of the files it shares with its base.
     /// An index that holds every file has none.
     #[must_use]
-    pub(super) fn with_shared_reads(mut self, shared: BTreeMap<ProjectPath, ReadRecord>) -> Self {
+    pub(super) fn with_shared_reads(mut self, shared: Arc<CheckoutReads>) -> Self {
         if let IndexLayer::Overlay { reads, .. } = &mut self.layer {
-            *reads = Arc::new(shared);
+            *reads = shared;
         }
         self
     }
@@ -773,15 +835,14 @@ impl WorkspaceIndex {
 
     /// This tree's own reads of the files it shares with the base, when `path` is one of
     /// those files: the overlay takes the file from its base.
-    pub(super) fn reads_taking(
-        &self,
-        path: &ProjectPath,
-    ) -> Option<&BTreeMap<ProjectPath, ReadRecord>> {
+    pub(super) fn reads_taking(&self, path: &ProjectPath) -> Option<&CheckoutReads> {
         let IndexLayer::Overlay { reads, .. } = &self.layer else {
             return None;
         };
-        (!self.text_files.own().contains_key(path) && !self.left_out.own().contains_key(path))
-            .then(|| &**reads)
+        (!self.text_files.own().contains_key(path)
+            && !self.left_out.own().contains_key(path)
+            && (!reads.inherited || reads.changed.contains_key(path)))
+        .then(|| &**reads)
     }
 
     /// The declaration directory of this index, built by the first read that asks.
@@ -879,8 +940,8 @@ impl WorkspaceIndex {
             .flat_map(|unit| graph.file_record_positions(&unit).to_vec())
             .filter_map(|position| graph.record_state(position)?.1);
         let touched = declarations
-            .objects
-            .keys()
+            .own_from(Bound::Unbounded)
+            .map(|(identity, _)| identity)
             .chain(shadowed.iter().flat_map(|path| below.declared_in(path)))
             .chain(recorded)
             .collect::<BTreeSet<_>>();
@@ -982,6 +1043,71 @@ impl WorkspaceIndex {
         self.resolve_edges_after(None, &|| false)
     }
 
+    /// A module with only local bindings can resolve its own body against
+    /// the placements already held by the base. A changed exported result
+    /// or a reader outside this set needs the tree's resolution.
+    fn local_leaf_edges(
+        &self,
+        base: &Self,
+        contents: &IndexContents,
+        invalidated: &BTreeSet<ProjectPath>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<WorkspaceSemantics>, RiftError> {
+        let own = self.files.own();
+        if own.is_empty() || own.len() != invalidated.len() || !own.keys().eq(invalidated.iter()) {
+            return Ok(None);
+        }
+        let local = |file: &IndexedFile| {
+            file.syntax().static_facts().is_some_and(|facts| {
+                facts.has_javascript_module_statement()
+                    && facts.typescript_module_imports().is_empty()
+                    && facts.javascript_dynamic_imports().is_empty()
+                    && facts.reexports().is_empty()
+                    && facts.commonjs_writes().is_empty()
+                    && facts.bindings().iter().all(|binding| {
+                        matches!(
+                            binding.kind,
+                            rift_syntax::StaticBindingKind::Local
+                                | rift_syntax::StaticBindingKind::Shadow
+                        )
+                    })
+            })
+        };
+        for (path, file) in own {
+            let Some(before) = base.files.get(path) else {
+                return Ok(None);
+            };
+            if !local(before)
+                || !local(file)
+                || before
+                    .syntax()
+                    .ecmascript_body_edit(before.source(), file.syntax(), file.source())
+                    .is_none_or(|edit| !edit.results.is_empty())
+            {
+                return Ok(None);
+            }
+        }
+        let documents = own.values().map(Arc::as_ref).collect::<Vec<_>>();
+        #[cfg(test)]
+        super::PLACEMENT_DOCUMENTS.set(super::PLACEMENT_DOCUMENTS.get() + documents.len());
+        let built = super::prepare_leaf_placements(
+            (&self.owner, contents),
+            self.limits,
+            None,
+            (&self.content_cache, cancelled),
+            Resolution {
+                preparation: Some(self.semantics.as_ref()),
+                ..Resolution::default()
+            },
+            &documents,
+            super::next_semantic_revision()?,
+        )?;
+        let Some(super::ProjectSemanticsAdmission::Built(built)) = built else {
+            return Ok(None);
+        };
+        Ok(Some(built.semantics))
+    }
+
     /// Resolves the edges as [`Self::resolve_edges`] does, and asks `cancelled` between the
     /// phases. Over the base `prior` lies over, the passes `prior` recorded replay in place
     /// of the base's, so a file that differs from the base is resolved again only when it,
@@ -1003,8 +1129,8 @@ impl WorkspaceIndex {
         let contents =
             rift_tracing::traced!(component = "index", operation = "index.overlay_tree", {
                 IndexContents {
-                    files: self.files.flattened().into_owned(),
-                    text_files: self.text_files.flattened().into_owned(),
+                    files: self.files.clone(),
+                    text_files: self.text_files.clone(),
                     framework_sources: self.framework_sources.flattened().into_owned(),
                     build_path_requests,
                     build_paths,
@@ -1016,6 +1142,13 @@ impl WorkspaceIndex {
                 }
                 .sorted()
             });
+        if let Some(local) = self.local_leaf_edges(base, &contents, &invalidated, cancelled)? {
+            let answering = local.answering(&invalidated, &base.semantics);
+            if let IndexLayer::Overlay { edges, .. } = &mut self.layer {
+                *edges = Some(Arc::new(answering));
+            }
+            return Ok(self);
+        }
         let built = built_contents_resolving(
             (&self.root, &self.owner),
             contents,
@@ -1075,7 +1208,7 @@ impl WorkspaceIndex {
     }
 
     /// This tree's own reads of the files it shares with its base.
-    pub(super) fn shared_reads(&self) -> Option<&BTreeMap<ProjectPath, ReadRecord>> {
+    pub(super) fn shared_reads(&self) -> Option<&Arc<CheckoutReads>> {
         match &self.layer {
             IndexLayer::Whole => None,
             IndexLayer::Overlay { reads, .. } => Some(reads),
@@ -1156,8 +1289,8 @@ impl WorkspaceIndex {
             |base| self.build_observations(base),
         );
         let mut contents = IndexContents {
-            files: self.files.flattened().into_owned(),
-            text_files: self.text_files.flattened().into_owned(),
+            files: self.files.flattened().into_owned().into(),
+            text_files: self.text_files.flattened().into_owned().into(),
             framework_sources: self.framework_sources.flattened().into_owned(),
             build_path_requests,
             build_paths: BTreeMap::new(),
@@ -1255,7 +1388,8 @@ pub(super) struct EditedPaths<'edit> {
     /// The paths the edit read again: the read of each is the one its file records.
     pub(super) read_again: &'edit BTreeSet<&'edit ProjectPath>,
     /// The publication's own reads of the files it shares with the base.
-    pub(super) reads: Option<&'edit BTreeMap<ProjectPath, ReadRecord>>,
+    pub(super) reads: Option<&'edit Arc<CheckoutReads>>,
+    pub(super) inherits_reads: bool,
     /// An index over the same base whose edges the ones of a build without a publication
     /// before it follow. Nothing else of the build reads it.
     pub(super) resolved: Option<&'edit WorkspaceIndex>,
@@ -1321,10 +1455,32 @@ impl IndexContents {
         base: &WorkspaceIndex,
         among: Option<&BTreeSet<&ProjectPath>>,
     ) {
-        let within = |path: &ProjectPath| among.is_none_or(|among| among.contains(path));
+        fn visit<T>(
+            files: &mut BTreeMap<ProjectPath, T>,
+            among: Option<&BTreeSet<&ProjectPath>>,
+            mut take: impl FnMut(&ProjectPath, &mut T),
+        ) {
+            if let Some(paths) = among {
+                for &path in paths {
+                    if let Some(file) = files.get_mut(path) {
+                        take(path, file);
+                    }
+                }
+            } else {
+                for (path, file) in files {
+                    take(path, file);
+                }
+            }
+        }
+        if among.is_none() {
+            // A different base may hold equal files the previous overlay
+            // borrowed. Compare all of them once when changing bases.
+            self.files = std::mem::take(&mut self.files).materialized().into();
+            self.text_files = std::mem::take(&mut self.text_files).materialized().into();
+        }
         let take = |files: &mut BTreeMap<ProjectPath, Arc<TextSourceFile>>,
                     held: &LayeredMap<Arc<TextSourceFile>>| {
-            for (path, file) in files.iter_mut().filter(|(path, _)| within(path)) {
+            visit(files, among, |path, file| {
                 if let Some(held) = held.get(path)
                     && !shares_text(held, file)
                     && equal_text(held, file)
@@ -1334,26 +1490,26 @@ impl IndexContents {
                         ..(**held).clone()
                     });
                 }
-            }
+            });
         };
-        take(&mut self.text_files, &base.text_files);
+        take(self.text_files.own_mut(), &base.text_files);
         take(&mut self.framework_sources, &base.framework_sources);
-        for (path, file) in self.files.iter_mut().filter(|(path, _)| within(path)) {
+        visit(self.files.own_mut(), among, |path, file| {
             if let Some(held) = base.files.get(path)
                 && !shares_bytes(held, file)
                 && equal_source(held, file)
             {
                 *file = Arc::clone(held);
             }
-        }
-        for (path, state) in self.left_out.iter_mut().filter(|(path, _)| within(path)) {
+        });
+        visit(&mut self.left_out, among, |path, state| {
             if let Some(held) = base.left_out.get(path)
                 && held.executable == state.executable
                 && held.source == state.source
             {
                 state.source = Arc::clone(&held.source);
             }
-        }
+        });
     }
 
     /// The one of `earlier` that lies over `base` with its edges resolved and holds the
@@ -1427,7 +1583,7 @@ impl IndexContents {
                 continue;
             }
             let captured = held.capture_identity.and(text.capture_identity);
-            match (self.files.get_mut(path), earlier.files.get(path)) {
+            match (self.files.own_mut().get_mut(path), earlier.files.get(path)) {
                 (Some(file), Some(parsed)) => {
                     let shared = (**parsed).clone().with_capture_identity(captured);
                     *file = Arc::new(shared);
@@ -1455,14 +1611,10 @@ impl IndexContents {
     #[rift_tracing::timed("index.overlay_delta", component = "index")]
     pub(super) fn differing_from(
         &self,
-        base: &WorkspaceIndex,
+        base: &Arc<WorkspaceIndex>,
         (changed, forced): (&BTreeSet<ProjectPath>, &BTreeSet<ProjectPath>),
         edit: Option<&EditedPaths<'_>>,
-    ) -> (
-        Self,
-        BTreeSet<ProjectPath>,
-        BTreeMap<ProjectPath, ReadRecord>,
-    ) {
+    ) -> (Self, BTreeSet<ProjectPath>, Arc<CheckoutReads>) {
         let read_of = |path: &ProjectPath| edit.and_then(|edit| edit.read_of(path));
         let files = changed
             .union(forced)
@@ -1533,28 +1685,35 @@ impl IndexContents {
             partial: false,
             shared: SharedFiles::default(),
         };
+        let hidden = |own: &dyn Fn(&ProjectPath) -> bool,
+                      present: &dyn Fn(&ProjectPath) -> bool| {
+            Arc::new(
+                changed
+                    .union(forced)
+                    .filter(|path| own(path) || !present(path))
+                    .cloned()
+                    .collect(),
+            )
+        };
+        let sources = hidden(&|p| delta.files.contains_key(p), &|p| {
+            self.files.contains_key(p)
+        });
+        let texts = hidden(&|p| delta.text_files.contains_key(p), &|p| {
+            self.text_files.contains_key(p)
+        });
+        let mut texts = LayeredMap::over(BTreeMap::new(), base, &texts, |base| &base.text_files);
+        for (path, file) in &self.framework_sources {
+            if !delta.framework_sources.contains_key(path) {
+                texts.insert(path.clone(), Arc::clone(file));
+            }
+        }
         let shared = SharedFiles {
             frameworks: None,
             framework_warnings: Vec::new(),
-            base: None,
+            base: Some(Arc::clone(base)),
             differs: !changed.is_empty() || self.build_paths != base.build_paths,
-            files: self
-                .files
-                .iter()
-                .filter(|(path, _)| !delta.files.contains_key(*path))
-                .map(|(path, file)| (path.clone(), Arc::clone(file)))
-                .collect(),
-            texts: self
-                .text_files
-                .iter()
-                .filter(|(path, _)| !delta.text_files.contains_key(*path))
-                .chain(
-                    self.framework_sources
-                        .iter()
-                        .filter(|(path, _)| !delta.framework_sources.contains_key(*path)),
-                )
-                .map(|(path, file)| (path.clone(), Arc::clone(file)))
-                .collect(),
+            files: LayeredMap::over(BTreeMap::new(), base, &sources, |base| &base.files),
+            texts,
         };
         let delta = Self { shared, ..delta };
         let held = |path: &ProjectPath| {
@@ -1573,6 +1732,49 @@ impl IndexContents {
             .collect();
         // What the build read of each file it shares: the base's own records are those of
         // its checkout, which a capture of this tree never compares against.
+        if let Some(edit) =
+            edit.filter(|edit| edit.near.is_some() && (edit.reads.is_some() || edit.inherits_reads))
+        {
+            let mut reads = edit.reads.cloned().unwrap_or_else(|| {
+                Arc::new(CheckoutReads {
+                    inherited: true,
+                    ..CheckoutReads::default()
+                })
+            });
+            for path in edit
+                .near
+                .iter()
+                .flat_map(|paths| paths.iter())
+                .chain(forced)
+            {
+                let read =
+                    if delta.text_files.contains_key(path) || delta.left_out.contains_key(path) {
+                        None
+                    } else {
+                        read_of(path)
+                            .or_else(|| self.text_files.get(path).and_then(|file| file.read))
+                            .or_else(|| self.left_out.get(path).and_then(|file| file.read))
+                    };
+                // Only a live, borrowed file can need an override. A file
+                // owned by this layer carries its own read, even after a fold.
+                let borrowed = held(path)
+                    && !delta.text_files.contains_key(path)
+                    && !delta.left_out.contains_key(path);
+                let original = if reads.inherited {
+                    base.held_record(path).and_then(|held| held.read.copied())
+                } else {
+                    reads.captured.get(path).copied()
+                };
+                if !borrowed || read == original {
+                    if reads.changed.contains_key(path) {
+                        Arc::make_mut(&mut reads).changed.remove(path);
+                    }
+                } else if reads.changed.get(path) != Some(&read) {
+                    Arc::make_mut(&mut reads).changed.insert(path.clone(), read);
+                }
+            }
+            return (delta, removed, reads);
+        }
         let reads = self
             .text_files
             .iter()
@@ -1587,7 +1789,14 @@ impl IndexContents {
                     }),
             )
             .collect();
-        (delta, removed, reads)
+        (
+            delta,
+            removed,
+            Arc::new(CheckoutReads {
+                captured: Arc::new(reads),
+                ..CheckoutReads::default()
+            }),
+        )
     }
 
     /// Whether the files of `changed` that an overlay of `base` resolves again are by
@@ -1796,12 +2005,14 @@ impl IndexContents {
 
     /// These contents with the reads `reads` records in place of the ones their shared
     /// files hold: the files an overlay takes from its base hold the base's.
-    pub(super) fn with_own_reads(
-        mut self,
-        reads: Option<&BTreeMap<ProjectPath, ReadRecord>>,
-    ) -> Self {
-        for (path, read) in reads.into_iter().flatten() {
-            if let Some(file) = self.text_files.get_mut(path) {
+    pub(super) fn with_own_reads(mut self, reads: Option<&Arc<CheckoutReads>>) -> Self {
+        let Some(reads) = reads else { return self };
+        let observed = reads.captured.keys().chain(reads.changed.keys());
+        for path in observed {
+            let Some(read) = reads.get(path) else {
+                continue;
+            };
+            if let Some(file) = self.text_files.own_mut().get_mut(path) {
                 *file = Arc::new(TextSourceFile {
                     read: Some(*read),
                     ..(**file).clone()
@@ -1863,6 +2074,7 @@ pub(super) struct RecordObjects {
     /// Read once, by the first object with a declaration that states a reference or an edge.
     sources: OnceLock<rift_provider::AssemblySources>,
     rows: Vec<RecordObject>,
+    names: RecordNames,
 }
 
 #[derive(Debug)]
@@ -1872,18 +2084,101 @@ pub(super) struct RecordObject {
     object: OnceLock<Box<Result<ReadableSymbol, RiftError>>>,
 }
 
+/// One position per record, sorted by its first declaration name. Only
+/// additional names and module specifiers need their own strings.
+#[derive(Debug, Default)]
+struct RecordNames {
+    first: Box<[usize]>,
+    other: BTreeMap<Box<str>, Vec<usize>>,
+    failures: Vec<usize>,
+}
+
+impl RecordNames {
+    fn of(graph: &rift_provider::NormalizedGraph, rows: &[RecordObject]) -> Self {
+        let mut names = Self::default();
+        let mut first = Vec::with_capacity(graph.record_count());
+        for (pos, row) in rows.iter().enumerate() {
+            let Some((_, Some(id))) = graph.record_state(pos) else {
+                continue;
+            };
+            if !row.readable {
+                names.failures.push(pos);
+                continue;
+            }
+            let mut members = graph
+                .record_member_facts(pos)
+                .filter_map(|(_, facts)| facts.map(rift_core::PortableSymbolFacts::name));
+            let Some(name) = members.next() else {
+                continue;
+            };
+            first.push((name, pos));
+            for alias in members.filter(|alias| *alias != name) {
+                names.other.entry(alias.into()).or_default().push(pos);
+            }
+            if !id.as_str().contains('#') {
+                let specifier = id.path().specifier();
+                if specifier != name {
+                    names
+                        .other
+                        .entry(specifier.into_boxed_str())
+                        .or_default()
+                        .push(pos);
+                }
+            }
+        }
+        first.sort_unstable_by_key(|(name, _)| *name);
+        names.first = first.into_iter().map(|(_, pos)| pos).collect();
+        names
+    }
+
+    fn collect<'a>(
+        &self,
+        graph: &'a rift_provider::NormalizedGraph,
+        names: &[&str],
+        out: &mut BTreeSet<&'a SymbolAddress>,
+    ) {
+        let first = |pos: usize| {
+            graph
+                .record_member_facts(pos)
+                .find_map(|(_, facts)| facts.map(rift_core::PortableSymbolFacts::name))
+                .expect("indexed name")
+        };
+        let mut add = |&pos: &usize| {
+            if let Some((_, Some(id))) = graph.record_state(pos) {
+                out.insert(id);
+            }
+        };
+        self.failures.iter().for_each(&mut add);
+        for &name in names {
+            let at = self.first.partition_point(|&pos| first(pos) < name);
+            self.first[at..]
+                .iter()
+                .take_while(|&&pos| first(pos) == name)
+                .for_each(&mut add);
+            self.other
+                .get(name)
+                .into_iter()
+                .flatten()
+                .for_each(&mut add);
+        }
+    }
+}
+
 impl RecordObjects {
     pub(super) fn of(semantics: &Arc<WorkspaceSemantics>) -> Self {
         let graph = semantics.graph();
+        let rows = (0..graph.record_count())
+            .map(|position| RecordObject {
+                readable: graph.record_assembles_facts(position),
+                object: OnceLock::new(),
+            })
+            .collect::<Vec<_>>();
+        let names = RecordNames::of(graph, &rows);
         Self {
             semantics: Arc::clone(semantics),
             sources: OnceLock::new(),
-            rows: (0..graph.record_count())
-                .map(|position| RecordObject {
-                    readable: graph.record_assembles_facts(position),
-                    object: OnceLock::new(),
-                })
-                .collect(),
+            rows,
+            names,
         }
     }
 
@@ -2064,6 +2359,27 @@ impl SymbolDeclarations {
         }
     }
 
+    fn own_from<'a>(
+        &'a self,
+        first: Bound<&SymbolAddress>,
+    ) -> impl Iterator<Item = (&'a SymbolAddress, Option<usize>)> + use<'a> {
+        Self::positions_from(
+            &self.objects,
+            |i| {
+                self.records
+                    .as_ref()
+                    .and_then(|r| r.semantics.graph().record_state(i))
+                    .and_then(|row| row.1)
+                    .expect("named record")
+            },
+            first,
+        )
+    }
+
+    fn own_position(&self, id: &SymbolAddress) -> Option<(&SymbolAddress, Option<usize>)> {
+        Self::position(&self.objects, self.records.as_ref()?.semantics.graph(), id)
+    }
+
     /// The object of one record of the graph this directory was built over.
     fn record(&self, position: usize) -> Option<Object<'_>> {
         let records = self.records.as_ref()?;
@@ -2076,11 +2392,11 @@ impl SymbolDeclarations {
 
     /// The answer for `identity` from the visible records of both layers.
     fn held(&self, identity: &SymbolAddress) -> Held<'_> {
-        let own = || match self.objects.get_key_value(identity) {
+        let own = || match self.own_position(identity) {
             None => Held::Absent,
             Some((_, None)) => Held::Ambiguous,
             Some((identity, Some(position))) => self
-                .record(*position)
+                .record(position)
                 .map_or(Held::Absent, |object| Held::Object((identity, object))),
         };
         let Some(under) = &self.under else {
@@ -2124,7 +2440,9 @@ impl SymbolDeclarations {
     /// Whether every identity of both layers has one object.
     pub(super) fn all_established(&self) -> bool {
         match &self.under {
-            None => self.objects.values().all(Option::is_some),
+            None => self
+                .own_from(Bound::Unbounded)
+                .all(|(_, position)| position.is_some()),
             Some(under) => {
                 !under
                     .selected
@@ -2144,8 +2462,7 @@ impl SymbolDeclarations {
     fn established_but(&self, decided: &dyn Fn(&SymbolAddress) -> bool) -> bool {
         match &self.under {
             None => self
-                .objects
-                .iter()
+                .own_from(Bound::Unbounded)
                 .all(|(identity, state)| state.is_some() || decided(identity)),
             Some(under) => {
                 under.selected.iter().all(|(identity, selected)| {
@@ -2158,6 +2475,20 @@ impl SymbolDeclarations {
                             .is_some_and(|selected| !matches!(selected, Selected::Base))
                 })
             }
+        }
+    }
+
+    pub(super) fn named<'a>(&'a self, names: &[&str], out: &mut BTreeSet<&'a SymbolAddress>) {
+        if let Some(records) = &self.records {
+            records.names.collect(records.semantics.graph(), names, out);
+        }
+        if let Some(under) = &self.under {
+            under.base.named(names, out);
+            // These objects were assembled from both layers. Their names can
+            // differ from the first declaration of either original record.
+            out.extend(under.selected.iter().filter_map(|(id, selected)| {
+                matches!(selected, Selected::Recovered(_)).then_some(id)
+            }));
         }
     }
 
@@ -2174,19 +2505,15 @@ impl SymbolDeclarations {
         first: Bound<&SymbolAddress>,
     ) -> Box<dyn Iterator<Item = HeldObject<'held>> + 'held> {
         let range = (first, Bound::Unbounded);
-        let own = move |(identity, position): (&'held SymbolAddress, &'held Option<usize>)| {
-            Some((identity, self.record((*position)?)?))
+        let own = move |(identity, position): (&'held SymbolAddress, Option<usize>)| {
+            Some((identity, self.record(position?)?))
         };
         let Some(under) = &self.under else {
-            return Box::new(
-                self.objects
-                    .range::<SymbolAddress, _>(range)
-                    .filter_map(own),
-            );
+            return Box::new(self.own_from(first).filter_map(own));
         };
         let decided = under.selected.range::<SymbolAddress, _>(range).filter_map(
             move |(identity, selected)| match selected {
-                Selected::Own => own(self.objects.get_key_value(identity)?),
+                Selected::Own => own(self.own_position(identity)?),
                 Selected::Recovered(object) => Some((identity, Object::Recovered(object.as_ref()))),
                 Selected::Hidden | Selected::Ambiguous | Selected::Base => None,
             },
@@ -2202,7 +2529,7 @@ impl SymbolDeclarations {
         ))
     }
 
-    /// One run per provider-local key in the directory's own files.
+    #[cfg(test)]
     pub(super) fn own_provider(
         &self,
     ) -> impl Iterator<Item = &[(rift_core::ProviderSymbolId, Binding)]> {
@@ -2284,6 +2611,154 @@ mod tests {
             &TextFileInclusion::default(),
         )
         .expect("the fixture workspace must index")
+    }
+
+    #[test]
+    fn a_leaf_body_edit_visits_only_the_documents_it_invalidates() {
+        use super::super::PLACEMENT_DOCUMENTS;
+        let root = tempfile::tempdir().expect("root");
+        fs::write(
+            root.path().join("unit127.ts"),
+            "export function other() {} export function caller() { other(); }",
+        )
+        .expect("unrelated edge");
+        for n in 0..127 {
+            fs::write(
+                root.path().join(format!("unit{n}.ts")),
+                "export function leaf() { return 1; }",
+            )
+            .expect("unit");
+        }
+        let index = Arc::new(indexed(root.path(), &[]));
+        index.prepare_edits();
+        fs::write(
+            root.path().join("unit0.ts"),
+            "export function leaf() { return 2; }",
+        )
+        .expect("edit");
+        PLACEMENT_DOCUMENTS.set(0);
+        let edited = edit_now(root.path(), &index);
+        let visited = PLACEMENT_DOCUMENTS.get();
+        let invalidated = edited.invalidated().expect("overlay");
+        assert_eq!(invalidated.len(), 1);
+        assert!(
+            (1..=2).contains(&visited),
+            "visited {visited} documents for one leaf"
+        );
+        let cold = indexed(root.path(), &[]);
+        let expected = use_rows(cold.static_uses());
+        assert!(!expected.is_empty());
+        assert_eq!(use_rows(edited.static_uses()), expected);
+        assert_eq!(
+            edited.symbols("leaf").expect("edited").len(),
+            cold.symbols("leaf").expect("cold").len()
+        );
+    }
+
+    #[test]
+    fn a_leaf_edit_places_the_same_number_of_sources_in_a_larger_tree() {
+        use super::super::PLACEMENT_SOURCES;
+        for (extension, before, after) in [
+            (
+                "rs",
+                "pub fn leaf() -> usize { 1 }",
+                "pub fn leaf() -> usize { 2 }",
+            ),
+            (
+                "ts",
+                "export function leaf() { let x = 1; return x; }",
+                "export function leaf() { let x = 2; return x; }",
+            ),
+            (
+                "py",
+                "def leaf():\n    return 1\n",
+                "def leaf():\n    return 2\n",
+            ),
+        ] {
+            for size in [8, 128] {
+                let root = tempfile::tempdir().expect("root");
+                for n in 0..size {
+                    fs::write(root.path().join(format!("unit{n}.{extension}")), before)
+                        .expect("unit");
+                }
+                let index = Arc::new(indexed(root.path(), &[]));
+                index.prepare_edits();
+                fs::write(root.path().join(format!("unit0.{extension}")), after).expect("edit");
+                PLACEMENT_SOURCES.set(0);
+                let edited = edit_now(root.path(), &index);
+                let visited = PLACEMENT_SOURCES.get();
+                assert!(
+                    (1..=2).contains(&visited),
+                    "{extension} placed {visited} files in a tree of {size}"
+                );
+                let cold = indexed(root.path(), &[]);
+                assert_eq!(edited.file_count(), cold.file_count());
+                assert_eq!(use_rows(edited.static_uses()), use_rows(cold.static_uses()));
+                assert_eq!(
+                    edited.symbols("leaf").expect("edited").len(),
+                    cold.symbols("leaf").expect("cold").len()
+                );
+            }
+        }
+    }
+
+    fn edit_now(root: &Path, index: &Arc<WorkspaceIndex>) -> Arc<WorkspaceIndex> {
+        let changes = crate::capture_changes(
+            root,
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            index,
+        )
+        .expect("capture")
+        .into_changes();
+        Arc::new(index.edited_cancellable(&changes, &|| false).expect("edit"))
+    }
+
+    #[test]
+    fn deleted_additions_leave_only_live_checkout_observations() {
+        let root = tempfile::tempdir().expect("root");
+        let mut index = Arc::new(indexed(
+            root.path(),
+            &[
+                ("a.rs", KEPT),
+                ("b.rs", DELETED),
+                ("c.rs", RENAMED),
+                ("d.rs", ADDED),
+            ],
+        ));
+        fs::write(root.path().join("a.rs"), CHANGED_BASE).expect("edit");
+        index = edit_now(root.path(), &index);
+        let before = index.shared_reads().expect("overlay").changed.len();
+        for n in 0..24 {
+            let path = root.path().join(format!("extra{n}.rs"));
+            fs::write(&path, "fn extra() {}").expect("add");
+            index = edit_now(root.path(), &index);
+            fs::remove_file(path).expect("delete");
+            index = edit_now(root.path(), &index);
+            assert_eq!(index.file_count(), 4);
+            assert_eq!(index.shared_reads().expect("overlay").changed.len(), before);
+        }
+    }
+
+    #[test]
+    fn editing_a_worktree_borrows_the_unchanged_file_maps() {
+        let (index, _roots) = overlay();
+        let kept = path("src/kept.rs");
+        let file = index.files.get(&kept).expect("shared source");
+        let text = index.text_files.get(&kept).expect("shared text");
+        let counts = || (Arc::strong_count(file), Arc::strong_count(text));
+        let before = counts();
+        let touched = path("src/changed.rs");
+        let contents = IndexContents::without(&index, &BTreeSet::from([&touched]));
+        assert_eq!(counts(), before);
+        assert!(Arc::ptr_eq(
+            file,
+            contents.files.get(&kept).expect("held source")
+        ));
+        assert!(Arc::ptr_eq(
+            text,
+            contents.text_files.get(&kept).expect("held text")
+        ));
     }
 
     /// A base of four files and an overlay that changes one, deletes one, renames one and
@@ -3005,7 +3480,7 @@ mod tests {
                 "import { renamed } from './index';\nexport function used() { return renamed(); }\n",
             ),
         ];
-        // The names are kept while no such file differs from the base.
+        // The third edit keeps the placements computed by the second one.
         const EDITS: [(&str, &str, Option<bool>); 3] = [
             (
                 "src/lib.rs",
@@ -3017,7 +3492,7 @@ mod tests {
                 "export function other() { return 2; }\nexport function first() { return other(); }\n",
                 Some(false),
             ),
-            ("src/lib.rs", "pub fn start() {}\n", None),
+            ("src/lib.rs", "pub fn start() {}\n", Some(true)),
         ];
         let edges = |index: &WorkspaceIndex| {
             let uses = index.static_uses();

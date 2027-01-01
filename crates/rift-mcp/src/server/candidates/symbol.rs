@@ -7,7 +7,7 @@ mod remote_edges;
 
 use super::RiftMcp;
 use super::graph_query::edges::joined::EngineTargets;
-use super::graph_query::edges::targets::StandardTargets;
+use super::graph_query::edges::targets::{StandardTargets, TargetOwners};
 use super::read_failure;
 use crate::output::Json;
 use rift_error::{RiftError, errors};
@@ -379,12 +379,12 @@ impl RiftMcp {
                     crate::server::StoreRead::Code,
                 )
                 .await?;
-            // As in a search: an outgoing edge can lead into a package the context places.
-            // An incoming one waits only for the release of a symbol outside the project.
+            // The edges attached to a local symbol need package discovery only
+            // when the publication identifies an outside owner below.
             let outgoing = params
                 .directions()
                 .contains(&rift_protocol::read::TraversalDirection::Out);
-            let resolved = if remote || outgoing {
+            let resolved = if remote || (outgoing && matches!(cut, EdgeCut::Answer)) {
                 self.with_known_dependency_context(resolved, deadline)
                     .await?
             } else {
@@ -431,26 +431,35 @@ impl RiftMcp {
         let (directions, revision) = (params.directions(), params.revision.clone());
         let written = self.written_names(&requests);
         let index = reads.workspace_index_handle();
-        let prepare = move || index.prepare_uses();
-        let publications = self.lanes.read.run_prepared_while_awaited(
-            "edge publications",
-            prepare,
-            move |awaited| {
-                let cancelled = || awaited.is_cancelled();
-                let revision = revision.as_ref();
-                let symbols = edge_publications(
-                    &reads,
-                    requests,
-                    &directions,
-                    revision,
-                    (&claims, &written),
-                    &cancelled,
-                )?;
-                let owners = reads.external_target_owners_of(other_ends(&symbols, &written));
-                Ok((symbols, owners))
-            },
-        );
-        let (symbols, owners) = cut
+        let read = move |awaited: &tokio_util::sync::CancellationToken| {
+            let cancelled = || awaited.is_cancelled();
+            let revision = revision.as_ref();
+            let symbols = edge_publications(
+                &reads,
+                requests,
+                &directions,
+                revision,
+                (&claims, &written),
+                &cancelled,
+            )?;
+            let (owners, engine) = edge_targets(&reads, &symbols, &written);
+            Ok((symbols, owners, engine))
+        };
+        let publications = async {
+            let lane = &self.lanes.read;
+            if index.uses_prepared() {
+                lane.run_large_while_awaited("edge publications", read)
+                    .await
+            } else {
+                lane.run_prepared_while_awaited(
+                    "edge publications",
+                    move || index.prepare_uses(),
+                    read,
+                )
+                .await
+            }
+        };
+        let (symbols, owners, engine) = cut
             .read_by(deadline, Box::pin(publications))
             .await?
             .map_err(read_failure)?;
@@ -463,22 +472,23 @@ impl RiftMcp {
         #[cfg(test)]
         let _ = PUBLICATIONS
             .try_with(|built| built.fetch_add(symbols.len(), std::sync::atomic::Ordering::Relaxed));
-        let records = edge_records(&symbols).collect::<Vec<_>>();
-        let standard = self
-            .standard_targets_of_uses(
+        let standard = if owners.is_empty() {
+            StandardTargets::default()
+        } else {
+            self.standard_targets_of_uses(
                 &resolved,
-                &records,
+                edge_records(&symbols),
                 &owners,
                 deadline.graph_walk_end(resolved.capture_elapsed),
             )
-            .await;
-        let standard = standard.joined_with(
-            &EngineTargets::of_records(records.iter().copied()),
-            records.iter().copied(),
-            &owners,
-            resolved.published.reads.dependency_context(),
-        );
-        drop(records);
+            .await
+            .joined_with(
+                &engine,
+                edge_records(&symbols),
+                &owners,
+                resolved.published.reads.dependency_context(),
+            )
+        };
         let symbols = if standard.joins_none() {
             symbols
         } else {
@@ -950,6 +960,20 @@ tokio::task_local! {
     static PUBLICATIONS: Arc<std::sync::atomic::AtomicUsize>;
     /// Counts how often one request turns its edge publications into edges.
     static PROJECTIONS: Arc<std::sync::atomic::AtomicUsize>;
+}
+
+fn edge_targets(
+    reads: &rift_server::ReadService,
+    symbols: &[SymbolPublication],
+    written: &WrittenNames,
+) -> (TargetOwners, EngineTargets) {
+    let owners = reads.external_target_owners_of(other_ends(symbols, written));
+    let engine = if owners.is_empty() {
+        EngineTargets::default()
+    } else {
+        EngineTargets::of_records(edge_records(symbols))
+    };
+    (owners, engine)
 }
 
 fn edge_records(
@@ -2762,6 +2786,24 @@ mod tests {
     const FAN: &str = "export function a() {}\nexport function b() {}\nexport function c() {}\nexport function hub() { a(); b(); c(); }\nexport function user() { hub(); }\n";
 
     #[tokio::test]
+    async fn prepared_symbol_edges_wait_for_a_large_reservation() -> TestResult {
+        let (_directory, server) = edge_server(FAN).await?;
+        let _ = symbols_of(&server, "hub").await?;
+        let held = server.lanes.memory.hold_large_operations().await;
+        let mut read = Box::pin(symbols_of(&server, "hub"));
+        tokio::select! {
+            answer = &mut read => {
+                answer?;
+                return Err("prepared edges ran without a large reservation".into());
+            },
+            () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+        }
+        drop(held);
+        assert!(read.await?.symbols[0].sources[0].edges.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_request_builds_one_publication_for_each_symbol_and_direction() -> TestResult {
         let (_directory, server) = edge_server(FAN).await?;
         let (shown, built) = publications_of(Box::pin(symbols_of(&server, "hub"))).await;
@@ -3826,13 +3868,14 @@ mod tests {
                 .is_empty()
         );
         server.publish_preparing_fixture().await?;
-        let Err(ToolFailure::Registered(failure, _)) = server.read_flows(params).await else {
+        let Err(ToolFailure::Registered(error, _)) = server.read_flows(params).await else {
             return Err("preparation must fail after the readiness timeout".into());
         };
         assert_eq!(
-            failure.registered().slug(),
+            error.registered().slug(),
             errors::server::read_unavailable::SLUG
         );
+        assert_eq!(error.wire_code(), "temporarily_unavailable");
         Ok(())
     }
 

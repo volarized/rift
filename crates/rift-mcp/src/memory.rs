@@ -93,6 +93,11 @@ impl MemoryBudget {
         register(&self.history, analysis);
     }
 
+    #[cfg(test)]
+    pub(crate) async fn hold_large_operations(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        Arc::clone(&self.large).write_owned().await
+    }
+
     pub(crate) const fn limit(&self) -> u64 {
         self.limit
     }

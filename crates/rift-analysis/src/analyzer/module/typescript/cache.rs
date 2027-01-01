@@ -1,6 +1,6 @@
 //! Per-file relative-module identities before global conflict and visibility checks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock, Weak};
 
 use get_size2::{GetSize as _, GetSizeTracker};
@@ -208,9 +208,20 @@ pub(crate) struct TypeScriptModuleCache {
     owner: SymbolNamespace,
     files: BTreeMap<ProjectPath, File>,
     scoped: Arc<ScopedCheck>,
+    queried: Option<BTreeSet<String>>,
 }
 
 impl TypeScriptModuleCache {
+    /// Whether adding a source leaves all package file and folder lookups unchanged.
+    pub(crate) fn independent_of_addition(&self, path: &str) -> bool {
+        self.queried.as_ref().is_some_and(|queries| {
+            !queries.contains(path)
+                && path
+                    .match_indices('/')
+                    .all(|(end, _)| !queries.contains(&path[..end]))
+        })
+    }
+
     /// A successful lookup-table charge for this path and its captured provider facts.
     pub(crate) fn reexport_work(
         &self,
@@ -232,13 +243,14 @@ impl TypeScriptModuleCache {
     }
 
     pub(crate) fn retained_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        let (queried, tracker) = self.queried.get_heap_size_with_tracker(tracker);
         let (owner, tracker) = self.owner.get_heap_size_with_tracker(tracker);
         let (files, tracker) =
             rift_protocol::retained_map_material(&self.files, tracker, File::retained);
         let (scoped, tracker) =
             rift_protocol::retained_arc_material(&self.scoped, tracker, ScopedCheck::retained);
         (
-            [owner, files, scoped]
+            [owner, files, scoped, queried]
                 .into_iter()
                 .fold(0usize, usize::saturating_add),
             tracker,
@@ -256,7 +268,7 @@ pub(in crate::analyzer::module) fn prepare_captured(
     let prior = previous.filter(|prior| &prior.owner == input.namespace());
     let mut files = BTreeMap::new();
     let mut reused = 0usize;
-    let mut prepared = prepare_with(input, selected, |position, selected, prepared| {
+    let (mut prepared, queried) = prepare_with(input, selected, |position, selected, prepared| {
         let Some(document) = documents.get(position).filter(|document| {
             document.path() == selected.path
                 && std::ptr::eq(document.syntax(), selected.syntax)
@@ -317,6 +329,7 @@ pub(in crate::analyzer::module) fn prepare_captured(
             owner: input.namespace().clone(),
             files,
             scoped,
+            queried,
         })
     });
     (prepared, cached)

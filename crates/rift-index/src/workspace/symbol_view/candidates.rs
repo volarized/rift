@@ -19,6 +19,28 @@ use std::{
 use super::super::{IndexedFile, LayeredMap, WorkspaceIndex};
 use rift_error::RiftError;
 
+/// Candidate filenames for a canonical module specifier.
+fn module_paths(name: &str) -> impl Iterator<Item = String> + '_ {
+    use rift_syntax::EcmaScriptExtension as Ext;
+    const EXTENSIONS: [Ext; 11] = [
+        Ext::Dmts,
+        Ext::Dcts,
+        Ext::Dts,
+        Ext::Mts,
+        Ext::Cts,
+        Ext::Tsx,
+        Ext::Ts,
+        Ext::Jsx,
+        Ext::Mjs,
+        Ext::Cjs,
+        Ext::Js,
+    ];
+    let extensions = EXTENSIONS.iter().map(|extension| extension.as_str());
+    std::iter::once("")
+        .chain(extensions)
+        .map(move |suffix| format!("{name}{suffix}"))
+}
+
 mod directory;
 pub(in crate::workspace) use directory::CandidateReads;
 
@@ -107,7 +129,6 @@ impl WorkspaceIndex {
         &self,
         address: &rift_protocol::identity::SymbolAddress,
     ) -> Result<Vec<CandidateContribution>, RiftError> {
-        use rift_syntax::{EcmaScriptExtension as Ext, ShippedLanguage};
         let language = address.language();
         if !address.path().declarations().is_empty()
             || ![ShippedLanguage::JavaScript, ShippedLanguage::TypeScript]
@@ -122,23 +143,7 @@ impl WorkspaceIndex {
             rift_protocol::read::SourceKind::Authored,
         )?;
         let mut rows = Vec::new();
-        let extensions = [
-            Ext::Dmts,
-            Ext::Dcts,
-            Ext::Dts,
-            Ext::Mts,
-            Ext::Cts,
-            Ext::Tsx,
-            Ext::Ts,
-            Ext::Jsx,
-            Ext::Mjs,
-            Ext::Cjs,
-            Ext::Js,
-        ];
-        let extensions = extensions.iter().map(|extension| extension.as_str());
-        // A file without an extension is imported by its full name.
-        for extension in std::iter::once("").chain(extensions) {
-            let path = format!("{module}{extension}");
+        for path in module_paths(&module) {
             let Some(file) = self.files.get(path.as_str()) else {
                 continue;
             };
@@ -186,6 +191,15 @@ impl WorkspaceIndex {
             let module = self.file_module(path.as_str(), file)?;
             (!self.declares(&module) && seen.insert(module.clone())).then_some(Ok(module))
         })
+    }
+
+    /// All file modules with this canonical name, including distinct languages.
+    #[must_use]
+    pub fn undeclared_file_modules_named(&self, name: &str) -> BTreeSet<SymbolAddress> {
+        module_paths(name)
+            .filter_map(|path| self.file_module(&path, self.files.get(path.as_str())?))
+            .filter(|module| module.path().specifier() == name && !self.declares(module))
+            .collect()
     }
 
     /// The module that the JavaScript or TypeScript file at `path` is. A component file, such

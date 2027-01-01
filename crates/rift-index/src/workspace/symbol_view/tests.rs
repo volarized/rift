@@ -254,6 +254,11 @@ fn a_prepared_index_of_every_file_holds_its_objects() {
     fs::write(root.path().join("one.py"), "def kept():\n    pass\n").expect("source");
     let index = built(root.path());
     index.prepare_reads();
+    assert!(
+        index.uses_prepared(),
+        "first edge read needs the use directory"
+    );
+    assert!(index.edits_prepared(), "first edit needs the lookup tables");
     let view = index.symbol_view().expect("view");
     let (read, count) = assembled(|| view.objects().filter(|(_, object)| object.is_ok()).count());
     assert!(read > 0);
@@ -716,4 +721,50 @@ fn a_module_is_declared_by_its_own_names_alone() {
         let answer = view.declares_module(&address).expect("module address");
         assert_eq!(answer, declared, "{module}");
     }
+}
+
+#[test]
+fn a_named_read_checks_only_the_matching_records() {
+    use std::fmt::Write as _;
+    let root = tempfile::tempdir().expect("workspace");
+    let mut source = String::new();
+    for i in 0..200 {
+        writeln!(source, "def entry_{i}():\n    pass").expect("write fixture");
+    }
+    fs::write(root.path().join("many.py"), source).expect("source");
+    let index = built(root.path());
+    let view = index.symbol_view().expect("view");
+    let calls = std::cell::Cell::new(0);
+    let entries = view
+        .objects_matching_names(&["entry_42"], |_, facts| {
+            calls.set(calls.get() + 1);
+            facts.name() == "entry_42"
+        })
+        .map(|(_, object)| object.expect("object").facts().name())
+        .collect::<Vec<_>>();
+    assert_eq!(entries, ["entry_42"]);
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn a_named_lookup_finds_modules_without_declarations() {
+    let root = tempfile::tempdir().expect("workspace");
+    for path in ["empty.ts", "empty.js", "types.d.ts", "other.mjs"] {
+        fs::write(root.path().join(path), "// file module\n").expect("module");
+    }
+    let index = built(root.path());
+    let modules = index
+        .undeclared_file_modules(|| Ok(()))
+        .collect::<Result<std::collections::BTreeSet<_>, _>>()
+        .expect("module inventory");
+    assert!(
+        modules
+            .iter()
+            .any(|address| address.path().specifier() == "empty")
+    );
+    let mut found = std::collections::BTreeSet::new();
+    for module in &modules {
+        found.extend(index.undeclared_file_modules_named(&module.path().specifier()));
+    }
+    assert_eq!(found, modules);
 }

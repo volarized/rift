@@ -126,6 +126,8 @@ pub(crate) struct StaticOccurrence {
 /// Observations with the coverage of the bounded pass that produced them.
 #[derive(Debug, Default)]
 pub(crate) struct StaticResolution {
+    /// A stopped pass must never become part of a publication.
+    pub(crate) cancelled: bool,
     pub(crate) occurrences: OccurrenceRows,
     /// Syntactic local candidates proved to be imported constant patterns.
     pub(crate) rust_pattern_locals: BTreeSet<rift_protocol::identity::SymbolAddress>,
@@ -566,6 +568,12 @@ fn resolve_by_prepared<'source>(
             files(&index, &mut work, &mut resolution, succession);
         }
     );
+    if resolution.cancelled {
+        return StaticResolution {
+            cancelled: true,
+            ..StaticResolution::default()
+        };
+    }
     rift_tracing::traced!(
         component = "analysis",
         operation = "analysis.static_late",
@@ -1125,7 +1133,9 @@ struct File<'source> {
     /// Set for a file that is as the previous publication captured it. Its tables are built
     /// when a lookup reads one of them.
     carried: Option<Carried>,
-    tables: OnceLock<FileTables<'source>>,
+    // Most carried files need no lookups. Keep the table storage out of
+    // both the parallel preparation results and the ordered file map.
+    tables: OnceLock<Box<FileTables<'source>>>,
 }
 
 /// What an unchanged file takes over instead of its tables.
@@ -1581,13 +1591,13 @@ impl<'source> File<'source> {
             rust_headers: OnceLock::new(),
             prepared: 0,
             carried: None,
-            tables: OnceLock::from(FileTables::empty(primary_reference_count, python)),
+            tables: OnceLock::from(Box::new(FileTables::empty(primary_reference_count, python))),
         }
     }
 
     /// The tables of a carried file. They are those the previous publication built, because
     /// the text, the facts and everything admitted of the file are the same.
-    fn carried_tables(&self) -> FileTables<'source> {
+    fn carried_tables(&self) -> Box<FileTables<'source>> {
         let carried = self.carried.as_ref();
         let carried = carried.expect("the tables of any other file are built with it");
         // The declarations are admitted one by one in source order, as they were before.
@@ -2991,6 +3001,30 @@ impl<'source> Index<'source> {
         replay.keep_states(&resolution.places, left);
     }
 
+    fn resolve_primary_group(
+        &self,
+        run: &[&File<'source>],
+        replay: Option<&replay::Replay<'_, 'source>>,
+        edge_calls: &BTreeMap<rift_core::SourceUnitId, EdgeCallCoverage>,
+    ) -> Vec<replay::FileOutput> {
+        let resolve = |file: &&File<'source>| match replay {
+            Some(replay) => replay.file(file, edge_calls),
+            None => {
+                replay::FileOutput::Computed(self.resolve_file_apart(file, edge_calls), None, 0)
+            }
+        };
+        // Most files give a held result at once, and the others often lie side by side, so
+        // a piece of several files would leave most of the work to one worker.
+        #[cfg(feature = "parallel")]
+        {
+            run.par_iter().with_max_len(1).map(resolve).collect()
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            run.iter().map(resolve).collect()
+        }
+    }
+
     fn resolve_files_using(
         &self,
         work: &mut Work,
@@ -3005,29 +3039,26 @@ impl<'source> Index<'source> {
         let files = self.resolution_files().collect::<Vec<_>>();
         let mut deferred_references = Vec::new();
         let mut rust_qualifiers = Vec::new();
-        {
-            let run = files.as_slice();
-            let resolve = |file: &&File<'source>| match &replay {
-                Some(replay) => replay.file(file, &resolution.edge_calls),
-                None => replay::FileOutput::Computed(
-                    self.resolve_file_apart(file, &resolution.edge_calls),
-                    None,
-                    0,
-                ),
-            };
+        // Each result owns its file's references and occurrences until the ordered
+        // join. Drain consecutive runs so the first files can release their scratch
+        // space while later files are still waiting for a worker.
+        for run in files.chunks(128) {
+            if self.rust_input.cancelled() {
+                resolution.cancelled = true;
+                return;
+            }
             let started = Instant::now();
-            // Most files give a held result at once, and the others often lie side by side, so
-            // a piece of several files would leave most of the work to one worker.
-            #[cfg(feature = "parallel")]
-            let resolved = run
-                .par_iter()
-                .with_max_len(1)
-                .map(resolve)
-                .collect::<Vec<_>>();
-            #[cfg(not(feature = "parallel"))]
-            let resolved = run.iter().map(resolve).collect::<Vec<_>>();
+            let resolved = self.resolve_primary_group(run, replay.as_ref(), &resolution.edge_calls);
             evaluation += started.elapsed();
+            #[cfg(test)]
+            tests::PRIMARY_BATCH.set(tests::PRIMARY_BATCH.get().max(resolved.len()));
+            #[cfg(test)]
+            tests::PRIMARY_VISITED.set(tests::PRIMARY_VISITED.get() + resolved.len());
             for (file, output) in run.iter().zip(resolved) {
+                if self.rust_input.cancelled() {
+                    resolution.cancelled = true;
+                    return;
+                }
                 work.charge();
                 if let Some(replay) = &mut replay {
                     replay.observe_primary(file, &output);
@@ -3075,6 +3106,10 @@ impl<'source> Index<'source> {
                     queue.push((*file, sites));
                 }
             }
+        }
+        if self.rust_input.cancelled() {
+            resolution.cancelled = true;
+            return;
         }
         report_static_file_pass(files_started.elapsed(), evaluation);
         {
@@ -4266,11 +4301,22 @@ fn joined<T: Clone, const BOUNDS: usize>(
 }
 
 /// Where the resolution batches start and end among the static and the external rows.
-#[derive(Debug, Clone, Copy)]
-struct BatchBoundaries {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BatchBoundaries {
     internal: [usize; STATIC_BATCHES + 1],
     /// The first supplemental, extern alias, value qualifier and late external row.
     external: [usize; 4],
+}
+
+impl BatchBoundaries {
+    pub(crate) fn order(&self, external: bool, position: usize) -> usize {
+        let starts: &[usize] = if external {
+            &self.external
+        } else {
+            &self.internal
+        };
+        starts.partition_point(|start| *start <= position)
+    }
 }
 
 impl StaticResolution {
@@ -4328,7 +4374,7 @@ impl StaticResolution {
         }
     }
 
-    fn batch_boundaries(&self) -> BatchBoundaries {
+    pub(crate) fn batch_boundaries(&self) -> BatchBoundaries {
         if let Some(retained) = self.retained_boundaries {
             return retained;
         }

@@ -172,11 +172,14 @@ pub(crate) fn merge_candidate_rows(
         }
     }
     let mut ranked = fuse(&precise, weights, QueryPhase::Precise);
+    drop(precise);
     ranked.append_phase(fuse(&broad, weights, QueryPhase::Broad));
+    drop(broad);
     // Retained history follows both current phases.
     if !history.is_empty() {
         ranked.append_phase(fuse(&history, weights, QueryPhase::Precise));
     }
+    drop(history);
     let include_score = params.include.score;
     let mut hits: Vec<(&SearchHit, _)> = Vec::with_capacity(ranked.candidates().len());
     for candidate in ranked.candidates() {

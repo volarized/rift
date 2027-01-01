@@ -28,6 +28,8 @@ struct AdmittedSource {
     rows: Range<usize>,
     primary: Option<ProjectSymbolOrdinals>,
     carried: bool,
+    /// Another placement holds a declaration range in this unit.
+    alias_target: bool,
 }
 
 impl AdmittedSource {
@@ -399,10 +401,12 @@ impl PreparedProjectSemantics<'_> {
             .as_ref()
             .map(|(held, _)| Weak::clone(held));
         let mut prepared = self.prepared;
-        if pass != StaticPass::Deferred && admitted_all {
-            let known = Self::known_definitions(self.held_definitions, previous);
+        if pass != StaticPass::Deferred
+            && admitted_all
+            && let Some(definitions) = Self::known_definitions(self.held_definitions, previous)
+        {
             prepared.definition_reuse = Some(super::owners::DefinitionReuse {
-                previous: known,
+                previous: definitions,
                 current: placements
                     .iter()
                     .zip(&self.admitted)
@@ -554,10 +558,16 @@ impl WorkspaceSemantics {
 
     /// The usages of this workspace and those of packages and runtimes, by what they name.
     fn usage_orders(&self) -> UsageOrders {
-        (
-            Arc::clone(&self.static_occurrence_order),
-            Arc::clone(&self.external_occurrence_order),
-        )
+        UsageOrders {
+            internal: Arc::clone(&self.static_occurrence_order),
+            external: Arc::clone(&self.external_occurrence_order),
+            lengths: (
+                self.static_resolution.occurrences.len(),
+                self.static_resolution.external.len(),
+            ),
+            boundaries: self.static_resolution.batch_boundaries(),
+            files: Arc::clone(&self.static_use_files),
+        }
     }
 
     /// The definitions of this workspace, with the publications they belong to.
@@ -629,8 +639,8 @@ impl WorkspaceSemantics {
     /// publishes, where a preparation of `tree` would.
     ///
     /// That preparation reads these files, the package manifests and the compiler
-    /// configurations, the paths of all files, the build paths and the syntax limits. So it
-    /// answers the same while nothing differs but the text of sources that are neither.
+    /// configurations, package paths, build paths and syntax limits. An added
+    /// source must leave every path that affected the preparation unchanged.
     ///
     /// The caller has to leave a file whose declarations were refused out of `input` and out
     /// of `tree`: the files of all three are compared by their number and by their paths.
@@ -644,22 +654,75 @@ impl WorkspaceSemantics {
                 .is_some_and(|language| !language.is_ecmascript())
         };
         let sources = &self.captured_sources;
-        let context = self.placed_context.as_ref();
+        let Some(cache) = &self.typescript_module_cache else {
+            return false;
+        };
+        if sources.owner.as_ref() != Some(input.namespace())
+            || input.files().len() != tree.len()
+            || sources.files.len() > tree.len()
+            || !self
+                .placed_context
+                .as_ref()
+                .is_some_and(|context| context.is_of(input))
+        {
+            return false;
+        }
+        let mut previous = sources.files.iter().peekable();
+        for document in tree {
+            let path = document.path();
+            if let Some((_, held)) = previous.next_if(|(old, _)| *old == path) {
+                if std::ptr::eq(held.facts.as_ptr(), Arc::as_ptr(document.syntax_facts())) {
+                    continue;
+                }
+                if !held.facts.upgrade().is_some_and(|facts| is_apart(&facts)) {
+                    return false;
+                }
+            } else if !cache.independent_of_addition(path.as_str()) {
+                return false;
+            }
+            if !states_no_configuration(path.as_str()) || !is_apart(document.syntax()) {
+                return false;
+            }
+        }
+        previous.next().is_none()
+    }
+
+    /// An earlier overlay placed the entire tree. Its own sources hold every
+    /// placement that differed from the base, including re-exports. Adding a
+    /// file changes the set of paths once, even when later edits keep it.
+    fn places_overlay_ecmascript(&self, input: &ModulePlacementInput<'_>) -> bool {
+        let (Some(placed), Some(tree)) = (&self.placed_tree, input.tree()) else {
+            return false;
+        };
+        let base = tree.base;
         self.typescript_module_cache.is_some()
-            && sources.owner.as_ref() == Some(input.namespace())
-            && input.files().len() == tree.len()
-            && sources.files.len() == tree.len()
-            && context.is_some_and(|context| context.is_of(input))
-            && sources
+            && self.captured_sources.owner.as_ref() == Some(input.namespace())
+            && std::ptr::eq(placed.base.as_ptr(), Arc::as_ptr(base.graph.publications()))
+            && placed.files.len() == tree.documents.len()
+            && input.files().len() == tree.documents.len()
+            && placed.context.is_of(input)
+            && placed
                 .files
                 .iter()
-                .zip(tree)
-                .all(|((path, held), document)| {
-                    path == document.path()
-                        && (std::ptr::eq(held.facts.as_ptr(), Arc::as_ptr(document.syntax_facts()))
-                            || states_no_configuration(path.as_str())
-                                && is_apart(document.syntax())
-                                && held.facts.upgrade().is_some_and(|facts| is_apart(&facts)))
+                .zip(tree.documents)
+                .all(|((path, _, facts), file)| {
+                    if path != file.path() {
+                        return false;
+                    }
+                    let same = std::ptr::eq(facts.as_ptr(), Arc::as_ptr(file.syntax_facts()));
+                    if keeps_placement(file, true) {
+                        return same
+                            && (self.captured_sources.files.contains_key(path)
+                                || (!self.apart.holds(path)
+                                    && base.captured_sources.files.contains_key(path)));
+                    }
+                    let apart = |facts: &rift_syntax::SyntaxFacts| {
+                        rift_syntax::ShippedLanguage::of(facts.language())
+                            .is_some_and(|language| !language.is_ecmascript())
+                    };
+                    same || states_no_configuration(path.as_str())
+                        && apart(file.syntax())
+                        && facts.upgrade().is_some_and(|old| apart(&old))
                 })
     }
 
@@ -684,7 +747,9 @@ impl WorkspaceSemantics {
         placed_before: Option<&Self>,
     ) -> Result<PlacedModules, RiftError> {
         let tree = input.tree().map_or(documents, |tree| tree.documents);
-        let kept = placed_before.filter(|before| before.places_ecmascript_of(input, tree));
+        let kept = previous
+            .filter(|prior| prior.places_overlay_ecmascript(input))
+            .or_else(|| placed_before.filter(|before| before.places_ecmascript_of(input, tree)));
         rift_tracing::info!(
             component = "analysis",
             operation = "analysis.ecmascript_placements",
@@ -743,7 +808,11 @@ impl WorkspaceSemantics {
                         namespace: typescript.as_deref(),
                         kept: kept.is_some(),
                     },
-                    (prior_sources, own_sources),
+                    (
+                        prior_sources,
+                        own_sources,
+                        kept.map(|held| &held.captured_sources),
+                    ),
                 )
             }
         )?;
@@ -767,21 +836,158 @@ impl WorkspaceSemantics {
         revision: u64,
         previous: Option<&Self>,
     ) -> Result<PreparedProjectSemantics<'source>, RiftError> {
+        Self::prepare_placed(&input, documents, revision, previous, None)
+    }
+
+    /// An exact captured source, or a directory containing a captured source.
+    /// No match leaves the caller to consult its other path observations.
+    pub(crate) fn held_source_at(&self, path: &str) -> Option<bool> {
+        use std::ops::Bound;
+        let files = &self.captured_sources.files;
+        if files.contains_key(path) {
+            return Some(true);
+        }
+        let prefix = format!("{path}/");
+        let (below, _) = files
+            .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
+            .next()?;
+        below.as_str().starts_with(&prefix).then_some(false)
+    }
+
+    /// Whether a selected file can supply manifest or compiler configuration.
+    #[must_use]
+    pub fn configuration_source(path: &rift_core::ProjectPath) -> bool {
+        !states_no_configuration(path.as_str())
+    }
+
+    /// Reuse a complete placement when the same files occupy the same paths
+    /// and only function bodies or the internals of Python modules changed.
+    /// The caller supplies every replacement pair and the unchanged metadata.
+    ///
+    /// # Errors
+    /// Returns the admission errors of a fresh publication.
+    pub fn prepare_leaf_edits<'source>(
+        &'source self,
+        input: ModulePlacementInput<'source>,
+        documents: &[&'source IndexedFile],
+        replacements: &[(&IndexedFile, &IndexedFile)],
+        revision: u64,
+        previous: Option<&Self>,
+    ) -> Result<Option<PreparedProjectSemantics<'source>>, RiftError> {
+        if self.captured_sources.owner.as_ref() != Some(input.namespace())
+            || !self
+                .placed_context
+                .as_ref()
+                .is_some_and(|context| context.is_of(&input))
+            || self.captured_sources.files.len() != input.files().len() + input.shared_sources()
+            || self
+                .rust_module_cache
+                .as_ref()
+                .is_some_and(|rust| !rust.shared_modules().is_empty())
+            || !replacements
+                .iter()
+                .all(|&(old, now)| self.keeps_module(&input, old, now))
+        {
+            return Ok(None);
+        }
+        let Some(modules) = PlacedModules::from_held(self, self, documents, true) else {
+            return Ok(None);
+        };
+        Self::prepare_placed(
+            &input.with_shared_tree(self),
+            documents,
+            revision,
+            previous,
+            Some((self, modules)),
+        )
+        .map(Some)
+    }
+
+    fn keeps_module(
+        &self,
+        input: &ModulePlacementInput<'_>,
+        old: &IndexedFile,
+        now: &IndexedFile,
+    ) -> bool {
+        use rift_syntax::ShippedLanguage;
+        let Some(held) = self.captured_sources.files.get(old.path()) else {
+            return false;
+        };
+        if old.path() != now.path()
+            || !std::ptr::eq(held.facts.as_ptr(), old.syntax())
+            || held.generated.is_some()
+            || held.alias_target
+            || !held.placement.aliases().is_empty()
+            || held.placement.shared_scoped_identity_anchors().is_some()
+            || Self::configuration_source(old.path())
+            || old.syntax().language() != now.syntax().language()
+        {
+            return false;
+        }
+        match ShippedLanguage::of(now.syntax().language()) {
+            Some(ShippedLanguage::Rust) => crate::source::body_edit(
+                (old.syntax_facts(), old.source()),
+                (now.syntax(), now.source()),
+            )
+            .is_some(),
+            Some(ShippedLanguage::Python) => {
+                self.python_module_cache.as_ref().is_some_and(|cache| {
+                    cache.unchanged_module(
+                        input,
+                        &SelectedFile {
+                            path: now.path(),
+                            syntax: now.syntax(),
+                            source: now.source(),
+                            identity: now.file_key().clone(),
+                        },
+                    )
+                })
+            }
+            // The body shift can introduce a local binding. Its canonical
+            // address belongs in the declaration map before resolution.
+            Some(language) if language.is_ecmascript() => {
+                crate::analyzer::module::typescript::declares_the_same_names(
+                    old.syntax(),
+                    now.syntax(),
+                ) && old
+                    .syntax()
+                    .ecmascript_body_edit(old.source(), now.syntax(), now.source())
+                    .is_some()
+            }
+            _ => false,
+        }
+    }
+
+    fn prepare_placed<'source>(
+        input: &ModulePlacementInput<'source>,
+        documents: &[&'source IndexedFile],
+        revision: u64,
+        previous: Option<&Self>,
+        retained: Option<(&Self, PlacedModules)>,
+    ) -> Result<PreparedProjectSemantics<'source>, RiftError> {
         if !input.namespace().is_local() {
             return errors::analysis::package_input_identity_invalid().fail();
         }
         // The base states most files of a tree, and `previous` those of the build alone.
-        let placed_before = input.tree().map(|tree| tree.base).or(previous);
+        let placed_before = retained
+            .as_ref()
+            .map(|(base, _)| *base)
+            .or_else(|| input.tree().map(|tree| tree.base))
+            .or(previous);
         let held_context = placed_before.and_then(|before| before.placed_context.as_ref());
-        let placed_context = PlacedContext::of(&input, held_context);
+        let placed_context = PlacedContext::of(input, held_context);
         let prior = input.module_preparation().or(previous).or(placed_before);
-        let typescript_resolution = Self::typescript_resolution(&input, documents, prior);
+        let typescript_resolution = Self::typescript_resolution(input, documents, prior);
         let cargo_manifests =
-            CargoManifests::updated(prior.map(|prior| &prior.cargo_manifests), &input);
+            CargoManifests::updated(prior.map(|prior| &prior.cargo_manifests), input);
         let placed_already = rift_tracing::traced!(
             component = "analysis",
             operation = "analysis.placed_tree",
-            { PlacedModules::of_same_tree(&input, documents) }
+            {
+                retained
+                    .map(|(_, modules)| modules)
+                    .or_else(|| PlacedModules::of_same_tree(input, documents))
+            }
         );
         let modules = match placed_already {
             Some(modules) => modules,
@@ -831,7 +1037,7 @@ impl WorkspaceSemantics {
             }
         )?;
         prepared.previous_usages = previous.map(Self::usage_orders);
-        prepared.previous_static = Self::replay_before(&input, previous);
+        prepared.previous_static = Self::replay_before(input, previous);
         let placements = placed
             .into_iter()
             .take(documents.len())
@@ -839,7 +1045,7 @@ impl WorkspaceSemantics {
             .collect();
         Ok(PreparedProjectSemantics {
             prepared,
-            input,
+            input: *input,
             documents: documents.to_vec(),
             placements,
             generated: rows.generated,
@@ -857,7 +1063,7 @@ impl WorkspaceSemantics {
             rust_module_cache: modules.rust,
             typescript_module_cache: modules.typescript,
             python_module_cache: modules.python,
-            placed_tree: PlacedTree::of(&input, placed_context.as_ref()),
+            placed_tree: PlacedTree::of(input, placed_context.as_ref()),
             placed_context,
             held_definitions: previous.map(Self::own_definitions),
         })
@@ -907,6 +1113,13 @@ fn admitted_files(
     generated: Vec<Option<Arc<rift_syntax::SyntaxFacts>>>,
     moved: Option<&BTreeSet<rift_core::SourceUnitId>>,
 ) -> BTreeMap<rift_core::ProjectPath, AdmittedSource> {
+    // An edit inside a body can move the target of an unchanged re-export.
+    // Mark those units at admission so a leaf edit can check one file.
+    let targets = placements
+        .iter()
+        .flat_map(|placement| placement.aliases())
+        .filter_map(|alias| Some(alias.target_source.as_ref()?.unit().clone()))
+        .collect::<BTreeSet<_>>();
     documents
         .iter()
         .zip(placements)
@@ -916,6 +1129,7 @@ fn admitted_files(
             let source = AdmittedSource {
                 facts: Arc::downgrade(document.syntax_facts()),
                 generated,
+                alias_target: targets.contains(placement.unit()),
                 carried: admission.held.is_some()
                     && moved.is_some_and(|units| !units.contains(placement.unit())),
                 placement,
@@ -1045,18 +1259,24 @@ fn keeps_placement(document: &IndexedFile, kept: bool) -> bool {
 fn physical_placements(
     tree: &[&IndexedFile],
     previous: Option<&AdmittedSources>,
-    kept: bool,
+    kept: Option<&AdmittedSources>,
 ) -> Result<Vec<DocumentPlacement>, RiftError> {
     tree.iter()
-        .map(
-            |document| match previous.and_then(|prior| prior.files.get(document.path())) {
-                Some(prior) if keeps_placement(document, kept) => {
-                    Ok(prior.placement.as_ref().clone())
-                }
+        .map(|document| {
+            let shared = previous.and_then(|prior| prior.files.get(document.path()));
+            let reuse = keeps_placement(document, kept.is_some());
+            let prior = if reuse {
+                kept.and_then(|held| held.files.get(document.path()))
+                    .or(shared)
+            } else {
+                shared
+            };
+            match prior {
+                Some(prior) if reuse => Ok(prior.placement.as_ref().clone()),
                 Some(prior) => Ok(prior.placement.physical_source()),
                 None => DocumentPlacement::project_path(document.path()),
-            },
-        )
+            }
+        })
         .collect()
 }
 
@@ -1100,11 +1320,15 @@ fn project_placements(
     selected: &[SelectedFile<'_>],
     namespace: &mut crate::analyzer::module::PreparedModule,
     capture: crate::static_resolution::ReexportCapture<'_>,
-    (previous, own): (Option<&AdmittedSources>, Option<&AdmittedSources>),
+    (previous, own, retained): (
+        Option<&AdmittedSources>,
+        Option<&AdmittedSources>,
+        Option<&AdmittedSources>,
+    ),
 ) -> Result<ProjectPlacements, RiftError> {
     let invalid = || errors::analysis::package_input_identity_invalid().error();
     let kept = capture.kept;
-    let physical = physical_placements(tree, previous, kept)?;
+    let physical = physical_placements(tree, previous, retained)?;
     let aliases = placed_aliases(
         input,
         namespace,
@@ -1424,6 +1648,18 @@ impl PlacedModules {
         {
             return None;
         }
+        Self::from_held(own, base, documents, false)
+    }
+
+    /// The caller either checked each replacement against its base or needs
+    /// the identical syntax facts from the earlier pass over this tree.
+    fn from_held(
+        own: &WorkspaceSemantics,
+        base: &WorkspaceSemantics,
+        documents: &[&IndexedFile],
+        checked: bool,
+    ) -> Option<Self> {
+        let rust = own.rust_module_cache.as_ref();
         let mut rows = ProjectPlacements {
             placements: Vec::with_capacity(documents.len()),
             shared: Vec::new(),
@@ -1443,7 +1679,9 @@ impl PlacedModules {
                 None if own.apart.holds(path) => return None,
                 None => (base, base.captured_sources.files.get(path)?),
             };
-            if !std::ptr::eq(source.facts.as_ptr(), Arc::as_ptr(document.syntax_facts())) {
+            if !checked
+                && !std::ptr::eq(source.facts.as_ptr(), Arc::as_ptr(document.syntax_facts()))
+            {
                 return None;
             }
             let unit = source.placement.unit();

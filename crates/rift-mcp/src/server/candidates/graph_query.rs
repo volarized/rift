@@ -293,13 +293,9 @@ impl RiftMcp {
         .await
         .map_err(|late| read_failure(late_failure(late, deadline.budget())))?
         .map_err(read_failure)?;
+        let local = symbols.then_some(addresses.as_slice());
         let resolved = self
-            .graph_workspace(
-                params,
-                read,
-                symbols.then_some(addresses.as_slice()),
-                deadline,
-            )
+            .graph_workspace(params, &parsed, read, local, deadline)
             .await?;
         if released && read == StoreRead::History {
             return Err(read_failure(not_served(
@@ -380,6 +376,7 @@ impl RiftMcp {
     async fn graph_workspace(
         &self,
         params: &QueryParams,
+        query: &GraphQuery,
         read: StoreRead,
         symbols: Option<&[rift_protocol::identity::SymbolAddress]>,
         deadline: RequestDeadline,
@@ -391,6 +388,18 @@ impl RiftMcp {
         let resolved = self
             .published_workspace(super::super::wire::ErrorPhase::Read, deadline, read)
             .await?;
+        // A staged ranking cannot answer even with a known dependency context.
+        // Leave global searches and patterns independent of the local ranking.
+        if resolved.staged_search_rows
+            && params.revision.is_none()
+            && query.retrieval_requests().iter().any(|search| {
+                let request = &search.request;
+                request.pattern.is_none()
+                    && request.scope != rift_protocol::read::SearchScope::Global
+            })
+        {
+            return Err(Self::first_text_index_pending());
+        }
         let owner = named_dependency(params);
         // Only addresses that might need a release can make a local symbol
         // inventory depend on the version probe. A revision can change its declarations.

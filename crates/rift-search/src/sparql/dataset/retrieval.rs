@@ -592,6 +592,43 @@ mod tests {
     }
 
     #[test]
+    fn a_ranked_page_keeps_only_the_requested_facts() -> Result<(), Box<dyn std::error::Error>> {
+        let limits = GraphLimits::default();
+        let query = GraphQuery::parse(
+            "SELECT ?name { SERVICE :search { ?hit :query 'edit_end_2'; :target 'symbol'; \
+             :symbol ?s; :index ?index . ?s :name ?name } } ORDER BY ?index LIMIT 1",
+            &limits,
+        )?;
+        let hit = |name: &str| {
+            json!({"hit":{"target":"symbol","symbol":{
+                "fqdn":format!("rift://symbol/python/main#{name}"),"name":name,
+                "kind":"function","language":"python"
+            }}})
+        };
+        let result: SearchResult = serde_json::from_value(json!({
+            "results":[hit("edit_end_2"),hit("end")],
+            "pagination":{"page":1,"pages":1,"max_results":2,"total":2}
+        }))?;
+        let mut builder = GraphDataset::builder(limits);
+        builder.insert_retrieval(&query.retrieval_requests()[0], &result)?;
+        // Five facts for the hit and named symbol of each result.
+        assert_eq!(builder.triple_count(), 10);
+        let answer: QueryAnswer = builder
+            .build()
+            .evaluate(&query, &QueryCancellation::new())?
+            .expect("ranked hit")
+            .into();
+        let QueryAnswer::Bindings { bindings, .. } = answer else {
+            return Err("name binding".into());
+        };
+        assert_eq!(
+            serde_json::to_value(bindings)?[0]["name"]["value"],
+            "edit_end_2"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn retrieval_index_counts_hits_from_the_first_page() -> Result<(), Box<dyn std::error::Error>> {
         for (page, expected) in [(1, ["0", "1"]), (3, ["4", "5"])] {
             let limits = GraphLimits::default();

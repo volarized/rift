@@ -512,7 +512,9 @@ impl<'source> PackageModes<'source> {
         previous: Option<&StaticReplay>,
         manifests: Option<&Arc<ManifestFiles>>,
     ) -> Self {
-        let sources = namespace.files().len() + namespace.context_sources().len();
+        let sources = namespace.files().len()
+            + namespace.context_sources().len()
+            + namespace.shared_sources();
         work.used = work.used.saturating_add(sources);
         let held = previous.zip(manifests);
         let held = held.and_then(|(previous, files)| previous.module_context(files));

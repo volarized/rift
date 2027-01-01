@@ -610,14 +610,23 @@ impl WorkspaceDatabase {
     ///
     /// # Errors
     /// Returns an error if the database is busy, either merge fails, or a reader prevents
-    /// the checkpoint from truncating the log.
+    /// the checkpoint from copying all pages.
     pub async fn compact_index(
         &self,
         progress: &(dyn Fn(IndexCompactStep) + Sync),
     ) -> Result<(), RiftError> {
         self.name.assert_is(DatabaseName::Index);
-        let mut access = self.writing().await?;
-        let mut transaction = access.transaction().await?;
+        self.thread
+            .ensure_open()
+            .map_err(|error| self.failed(error))?;
+        let database = self
+            .path
+            .parent()
+            .zip(self.path.file_name())
+            .map(|(parent, name)| std::fs::canonicalize(parent).map(|p| p.join(name)))
+            .transpose()
+            .map_err(|error| self.failed(error))?
+            .unwrap_or_else(|| self.path.clone());
         let tables = [
             (IndexCompactStep::Documents, "lexical_documents_fts"),
             (IndexCompactStep::SourceText, "lexical_documents_trigram"),
@@ -628,38 +637,35 @@ impl WorkspaceDatabase {
         });
         for (done, (step, table)) in tables.into_iter().enumerate() {
             progress(step);
-            toasty::sql::statement(format!("INSERT INTO {table}({table}) VALUES('optimize')"))
-                .exec(&mut transaction)
-                .await
-                .map_err(|source| self.failed(source))?;
+            let path = database.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::compaction::run(&path, |db| {
+                    db.execute_batch(&format!("INSERT INTO {table}({table}) VALUES('optimize')"))
+                })
+            })
+            .await
+            .map_err(|error| self.failed(error))?
+            .map_err(|error| self.failed(error))?;
             progress(IndexCompactStep::Tables {
                 done: done + 1,
                 total: tables.len(),
             });
         }
-        transaction
-            .commit()
-            .await
-            .map_err(|source| self.failed(source))?;
         progress(IndexCompactStep::Checkpoint);
-        // A reader that holds an older snapshot keeps the log from truncating; reads are
-        // short, so the checkpoint retries a bounded number of times before it refuses.
         let mut attempts = 0;
-        let checkpoint = loop {
-            let checkpoint = toasty::sql::query("PRAGMA wal_checkpoint(TRUNCATE)")
-                .column_types([Type::I64, Type::I64, Type::I64])
-                .exec(&mut access.connection)
+        let busy = loop {
+            let path = database.clone();
+            let busy = tokio::task::spawn_blocking(move || crate::compaction::checkpoint(&path))
                 .await
-                .map_err(|source| self.failed(source))?;
-            let checkpoint =
-                WalCheckpoint::from_row(&checkpoint).map_err(|source| self.failed(source))?;
+                .map_err(|error| self.failed(error))?
+                .map_err(|error| self.failed(error))?;
             attempts += 1;
-            if !checkpoint.busy || attempts >= COMPACT_CHECKPOINT_ATTEMPTS {
-                break checkpoint;
+            if !busy || attempts >= COMPACT_CHECKPOINT_ATTEMPTS {
+                break busy;
             }
             tokio::time::sleep(COMPACT_CHECKPOINT_RETRY).await;
         };
-        if checkpoint.busy {
+        if busy {
             return self
                 .failed(std::io::Error::new(
                     std::io::ErrorKind::WouldBlock,
@@ -767,9 +773,11 @@ impl WorkspaceDatabase {
     ///
     /// Dropping the returned future releases the turn without writing.
     pub(crate) async fn writing(&self) -> Result<WriteAccess<'_>, RiftError> {
+        let waiting = crate::compaction::Waiting::new(&self.writes);
         let turn = rift_tracing::lock(self.name.write_lock_name())
             .acquire(self.writes.lock())
             .await;
+        drop(waiting);
         let connection = self.configured_connection(ConnectionAccess::Write).await?;
         Ok(WriteAccess {
             _turn: turn,
@@ -1609,7 +1617,14 @@ mod tests {
         let before = lexical_snapshot(&path)?;
         assert!(before.trigram_pending > 0);
 
-        database.compact_index(&|_| {}).await?;
+        database
+            .compact_index(&|_| {
+                assert!(
+                    database.writes.try_lock().is_ok(),
+                    "an edit needs the write turn"
+                );
+            })
+            .await?;
 
         let wal = DatabaseName::Index.write_ahead_log_path(directory.path());
         assert_eq!(std::fs::metadata(wal)?.len(), 0);

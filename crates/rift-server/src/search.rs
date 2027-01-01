@@ -690,12 +690,16 @@ impl ReadService {
             )?];
             inputs.extend(store.precise().iter().cloned());
             let screened = screen.projected(&inputs, query, QueryPhase::Precise)?;
+            drop(inputs);
             let mut ranked = rift_tracing::traced!(
                 component = "search",
                 operation = "search.fusion",
                 phase = "precise",
                 { fuse(&screened, store.weights(), QueryPhase::Precise) }
             );
+            // The broad phase and the hit payloads can both span the workspace.
+            // Neither needs the precise inputs once their order is fused.
+            drop(screened);
             {
                 let screened = screen.projected(store.broad(), query, QueryPhase::Broad)?;
                 let broad = rift_tracing::traced!(

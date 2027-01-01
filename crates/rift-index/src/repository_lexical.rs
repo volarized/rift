@@ -446,13 +446,23 @@ pub(crate) fn release_projections(
         )?
         .query_map([limit], |row| row.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    release_selected(tx, &projections)
+}
+
+pub(crate) fn release_selected(
+    tx: &Transaction<'_>,
+    projections: &[i64],
+) -> rusqlite::Result<usize> {
+    if projections.is_empty() {
+        return Ok(0);
+    }
     // The projections whose documents may have no reader left: the deleted ones, and those
     // deleted earlier whose documents they kept.
     let mut origins = projections.iter().copied().collect::<BTreeSet<_>>();
     {
         let mut kept_of =
             tx.prepare("SELECT DISTINCT origin FROM repo_lexical_runs WHERE projection=?1")?;
-        for id in &projections {
+        for id in projections {
             for origin in kept_of.query_map([id], |row| row.get::<_, i64>(0))? {
                 origins.insert(origin?);
             }
@@ -461,7 +471,7 @@ pub(crate) fn release_projections(
     let mut pieces = BTreeSet::new();
     {
         let mut named = tx.prepare("SELECT piece FROM repo_lexical_pieces WHERE projection=?1")?;
-        for id in &projections {
+        for id in projections {
             for piece in named.query_map([id], |row| row.get::<_, i64>(0))? {
                 pieces.insert(piece?);
             }
@@ -473,7 +483,7 @@ pub(crate) fn release_projections(
         "DELETE FROM repo_lexical_projections WHERE id=?1",
     ] {
         let mut delete = tx.prepare(statement)?;
-        for id in &projections {
+        for id in projections {
             delete.execute([id])?;
         }
     }
@@ -505,7 +515,7 @@ pub(crate) fn release_projections(
 
 /// Merges the segments of the full-text indexes.
 pub(crate) fn optimize(
-    tx: &Transaction<'_>,
+    path: &std::path::Path,
     progress: &dyn Fn(rift_protocol::lock::IndexCompactStep),
 ) -> rusqlite::Result<()> {
     use rift_protocol::lock::IndexCompactStep;
@@ -521,7 +531,9 @@ pub(crate) fn optimize(
         total: tables.len(),
     });
     for (done, table) in tables.into_iter().enumerate() {
-        tx.execute_batch(&format!("INSERT INTO {table}({table}) VALUES('optimize');"))?;
+        crate::compaction::run(path, |db| {
+            db.execute_batch(&format!("INSERT INTO {table}({table}) VALUES('optimize');"))
+        })?;
         progress(IndexCompactStep::Tables {
             done: done + 1,
             total: tables.len(),

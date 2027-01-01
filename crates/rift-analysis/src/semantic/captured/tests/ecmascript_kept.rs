@@ -313,3 +313,29 @@ fn a_changed_build_path_prepares_the_ecmascript_names_again() {
     let cold = build_observing(&files, &written, 2, None);
     assert_same(&warm, &cold, "a build path");
 }
+
+#[test]
+fn an_addition_outside_the_observed_module_paths_keeps_ecmascript_placements() {
+    let sources = sources();
+    let mut files = by_path(&sources);
+    let paths = BTreeMap::new();
+    let first = build_observing(&files, &paths, 1, None);
+    let added = source_file("py/another.py", "def another():\n    pass\n");
+    files.insert("py/another.py", &added);
+    let warm = build_observing(&files, &paths, 2, Some(&first));
+    assert_same(
+        &warm,
+        &build_observing(&files, &paths, 2, None),
+        "another source",
+    );
+    assert!(keeps_ecmascript(&warm, &first));
+    let module = source_file("pkg/another.ts", "export const another = 1;\n");
+    files.insert("pkg/another.ts", &module);
+    let next = build_observing(&files, &paths, 3, Some(&warm));
+    assert!(!keeps_ecmascript(&next, &warm));
+    assert_same(
+        &next,
+        &build_observing(&files, &paths, 3, None),
+        "another module",
+    );
+}

@@ -201,8 +201,11 @@ impl WorkspaceIndex {
         contents
             .warnings
             .retain(|warning| texts.contains_key(warning.path()));
-        let mut workspace_bytes =
-            Self::indexed_bytes(&contents.files, &contents.text_files, &contents.left_out);
+        let mut workspace_bytes = Self::indexed_bytes(
+            &contents.files.flattened(),
+            &contents.text_files.flattened(),
+            &contents.left_out,
+        );
         let files = differing
             .iter()
             .filter_map(|path| committed.get(path.as_str()))
@@ -245,6 +248,7 @@ impl WorkspaceIndex {
             near: Some(differing.clone()),
             read_again: &read_again,
             reads: None,
+            inherits_reads: false,
             resolved: earlier,
         };
         Self::built_over(

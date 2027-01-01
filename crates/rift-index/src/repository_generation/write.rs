@@ -24,6 +24,7 @@ fn busy(error: &rusqlite::Error) -> bool {
 struct File<'a> {
     source: Option<FileKey>,
     payload: Option<GenerationFile<'a>>,
+    replay: Option<(&'a rift_analysis::StaticReplayContext, Box<[u8]>)>,
 }
 
 pub(super) struct Delta<'a> {
@@ -42,7 +43,20 @@ impl<'a> Delta<'a> {
         let mut payloads = 0;
         for change in changes {
             payloads += usize::from(change.file.is_some());
+            let replay = change
+                .file
+                .as_ref()
+                .and_then(|file| file.semantic)
+                .filter(|(_, bytes)| bytes.len() <= rift_analysis::StaticReplayArtifact::BYTES_MAX)
+                .map(|(context, bytes)| {
+                    crate::repository_content::compress(bytes).map(|frame| (context, frame))
+                })
+                .transpose()
+                .map_err(|error| {
+                    storage_error(&view.store.path, "compress semantic facts", error)
+                })?;
             let file = File {
+                replay,
                 source: change.file.as_ref().map(|file| file.source_key.clone()),
                 payload: change.file.clone(),
             };
@@ -97,19 +111,21 @@ impl<'a> Delta<'a> {
             "INSERT INTO repo_lexical_contexts(generation,path,context) VALUES(?1,?2,?3)",
         )?;
         let mut semantic =
-            tx.prepare_cached("INSERT INTO repo_semantic(bytes,context) VALUES(?1,?2)")?;
+            tx.prepare_cached("INSERT INTO repo_semantic(replay_zstd,context) VALUES(?1,?2)")?;
         let mut contexts = BTreeMap::new();
         let mut put_context = tx.prepare_cached("INSERT INTO repo_semantic_contexts(scope,language,bytes) VALUES(?1,?2,?3) ON CONFLICT DO NOTHING")?;
         let mut context_id = tx.prepare_cached(
             "SELECT id FROM repo_semantic_contexts WHERE scope=?1 AND language=?2 AND bytes=?3",
         )?;
+        // Count replacements from the immutable paths, independently of
+        // repo_live. Comparing the totals then detects a missing checkout row.
         let mut replaced = tx.prepare_cached(&format!(
-            "{} SELECT coalesce(v.documents,0),v.id,p.source FROM ancestors a
-             JOIN repo_paths p ON p.generation=a.id AND p.path=?2
-             LEFT JOIN repo_lexical_projections v ON v.id=p.lexical ORDER BY a.depth LIMIT 1",
-            super::read::ANCESTORS
+            "{} SELECT coalesce(v.documents,0),v.id,p.source FROM picked p
+             LEFT JOIN repo_lexical_projections v ON v.id=p.lexical",
+            super::read::picked(None)
         ))?;
         let mut projections = None;
+        let mut removed = Vec::new();
         let mut documents = 0i64;
         for (path, file) in &self.paths {
             let mut former = None;
@@ -138,8 +154,9 @@ impl<'a> Delta<'a> {
                 }
                 None => None,
             };
-            let semantic = match file.payload.as_ref().and_then(|value| value.semantic) {
+            let semantic = match &file.replay {
                 Some((context, bytes)) => {
+                    let context = *context;
                     let key = std::ptr::from_ref(context).addr();
                     let context = match contexts.entry(key) {
                         std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
@@ -158,6 +175,11 @@ impl<'a> Delta<'a> {
                 }
                 None => None,
             };
+            if base == Some(generation)
+                && let Some(file) = super::schema::RemovedFile::take(tx, generation, path)?
+            {
+                removed.push(file);
+            }
             change.execute(params![
                 generation,
                 path,
@@ -181,6 +203,7 @@ impl<'a> Delta<'a> {
                 files.advance(step, 1);
             }
         }
+        super::schema::release_files(tx, removed)?;
         Ok(documents)
     }
 
@@ -268,6 +291,7 @@ impl RepositoryView {
         apply: impl FnOnce(&Transaction<'_>, i64) -> rusqlite::Result<()>,
     ) -> Result<PublishResult, RiftError> {
         let delta = Delta::new(self, changes)?;
+        let mut due = false;
         let published = self.transaction("publish checkout generation", |tx| {
             let current = self.current(tx)?;
             if let Some(head) = &current {
@@ -303,10 +327,13 @@ impl RepositoryView {
             }
             let generation = self.add(tx, base, revision, commit, &delta)?;
             apply(tx, generation.id)?;
-            self.select_generation(tx, generation.id)?;
+            due = self.select_generation(tx, generation.id)?;
             Ok(PublishResult::Published(generation))
         });
         delta.settled();
+        if due && published.is_ok() {
+            crate::compaction::Folds::schedule(&self.store);
+        }
         published
     }
 
@@ -316,7 +343,7 @@ impl RepositoryView {
         &self,
         tx: &Transaction<'_>,
         generation: i64,
-    ) -> rusqlite::Result<()> {
+    ) -> rusqlite::Result<bool> {
         let former = self.current(tx)?.map(|head| head.id);
         let view = tx.query_row(
             "INSERT INTO repo_views(scope,registration,generation) VALUES(?1,?2,?3)
@@ -325,7 +352,8 @@ impl RepositoryView {
             params![self.scope.as_ref(), self.registration, generation],
             |row| row.get(0),
         )?;
-        crate::repository_lexical::follow(tx, view, former, generation)
+        crate::repository_lexical::follow(tx, view, former, generation)?;
+        super::schema::due(tx, view)
     }
 
     /// The head a publication with no change over it renames instead of adding a row:

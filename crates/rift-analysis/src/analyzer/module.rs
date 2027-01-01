@@ -336,6 +336,12 @@ impl BuildPathRequest {
             .map(Self)
     }
 
+    /// Whether selecting the paths requires discovering packages among the sources.
+    #[must_use]
+    pub const fn needs_files(&self) -> bool {
+        matches!(self.0, RequestedPaths::WithPackages(_))
+    }
+
     /// The requested paths beside the selected `files`.
     #[must_use]
     pub fn paths(

@@ -1646,8 +1646,11 @@ impl ReadService {
             base,
             (&Arc::default(), cancelled),
         )
+        .map(|published| published.is_some())
     }
 
+    /// Returns the revision committed, including an edit written between batches,
+    /// or None when this workspace uses its standalone store.
     /// Publishes on the caller's blocking thread and derives lexical projections with the
     /// supplied [`PublicationWork`](rift_index::repository_generation::PublicationWork).
     /// `progress` carries the count of the files written, and whether to stop.
@@ -1665,7 +1668,7 @@ impl ReadService {
         changed: Option<(&WorkspaceRevision, &BTreeSet<CoreProjectPath>)>,
         base: (&SourceVisibility, usize),
         progress: (&Arc<rift_index::FileProgress>, &dyn Fn() -> bool),
-    ) -> Result<bool, RiftError> {
+    ) -> Result<Option<WorkspaceRevision>, RiftError> {
         self.index.publish_repository_generation_on(
             policy,
             projections,
