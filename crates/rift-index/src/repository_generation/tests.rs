@@ -1307,6 +1307,40 @@ fn rows(db: &Connection, table: &str) -> Result<i64, rusqlite::Error> {
 }
 
 #[test]
+fn file_contents_and_saved_syntax_share_pages_after_rebuild() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().canonicalize()?.join("index.db");
+    let mut db = Connection::open(&path)?;
+    db.execute_batch(
+        "PRAGMA page_size=4096;
+        CREATE TABLE repo_payloads(
+        source_key TEXT PRIMARY KEY, bytes BLOB NOT NULL
+    ) WITHOUT ROWID;
+        CREATE TABLE source_syntax (inputs BLOB PRIMARY KEY, analyzer TEXT NOT NULL, facts_zstd BLOB NOT NULL) WITHOUT ROWID;
+        CREATE INDEX source_syntax_analyzer ON source_syntax(analyzer);",
+    )?;
+    crate::repository_content::RepositoryContent::open(path.clone())?;
+
+    // Two 1536-byte values fit on a page. Leave room for the indexes on the keys.
+    for insert in [
+        "INSERT INTO repo_payloads VALUES(?1, zeroblob(1536))",
+        "INSERT INTO source_syntax VALUES(CAST(?1 AS BLOB), 'current', zeroblob(1536))",
+    ] {
+        let before = pages(&path)?;
+        let tx = db.transaction()?;
+        for key in 0..64 {
+            tx.execute(insert, [key])?;
+        }
+        tx.commit()?;
+        let added = pages(&path)? - before;
+        assert!(added < 48, "{insert} used {added} pages for 64 rows");
+        assert!(db.execute(insert, [0]).is_err());
+        assert!(db.execute(insert, [None::<i32>]).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn a_new_analyzer_revision_retires_earlier_scopes_and_reuses_their_pages() -> TestResult {
     let tmp = tempfile::tempdir()?;
     init(tmp.path());

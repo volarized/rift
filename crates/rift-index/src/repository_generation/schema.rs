@@ -50,8 +50,8 @@ const LAYOUT: &[&str] = &[
         documents INTEGER NOT NULL DEFAULT 0
     )",
     "CREATE TABLE repo_payloads(
-        source_key TEXT PRIMARY KEY, bytes BLOB NOT NULL
-    ) WITHOUT ROWID",
+        source_key TEXT NOT NULL PRIMARY KEY, bytes BLOB NOT NULL
+    )",
     "CREATE TABLE repo_semantic_contexts(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         scope BLOB NOT NULL, language TEXT NOT NULL, bytes BLOB NOT NULL,
