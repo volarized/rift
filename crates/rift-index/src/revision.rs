@@ -1524,6 +1524,35 @@ path = "src/lib.rs"
     }
 
     #[test]
+    fn a_committed_source_leaves_the_tree_slot_for_the_first_working_edit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = committed_module_workspace();
+        let root = directory.path();
+        let path = ProjectPath::new("src/from.rs")?;
+        let source = format!(
+            "pub fn beacon() {{}}\n{}",
+            " ".repeat(crate::held_trees::HELD_ON_BUILD_BYTES_MIN)
+        );
+        fs::write(root.join(path.as_str()), &source)?;
+        commit_all(root, "large committed declaration");
+        let index = revision_index(
+            root,
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+        )?;
+        let file = index.file(&path).ok_or("committed source")?;
+        assert_eq!(file.source(), source);
+        assert!(has_symbol(&index, "beacon"));
+        // The working copy can prepare its own tree in the same cache.
+        assert!(index.hold_ahead(&path), "the commit already held a tree");
+        assert!(
+            !index.hold_ahead(&path),
+            "the first edit already has a tree"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_at_revision_serves_the_committed_tree_not_the_working_tree() {
         let directory = committed_workspace();
         fs::write(directory.path().join("src/lib.rs"), "pub fn drifted() {}\n")
