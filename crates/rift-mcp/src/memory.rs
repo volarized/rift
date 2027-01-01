@@ -42,6 +42,8 @@ pub(crate) struct MemoryBudget {
     pub(crate) pressure: Arc<AtomicUsize>,
     large: Arc<RwLock<()>>,
     parsers: Arc<RwLock<()>>,
+    history_batch: tokio::sync::Mutex<()>,
+    released: tokio::sync::Notify,
     repository: OnceLock<Weak<RepositoryWorkspaceRegistry>>,
     history: Mutex<Vec<Weak<rift_server::HistoryAnalysis>>>,
     workspaces: Mutex<Vec<Weak<IndexValidation>>>,
@@ -72,6 +74,8 @@ impl MemoryBudget {
             pressure: Arc::default(),
             large: Arc::default(),
             parsers: Arc::default(),
+            history_batch: tokio::sync::Mutex::default(),
+            released: tokio::sync::Notify::new(),
             repository: OnceLock::new(),
             history: Mutex::default(),
             workspaces: Mutex::default(),
@@ -108,6 +112,43 @@ impl MemoryBudget {
 
     pub(crate) fn under_pressure(&self) -> bool {
         self.pressure.load(Ordering::Acquire) > 0 || !self.fits()
+    }
+
+    /// An idle publication can exceed the limit indefinitely. Give way only
+    /// when an operation needs the memory or still holds a reservation.
+    pub(crate) fn blocks_history(&self) -> bool {
+        self.pressure.load(Ordering::Acquire) > 0
+            || (!self.fits() && !self.reservations().pending.is_empty())
+    }
+
+    /// Wait without the store writer, so a sync can take it in the meantime.
+    pub(crate) async fn history_ready(&self) {
+        loop {
+            let released = self.released.notified();
+            if !self.blocks_history() {
+                return;
+            }
+            released.await;
+        }
+    }
+
+    /// Under pressure, allow one history batch across worktrees through its
+    /// write. Reads and edits never need this lock. Leave the worktrees open:
+    /// releasing an idle checkout could stop the fill that called us.
+    pub(crate) async fn history_batch(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        if self.fits() {
+            return None;
+        }
+        let turn = self.history_batch.lock().await;
+        self.release_objects(0);
+        for workspace in live(&self.workspaces) {
+            if self.fits() {
+                break;
+            }
+            workspace.release_read_cache();
+            rift_tracing::forget_memory_sample();
+        }
+        (!self.fits()).then_some(turn)
     }
 
     fn fits(&self) -> bool {
@@ -182,8 +223,7 @@ impl MemoryBudget {
         }))
     }
 
-    /// Check while cleanup runs. A release continues after this read can proceed.
-    async fn reclaim(&self, bytes: u64) {
+    fn release_objects(&self, bytes: u64) {
         if self.fits_with(bytes) {
             return;
         }
@@ -193,6 +233,14 @@ impl MemoryBudget {
             if self.fits_with(bytes) {
                 return;
             }
+        }
+    }
+
+    /// Check while cleanup runs. A release continues after this read can proceed.
+    async fn reclaim(&self, bytes: u64) {
+        self.release_objects(bytes);
+        if self.fits_with(bytes) {
+            return;
         }
         if let Some(registry) = self.repository.get().and_then(Weak::upgrade) {
             while !self.fits_with(bytes) {
@@ -324,6 +372,7 @@ impl Drop for Reservation {
             held.pending.retain(|(active, _)| *active != id);
         }
         self.end_pressure();
+        self.budget.released.notify_waiters();
     }
 }
 

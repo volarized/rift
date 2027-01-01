@@ -142,8 +142,13 @@ impl FillProgress {
             total: u64::try_from(selected).unwrap_or(u64::MAX),
             owed: u64::try_from(owed.min(selected)).unwrap_or(u64::MAX),
         };
-        *self.lock() = Some(counts);
-        self.changed.notify_waiters();
+        // Each wake takes a read reservation. Repeating a pending plan after
+        // yielding to that reservation would wake the same read again. Once
+        // settled, always wake it to check whether its HEAD has arrived.
+        let previous = self.lock().replace(counts);
+        if counts.owed == 0 || previous != Some(counts) {
+            self.changed.notify_waiters();
+        }
     }
 
     /// Records one written batch of `commits` commits, analyzed or failed. A plan orders
@@ -157,7 +162,7 @@ impl FillProgress {
         self.changed.notify_waiters();
     }
 
-    /// A notification created before checking counts observes the next plan or batch.
+    /// A notification created before checking counts observes progress or a settled plan.
     pub fn changed(&self) -> tokio::sync::futures::Notified<'_> {
         self.changed.notified()
     }

@@ -137,15 +137,15 @@ impl FillPlan {
             .count()
     }
 
-    /// Leaves the commits whose last analysis failed to a later fill: this one tries the
-    /// owed commits alone.
-    pub fn leave_failed(&mut self) {
-        let owed = self.owed();
-        self.left_failed += self.pending.len() - owed;
-        self.pending.truncate(owed);
+    /// Leaves failed commits for a later round unless their retry was interrupted.
+    pub fn retain_retries(&mut self, retry: impl Fn(&PendingCommit) -> bool) {
+        let before = self.pending.len();
+        self.pending
+            .retain(|pending| pending.failure.is_none() || retry(pending));
+        self.left_failed += before - self.pending.len();
     }
 
-    /// How many failed commits [`Self::leave_failed`] took out of the pending ones.
+    /// How many failed commits [`Self::retain_retries`] left for later.
     #[must_use]
     pub const fn left_failed(&self) -> usize {
         self.left_failed
@@ -478,8 +478,8 @@ impl HistoryAnalysis {
     }
 
     /// Analyzes one pending commit into the rows it writes. `cancelled` is
-    /// asked before the comparison, before each file it reads, and after it, on the calling
-    /// thread, so a caller can also pause there; cancellation publishes no record.
+    /// asked before and after the comparison and by the workers reading, parsing
+    /// and indexing each side. Cancellation publishes no record.
     ///
     /// A history boundary records its commit facts without inventing prior evidence.
     ///
@@ -489,7 +489,7 @@ impl HistoryAnalysis {
     pub fn analyze(
         &self,
         pending: &PendingCommit,
-        cancelled: &dyn Fn() -> bool,
+        cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Option<AnalyzedCommit>, RiftError> {
         self.analyze_after_wait(pending, cancelled, || {})
     }
@@ -502,7 +502,7 @@ impl HistoryAnalysis {
     pub fn analyze_after_wait(
         &self,
         pending: &PendingCommit,
-        cancelled: &dyn Fn() -> bool,
+        cancelled: &(dyn Fn() -> bool + Sync),
         started: impl FnOnce(),
     ) -> Result<Option<AnalyzedCommit>, RiftError> {
         let permit = loop {
@@ -527,7 +527,7 @@ impl HistoryAnalysis {
         &self,
         _turn: &mut AnalysisTurn,
         pending: &PendingCommit,
-        cancelled: &dyn Fn() -> bool,
+        cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Option<AnalyzedCommit>, RiftError> {
         if cancelled() {
             return Ok(None);
