@@ -564,6 +564,7 @@ impl StaticFacts {
             python_operations: _,
             closure_calls: _,
             rust_branch_values: _,
+            rust_lists: _,
             rust_operators: _,
             rust_pattern_bindings: _,
         } = &self.0;

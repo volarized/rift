@@ -703,11 +703,18 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Implemented {
         match self.named_type(file, implementation.type_path, work) {
-            Some(NamedType::Item(owner, _)) => self
-                .reader_path(file, implementation.type_path.start, owner)
-                .map_or(Implemented::Unknown, |path| {
-                    Implemented::Type(PathKey::new(&path))
-                }),
+            Some(NamedType::Item(owner, _)) => (rift_syntax::RustSymbolKind::TypeAlias
+                .matches(owner.symbol.kind)
+                && file
+                    .heritage_from(implementation.type_path)
+                    .next()
+                    .is_none())
+            .then(|| self.object_alias_path(file, implementation.type_path.start, owner, work))
+            .flatten()
+            .or_else(|| self.reader_path(file, implementation.type_path.start, owner))
+            .map_or(Implemented::Unknown, |path| {
+                Implemented::Type(PathKey::new(&path))
+            }),
             Some(NamedType::Member(path)) => Implemented::Member(PathKey::new(&path)),
             None => Implemented::Unknown,
         }

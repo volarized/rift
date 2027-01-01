@@ -350,7 +350,11 @@ impl<'source> Namespaces<'source> {
             .take_while(|(path, _)| path.starts_with(&prefix));
         // The first visible or uncertain trait decides. Invisible traits
         // cannot displace a standard method, however many modules define it.
-        for (key, counts) in rows {
+        for (step, (key, counts)) in rows.enumerate() {
+            if step >= super::METHODS_MAX {
+                work.rust_owners.end_walk(file, "additional traits");
+                return true;
+            }
             work.charge();
             let path = key.to_path();
             // The method can remain present but switch builds on a cfg edit.

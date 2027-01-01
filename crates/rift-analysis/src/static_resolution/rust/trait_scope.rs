@@ -20,7 +20,7 @@ pub(super) struct Visible<'source> {
 }
 
 /// Leaves out the defaults that are not known to apply, where an implementation writes a
-/// method of the name: such a default is not the answer, and it refuses none. `read` gives
+/// method of the name. An unknown build still participates in probing. `read` gives
 /// whether a method of the package is known to apply, and the method.
 pub(super) fn leave_out_open_defaults<'source, T>(
     candidates: &mut Vec<T>,
@@ -30,7 +30,9 @@ pub(super) fn leave_out_open_defaults<'source, T>(
         |candidate: &T| read(candidate).is_some_and(|(_, method)| !method.is_default());
     if candidates.iter().any(is_written) {
         candidates.retain(|candidate| {
-            read(candidate).is_none_or(|(is_known, method)| is_known || !method.is_default())
+            read(candidate).is_none_or(|(is_known, method)| {
+                is_known || method.conditional || !method.is_default()
+            })
         });
     }
 }
@@ -63,12 +65,10 @@ pub(super) fn distinct_defaults<'source>(
     methods: impl IntoIterator<Item = Method<'source>>,
 ) -> Vec<Method<'source>> {
     let mut selected = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
     for method in methods {
-        let repeated = method.is_default()
-            && selected.iter().any(|other: &Method<'source>| {
-                other.is_default() && same_declaration(other.target, method.target)
-            });
-        if !repeated {
+        let target = method.target;
+        if !method.is_default() || seen.insert((target.file.path, target.symbol.item_range)) {
             selected.push(method);
         }
     }
@@ -243,6 +243,11 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<Vec<Visible<'source>>> {
         let (file, position, _) = at;
+        // Refuse the whole choice before probing an incomplete candidate set.
+        if methods.len() > super::METHODS_MAX {
+            work.rust_owners.end_walk(file, "methods");
+            return None;
+        }
         let mut visible = Vec::new();
         let mut unfit = Vec::new();
         let mut has_fit = false;
@@ -345,9 +350,9 @@ impl<'source> Namespaces<'source> {
         };
         match (of_kind(true).as_slice(), of_kind(false).as_slice()) {
             ([method], _) | ([], [method]) => Some(*method),
-            ([], methods) => {
-                enclosing_method(at.0, at.1, methods).or_else(|| known_trait_method(candidates))
-            }
+            ([], methods) => enclosing_method(at.0, at.1, methods)
+                .or_else(|| known_trait_method(candidates))
+                .or_else(|| self.generic_default(at, candidates, work)),
             (methods, _) => self.method_for_arguments(at, methods, work),
         }
     }

@@ -2256,3 +2256,68 @@ impl Read for &K { fn go(self) {} }
         assert!(calls(&cloneable, "k.clone()").is_empty());
     }
 }
+
+#[test]
+fn index_and_deref_calls_follow_the_place() {
+    use super::rust_read_values::{ROOT, calls};
+    let impls="impl J { fn edit(&mut self){} } impl std::ops::Index<usize> for K {type Output=J; fn index(&self,i:usize)->&J{&self.inner}}
+ impl std::ops::IndexMut<usize> for K {fn index_mut(&mut self,i:usize)->&mut J{&mut self.inner}}
+ impl std::ops::Deref for K {type Target=J;fn deref(&self)->&J{&self.inner}}";
+    for (body, token, method) in [
+        ("k[0].go();", "[", "K/index"),
+        ("k[0].go();", "k[0].go()", "J/go"),
+        ("k[0]=J;", "[", "K/index_mut"),
+        ("let _=&mut k[0];", "[", "K/index_mut"),
+        ("let _=& /* note */ mut k[0];", "[", "K/index_mut"),
+        ("let _=& /* note */ k[0];", "[", "K/index"),
+        ("k[0].edit();", "[", "K/index_mut"),
+        ("let _=&*k;", "*", "K/deref"),
+    ] {
+        assert_eq!(
+            calls(&format!("{impls} pub fn run(mut k:K){{{body}}}"), token),
+            [format!("{ROOT}#{method}")],
+            "{body}"
+        );
+    }
+    assert!(calls("pub fn run(k:&K){let _=&*k;}", "*").is_empty());
+}
+
+#[test]
+fn nested_operands_have_the_output_of_the_chosen_implementation() {
+    use super::rust_read_values::{ROOT, TYPES, calls, header_taken};
+    let ops = "impl std::ops::Add<u8> for K {type Output=J;fn add(self,r:u8)->J{J}}
+impl std::ops::Add<u16> for K {type Output=K;fn add(self,r:u16)->K{self}}
+impl std::ops::Neg for J {type Output=J;fn neg(self)->J{self}}";
+    for (suffix, expected) in [("u8", "J"), ("u16", "K")] {
+        let typed = format!("{TYPES}{ops} pub fn run(k:K,rhs:{suffix}){{let _=k+rhs;}}");
+        assert_eq!(
+            header_taken(&typed, "+"),
+            Some(format!("impl std::ops::Add<{suffix}> for K"))
+        );
+        let commented = typed.replace("Add<", "Add /* before */ < /* rhs */ ");
+        assert_eq!(
+            header_taken(&commented, "+"),
+            Some(format!(
+                "impl std::ops::Add /* before */ < /* rhs */ {suffix}> for K"
+            ))
+        );
+        let expression = format!("(k+1{suffix}).go()");
+        let body = format!("{ops} pub fn run(k:K){{{expression};}}");
+        assert_eq!(calls(&body, &expression), [format!("{ROOT}#{expected}/go")]);
+        assert_eq!(
+            header_taken(&format!("{TYPES}{body}"), "+"),
+            Some(format!("impl std::ops::Add<{suffix}> for K"))
+        );
+    }
+    for value in [
+        "(k+1u8)",
+        "(if c {j}else{J})",
+        "(match c {true=>j,false=>J})",
+        "x?",
+    ] {
+        let body =
+            format!("{ops} pub fn run(k:K,j:J,x:Option<J>,c:bool)->Option<J>{{Some(-{value})}}");
+        assert_eq!(calls(&body, "-"), [format!("{ROOT}#J/neg")], "{body}");
+    }
+    assert!(calls(&format!("{ops} pub fn run(k:K){{let _=k+1;}}"), "+").is_empty());
+}

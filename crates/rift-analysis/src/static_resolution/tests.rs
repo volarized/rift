@@ -8113,3 +8113,81 @@ fn rust_unfinished_body_preserves_calls_and_reexports() {
     let broken = "mod other; use other::leaf; fn run() { leaf(); } use other::{";
     assert!(calls_in(&[(path, broken), files[1]], path, "leaf()").is_empty());
 }
+
+#[test]
+fn rust_element_receivers_follow_the_selected_value() {
+    use rust_read_values::{assert_calls, calls};
+    for (input, body, site) in [
+        ("xs:Vec<K>", "for item in xs { item.go(); }", "item.go()"),
+        (
+            "xs:Vec<K>",
+            "for item in xs.iter() { item.go(); }",
+            "item.go()",
+        ),
+        ("xs:&[K]", "for item in xs { item.go(); }", "item.go()"),
+        (
+            "xs:Vec<K>",
+            "let it=xs.iter(); for item in it {item.go();}",
+            "item.go()",
+        ),
+        ("xs:Vec<K>", "xs[0].go();", "xs[0].go()"),
+        ("xs:[K;2], i:usize", "xs[i].go();", "xs[i].go()"),
+        ("x:Option<K>", "x.unwrap().go();", "x.unwrap().go()"),
+        ("x:Result<K,E>", "x.unwrap().go();", "x.unwrap().go()"),
+    ] {
+        assert_calls(&format!("pub fn run({input}){{{body}}}"), site, "K/go");
+    }
+    assert_calls(
+        "trait Extra {fn unwrap(self)->J;} impl Extra for String {fn unwrap(self)->J{J}} fn run(x:Option<K>){x.unwrap().go();}",
+        "x.unwrap().go()",
+        "K/go",
+    );
+    assert_calls(
+        "fn run(xs:Vec<J>){let it=xs.iter(); for item in it {item.go();}}",
+        "item.go()",
+        "J/go",
+    );
+    for index in ["0..2", "..", "unknown()"] {
+        let site = format!("xs[{index}].go()");
+        assert!(calls(&format!("pub fn run(xs: Vec<K>){{ {site}; }}"), &site).is_empty());
+    }
+    assert_calls(
+        "pub struct Option<T>(T); impl<T> Option<T>{fn unwrap(self)->J{J}} pub fn run(x:Option<K>){x.unwrap().go();}",
+        "x.unwrap().go()",
+        "J/go",
+    );
+}
+
+#[test]
+fn rust_generic_returns_use_the_parameter_of_the_callee() {
+    use rust_read_values::{assert_calls, calls};
+    let methods = "pub struct Pair<A,B>(A,B); impl<X,Y> Pair<Y,X>{ fn take(self)->X{self.1} }
+ pub fn run(pair:Pair<J,K>){pair.take().go();}";
+    assert_calls(methods, "pair.take().go()", "K/go");
+    for (ty, answer) in [("K", "K/go"), ("J", "J/go")] {
+        assert_calls(
+            &format!(
+                "fn id<T>(_: fn(), value:T)->T{{value}} pub fn run(helper:fn(), k:{ty}){{id(helper, /* x */ k).go();}}"
+            ),
+            "id(helper, /* x */ k).go()",
+            answer,
+        );
+    }
+    assert_calls(
+        "fn id<T>(v:T)->T {v} pub fn run(k:K){id(k).go();}",
+        "id(k).go()",
+        "K/go",
+    );
+    assert_calls(
+        "fn make<T>()->T{loop{}} pub fn run(){make::<J>().go();}",
+        "make::<J>().go()",
+        "J/go",
+    );
+    assert!(
+        calls(
+            "fn make<T>()->T{loop{}} pub fn run(){make().go();}",
+            "make().go()"
+        )
+        .is_empty()
+    );
+}

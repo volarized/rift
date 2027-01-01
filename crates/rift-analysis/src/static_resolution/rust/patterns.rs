@@ -143,6 +143,35 @@ impl<'source> Namespaces<'source> {
         let mut mode = None;
         let mut constructor = None;
         for step in steps {
+            if *step == Step::Iterate {
+                let (container, iterated) = self.iterated_value(file, selected.written.1, work)?;
+                let written = self.written_container(file, container, work)?;
+                let mut references = if let Some(method) = iterated {
+                    match method {
+                        rift_syntax::RustIteratorMethod::Iter => vec![Reference::Shared],
+                        rift_syntax::RustIteratorMethod::IterMut => vec![Reference::Unique],
+                        rift_syntax::RustIteratorMethod::IntoIter => self
+                            .value_references(file, container, work)
+                            .known()?
+                            .to_vec(),
+                        _ => return None,
+                    }
+                } else {
+                    self.value_references(file, selected.written.1, work)
+                        .known()
+                        .unwrap_or_default()
+                        .to_vec()
+                };
+                let (element, inner, _) =
+                    self.element_type_at(written, &super::iterated::CONTAINERS, work)?;
+                references.extend(inner);
+                selected = PatternType {
+                    written: element,
+                    references,
+                    expression: false,
+                };
+                continue;
+            }
             self.normalize_pattern(&mut selected, &mut behind, work)?;
             match *step {
                 Step::Ref | Step::RefMut => {
@@ -199,7 +228,7 @@ impl<'source> Namespaces<'source> {
                     };
                 }
                 Step::Alternative { .. } => {}
-                Step::Payload(_) => return None,
+                Step::Iterate | Step::Payload(_) => return None,
             }
         }
         self.normalize_pattern(&mut selected, &mut behind, work)?;

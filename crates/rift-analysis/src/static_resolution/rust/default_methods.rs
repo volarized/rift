@@ -8,7 +8,25 @@ use crate::static_resolution::replay::lookups::{
     TableName, record_below, record_bindings, record_row,
 };
 
+fn remaining_methods(left: usize, mut counts: impl Iterator<Item = usize>) -> Option<usize> {
+    counts.try_fold(left, |left, count| left.checked_sub(count.max(1)))
+}
+
 impl<'source> Namespaces<'source> {
+    /// Do not probe a prefix when the remaining implementations could win.
+    pub(super) fn candidate_methods(&self, path: &[String]) -> Option<Vec<Method<'source>>> {
+        let plain = super::test_build::normal(path);
+        let mut left = super::METHODS_MAX;
+        for path in std::iter::once(path).chain(plain.as_deref()) {
+            let (_, owner) = path.split_last()?;
+            record_below(TableName::TraitImplementations.into(), owner);
+            if let Some(rows) = self.landings.implementations.get(&PathKey::new(owner)) {
+                left = remaining_methods(left, rows.iter().map(|row| row.1.len()))?;
+            }
+        }
+        Some(self.methods_at(path))
+    }
+
     pub(super) fn add_default_methods(&self, path: &[String], methods: &mut Vec<Method<'source>>) {
         if self.member_stage != Stage::FINISHED {
             return;
@@ -22,6 +40,10 @@ impl<'source> Namespaces<'source> {
         let Some(rows) = self.landings.implementations.get(&key) else {
             return;
         };
+        let mut overridden = methods
+            .iter()
+            .map(|method| (method.implementation_file, method.implementation.range))
+            .collect::<std::collections::BTreeSet<_>>();
         for row in rows.iter() {
             record_row(
                 form,
@@ -43,11 +65,7 @@ impl<'source> Namespaces<'source> {
                 else {
                     continue;
                 };
-                let overridden = methods.iter().any(|method| {
-                    method.implementation_file == file.path.as_str()
-                        && method.implementation.range == implementation.range
-                });
-                if overridden {
+                if overridden.contains(&(file.path.as_str(), implementation.range)) {
                     continue;
                 }
                 let Some(declared) = self
@@ -61,6 +79,7 @@ impl<'source> Namespaces<'source> {
                 if let Some(target) = self.member_at(&path)
                     && target.symbol.body_range.is_some()
                 {
+                    overridden.insert((file.path.as_str(), implementation.range));
                     record_declaration(target);
                     methods.push(Method {
                         target,
@@ -89,4 +108,13 @@ impl Method<'_> {
     pub(super) const fn is_default(self) -> bool {
         self.provided.is_some()
     }
+}
+
+#[test]
+fn the_method_budget_covers_both_placements_before_selecting_a_target() {
+    let left = remaining_methods(super::METHODS_MAX, [super::METHODS_MAX - 2].into_iter())
+        .expect("two left");
+    assert_eq!(remaining_methods(left, [1, 1].into_iter()), Some(0));
+    assert_eq!(remaining_methods(left, [1, 2].into_iter()), None);
+    assert_eq!(remaining_methods(left, [0, 0, 0].into_iter()), None);
 }

@@ -363,6 +363,69 @@ impl Kinds {
         node.kind_id() == self.macro_definition
     }
 
+    fn record_lists(
+        &self,
+        syntax_element: Node<'_>,
+        facts: &mut StaticFactsParts,
+    ) -> Result<(), RiftError> {
+        let id = syntax_element.kind_id();
+        if matches!(
+            K::from_id(id),
+            Some(K::Parameters | K::TypeArguments | K::TypeParameters)
+        ) && !syntax_element.has_error()
+        {
+            let parameters = id == self.parameters;
+            let key = if parameters {
+                syntax_element.parent().unwrap_or(syntax_element)
+            } else {
+                syntax_element
+            };
+            let mut cursor = syntax_element.walk();
+            let items = syntax_element
+                .named_children(&mut cursor)
+                .filter(|item| {
+                    !item.is_extra()
+                        && (!parameters
+                            || item.kind_id() == self.parameter
+                            || item.kind_id() == self.self_parameter)
+                })
+                .map(|item| {
+                    let part = if parameters {
+                        item.child_by_field_id(self.value_type)
+                    } else if id == K::TypeParameters.id() {
+                        item.child_by_field_id(self.name)
+                    } else {
+                        None
+                    };
+                    byte_range(part.unwrap_or(item))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut range = byte_range(key)?;
+            if !parameters
+                && let Some(previous) = std::iter::successors(key.prev_named_sibling(), |node| {
+                    node.prev_named_sibling()
+                })
+                .find(|node| !node.is_extra())
+            {
+                range.start = byte_range(previous)?.end;
+            }
+            facts.rust_lists.push((range, items));
+        }
+        if matches!(
+            K::from_id(id),
+            Some(K::BoundedType | K::DynamicType | K::AbstractType)
+        ) {
+            let mut cursor = syntax_element.walk();
+            let parts = syntax_element
+                .named_children(&mut cursor)
+                .filter(|child| !child.is_extra())
+                .map(byte_range)
+                .collect::<Result<Vec<_>, _>>()?;
+            facts.rust_lists.push((byte_range(syntax_element)?, parts));
+        }
+        Ok(())
+    }
+
     pub(super) fn record<'source>(
         &self,
         visited: Visited<'_, '_>,
@@ -378,6 +441,7 @@ impl Kinds {
             self.record_macro_definition(visited, source, macros)?;
             return self.record_textual_macro_definition(visited, facts);
         }
+        self.record_lists(syntax_element, facts)?;
         self.record_reference(visited, facts)?;
         if self.block_type_items.contains(&id) {
             self.record_block_type(visited, facts)?;
@@ -426,7 +490,7 @@ impl Kinds {
         } else if self.assignment.contains(&id) {
             self.record_mutation(syntax_element, facts)?;
             self.record_operation(syntax_element, source, facts)?;
-        } else if self.values.operations[..2].contains(&id) {
+        } else if self.values.operations[..2].contains(&id) || id == K::IndexExpression.id() {
             self.record_operation(syntax_element, source, facts)?;
         } else if id == self.edge_macro {
             facts.unsupported_bindings.push(byte_range(syntax_element)?);
@@ -599,6 +663,10 @@ impl Kinds {
     /// initializer starts in one: the parser read something else there.
     pub(super) fn close_unread(mut unread: Vec<ByteRange>, facts: &mut StaticFactsParts) {
         facts.rust_branch_values.sort_unstable();
+        facts.rust_lists.sort_unstable();
+        facts
+            .rust_operators
+            .sort_by_key(|op| (op.range.start, std::cmp::Reverse(op.range.end)));
         if unread.is_empty() {
             return;
         }
@@ -768,6 +836,11 @@ impl Kinds {
                 .named_children(&mut cursor)
                 .filter(|argument| !argument.is_extra())
                 .collect::<Vec<_>>();
+            let ranges = arguments
+                .iter()
+                .map(|argument| byte_range(*argument))
+                .collect::<Result<Vec<_>, _>>()?;
+            facts.rust_lists.push((byte_range(syntax_element)?, ranges));
             if arguments
                 .iter()
                 .any(|argument| argument.kind_id() == self.functions[2])
@@ -819,6 +892,9 @@ impl Kinds {
             self.field_expression,
             self.call,
             self.struct_expression,
+            K::IndexExpression.id(),
+            self.values.operations[0],
+            self.values.operations[1],
         ];
         let receiver = self.record_read_value(receiver, &read, facts)?;
         Ok(match receiver {
@@ -855,7 +931,10 @@ impl Kinds {
         let value_type = syntax_element
             .child_by_field_id(self.value_type)
             .or_else(|| self.struct_value(syntax_element))
-            .and_then(|value_type| self.named_type(value_type));
+            .and_then(|ty| {
+                self.named_type(ty)
+                    .or_else(|| K::PrimitiveType.matches(ty.kind()).then_some(ty))
+            });
         let value = syntax_element.child_by_field_id(self.value);
         let mut cursor = syntax_element.walk();
         let mutable = syntax_element

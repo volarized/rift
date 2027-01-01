@@ -43,6 +43,8 @@ impl Moved for StaticRustPatternStep {
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
 pub enum StaticRustPatternStep {
+    /// An element yielded by a for loop.
+    Iterate,
     /// One branch of an or-pattern, whose alternatives must bind the same names.
     Alternative {
         /// The entire or-pattern.
@@ -138,6 +140,7 @@ impl Kinds {
             self.parameter,
             self.conditional[0],
             self.conditional[1],
+            self.conditional[2],
         ]
         .contains(&element.kind_id())
             || element.has_error()
@@ -171,7 +174,12 @@ impl Kinds {
                 Some((source.get(start..end)?, binding.name))
             })
             .collect::<BTreeMap<_, _>>();
-        let mut pending = vec![(pattern, Vec::new())];
+        let steps = if element.kind_id() == self.conditional[2] {
+            vec![StaticRustPatternStep::Iterate]
+        } else {
+            Vec::new()
+        };
+        let mut pending = vec![(pattern, steps)];
         let mut rows = Vec::new();
         while let Some((node, steps)) = pending.pop() {
             if node.kind_id() == self.edge_macro {
@@ -183,7 +191,7 @@ impl Kinds {
                     rows.push(StaticRustPatternBinding {
                         name,
                         is_pattern: pattern.kind_id() != self.identifier
-                            || self.conditional[..2].contains(&element.kind_id()),
+                            || self.conditional[..3].contains(&element.kind_id()),
                         source: value,
                         steps,
                     });

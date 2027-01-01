@@ -235,7 +235,15 @@ impl<'source> Namespaces<'source> {
                     .as_ref()
                     .and_then(super::reference_owners::ValueReferences::known)
                     .unwrap_or(&references);
-                return self.pointer_trait_method(file, receiver, member, &behind, forms, work);
+                return self
+                    .written_trait_method(
+                        (file, receiver.start),
+                        behind.written,
+                        member,
+                        forms,
+                        work,
+                    )
+                    .map(|method| (method, ReadCrate::reader(file)));
             }
             let pointer = self.pointer_kind(behind.written, work)?;
             behind.take_first_argument(work)?;
@@ -321,31 +329,6 @@ impl<'source> Namespaces<'source> {
             .then_some(pointer)
     }
 
-    fn pointer_trait_method(
-        &self,
-        file: &File<'source>,
-        receiver: ByteRange,
-        member: &str,
-        behind: &BehindAliases<'_, 'source>,
-        references: &[Reference],
-        work: &mut Work,
-    ) -> Option<(Target<'source>, ReadCrate<'source>)> {
-        if !behind.aliases.is_empty()
-            && super::trait_objects::is_object_type(behind.written.0.text(behind.written.1)?)
-        {
-            // Inherent methods written on object aliases are not indexed.
-            return None;
-        }
-        self.written_trait_method(
-            (file, receiver.start),
-            behind.written,
-            member,
-            references,
-            work,
-        )
-        .map(|method| (method, ReadCrate::reader(file)))
-    }
-
     /// The owner of `tried?`.
     pub(super) fn tried_owner(
         &self,
@@ -353,13 +336,42 @@ impl<'source> Namespaces<'source> {
         tried: ByteRange,
         work: &mut Work,
     ) -> Option<ReceiverOwner<'source>> {
+        let ((owner, ended), _) = self.tried_value(file, tried, work)?;
+        (!structural_owner(owner)).then_some(ReceiverOwner::Target(owner, ended))
+    }
+
+    pub(super) fn tried_value(
+        &self,
+        file: &File<'source>,
+        tried: ByteRange,
+        work: &mut Work,
+    ) -> Option<((Target<'source>, ReadCrate<'source>), Vec<Reference>)> {
         let (written, count) = self.written_type(file, tried, WrittenUse::Try, work)?;
         let mut taken = BehindAliases::new(written);
         for _ in 0..count {
             self.take_tried(&mut taken, work)?;
         }
-        let (owner, ended) = self.through_aliases(&mut taken, work)?.1?;
-        (!structural_owner(owner)).then_some(ReceiverOwner::Target(owner, ended))
+        let (references, named) = self.through_aliases(&mut taken, work)?;
+        Some((named?, references))
+    }
+
+    pub(super) fn element_type_at<'index>(
+        &'index self,
+        written: Written<'index, 'source>,
+        among: &[RustStdName],
+        work: &mut Work,
+    ) -> Option<(Written<'index, 'source>, Vec<Reference>, Named<'source>)> {
+        let mut behind = BehindAliases::new(written);
+        behind.split_references()?;
+        if !behind.enter_elements() {
+            let (_, found) = self.through_aliases(&mut behind, work)?;
+            if !behind.enter_elements() {
+                found.is_none().then_some(())?;
+                self.take_first(&mut behind, among, work)?;
+            }
+        }
+        let (references, named) = self.through_aliases(&mut behind, work)?;
+        Some((behind.written, references, named))
     }
 
     /// The owner of the items of a container whose type is written at `written`: a slice, an
@@ -370,16 +382,7 @@ impl<'source> Namespaces<'source> {
         among: &[RustStdName],
         work: &mut Work,
     ) -> Option<ReceiverOwner<'source>> {
-        let mut behind = BehindAliases::new(written);
-        behind.split_references()?;
-        if !behind.enter_elements() {
-            let (_, found) = self.through_aliases(&mut behind, work)?;
-            if !behind.enter_elements() {
-                found.is_none().then_some(())?;
-                self.take_first(&mut behind, among, work)?;
-            }
-        }
-        let (owner, ended) = self.through_aliases(&mut behind, work)?.1?;
+        let (owner, ended) = self.element_type_at(written, among, work)?.2?;
         (!structural_owner(owner)).then_some(ReceiverOwner::Target(owner, ended))
     }
 

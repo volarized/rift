@@ -1180,6 +1180,11 @@ impl<'source> Namespaces<'source> {
         if !matches!(call, rift_syntax::StaticCallMatch::Missing) {
             return self.call_owner(file, call.unique()?, work);
         }
+        if let Some(operation) = super::operators::operation_at(file, range) {
+            let ((declaring, written), _) = self.operation_result(file, operation, work)?;
+            let (owner, declared) = self.edge_type_target_in_crate(declaring, written, work)?;
+            return Some(ReceiverOwner::Target(owner, declared));
+        }
         if let Some(branches) = file.facts.rust_branch_values(range) {
             return self.branches_owner(file, branches, work);
         }
@@ -1333,7 +1338,15 @@ impl<'source> Namespaces<'source> {
         if let Some((owner, declared)) = self.cloned_owner(file, call, work) {
             return Some(ReceiverOwner::Target(owner, declared));
         }
-        let (callable, declared) = self.call_in_crate(file, call, work).or_else(|| {
+        let resolved = self.call_in_crate(file, call, work);
+        if resolved.is_none()
+            && let StaticCallee::Member { receiver, member } = call.callee
+            && rift_syntax::RustStdName::Unwrap.matches(file.text(member)?)
+            && file.facts.rust_list(call.range)?.is_empty()
+        {
+            return self.tried_owner(file, receiver, work);
+        }
+        let (callable, declared) = resolved.or_else(|| {
             if call.callee != StaticCallee::Unsupported {
                 return None;
             }
@@ -1345,7 +1358,10 @@ impl<'source> Namespaces<'source> {
         }
         // The declared type is read in the crate of the callable; its owner belongs to
         // the crate that type resolves in.
-        let returned = self.returned(declared, callable)?;
+        let Some(returned) = self.returned(declared, callable) else {
+            let written = self.written_return(declared, callable)?;
+            return self.generic_result(file, call, callable, written, work);
+        };
         let found = (returned.owner, returned.owner_crate(declared));
         let written = |_: &mut Work| self.written_return(declared, callable);
         self.behind_alias(found, written, work)
@@ -1574,7 +1590,7 @@ impl<'source> Namespaces<'source> {
         })
     }
 
-    fn trait_member(
+    pub(super) fn trait_member(
         &self,
         file: &File<'source>,
         symbol: &SyntaxSymbol,

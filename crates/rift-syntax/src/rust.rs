@@ -22,7 +22,7 @@ pub(crate) mod local_bindings;
 mod outside_body;
 pub use keywords::{
     RustAttribute, RustIteratorMethod, RustKeyword, RustMacroName, RustOperator, RustPointerMethod,
-    RustStandardDerive, RustStandardMacro, RustStdName, RustToolNamespace,
+    RustPrimitive, RustStandardDerive, RustStandardMacro, RustStdName, RustToolNamespace,
 };
 pub(crate) use outside_body::is_same_outside_body;
 
@@ -494,6 +494,8 @@ grammar_kinds! {
     TupleStructPattern(TUPLE_STRUCT_PATTERN) => "tuple_struct_pattern",
     /// Grammar node `tuple_type`.
     TupleType => "tuple_type",
+    /// Grammar node `primitive_type`.
+    PrimitiveType => "primitive_type",
     /// Grammar node `type_identifier`.
     TypeIdentifier(TYPE_IDENTIFIER) => "type_identifier",
     /// Grammar node `type_parameters`.

@@ -9,6 +9,7 @@ mod extern_crates;
 mod field_sites;
 mod file_headers;
 mod file_steps;
+mod generic_calls;
 mod imports;
 mod iterated;
 mod late;
@@ -33,6 +34,8 @@ mod stated_rows;
 mod test_build;
 mod trait_implementations;
 mod trait_scope;
+
+const METHODS_MAX: usize = 4096;
 mod value_reads;
 mod value_types;
 
@@ -2158,7 +2161,7 @@ impl<'source> Namespaces<'source> {
         }
         let mut path = self.reader_path(file, position, owner)?;
         path.push(member.to_owned());
-        self.visible_method((file, position, site), self.methods_at(&path), work)
+        self.visible_method((file, position, site), self.candidate_methods(&path)?, work)
     }
 
     fn declaration_visible(

@@ -539,6 +539,7 @@ impl<'rows> MemberRows<'rows> {
         let moved = self.moved(path);
         let (before, after) = moved.split_at(moved.partition_point(|from| from < path));
         let mut methods = Vec::<&'rows Contributor>::new();
+        let mut seen = BTreeSet::new();
         for from in before.iter().chain([path]).chain(after) {
             let Some(stated) = self.stated.contributors_at(TableName::Methods, from) else {
                 continue;
@@ -546,9 +547,7 @@ impl<'rows> MemberRows<'rows> {
             for by in stated.as_slice() {
                 let owner = rows.method_owner(by);
                 let is_here = owner.is_some_and(|owner| path.is_member(owner, from.name()));
-                let is_same =
-                    |held: &&Contributor| held.path == by.path && held.ordinal() == by.ordinal();
-                if is_here && !methods.iter().any(is_same) {
+                if is_here && seen.insert((&by.path, by.ordinal())) {
                     methods.push(by);
                 }
             }

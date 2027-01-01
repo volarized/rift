@@ -109,7 +109,7 @@ fn the_types_of_both_operands_choose_the_implementation() {
         ("lent + lent", Some("impl std::ops::Add for &K")),
         ("&k + &k", Some("impl std::ops::Add for &K")),
         ("k + elsewhere::made()", None),
-        ("k + number", None),
+        ("k + number", Some("impl std::ops::Add<f32> for K")),
         ("&mut k + &k", None),
     ] {
         let source = format!(
