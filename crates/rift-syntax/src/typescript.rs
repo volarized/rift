@@ -424,6 +424,8 @@ mod tests {
                     Some("function open(options: { flags: string; mode(): number }): void")
                 ),
                 ("open.options", "value_parameter", None),
+                ("open.$type-literal.flags", "property", None),
+                ("open.$type-literal.mode", "method", Some("mode(): number")),
             ]
         );
         let options = document

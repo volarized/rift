@@ -6,6 +6,7 @@ from typing import Annotated, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 CorpusName = Literal["bun", "nextjs", "fastapi"]
+TestCorpusName = Literal[CorpusName, "index"]
 CorpusCase = Literal["workspace", "stop", "churn"]
 
 
@@ -50,13 +51,18 @@ class CorpusOptions(BaseModel):
 Nonnegative = Annotated[int, Field(strict=True, ge=0)]
 
 
-class CorpusPin(BaseModel):
-    """The recorded bounds and measurements of one immutable Git tree."""
+class CheckoutPin(BaseModel):
+    """One released Git tree."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
     repository: Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")]
     tag: str
     commit: Annotated[str, Field(pattern=r"^[0-9a-f]{40}$")]
+
+
+class CorpusPin(CheckoutPin):
+    """The recorded bounds and measurements of one immutable Git tree."""
+
     files: Nonnegative
     bytes: Nonnegative
     symlinks: Nonnegative
@@ -72,9 +78,13 @@ class CorpusPin(BaseModel):
 
 
 class CorpusPins(BaseModel):
-    """The three repositories required by the integration suite."""
+    """The pinned repositories required by the integration and index suites."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     bun: CorpusPin
     nextjs: CorpusPin
     fastapi: CorpusPin
+    index: Annotated[
+        dict[Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]*$")], CheckoutPin],
+        Field(min_length=1),
+    ]

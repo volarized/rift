@@ -32,7 +32,13 @@ from rift_dev import (
     worktrees,
 )
 from rift_dev.commands import CargoCommand, CommandFailed
-from rift_dev.config import BinaryOptions, CorpusCase, CorpusName, CorpusOptions
+from rift_dev.config import (
+    BinaryOptions,
+    CorpusCase,
+    CorpusName,
+    CorpusOptions,
+    TestCorpusName,
+)
 from rift_dev.corpus_cache import git, measure, pins
 from rift_dev.progress import finish, start
 from rift_dev.report_paths import output_directory
@@ -492,11 +498,11 @@ def nextest_tests(
 
 @test_app.command("corpus")
 def corpus_tests(
-    name: Annotated[CorpusName, typer.Argument()],
+    name: Annotated[TestCorpusName, typer.Argument()],
     test_name: Annotated[str, typer.Argument()] = "",
     archive: ArchiveArgument = None,
 ) -> None:
-    """Run one pinned repository's corpus suite, or TEST_NAME alone."""
+    """Run a pinned repository or the index floors, optionally one test."""
     suites.corpus(name, test_name or None, archive)
 
 

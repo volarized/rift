@@ -4568,9 +4568,28 @@ fn typescript_typed_patterns_keep_bindings_apart_from_the_written_type() {
     found
         .validate_facts()
         .expect("physical typed binding facts");
-    assert!(found.declarations.iter().all(|row| {
-        !declaration_ends_with(row.symbol.as_str(), "pick/key") && row.source != "key: string"
-    }));
+    // The written key describes the argument type and introduces no local binding.
+    let keys = found
+        .declarations
+        .iter()
+        .filter(|row| {
+            declaration_ends_with(row.symbol.as_str(), "pick/key") || row.source == "key: string"
+        })
+        .collect::<Vec<_>>();
+    let [key] = keys.as_slice() else {
+        panic!("one type member")
+    };
+    assert!(declaration_ends_with(
+        key.symbol.as_str(),
+        "pick/$type-literal/key"
+    ));
+    assert_eq!(
+        key.range,
+        module_runtime_range(
+            SOURCE.find("key: string").expect("annotation"),
+            "key: string"
+        )
+    );
     for name in ["label", "item"] {
         let start = SOURCE.find(name).expect("written pattern token");
         let suffix = format!("pick/{name}");

@@ -12,7 +12,8 @@ use rift_protocol::read::EdgeKind;
 #[test]
 #[ignore = "requires url 2.5.8 in RIFT_CORPUS_URL"]
 fn test_url_static_collection_floors() -> Result<(), Box<dyn std::error::Error>> {
-    let root = PathBuf::from(std::env::var_os("RIFT_CORPUS_URL").ok_or("missing corpus")?);
+    let root =
+        PathBuf::from(std::env::var_os("RIFT_CORPUS_URL").ok_or("missing corpus")?).join("url");
     let manifest = std::fs::read_to_string(root.join("Cargo.toml"))?;
     assert!(manifest.lines().any(|line| line == "version = \"2.5.8\""));
     let index = WorkspaceIndex::build(

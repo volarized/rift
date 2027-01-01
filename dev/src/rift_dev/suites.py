@@ -16,7 +16,8 @@ from pathlib import Path
 from rift_dev import doctest_run, nextest_run
 from rift_dev.build_run import run as run_cargo_build
 from rift_dev.commands import REPOSITORY, CargoCommand
-from rift_dev.config import CorpusName
+from rift_dev.config import TestCorpusName
+from rift_dev.corpus_cache import index_pins
 from rift_dev.report_paths import output_directory
 
 # `generate-check` validates the generated client's bytes, so coverage measures
@@ -568,8 +569,11 @@ def live() -> None:
     )
 
 
-def corpus(name: CorpusName, test_name: str | None, archive: Path | None) -> None:
-    """Runs one repository's corpus suite, or one test of it, collecting coverage."""
+def corpus(name: TestCorpusName, test_name: str | None, archive: Path | None) -> None:
+    """Run a repository's corpus suite or the index floor tests."""
+    if name == "index":
+        index_corpus(test_name, archive)
+        return
     coverage_target()
     binary = f"corpus_{name}"
     if archive is None:
@@ -598,6 +602,39 @@ def corpus(name: CorpusName, test_name: str | None, archive: Path | None) -> Non
         "--run-ignored",
         "all",
         *selection,
+    )
+    if test_name:
+        command.with_args("--", "--exact", test_name)
+    nextest_run.run(command)
+
+
+def index_corpus(test_name: str | None, archive: Path | None) -> None:
+    """Run the rift-index floor tests on their pinned source trees."""
+    if archive is not None:
+        raise ValueError("the index corpus requires a local rift-index test build")
+    command = CargoCommand(
+        "nextest",
+        "run",
+        "--profile",
+        "corpus",
+        "--no-tests",
+        "fail",
+        "--run-ignored",
+        "all",
+        "--locked",
+        "-p",
+        "rift-index",
+        "--test",
+        "it",
+        "--cargo-profile",
+        "corpus",
+        "-E",
+        "package(=rift-index) & binary(=it) & test(/^corpus_/)",
+    ).with_env(
+        **{
+            f"RIFT_CORPUS_{name.upper()}": str(pin.sync())
+            for name, pin in index_pins().items()
+        }
     )
     if test_name:
         command.with_args("--", "--exact", test_name)
