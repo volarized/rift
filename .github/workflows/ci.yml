@@ -854,8 +854,6 @@ jobs:
   # `success`. A job `changes` turned off for a
   # documentation-only pull request may be skipped.
   gate:
-    permissions:
-      actions: read
     needs:
       - changes
       - docs
@@ -863,7 +861,6 @@ jobs:
       - lint
       - trivy
       - test-linux
-      # - test-macos
       - test-windows
       - coverage
       - artifact
@@ -875,31 +872,12 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           RUST: ${{ needs.changes.outputs.rust }}
-          # `test-macos` is off; with it, this is `needs.changes.outputs.macos`.
-          MACOS: "false"
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          RUN: ${{ github.run_id }}
-          ATTEMPT: ${{ github.run_attempt }}
         run: |
-          if [ "$MACOS" = "true" ] && [ "$(jq -r '."test-macos".result' <<< "$NEEDS")" != "success" ]; then
-            jobs=$(gh api --paginate --slurp \
-              "repos/$REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100") || {
-              echo "::warning::could not read the job list of this attempt"
-              jobs='[]'
-            }
-            jq -r '
-              .[].jobs[]
-              | select(.name | startswith("test (macos, "))
-              | select(.conclusion == "cancelled" and (.runner_name // "") == "" and (.steps | length) == 0)
-              | "::error::native macOS job did not run: \(.name)"' <<< "$jobs"
-          fi
-          filtered='["lint","test-linux","test-macos","test-windows","coverage","artifact"]'
-          failed=$(jq -r --arg rust "$RUST" --arg macos "$MACOS" --argjson filtered "$filtered" '
+          filtered='["lint","test-linux","test-windows","coverage","artifact"]'
+          failed=$(jq -r --arg rust "$RUST" --argjson filtered "$filtered" '
             to_entries[]
             | select(.value.result != "success")
             | select(($rust == "false" and .value.result == "skipped" and (.key | IN($filtered[]))) | not)
-            | select(($macos == "false" and .value.result == "skipped" and .key == "test-macos") | not)
             | "\(.key): \(.value.result)"' <<< "$NEEDS")
           if [ -n "$failed" ]; then
             echo "$failed"

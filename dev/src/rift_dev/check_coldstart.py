@@ -323,7 +323,9 @@ def container_evidence(name: str, proxy_log: Path, started: str) -> list[str]:
     return notes
 
 
-async def check_coldstart(binary: Path, image: str, version: str | None = None) -> None:
+async def check_coldstart(
+    binary: Path, directory: Path, image: str, version: str | None = None
+) -> None:
     """Run supplied bytes under Docker and remove the container on every outcome."""
     async with gate_deadline("coldstart", COLDSTART_SECONDS):
         require(binary.is_file(), f"Linux binary does not exist: {binary}")
@@ -362,7 +364,7 @@ async def check_coldstart(binary: Path, image: str, version: str | None = None) 
             START,
         )
         failure: BaseException | None = None
-        proxy_log = retained_directory("coldstart") / "proxy.log"
+        proxy_log = retained_directory(directory) / "proxy.log"
         started = utc_now()
         try:
             command.with_timeout(START_SECONDS).with_deadline(

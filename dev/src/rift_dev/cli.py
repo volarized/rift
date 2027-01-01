@@ -35,6 +35,7 @@ from rift_dev.commands import CargoCommand, CommandFailed
 from rift_dev.config import BinaryOptions, CorpusCase, CorpusName, CorpusOptions
 from rift_dev.corpus_cache import git, measure, pins
 from rift_dev.progress import finish, start
+from rift_dev.report_paths import output_directory
 from rift_dev.rift_test_client import candidate_binary, run_gate, workspace_version
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False)
@@ -77,10 +78,14 @@ def artifact(
     """Check reads and shutdown using a supplied or compiled binary."""
     options = BinaryOptions(binary=binary, target=target, version=version, junit=junit)
     executable = candidate_binary(options.binary, options.target)
+    directory = (
+        output_directory(allow_missing_cargo=options.binary is not None)
+        / "integration/artifact"
+    )
     run_gate(
         "artifact",
         check_artifact.check_artifact(
-            executable, options.version or workspace_version()
+            executable, directory, options.version or workspace_version()
         ),
         options.junit,
     )
@@ -96,9 +101,15 @@ def agent(
     """Exercise read tools and resources through the MCP SDK."""
     options = BinaryOptions(binary=binary, target=target, version=version, junit=junit)
     executable = candidate_binary(options.binary, options.target)
+    directory = (
+        output_directory(allow_missing_cargo=options.binary is not None)
+        / "integration/agent"
+    )
     run_gate(
         "agent",
-        check_agent.check_agent(executable, options.version or workspace_version()),
+        check_agent.check_agent(
+            executable, directory, options.version or workspace_version()
+        ),
         options.junit,
     )
 
@@ -116,10 +127,14 @@ def coldstart(
     if options.binary is None and options.target is None and sys.platform != "linux":
         raise ValueError("cold start requires --binary or --target for Linux")
     executable = candidate_binary(options.binary, options.target)
+    directory = (
+        output_directory(allow_missing_cargo=options.binary is not None)
+        / "integration/coldstart"
+    )
     run_gate(
         "coldstart",
         check_coldstart.check_coldstart(
-            executable, image, options.version or workspace_version()
+            executable, directory, image, options.version or workspace_version()
         ),
         options.junit,
     )
@@ -163,8 +178,10 @@ def corpus(
             )
         else:
             assert options.binary is not None
-            destination = options.report or Path(
-                f"target/test-results/corpus/{pin.name}/{options.case}/report.json"
+            destination = (
+                options.report
+                or output_directory()
+                / f"test-results/corpus/{pin.name}/{options.case}/report.json"
             )
             asyncio.run(
                 check_corpus.Corpus(
@@ -378,7 +395,7 @@ def group_tests(
     ] = None,
 ) -> None:
     """Run one test group's unit tests."""
-    suites.groups_unit([group], lcov)
+    suites.groups_unit(((group,),), lcov)
 
 
 @test_app.command("job")
