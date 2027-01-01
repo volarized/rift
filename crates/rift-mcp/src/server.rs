@@ -824,13 +824,20 @@ impl RiftMcp {
 
     /// Waits for the current lexical commit and its trigram batches before a fixture reads.
     async fn search_index_ready(&self) -> Result<(), RiftError> {
+        const TRIGRAM_WAIT_MAX: Duration = Duration::from_secs(120);
         self.lexical_committed().await?;
+        let end = tokio::time::Instant::now() + TRIGRAM_WAIT_MAX;
         loop {
             let landed = self.lexical.landed();
             if self.lexical.trigrams_ready() {
                 return Ok(());
             }
-            landed.await;
+            tokio::time::timeout_at(end, landed).await.map_err(|_| {
+                crate::index_management::unavailable(
+                    "search index",
+                    "the trigram index is not ready",
+                )
+            })?;
         }
     }
 
@@ -16185,6 +16192,22 @@ done
             return Err("a missed commit returns a registered failure".into());
         };
         assert_eq!(failure.slug(), errors::server::read_unavailable::SLUG);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn search_index_ready_reports_a_refused_trigram_batch() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (server, double) = server_over_gated_store(directory.path(), "").await?;
+        double.refuse_trigrams();
+        double.release_one();
+        server.lexical_committed().await?;
+        tokio::time::pause();
+        let failure = tokio::time::timeout(Duration::from_secs(121), server.search_index_ready())
+            .await?
+            .expect_err("the refused batch needs another write");
+        assert_eq!(failure.slug(), errors::server::read_unavailable::SLUG);
+        assert!(failure.detail().contains("trigram"), "{failure}");
         Ok(())
     }
 

@@ -24,6 +24,9 @@ use crate::database::{DatabaseName, WalCheckpoint};
 pub(crate) const SCOPE: rift_tracing::InstrumentScope =
     rift_tracing::InstrumentScope::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
 
+/// Time for the worker thread to start and build its runtime.
+const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+
 const CONNECTION_REAP_SPAN: Duration = Duration::from_millis(100);
 
 /// `db.client.operation.duration`: one driver operation's execution on the worker, its
@@ -252,7 +255,7 @@ impl DatabaseThread {
         let capacity = connections_max.max(1);
         let (sender, receiver) = mpsc::channel(capacity);
         let (ready_tx, ready_rx) = oneshot::channel();
-        let startup_deadline = Instant::now() + queue_timeout;
+        let startup_deadline = Instant::now() + WORKER_STARTUP_TIMEOUT;
         let left_log = LeftLog::default();
         let worker = DatabaseWorker::new(name, driver, capacity, Arc::clone(&left_log));
         let join = thread::Builder::new()
@@ -280,9 +283,7 @@ impl DatabaseThread {
             Ok(Err(error)) => Some(std::io::Error::other(format!(
                 "SQLite worker startup failed: {error}"
             ))),
-            Err(_) => Some(std::io::Error::other(
-                "SQLite worker startup exceeded configured busy timeout",
-            )),
+            Err(_) => Some(std::io::Error::other("SQLite worker startup timed out")),
         };
         if let Some(error) = startup_error {
             drop(sender);
@@ -2042,6 +2043,18 @@ mod tests {
             .shutdown(Instant::now() + Duration::from_secs(1))
             .await
             .expect("cancelled shutdown must leave accepted join awaitable");
+    }
+
+    /// The queue timeout of the configuration limits a wait for the running worker, not the
+    /// time a busy machine takes to start its thread.
+    #[tokio::test]
+    async fn a_worker_starts_with_the_shortest_queue_timeout() {
+        let directory = tempfile::tempdir().expect("fixture directory must open");
+        let (actor, _driver) = driver(&directory.path().join("db"), Duration::ZERO).await;
+        actor
+            .shutdown(Instant::now() + Duration::from_secs(1))
+            .await
+            .expect("worker must stop");
     }
 
     /// Each database's worker thread carries the database's own name, short enough that
