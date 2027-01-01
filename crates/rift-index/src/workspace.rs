@@ -10904,6 +10904,20 @@ impl LastCapture {
     }
 }
 
+/// A read already on a worker can split its metadata checks across the
+/// server pool. A serial background walk stays on its blocking thread and
+/// does not start work on the global Rayon pool.
+fn capture_batch<Input: Sync, Output: Send>(
+    paths: &[Input],
+    read: impl Fn(&Input) -> Output + Send + Sync,
+) -> Vec<Output> {
+    if rayon::current_thread_index().is_some() {
+        paths.par_iter().map(read).collect()
+    } else {
+        paths.iter().map(read).collect()
+    }
+}
+
 fn recorded_capture_visible_attempt(
     root: &Path,
     limits: WorkspaceIndexLimits,
@@ -10944,9 +10958,8 @@ fn recorded_capture_visible_attempt(
             {
                 for batch in paths.chunks(published.content_cache.batch_size(SOURCE_BATCH_FILES)) {
                     check_cancelled(cancelled)?;
-                    let keyed: Vec<Result<Option<FileState>, RiftError>> = batch
-                        .par_iter()
-                        .map(|path| {
+                    let keyed: Vec<Result<Option<FileState>, RiftError>> =
+                        capture_batch(batch, |path| {
                             check_cancelled(cancelled)?;
                             if published.held_record(path).is_some()
                                 || indexed.get(path) == Some(PathChange::Rewritten)
@@ -10975,8 +10988,7 @@ fn recorded_capture_visible_attempt(
                                 }
                                 Err(error) => Err(error),
                             }
-                        })
-                        .collect();
+                        });
                     for (path, key) in batch.iter().zip(keyed) {
                         if let Some(key) = key? {
                             visible.push((path.clone(), key));
@@ -11115,18 +11127,21 @@ impl SelectionRules {
         })
     }
 
-    /// Reclassify new files with the same rules as discovery. A missing
-    /// entry, new directory or changed policy still needs the full walk.
-    fn additions(
+    /// Classify new files as discovery does. Leave only missing files in
+    /// `selected`. A changed directory or policy still needs the full walk.
+    fn relist(
         &self,
-        (root, folder): (&Path, &Path),
+        (root, entries): (&Path, impl Iterator<Item = std::io::Result<fs::DirEntry>>),
         inputs: &SelectionInputs,
-        (selected, known): (&HashSet<&Path>, usize),
+        (selected, known): (&mut HashSet<&Path>, usize),
         added: &mut DiscoveredPaths,
-        remaining: usize,
+        files_max: usize,
     ) -> Option<()> {
         let mut met = 0;
-        for entry in fs::read_dir(folder).ok()? {
+        // Two hard links can have spellings that serve the same project
+        // path. Remember only selected files, bounded by the file limit.
+        let mut seen = HashSet::new();
+        for entry in entries {
             let entry = entry.ok()?;
             let kind = entry.file_type().ok()?;
             let (name, listed) = (entry.file_name(), entry.path());
@@ -11136,10 +11151,19 @@ impl SelectionRules {
             if policy && self.ignore_chain.is_some() && !inputs.observes(path) {
                 return None;
             }
-            if (kind.is_dir() && inputs.walked(path)) || (kind.is_file() && selected.contains(path))
-            {
+            if kind.is_dir() && inputs.walked(path) {
                 met += 1;
                 continue;
+            }
+            if kind.is_file() {
+                let served = path.file_name()?;
+                if seen.contains(served) {
+                    continue;
+                }
+                if selected.remove(path) {
+                    seen.insert(served.to_owned());
+                    continue;
+                }
             }
             match EntryReach::of(path, &name, Some(kind), Some(&self.matcher)) {
                 EntryReach::LeftOut => {}
@@ -11152,8 +11176,9 @@ impl SelectionRules {
                         && let Some(class) = served_class(root, path, &self.language).ok()?
                     {
                         added
-                            .admit_classified(remaining, path, class, &self.language)
+                            .admit_classified(files_max, path, class, &self.language)
                             .ok()?;
+                        seen.insert(path.file_name()?.to_owned());
                     }
                 }
             }
@@ -11195,9 +11220,8 @@ fn relisted_selection(
     let mut selected = HashSet::new();
     for path in selection.source.iter().chain(&selection.other) {
         if let Some(folder) = path.parent()
-            && let Some(entries) = known.get_mut(folder)
+            && known.contains_key(folder)
         {
-            *entries += 1;
             selected.insert(path.as_path());
         }
     }
@@ -11209,6 +11233,8 @@ fn relisted_selection(
         }
     }
     let mut added = DiscoveredPaths::default();
+    // A rename can replace a file even at the limit. Bound additions
+    // while listing, then check the combined count after removals.
     let remaining = files_max.checked_sub(selection.source.len() + selection.other.len())?;
     for (folder, entries) in known {
         if cancelled()
@@ -11216,15 +11242,30 @@ fn relisted_selection(
         {
             return None;
         }
-        rules.additions(
-            (&selection.root, folder),
+        rules.relist(
+            (&selection.root, fs::read_dir(folder).ok()?),
             inputs,
-            (&selected, entries),
+            (&mut selected, entries),
             &mut added,
-            remaining,
+            files_max,
         )?;
     }
+    // A symlink, another entry kind or a racing replacement is not a deletion.
+    if added.source.len() + added.text.len() + added.lockfiles.len() > remaining + selected.len()
+        || selected.iter().any(|path| {
+            cancelled()
+                || !fs::symlink_metadata(path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+    {
+        return None;
+    }
     let mut next = selection.clone();
+    if !selected.is_empty() {
+        next.source
+            .retain(|path| !selected.contains(path.as_path()));
+        next.other.retain(|path| !selected.contains(path.as_path()));
+    }
     if !added.source.is_empty() {
         next.source
             .extend(added.source.into_iter().map(|(path, _)| path));
@@ -11250,12 +11291,12 @@ impl LastCapture {
     /// Rechecks selected file metadata without walking while the caller retains its visibility policy.
     ///
     /// The caller must retain a healthy watch and the accepted source policy. Events for
-    /// policy files, directories, or rescans invalidate this selection, and so do events for
+    /// policy files or directories invalidate this selection, and so do events for
     /// files in folders the discovery did not enter. Directory and ignore-file metadata show
     /// every other path that appeared or left, before and without its event: a folder whose
     /// metadata moved is listed again. New files there are classified with the retained
-    /// policy. Changed ignore files, new folders, missing paths and changed entry kinds
-    /// ask for discovery via `None`.
+    /// policy and files confirmed absent are removed. Changed ignore files, new or
+    /// missing folders and changed entry kinds ask for discovery via `None`.
     /// Work is linear in selected files and bounded discovery inputs, with metadata calls
     /// across the worker pool; unchanged inputs require neither a walk nor content reads.
     ///
@@ -11495,19 +11536,16 @@ impl PathCapture<'_> {
             trusts_records: self.proof.2,
         };
         let root = self.root;
-        let read: Vec<_> = paths
-            .par_iter()
-            .map(|path| {
-                check_cancelled(cancelled)?;
-                let project = match last.project_path(root, path) {
-                    Some(project) => Arc::clone(project),
-                    None => Arc::new(project_path_below(root, path)?),
-                };
-                let held = published.held_record(&project);
-                let (capture, was_read) = capture_path(path, limits, held, last, proof)?;
-                Ok::<_, RiftError>((capture, was_read, project))
-            })
-            .collect();
+        let read = capture_batch(paths, |path| {
+            check_cancelled(cancelled)?;
+            let project = match last.project_path(root, path) {
+                Some(project) => Arc::clone(project),
+                None => Arc::new(project_path_below(root, path)?),
+            };
+            let held = published.held_record(&project);
+            let (capture, was_read) = capture_path(path, limits, held, last, proof)?;
+            Ok::<_, RiftError>((capture, was_read, project))
+        });
         let mut captured = Vec::with_capacity(paths.len());
         for (path, capture) in paths.iter().zip(&read) {
             if let Ok((capture, was_read, project)) = capture {
@@ -21997,22 +22035,62 @@ mod tests {
         assert_eq!(edited, cold);
 
         fs::remove_file(&source).expect("remove selected source");
-        assert!(
-            next.recapture_selected_cancellable(
+        let (removed, _) = next
+            .recapture_selected_cancellable(
                 &root,
                 WorkspaceIndexLimits::default(),
                 empty_publication(),
-                &|| false
+                &|| false,
             )
-            .expect("removed path requests discovery")
-            .is_none()
-        );
+            .expect("removed source")
+            .expect("a deleted file needs only its folder");
+        assert_eq!(removed, captured_after(&root, &LastCapture::default()).0);
         let smaller = WorkspaceIndexLimits::new(1, 1024, 4096, 4).expect("smaller bounds");
         assert!(
             next.recapture_selected_cancellable(&root, smaller, empty_publication(), &|| false)
                 .expect("new limits request discovery")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn relisting_counts_each_served_path_once_beside_a_removal() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path().canonicalize().expect("workspace root");
+        let kept = root.join("caf\u{e9}.rs");
+        let gone = root.join("gone.rs");
+        fs::write(&kept, "pub fn kept() {}\n").expect("kept source");
+        fs::write(&gone, "pub fn gone() {}\n").expect("removed source");
+        #[cfg(unix)]
+        {
+            let other = root.join("cafe\u{301}.rs");
+            if !other.exists() {
+                fs::hard_link(&kept, other).expect("two spellings for one file");
+            }
+        }
+        let (_, last) = captured_after(&root, &LastCapture::default());
+        let limits = WorkspaceIndexLimits::default();
+        let selection = last.selection_for(limits).expect("captured selection");
+        let rules = selection.rules.as_ref().expect("rules");
+        let inputs = selection.inputs.as_ref().expect("inputs");
+        fs::remove_file(&gone).expect("remove source");
+        fs::write(root.join("new.rs"), "pub fn added() {}\n").expect("new source");
+        // Repeat the listing even on volumes that store only one spelling.
+        let entries = || fs::read_dir(&root).expect("directory entries");
+        let mut selected = HashSet::from([kept.as_path(), gone.as_path()]);
+        let mut added = DiscoveredPaths::default();
+        rules
+            .relist(
+                (&root, entries().chain(entries())),
+                inputs,
+                (&mut selected, 0),
+                &mut added,
+                limits.files_max(),
+            )
+            .expect("relisted");
+        assert_eq!(selected, HashSet::from([gone.as_path()]));
+        assert_eq!(added.source.len(), 1);
+        assert_eq!(added.source[0].0, root.join("new.rs"));
     }
 
     #[test]
@@ -22057,9 +22135,12 @@ mod tests {
         assert_eq!(extended, cold());
         assert_eq!(selection.read_paths(), 1);
         fs::remove_file(&added).expect("remove the new file");
+        let (removed, _) = recaptured(&selection).expect("a deletion");
+        assert_eq!(removed, cold());
         assert!(recaptured(&next).is_some(), "the same files again");
         fs::rename(&source, &added).expect("another name");
-        assert!(recaptured(&next).is_none(), "another name");
+        let (renamed, _) = recaptured(&next).expect("a rename");
+        assert_eq!(renamed, cold());
         fs::rename(&added, &source).expect("the old name");
         fs::create_dir(root.join("src/new")).expect("new folder");
         assert!(recaptured(&next).is_none(), "a new folder");
@@ -22180,6 +22261,7 @@ mod tests {
         let (index, seeded) = completed_capture_seed(&root);
         let limits = WorkspaceIndexLimits::default();
         let cancelled = || false;
+        let cold = || captured_against(&root, &index, &LastCapture::default()).0;
         if selection_needs_discovery(&root, &seeded) {
             return;
         }
@@ -22197,12 +22279,7 @@ mod tests {
             .expect("file edit keeps selection");
         assert_eq!(changed_capture.read_paths(), 1);
         assert_eq!(changed.get(&source_path), Some(PathChange::Modified));
-        assert_eq!(
-            changed.changes(),
-            captured_against(&root, &index, &LastCapture::default())
-                .0
-                .changes()
-        );
+        assert_eq!(changed.changes(), cold().changes());
         fs::write(&source, original).expect("restore source bytes");
         let (restored, _) = seeded
             .recapture_selected_cancellable(&root, limits, &index, &cancelled)
@@ -22228,13 +22305,16 @@ mod tests {
             added.changes(),
             captured_against(&root, &index, &seeded).0.changes()
         );
-        assert_eq!(
-            added.changes(),
-            captured_against(&root, &index, &LastCapture::default())
-                .0
-                .changes()
-        );
+        assert_eq!(added.changes(), cold().changes());
         assert_eq!(added.get(&delayed_path), Some(PathChange::Added));
+        fs::remove_file(&source).expect("remove the published source");
+        let (removed, _) = rediscovered
+            .recapture_selected_cancellable(&root, limits, &index, &cancelled)
+            .expect("recheck the folder")
+            .expect("a file left the folder");
+        assert_eq!(removed.get(&source_path), Some(PathChange::Removed));
+        assert_eq!(removed.changes(), cold().changes());
+        fs::write(&source, original).expect("restore the published source");
         fs::write(&ignore, "candidate.ts\n").expect("silent policy edit");
         assert!(
             rediscovered
@@ -22244,13 +22324,11 @@ mod tests {
         );
         assert_eq!(
             captured_against(&root, &index, &rediscovered).0.changes(),
-            captured_against(&root, &index, &LastCapture::default())
-                .0
-                .changes()
+            cold().changes()
         );
         fs::remove_file(&delayed).expect("remove late candidate");
         fs::write(&ignore, "").expect("restore ignore input");
-        let (restored, _) = captured_against(&root, &index, &LastCapture::default());
+        let restored = cold();
         assert_eq!(restored.get(&source_path), Some(PathChange::Modified));
         let next = index
             .rebuilt(restored.changes())

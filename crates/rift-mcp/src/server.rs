@@ -12686,6 +12686,61 @@ done
     }
 
     #[tokio::test]
+    async fn a_late_creation_keeps_the_supervisor_check_beside_reads() -> TestResult {
+        use notify::{Event, EventKind, event::CreateKind};
+
+        let (recorder, _drain) = rift_tracing::ScopedRecorder::builder().install()?;
+        let (directory, assembled) = Box::pin(shallow_unsupervised_fixture()).await?;
+        let root = directory.path().canonicalize()?;
+        let server = &assembled.server;
+        let current = Arc::clone(&server.published.read().await.current);
+        assert!(server.capture_tree(&current).await?.0.is_current());
+        let walks = || {
+            recorder
+                .metrics()
+                .find("index.directory_walks", &[])
+                .map(|series| series.value().clone())
+        };
+        let before = walks();
+        let roots = crate::validation::WatchRoots::resolve(&root)?;
+        let report = || {
+            let event =
+                Event::new(EventKind::Create(CreateKind::Folder)).add_path(root.join("reported"));
+            crate::validation::report_watch_outcome(&roots, &server.validation, Ok(event));
+        };
+        // A report for a folder already gone cannot prove a change. The
+        // supervisor has not yet taken the event when these reads run.
+        report();
+        assert_eq!(server.validation.observed_epoch(), 1);
+        assert!(server.capture_tree(&current).await?.0.is_current());
+        fs::write(root.join("lib.rs"), "pub fn edited() {}\n")?;
+        report();
+        let (edited, _) = server.capture_tree(&current).await?;
+        assert!(edited.get(&CoreProjectPath::new("lib.rs")?).is_some());
+        if reuses_unchanged_paths(server) {
+            assert_eq!(walks(), before, "a late creation repeated discovery");
+        }
+        assert!(
+            server
+                .validation
+                .take_pending()
+                .work
+                .covers_whole_workspace()
+        );
+
+        fs::create_dir(root.join("reported"))?;
+        fs::write(root.join("reported/new.rs"), "pub fn added() {}\n")?;
+        report();
+        let (added, _) = server.capture_tree(&current).await?;
+        assert!(
+            added
+                .get(&CoreProjectPath::new("reported/new.rs")?)
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn known_edits_reuse_selection_and_new_paths_or_watch_failure_walk() -> TestResult {
         let (recorder, _drain) = rift_tracing::ScopedRecorder::builder().install()?;
         let (directory, assembled) = Box::pin(shallow_unsupervised_fixture()).await?;
