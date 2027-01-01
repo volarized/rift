@@ -23,7 +23,7 @@ use super::javascript_exports::{self, is_declaration_file, matches_export_form};
 use super::javascript_parameters::ParameterReads;
 use super::replay::module_name;
 use super::{Binding, File, Index, StaticOccurrence, StaticResolution, Target, Work, each_site};
-use crate::analyzer::module::typescript::Loader;
+use crate::analyzer::module::typescript::{self, Loader};
 
 /// What one use of a name leads to, before the result of its file takes it over.
 struct ReferenceSite {
@@ -502,6 +502,7 @@ impl<'source> Index<'source> {
             let imported = self.javascript_namespace_import(file, literal, module, work);
             self.record_module_import(file, (literal, module), imported, work, result);
         }
+        let mut ambient = None;
         for export in file.document.facts.export_bindings().unwrap_or_default() {
             work.charge();
             if let Some(module) = export.source {
@@ -513,7 +514,8 @@ impl<'source> Index<'source> {
                     start: module.start + 1,
                     end: module.end - 1,
                 };
-                let imported = self.javascript_reexport_module(file, export, module, work);
+                let imported =
+                    self.javascript_reexport_module(file, export, module, &mut ambient, work);
                 self.record_reexport(file, (export, module), imported, work, result);
             }
         }
@@ -1250,8 +1252,44 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         export: &SyntaxExportBinding,
         module: ByteRange,
+        ambient: &mut Option<BTreeMap<String, Option<&'source SyntaxSymbol>>>,
         work: &mut Work,
     ) -> Option<StaticOccurrence> {
+        // A declaration file can declare both ends of a star export. The
+        // exporting module owns the import, even when both share one file.
+        if export.kind == SyntaxExportKind::All
+            && let Some(container) = export.container.as_deref()
+            && file.language.is_some_and(ShippedLanguage::is_typescript)
+            && !typescript::relative_specifier(file.text(module)?)
+        {
+            let from = file.qualified_target(container)?;
+            typescript::declared_module_name(from.symbol, file.document.source)?;
+            let modules = ambient.get_or_insert_with(|| {
+                let mut modules = BTreeMap::new();
+                for symbol in file.document.facts.symbols() {
+                    work.charge();
+                    if let Some(name) =
+                        typescript::declared_module_name(symbol, file.document.source)
+                    {
+                        modules
+                            .entry(name)
+                            .and_modify(|held| *held = None)
+                            .or_insert(Some(symbol));
+                    }
+                }
+                modules
+            });
+            let name = typescript::binding_name_from_token(file.text(export.source?)?)?;
+            let symbol = modules.get(&name).copied().flatten()?;
+            let target = Target {
+                file: file.document,
+                symbol,
+            };
+            let mut occurrence =
+                self.occurrence(file, module, module, ReferenceRole::Import, target)?;
+            occurrence.edge_from = Some(self.javascript_identity(from)?);
+            return Some(occurrence);
+        }
         if export.kind != SyntaxExportKind::All
             || !export.type_only
             || export.container.is_some()

@@ -1176,8 +1176,8 @@ fn place_implementations(
 /// Answers the files a library walk leaves out as circular modules, and `None` when the
 /// module tree of a target is refused.
 ///
-/// A library walk that reaches a file at a second module path projects it there too, unless
-/// the condition of that path is not established: the file then keeps the first one alone.
+/// A library walk projects a file at a second module path too. Within one crate an
+/// uncertain second path leaves the first one alone.
 ///
 /// A target walk queues a contested file at every module path without assigning it, and
 /// leaves a file another walk assigned to its first namespace. A file another walk placed
@@ -1238,8 +1238,9 @@ fn queue_module_children(
         }
         let assigned_apart = assigned
             .get(&child)
-            .is_some_and(|previous| *previous != child_namespace);
-        if assigned_apart && !certain {
+            .filter(|previous| previous.as_slice() != child_namespace);
+        // An uncertain route competes with an earlier one only within its crate.
+        if !certain && assigned_apart.is_some_and(|previous| routes.holds(walk, &child, previous)) {
             continue;
         }
         match reach_child(routes, (walk, in_targets, spent), &child, &child_namespace) {
@@ -1275,8 +1276,8 @@ fn queue_module_children(
             ));
             continue;
         }
-        if assigned_apart {
-            if !in_targets && doubts.assigned.contains(&child) {
+        if assigned_apart.is_some() {
+            if !in_targets && certain && doubts.assigned.contains(&child) {
                 doubts.mixed.insert(child.clone());
             }
             // The walk projects the file at this module path too, and its children below.

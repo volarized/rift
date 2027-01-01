@@ -3067,7 +3067,7 @@ fn defining_name(symbol: &SyntaxSymbol) -> String {
 /// The name of a top-level ambient module, `declare module "m"`, read from the string
 /// literal its declaration names. As TypeScript's `isAmbientModule` does, the kind of the
 /// `name` node decides, whatever comment precedes the declaration.
-fn declared_module_name(symbol: &SyntaxSymbol, source: &str) -> Option<String> {
+pub(crate) fn declared_module_name(symbol: &SyntaxSymbol, source: &str) -> Option<String> {
     if symbol.kind != "namespace"
         || symbol.container.is_some()
         || !symbol
