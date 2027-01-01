@@ -102,12 +102,12 @@ impl<'source> Index<'source> {
             Some(Value::Checked { class, checked }) => (class, checked),
             Some(Value::Symbol(_) | Value::Member { .. } | Value::Module(_)) => return value,
         };
-        let is_known = |class: &Target<'source>| self.python_inherits(*class, checked);
+        let mut is_known = |class: &Target<'source>| self.python_inherits(*class, checked, work);
         if is_known(&class) || known.iter().any(is_known) {
             return value;
         }
-        known.retain(|class| !self.python_inherits(checked, *class));
-        let class = if self.python_inherits(checked, class) {
+        known.retain(|class| !self.python_inherits(checked, *class, work));
+        let class = if self.python_inherits(checked, class, work) {
             checked
         } else {
             known.push(checked);
