@@ -242,9 +242,11 @@ fn reserve(
     let row = size_of::<super::Requested<'_>>()
         + size_of::<super::super::ExportBinding>()
         + size_of::<Shadow>();
-    scratch.take(
+    scratch.reserve(
         row.saturating_mul(3)
             .saturating_add(text.saturating_mul(12)),
+        path.as_str(),
+        name,
     )
 }
 
@@ -298,8 +300,12 @@ fn initial_names(
     scratch: &mut crate::resolution_budget::Scratch,
 ) -> Option<BTreeMap<Vec<String>, BTreeSet<String>>> {
     let mut gained = BTreeMap::<Vec<String>, BTreeSet<String>>::new();
-    for (module, (_, _, name, _, _)) in requested {
-        scratch.take(strings(module) + name.len() + 3 * size_of::<Shadow>())?;
+    for (module, (path, _, name, _, _)) in requested {
+        scratch.reserve(
+            strings(module) + name.len() + 3 * size_of::<Shadow>(),
+            path.as_str(),
+            name,
+        )?;
         gained
             .entry(module.clone())
             .or_default()
@@ -316,25 +322,27 @@ pub(super) fn expand(
     declarations: &mut LocalDeclarations<'_, '_, '_>,
     requested: &[Request],
     scratch: &mut crate::resolution_budget::Scratch,
-    mut emit: impl FnMut(Request, bool),
+    mut emit: impl FnMut(&Request, bool, bool),
     work: &mut usize,
 ) -> Option<()> {
-    for (namespace, (path, _, name, target, _)) in requested {
-        reserve(scratch, namespace, path, name, target)?;
-    }
-    for (module, name, target) in &globs.shadows {
-        scratch
-            .take(strings(module.iter().chain(target)) + name.len() + 3 * size_of::<Shadow>())?;
-    }
-    for glob in &globs.members {
-        scratch.take(strings(glob.namespace.iter().chain(&glob.target)) + 3 * size_of::<Glob>())?;
-    }
     for request in requested {
-        scratch.take(0)?;
-        emit(request.clone(), false);
+        let (namespace, (path, _, name, target, _)) = request;
+        scratch.ready()?;
+        let fits = reserve(scratch, namespace, path, name, target).is_some();
+        emit(request, fits, false);
     }
     if globs.is_empty() {
         return Some(());
+    }
+    // A glob is a question about a complete set. Never let a prefix
+    // establish a unique export when its other source was unread.
+    let mut expanded = Vec::new();
+    for glob in &globs.members {
+        scratch.reserve(
+            strings(glob.namespace.iter().chain(&glob.target)) + 3 * size_of::<Glob>(),
+            glob.file.as_str(),
+            "*",
+        )?;
     }
     let explicit = named_imports(globs, requested);
     // The names each module gained since its globs were visited last.
@@ -372,11 +380,15 @@ pub(super) fn expand(
                 BTreeSet::new()
             };
             for name in gained.into_iter().flatten() {
-                batch.take(3 * size_of::<String>() + name.len())?;
+                batch.reserve(
+                    3 * size_of::<String>() + name.len(),
+                    glob.file.as_str(),
+                    name,
+                )?;
                 names.insert(name.clone());
             }
             for name in names {
-                scratch.take(0)?;
+                scratch.ready()?;
                 if seen.contains(&(index, name.clone())) {
                     continue;
                 }
@@ -398,13 +410,10 @@ pub(super) fn expand(
                     .entry(glob.namespace.clone())
                     .or_default()
                     .insert(name.clone());
-                emit(
-                    (
-                        glob.namespace.clone(),
-                        (glob.file.clone(), glob.range, name, target, glob.visibility),
-                    ),
-                    true,
-                );
+                expanded.push((
+                    glob.namespace.clone(),
+                    (glob.file.clone(), glob.range, name, target, glob.visibility),
+                ));
             }
         }
         visited = added
@@ -415,6 +424,9 @@ pub(super) fn expand(
             .collect();
         gained = added;
         first = false;
+    }
+    for request in &expanded {
+        emit(request, true, true);
     }
     Some(())
 }

@@ -153,6 +153,8 @@ pub(crate) struct PreparedModule {
     pub(crate) exports: Vec<ExportBinding>,
     pub(crate) alias_visibilities: BTreeMap<SymbolAddress, String>,
     pub(crate) unresolved_exports: bool,
+    /// An export lookup could not reserve memory. Its namespace needs another pass.
+    pub(crate) limited_exports: bool,
     /// Files with restricted declarations, with the names that stay public through a
     /// loaded ambient module.
     pub(crate) unreached_modules: BTreeMap<String, BTreeSet<String>>,
@@ -443,6 +445,7 @@ fn finish_context(
     prepared.exports.extend(rust.exports);
     prepared.alias_visibilities.extend(rust.alias_visibilities);
     prepared.unresolved_exports |= rust.unresolved_exports;
+    prepared.limited_exports |= rust.limited_exports;
     prepared.outside_modules.extend(rust.outside_modules);
     prepared.rust_crates = rust.rust_crates;
     if prepared.binding_dependents.is_empty() {

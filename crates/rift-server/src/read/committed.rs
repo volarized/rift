@@ -109,6 +109,20 @@ struct CommitTree {
     index: Option<Arc<WorkspaceIndex>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommitUse {
+    Prepare,
+    Read,
+}
+
+impl CommitTree {
+    fn limited(&self) -> bool {
+        self.index
+            .as_ref()
+            .is_some_and(|index| index.has_limited_lookups())
+    }
+}
+
 impl CommitTrees {
     /// The trees a publication of `next` holds after one of `previous` that held these.
     pub(super) fn after(
@@ -152,12 +166,17 @@ impl CommitTrees {
     }
 
     /// The tree of `commit` under `rules`, once a read built it.
-    fn find(&self, commit: &str, rules: &CommitRules) -> Option<CommitTree> {
-        let trees = self.locked();
-        let mut trees = trees.iter();
-        trees
-            .find(|tree| tree.commit == commit && tree.rules == *rules)
-            .cloned()
+    fn find(&self, commit: &str, rules: &CommitRules, purpose: CommitUse) -> Option<CommitTree> {
+        let mut trees = self.locked();
+        let at = trees
+            .iter()
+            .position(|tree| tree.commit == commit && tree.rules == *rules)?;
+        // A preparation can finish before the reader takes the comparison lock.
+        // Hand it over once even when some answers did not fit.
+        if purpose == CommitUse::Read && trees[at].limited() {
+            return Some(trees.swap_remove(at));
+        }
+        Some(trees[at].clone())
     }
 
     /// The commits read so far under `rules`, the ones no checkout stands on any more
@@ -170,11 +189,23 @@ impl CommitTrees {
 
     /// Holds `built` beside the trees of the other `commits` under the same rules, and
     /// answers the index of its commit: the one held already, when another read was faster.
-    fn keep(&self, built: CommitTree, commits: &[String]) -> Option<Arc<WorkspaceIndex>> {
+    fn keep(
+        &self,
+        built: CommitTree,
+        commits: &[String],
+        purpose: CommitUse,
+    ) -> Option<Arc<WorkspaceIndex>> {
         let mut trees = self.locked();
         trees.retain(|tree| commits.contains(&tree.commit) && tree.rules == built.rules);
-        if let Some(held) = trees.iter().find(|tree| tree.commit == built.commit) {
-            return held.index.clone();
+        if let Some(at) = trees.iter().position(|tree| tree.commit == built.commit) {
+            if !trees[at].limited() {
+                return trees[at].index.clone();
+            }
+            // A concurrent complete build takes precedence.
+            trees.swap_remove(at);
+        }
+        if purpose == CommitUse::Read && built.limited() {
+            return built.index;
         }
         let index = built.index.clone();
         trees.push(built);
@@ -243,11 +274,22 @@ impl ReadService {
         files: &dyn Fn() -> Result<Vec<TreeFile>, RiftError>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Option<Arc<WorkspaceIndex>>, RiftError> {
+        self.commit_index_for((selected, commit), rules, files, cancelled, CommitUse::Read)
+    }
+
+    fn commit_index_for(
+        &self,
+        (selected, commit): (&GitSourceSelection, &str),
+        rules: &CommitRules,
+        files: &dyn Fn() -> Result<Vec<TreeFile>, RiftError>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        purpose: CommitUse,
+    ) -> Result<Option<Arc<WorkspaceIndex>>, RiftError> {
         let commits = self.checked_out_commits(selected.repository())?;
         if !commits.iter().any(|held| held == commit) {
             return Ok(None);
         }
-        if let Some(tree) = self.commit_trees.find(commit, rules) {
+        if let Some(tree) = self.commit_trees.find(commit, rules, purpose) {
             return Ok(tree.index);
         }
         // Built without the lock. A thread that waits for a part of the build takes on other
@@ -282,7 +324,7 @@ impl ReadService {
             files: files.into(),
             index,
         };
-        Ok(self.commit_trees.keep(built, &commits))
+        Ok(self.commit_trees.keep(built, &commits, purpose))
     }
 
     /// The index of the commit `revision` names, as [`Self::commit_index_until`] answers it, with
@@ -292,6 +334,7 @@ impl ReadService {
         revision: &RevisionId,
         rules: &CommitRules,
         cancelled: &(dyn Fn() -> bool + Sync),
+        purpose: CommitUse,
     ) -> Result<Option<(String, Arc<WorkspaceIndex>)>, RiftError> {
         let root = self.index.root();
         let repository = Repository::open(root)?;
@@ -300,7 +343,8 @@ impl ReadService {
         let selected = repository.select_source(GitSourceState::Commit(resolved), None)?;
         let visible = rift_index::RevisionPaths::build(root, &rules.visibility)?;
         let files = || selected.files(&|path| visible.includes(path));
-        let index = self.commit_index_until((&selected, &commit), rules, &files, cancelled)?;
+        let index =
+            self.commit_index_for((&selected, &commit), rules, &files, cancelled, purpose)?;
         Ok(index.map(|index| (commit, index)))
     }
 
@@ -385,16 +429,22 @@ impl ReadService {
     /// build: a comparison read a commit before or is expected, and this one is not held.
     #[must_use]
     pub fn owes_commit(&self, commit: &str) -> bool {
-        self.commit_trees
-            .expected_rules()
-            .is_some_and(|rules| self.commit_trees.find(commit, &rules).is_none())
+        self.commit_trees.expected_rules().is_some_and(|rules| {
+            self.commit_trees
+                .find(commit, &rules, CommitUse::Prepare)
+                .is_none()
+        })
     }
 
     /// Whether `commit` is prepared for the next comparison.
     #[must_use]
     pub fn holds_commit(&self, commit: &str) -> bool {
         let expected = self.commit_trees.expected_rules();
-        expected.is_some_and(|rules| self.commit_trees.find(commit, &rules).is_some())
+        expected.is_some_and(|rules| {
+            self.commit_trees
+                .find(commit, &rules, CommitUse::Prepare)
+                .is_some()
+        })
     }
 
     /// Records that the preparation of `commit` failed: over this base it begins again only
@@ -462,11 +512,18 @@ impl ReadService {
             return Ok(true);
         };
         let head = RevisionId("HEAD".to_owned());
-        self.named_commit_index(&head, &rules, cancelled)?;
+        if let Some((commit, index)) =
+            self.named_commit_index(&head, &rules, cancelled, CommitUse::Prepare)?
+            && index.has_limited_lookups()
+        {
+            // Avoid repeating a background preparation until a reader needs it.
+            self.note_failed_preparation(&commit);
+            return Ok(true);
+        }
         // A comparison that began to wait meanwhile can name a commit made meanwhile. The same
         // one is found held.
         if self.is_comparison_waiting() {
-            self.named_commit_index(&head, &rules, cancelled)?;
+            self.named_commit_index(&head, &rules, cancelled, CommitUse::Prepare)?;
         }
         Ok(true)
     }
@@ -508,7 +565,7 @@ impl ReadService {
             inclusion: text_inclusion.clone(),
             languages: languages.clone(),
         };
-        let held = self.named_commit_index(revision, &rules, cancelled)?;
+        let held = self.named_commit_index(revision, &rules, cancelled, CommitUse::Read)?;
         Ok(held.map(|(commit, index)| Self {
             tree_revision: index.tree_revision(),
             index,

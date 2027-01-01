@@ -6104,6 +6104,12 @@ impl WorkspaceIndex {
         self.resolved_edges().unwrap_or(&self.semantics)
     }
 
+    /// Whether another build must retry a lookup that reached its limit.
+    #[must_use]
+    pub fn has_limited_lookups(&self) -> bool {
+        self.stated_uses().has_limited_lookups()
+    }
+
     /// The documentation layer over this snapshot's collection.
     ///
     /// The first call builds the layer and every later call answers it, so the reads one

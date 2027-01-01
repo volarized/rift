@@ -627,6 +627,50 @@ fn configured_calls(view: &WorkspaceSemantics) -> Vec<&str> {
 }
 
 #[test]
+fn an_edit_retries_a_conditional_rust_call_refused_for_memory() {
+    use super::{OverlaidProject, Stated};
+
+    let manifest = ProjectPath::new(APP.0).expect("manifest path");
+    let features = format!("{}default = ['std']\nstd = []\n", APP.1);
+    let metadata = [PackageSource::new(&manifest, &features)];
+    let before = source_file("web/page.ts", "export function one() {}");
+    let after = source_file("web/page.ts", "export function two() {}");
+    let changed = std::collections::BTreeSet::from([after.path().clone()]);
+    for source in [
+        "#[cfg(loom)] fn leaf() {} #[cfg(loom)] pub fn run() { leaf(); }",
+        r#"fn leaf() {} #[cfg(feature="extra")] pub fn run() { leaf(); }"#,
+    ] {
+        let lib = source_file(
+            "src/lib.rs",
+            &format!("{source} fn other() {{}} pub fn keep() {{ other(); }}"),
+        );
+        let base = crate::ResolutionBudget::new(1, || false)
+            .charging_call("leaf")
+            .checked(|| project_with_metadata(&[&lib, &before], &metadata, 1, None))
+            .expect("publish the other call");
+        assert!(base.has_limited_lookups(), "{source}");
+        let calls = configured_calls(&base);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].ends_with("#other"));
+        let replay = base.static_replay().expect("a record");
+        assert!(!replay.holds_primary_of(replay, lib.path()));
+        let files = [&lib, &after];
+        let overlay = crate::ResolutionBudget::new(1 << 20, || false)
+            .charging_call("leaf")
+            .checked(|| OverlaidProject::build(&files, &metadata, 2, (&base, None), &changed))
+            .expect("retry with room");
+        assert!(!overlay.semantics.has_limited_lookups());
+        let cold = project_with_metadata(&files, &metadata, 2, None);
+        let calls = configured_calls(&cold);
+        assert_eq!(
+            calls.iter().filter(|name| name.ends_with("#leaf")).count(),
+            1
+        );
+        overlay.assert_states_the_tree(&base, &Stated::by(&cold), source);
+    }
+}
+
+#[test]
 fn a_possible_reader_of_a_new_module_keeps_the_proven_rust_answers() {
     use super::{Followed, OverlaidProject, Stated, project_following};
 

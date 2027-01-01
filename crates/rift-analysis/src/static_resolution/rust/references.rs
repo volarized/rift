@@ -106,11 +106,10 @@ impl<'source> Index<'source> {
         if shared.is_empty() {
             return;
         }
-        let uses = self
-            .rust_shared_uses
-            .as_ref()
-            .cloned()
-            .unwrap_or_else(|| self.rust_shared_uses_of(shared, namespace));
+        let (uses, limited) = self.rust_shared_uses.as_ref().map_or_else(
+            || self.rust_shared_uses_of(shared, namespace),
+            |held| (held.clone(), false),
+        );
         work.used = work.used.saturating_add(uses.used);
         if !uses.rows.is_empty() {
             // The rows of the files other crates declare come before these.
@@ -119,7 +118,9 @@ impl<'source> Index<'source> {
             resolution.occurrences.append_shared(&uses.rows);
         }
         resolution.external.append_shared(&uses.external);
-        if let Some(replay) = &resolution.replay {
+        if limited {
+            resolution.note_limited_rust();
+        } else if let Some(replay) = &resolution.replay {
             replay.hold_shared_uses(uses);
         }
     }
@@ -128,7 +129,7 @@ impl<'source> Index<'source> {
         &self,
         shared: &'source [StaticSource<'source>],
         namespace: &ModulePlacementInput<'_>,
-    ) -> SharedUses {
+    ) -> (SharedUses, bool) {
         let mut rows = StaticResolution::default();
         let mut work = Work::new();
         let configurations = RustConfigurations::new(namespace);
@@ -155,11 +156,12 @@ impl<'source> Index<'source> {
             };
             self.rust_shared_references(&file, &mut work, &mut rows);
         }
-        SharedUses {
+        let uses = SharedUses {
             rows: Arc::new(rows.occurrences.take_unsealed()),
             external: Arc::new(rows.external.take_unsealed()),
             used: work.used,
-        }
+        };
+        (uses, rows.limited)
     }
 
     /// Resolves the calls of a module file several crates of one package declare in each
@@ -234,6 +236,7 @@ impl<'source> Index<'source> {
         self.rust_import_qualifier_reads(file, work, &mut references);
         self.rust_local_bindings(file, true, work, &mut references);
         self.rust_parent_modules(file, &inputs.call_parent_sites, work, &mut references);
+        rows.limited |= references.limited;
         let mut owner =
             |range, role| self.rust_shared_owner(file, &declarations, range, role, work);
         for mut occurrence in references.occurrences.into_unsealed() {

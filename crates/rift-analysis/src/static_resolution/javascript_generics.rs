@@ -41,6 +41,19 @@ struct TypeRead<'index, 'source> {
     bounds: bool,
 }
 
+impl TypeRead<'_, '_> {
+    /// An explicit argument inherits the substitutions of the use site.
+    fn written_argument(&self, position: usize) -> Option<Self> {
+        let annotation = *self.file.type_arguments(self.annotation)?.get(position)?;
+        Some(Self {
+            file: self.file,
+            annotation,
+            inherited: Arc::clone(&self.inherited),
+            bounds: self.bounds,
+        })
+    }
+}
+
 enum TypeStep<'index, 'source> {
     Read(TypeRead<'index, 'source>),
     End((usize, ByteRange)),
@@ -162,7 +175,7 @@ impl<'source> Index<'source> {
         work.javascript_lookup(file, annotation, |work| {
             let mut active = std::collections::BTreeSet::new();
             let mut scratch = crate::resolution_budget::Scratch::new();
-            scratch.take(std::mem::size_of_val(inherited))?;
+            scratch.at(std::mem::size_of_val(inherited), file, annotation)?;
             let mut pending = vec![TypeStep::Read(TypeRead {
                 file,
                 annotation,
@@ -171,7 +184,7 @@ impl<'source> Index<'source> {
             })];
             let mut answer = None;
             while let Some(step) = pending.pop() {
-                scratch.take(0)?;
+                scratch.ready()?;
                 match step {
                     TypeStep::End(key) => {
                         active.remove(&key);
@@ -181,7 +194,7 @@ impl<'source> Index<'source> {
                         let file = read.file;
                         let at = read.annotation;
                         let key = (file.document.path.as_str().as_ptr() as usize, at);
-                        scratch.take(5 * size_of::<TypeStep<'_, '_>>())?;
+                        scratch.at(5 * size_of::<TypeStep<'_, '_>>(), file, at)?;
                         if !active.insert(key) {
                             continue;
                         }
@@ -207,33 +220,31 @@ impl<'source> Index<'source> {
                         }
                         if let Some(parameter) = parameters.get(arguments.len()) {
                             work.charge();
-                            scratch.take(
+                            scratch.at(
                                 size_of::<Instance<'_>>() + 2 * size_of::<Substitution<'_>>(),
+                                read.file,
+                                read.annotation,
                             )?;
-                            let child = if let Some(&annotation) = read
-                                .file
-                                .type_arguments(read.annotation)
-                                .and_then(|types| types.get(arguments.len()))
-                            {
-                                Some(TypeRead {
-                                    file: read.file,
-                                    annotation,
-                                    inherited: Arc::clone(&read.inherited),
-                                    bounds: read.bounds,
-                                })
-                            } else if let Some(&annotation) =
-                                declared.type_arguments(*parameter).and_then(<[_]>::first)
-                            {
-                                scratch.take(std::mem::size_of_val(arguments.as_slice()))?;
-                                Some(TypeRead {
-                                    file: declared,
-                                    annotation,
-                                    inherited: arguments.as_slice().into(),
-                                    bounds: false,
-                                })
-                            } else {
-                                None
-                            };
+                            let child =
+                                if let Some(argument) = read.written_argument(arguments.len()) {
+                                    Some(argument)
+                                } else if let Some(&annotation) =
+                                    declared.type_arguments(*parameter).and_then(<[_]>::first)
+                                {
+                                    scratch.at(
+                                        std::mem::size_of_val(arguments.as_slice()),
+                                        declared,
+                                        *parameter,
+                                    )?;
+                                    Some(TypeRead {
+                                        file: declared,
+                                        annotation,
+                                        inherited: arguments.as_slice().into(),
+                                        bounds: false,
+                                    })
+                                } else {
+                                    None
+                                };
                             pending.push(TypeStep::Parameters(read, named, arguments, true));
                             if let Some(next) = child {
                                 pending.push(TypeStep::Read(next));
@@ -598,7 +609,7 @@ impl<'source> Index<'source> {
         let mut seen = std::collections::BTreeSet::new();
         let mut scratch = crate::resolution_budget::Scratch::new();
         while !file.callbacks.calls.contains_key(&range) {
-            scratch.take(3 * size_of::<ByteRange>())?;
+            scratch.at(3 * size_of::<ByteRange>(), file, range)?;
             if !seen.insert(range) {
                 return None;
             }

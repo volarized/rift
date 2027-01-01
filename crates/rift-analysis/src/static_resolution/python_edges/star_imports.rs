@@ -187,7 +187,7 @@ impl<'source> Index<'source> {
         let mut scratch = crate::resolution_budget::Scratch::new();
         let mut pending = Vec::<(String, &'index File<'source>)>::new();
         loop {
-            if scratch.take(0).is_none() {
+            if scratch.ready().is_none() {
                 return StarName::Unknown;
             }
             if let Some((qualified, module)) = pending.last() {
@@ -209,7 +209,10 @@ impl<'source> Index<'source> {
             let Some((qualified, module)) = starred.awaited.take() else {
                 return StarName::Unknown;
             };
-            if scratch.take(qualified.len() + 128).is_none() {
+            if scratch
+                .reserve(qualified.len() + 128, file.document.path.as_str(), name)
+                .is_none()
+            {
                 return StarName::Unknown;
             }
             starred.answers.insert(module.document.path.as_str(), None);

@@ -613,9 +613,23 @@ impl<'source> Index<'source> {
     ) {
         let references = file.facts.references();
         let found = each_site(file, references.len(), work, |at, work| {
-            self.javascript_reference_site(file, &references[at], work)
+            let attempt = crate::resolution_budget::Lookup::start();
+            let site = self.javascript_reference_site(file, &references[at], work);
+            (
+                (!attempt.refused()).then_some(site),
+                attempt.out_of_memory(),
+            )
         });
-        for (reference, site) in references.iter().zip(found) {
+        for (reference, (site, retry)) in references.iter().zip(found) {
+            result.limited |= retry;
+            let Some(site) = site else {
+                result.record_unit_kind(
+                    file.document.placement.unit(),
+                    None,
+                    super::role_kind(reference.role),
+                );
+                continue;
+            };
             let ReferenceSite {
                 occurrence,
                 declared,
@@ -1031,9 +1045,13 @@ impl<'source> Index<'source> {
         self.javascript_alias_edges(file, module.as_ref(), work, result);
         let symbols = file.document.facts.symbols();
         let found = each_site(file, symbols.len(), work, |at, work| {
-            self.javascript_declaration_edges(file, &symbols[at], module.as_ref(), work)
+            let attempt = crate::resolution_budget::Lookup::start();
+            let edges =
+                self.javascript_declaration_edges(file, &symbols[at], module.as_ref(), work);
+            (edges, attempt.out_of_memory())
         });
-        for (symbol, edges) in symbols.iter().zip(found) {
+        for (symbol, (edges, retry)) in symbols.iter().zip(found) {
+            result.limited |= retry;
             let target = Target {
                 file: file.document,
                 symbol,
@@ -1594,11 +1612,14 @@ impl<'source> Index<'source> {
             if Some(edge.from) != class.symbol.name_range || edge.kind != EdgeKind::Extends {
                 continue;
             }
+            let attempt = crate::resolution_budget::Lookup::start();
             let base = self.javascript_heritage_target(file, edge, work);
             let target = base.and_then(|base| {
                 self.javascript_class_member(base, &symbol.name, mode, ReferenceRole::Type, work)
             });
-            if let Some(target) = target {
+            if attempt.refused() {
+                edges.push(None);
+            } else if let Some(target) = target {
                 let range = symbol.name_range.unwrap_or(symbol.item_range);
                 let mut occurrence =
                     self.occurrence(file, range, range, ReferenceRole::Unknown, target);
@@ -2027,4 +2048,53 @@ pub(crate) fn commonjs_literal_require(source: &str, call: &StaticCall) -> Optio
         start,
         end: start.checked_add(u64::try_from(bytes.len()).ok()?)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EdgeKind, Work};
+    use crate::static_resolution::{resolve_by, tests::resolution_by};
+
+    #[test]
+    fn parallel_override_shortage_reaches_the_file_pass() {
+        use std::fmt::Write as _;
+        let mut source =
+            String::from("export class A { go() {} } export class B extends A { go() {} }\n");
+        for i in 0..=crate::static_resolution::WHOLE_SITES_MAX {
+            writeln!(source, "export function f{i}() {{}}").expect("fixture");
+        }
+        let read = |bytes| {
+            resolution_by(
+                "typescript",
+                &[("src/index.ts", &source)],
+                &[],
+                &|graph, files, input| {
+                    resolve_by(graph, (files, &[]), input, |index, _, result| {
+                        let file = index.files.get("src/index.ts").expect("declarations");
+                        // Run only containment. The ordinary heritage pass would also
+                        // read the base, masking the refusal on a parallel worker.
+                        crate::ResolutionBudget::new(bytes, || false).enter(|| {
+                            index.javascript_contains(file, &mut Work::new(), result);
+                        });
+                    })
+                },
+            )
+        };
+        let count = |pass: &super::StaticResolution, kind| {
+            pass.occurrences
+                .iter()
+                .filter(|edge| edge.edge_kind == Some(kind))
+                .count()
+        };
+        let complete = read(8 << 20);
+        assert_eq!(count(&complete, EdgeKind::Overrides), 1);
+        assert!(!complete.limited);
+        let short = read(1);
+        assert!(short.limited);
+        assert_eq!(count(&short, EdgeKind::Overrides), 0);
+        assert_eq!(
+            count(&short, EdgeKind::Contains),
+            count(&complete, EdgeKind::Contains)
+        );
+    }
 }

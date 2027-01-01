@@ -1134,7 +1134,7 @@ fn import_walks_resolve_the_last_definition_and_stop_at_a_back_edge() {
 }
 
 #[test]
-fn lookup_passes_refuse_exhaustion_and_cancellation_before_publishing() {
+fn lookup_limits_keep_the_project_searchable_but_cancellation_stops_publication() {
     use rift_error::errors;
     let [js, _] = ecmascript_links("javascript", 24);
     let python = python_locals(24, |name| format!("{name}.a()"));
@@ -1168,10 +1168,10 @@ fn lookup_passes_refuse_exhaustion_and_cancellation_before_publishing() {
         assert_eq!(error, None);
         assert!(calls(&found, "#K/go"));
         let small = read(crate::ResolutionBudget::new(1, || false));
-        assert_eq!(
-            small.1,
-            Some(errors::core::server_memory_limit().error().slug())
-        );
+        assert_eq!(small.1, None);
+        assert!(!calls(&small.0, "#K/go"), "{language}");
+        assert_eq!(small.0.analyzed_sources, 1);
+        assert!(small.0.unresolved_sites > 0);
         let checks = std::sync::atomic::AtomicUsize::new(0);
         let stopped = read(crate::ResolutionBudget::new(8 << 20, move || {
             checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 4
@@ -1181,4 +1181,71 @@ fn lookup_passes_refuse_exhaustion_and_cancellation_before_publishing() {
             Some(errors::index::workspace_cancelled().error().slug())
         );
     }
+}
+
+#[test]
+fn an_edited_file_retries_a_lookup_that_did_not_fit() {
+    let source = "function leaf() {} export function run() { leaf(); }";
+    let before = [("src/index.ts", source)];
+    let parsed = super::parse_sources(&before);
+    let limited = crate::ResolutionBudget::new(1, || false);
+    let first = limited
+        .checked(|| super::resolve_replayed(&before, &parsed, None))
+        .expect("publish without the call");
+    assert!(!calls(&first, "#leaf"));
+    let previous = first.replay.as_deref().expect("published replay");
+    let edited = format!("// moved\n{source}");
+    let after = [("src/index.ts", edited.as_str())];
+    let (fresh, _) = super::compare_replayed(&after, &super::parse_sources(&after), Some(previous));
+    assert!(calls(&fresh, "#leaf"));
+}
+
+#[test]
+fn refused_lookup_is_retried_without_an_edit_and_after_restart() {
+    let source = [(
+        "src/index.ts",
+        "function leaf() {} export function run() { leaf(); }",
+    )];
+    let parsed = super::parse_sources(&source);
+    let first = crate::ResolutionBudget::new(1, || false)
+        .checked(|| super::resolve_replayed(&source, &parsed, None))
+        .expect("publish without the call");
+    assert!(!calls(&first, "#leaf"));
+    let previous = first.replay.as_deref().expect("published replay");
+    let saved = previous.encode_path(&parsed[0].0, None);
+    let warm = super::resolve_replayed(&source, &parsed, Some(previous));
+    assert!(calls(&warm, "#leaf"));
+    assert!(saved.is_none(), "a restart must not restore a refused call");
+}
+
+#[test]
+fn finished_python_lookups_make_room_for_repeated_method_calls() {
+    let source = python_joins(3, 2) + &"    x3.go()\n".repeat(127);
+    let result = crate::ResolutionBudget::new(32 << 10, || false)
+        .checked(|| resolution("python", &[("main.py", &source)], &[]))
+        .expect("publish the repeated calls");
+    assert_eq!(call_count(&result, "#K/go"), 128);
+}
+
+#[test]
+fn a_step_refusal_keeps_the_file_for_the_next_build() {
+    let source = [(
+        "src/index.ts",
+        "function leaf() {} export function run() { leaf(); }",
+    )];
+    let parsed = super::parse_sources(&source);
+    // Trigger a deterministic walk cut at the cancellation checkpoint inside
+    // the call. A real long type walk would need tens of thousands of names.
+    let budget = crate::ResolutionBudget::new(1 << 20, || {
+        crate::resolution_budget::Scratch::new().refuse("src/index.ts", "leaf", 1 << 16, "steps");
+        false
+    });
+    let first = budget.enter(|| super::resolve_replayed(&source, &parsed, None));
+    assert!(!calls(&first, "#leaf"));
+    assert!(first.unresolved_sites > 0);
+    assert!(!first.limited, "a step cut cannot change with more memory");
+    let previous = first.replay.as_deref().expect("file replay");
+    let warm = budget.enter(|| super::resolve_replayed(&source, &parsed, Some(previous)));
+    assert_eq!(warm.replay.as_deref().expect("retained").reused, 1);
+    assert!(!calls(&warm, "#leaf"));
 }

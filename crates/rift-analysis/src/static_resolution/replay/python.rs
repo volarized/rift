@@ -322,6 +322,8 @@ const ENTRY_BYTES: usize = 48;
 pub(in crate::static_resolution) struct PythonTables {
     /// The last chain that is stated. The lookups find the later ones empty.
     stated: Option<Chain>,
+    /// Retry the unlisted steps even if the next build has no edits.
+    pub(in crate::static_resolution) limited: bool,
     calls: SharedMap<Arc<str>, Arc<[Invocation]>>,
     calls_changed: bool,
     callers: Callers,
@@ -607,7 +609,7 @@ impl PythonTables {
         let mut visited = BTreeSet::new();
         let mut scratch = crate::resolution_budget::Scratch::new();
         while let Some(next) = self.imported(at.0, at.1) {
-            scratch.take(3 * size_of::<(&str, &str)>())?;
+            scratch.reserve(3 * size_of::<(&str, &str)>(), path, name)?;
             if !visited.insert(at) {
                 return None;
             }
@@ -666,7 +668,7 @@ impl PythonTables {
         let mut visited = BTreeSet::new();
         let mut scratch = crate::resolution_budget::Scratch::new();
         loop {
-            scratch.take(3 * size_of::<(&str, &str)>())?;
+            scratch.reserve(3 * size_of::<(&str, &str)>(), path, name)?;
             let aliases = self.aliases.get(path).map_or(&[][..], |aliases| &**aliases);
             let found = aliases.binary_search_by(|alias| (*alias.name).cmp(name));
             let alias = found.ok().map(|at| &aliases[at]);
@@ -1263,6 +1265,7 @@ pub(in crate::static_resolution) fn prepare(
     if let Some(prior) = prior
         && touched.present.is_empty()
         && touched.gone.is_empty()
+        && !prior.limited
         && prior.owners == owners
     {
         index.python = Arc::clone(prior);
@@ -1278,7 +1281,10 @@ pub(in crate::static_resolution) fn prepare(
     }
     let mut tables = prior.map_or_else(PythonTables::default, |prior| PythonTables::clone(prior));
     tables.stated = None;
-    tables.calls_changed = false;
+    // When a refused call fits again its reachability can change even if
+    // it has no target. Reevaluate the deferred writers in that case too.
+    tables.calls_changed = tables.limited;
+    tables.limited = false;
     tables.replace_owners(owners, &mut changed);
     let present = touched
         .present
@@ -1318,8 +1324,9 @@ pub(in crate::static_resolution) fn prepare(
             }
             continue;
         }
-        if chain == Chain::Bases && index.python.calls_changed {
-            let deferred = if index.python.writers.len() == 0 {
+        if chain == Chain::Bases && (index.python.calls_changed || index.python.limited) {
+            // An unanswered call cannot prove that a writer is unreachable.
+            let deferred = if index.python.limited || index.python.writers.len() == 0 {
                 BTreeSet::new()
             } else {
                 index.python.deferred_writers(work, cancelled)
@@ -1380,6 +1387,7 @@ fn state_chain(
                 };
                 (stated, work.used)
             };
+            let attempt = crate::resolution_budget::Lookup::start();
             let ((stated, used), questions) = record_placeless_step(path.as_str(), &interned, run);
             // These steps read no declaration in the graph. One that did would not be
             // selected by a change there, so it counts as a step without a list.
@@ -1387,7 +1395,7 @@ fn state_chain(
                 matches!(**question, Question::Unit(_) | Question::Unplaced(_))
             };
             let questions = questions.filter(|questions| !questions.as_slice().iter().any(graph));
-            Some((stated, used, questions))
+            Some((stated, used, questions, attempt.out_of_memory()))
         })
     };
     let tables = Arc::make_mut(&mut index.python);
@@ -1396,12 +1404,13 @@ fn state_chain(
         step: chain.step(),
     };
     for (path, result) in due.iter().zip(results) {
-        let Some((stated, used, questions)) = result else {
+        let Some((stated, used, questions, limited)) = result else {
             continue;
         };
+        tables.limited |= limited;
         work.used = work.used.saturating_add(used);
         tables.replace_chain(&Arc::from(path.as_str()), stated, changed);
-        if let Some(questions) = questions {
+        if let Some(questions) = questions.filter(|_| !limited) {
             tables.unlisted.remove(&(chain, path.clone()));
             askers.register(&asker(path), questions);
         } else {

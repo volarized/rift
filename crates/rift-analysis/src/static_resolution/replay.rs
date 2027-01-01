@@ -113,7 +113,7 @@ struct Reads {
     /// Whether the step looks for the identity of a module, for which it reads which
     /// declaration of the file has one and nothing of that declaration.
     names_module: bool,
-    /// Whether the step keeps no record, because it goes through all files.
+    /// A scan of all files or a refused reservation leaves no complete record.
     uncached: bool,
 }
 
@@ -165,8 +165,11 @@ impl Recording {
             debug_assert!(slot.is_none());
             *slot = Some(initial);
         });
+        let attempt = crate::resolution_budget::Lookup::start();
         let result = resolve();
         let mut reads = READS.with_borrow_mut(|slot| slot.take().expect("file lookups are scoped"));
+        // A piece has its own refusal counters. A refused question needs another lookup.
+        reads.uncached |= attempt.out_of_memory();
         // Other pieces start with their own location cache. Only the observations
         // belong to the record, so release the cached bindings before the join.
         reads.locations.clear();
@@ -1173,7 +1176,7 @@ impl PrimaryWitness {
 
 impl Entry {
     fn capture(file: &File<'_>, result: &FileResolution, mut reads: Reads) -> Option<Arc<Self>> {
-        if reads.uncached {
+        if reads.uncached || result.resolution.limited {
             return None;
         }
         let questions = reads.questions();
@@ -3089,6 +3092,11 @@ impl<'index, 'source> Replay<'index, 'source> {
             return false;
         };
         !base.rust_paths.is_empty()
+            && self
+                .index
+                .rust_input
+                .overlaid()
+                .is_some_and(|overlay| !overlay.base.has_limited_rust_lookups())
             && !base.is_overlaid()
             && !base.has_dependencies
             && !self.current.has_dependencies
@@ -3238,6 +3246,12 @@ impl<'index, 'source> Replay<'index, 'source> {
 
     /// Counts which computed files produced rows without collecting per-file traces.
     pub(super) fn observe_primary(&mut self, file: &File<'_>, output: &FileOutput) {
+        if let FileOutput::Computed(apart, _, _) = output
+            && apart.resolution.limited
+        {
+            // Even a pass without a retained entry may have a settled record.
+            self.drop_pass(file.document.path, Pass::Primary);
+        }
         let Some(measures) = self.primary.for_language(file.language) else {
             return;
         };

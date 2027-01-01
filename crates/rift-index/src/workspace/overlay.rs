@@ -746,7 +746,8 @@ impl WorkspaceIndex {
         else {
             return false;
         };
-        Arc::ptr_eq(base.index(), prior_base.index())
+        !prior.has_limited_lookups()
+            && Arc::ptr_eq(base.index(), prior_base.index())
             && self.root == prior.root
             && self.build_path_requests == prior.build_path_requests
             && self.python_imports == prior.python_imports
@@ -1151,7 +1152,9 @@ impl WorkspaceIndex {
                 }
                 .sorted()
             });
-        if let Some(local) = self.local_leaf_edges(base, &contents, &invalidated, cancelled)? {
+        if !base.has_limited_lookups()
+            && let Some(local) = self.local_leaf_edges(base, &contents, &invalidated, cancelled)?
+        {
             let answering = local.answering(&invalidated, &base.semantics);
             if let IndexLayer::Overlay { edges, .. } = &mut self.layer {
                 *edges = Some(Arc::new(answering));

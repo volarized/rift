@@ -388,7 +388,11 @@ impl<'input, 'walk, 'held> LocalDeclarations<'input, 'walk, 'held> {
                         }
                     })
                 {
-                    scratch.take(3 * size_of::<String>() + name.len())?;
+                    scratch.reserve(
+                        3 * size_of::<String>() + name.len(),
+                        file.path.as_str(),
+                        &name,
+                    )?;
                     members.insert(name);
                 }
             }

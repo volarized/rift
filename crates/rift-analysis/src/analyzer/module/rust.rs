@@ -184,6 +184,7 @@ pub(super) fn prepare_with(
     thread_locals::retain_public(&mut prepared);
     module_sources::retain(input, &inventory, &declaring, &admitted, &mut prepared);
     macro_methods::retain(input, selected, &configurations, &admitted, &mut prepared);
+    let exports = crate::resolution_budget::Lookup::start();
     local_exports(
         input,
         selected,
@@ -192,6 +193,7 @@ pub(super) fn prepare_with(
         &mut prepared,
         rows,
     );
+    prepared.limited_exports = exports.out_of_memory();
     for (path, namespace) in &assigned {
         if namespace.len() == 1 {
             retain_root_anchor(input, path, &inventory, namespace, &mut prepared);
@@ -3085,8 +3087,8 @@ fn local_exports(
         &mut declarations,
         requested,
         &mut scratch,
-        |request, glob| {
-            let (namespace, (path, range, name, _, _)) = &request;
+        |request, fits, glob| {
+            let (namespace, (path, range, name, _, _)) = request;
             let Some(identity) = export_identity(input, namespace, name) else {
                 return;
             };
@@ -3094,17 +3096,18 @@ fn local_exports(
                 return;
             };
             let admitted = modules.admitted(file, *range);
-            if admitted.is_none() {
+            if admitted != Some(false) && (!fits || admitted.is_none()) {
                 refused.insert(identity.clone());
             }
-            pending.push((request, identity, file, admitted, glob));
+            if fits {
+                pending.push((request.clone(), identity, file, admitted, glob));
+            }
         },
         &mut work,
     )
     .is_none()
     {
-        let _ = scratch.refuse::<()>();
-        return;
+        prepared.unresolved_exports = true;
     }
     #[cfg(test)]
     EXPORT_WORK.set((work, 0));
@@ -3307,7 +3310,7 @@ impl ExportRequests {
         let mut claims = BTreeMap::<_, Bindings>::new();
         let mut ambiguous = std::collections::BTreeSet::new();
         for (index, (request, identity, file, admitted, _)) in requests.iter().enumerate() {
-            scratch.take(0)?;
+            scratch.ready()?;
             if refused.contains(identity) || *admitted != Some(true) {
                 continue;
             }
@@ -3375,7 +3378,7 @@ impl ExportRequests {
                     .into_iter()
                     .flatten()
                 {
-                    scratch.take(0)?;
+                    scratch.ready()?;
                     if !can_forward(&requests[index], &requests[reader]) {
                         continue;
                     }

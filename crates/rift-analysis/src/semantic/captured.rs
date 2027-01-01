@@ -272,6 +272,7 @@ pub struct PreparedProjectSemantics<'source> {
     binding_dependents: Arc<BTreeMap<String, BTreeSet<String>>>,
     typescript_resolution: Arc<crate::analyzer::module::typescript::ResolutionModes>,
     cargo_manifests: Arc<CargoManifests>,
+    limited_exports: bool,
     rust_module_cache: Option<Arc<RustModuleCache>>,
     typescript_module_cache: Option<Arc<TypeScriptModuleCache>>,
     python_module_cache: Option<Arc<PythonModuleCache>>,
@@ -445,6 +446,9 @@ impl PreparedProjectSemantics<'_> {
         }
         if pass == StaticPass::Deferred && admitted_all {
             built.semantics.defer_static_resolution(&sources);
+        }
+        if self.limited_exports {
+            built.semantics.note_limited_exports();
         }
         let graph = &built.semantics.graph;
         let moved = source_publication
@@ -845,6 +849,7 @@ impl WorkspaceSemantics {
             }
         )?;
         Ok(PlacedModules {
+            limited_exports: namespace.limited_exports,
             rows,
             binding_dependents: namespace.binding_dependents,
             rust,
@@ -1110,6 +1115,7 @@ impl WorkspaceSemantics {
             binding_dependents: modules.binding_dependents,
             typescript_resolution,
             cargo_manifests,
+            limited_exports: modules.limited_exports,
             rust_module_cache: modules.rust,
             typescript_module_cache: modules.typescript,
             python_module_cache: modules.python,
@@ -1680,6 +1686,7 @@ impl PlacedTree {
 
 /// The modules of a tree with the placement of each document in them.
 struct PlacedModules {
+    limited_exports: bool,
     rows: ProjectPlacements,
     binding_dependents: Arc<BTreeMap<String, BTreeSet<String>>>,
     rust: Option<Arc<RustModuleCache>>,
@@ -1804,6 +1811,7 @@ impl PlacedModules {
         }
         Some(Self {
             rows,
+            limited_exports: false,
             binding_dependents: Arc::clone(&own.binding_dependents),
             rust: rust.map(Arc::clone),
             typescript: own.typescript_module_cache.clone(),

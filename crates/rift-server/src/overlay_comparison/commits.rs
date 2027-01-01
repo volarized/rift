@@ -1148,3 +1148,76 @@ in_parts! {
     an_angular_commit_answers_everything_as_a_clean_checkout:
         compare_every_answer(&ANGULAR_COMMITS) in first second third;
 }
+
+#[test]
+fn refused_lookup_in_a_commit_is_retried_on_the_next_read() -> TestResult {
+    let files = [
+        (
+            "package.json",
+            r#"{"name":"app","version":"1.0.0","type":"module"}"#,
+        ),
+        (
+            "run.ts",
+            "function leaf() {} export function run() { leaf(); }",
+        ),
+    ];
+    let checkouts = LinkedWorktree::of(&[("main", &files)])?;
+    checkouts.edit_main(&[("run.ts", Some("export function run() {}"))])?;
+    let main = checkouts.whole_main()?;
+    let read = || in_memory(&main, WorkspaceIndexLimits::default());
+    let calls_leaf = |service: &ReadService| {
+        service.index().static_uses().any(|used| {
+            used.kind == rift_protocol::read::EdgeKind::Calls
+                && matches!(used.target, NormalizedTarget::Symbol(target)
+                    if target.as_str().ends_with("#leaf"))
+        })
+    };
+    let first = rift_analysis::ResolutionBudget::new(1, || false)
+        .enter(read)?
+        .ok_or("commit under the edited checkout")?;
+    assert!(!calls_leaf(&first));
+    let second = read()?.ok_or("read the commit again")?;
+    assert!(calls_leaf(&second));
+    let third = read()?.ok_or("reuse the complete commit")?;
+    assert!(Arc::ptr_eq(
+        &second.workspace_index_handle(),
+        &third.workspace_index_handle()
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_prepared_limited_commit_is_delivered_before_a_retry() -> TestResult {
+    let files = [
+        (
+            "package.json",
+            r#"{"name":"app","version":"1.0.0","type":"module"}"#,
+        ),
+        (
+            "run.ts",
+            "function leaf() {} export function run() { leaf(); }",
+        ),
+    ];
+    let checkouts = LinkedWorktree::of(&[("main", &files)])?;
+    checkouts.edit_main(&[("run.ts", Some("export function run() {}"))])?;
+    let main = checkouts.whole_main()?;
+    main.expect_first_comparison(
+        SourceVisibility::default(),
+        TextFileInclusion::default(),
+        LanguageFileSelections::default(),
+    );
+    rift_analysis::ResolutionBudget::new(1, || false).enter(|| main.prepare_commit(&|| false))?;
+    let read = || in_memory(&main, WorkspaceIndexLimits::default());
+    let first = read()?.ok_or("prepared commit")?;
+    assert!(
+        first.index().has_limited_lookups(),
+        "use the finished preparation"
+    );
+    let next = read()?.ok_or("commit read again")?;
+    assert!(!next.index().has_limited_lookups());
+    assert!(next.index().static_uses().any(|used| {
+        used.kind == rift_protocol::read::EdgeKind::Calls
+            && matches!(used.target, NormalizedTarget::Symbol(target) if target.as_str().ends_with("#leaf"))
+    }));
+    Ok(())
+}

@@ -136,6 +136,10 @@ pub(crate) struct StaticOccurrence {
 pub(crate) struct StaticResolution {
     /// A stopped pass must never become part of a publication.
     pub(crate) cancelled: bool,
+    /// Publish this pass, but ask its unanswered questions again at the next build.
+    pub(crate) limited: bool,
+    /// An overlay may take all Rust rows from the base only if those lookups finished.
+    pub(crate) rust_limited: bool,
     pub(crate) occurrences: OccurrenceRows,
     /// Syntactic local candidates proved to be imported constant patterns.
     pub(crate) rust_pattern_locals: BTreeSet<rift_protocol::identity::SymbolAddress>,
@@ -575,6 +579,7 @@ fn resolve_by_prepared<'source>(
         return unavailable;
     };
     let mut resolution = StaticResolution {
+        limited: index.python.limited,
         unavailable_sources: index.unavailable_sources,
         edge_calls,
         ..StaticResolution::default()
@@ -908,6 +913,16 @@ struct Work {
     jvm: jvm::Guard,
 }
 
+impl crate::resolution_budget::Scratch {
+    fn at(&mut self, bytes: usize, file: &File<'_>, range: ByteRange) -> Option<()> {
+        self.reserve(
+            bytes,
+            file.document.path.as_str(),
+            file.text(range).unwrap_or_default(),
+        )
+    }
+}
+
 impl Work {
     fn new() -> Self {
         Self {
@@ -947,7 +962,9 @@ impl Work {
                 file.document.path.as_str().as_ptr() as usize,
                 range,
             );
-            if scratch.take(5 * std::mem::size_of_val(&key)).is_none()
+            if scratch
+                .at(5 * std::mem::size_of_val(&key), file, range)
+                .is_none()
                 || !self.javascript_active.insert(key)
             {
                 break None;
@@ -982,7 +999,7 @@ impl Work {
             file.document.path.as_str().as_ptr() as usize,
             range,
         );
-        self.scratch.take(0)?;
+        self.scratch.ready()?;
         if !self.javascript_active.insert(key) {
             return None;
         }
@@ -991,17 +1008,46 @@ impl Work {
         result
     }
 
-    fn python_lookup<T>(&mut self, lookup: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+    /// Only start a retry at an outer question, where no suspended caller
+    /// depends on a cached answer to make progress.
+    fn with_cached_answers<T>(&mut self, mut read: impl FnMut(&mut Self) -> T) -> T {
+        if !self.scratch.is_empty() {
+            if let Some(result) = crate::resolution_budget::Lookup::try_cached(|| read(self)) {
+                return result;
+            }
+            self.discard_answers();
+        }
+        read(self)
+    }
+
+    fn discard_answers(&mut self) {
+        self.javascript_reads = javascript_lookups::Reads::default();
+        self.python_reads.discard();
+        self.scratch = crate::resolution_budget::Scratch::new();
+    }
+
+    fn python_lookup<T>(&mut self, mut lookup: impl FnMut(&mut Self) -> Option<T>) -> Option<T> {
         if self.python_reads.waits() {
             return None;
         }
-        self.scratch.take(0)?;
+        self.scratch.ready()?;
+        let attempt = crate::resolution_budget::Lookup::start();
         self.python_depth += 1;
-        let result = lookup(self);
+        let result = if self.python_depth == 1 {
+            self.with_cached_answers(lookup)
+        } else {
+            lookup(self)
+        };
         self.python_depth -= 1;
+        if attempt.refused() {
+            if self.python_depth == 0 {
+                self.discard_answers();
+            }
+            return None;
+        }
         if self.python_depth == 0 {
             let incomplete = self.python_reads.refusals.cuts != 0;
-            self.python_reads.end();
+            self.python_reads.end(&mut self.scratch);
             if incomplete {
                 return None;
             }
@@ -1013,18 +1059,22 @@ impl Work {
     /// on it states none.
     fn python_expression<T>(
         &mut self,
-        file: &str,
-        mut range: ByteRange,
+        file: &File<'_>,
+        range: ByteRange,
         mut lookup: impl FnMut(&mut Self, ByteRange, &mut Option<ByteRange>) -> Option<T>,
     ) -> Option<T> {
         // Keep aliases active until the last expression answers. A long chain
         // spends scratch space, without a stack frame per assignment.
         self.python_lookup(|work| {
+            let mut range = range;
             let mut active = Vec::new();
             let mut scratch = crate::resolution_budget::Scratch::new();
             let result = loop {
-                let key = (file.as_ptr() as usize, range);
-                if scratch.take(5 * std::mem::size_of_val(&key)).is_none() {
+                let key = (file.document.path.as_str().as_ptr() as usize, range);
+                if scratch
+                    .at(5 * std::mem::size_of_val(&key), file, range)
+                    .is_none()
+                {
                     break None;
                 }
                 if !work.python_expressions.insert(key) {
@@ -3684,7 +3734,9 @@ impl<'source> Index<'source> {
                 },
             );
         }
+        let attempt = crate::resolution_budget::Lookup::start();
         let deferred_references = self.resolve_file(file, &mut work, &mut resolution);
+        resolution.limited |= attempt.out_of_memory();
         let used = work.used;
         #[cfg(test)]
         self.performed
@@ -3713,8 +3765,9 @@ impl<'source> Index<'source> {
             if replay::jvm::is_jvm(file.language)
                 && let Some((occurrence, further)) = self.jvm_call_occurrences(file, call, work)
             {
-                return Some((Some(occurrence), further, None));
+                return Some(Ok((Some(occurrence), further, None)));
             }
+            let attempt = crate::resolution_budget::Lookup::start();
             let mut occurrence = self.call_occurrence(file, call, work);
             if file
                 .document
@@ -3724,8 +3777,11 @@ impl<'source> Index<'source> {
             {
                 occurrence.edge_from = self.javascript_call_from(file, call.range, work);
             }
+            if attempt.refused() {
+                return Some(Err(attempt.out_of_memory()));
+            }
             if occurrence.is_some() {
-                return Some((occurrence, Vec::new(), None));
+                return Some(Ok((occurrence, Vec::new(), None)));
             }
             let external = self.external_call(file, call, work).and_then(|target| {
                 self.external_occurrence(
@@ -3737,46 +3793,39 @@ impl<'source> Index<'source> {
                     work,
                 )
             });
-            Some((None, Vec::new(), external))
+            Some(if attempt.refused() {
+                Err(attempt.out_of_memory())
+            } else {
+                Ok((None, Vec::new(), external))
+            })
         });
         if file.language == Some(ShippedLanguage::Rust) {
             file.rust_call_owners.finish();
         }
         let mut test = None;
         for (call, found) in calls.iter().zip(found) {
-            let Some((occurrence, further, external)) = found else {
+            let Some(found) = found else {
                 continue;
+            };
+            let (occurrence, further, external) = match found {
+                Ok(found) => found,
+                Err(retry) => {
+                    // A parallel piece has its own refusal counters.
+                    result.limited |= retry;
+                    let unit = file.document.placement.unit();
+                    if let Some(coverage) = result.edge_calls.get_mut(unit) {
+                        coverage.unresolved.push(call.range);
+                    }
+                    result.record_unit_kind(unit, None, EdgeKind::Calls);
+                    continue;
+                }
             };
             if let Some(external) = external {
                 result.external.push(external);
                 continue;
             }
-            if occurrence.is_none()
-                && call.callee == rift_syntax::StaticCallee::Direct
-                && file
-                    .document
-                    .language()
-                    .is_some_and(ShippedLanguage::is_ecmascript)
-            {
-                result.javascript_lexical_alias_candidates.push(*call);
-            }
-            if occurrence.is_none()
-                && !file.facts.assigned_calls().is_empty()
-                && matches!(call.callee, rift_syntax::StaticCallee::Member { .. })
-            {
-                result
-                    .javascript_assigned_members
-                    .push(javascript::AssignedMemberSite::Call(*call));
-            }
-            if occurrence.is_none()
-                && !file.rust_extern_aliases.is_empty()
-                && call.callee == rift_syntax::StaticCallee::Qualified
-            {
-                result
-                    .rust_extern_candidates
-                    .entry(file.document.placement.unit().clone())
-                    .or_default()
-                    .push(*call);
+            if occurrence.is_none() {
+                result.defer_call(file, call);
             }
             if !occurrence
                 .iter()
@@ -3823,7 +3872,13 @@ impl<'source> Index<'source> {
                 continue;
             }
             work.charge();
-            let occurrence = self.edge_heritage_occurrence(file, edge, work);
+            let attempt = crate::resolution_budget::Lookup::start();
+            let occurrence =
+                work.with_cached_answers(|work| self.edge_heritage_occurrence(file, edge, work));
+            if attempt.refused() {
+                result.record_kind(None, edge.kind);
+                continue;
+            }
             if occurrence.is_none()
                 && let Some(external) = self.external_heritage(file, edge, work)
             {
@@ -3893,7 +3948,13 @@ impl<'source> Index<'source> {
                 continue;
             }
             work.charge();
-            if let Some((range, target)) = self.import_target(file, binding, work) {
+            let attempt = crate::resolution_budget::Lookup::start();
+            let imported = self.import_target(file, binding, work);
+            if attempt.refused() {
+                result.record_unit_kind(file.document.placement.unit(), None, EdgeKind::Imports);
+                continue;
+            }
+            if let Some((range, target)) = imported {
                 let mut written = None;
                 let occurrence = target.and_then(|target| {
                     if file.language == Some(ShippedLanguage::Rust) {
@@ -4194,7 +4255,14 @@ impl<'source> Index<'source> {
         }
         match file.language {
             Some(language) if language.is_ecmascript() => self.javascript_call(file, call, work),
-            Some(ShippedLanguage::Rust) => self.rust().call(file, call, work),
+            Some(ShippedLanguage::Rust) => {
+                #[cfg(test)]
+                work.scratch.charge_call(
+                    file.document.path.as_str(),
+                    file.text(call.callee_range).unwrap_or_default(),
+                )?;
+                self.rust().call(file, call, work)
+            }
             Some(ShippedLanguage::Python) => self.edge_python_call(file, call, work),
             _ => None,
         }
@@ -4217,7 +4285,9 @@ impl<'source> Index<'source> {
             StaticBindingKind::PythonImport { .. } | StaticBindingKind::PythonModule { .. } => {
                 Some((
                     binding.name,
-                    self.edge_python_binding_target(file, binding, work),
+                    work.with_cached_answers(|work| {
+                        self.edge_python_binding_target(file, binding, work)
+                    }),
                 ))
             }
             _ => None,
@@ -4294,6 +4364,32 @@ impl<'source> Index<'source> {
 }
 
 impl StaticResolution {
+    /// Keep candidates that a later pass can answer once it has seen the other files.
+    fn defer_call(&mut self, file: &File<'_>, call: &StaticCall) {
+        if call.callee == rift_syntax::StaticCallee::Direct
+            && file
+                .document
+                .language()
+                .is_some_and(ShippedLanguage::is_ecmascript)
+        {
+            self.javascript_lexical_alias_candidates.push(*call);
+        }
+        if !file.facts.assigned_calls().is_empty()
+            && matches!(call.callee, rift_syntax::StaticCallee::Member { .. })
+        {
+            self.javascript_assigned_members
+                .push(javascript::AssignedMemberSite::Call(*call));
+        }
+        if !file.rust_extern_aliases.is_empty()
+            && call.callee == rift_syntax::StaticCallee::Qualified
+        {
+            self.rust_extern_candidates
+                .entry(file.document.placement.unit().clone())
+                .or_default()
+                .push(*call);
+        }
+    }
+
     /// Adds the Python stages between the deferred references and the module specifiers.
     fn append_python_tail(&mut self) {
         self.python_initializer_start = self.append_python_rows(PythonStage::AttrsKeywords);
@@ -4341,8 +4437,15 @@ impl StaticResolution {
         }
     }
 
+    pub(crate) fn note_limited_rust(&mut self) {
+        self.limited = true;
+        self.rust_limited = true;
+    }
+
     /// Adds one file's full result after the results of the files before it.
     fn join(&mut self, file: &File<'_>, mut apart: Self) {
+        self.limited |= apart.limited;
+        self.rust_limited |= apart.limited && file.language == Some(ShippedLanguage::Rust);
         self.occurrences.append_unsealed(&mut apart.occurrences);
         self.rust_pattern_locals
             .append(&mut apart.rust_pattern_locals);

@@ -61,6 +61,8 @@ pub(super) struct CommitSnapshot {
     pub(super) source_key: SourceStateKey,
     pub(super) configuration: ConfigurationFileState,
     pub(super) documentation: rift_index::SnapshotDocumentation,
+    /// The queue that holds this result until a reader takes it.
+    pub(super) store: Weak<CommitSnapshots>,
     /// Only memory lookups can join an unfinished probe. A queued preparation
     /// can use its result once ready, but must never wait for a cancelled reader.
     pub(super) memory_probe: Option<tokio::sync::OnceCell<bool>>,
@@ -78,6 +80,34 @@ impl CommitSnapshot {
             && self.source_key == wanted.source_key
             && self.configuration == wanted.configuration
             && self.documentation.serves(wanted.documentation)
+    }
+
+    fn limited(&self) -> bool {
+        self.reads.get().is_some_and(|result| {
+            result
+                .as_ref()
+                .is_ok_and(|reads| reads.workspace_index_handle().has_limited_lookups())
+        })
+    }
+
+    /// The first delivery releases the queue's copy. Readers that already
+    /// joined this preparation still own their handles to the same result.
+    fn delivered(&self) {
+        let Some(store) = self.store.upgrade() else {
+            return;
+        };
+        let mut state = store
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state
+            .ready
+            .as_ref()
+            .is_some_and(|(_, ready)| std::ptr::eq(ready.as_ref(), self))
+        {
+            state.ready = None;
+            store.changed.notify_one();
+        }
     }
 
     pub(super) fn progress(&self) -> String {
@@ -117,6 +147,9 @@ impl CommitSnapshot {
                 tokio::pin!(changed);
                 changed.as_mut().enable();
                 if let Some(reads) = self.reads.get() {
+                    if self.limited() {
+                        self.delivered();
+                    }
                     return reads
                         .clone()
                         .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read));
@@ -154,11 +187,13 @@ impl Snapshots {
             .iter()
             .cloned()
             .chain(self.waiting.iter().cloned())
+            .chain(self.ready.iter().map(|(_, ready)| Arc::clone(ready)))
             .chain(
                 self.held
                     .iter()
                     .filter_map(Weak::upgrade)
-                    .filter(|held| wanted.memory_probe.is_some() || held.reads.get().is_some()),
+                    .filter(|held| wanted.memory_probe.is_some() || held.reads.get().is_some())
+                    .filter(|held| !held.limited()),
             )
             .find(|held| held.serves(wanted))
         {
@@ -266,7 +301,7 @@ impl CommitSnapshots {
 
     fn register(
         self: &Arc<Self>,
-        wanted: CommitSnapshot,
+        mut wanted: CommitSnapshot,
         stopping: CancellationToken,
         idle: Duration,
         build: impl FnOnce(&CommitSnapshot) -> Result<CommitBuild, ToolFailure>,
@@ -289,6 +324,7 @@ impl CommitSnapshots {
                 .tool_failure(wire::ErrorPhase::Read)
                 .fail();
         }
+        wanted.store = Arc::downgrade(self);
         let build = build(&wanted)?;
         *wanted
             .build
@@ -373,15 +409,19 @@ impl CommitSnapshots {
                         .error())
                 });
                 let success = result.is_ok();
-                let _ = snapshot.reads.set(result);
                 let mut state = self
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Publish and retain under the same lock that delivery takes.
+                // A fast reader cannot release a result before it is retained.
+                let _ = snapshot.reads.set(result);
                 state.active = state.waiting.pop_front();
                 if success && !stopping.is_cancelled() {
                     state.ready = Some((Instant::now() + idle, Arc::clone(&snapshot)));
-                    state.held.push(Arc::downgrade(&snapshot));
+                    if !snapshot.limited() {
+                        state.held.push(Arc::downgrade(&snapshot));
+                    }
                 }
                 drop(state);
                 snapshot.changed.notify_waiters();
@@ -433,6 +473,7 @@ mod tests {
             source_key: SourceStateKey::Commit,
             configuration: ConfigurationFileState::Missing,
             documentation: rift_index::SnapshotDocumentation::LeftOut,
+            store: std::sync::Weak::new(),
             memory_probe: None,
             reads: OnceLock::new(),
             changed: tokio::sync::Notify::new(),
@@ -1048,6 +1089,66 @@ mod tests {
             );
             stop.cancel();
             task.ok_or("owned snapshot task")?.await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_limited_commit_waits_for_its_readers() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(
+            directory.path().join("run.ts"),
+            "function leaf() {} export function run() { leaf(); }",
+        )?;
+        let partial =
+            rift_analysis::ResolutionBudget::new(1, || false).enter(|| reads(directory.path()))?;
+        assert!(partial.workspace_index_handle().has_limited_lookups());
+        let store = Arc::new(CommitSnapshots::default());
+        let stop = CancellationToken::new();
+        let idle = Duration::from_secs(60);
+        let built = Arc::clone(&partial);
+        let (release, held) = tokio::sync::oneshot::channel();
+        let (first, task) = store.register(wanted("HEAD"), stop.clone(), idle, |_| {
+            Ok(Box::pin(async move {
+                let _ = held.await;
+                Ok(built)
+            }))
+        })?;
+        let refusal = first
+            .wait(Instant::now())
+            .await
+            .expect_err("the reader times out");
+        assert!(refusal.to_string().contains("Asking again"));
+        drop(first);
+        release.send(()).map_err(|()| "release the build")?;
+        while active_revision(&store).is_some() {
+            tokio::task::yield_now().await;
+        }
+        let ask_again = || {
+            store.register(wanted("HEAD"), stop.clone(), idle, |_| {
+                panic!("the finished commit must be handed to the reader")
+            })
+        };
+        let (later, _) = ask_again()?;
+        let (joined, _) = ask_again()?;
+        assert!(Arc::ptr_eq(&later, &joined));
+        for reader in [&later, &joined] {
+            assert!(Arc::ptr_eq(&reader.wait(Instant::now()).await?, &partial));
+        }
+        assert!(store.state.lock().expect("state").ready.is_none());
+        let complete = reads(directory.path())?;
+        let built = Arc::clone(&complete);
+        let (next, another) = store.register(wanted("HEAD"), stop.clone(), idle, |_| {
+            Ok(Box::pin(async move { Ok(built) }))
+        })?;
+        assert!(Arc::ptr_eq(
+            &next.wait(Instant::now() + idle).await?,
+            &complete
+        ));
+        stop.cancel();
+        task.ok_or("first task")?.await?;
+        if let Some(task) = another {
+            task.await?;
         }
         Ok(())
     }

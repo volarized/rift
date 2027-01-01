@@ -179,8 +179,11 @@ impl<'source> Index<'source> {
         let mut visited = BTreeSet::new();
         // A declaration met twice is an alias cycle, which names no type.
         loop {
-            if !work.javascript_walk_step(start)
-                || !visited.insert((current.file.path, current.symbol.qualified_name.as_str()))
+            if !work.javascript_walk_step(
+                start,
+                file.document.path.as_str(),
+                file.text(annotation).unwrap_or_default(),
+            ) || !visited.insert((current.file.path, current.symbol.qualified_name.as_str()))
             {
                 return None;
             }
@@ -693,7 +696,11 @@ impl<'source> Index<'source> {
         let mut seen = BTreeSet::new();
         // Follow each alias or selected property once, including across imports.
         while let Some((source, range, joined)) = pending.pop() {
-            if !work.javascript_walk_step(start) {
+            if !work.javascript_walk_step(
+                start,
+                file.document.path.as_str(),
+                file.text(written).unwrap_or_default(),
+            ) {
                 return WrittenClass::Absent;
             }
             if !seen.insert((source.document.path, range, joined)) {
@@ -708,7 +715,11 @@ impl<'source> Index<'source> {
                 TypeOperands::Names(names) => names,
             };
             for (name, intersected) in names {
-                if !work.javascript_walk_step(start) {
+                if !work.javascript_walk_step(
+                    start,
+                    file.document.path.as_str(),
+                    file.text(written).unwrap_or_default(),
+                ) {
                     return WrittenClass::Absent;
                 }
                 let Some(written) = range_in(range, &name) else {

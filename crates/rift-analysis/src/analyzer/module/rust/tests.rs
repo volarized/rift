@@ -8446,7 +8446,7 @@ fn nested_initializer_impl_uses_the_nearest_type_or_import() {
 }
 
 #[test]
-fn glob_fanout_is_complete_or_the_publication_is_refused() {
+fn a_refused_glob_never_publishes_a_partial_set_of_names() {
     let source = "pub mod base { pub struct A; pub struct B; }
         pub mod one { pub use crate::base::*; }
         pub mod two { pub use crate::base::*; }";
@@ -8454,12 +8454,19 @@ fn glob_fanout_is_complete_or_the_publication_is_refused() {
     let enough = crate::ResolutionBudget::new(1 << 20, || false);
     assert_eq!(enough.checked(resolve).expect("all exports").len(), 4);
     let small = crate::ResolutionBudget::new(1, || false);
-    assert_eq!(
-        small.checked(resolve).expect_err("reservation").slug(),
-        rift_error::errors::core::server_memory_limit()
-            .error()
-            .slug()
+    assert!(
+        small
+            .checked(resolve)
+            .expect("other declarations remain available")
+            .is_empty()
     );
+    let source = format!("pub use crate::base::A as Kept; {source}");
+    let narrow = crate::ResolutionBudget::new(4096, || false);
+    let exports = narrow
+        .checked(|| library_exports(&source))
+        .expect("publish explicit exports");
+    assert!(exports.iter().any(|(name, _)| name.ends_with("#Kept")));
+    assert!(exports.len() < 5);
     let checks = std::sync::atomic::AtomicUsize::new(0);
     let ended = crate::ResolutionBudget::new(1 << 20, move || {
         checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 2

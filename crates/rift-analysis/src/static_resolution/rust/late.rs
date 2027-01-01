@@ -87,6 +87,7 @@ pub(in crate::static_resolution) struct RustLate {
     pattern_locals: BTreeSet<SymbolAddress>,
     omitted: BTreeMap<EdgeKind, u64>,
     unresolved_sites: usize,
+    limited: bool,
     used: usize,
     bytes: usize,
 }
@@ -117,6 +118,7 @@ impl RustLate {
             pattern_locals: self.pattern_locals.clone(),
             omitted: self.omitted.clone(),
             unresolved_sites: self.unresolved_sites,
+            limited: self.limited,
             used: self.used,
             bytes: self.bytes,
         })
@@ -164,6 +166,9 @@ impl RustLate {
 
     /// Adds the counts of these passes. The sites that got a target leave them first.
     fn count_into(&self, resolution: &mut StaticResolution) {
+        if self.limited {
+            resolution.note_limited_rust();
+        }
         let mut coverage = resolution.edge_calls.get_mut(&self.unit);
         let recovered = self.recovered.len();
         if recovered != 0 {
@@ -340,6 +345,7 @@ impl<'source> Index<'source> {
             pattern_locals: std::mem::take(&mut apart.rust_pattern_locals),
             omitted: std::mem::take(&mut apart.omitted),
             unresolved_sites: apart.unresolved_sites,
+            limited: apart.limited,
             used: work.used,
             bytes: 0,
         };
