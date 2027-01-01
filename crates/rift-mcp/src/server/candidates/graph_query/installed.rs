@@ -37,6 +37,7 @@ pub(in crate::server) struct InstalledTarget {
     pub(super) revision: Revision,
     pub(super) unit: SourceAddress,
     pub(super) target_source: SourceUnitSpan,
+    source_map: Option<Arc<rift_protocol::index::SourceByteMap>>,
     pub(in crate::server) source: Arc<String>,
     sources: Arc<Sources>,
     pub(super) aliases: Arc<BTreeSet<SymbolAddress>>,
@@ -578,7 +579,7 @@ impl InstalledTarget {
         };
         let mut target_source = SourceUnitSpan {
             unit: selected.unit.clone(),
-            range: selected.range.clone(),
+            range: captured.file.file().original_range(selected.range.clone()),
         };
         let unit = rift_protocol::source_bytes::selected_source_address(
             &target_source,
@@ -609,11 +610,31 @@ impl InstalledTarget {
                 .unwrap_or_default(),
             unit,
             target_source,
+            source_map: captured.file.file().source_byte_map(),
             source,
             sources: Arc::clone(&captured.sources),
             records: captured.stats.clone(),
             declarations,
         })
+    }
+
+    // Only Rust follows installed modules into other files. The Python byte
+    // map belongs to the selected document alone.
+    fn unit_map(&self, unit: &SourceAddress) -> Option<&rift_protocol::index::SourceByteMap> {
+        self.source_map.as_deref().filter(|_| *unit == self.unit)
+    }
+
+    /// Select text with the engine's UTF-8 positions even when a graph
+    /// location refers to bytes of a single-byte source.
+    pub(super) fn decoded_range(
+        &self,
+        unit: &SourceAddress,
+        range: &rift_protocol::read::TextRange,
+    ) -> Result<rift_protocol::read::TextRange, RiftError> {
+        match self.unit_map(unit) {
+            Some(map) => map.decoded_range(range).ok_or_else(coverage_failure),
+            None => Ok(range.clone()),
+        }
     }
 
     /// The kept declaration, without asking a language engine.
@@ -632,8 +653,9 @@ impl InstalledTarget {
             CalleePackage::StandardLibrary(_) => return Err(coverage_failure()),
         };
         let range = &self.target_source.range;
-        let start = usize::try_from(range.start).map_err(|_| coverage_failure())?;
-        let end = usize::try_from(range.end).map_err(|_| coverage_failure())?;
+        let decoded = self.decoded_range(&self.unit, range)?;
+        let start = usize::try_from(decoded.start).map_err(|_| coverage_failure())?;
+        let end = usize::try_from(decoded.end).map_err(|_| coverage_failure())?;
         let before = self.source.get(..start).ok_or_else(coverage_failure)?;
         let text = self.source.get(start..end).ok_or_else(coverage_failure)?;
         Ok(SymbolCandidate {
@@ -749,9 +771,13 @@ impl InstalledTarget {
                 } else {
                     None
                 };
+                let original = match self.unit_map(&declaration.unit) {
+                    Some(map) => map.original_range(range).ok_or_else(coverage_failure)?,
+                    None => range.clone(),
+                };
                 let location = SyntaxLocation {
                     unit: &declaration.unit,
-                    range,
+                    range: &original,
                 };
                 let Some(kind) = declaration.kind.as_deref() else {
                     dataset.insert_contribution_excerpt(id, &revision, location, index, source)?;

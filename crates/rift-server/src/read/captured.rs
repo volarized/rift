@@ -104,14 +104,17 @@ pub struct CapturedEdges {
 impl CapturedEdges {
     /// Reads the owned static records in project files. Candidates of one symbol and repeated
     /// expansions of one expression are one edge.
-    pub(crate) fn new(records: &[StoredOccurrence]) -> Result<Self, RiftError> {
+    pub(crate) fn new(
+        index: &rift_index::WorkspaceIndex,
+        records: &[StoredOccurrence],
+    ) -> Result<Self, RiftError> {
         let mut found = BTreeMap::new();
         let mut modules = BTreeMap::new();
         for record in records {
             let (Some(owner), EdgeProvider::Static) = (&record.owner, record.provider) else {
                 continue;
             };
-            let Some(occurrence) = binding(&record.source, SourceRange::new)? else {
+            let Some(occurrence) = binding(index, &record.source, SourceRange::new)? else {
                 continue;
             };
             let from = &owner.candidate.owner;
@@ -121,8 +124,11 @@ impl CapturedEdges {
                     .or_insert_with(|| from.clone());
             }
             let key = record.key.split('#').next().unwrap_or_default();
+            let callee = key_range(key)
+                .map(|range| decoded(index, occurrence.unit(), range.start, range.end))
+                .transpose()?;
             let target_source = match &record.target.source {
-                Some(source) => binding(source, SourceRange::restore)?,
+                Some(source) => binding(index, source, SourceRange::restore)?,
                 None => None,
             };
             for &kind in &record.kinds {
@@ -143,7 +149,7 @@ impl CapturedEdges {
                     to: to.clone(),
                     kind,
                     occurrence: occurrence.clone(),
-                    callee: (kind == EdgeKind::Calls).then(|| key_range(key)).flatten(),
+                    callee: (kind == EdgeKind::Calls).then_some(callee).flatten(),
                     target_source: target_source.clone(),
                     target_revision: record.target.revision.clone(),
                     target_owner: None,
@@ -220,6 +226,7 @@ impl CapturedEdges {
 /// The project unit and byte range of `source`, which `range_of` checks; `None` outside
 /// project files or without a range. A use is never empty; the module of an empty file is.
 fn binding(
+    index: &rift_index::WorkspaceIndex,
     source: &SourceAddress,
     range_of: fn(u64, u64) -> Result<SourceRange, RiftError>,
 ) -> Result<Option<DeclarationBinding>, RiftError> {
@@ -229,10 +236,36 @@ fn binding(
         return Ok(None);
     };
     let unit = SourceUnitId::for_project(&ProjectPath::new(path)?)?;
+    let at = decoded(index, &unit, range.start, range.end)?;
     Ok(Some(DeclarationBinding::new(
         unit,
-        range_of(range.start, range.end)?,
+        range_of(at.start, at.end)?,
     )))
+}
+
+/// Stored occurrences are public addresses. Matching against syntax and
+/// engine locations uses decoded offsets until the final graph projection.
+fn decoded(
+    index: &rift_index::WorkspaceIndex,
+    unit: &SourceUnitId,
+    start: u64,
+    end: u64,
+) -> Result<rift_syntax::ByteRange, RiftError> {
+    let path = ProjectPath::new(unit.key().as_str())?;
+    let Some(file) = index.file(&path) else {
+        return Ok(rift_syntax::ByteRange { start, end });
+    };
+    let range = file
+        .decoded_range(&rift_protocol::read::TextRange { start, end })
+        .ok_or_else(|| {
+            rift_error::errors::server::search_coverage_unavailable()
+                .operation("captured edges")
+                .error()
+        })?;
+    Ok(rift_syntax::ByteRange {
+        start: range.start,
+        end: range.end,
+    })
 }
 
 /// The byte range an occurrence key spells as `start-end`.

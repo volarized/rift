@@ -7100,13 +7100,17 @@ fn repository_declarations(
     let segment = language.identity_segment();
     let lines = rift_core::line::line_starts(source);
     for symbol in file.syntax().symbols() {
+        let range = file.original_range(rift_protocol::read::TextRange {
+            start: symbol.range.start,
+            end: symbol.range.end,
+        });
         declarations.insert(
             symbol.provider_address(&segment, file.path().as_str()),
             crate::lexical::RepositoryDeclaration {
                 language: language.clone(),
                 exact_kind: rift_core::ExactKind(symbol.kind.to_owned()),
-                start: symbol.range.start,
-                end: symbol.range.end,
+                start: range.start,
+                end: range.end,
                 line: rift_core::line::line_of(&lines, symbol.range.start),
             },
         );
@@ -7214,7 +7218,10 @@ impl WorkspaceIndex {
                 |read| read.identity == *identity,
             ),
             FileIdentity::Stat(stat) => read.is_some_and(|read| {
-                read.stat == *stat && (read.proven || file.content.as_bytes() == bytes)
+                read.stat == *stat
+                    && (read.proven
+                        || rift_core::source_text::decode(Path::new(path.as_str()), bytes)
+                            .is_ok_and(|text| text.as_ref() == file.content()))
             }),
         }
     }
@@ -10720,12 +10727,16 @@ impl WorkspaceIndex {
             Err(error) if read_denied(&error) => return Ok(Some(denied())),
             Err(error) => return Err(error),
         };
-        Ok(Some(FileRecord::Identity(if bytes == held.bytes {
-            held.state
-        } else {
-            held.rewritten_key(&absolute, stat)
-                .file_state(stat.executable())
-        })))
+        Ok(Some(FileRecord::Identity(
+            if rift_core::source_text::decode(&absolute, &bytes)
+                .is_ok_and(|text| text.as_bytes() == held.bytes)
+            {
+                held.state
+            } else {
+                held.rewritten_key(&absolute, stat)
+                    .file_state(stat.executable())
+            },
+        )))
     }
 
     /// Every visible path's record under `policy`, as [`Self::observed_record`] reads it,
@@ -12878,26 +12889,23 @@ fn catalog_file(
             project_path,
         )));
     }
-    if std::str::from_utf8(&bytes).is_err() {
-        let source = std::str::from_utf8(&bytes).expect_err("invalid UTF-8 was detected");
-        let error = errors::index::workspace_invalid_source()
-            .path(&project_path)
-            .source(source)
-            .error();
-        return Ok(IndexRead::left_out(
-            WorkspaceIndexWarning::InvalidUtf8Source {
-                path: project_path,
-                error: Arc::new(error),
-            },
-        ));
-    }
+    let content = match source_utf8(bytes, Path::new(project_path.as_str())) {
+        Ok(content) => content,
+        Err(error) => {
+            return Ok(IndexRead::left_out(
+                WorkspaceIndexWarning::InvalidUtf8Source {
+                    path: project_path,
+                    error: Arc::new(error),
+                },
+            ));
+        }
+    };
     // Bytes other than those the publication read under this same stat: neither the
     // stat nor a Git entry it matches names them, as where no status change time shows a
     // same-length rewrite that restored the modification time.
     let rewritten = held_record
-        .filter(|record| record.holds(before) && record.bytes != bytes)
+        .filter(|record| record.holds(before) && record.bytes != content.as_bytes())
         .map(|record| record.rewritten_key(path, before));
-    let content = source_utf8(bytes, path)?;
     let record = if rewritten.is_some() {
         ReadRecord::unproven(before)
     } else {
@@ -12965,8 +12973,9 @@ pub(crate) fn included_text_file(
     workspace_bytes: &mut usize,
     (identity, executable): (FileIdentity, bool),
 ) -> Result<TextSourceFile, RiftError> {
-    count_workspace_bytes(workspace_bytes, bytes.len(), context_path, limits)?;
+    let original_length = bytes.len();
     let content = source_utf8(bytes, context_path)?;
+    count_workspace_bytes(workspace_bytes, original_length, context_path, limits)?;
     Ok(TextSourceFile::from_identity(
         context_path,
         project_path,
@@ -12977,12 +12986,16 @@ pub(crate) fn included_text_file(
     ))
 }
 
-/// Decides whether bytes read for one claimed file are valid UTF-8 source: the single
+/// Reads the UTF-8 analysis view of one claimed file. This is the single
 /// classification source discovery's request-time capture, index construction, and every
 /// direct file read share. Invalid bytes refuse; the caller decides whether that refusal
 /// fails its own operation outright (a single-file read) or is instead treated as an
 /// omission (a whole-workspace build or capture).
 fn source_utf8(bytes: Vec<u8>, context_path: &Path) -> Result<String, RiftError> {
+    if rift_core::source_text::python_path(context_path) {
+        return rift_core::source_text::decode(context_path, &bytes)
+            .map(std::borrow::Cow::into_owned);
+    }
     // A read grows its buffer geometrically. Keep only the bytes the file used.
     let bytes = if bytes.capacity() == bytes.len() {
         bytes

@@ -122,33 +122,63 @@ const WINDOWS_C1: [char; 32] = [
 /// # Errors
 /// Names the path for an unsupported declaration, a conflicting signature or invalid bytes.
 pub fn decode<'a>(path: &Path, bytes: &'a [u8]) -> Result<Cow<'a, str>, RiftError> {
-    match codec(path, bytes)? {
+    decode_bytes(path, Cow::Borrowed(bytes), usize::MAX)
+}
+
+/// Decodes a bounded file read, reusing the input allocation for UTF-8.
+///
+/// # Errors
+/// Returns the errors of `decode` or refuses input or decoded text over the byte limit.
+pub fn decode_owned(path: &Path, bytes: Vec<u8>, maximum: usize) -> Result<String, RiftError> {
+    decode_bytes(path, Cow::Owned(bytes), maximum).map(Cow::into_owned)
+}
+
+fn decode_bytes<'a>(
+    path: &Path,
+    bytes: Cow<'a, [u8]>,
+    maximum: usize,
+) -> Result<Cow<'a, str>, RiftError> {
+    let too_large = || invalid(path, format!("source exceeds {maximum} bytes"));
+    if bytes.len() > maximum {
+        return Err(too_large());
+    }
+    match codec(path, &bytes)? {
         Codec::Single(encoding) => {
             let mut text = String::with_capacity(bytes.len());
-            for &byte in bytes {
-                if encoding == SourceEncoding::Windows1252 && (0x80..=0x9f).contains(&byte) {
+            for &byte in bytes.iter() {
+                let ch = if encoding == SourceEncoding::Windows1252 && (0x80..=0x9f).contains(&byte)
+                {
                     let ch = WINDOWS_C1[usize::from(byte - 0x80)];
                     if ch == '\0' {
                         return Err(invalid(path, "undefined Windows-1252 byte"));
                     }
-                    text.push(ch);
+                    ch
                 } else {
-                    text.push(char::from(byte));
+                    char::from(byte)
+                };
+                if ch.len_utf8() > maximum - text.len() {
+                    return Err(too_large());
                 }
+                if text.len() + ch.len_utf8() > text.capacity() && text.capacity() > maximum / 2 {
+                    text.reserve_exact(maximum - text.len());
+                }
+                text.push(ch);
             }
             Ok(Cow::Owned(text))
         }
         Codec::Ascii if !bytes.is_ascii() => Err(invalid(path, "non-ASCII byte in ASCII source")),
-        Codec::Utf8 | Codec::Ascii => {
-            std::str::from_utf8(bytes)
-                .map(Cow::Borrowed)
-                .map_err(|error| {
-                    errors::index::workspace_invalid_source()
-                        .path(path)
-                        .source(error)
-                        .error()
-                })
+        Codec::Utf8 | Codec::Ascii => match bytes {
+            Cow::Borrowed(bytes) => std::str::from_utf8(bytes).map(Cow::Borrowed),
+            Cow::Owned(bytes) => String::from_utf8(bytes)
+                .map(Cow::Owned)
+                .map_err(|error| error.utf8_error()),
         }
+        .map_err(|error| {
+            errors::index::workspace_invalid_source()
+                .path(path)
+                .source(error)
+                .error()
+        }),
     }
 }
 

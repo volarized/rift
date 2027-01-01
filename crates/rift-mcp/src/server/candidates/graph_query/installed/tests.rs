@@ -24,6 +24,28 @@ fn declaration_at(
     super::declaration_at(file, &declarations, offset).cloned()
 }
 
+fn installed_package(
+    manager: &str,
+    registry: &str,
+    name: &str,
+) -> Result<
+    (rift_protocol::identity::SymbolNamespace, ContributionOrigin),
+    Box<dyn std::error::Error>,
+> {
+    let package = PackageIdentity {
+        manager: manager.to_owned(),
+        registry: registry.to_owned(),
+        name: name.to_owned(),
+        version: "1.0.0".to_owned(),
+    };
+    let owner = package.namespace()?;
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Dependency { package }),
+        SourceKind::Authored,
+    )?;
+    Ok((owner, origin))
+}
+
 #[test]
 fn installed_declarations_use_original_namespace_and_engine_position() -> TestResult {
     let cases = [
@@ -50,6 +72,17 @@ fn installed_declarations_use_original_namespace_and_engine_position() -> TestRe
             "",
         ),
         (
+            "pypi",
+            "pypi.org",
+            "greeting",
+            "python",
+            "greeting/core.pyi",
+            "# coding: latin-1\n# café\nclass Base:\n    def get(self) -> str: ...\n",
+            "get",
+            "greeting/core#Base/get",
+            "",
+        ),
+        (
             "npm",
             "npmjs.org",
             "greeting",
@@ -62,17 +95,7 @@ fn installed_declarations_use_original_namespace_and_engine_position() -> TestRe
         ),
     ];
     for (manager, registry, name, language, path, text, target, suffix, manifest) in cases {
-        let package = PackageIdentity {
-            manager: manager.to_owned(),
-            registry: registry.to_owned(),
-            name: name.to_owned(),
-            version: "1.0.0".to_owned(),
-        };
-        let owner = package.namespace()?;
-        let origin = ContributionOrigin::new(
-            Some(SourceLocation::Dependency { package }),
-            SourceKind::Authored,
-        )?;
+        let (owner, origin) = installed_package(manager, registry, name)?;
         let language = rift_protocol::read::Language {
             name: language.to_owned(),
             dialect: None,
@@ -112,6 +135,17 @@ fn installed_declarations_use_original_namespace_and_engine_position() -> TestRe
             format!("rift://symbol/{}/{suffix}", language.name)
         );
         assert!(selected.range.start <= offset && offset < selected.range.end);
+        let file = analysis
+            .files()
+            .iter()
+            .find(|file| file.file().path() == &path)
+            .expect("file")
+            .file();
+        let original = file.original_range(selected.range.clone());
+        let delta = u64::from(!text.is_ascii());
+        assert_eq!(original.start + delta, selected.range.start);
+        assert_eq!(original.end + delta, selected.range.end);
+        assert_eq!(file.decoded_range(&original), Some(selected.range));
     }
     Ok(())
 }

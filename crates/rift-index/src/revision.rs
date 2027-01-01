@@ -196,7 +196,7 @@ impl WorkspaceIndex {
     /// Builds one committed-tree index with configured language entries.
     ///
     /// A committed file the index leaves out is absent from the index, as it is under
-    /// the workspace scan: a blob past the per-file byte bound, bytes that are not UTF-8,
+    /// the workspace scan: a blob past the per-file byte bound, bytes outside the source encoding,
     /// or a syntax tree the provider refuses under one of its bounds. The index's
     /// warnings name each refused syntax tree.
     ///
@@ -831,18 +831,6 @@ fn read_revision_file(
         ));
         return Ok(None);
     }
-    if let Err(source) = std::str::from_utf8(&bytes) {
-        contents.leave_out(crate::WorkspaceIndexWarning::InvalidUtf8Source {
-            path: ProjectPath::new(tree_file.path().to_owned())?,
-            error: std::sync::Arc::new(
-                errors::index::workspace_invalid_source()
-                    .path(&context_path)
-                    .source(source)
-                    .error(),
-            ),
-        });
-        return Ok(None);
-    }
     let Some(class) = language.classifies(&context_path)?.or_else(|| {
         (tree_file.path() == "Cargo.toml" || tree_file.path().ends_with("/Cargo.toml"))
             .then_some(ClassifiedPath::Text)
@@ -875,14 +863,24 @@ fn read_revision_file(
     }
     let held_count = previous_files.saturating_add(contents.held_count());
     refuse_beyond_files(&context_path, held_count, limits)?;
-    let text_file = super::workspace::included_text_file(
+    let text_file = match super::workspace::included_text_file(
         project_path,
         bytes,
         &context_path,
         limits,
         catalog_bytes,
         (identity, tree_file.executable()),
-    )?;
+    ) {
+        Ok(text) => text,
+        Err(error) if error.slug() == errors::index::workspace_invalid_source::SLUG => {
+            contents.leave_out(crate::WorkspaceIndexWarning::InvalidUtf8Source {
+                path: ProjectPath::new(tree_file.path().to_owned())?,
+                error: std::sync::Arc::new(error),
+            });
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
     match class {
         ClassifiedPath::Source(provider) => Ok(Some((text_file, context_path, provider))),
         ClassifiedPath::Text => {
@@ -898,6 +896,52 @@ mod tests {
     use rift_history::fixture::{commit_all, init};
     use std::fs;
     use std::path::Path;
+
+    #[test]
+    fn python_workspace_and_revision_decode_but_keep_the_original_blob()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        init(root);
+        let raw = b"# coding: latin-1\n# caf\xe9\ndef read_value():\n    return 1\n";
+        fs::write(root.join("sample.py"), raw)?;
+        fs::write(root.join("bad.py"), b"\xef\xbb\xbf# coding: latin-1\n")?;
+        commit_all(root, "Python sources");
+        let repository = Repository::open(root)?;
+        let revision = repository.resolve("HEAD")?;
+        let limits = WorkspaceIndexLimits::default();
+        let visibility = SourceVisibility::default();
+        let saved = WorkspaceIndex::build(
+            root,
+            limits,
+            &visibility,
+            &rift_core::TextFileInclusion::default(),
+        )?;
+        let commit = WorkspaceIndex::at_revision(&repository, &revision, limits, &visibility)?;
+        let path = ProjectPath::new("sample.py")?;
+        for index in [&saved, &commit] {
+            let file = index.file(&path).ok_or("missing decoded module")?;
+            assert!(file.source().contains("café"));
+            assert_eq!(file.source().len(), raw.len() + 1);
+            assert!(index.file(&ProjectPath::new("bad.py")?).is_none());
+        }
+        let hash = rift_history::fixture::hash_object(root, "sample.py");
+        let mut bytes = [0_u8; 20];
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hash[i * 2..i * 2 + 2], 16)?;
+        }
+        let identity = rift_core::FileIdentity::Blob {
+            id: rift_core::GitBlobId::from_bytes(bytes),
+            length: raw.len() as u64,
+        };
+        assert_eq!(
+            commit
+                .file_key(&path)
+                .and_then(rift_core::FileKey::capture_identity),
+            Some(identity)
+        );
+        Ok(())
+    }
 
     /// A seed that finished for a branch tip, window and policy leaves the next one nothing
     /// to write, whichever index runs it; another policy seeds again.

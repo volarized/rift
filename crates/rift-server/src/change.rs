@@ -1159,12 +1159,13 @@ impl Side<'_> {
                             .captured_file_identity(&path)
                             .map_or(Stamp::Unknown, Stamp::from),
                     };
-                    let address = self.selector.source(path.as_str())?.with_range(
-                        rift_protocol::read::TextRange {
-                            start: source.range().start(),
-                            end: source.range().end(),
-                        },
-                    )?;
+                    let address =
+                        self.selector
+                            .source(path.as_str())?
+                            .with_range(file.original_range(rift_protocol::read::TextRange {
+                                start: source.range().start(),
+                                end: source.range().end(),
+                            }))?;
                     let range = symbol.range;
                     let text = self.declaration_text(file, range);
                     if text.is_none() {

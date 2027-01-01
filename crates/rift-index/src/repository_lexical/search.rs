@@ -392,6 +392,33 @@ impl RepositoryRead {
     pub fn history_text(&self, matched: &HistoryMatch) -> Result<Option<String>, RiftError> {
         use rusqlite::OptionalExtension as _;
         let range = matched.declaration().range();
+        let path = std::path::Path::new(matched.lexical().path().as_str());
+        if rift_core::source_text::python_path(path) {
+            let text=self.read("read Python history source",|db|{
+                db.prepare_cached("SELECT CAST(s.bytes AS BLOB) FROM repo_paths p JOIN repo_payloads s ON s.source_key=p.source WHERE p.generation=?1 AND p.path=?2")?
+                    .query_row(params![matched.generation(),matched.lexical().path().as_str()],|row|row.get::<_,Vec<u8>>(0)).optional()
+            })?;
+            let Some(text) = text.and_then(|bytes| String::from_utf8(bytes).ok()) else {
+                return Ok(None);
+            };
+            let mut selected = rift_protocol::read::TextRange {
+                start: range.start,
+                end: range.end,
+            };
+            if let Some(map) = rift_core::source_text::byte_map(path, &text)? {
+                let Some(decoded) = map.decoded_range(&selected) else {
+                    return Ok(None);
+                };
+                selected = decoded;
+            }
+            let (Ok(start), Ok(end)) = (
+                usize::try_from(selected.start),
+                usize::try_from(selected.end),
+            ) else {
+                return Ok(None);
+            };
+            return Ok(text.get(start..end).map(str::to_owned));
+        }
         let offset = |value: u64| i64::try_from(value).map_err(|_| rusqlite::Error::InvalidQuery);
         let bytes = self.read("read history declaration text", |db| {
             db.prepare_cached(

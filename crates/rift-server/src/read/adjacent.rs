@@ -208,7 +208,9 @@ impl ReadService {
             .index
             .unit_records(&self.local_context()?, unit)
             .map_err(refused)?;
-        let module = CapturedEdges::new(&records)?.edge_module(unit).cloned();
+        let module = CapturedEdges::new(self.index(), &records)?
+            .edge_module(unit)
+            .cloned();
         let mut held = self.captured_edges.adjacent();
         held.modules.insert(unit.clone(), module.clone());
         Ok(module)
@@ -216,7 +218,7 @@ impl ReadService {
 
     /// `records` as edges, each with the owner of a target outside the project.
     fn edges_of(&self, records: &[StoredOccurrence]) -> Result<CapturedEdges, RiftError> {
-        let mut edges = CapturedEdges::new(records)?;
+        let mut edges = CapturedEdges::new(self.index(), records)?;
         let owners = edges
             .edges()
             .map(CapturedEdge::to)

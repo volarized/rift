@@ -673,7 +673,7 @@ impl ReadService {
                     ),
                 )
             })?;
-            let mut edges = CapturedEdges::new(&records)?;
+            let mut edges = CapturedEdges::new(self.index(), &records)?;
             let owners = self
                 .index
                 .external_target_owners()
@@ -3500,7 +3500,7 @@ pub(crate) mod tests {
         let records = independent_index
             .occurrence_records(&service.local_context()?)
             .map_err(|reason| format!("independent occurrences: {reason:?}"))?;
-        let independent = crate::CapturedEdges::new(&records)?;
+        let independent = crate::CapturedEdges::new(service.index(), &records)?;
         assert_eq!(calls(independent.outgoing(&beta)), call);
         Ok(())
     }

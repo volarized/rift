@@ -398,7 +398,9 @@ fn capture_admitted_text(root: &Path, relative: &str, bytes_max: u64) -> Result<
     if read.map_err(|_| unavailable())? != path {
         return Err(unavailable());
     }
-    String::from_utf8(bytes).map_err(|_| unavailable())
+    rift_core::source_text::decode(&path, &bytes)
+        .map(std::borrow::Cow::into_owned)
+        .map_err(|_| unavailable())
 }
 
 /// The order source roots keep: root, then defining origin.
@@ -1566,6 +1568,22 @@ mod tests {
                 stats[0].1,
                 rift_core::FileStat::of(&std::fs::metadata(path)?)
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn installed_capture_decodes_the_declared_python_codec_only() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        for file in ["mod.py", "mod.rs"] {
+            std::fs::write(root.join(file), b"# coding: latin-1\n# \xe9\n")?;
+            let result = super::capture_admitted_text(&root, file, 64);
+            if file == "mod.py" {
+                assert_eq!(result?, "# coding: latin-1\n# é\n");
+            } else {
+                assert!(result.is_err());
+            }
         }
         Ok(())
     }

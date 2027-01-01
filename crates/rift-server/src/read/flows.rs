@@ -788,7 +788,10 @@ fn place(
         .ok()
         .and_then(|path| index.file(&path))
         .zip(source.range())
-        .map(|(file, range)| lines.line(path, file.source(), range.start));
+        .and_then(|(file, range)| {
+            let at = file.decoded_range(range)?;
+            Some(lines.line(path, file.source(), at.start))
+        });
     (Some(rift_protocol::read::ProjectPath(path.clone())), line)
 }
 

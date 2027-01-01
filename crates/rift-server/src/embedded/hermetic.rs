@@ -194,6 +194,32 @@ impl System for HermeticSystem {
         if self.is_configuration_above_the_root(path) {
             return Err(absent(path));
         }
+        // Observe the identity before the read, including configuration files
+        // read directly during discovery.
+        let metadata = self.path_metadata(path);
+        if rift_core::source_text::python_path(path.as_std_path()) {
+            use std::io::Read as _;
+            let maximum = super::PAYLOAD_BYTES_MAX;
+            if metadata?.file_type() != FileType::File {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected a Python source file",
+                ));
+            }
+            let file = std::fs::File::open(path.as_std_path())?;
+            if file.metadata()?.len() > maximum as u64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Python source exceeds the engine size limit",
+                ));
+            }
+            // A file can grow after the stat. Read one byte past the bound so
+            // the decoder rejects it instead of analyzing a truncated module.
+            let mut bytes = Vec::new();
+            file.take(maximum as u64 + 1).read_to_end(&mut bytes)?;
+            return rift_core::source_text::decode_owned(path.as_std_path(), bytes, maximum)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.detail()));
+        }
         self.os.read_to_string(path)
     }
 
@@ -323,6 +349,39 @@ mod tests {
         assert_ne!(second, first);
         std::fs::create_dir(root.join("package")).expect("a package");
         assert_ne!(note(3), second);
+    }
+
+    #[test]
+    fn installed_python_sources_bound_both_input_and_decoded_text() -> io::Result<()> {
+        let (_directory, root) = fixture();
+        let hermetic = HermeticSystem::new(&root);
+        let packages = root.join(".venv/lib/python3.12/site-packages");
+        std::fs::create_dir_all(&packages)?;
+        let maximum = super::super::PAYLOAD_BYTES_MAX;
+        let stub = packages.join("large.pyi");
+        std::fs::File::create(&stub)?.set_len(maximum as u64 + 1)?;
+        assert_eq!(
+            hermetic
+                .read_to_string(&stub)
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+
+        let source = packages.join("large.py");
+        let mut bytes = b"# coding: cp1252\n#".to_vec();
+        bytes.resize(maximum / 2, 0x80);
+        std::fs::write(&source, bytes)?;
+        assert_eq!(
+            hermetic
+                .read_to_string(&source)
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+        std::fs::write(&source, b"# coding: cp1252\n#\x80")?;
+        assert_eq!(hermetic.read_to_string(&source)?, "# coding: cp1252\n#€");
+        Ok(())
     }
 
     #[test]

@@ -3184,7 +3184,7 @@ fn assert_captured_release_revision(
             version
         )?)
     );
-    let captured = super::super::captured::CapturedEdges::new(records)?;
+    let captured = super::super::captured::CapturedEdges::new(service.index(), records)?;
     let captured_release = captured
         .edges()
         .find(|edge| edge.to() == &release.target.candidate.owner)

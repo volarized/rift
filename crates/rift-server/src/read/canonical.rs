@@ -308,9 +308,11 @@ impl LocalSymbolViewInput {
             return None;
         };
         let path = rift_core::ProjectPath::new(path).ok()?;
-        let start = usize::try_from(source.range.start).ok()?;
-        let end = usize::try_from(source.range.end).ok()?;
-        self.material.index.file(&path)?.source().get(start..end)
+        let file = self.material.index.file(&path)?;
+        let range = file.decoded_range(&source.range)?;
+        let start = usize::try_from(range.start).ok()?;
+        let end = usize::try_from(range.end).ok()?;
+        file.source().get(start..end)
     }
 
     /// Collects every canonical declaration with a source name for an engine read, with the
