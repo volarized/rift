@@ -99,7 +99,7 @@ fn history_task(root: &Path, gate: Option<AnalysisGate>) -> TestResult<HistoryTa
     Ok(HistoryTask {
         first_index: None,
         writer: Arc::new(super::StoreWriter::unserved().0),
-        gave_way: std::sync::atomic::AtomicBool::new(false),
+        resume: None,
         store: Arc::new(opened.store),
         analysis: Arc::new(opened.analysis),
         progress: Arc::new(FillProgress::default()),
@@ -804,6 +804,220 @@ async fn memory_pressure_hands_back_the_fill_until_the_request_ends() -> TestRes
 }
 
 #[tokio::test]
+async fn history_under_memory_pressure_writes_one_commit_before_starting_the_next() -> TestResult {
+    let directory = committed_workspace("[server.limits]\nmemory = \"3gb\"\n")?;
+    let root = directory.path();
+    let mut task = history_task(root, None)?;
+    let (validation, published) = crate::validation::tests::installed_publication(root)?;
+    let limit = published
+        .configuration
+        .server_configuration()
+        .limits
+        .memory
+        .bytes();
+    assert_eq!(limit, 3 << 30);
+    let budget = Arc::new(crate::memory::MemoryBudget::new(limit).with_usage(|| (3 << 30) + 1));
+    task.builds.memory = Arc::clone(&budget);
+    budget.workspace(&validation);
+    let capture = Arc::new(rift_index::LastCapture::default());
+    *published.prepared_read_capture.lock().expect("capture") =
+        Some((published.epoch, Arc::clone(&capture)));
+
+    let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&starts);
+    let progress = Arc::clone(&task.progress);
+    task.gate = Some(Arc::new(move || {
+        let written = progress.counts().expect("planned").analyzed();
+        seen.lock().expect("starts").push(written);
+    }));
+    let cancellation = CancellationToken::new();
+    let request = budget.admit(1, false).await?;
+    let filler = task.fill(None, &cancellation).await;
+    assert!(starts.lock().expect("starts").is_empty());
+    drop(request);
+    let _filler = task.fill(filler, &cancellation).await;
+
+    assert_eq!(*starts.lock().expect("starts"), [0, 1]);
+    assert_eq!(
+        Arc::strong_count(&capture),
+        1,
+        "released the startup capture"
+    );
+    assert!(budget.under_pressure());
+    assert_eq!(budget.limit(), limit);
+    let reads = task.store.reader().connect()?;
+    let head = reads.commit(&head_of(root)?)?.ok_or("missing HEAD")?;
+    let parent = reads
+        .commit(&head.base.ok_or("no parent")?)?
+        .ok_or("missing parent")?;
+    assert_eq!(parent.summary(), Some("introduce beacon"));
+    assert_eq!(head.message.trim(), "grow beacon");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn history_under_memory_pressure_returns_the_worker_to_an_incoming_parser() -> TestResult {
+    let directory = committed_workspace("")?;
+    let mut task = history_task(directory.path(), None)?;
+    let budget = Arc::new(crate::memory::MemoryBudget::new(100).with_usage(|| 101));
+    task.builds.memory = Arc::clone(&budget);
+    // Keep a series of reads at the gate even between worker reservations.
+    let _reads = task.builds.reading();
+    task.bounds.reads_wait = Duration::from_millis(10);
+    let parser = Arc::new(std::sync::Mutex::new(None));
+    let held_parser = Arc::clone(&parser);
+    task.gate = Some(Arc::new(move || {
+        *held_parser.lock().expect("parser") = budget.syntax_alone();
+    }));
+    let cancellation = CancellationToken::new();
+    let filler = task.fill(None, &cancellation).await;
+    assert_eq!(held(&task)?, 0);
+    task.gate = None;
+    drop(
+        parser
+            .lock()
+            .expect("parser")
+            .take()
+            .ok_or("parser did not start")?,
+    );
+    let resumed = tokio::time::Instant::now();
+    let _filler = task.fill(filler, &cancellation).await;
+    assert_eq!(
+        tokio::time::Instant::now(),
+        resumed,
+        "already waited for reads"
+    );
+    assert_eq!(held(&task)?, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn resuming_the_same_pending_plan_only_wakes_search_on_progress() -> TestResult {
+    let directory = committed_workspace("")?;
+    let mut task = history_task(directory.path(), None)?;
+    task.builds.memory = Arc::new(crate::memory::MemoryBudget::new(100).with_usage(|| 101));
+    let search = task.writer.await_read();
+    let progress = Arc::clone(&task.progress);
+    let mut first = std::pin::pin!(progress.changed());
+    let request = task.builds.memory.admit(1, false).await?;
+    let stop = CancellationToken::new();
+    let filler = task.fill(None, &stop).await;
+    assert!(first.as_mut().enable());
+    drop(request);
+
+    let mut changed = std::pin::pin!(progress.changed());
+    let probe = task.builds.memory.admit(1, false).await?;
+    let filler = task.fill(filler, &stop).await;
+    assert!(!changed.as_mut().enable(), "no commit has been written");
+    drop(probe);
+    task.fill(filler, &stop).await;
+    assert!(changed.as_mut().enable());
+    assert_eq!(held(&task)?, 2);
+    drop(search);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_started_commit_finishes_when_the_read_wait_is_spent() -> TestResult {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // The reservation fits at admission and as the worker starts. The next
+    // check finds the server over budget with the same read still running.
+    static SAMPLES: AtomicUsize = AtomicUsize::new(0);
+    let directory = committed_workspace("")?;
+    let mut task = history_task(directory.path(), None)?;
+    task.builds = crate::blocking::WorkerLanes::isolated(1).gate;
+    task.builds.memory = Arc::new(crate::memory::MemoryBudget::new(100).with_usage(|| {
+        if SAMPLES.fetch_add(1, Ordering::SeqCst) < 2 {
+            0
+        } else {
+            101
+        }
+    }));
+    let _memory = task.builds.memory.admit(1, false).await?;
+    let _read = task.builds.reading();
+    let pause = super::BuildPause {
+        builds: task.builds.clone(),
+        reads: ReadsWait::new(Duration::ZERO),
+        writer: Arc::clone(&task.writer),
+        cancellation: CancellationToken::new(),
+    };
+    let plan = task.analysis.plan(&HashMap::new())?;
+    let result = task
+        .analyze(&plan.pending()[0], (&pause, task.bounds.build_pause))
+        .await;
+    assert!(matches!(result, super::TriedCommit::Analyzed(_)));
+    assert!(
+        task.builds.memory.blocks_history(),
+        "the next commit must wait"
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn resuming_the_same_commit_keeps_its_spent_rebuild_pause() -> TestResult {
+    let directory = committed_workspace("")?;
+    let mut task = history_task(directory.path(), None)?;
+    let budget = Arc::new(crate::memory::MemoryBudget::new(100).with_usage(|| 101));
+    task.builds.memory = Arc::clone(&budget);
+    let rebuild = Arc::new(std::sync::Mutex::new(Some(task.builds.rebuilding())));
+    let parser = Arc::new(std::sync::Mutex::new(None));
+    let held_parser = Arc::clone(&parser);
+    task.gate = Some(Arc::new(move || {
+        *held_parser.lock().expect("parser") = budget.syntax_alone();
+    }));
+    let stop = CancellationToken::new();
+    let filler = task.fill(None, &stop).await;
+    assert_eq!(held(&task)?, 0);
+    drop(
+        parser
+            .lock()
+            .expect("parser")
+            .take()
+            .ok_or("missing parser")?,
+    );
+    task.gate = Some(Arc::new(move || {
+        drop(rebuild.lock().expect("rebuild").take());
+    }));
+    let resumed = tokio::time::Instant::now();
+    task.fill(filler, &stop).await;
+    assert_eq!(
+        tokio::time::Instant::now(),
+        resumed,
+        "already waited for this rebuild"
+    );
+    assert_eq!(held(&task)?, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn handing_back_the_writer_keeps_an_untried_retry() -> TestResult {
+    let (directory, side, object) = side_workspace("", true)?;
+    let away = directory.path().join(".git/side-object");
+    fs::rename(&object, &away)?;
+    let mut task = history_task(directory.path(), None)?;
+    let stop = CancellationToken::new();
+    let filler = task.fill(None, &stop).await;
+    assert!(
+        task.store.reader().connect()?.held()?[&side]
+            .failure
+            .is_some()
+    );
+    fs::rename(&away, &object)?;
+    task.builds.memory = Arc::new(crate::memory::MemoryBudget::new(100).with_usage(|| 101));
+    let request = task.builds.memory.admit(1, false).await?;
+    let filler = task.fill(filler, &stop).await;
+    drop(request);
+    task.fill(filler, &stop).await;
+    assert!(
+        task.store.reader().connect()?.held()?[&side]
+            .failure
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_rebuild_that_runs_or_waits_starts_no_batch() -> TestResult {
     let directory = committed_workspace("")?;
     let (started, gate) = counting_gate();
@@ -1463,16 +1677,20 @@ async fn a_stop_during_the_wait_for_an_idle_server_writes_nothing() -> TestResul
     let directory = committed_workspace("")?;
     let mut task = history_task(directory.path(), None)?;
     task.bounds.idle_wait = Duration::from_secs(3_600);
-    let _busy = task.activity.begin();
+    let activity = Arc::clone(&task.activity);
+    let _busy = activity.begin();
     let filler = task.store.filler()?.ok_or("no other filler runs")?;
     let plan = task.analysis.plan(&filler.held()?)?;
     let cancellation = CancellationToken::new();
 
     // The fill is polled into its wait before the second branch's second poll cancels.
-    let (filler, ()) = tokio::join!(task.fill_planned(filler, &plan, &cancellation), async {
-        tokio::task::yield_now().await;
-        cancellation.cancel();
-    });
+    let (filler, ()) = tokio::join!(
+        task.fill_planned(filler, &plan, &cancellation, None),
+        async {
+            tokio::task::yield_now().await;
+            cancellation.cancel();
+        }
+    );
 
     assert!(filler.is_some(), "a stop hands the fill lock back");
     assert_eq!(held(&task)?, 0);

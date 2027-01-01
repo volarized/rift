@@ -3,6 +3,7 @@ use std::error::Error;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rift_core::{LanguageFileSelections, SourceVisibility, TextFileInclusion};
 use rift_history::fixture::{commit_all, git, init};
@@ -663,6 +664,43 @@ fn a_commit_records_one_change_for_every_declaration_of_a_name() -> TestResult {
 }
 
 #[test]
+fn history_checks_for_a_pause_inside_the_parser_and_graph_build() -> TestResult {
+    let directory = three_commits()?;
+    let root = directory.path();
+    // A source large enough for the parser's own memory and cancellation checks.
+    let text = format!("pub fn beacon() {{}}\n{}", " ".repeat(1 << 20));
+    write(root, "src/lib.rs", &text)?;
+    commit_all(root, "edit beacon");
+    let analysis = analysis(root, &everything())?;
+    let plan = analysis.plan(&HashMap::new())?;
+    let pending = &plan.pending()[0];
+    let (_recorder, drain) = rift_tracing::ScopedRecorder::builder().install()?;
+    let drain = std::sync::Mutex::new(drain);
+    for phase in ["index.analyze_edited", "index.semantics"] {
+        // Stop at the first check inside this operation, independent of how
+        // many paths or cancellation checks preceded it.
+        let stop = || {
+            rift_tracing::info!(
+                component = "history",
+                operation = "history.analyze",
+                "check for pause"
+            );
+            drain
+                .lock()
+                .expect("records")
+                .queued_records()
+                .iter()
+                .any(|record| {
+                    record.message() == "check for pause" && record.fields().contains(phase)
+                })
+        };
+        assert!(analysis.analyze(pending, &stop)?.is_none(), "{phase}");
+    }
+    assert!(analysis.analyze(pending, &|| false)?.is_some());
+    Ok(())
+}
+
+#[test]
 fn an_analysis_asked_to_stop_answers_nothing() -> TestResult {
     let directory = three_commits()?;
     let analysis = analysis(directory.path(), &everything())?;
@@ -698,13 +736,10 @@ fn a_waiting_commit_analysis_ends_at_its_deadline() -> TestResult {
 
     // Cancel after admission, while reading the compared files. Another project can analyze
     // its next commit immediately afterward.
-    let calls = std::cell::Cell::new(0);
+    let calls = AtomicUsize::new(0);
     assert!(
         first
-            .analyze(pending, &|| {
-                calls.set(calls.get() + 1);
-                calls.get() == 2
-            })?
+            .analyze(pending, &|| calls.fetch_add(1, Ordering::Relaxed) == 1)?
             .is_none()
     );
     let second_project = three_commits()?;
@@ -727,14 +762,11 @@ fn an_analysis_asks_before_each_file_whether_it_stops() -> TestResult {
     let plan = analysis.plan(&HashMap::new())?;
     // The second commit edits `src/lib.rs` alone, which each side reads once at least.
     let pending = &plan.pending()[1];
-    let asked = std::cell::Cell::new(0);
-    let ask = |stop_at: usize| {
-        asked.set(asked.get() + 1);
-        asked.get() == stop_at
-    };
+    let asked = AtomicUsize::new(0);
+    let ask = |stop_at: usize| asked.fetch_add(1, Ordering::Relaxed) + 1 == stop_at;
 
     assert!(analysis.analyze(pending, &|| ask(usize::MAX))?.is_some());
-    let asks = asked.replace(0);
+    let asks = asked.swap(0, Ordering::Relaxed);
     assert!(
         asks >= 4,
         "before the comparison, before a file of each side, and after it: {asks}"
@@ -743,7 +775,11 @@ fn an_analysis_asks_before_each_file_whether_it_stops() -> TestResult {
         analysis.analyze(pending, &|| ask(2))?.is_none(),
         "a stop before the first file ends the analysis"
     );
-    assert_eq!(asked.get(), 2, "nothing is read after the stop");
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        2,
+        "nothing is read after the stop"
+    );
     Ok(())
 }
 

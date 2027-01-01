@@ -1759,6 +1759,18 @@ impl ConfigurationFileState {
 }
 
 impl IndexValidation {
+    /// The next read can capture the tree again and reload immutable Git bytes.
+    pub(crate) fn release_read_cache(&self) {
+        if let Some(current) = self.current_publication() {
+            drop(current.take_prepared_read_capture());
+            current
+                .reads
+                .workspace_index()
+                .content_cache()
+                .clear_objects();
+        }
+    }
+
     pub(crate) fn release_answer(&self) -> bool {
         self.local_views
             .get()
@@ -12229,7 +12241,7 @@ pub(crate) mod tests {
     }
 
     /// One publication over `root`, installed as what event classification answers from.
-    fn installed_publication(
+    pub(crate) fn installed_publication(
         root: &std::path::Path,
     ) -> TestResult<(Arc<IndexValidation>, Arc<PublishedWorkspace>)> {
         let current = stable_candidate(root, 0)?;

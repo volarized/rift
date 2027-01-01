@@ -373,26 +373,24 @@ impl SelectedSide {
             limits,
             paths,
             repository_form,
-            Some((own.index(), cancelled)),
+            Some(own.index()),
             current.index().content_cache(),
             cancelled,
         )
     }
 
-    /// Reads the files at `paths`. `live` is the published index beside the signal that stops
-    /// the work done on many threads; `cancelled` is asked on this one.
+    /// Reads the files at `paths`. Parsing and graph construction check the same
+    /// stop signal as the caller, including when both sides are commits.
     #[rift_tracing::timed("change.read", component = "change")]
     fn read_with<'a>(
         &self,
         limits: WorkspaceIndexLimits,
         paths: &std::collections::BTreeSet<String>,
         repository_form: bool,
-        live: Option<(&'a WorkspaceIndex, &(dyn Fn() -> bool + Sync))>,
+        published: Option<&'a WorkspaceIndex>,
         cache: &rift_index::WorkspaceContentCache,
-        cancelled: &dyn Fn() -> bool,
+        cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Side<'a>, RiftError> {
-        let published = live.map(|(index, _)| index);
-        let ended = live.map_or(&(|| false) as _, |(_, ended)| ended);
         let visible = rift_index::RevisionPaths::build(&self.root, &self.visibility)?;
         // A template is read under the component that names it. The published index names the
         // component that no edit touched: it is read with the compared files, and since it is
@@ -427,13 +425,13 @@ impl SelectedSide {
                 (&files, &self.visibility),
                 &self.inclusion,
                 &self.languages,
-                (cache, (cancelled, ended)),
+                (cache, (cancelled, cancelled)),
                 &|path| asked.contains(path),
             )?
         } else if let Some(index) = published.filter(|index| self.root == index.root()) {
             SideIndex::Published(index)
         } else {
-            SideIndex::Selected(self.read_saved(limits, &asked, (cache, ended))?)
+            SideIndex::Selected(self.read_saved(limits, &asked, (cache, cancelled))?)
         };
         let working = if let (Some(forms), Some(policy)) = (&forms, &self.policy) {
             let saved = stored_forms::SavedFiles {
@@ -1607,7 +1605,7 @@ pub(crate) fn committed_changes(
         &LanguageFileSelections,
     ),
     cache: &rift_index::WorkspaceContentCache,
-    cancelled: &dyn Fn() -> bool,
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(Vec<rift_history_store::ContributionRecord>, bool, u64), RiftError> {
     let (before, after, blobs) = comparison;
     let paths = blobs

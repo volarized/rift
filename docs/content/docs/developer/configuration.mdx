@@ -174,7 +174,7 @@ rift config set server.limits.memory 8gb
 ```
 
 The environment variables are `RIFT_SERVER_LIMITS_CPU` and `RIFT_SERVER_LIMITS_MEMORY`.
-When memory runs low, Rift pauses history analysis and clears cached Git objects. It releases
+When memory runs low, Rift clears cached Git objects. It releases
 idle linked worktrees in order of oldest activity, stops idle language servers and runs large
 operations one at a time. Rift keeps the main worktree and any worktree starting, stopping or
 answering a request. A request that alone exceeds the limit names `server.limits.memory`.
@@ -1249,6 +1249,8 @@ the server records it under `rift server logs --component history`.
 
 A fill waits a bounded time for the server to run no request before each batch.
 A read waiting for history ends this wait.
+If the server stays above its memory budget while idle, Rift analyzes and saves one
+commit at a time. Reads and edits still take priority.
 The server reads this table at startup;
 [Applying changes](#applying-changes) says when it restarts. The store keeps the revisions of each
 server build and strategy apart, so changing `strategy` or `releases` fills it again.

@@ -77,7 +77,7 @@ impl ReadsWait {
         self.left().is_zero()
     }
 
-    fn spend(&self, waited: Duration) {
+    pub(crate) fn spend(&self, waited: Duration) {
         let mut left = self.left();
         *left = left.saturating_sub(waited);
     }
