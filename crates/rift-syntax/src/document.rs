@@ -1308,6 +1308,56 @@ impl SyntaxFacts {
         self
     }
 
+    /// Binds the whole component to its indexed path, including when a content
+    /// cache supplies the same parse under a different file name.
+    #[must_use]
+    pub fn at_component_path(mut self: Arc<Self>, path: &ProjectPath, text: &str) -> Arc<Self> {
+        if !matches!(
+            self.shipped_language,
+            Some(ShippedLanguage::Vue | ShippedLanguage::Svelte)
+        ) {
+            return self;
+        }
+        let name = path.as_str();
+        if let Some(first) = self.symbols.first()
+            && first.kinds.contains(&SymbolKind::Module)
+        {
+            if first.name != name {
+                let component = &mut Arc::make_mut(&mut self).symbols[0];
+                name.clone_into(&mut component.name);
+                name.clone_into(&mut component.qualified_name);
+            }
+            return self;
+        }
+        let range = ByteRange {
+            start: 0,
+            end: text.len() as u64,
+        };
+        let component = SyntaxSymbol {
+            name: name.to_owned(),
+            qualified_name: name.to_owned(),
+            declaration_ordinal: 0,
+            container: None,
+            kind: crate::web_component::MODULE,
+            syntax_element_kind: None,
+            kinds: vec![SymbolKind::Module],
+            visibility: None,
+            range,
+            item_range: range,
+            name_range: None,
+            body_range: Some(range),
+            signatures: Arc::from([]),
+            documentation: Arc::from([]),
+            documentation_ranges: Vec::new(),
+            module_path: None,
+            python_overload: None,
+            rust_structural_impl: false,
+            ecmascript_implicit_export: false,
+        };
+        Arc::make_mut(&mut self).symbols.insert(0, component);
+        self
+    }
+
     /// Adds the source-file declaration of a library established by its Cargo manifest.
     ///
     /// The caller supplies the selected crate name. The retained Rust facts must carry the

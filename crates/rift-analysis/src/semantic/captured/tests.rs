@@ -705,9 +705,136 @@ fn unchanged_document_anchors_are_shared_only_under_the_captured_owner() {
     assert!(
         previous
             .captured_sources
-            .document_anchors(&other, &selected)
+            .document_anchors(
+                &other,
+                &selected,
+                previous.captured_sources.syntax.expect("limits")
+            )
             .is_none()
     );
+}
+
+#[test]
+fn malformed_documents_reuse_only_the_same_validated_facts() {
+    let document = source_file("style.css", ".panel { color: red; }\n.broken {");
+    assert!(document.syntax().has_errors());
+    let old = source_file("index.ts", "function before() {}");
+    let new = source_file("index.ts", "function after() {}");
+    let previous = static_project(&[&document, &old], 1, None);
+    let next = static_project(&[&document, &new], 2, Some(&previous));
+    let held = &previous.captured_sources;
+    let limits = held.syntax.expect("captured syntax limits");
+    let selected = super::SelectedFile {
+        path: document.path(),
+        source: document.source(),
+        syntax: document.syntax(),
+        identity: document.file_key().clone(),
+    };
+    let placement = held
+        .document_anchors(&SymbolNamespace::Local, &selected, limits)
+        .expect("same validation");
+    let anchors = placement
+        .shared_identity_anchors()
+        .expect("valid declarations");
+    assert_eq!(
+        anchors[".panel"].as_str(),
+        "rift://symbol/css/style.css#.panel"
+    );
+    assert!(Arc::ptr_eq(
+        anchors,
+        next.captured_sources.files[document.path()]
+            .placement
+            .shared_identity_anchors()
+            .expect("reused")
+    ));
+    let changed = SyntaxLimits::new(1, 1, 1).expect("positive limits");
+    assert!(
+        held.document_anchors(&SymbolNamespace::Local, &selected, changed)
+            .is_none()
+    );
+    let reparsed = source_file("style.css", document.source());
+    let different = super::SelectedFile {
+        syntax: reparsed.syntax(),
+        ..selected
+    };
+    assert!(
+        held.document_anchors(&SymbolNamespace::Local, &different, limits)
+            .is_none()
+    );
+}
+
+#[test]
+fn cancellation_interrupts_a_single_file_during_declaration_placement() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for (path, text) in [
+        ("style.css", ".a {} .b {} .c {} .d {} .e {}"),
+        ("client.c", "int a; int b; int c; int d; int e;"),
+    ] {
+        let file = source_file(path, text);
+        let files = [PackageSource::new(file.path(), file.source()).with_identity(file.file_key())];
+        let input = ModulePlacementInput::project(
+            &SymbolNamespace::Local,
+            file.syntax().language(),
+            &files,
+            &[],
+            &[],
+            ExactPackageLimits::new(16, 32_768),
+        )
+        .expect("namespace");
+        let checks = AtomicUsize::new(0);
+        let cancelled = WorkspaceSemantics::prepare_captured_project_facts_cancellable(
+            input,
+            &[&file],
+            1,
+            None,
+            &|| checks.fetch_add(1, Ordering::Relaxed) >= 4,
+        );
+        let Err(error) = cancelled else {
+            panic!("completed a cancelled file")
+        };
+        assert_eq!(
+            error.slug(),
+            rift_error::errors::index::workspace_cancelled::SLUG
+        );
+        WorkspaceSemantics::prepare_captured_project_facts_cancellable(
+            input,
+            &[&file],
+            1,
+            None,
+            &|| false,
+        )
+        .expect("uninterrupted preparation");
+    }
+}
+
+#[test]
+fn shared_component_syntax_keeps_one_module_per_indexed_path() {
+    for extension in ["vue", "svelte"] {
+        let first = source_file(
+            &format!("ui/Panel.{extension}"),
+            "<script>function label() {}</script>",
+        );
+        let other = IndexedFile::new_with_shared_syntax(
+            ProjectPath::new(format!("ui/Other.{extension}")).expect("path"),
+            Arc::new(first.source().to_owned()),
+            first.file_key().clone(),
+            false,
+            Arc::clone(first.syntax_facts()),
+        );
+        for file in [&first, &other] {
+            let symbols = file.syntax().symbols();
+            assert_eq!(symbols.len(), 2);
+            assert_eq!(symbols[0].name, file.path().as_str());
+            assert_eq!(symbols[0].qualified_name, file.path().as_str());
+            assert!(
+                symbols[0]
+                    .kinds
+                    .contains(&rift_protocol::read::SymbolKind::Module)
+            );
+            assert_eq!(symbols[1].name, "label");
+        }
+    }
 }
 
 #[test]

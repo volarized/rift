@@ -87,6 +87,25 @@ struct HtmlRules {
     kinds: &'static HtmlKinds,
 }
 impl HtmlRules {
+    fn selector(&self, element: Node<'_>, text: &str, tag: &str) -> Option<String> {
+        let start = element.named_child(0)?;
+        let mut cursor = start.walk();
+        let id = start.named_children(&mut cursor).find(|attribute| {
+            attribute.kind_id() == self.kinds.attribute
+                && attribute
+                    .named_child(0)
+                    .and_then(|name| text.get(name.byte_range()))
+                    .is_some_and(|name| name.eq_ignore_ascii_case("id"))
+        })?;
+        let mut value = id.named_child(1)?;
+        if value.kind() == "quoted_attribute_value" {
+            value = value.named_child(0)?;
+        }
+        let value = text.get(value.byte_range())?;
+        (!value.is_empty() && !value.bytes().any(|byte| byte.is_ascii_whitespace()))
+            .then(|| format!("{tag}#{value}"))
+    }
+
     fn name<'tree>(&self, syntax_element: Node<'tree>) -> Option<(Node<'tree>, &'static str)> {
         let (parent, wanted, kind) = if self.kinds.elements.contains(&syntax_element.kind_id()) {
             (syntax_element.named_child(0)?, self.kinds.tag, ELEMENT)
@@ -124,6 +143,21 @@ impl GrammarRules for HtmlRules {
             documentation_ranges: Vec::new(),
         }))
     }
+    fn declaration_qualified_name(
+        &self,
+        node: Node<'_>,
+        text: &str,
+        parent: &str,
+        name: &str,
+    ) -> String {
+        if self.kinds.elements.contains(&node.kind_id())
+            && let Some(selector) = self.selector(node, text, name)
+        {
+            return selector;
+        }
+        self.qualified_name(parent, name)
+    }
+
     fn container_name(&self, syntax_element: Node<'_>, text: &str) -> Option<String> {
         if !self.kinds.elements.contains(&syntax_element.kind_id()) {
             return None;
@@ -146,4 +180,15 @@ impl GrammarRules for HtmlRules {
 }
 pub(crate) fn restored_symbol_kind(name: &str) -> Option<&'static str> {
     [ELEMENT, ATTRIBUTE].into_iter().find(|kind| *kind == name)
+}
+
+impl crate::SyntaxSymbol {
+    /// Whether this HTML declaration is an attribute or a tag without an authored ID.
+    /// Embedded script and style declarations keep their own names.
+    #[must_use]
+    pub fn is_unaddressed_html_markup(&self) -> bool {
+        self.kind == ATTRIBUTE
+            || (self.kind == ELEMENT
+                && (self.qualified_name.contains(" > ") || self.qualified_name == self.name))
+    }
 }

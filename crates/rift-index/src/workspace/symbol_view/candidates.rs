@@ -208,8 +208,8 @@ impl WorkspaceIndex {
             .collect()
     }
 
-    /// The module that the JavaScript or TypeScript file at `path` is. A component file, such
-    /// as a `.vue` one, is no module of its own.
+    /// The implicit module of a JavaScript or TypeScript file. Component files already
+    /// declare their modules in the index.
     fn file_module(&self, path: &str, file: &IndexedFile) -> Option<SymbolAddress> {
         let language = file.syntax().language();
         if !ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_ecmascript) {
