@@ -493,6 +493,7 @@ impl ReadService {
         visibility: &SourceVisibility,
         (text_inclusion, languages): (&TextFileInclusion, &LanguageFileSelections),
         history: HistoryConfiguration,
+        cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Option<Self>, RiftError> {
         let Some(revision) = selection
             .revision
@@ -507,7 +508,7 @@ impl ReadService {
             inclusion: text_inclusion.clone(),
             languages: languages.clone(),
         };
-        let held = self.named_commit_index(revision, &rules, &|| false)?;
+        let held = self.named_commit_index(revision, &rules, cancelled)?;
         Ok(held.map(|(commit, index)| Self {
             tree_revision: index.tree_revision(),
             index,

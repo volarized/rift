@@ -120,6 +120,7 @@ error_namespace! {
             detail: required(string),
             failed: required(unsigned),
             operation: required(string),
+            server_slug: optional(string),
             total: required(unsigned),
         },
     }

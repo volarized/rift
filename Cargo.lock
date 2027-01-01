@@ -4514,15 +4514,16 @@ dependencies = [
  "globset",
  "lsp-types",
  "percent-encoding",
- "process-wrap",
  "rift-core",
  "rift-error",
  "rift-provider",
  "rift-tracing",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "windows-spawn",
 ]
 
 [[package]]
@@ -4675,6 +4676,7 @@ dependencies = [
  "globset",
  "ignore",
  "lsp-types",
+ "nix",
  "rapidfuzz",
  "rayon",
  "rift-analysis",

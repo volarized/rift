@@ -15,7 +15,6 @@ publish = false
 
 [workspace.dependencies]
 libproc = "=0.15.0"
-process-wrap = { version = "=11.1.0", features = ["tokio1"] }
 async-trait = "=0.1.92"
 rift-analysis = { path = "crates/rift-analysis", default-features = false }
 rift-cloud-client = { path = "crates/rift-cloud-client" }
@@ -135,6 +134,7 @@ regex-syntax = "0.8.11"
 rusqlite = { version = "=0.43.0", features = ["bundled"] }
 rmcp = { version = "=3.16.0", default-features = false, features = ["macros", "server", "skill-digest", "transport-io"] }
 same-file = "1.0.6"
+rustix = { version = "=1.1.6", features = ["process"] }
 schemars = { version = "=1.2.3", default-features = false, features = ["derive", "std"] }
 semver = "1.0.28"
 serde = { version = "1.0.228", features = ["derive"] }

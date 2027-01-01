@@ -2136,15 +2136,10 @@ async fn held_election_without_a_server_refuses_with_operator_guidance() -> Test
 
 /// The refusal an agent sees when the workspace's own spawned server
 /// exists but cannot bind its configured port: the detached spawn
-/// succeeds, the child prints its own startup failure to stderr and exits
-/// before publishing a lock document, and the proxy reports a redacted summary
-/// of captured stderr instead of waiting out the poll's own window.
-///
-/// The pinned port stays held for the whole test. The redacted stderr summary
-/// and absence of the poll-exhaustion refusal prove the spawned process exit
-/// supplied the result.
+/// succeeds, the child reports a typed startup failure and exits before publishing
+/// a lock document. The pinned listener stays held through the refusal.
 #[tokio::test]
-async fn a_spawned_server_that_cannot_bind_its_port_refuses_with_redacted_stderr() -> TestResult {
+async fn a_spawned_server_that_cannot_bind_its_port_names_the_port() -> TestResult {
     let held = held_port_in_range()?;
     let port = held.local_addr()?.port();
     // Keep startup diagnostics below the capture limit for this untruncated refusal case.
@@ -2174,7 +2169,10 @@ async fn a_spawned_server_that_cannot_bind_its_port_refuses_with_redacted_stderr
     };
     assert_eq!(
         data.message,
-        "spawned server exited before serving: stderr [redacted], stderr_truncated false; report this internal failure with its full context"
+        format!(
+            "port {port} on 127.0.0.1 is in use by another process; stop that process, or \
+             set another port with `rift config set server.port <port>`"
+        )
     );
     let wire_error: wire::ErrorData = serde_json::from_value(
         data.data

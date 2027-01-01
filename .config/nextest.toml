@@ -71,6 +71,12 @@ threads-required = "num-test-threads"
 filter = 'package(=rift-mcp) & test(=repository_http::tests::nineteen_worktrees_share_one_base)'
 threads-required = "num-test-threads"
 
+# Projecting more than one page of callers must fit in one request. Start the
+# large projection when the other tests have released their worker slots.
+[[profile.default.overrides]]
+filter = 'package(=rift-mcp) & test(=server::candidates::symbol::tests::an_answer_turns_the_uses_of_a_symbol_into_edges_once)'
+threads-required = "num-test-threads"
+
 # The live proxied engine case reads through the real proxy while rust-analyzer
 # starts, and the harness bounds that engine call by `PROXIED_ENGINE_CALL_MAX`:
 # two runs of the fixture's engine retry policy and a start window, past the
@@ -99,6 +105,12 @@ default-filter = "not binary(/^live_/) and not binary(/^corpus_/) and not test(/
 global-timeout = "480s"
 fail-fast = false
 failure-output = "immediate-final"
+
+# The staged capture and history analysis process 10,001 declarations together.
+# Wait for the other tests to release their cores before building both indexes.
+[[profile.default.overrides]]
+filter = 'package(=rift-mcp) & test(=server::candidates::parts::tests::staged_parts_read_all_rows_once_and_keep_working_edits)'
+threads-required = "num-test-threads"
 
 # The wide syntax cases compare process CPU time. On native Windows,
 # run them early and one at a time so they can overlap the rest of the suite.

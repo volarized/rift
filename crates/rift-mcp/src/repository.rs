@@ -62,6 +62,21 @@ pub struct RepositoryServing {
     pub server: ServerConfiguration,
 }
 
+impl RepositoryServing {
+    /// The stable folder the server enters and watches for removal.
+    /// A bare repository has no main worktree, so its common Git directory owns the process.
+    #[must_use]
+    pub fn process_root(&self) -> &Path {
+        if Repository::open(&self.authority_root)
+            .is_ok_and(|repository| repository.main_worktree_root().is_none())
+        {
+            &self.common_directory
+        } else {
+            &self.authority_root
+        }
+    }
+}
+
 /// Selects the repository process for the workspace at `workspace_root`.
 ///
 /// Returns `None` for a folder outside a Git repository Rift can open: its own process
@@ -426,6 +441,48 @@ mod tests {
             ],
         );
         linked
+    }
+
+    /// #2084: a bare repository process outlives the checkout that supplied its settings.
+    #[test]
+    fn a_bare_repository_process_uses_the_common_git_folder() {
+        let (_source, source) = repository_fixture();
+        let directory = tempfile::tempdir().expect("repository parent");
+        let bare = directory.path().join("bare.git");
+        git(
+            &source,
+            &[
+                "clone",
+                "--bare",
+                source.to_str().expect("source path"),
+                bare.to_str().expect("bare path"),
+            ],
+        );
+        let first = directory.path().join("first");
+        let second = directory.path().join("second");
+        for root in [&first, &second] {
+            git(
+                &bare,
+                &[
+                    "worktree",
+                    "add",
+                    "--detach",
+                    root.to_str().expect("checkout path"),
+                    "HEAD",
+                ],
+            );
+        }
+        let serving = repository_serving(&first).expect("bare selection");
+        let process = serving.process_root().to_path_buf();
+        assert_eq!(process, fs::canonicalize(&bare).expect("common folder"));
+        git(
+            &bare,
+            &["worktree", "remove", first.to_str().expect("checkout path")],
+        );
+        assert_eq!(
+            super::discover_common_directory(&second),
+            Some(process.clone())
+        );
     }
 
     #[test]

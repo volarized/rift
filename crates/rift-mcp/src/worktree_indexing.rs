@@ -72,9 +72,9 @@ impl Wanted {
     }
 
     /// Stores `state` as this worktree's state, keeping the activity stored now.
-    pub(crate) fn store(&self, repository: &Path, state: WorktreeState) -> Result<(), RiftError> {
+    pub(crate) fn store(&self, state: WorktreeState) -> Result<(), RiftError> {
         set_worktree_state(
-            repository,
+            &self.entry.root,
             (self.entry.name.as_deref(), self.entry.created),
             state,
         )
@@ -82,28 +82,21 @@ impl Wanted {
 
     /// Stores the finished build: indexed at the `HEAD` commit and the working tree read
     /// when the build was planned, with the totals the index holds.
-    pub(crate) fn store_indexed(
-        &self,
-        repository: &Path,
-        (symbols, edges): (u64, u64),
-    ) -> Result<(), RiftError> {
-        self.store(
-            repository,
-            WorktreeState::Indexed {
-                head: self.head.clone().unwrap_or_default(),
-                indexed_at: unix_millis(std::time::SystemTime::now()),
-                tree: self.tree.clone(),
-                symbols,
-                edges,
-            },
-        )
+    pub(crate) fn store_indexed(&self, (symbols, edges): (u64, u64)) -> Result<(), RiftError> {
+        self.store(WorktreeState::Indexed {
+            head: self.head.clone().unwrap_or_default(),
+            indexed_at: unix_millis(std::time::SystemTime::now()),
+            tree: self.tree.clone(),
+            symbols,
+            edges,
+        })
     }
 }
 
 /// The worktree at `root` with the working tree it holds now, unless its stored state
 /// already matches it. `None` also for a root that is no worktree of the repository.
-fn unrecorded(repository: &Path, root: &Path) -> Result<Option<Wanted>, RiftError> {
-    let Some(worktree) = wanted(repository, usize::MAX)?
+fn unrecorded(root: &Path) -> Result<Option<Wanted>, RiftError> {
+    let Some(worktree) = wanted(root, usize::MAX)?
         .into_iter()
         .find(|worktree| worktree.root() == root)
     else {
@@ -118,7 +111,6 @@ fn unrecorded(repository: &Path, root: &Path) -> Result<Option<Wanted>, RiftErro
 /// Stores `worktree` as indexed with the `totals` its served index holds, unless `stop`
 /// ended the workspace.
 pub(crate) fn store_served(
-    repository: &Path,
     worktree: &Wanted,
     totals: (u64, u64),
     stop: &CancellationToken,
@@ -127,7 +119,7 @@ pub(crate) fn store_served(
     if stop.is_cancelled() {
         return Ok(());
     }
-    worktree.store_indexed(repository, totals)
+    worktree.store_indexed(totals)
 }
 
 /// Stores the worktree at `root` as not indexed: it left the index for a newer one, and its
@@ -135,16 +127,16 @@ pub(crate) fn store_served(
 ///
 /// # Errors
 /// Reports unreadable worktrees or stored state.
-pub(crate) fn store_left(repository: &Path, root: &Path) -> Result<(), RiftError> {
+pub(crate) fn store_left(root: &Path) -> Result<(), RiftError> {
     let _order = SERVED.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(entry) = worktree_states(repository)?
+    let Some(entry) = worktree_states(root)?
         .into_iter()
         .find(|entry| entry.root == root)
     else {
         return Ok(());
     };
     set_worktree_state(
-        repository,
+        root,
         (entry.name.as_deref(), entry.created),
         WorktreeState::NotIndexed,
     )
@@ -155,7 +147,7 @@ pub(crate) fn store_left(repository: &Path, root: &Path) -> Result<(), RiftError
 /// move in any worktree of the repository. A request itself reads and writes no state. Ends
 /// with `stop`.
 pub(crate) async fn record_served_index(
-    (repository, root): (PathBuf, PathBuf),
+    root: PathBuf,
     server: RiftMcp,
     (stop, changed): (CancellationToken, Arc<Notify>),
 ) {
@@ -167,7 +159,7 @@ pub(crate) async fn record_served_index(
         moved.as_mut().enable();
         let outcome = tokio::select! {
             () = stop.cancelled() => return,
-            outcome = record_moved((&repository, &root), &server, &stop, recorded.as_ref()) => {
+            outcome = record_moved(&root, &server, &stop, recorded.as_ref()) => {
                 outcome
             }
         };
@@ -192,7 +184,7 @@ pub(crate) async fn record_served_index(
 /// the `recorded` look, and answers the commit it names. A move in another worktree reads no
 /// working tree here.
 async fn record_moved(
-    (repository, root): (&Path, &Path),
+    root: &Path,
     server: &RiftMcp,
     stop: &CancellationToken,
     recorded: Option<&Option<String>>,
@@ -200,7 +192,7 @@ async fn record_moved(
     let place = root.to_path_buf();
     let head = blocking(move || head_commit(&place)).await?;
     if recorded != Some(&head) {
-        record_index(repository, root, server, stop).await?;
+        record_index(root, server, stop).await?;
     }
     Ok(head)
 }
@@ -219,7 +211,6 @@ pub(crate) const LOOKS_MAX: usize = 4;
 /// differs. The counts are those of an index that holds the files of the stored commit, or
 /// after [`LOOKS_MAX`] comparisons those of the index served then.
 async fn record_index(
-    repository: &Path,
     root: &Path,
     server: &RiftMcp,
     stop: &CancellationToken,
@@ -228,8 +219,8 @@ async fn record_index(
     loop {
         looks += 1;
         let (before, held) = server.indexed().await;
-        let places = (repository.to_path_buf(), root.to_path_buf());
-        let Some(worktree) = blocking(move || unrecorded(&places.0, &places.1)).await? else {
+        let place = root.to_path_buf();
+        let Some(worktree) = blocking(move || unrecorded(&place)).await? else {
             return Ok(());
         };
         let counts = match server.live_index().await {
@@ -238,9 +229,9 @@ async fn record_index(
             _ if looks < LOOKS_MAX => continue,
             _ => held,
         };
-        let (repository, stop) = (repository.to_path_buf(), stop.clone());
+        let stop = stop.clone();
         let totals = (counts.symbols, counts.edges);
-        return blocking(move || store_served(&repository, &worktree, totals, &stop)).await;
+        return blocking(move || store_served(&worktree, totals, &stop)).await;
     }
 }
 
@@ -262,13 +253,14 @@ async fn blocking<T: Send + 'static>(
 /// # Errors
 /// Reports unreadable worktrees or stored state.
 pub(crate) fn wanted(repository: &Path, limit: usize) -> Result<Vec<Wanted>, RiftError> {
-    let heads = Repository::open(repository)?
+    let opened = Repository::open(repository)?;
+    let heads = opened
         .worktrees()?
         .into_iter()
         .filter(|worktree| worktree.unreadable().is_none())
         .map(|worktree| {
             (
-                worktree.root().to_path_buf(),
+                crate::index_management::project_root(&opened, worktree.root()),
                 worktree
                     .head()
                     .map(rift_history::ResolvedRevision::commit_id),
@@ -318,7 +310,7 @@ mod tests {
         let (_directory, main) = repository()?;
         let first = main_worktree(&main)?;
         assert!(!first.is_current()?, "no state is stored yet");
-        first.measured()?.store_indexed(&main, (4, 2))?;
+        first.measured()?.store_indexed((4, 2))?;
         assert!(main_worktree(&main)?.is_current()?);
 
         std::fs::write(
@@ -334,9 +326,7 @@ mod tests {
             !main_worktree(&main)?.is_current()?,
             "a new commit is not indexed"
         );
-        main_worktree(&main)?
-            .measured()?
-            .store_indexed(&main, (5, 2))?;
+        main_worktree(&main)?.measured()?.store_indexed((5, 2))?;
         assert!(main_worktree(&main)?.is_current()?);
         std::fs::write(main.join("notes.rs"), "pub fn new() {}\n")?;
         assert!(
@@ -356,9 +346,7 @@ mod tests {
             "pub fn amber() {}\npub fn cedar() {}\n",
         )?;
         std::fs::write(main.join("notes.rs"), "pub fn new() {}\n")?;
-        main_worktree(&main)?
-            .measured()?
-            .store_indexed(&main, (4, 2))?;
+        main_worktree(&main)?.measured()?.store_indexed((4, 2))?;
         assert!(
             main_worktree(&main)?.is_current()?,
             "the dirty tree is as indexed"
@@ -371,9 +359,7 @@ mod tests {
             !main_worktree(&main)?.is_current()?,
             "an edit of an untracked file"
         );
-        main_worktree(&main)?
-            .measured()?
-            .store_indexed(&main, (5, 2))?;
+        main_worktree(&main)?.measured()?.store_indexed((5, 2))?;
         assert!(main_worktree(&main)?.is_current()?);
         rift_history::fixture::git(&main, &["checkout", "-q", "--", "lib.rs"]);
         std::fs::remove_file(main.join("notes.rs"))?;
@@ -390,16 +376,16 @@ mod tests {
     fn a_served_index_is_stored_only_when_the_state_differs() -> TestResult {
         let (_directory, main) = repository()?;
         let stop = CancellationToken::new();
-        let first = unrecorded(&main, &main)?.ok_or("no state is stored yet")?;
-        store_served(&main, &first, (4, 2), &stop)?;
-        assert!(unrecorded(&main, &main)?.is_none());
+        let first = unrecorded(&main)?.ok_or("no state is stored yet")?;
+        store_served(&first, (4, 2), &stop)?;
+        assert!(unrecorded(&main)?.is_none());
 
         std::fs::write(main.join("lib.rs"), "pub fn cedar() {}\n")?;
-        let edited = unrecorded(&main, &main)?.ok_or("an edit changes the tree")?;
-        store_served(&main, &edited, (4, 2), &stop)?;
-        assert!(unrecorded(&main, &main)?.is_none());
+        let edited = unrecorded(&main)?.ok_or("an edit changes the tree")?;
+        store_served(&edited, (4, 2), &stop)?;
+        assert!(unrecorded(&main)?.is_none());
         rift_history::fixture::commit_all(&main, "rename amber");
-        assert!(unrecorded(&main, &main)?.is_some(), "a new commit");
+        assert!(unrecorded(&main)?.is_some(), "a new commit");
         Ok(())
     }
 
@@ -422,11 +408,11 @@ mod tests {
     fn a_stopped_workspace_stores_nothing_after_it_left() -> TestResult {
         let (_directory, main) = repository()?;
         let stop = CancellationToken::new();
-        let served = unrecorded(&main, &main)?.ok_or("no state is stored yet")?;
-        store_served(&main, &served, (4, 2), &stop)?;
+        let served = unrecorded(&main)?.ok_or("no state is stored yet")?;
+        store_served(&served, (4, 2), &stop)?;
         stop.cancel();
-        store_left(&main, &main)?;
-        store_served(&main, &served, (4, 2), &stop)?;
+        store_left(&main)?;
+        store_served(&served, (4, 2), &stop)?;
         assert_eq!(*main_worktree(&main)?.state(), WorktreeState::NotIndexed);
         Ok(())
     }
@@ -458,8 +444,8 @@ mod tests {
             (Some("agent-a"), created),
             planned.activity() + 5_000,
         )?;
-        planned.store(&main, WorktreeState::Indexing { percent: 40 })?;
-        planned.clone().measured()?.store_indexed(&main, (1, 1))?;
+        planned.store(WorktreeState::Indexing { percent: 40 })?;
+        planned.clone().measured()?.store_indexed((1, 1))?;
         let stored = wanted(&main, 3)?
             .into_iter()
             .nth(1)

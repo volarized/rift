@@ -608,6 +608,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.cli.index_sync_failed",
                 "rift.cli.index_sync_served",
                 "rift.cli.index_worktree_limit",
+                "rift.index.history_writer_held",
             ],
         ),
         (

@@ -189,7 +189,14 @@ impl RiftMcp {
         accept_paging(params)?;
         let names = LibraryNames::brief();
         let read = self.answered_from_one_tree("edges", || {
-            Box::pin(self.edges_in_deadline(request.clone(), params))
+            Box::pin(async {
+                let deadline = self.request_deadline().await;
+                // Its named type ends the chain of futures the compiler follows to show that
+                // the request can move between threads.
+                let answer: futures_util::future::BoxFuture<'_, _> =
+                    Box::pin(self.edges_in_deadline(request.clone(), params));
+                super::EdgeCut::Answer.read_by(deadline, answer).await?
+            })
         });
         let answer = Arc::clone(&names).shared_by(read).await?;
         names.log_pending("edges");

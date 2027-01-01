@@ -306,6 +306,12 @@ fn validate_candidate_query(params: &SearchParams) -> Result<(), ToolFailure> {
     Ok(())
 }
 
+fn search_deadline() -> Option<super::RequestDeadline> {
+    super::LIST_DEADLINE
+        .try_with(|deadline| deadline.current())
+        .ok()
+}
+
 /// Refuses the next step of a search once the query or list read it belongs to has no time
 /// left: these steps hold the thread that would end the wait, and their answer would be
 /// refused as late. A search outside of both goes on.
@@ -432,9 +438,7 @@ impl RiftMcp {
         work: impl FnOnce(&dyn Fn() -> Result<(), RiftError>) -> Result<T, RiftError> + Send + 'static,
     ) -> Result<T, ToolFailure> {
         // Resolve the tool deadline before leaving the request task for a worker.
-        let deadline = super::LIST_DEADLINE
-            .try_with(|deadline| deadline.current())
-            .ok();
+        let deadline = search_deadline();
         refuse_late_search(deadline).map_err(read_failure)?;
         #[cfg(test)]
         let observed = (
@@ -629,6 +633,7 @@ impl RiftMcp {
         view: Option<&CapturedView>,
         compared: Option<&super::ResolvedWorkspace>,
     ) -> Result<SearchCandidateResult, ToolFailure> {
+        refuse_late_search(search_deadline()).map_err(read_failure)?;
         if let Some(view) = view {
             return self.held_candidates(params, view, SystemTime::now());
         }
@@ -1324,6 +1329,7 @@ mod captured_search_startup_tests {
         let time = RequestTime {
             index,
             opening: std::cell::Cell::new(None),
+            preparing: std::cell::Cell::new(None),
             tool: ToolTime::new("search", budget),
             ready,
             unfinished: std::cell::Cell::new(None),

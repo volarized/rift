@@ -73,6 +73,24 @@ pub struct WorktreeRecord {
     pub built: Option<String>,
 }
 
+/// The project folder inside its checkout, shared by every checkout of that project.
+fn project_path(repository: &Repository) -> &Path {
+    repository
+        .root()
+        .strip_prefix(repository.worktree_root())
+        .unwrap_or(Path::new(""))
+}
+
+/// Joining an empty path would add a separator to the checkout name in answers.
+pub(crate) fn project_root(repository: &Repository, checkout: &Path) -> PathBuf {
+    let relative = project_path(repository);
+    if relative.as_os_str().is_empty() {
+        checkout.to_path_buf()
+    } else {
+        checkout.join(relative)
+    }
+}
+
 /// One live worktree with its stored state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorktreeEntry {
@@ -105,10 +123,17 @@ pub fn unix_millis(time: SystemTime) -> u64 {
 }
 
 fn records_directory(repository: &Repository) -> PathBuf {
-    repository
+    let mut directory = repository
         .common_directory()
         .join(RIFT_STATE_DIRECTORY)
-        .join(RECORDS_FOLDER)
+        .join(RECORDS_FOLDER);
+    // Prefix each component so project folders cannot collide with receipt file names.
+    for component in project_path(repository).components() {
+        let mut name = std::ffi::OsString::from("project-");
+        name.push(component.as_os_str());
+        directory.push(name);
+    }
+    directory
 }
 
 /// The record file of the worktree `name`; the prefix keeps a linked worktree named
@@ -403,7 +428,7 @@ pub fn worktree_states(root: &Path) -> Result<Vec<WorktreeEntry>, RiftError> {
         );
         entries.push(WorktreeEntry {
             name: worktree.name().map(str::to_owned),
-            root: worktree.root().to_path_buf(),
+            root: project_root(&repository, worktree.root()),
             created,
             activity,
             state,
@@ -460,6 +485,13 @@ pub fn prune_removed_worktrees(root: &Path) -> Result<usize, RiftError> {
             return Err(refuse(&directory, "repository exceeds its worktree bound"));
         }
         let entry = entry.map_err(|error| disk(&directory, error))?;
+        if !entry
+            .file_type()
+            .map_err(|error| disk(&entry.path(), error))?
+            .is_file()
+        {
+            continue;
+        }
         let file = entry.file_name().to_string_lossy().into_owned();
         if std::path::Path::new(&file)
             .extension()

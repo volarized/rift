@@ -404,12 +404,14 @@ impl<'index> ReachedUses<'index> {
         syntax: ProviderId,
         reach: &Reach,
         claimed: &Places,
-    ) -> Self {
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Self, PublicationEnd> {
         let mut read = Self {
             rows: Vec::new(),
             syntax,
         };
         for unit in units {
+            look(0, cancelled)?;
             let edges = located_edges(index, unit);
             let mut places = claimed.get(unit).cloned().unwrap_or_default();
             places.extend(
@@ -421,6 +423,7 @@ impl<'index> ReachedUses<'index> {
             places.extend(
                 index
                     .unit_stated_uses(unit)
+                    .take_while(|_| !cancelled())
                     .map(|row| CapturedRow::Static(row, 0))
                     .filter(|row| reach.takes(row))
                     .map(|row| row.place()),
@@ -433,12 +436,19 @@ impl<'index> ReachedUses<'index> {
             // by the latter.
             let ranges = index
                 .unit_stated_uses(unit)
+                .take_while(|_| !cancelled())
                 .filter(|row| places.contains(&key_range(row)))
                 .map(|row| (row.source.range().start(), row.source.range().end()))
                 .collect();
-            read.hold(index.unit_static_uses_at(unit, ranges), edges);
+            read.hold(
+                index
+                    .unit_static_uses_at(unit, ranges)
+                    .take_while(|_| !cancelled()),
+                edges,
+            );
         }
-        read
+        look(0, cancelled)?;
+        Ok(read)
     }
 
     /// Holds the `uses` of one file, each with how many equal expansions precede it, and its

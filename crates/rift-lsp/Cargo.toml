@@ -19,19 +19,25 @@ workspace = true
 globset.workspace = true
 lsp-types.workspace = true
 percent-encoding.workspace = true
-process-wrap.workspace = true
 rift-core.workspace = true
 rift-error.workspace = true
 rift-provider.workspace = true
 rift-tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["process"] }
+tokio = { workspace = true, features = ["process", "signal"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-spawn.workspace = true
+tokio = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
 rift-tracing = { workspace = true, features = ["fixtures"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util", "net"] }
 
 [[test]]
 name = "live_rust_analyzer"
@@ -44,3 +50,7 @@ path = "tests/live_typescript.rs"
 [[test]]
 name = "session"
 path = "tests/session.rs"
+
+[[test]]
+name = "process_tree"
+path = "tests/process_tree.rs"

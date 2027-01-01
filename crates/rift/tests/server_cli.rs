@@ -13,6 +13,8 @@ use crate::serving_port::assigned_port;
 use crate::test_case;
 use crate::workspace_client::query;
 
+mod engine_tree;
+
 use std::error::Error;
 use std::fs;
 use std::io::{Read as _, Write as _};
@@ -1560,7 +1562,7 @@ fn a_replacement_server_ends_after_an_asked_stop() -> TestResult {
     let root = directory.path();
     let state = rift_mcp::repository::serving_state_directory(root);
     fs::create_dir_all(&state)?;
-    rift_mcp::mark_stop(&state).finish();
+    rift_mcp::mark_stop(&state).finish()?;
 
     let mut replacement = rift_command()?
         .args(["server", "start", "--foreground", "--replacement"])

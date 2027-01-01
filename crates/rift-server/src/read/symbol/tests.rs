@@ -904,7 +904,14 @@ fn a_project_use_of_a_standard_library_symbol_names_its_caller() -> TestResult {
     )?;
     let service = build(directory.path())?;
     let target = SymbolAddress::parse("rift://symbol/rust/std/fs#read_to_string")?;
-    let uses = service.project_uses_of(std::slice::from_ref(&target))?;
+    let error = service
+        .project_uses_of(std::slice::from_ref(&target), &|| true)
+        .expect_err("cancelled library-target reads refuse the answer");
+    assert_eq!(
+        error.slug(),
+        rift_error::errors::server::read_cancelled::SLUG
+    );
+    let uses = service.project_uses_of(std::slice::from_ref(&target), &|| false)?;
     assert_eq!(
         uses.iter()
             .map(|used| (used.kind.as_ref().to_owned(), used.from.as_str().to_owned()))
@@ -915,12 +922,14 @@ fn a_project_use_of_a_standard_library_symbol_names_its_caller() -> TestResult {
         )]
     );
     let unused = SymbolAddress::parse("rift://symbol/rust/std/fs#write")?;
-    assert!(service.project_uses_of(&[unused])?.is_empty());
+    assert!(service.project_uses_of(&[unused], &|| false)?.is_empty());
     // The defining address of a use is another address of the same symbol: a use that asked
     // `std` and a read that names `core` meet in one list.
     let defining = SymbolAddress::parse("rift://symbol/rust/core/fs#read_to_string")?;
     assert_eq!(
-        service.project_uses_of(&[defining, target])?.len(),
+        service
+            .project_uses_of(&[defining, target], &|| false)?
+            .len(),
         1,
         "the asked address finds the caller"
     );
@@ -2132,6 +2141,7 @@ fn state_service(
             rift_index::WorkspaceContentCache::default(),
             rift_index::SnapshotDocumentation::LeftOut,
         ),
+        (&|| false, &|| {}),
     )?)
 }
 

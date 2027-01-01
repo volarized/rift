@@ -188,7 +188,7 @@ impl std::fmt::Debug for PassWork {
 /// filler to one lane at a time for a fill. A pass goes ahead of every waiting fill.
 #[derive(Debug)]
 struct StoreWriter {
-    passes: mpsc::Sender<PassRequest>,
+    passes: mpsc::Sender<StoreRequest>,
     fills: mpsc::Sender<FillRequest>,
     /// Set by the writer task while a pass waits behind a lent filler, so the lane that
     /// fills gives way at its next batch. The task owns the flag: no lane counts with it,
@@ -235,6 +235,46 @@ struct PassRequest {
     pass: HistoryPass,
 }
 
+enum StoreRequest {
+    History(PassRequest),
+    Prune {
+        store: Arc<HistoryStore>,
+        keep: crate::index_management::history::KeptCommits,
+        stop: CancellationToken,
+        answer: oneshot::Sender<Result<crate::index_management::Pruned, RiftError>>,
+    },
+}
+
+/// Sends a trim to the same writer that owns this history scope's filler.
+pub(crate) async fn prune_store(
+    location: StoreLocation,
+    keep: crate::index_management::history::KeptCommits,
+    stop: CancellationToken,
+) -> Result<crate::index_management::Pruned, RiftError> {
+    let store = blocking(move || HistoryStore::open(&location))
+        .await
+        .ok_or_else(|| {
+            crate::index_management::unavailable("prune index history", "store open panicked")
+        })??;
+    let store = Arc::new(store);
+    let writer = StoreWriter::of(&store);
+    let _awaited = writer.await_history();
+    let (answer, answered) = oneshot::channel();
+    writer
+        .passes
+        .send(StoreRequest::Prune {
+            store,
+            keep,
+            stop,
+            answer,
+        })
+        .await
+        .map_err(|error| crate::index_management::unavailable("prune index history", error))?;
+    answered
+        .await
+        .map_err(|error| crate::index_management::unavailable("prune index history", error))?
+}
+
 /// One lane asking for the filler, for one fill.
 struct FillRequest {
     grant: oneshot::Sender<FillTurn>,
@@ -271,7 +311,7 @@ impl StoreWriter {
     /// A writer with no task yet, and the two queues its task reads.
     fn unserved() -> (
         Self,
-        mpsc::Receiver<PassRequest>,
+        mpsc::Receiver<StoreRequest>,
         mpsc::Receiver<FillRequest>,
     ) {
         let (passes, pass_requests) = mpsc::channel(WRITER_QUEUE_LENGTH);
@@ -415,14 +455,14 @@ impl BuildPause {
 /// stopped is skipped: its pass is not run, and a turn it never took hands the filler
 /// straight back. A filler lost to a panicked batch is taken again from the fill lock.
 async fn write_turns(
-    mut passes: mpsc::Receiver<PassRequest>,
+    mut passes: mpsc::Receiver<StoreRequest>,
     mut fills: mpsc::Receiver<FillRequest>,
     pass_waits: Arc<AtomicBool>,
 ) {
     let mut filler: Option<StoreFiller> = None;
-    let mut waiting: Option<PassRequest> = None;
+    let mut waiting: Option<StoreRequest> = None;
     loop {
-        let PassRequest { work, pass } = if let Some(pass) = waiting.take() {
+        let request = if let Some(pass) = waiting.take() {
             pass
         } else {
             tokio::select! {
@@ -435,10 +475,73 @@ async fn write_turns(
                 else => return,
             }
         };
-        if work.stop.is_cancelled() || pass.answer.is_closed() {
-            continue;
+        filler = run_store_request(filler, request).await;
+    }
+}
+
+async fn run_store_request(
+    mut filler: Option<StoreFiller>,
+    request: StoreRequest,
+) -> Option<StoreFiller> {
+    match request {
+        StoreRequest::History(PassRequest { work, pass }) => {
+            if work.stop.is_cancelled() || pass.answer.is_closed() {
+                return filler;
+            }
+            run_pass(filler.take(), &work, pass).await
         }
-        filler = run_pass(filler.take(), &work, pass).await;
+        StoreRequest::Prune {
+            store,
+            keep,
+            stop,
+            answer,
+        } => {
+            if stop.is_cancelled() {
+                let _ = answer.send(Err(crate::index_management::prune_stopped()));
+                return filler;
+            }
+            if answer.is_closed() {
+                return filler;
+            }
+            let done = blocking(move || {
+                let writer = match filler.take() {
+                    Some(writer) => Ok(writer),
+                    None => crate::index_management::history::prune_writer(&store),
+                };
+                match writer {
+                    Ok(mut writer) => {
+                        let result = if stop.is_cancelled() {
+                            Err(crate::index_management::prune_stopped())
+                        } else {
+                            keep(&writer).and_then(|keep| {
+                                if stop.is_cancelled() {
+                                    Err(crate::index_management::prune_stopped())
+                                } else {
+                                    crate::index_management::history::trim_with_writer(
+                                        keep.as_ref(),
+                                        &mut writer,
+                                    )
+                                }
+                            })
+                        };
+                        (Some(writer), result)
+                    }
+                    Err(error) => (None, Err(error)),
+                }
+            })
+            .await;
+            let (held, result) = done.unwrap_or_else(|| {
+                (
+                    None,
+                    Err(crate::index_management::unavailable(
+                        "prune index history",
+                        "trim panicked",
+                    )),
+                )
+            });
+            let _ = answer.send(result);
+            held
+        }
     }
 }
 
@@ -448,9 +551,9 @@ async fn write_turns(
 async fn lend(
     filler: Option<StoreFiller>,
     fill: FillRequest,
-    passes: &mut mpsc::Receiver<PassRequest>,
+    passes: &mut mpsc::Receiver<StoreRequest>,
     pass_waits: &AtomicBool,
-) -> (Option<StoreFiller>, Option<PassRequest>) {
+) -> (Option<StoreFiller>, Option<StoreRequest>) {
     let (back, mut returned) = oneshot::channel();
     if let Err(refused) = fill.grant.send(FillTurn { filler, back }) {
         return (refused.filler, None);
@@ -547,6 +650,11 @@ struct HistoryPass {
 type AnalysisFactory = Arc<dyn Fn(Option<u64>) -> Result<HistoryAnalysis, RiftError> + Send + Sync>;
 
 impl HistoryLane {
+    #[cfg(test)]
+    pub(crate) fn prune_is_queued(&self) -> bool {
+        self.writer.pass_waits()
+    }
+
     /// The store handle a snapshot attaches.
     pub(crate) const fn stored(&self) -> &StoredHistory {
         &self.stored
@@ -580,14 +688,14 @@ impl HistoryLane {
         let _awaited = self.writer.await_history();
         self.writer
             .passes
-            .send(PassRequest {
+            .send(StoreRequest::History(PassRequest {
                 work: self.pass.clone(),
                 pass: HistoryPass {
                     revisions,
                     full,
                     answer,
                 },
-            })
+            }))
             .await
             .map_err(|_| failed("the history lane stopped".to_owned()))?;
         let answered = answered

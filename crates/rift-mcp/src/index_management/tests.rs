@@ -296,6 +296,11 @@ async fn sync_analyzes_every_selected_revision_across_live_worktrees() -> TestRe
 
 #[test]
 fn pruning_keeps_every_selected_revision_in_the_shared_store() -> TestResult {
+    // The process also reports sizes while a history writer is open.
+    let (_runtime, _drain) =
+        rift_tracing::TracingRuntime::builder(rift_tracing::StderrAudience::ServerLog)
+            .readings()
+            .install()?;
     let directory = tempfile::tempdir()?;
     let root = directory.path().join("project");
     let worktree = directory.path().join("linked");
@@ -418,6 +423,10 @@ fn sync_selects_literal_worktree_names_and_absolute_folders() -> TestResult {
         let path = linked.to_str().expect("fixture path");
         git(&root, &["worktree", "add", "--detach", path, "HEAD"]);
         assert_eq!(super::worktree_folder(&root, name)?, linked.canonicalize()?);
+        assert_eq!(
+            super::project_worktree_folder(&root, name)?,
+            linked.canonicalize()?
+        );
         assert_eq!(super::worktree_folder(&root, path)?, linked.canonicalize()?);
         assert_eq!(super::worktree_folder(&linked, ".")?, root.canonicalize()?);
     }
@@ -440,11 +449,31 @@ fn a_worktree_is_found_from_a_folder_it_does_not_have() -> TestResult {
     Ok(())
 }
 
+/// Explicit project selection refuses a checkout that lacks its folder.
+#[test]
+fn a_worktree_without_the_project_folder_is_refused() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let (root, _worktree, _shared) = older_checkout(directory.path())?;
+    let started = root.join("packages").join("new");
+    fs::create_dir_all(&started)?;
+    let error = super::project_worktree_folder(&started, "older")
+        .expect_err("the older checkout lacks this project");
+    assert_eq!(
+        error.slug(),
+        rift_error::errors::server::context_project_folder_missing::SLUG
+    );
+    assert_eq!(
+        super::project_worktree_folder(&started, ".")?,
+        started.canonicalize()?
+    );
+    Ok(())
+}
+
 #[test]
 fn prune_keeps_a_live_index_and_releases_only_removed_checkouts() -> TestResult {
     let directory = tempfile::tempdir()?;
     let (root, worktree, shared) = older_checkout(directory.path())?;
-    rift_index::WorkspaceContentCache::compact_repository(&root)?;
+    drop(rift_index::WorkspaceContentCache::default().for_workspace(&root)?);
     let admin = root.join(".git/worktrees/older");
     fs::write(admin.join("rift-worktree-id"), [0; 16])?;
     lock_and_remove(&root, &worktree)?;
@@ -491,7 +520,7 @@ fn prune_keeps_a_live_index_and_releases_only_removed_checkouts() -> TestResult 
 fn prune_rechecks_a_checkout_registered_after_the_first_read() -> TestResult {
     let directory = tempfile::tempdir()?;
     let (root, _, shared) = older_checkout(directory.path())?;
-    rift_index::WorkspaceContentCache::compact_repository(&root)?;
+    drop(rift_index::WorkspaceContentCache::default().for_workspace(&root)?);
     let db = rusqlite::Connection::open(shared.database())?;
     db.execute(
         "INSERT INTO repo_scopes VALUES(x'01',?1)",
@@ -520,7 +549,7 @@ fn prune_rechecks_a_checkout_registered_after_the_first_read() -> TestResult {
 fn prune_reclaims_an_outdated_view_once_and_reports_its_bytes() -> TestResult {
     let directory = tempfile::tempdir()?;
     let (root, _, shared) = older_checkout(directory.path())?;
-    rift_index::WorkspaceContentCache::compact_repository(&root)?;
+    drop(rift_index::WorkspaceContentCache::default().for_workspace(&root)?);
     fs::write(root.join(".git/rift-worktree-id"), [0; 16])?;
     let db = rusqlite::Connection::open(shared.database())?;
     db.execute_batch(
@@ -700,6 +729,85 @@ fn pruning_refuses_a_worktree_whose_checkout_cannot_be_read_and_keeps_the_store(
 
     assert_eq!(error.slug(), rift_error::errors::history::storage::SLUG);
     assert_eq!(held(&shared)?.len(), 4);
+    Ok(())
+}
+
+/// A linked worktree widened its window after planning but before the writer turn.
+#[test]
+fn a_waiting_prune_cannot_trim_a_changed_window() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let (root, linked, shared) = older_checkout(directory.path())?;
+    for at in [&root, &linked] {
+        fs::write(
+            at.join("rift.toml"),
+            "[providers.history]\nmax_revisions = 1\n",
+        )?;
+    }
+    let before = held(&shared)?;
+    let result = super::PruneRun::default().prune_with(
+        &root,
+        &|_, _| {},
+        &|_, _| {},
+        &tokio_util::sync::CancellationToken::new(),
+        &|location, scope| {
+            fs::remove_file(linked.join("rift.toml")).expect("restore the wider window");
+            let store = HistoryStore::open(&location)?;
+            let mut writer = history::prune_writer(&store)?;
+            let keep = scope.keep(&writer, &|_| {})?;
+            Ok(history::trim_with_writer(keep.as_ref(), &mut writer)?.revisions)
+        },
+    );
+    let error = result.expect_err("the writer refuses the outdated plan");
+    assert!(error.to_string().contains("settings changed"), "{error}");
+    assert_eq!(held(&shared)?, before);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn prune_revalidation_does_not_wait_for_a_configuration_pipe() -> TestResult {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let directory = tempfile::tempdir()?;
+    let (root, linked, shared) = older_checkout(directory.path())?;
+    for at in [&root, &linked] {
+        fs::write(
+            at.join("rift.toml"),
+            "[providers.history]\nmax_revisions = 1\n",
+        )?;
+    }
+    let before = held(&shared)?;
+    let result = super::PruneRun::default().prune_with(
+        &root,
+        &|_, _| {},
+        &|_, _| {},
+        &tokio_util::sync::CancellationToken::new(),
+        &|location, scope| {
+            let path = linked.join("rift.toml");
+            fs::remove_file(&path).expect("replace configuration");
+            nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).expect("configuration pipe");
+            let store = HistoryStore::open(&location)?;
+            let writer = history::prune_writer(&store)?;
+            let (done, finished) = mpsc::channel();
+            std::thread::scope(|threads| {
+                // Unblock a regressed reader so the test cannot strand the writer.
+                let rescue = threads.spawn(move || {
+                    if finished.recv_timeout(Duration::from_secs(5)).is_err() {
+                        drop(fs::File::options().read(true).write(true).open(&path));
+                        panic!("prune waited on a FIFO");
+                    }
+                });
+                let result = scope.keep(&writer, &|_| {});
+                done.send(()).expect("revalidation finished");
+                rescue.join().expect("no reader needed a writer");
+                result.map(|_| 0)
+            })
+        },
+    );
+    let error = result.expect_err("the linked configuration changed");
+    assert!(error.to_string().contains("settings changed"), "{error}");
+    assert_eq!(held(&shared)?, before);
     Ok(())
 }
 
@@ -1082,17 +1190,22 @@ fn pruning_keeps_a_locked_worktrees_checkout_after_its_folder_is_gone() -> TestR
 
 #[test]
 fn prune_protects_shared_history_when_a_window_is_invalid() -> TestResult {
+    prune_older_checkout("[providers.history]\nmax_revisions = 'many'\n", true)
+}
+
+#[test]
+fn pruning_keeps_both_checkouts_when_a_worktree_has_a_removed_setting() -> TestResult {
+    prune_older_checkout("[search.vector]\ndisabled = false\n", false)
+}
+
+fn prune_older_checkout(older: &str, invalid_window: bool) -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path().join("project");
     let worktree = directory.path().join("older");
     fs::create_dir(&root)?;
     fixture(&root)?;
-    // The linked checkout has an unreadable history window.
-    fs::write(
-        root.join("rift.toml"),
-        "[providers.history]\nmax_revisions = 'many'\n",
-    )?;
-    commit_all(&root, "invalid history window");
+    fs::write(root.join("rift.toml"), older)?;
+    commit_all(&root, "older configuration");
     fs::write(root.join("rift.toml"), "[telemetry]\ndisabled = true\n")?;
     commit_all(&root, "accepted configuration");
     git(
@@ -1133,11 +1246,16 @@ fn prune_protects_shared_history_when_a_window_is_invalid() -> TestResult {
     drop(repository);
     let visits = std::sync::Mutex::new(Vec::new());
 
-    fs::write(
-        root.join("rift.toml"),
-        "[providers.history]\nmax_revisions = 1\n",
-    )?;
-    assert!(rift_server::load_history_configuration(&worktree).is_err());
+    if invalid_window {
+        fs::write(
+            root.join("rift.toml"),
+            "[providers.history]\nmax_revisions = 1\n",
+        )?;
+    }
+    assert_eq!(
+        rift_server::load_history_configuration(&worktree).is_err(),
+        invalid_window
+    );
     let mut run = super::PruneRun::default();
     let pruned = run.prune(
         &root,
@@ -1146,10 +1264,11 @@ fn prune_protects_shared_history_when_a_window_is_invalid() -> TestResult {
         },
         &|_, _| {},
     )?;
-    assert_eq!(run.skipped().len(), 1);
+    assert_eq!(run.skipped().len(), usize::from(invalid_window));
     assert_eq!(*visits.lock().expect("visits"), [(1, 2), (2, 2)]);
     assert_eq!(pruned.revisions, 0, "{pruned:?}");
-    // The skipped worktree's checkout stays through the checkouts every store keeps.
+    // A removed search setting still allows the linked worktree's full history window.
+    // An invalid history window protects the whole store.
     let retained = held(&shared)?;
     assert_eq!(retained.len(), 6);
     for checkout in checkouts {
@@ -1493,5 +1612,160 @@ fn worktree_record_is_replaced_while_a_reader_holds_it_open() -> TestResult {
 fn worktree_state_outside_git_lists_nothing() -> TestResult {
     let directory = tempfile::tempdir()?;
     assert!(super::worktree_states(directory.path())?.is_empty());
+    Ok(())
+}
+
+/// Project indexes in one checkout keep independent receipts and activity.
+#[test]
+fn project_worktree_receipts_are_independent() -> TestResult {
+    use super::{MeasuredWorktree, WorktreeState};
+    let (directory, root) = linked_worktree_fixture(&["linked"])?;
+    let linked = directory.path().canonicalize()?.join("linked");
+    for checkout in [&root, &linked] {
+        for project in ["web", "api"] {
+            fs::create_dir_all(checkout.join("packages").join(project))?;
+            let source = checkout.join("packages").join(project).join("lib.rs");
+            fs::write(source, "pub fn beacon() {}")?;
+        }
+    }
+    let web = root.join("packages/web");
+    let api = root.join("packages/api");
+    for (folder, totals) in [(&root, (10, 20)), (&web, (2, 3)), (&api, (4, 5))] {
+        let measured = MeasuredWorktree::read(folder)?.ok_or("project checkout is listed")?;
+        super::record_worktree_synced(measured, totals, 3)?;
+    }
+    let totals = |folder: &Path| -> Result<(u64, u64), Box<dyn std::error::Error>> {
+        let entry = super::worktree_states(folder)?.remove(0);
+        assert!(super::worktree_current(&entry)?);
+        let WorktreeState::Indexed { symbols, edges, .. } = entry.state else {
+            return Err("project is indexed".into());
+        };
+        Ok((symbols, edges))
+    };
+    assert_eq!(totals(&root)?, (10, 20));
+    assert_eq!(totals(&web)?, (2, 3));
+    assert_eq!(totals(&api)?, (4, 5));
+    super::set_worktree_state(&web, (None, None), WorktreeState::Queued)?;
+    assert_eq!(totals(&api)?, (4, 5));
+    assert_eq!(totals(&root)?, (10, 20));
+    assert_eq!(
+        super::worktree_states(&linked.join("packages/api"))?[0].state,
+        super::worktree_states(&api)?[0].state
+    );
+    // Each project writes its own file, including across command processes.
+    let records = root.join(".git/.rift/worktree-state/project-packages");
+    for (name, totals) in [("web", (2, 3)), ("api", (4, 5))] {
+        let file = records.join(format!("project-{name}")).join("main.json");
+        let record: super::WorktreeRecord = serde_json::from_slice(&fs::read(file)?)?;
+        if name == "api" {
+            let WorktreeState::Indexed { symbols, edges, .. } = record.state else {
+                return Err("the API project keeps its own completed receipt".into());
+            };
+            assert_eq!((symbols, edges), totals);
+        } else {
+            assert_eq!(record.state, WorktreeState::Queued);
+        }
+    }
+    let api_activity = super::worktree_states(&api)?[0].activity;
+    super::set_worktree_activity(&root, (None, None), 123)?;
+    assert_eq!(super::worktree_states(&api)?[0].activity, api_activity);
+    Ok(())
+}
+
+/// Selection uses the same subfolder as read contexts, and refuses a missing folder.
+#[test]
+fn project_worktree_selection_preserves_the_project_folder() -> TestResult {
+    let (directory, root) = linked_worktree_fixture(&["linked"])?;
+    let linked = directory.path().canonicalize()?.join("linked");
+    let project = root.join("packages/web");
+    fs::create_dir_all(&project)?;
+    fs::create_dir_all(linked.join("packages/web"))?;
+    assert_eq!(
+        super::project_worktree_folder(&project, "linked")?,
+        linked.join("packages/web")
+    );
+    let entries = super::worktree_states(&project)?;
+    assert_eq!(entries[0].root, project);
+    assert_eq!(entries[1].root, linked.join("packages/web"));
+    fs::create_dir_all(root.join("packages/missing"))?;
+    let error = super::project_worktree_folder(&root.join("packages/missing"), "linked")
+        .expect_err("the selected checkout has no project folder");
+    assert_eq!(
+        error.slug(),
+        rift_error::errors::server::context_project_folder_missing::SLUG
+    );
+    Ok(())
+}
+
+/// Only worktree selection is accepted; special path characters stay literal.
+#[test]
+fn worktree_selection_checks_the_value_and_preserves_literal_paths() -> TestResult {
+    let (directory, root) = linked_worktree_fixture(&["linked&literal%20"])?;
+    let linked = directory.path().canonicalize()?.join("linked&literal%20");
+    let value = linked.to_str().ok_or("UTF-8 path")?;
+    assert_eq!(super::project_worktree_folder(&root, value)?, linked);
+    assert!(super::project_worktree_folder(&root, "linked&revision=HEAD").is_err());
+    assert!(super::project_worktree_folder(&root, "linked&profile=docs").is_err());
+    Ok(())
+}
+
+/// Project record folders can end in `.json` and stay available during cleanup.
+#[test]
+fn pruning_worktree_records_keeps_a_project_named_web_json() -> TestResult {
+    let (_directory, root) = linked_worktree_fixture(&["agent-a"])?;
+    fs::create_dir(root.join("web.json"))?;
+    let project = root.join("web.json");
+    super::set_worktree_state(&project, (None, None), super::WorktreeState::Queued)?;
+    assert_eq!(super::prune_removed_worktrees(&root)?, 0);
+    let main = super::worktree_states(&project)?
+        .into_iter()
+        .find(|state| state.name.is_none())
+        .ok_or("main worktree")?;
+    assert_eq!(main.state, super::WorktreeState::Queued);
+    Ok(())
+}
+
+/// #2080: two derivation scopes share one measured database and WAL.
+#[test]
+fn a_prune_counts_each_history_file_once_across_scopes() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("project");
+    let linked = directory.path().join("linked");
+    fs::create_dir(&root)?;
+    fixture(&root)?;
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            linked.to_str().ok_or("linked path")?,
+            "HEAD",
+        ],
+    );
+    fs::write(
+        linked.join("rift.toml"),
+        "[source]\nexclude = ['other.rs']\n",
+    )?;
+    let stop = tokio_util::sync::CancellationToken::new();
+    for workspace in [&root, &linked] {
+        let configuration = ConfigurationState::accept(workspace);
+        history::sync(workspace, &configuration, (SyncMode::Initial, None), &stop)?;
+    }
+    let first = history::store_revision(&ConfigurationState::accept(&root));
+    let second = history::store_revision(&ConfigurationState::accept(&linked));
+    assert_ne!(first, second);
+    let database = StoreLocation::repository(&root.join(".git"), &first).database();
+    let mut wal = database.as_os_str().to_owned();
+    wal.push("-wal");
+    let before = state::file_bytes(&database)?.unwrap_or(0)
+        + state::file_bytes(Path::new(&wal))?.unwrap_or(0);
+    let result = prune(&root, &|_, _| {})?;
+    assert!(before > 0);
+    assert_eq!(result.bytes_before, before);
+    let after = state::file_bytes(&database)?.unwrap_or(0)
+        + state::file_bytes(Path::new(&wal))?.unwrap_or(0);
+    assert_eq!(result.bytes_after, after);
     Ok(())
 }

@@ -7,6 +7,7 @@ use rift_protocol::mcp_edges::{EdgesParams, EdgesToolResult};
 use rift_protocol::mcp_flows::{FlowAddress, FlowsParams, FlowsToolResult};
 use rift_protocol::mcp_sources::{SourceEntry, SourceFailure};
 use rift_protocol::mcp_symbol::{SymbolsParams, SymbolsResult};
+use rift_protocol::revision::{Revision, RevisionPoint};
 use rmcp::handler::server::tool::IntoCallToolResult;
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResponse, ClientRequest, ServerResult,
@@ -51,7 +52,11 @@ impl RiftProxy {
         };
         let backend = self.candidate_backend(request, &route, params.source())?;
         let name = self.backend_key(backend).unwrap_or("local");
-        let dispatched = dispatch_source(&params, name)?;
+        let mut dispatched = dispatch_source(&params, name)?;
+        let at_commit = backend.source_at_commit(dispatched.source()).await?;
+        if at_commit.is_some() {
+            *dispatched.source_mut() = at_commit;
+        }
         let response = backend
             .forward_read(request_with_arguments(request, &dispatched)?)
             .await?;
@@ -120,6 +125,55 @@ impl RiftProxy {
         source.map_or(Ok(()), |source| {
             crate::context::accept_address(checkouts, root, request.arguments.as_ref(), source)
         })
+    }
+
+    /// `source` at the full commit that its revision names now in the checkout this connection
+    /// reads for the call, when it writes a branch, a tag, `HEAD` or a short commit id. The
+    /// project then reads that commit, and its answer is compared with it, also when the name
+    /// moves before the answer is there. `None` when the source keeps its spelling: it names no
+    /// revision or a full commit, or a name that this lookup can't read, which the log tells and
+    /// the project itself refuses.
+    ///
+    /// # Errors
+    /// Returns `forward_failed` when the lookup does not finish, and the refusal of an address
+    /// that the full commit makes longer than one may be.
+    async fn source_at_commit(
+        &self,
+        source: Option<&rift_protocol::identity::SourceAddress>,
+    ) -> Result<Option<rift_protocol::identity::SourceAddress>, RiftError> {
+        let local = source
+            .filter(|source| source.namespace() == rift_protocol::identity::SourceNamespace::Local);
+        let Some(source) = local else {
+            return Ok(None);
+        };
+        let written = source
+            .selector("revision")
+            .and_then(|written| Revision::parse(written).ok())
+            .filter(|written| matches!(written.point(), RevisionPoint::Reference(_)));
+        let Some(name) = written.and_then(|written| written.git_revision()) else {
+            return Ok(None);
+        };
+        let root = self
+            .call_root()
+            .unwrap_or_else(|| std::sync::Arc::clone(&self.root));
+        let budget = std::time::Duration::from_millis(self.server.timeouts.index.milliseconds());
+        let commit = tokio::time::timeout(
+            budget,
+            tokio::task::spawn_blocking(move || {
+                rift_server::ReadService::commit_of(&root, &name)
+                    .inspect_err(|error| {
+                        rift_tracing::debug!(component = "mcp", error = %error.slug(),
+                        "the revision of a source is sent as written, its commit was not found");
+                    })
+                    .ok()
+            }),
+        )
+        .await
+        .map_err(|_| errors::mcp::forward_unanswered().waited(budget).error())?
+        .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
+        commit
+            .map(|commit| source.with_selector("revision", &commit.0))
+            .transpose()
     }
 
     pub(in crate::proxy) fn source_selected_backend(
@@ -886,12 +940,19 @@ mod tests {
     }
 
     fn symbols_answer(worktree: &str) -> serde_json::Value {
+        symbols_answer_from(&source(worktree, "parser.ts"))
+    }
+
+    fn symbols_answer_from(source: &str) -> serde_json::Value {
         json!({"symbols":[{
             "symbol":"rift://symbol/typescript/app/parser#parse",
             "name":"parse",
-            "sources":[{"source":source(worktree, "parser.ts"),"path":"parser.ts","line":1,
-                "kind":"function"}],
+            "sources":[{"source":source,"path":"parser.ts","line":1,"kind":"function"}],
             "page":1,"pages":1}]})
+    }
+
+    fn parser_at(revision: &str) -> String {
+        format!("rift://source?namespace=local&revision={revision}&path=parser.ts#0-24")
     }
 
     /// A read that selects the served worktree takes the answer of that worktree, by the
@@ -916,6 +977,69 @@ mod tests {
         assert!(!answers("agent-a", Some(&other))?);
         assert!(!answers("agent-a", None)?);
         assert!(!answers(".", Some(&agent))?);
+        Ok(())
+    }
+
+    /// A source at a branch, a tag, `HEAD` or a short commit id takes the answer of the commit
+    /// the name had when the read was asked, and no other: when the branch moves meanwhile, an
+    /// answer from its new commit is refused (#2098).
+    #[tokio::test]
+    async fn a_symbols_answer_of_another_commit_than_the_named_one_is_refused()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        rift_history::fixture::init(&root);
+        let committed = |text: &str| -> Result<String, Box<dyn std::error::Error>> {
+            std::fs::write(root.join("parser.ts"), text)?;
+            rift_history::fixture::commit_all(&root, "change the parser");
+            let repository = rift_history::Repository::open(&root)?;
+            Ok(repository.resolve("HEAD")?.commit_id())
+        };
+        let first = committed("export const first = 1;\n")?;
+        rift_history::fixture::git(&root, &["tag", "-a", "-m", "first", "v1"]);
+        let second = committed("export const second = 2;\n")?;
+        let identity = rift_protocol::lock::ProductIdentity {
+            version: "0.0.11".to_owned(),
+        };
+        let proxy = RiftProxy::new(&root, identity, crate::output::OutputPolicy::default());
+
+        let mut asked = Vec::new();
+        for (written, commit) in [
+            ("HEAD", &second),
+            ("main", &second),
+            (&second[..8], &second),
+            ("HEAD~1", &first),
+            ("v1", &first),
+        ] {
+            let params: SymbolsParams = serde_json::from_value(json!({
+                "symbol": "rift://symbol/typescript/app/parser#parse",
+                "source": parser_at(written),
+            }))?;
+            let mut dispatched = dispatch_source(&params, "local")?;
+            dispatched.source = proxy.source_at_commit(dispatched.source.as_ref()).await?;
+            asked.push((written, commit, dispatched));
+        }
+        let third = committed("export const third = 3;\n")?;
+        for (written, commit, dispatched) in asked {
+            for answered in [&first, &second, &third] {
+                let answer = symbols_answer_from(&parser_at(answered));
+                let answer = selected_answer::<SymbolsResult>(answer, None)?;
+                assert_eq!(
+                    dispatched.answers(&answer),
+                    answered == commit,
+                    "{written}: {answered}"
+                );
+            }
+        }
+        for unchanged in [
+            parser_at(&first),
+            parser_at("absent"),
+            source("local", "parser.ts"),
+        ] {
+            let address = rift_protocol::identity::SourceAddress::parse(&unchanged)?;
+            let named = proxy.source_at_commit(Some(&address)).await?;
+            assert!(named.is_none(), "{unchanged}: {named:?}");
+        }
         Ok(())
     }
 

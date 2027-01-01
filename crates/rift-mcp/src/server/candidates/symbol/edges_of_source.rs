@@ -256,7 +256,7 @@ impl RiftMcp {
 
     /// Reads the edges of `source`: all at once for a source of the project, else the page
     /// `edges` names. The publication or the snapshot of the answer holds the files of the
-    /// project, so their read does not end with `deadline`; one that asks the global index does.
+    /// project, and their read must finish within `deadline`, as a global-index read must.
     /// `held` keeps what a read of the current tree answered from.
     ///
     /// # Errors
@@ -284,8 +284,8 @@ impl RiftMcp {
     /// The lookups are bounded, not only the output: at most [`EDGES_EXAMINED_MAX`] edges are
     /// placed by a lookup, in batches of one list each. In the files of the project the edges
     /// still to show are looked up before the rest of the first list, because most have a
-    /// file. A lookup there reads the publication or the snapshot of the answer and is always
-    /// made; one for a library ends with `deadline`.
+    /// file. A project lookup reads the publication or snapshot within the request deadline.
+    /// A library lookup ends with `deadline` and keeps unread edges without a place.
     /// The edges past that stay listed without a place. Also gives how many edges were
     /// looked up.
     ///

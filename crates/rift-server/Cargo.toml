@@ -58,6 +58,9 @@ toml.workspace = true
 toml_edit.workspace = true
 toml_writer.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+
 # A dependency probe's child runs inside a Job object of its own, created with the child,
 # so a cancellation or a timeout ends every process the child started.
 [target.'cfg(windows)'.dependencies]

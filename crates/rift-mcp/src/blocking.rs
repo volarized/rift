@@ -37,6 +37,21 @@ pub(crate) async fn on_pool<T: Send + 'static>(
 /// committed only as touched.
 pub(crate) const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
+/// One publication's shared directory build, ended only by server shutdown.
+/// The lane bounds concurrent builders; the publication serializes competing readers.
+pub(crate) fn shared_uses(
+    index: Arc<rift_index::WorkspaceIndex>,
+    stopping: CancellationToken,
+) -> impl FnOnce(&CancellationToken) -> Result<(), RiftError> + Send + 'static {
+    move |_| {
+        if index.prepare_uses_cancellable(&|| stopping.is_cancelled()) {
+            Ok(())
+        } else {
+            errors::server::read_cancelled().fail()
+        }
+    }
+}
+
 /// One admitted blocking operation's worker permit, recorded under its lane's lock.
 type WorkerPermit = rift_tracing::Held<tokio::sync::OwnedSemaphorePermit>;
 pub(crate) type Admission = (WorkerPermit, crate::memory::Reservation);
@@ -358,7 +373,11 @@ impl<Kind: LaneKind> Lane<Kind> {
             .try_with(CancellationToken::child_token)
             .unwrap_or_default();
         let _ends_with_the_caller = awaited.clone().drop_guard();
-        self.run_with_cancellation(operation, awaited, work).await
+        within_request(
+            operation,
+            self.run_with_cancellation(operation, awaited, work),
+        )
+        .await
     }
 
     /// A project-wide read whose shared inputs have already been prepared.
@@ -375,22 +394,25 @@ impl<Kind: LaneKind> Lane<Kind> {
             .try_with(CancellationToken::child_token)
             .unwrap_or_default();
         let _ends_with_the_caller = awaited.clone().drop_guard();
-        let (permit, memory) = self
-            .admit_batch(
+        within_request(operation, async {
+            let (permit, memory) = self
+                .admit_batch(
+                    operation,
+                    true,
+                    &awaited,
+                    Box::pin(self.admitted(operation, &awaited)),
+                )
+                .await?;
+            let reading = self.withholds.as_ref().map(CollectionGate::reading);
+            self.run_guarded(
+                (reading, permit, memory),
                 operation,
-                true,
-                &awaited,
-                Box::pin(self.admitted(operation, &awaited)),
+                Execution::Compute,
+                awaited,
+                move |token, _| work(token),
             )
-            .await?;
-        let reading = self.withholds.as_ref().map(CollectionGate::reading);
-        self.run_guarded(
-            (reading, permit, memory),
-            operation,
-            Execution::Compute,
-            awaited,
-            move |token, _| work(token),
-        )
+            .await
+        })
         .await
     }
 
@@ -403,7 +425,7 @@ impl<Kind: LaneKind> Lane<Kind> {
     pub(crate) async fn run_prepared_while_awaited<Output>(
         &self,
         operation: &'static str,
-        prepare: impl FnOnce() + Send + 'static,
+        prepare: impl FnOnce(&CancellationToken) -> Result<(), RiftError> + Send + 'static,
         work: impl FnOnce(&CancellationToken) -> Result<Output, RiftError> + Send + 'static,
     ) -> Result<Output, RiftError>
     where
@@ -413,26 +435,32 @@ impl<Kind: LaneKind> Lane<Kind> {
             .try_with(CancellationToken::child_token)
             .unwrap_or_default();
         let _ends_with_the_caller = awaited.clone().drop_guard();
-        let (permit, memory) = self
-            .admit_batch(
+        within_request(operation, async {
+            let (permit, memory) = self
+                .admit_batch(
+                    operation,
+                    true,
+                    &awaited,
+                    Box::pin(self.admitted(operation, &awaited)),
+                )
+                .await?;
+            let reading = self.withholds.as_ref().map(CollectionGate::reading);
+            self.run_guarded(
+                (reading, permit, memory),
                 operation,
-                true,
-                &awaited,
-                Box::pin(self.admitted(operation, &awaited)),
+                Execution::Blocking,
+                awaited,
+                move |token, pool| {
+                    prepare(token)?;
+                    if token.is_cancelled() {
+                        return errors::server::read_cancelled().fail();
+                    }
+                    let parent = rift_tracing::Span::current();
+                    pool.install(move || parent.in_scope(|| work(token)))
+                },
             )
-            .await?;
-        let reading = self.withholds.as_ref().map(CollectionGate::reading);
-        self.run_guarded(
-            (reading, permit, memory),
-            operation,
-            Execution::Blocking,
-            awaited,
-            move |token, pool| {
-                prepare();
-                let parent = rift_tracing::Span::current();
-                pool.install(move || parent.in_scope(|| work(token)))
-            },
-        )
+            .await
+        })
         .await
     }
 
@@ -513,7 +541,14 @@ impl<Kind: LaneKind> Lane<Kind> {
     where
         Output: Send + 'static,
     {
-        let permit = Box::pin(self.resume(operation, &cancellation)).await?;
+        let permit = self
+            .admit_batch(
+                operation,
+                true,
+                &cancellation,
+                Box::pin(self.readmitted(operation, &cancellation)),
+            )
+            .await?;
         self.run_guarded(
             permit,
             operation,
@@ -854,6 +889,32 @@ impl<Kind: LaneKind> WorkCapacity for LentPermit<Kind> {
         *self.held() = Some(permit);
         Ok(())
     }
+}
+
+/// Charge a read to the current phase, including admission. Dropping the
+/// read cancels its own work while shared preparations keep their stop token.
+fn within_request<T>(
+    operation: &'static str,
+    read: impl Future<Output = Result<T, RiftError>>,
+) -> impl Future<Output = Result<T, RiftError>> {
+    // Keep the full read out of the caller's future, with or without a deadline.
+    Box::pin(async move {
+        let Ok(end) = crate::server::LIST_DEADLINE.try_with(|deadline| deadline.at()) else {
+            return read.await;
+        };
+        let expired = || {
+            errors::server::read_unavailable()
+                .operation(operation)
+                .detail("the request deadline elapsed")
+                .error()
+        };
+        if tokio::time::Instant::now() >= end {
+            return Err(expired());
+        }
+        tokio::time::timeout_at(end, read)
+            .await
+            .map_err(|_| expired())?
+    })
 }
 
 /// Memory and capacity waits spend the same operation deadline.
@@ -1435,6 +1496,121 @@ mod tests {
         Ok(())
     }
 
+    /// A begun answer cannot wait for a held worker past its request deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_begun_answer_bounds_worker_admission_by_its_deadline() -> TestResult {
+        use futures_util::FutureExt as _;
+        let lane = WorkerLanes::isolated(1).read;
+        let _permit = Arc::clone(&lane.operations).acquire_owned().await?;
+        let deadline = crate::server::RequestDeadline::starting(Duration::ZERO);
+        let read = lane.run_while_awaited("edge step", |_| Ok(()));
+        let read = crate::server::LIST_DEADLINE.scope(deadline, read);
+        let error = Box::pin(read)
+            .now_or_never()
+            .ok_or("a spent deadline must refuse without waiting")?
+            .expect_err("a held worker cannot extend the request");
+        assert_eq!(error.slug(), errors::server::read_unavailable::SLUG);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_spent_deadline_starts_no_worker_even_with_a_free_permit() -> TestResult {
+        let lane = WorkerLanes::isolated(1).read;
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        for large in [false, true] {
+            let seen = Arc::clone(&ran);
+            let deadline = crate::server::RequestDeadline::starting(Duration::ZERO);
+            let work = move |_: &tokio_util::sync::CancellationToken| {
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            };
+            let read = async {
+                if large {
+                    lane.run_large_while_awaited("edge publications", work)
+                        .await
+                } else {
+                    lane.run_while_awaited("edge step", work).await
+                }
+            };
+            let error = crate::server::LIST_DEADLINE
+                .scope(deadline, read)
+                .await
+                .expect_err("the deadline passed before admission");
+            assert_eq!(error.slug(), errors::server::read_unavailable::SLUG);
+            assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(lane.operations.available_permits(), 1);
+        }
+        Ok(())
+    }
+
+    /// Background work without a request deadline keeps the caller's original token.
+    #[tokio::test]
+    async fn dropping_work_without_a_deadline_does_not_cancel_its_token() -> TestResult {
+        let lane = WorkerLanes::isolated(1).read;
+        let token = tokio_util::sync::CancellationToken::new();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let (seen, saw) = tokio::sync::oneshot::channel();
+        let caller = tokio::spawn(async move {
+            lane.run_with_cancellation("background read", token, move |token| {
+                let _ = started.send(());
+                let _ = held.recv();
+                let _ = seen.send(token.is_cancelled());
+                Ok(())
+            })
+            .await
+        });
+        ready.await?;
+        caller.abort();
+        assert!(
+            caller
+                .await
+                .expect_err("the caller was aborted")
+                .is_cancelled()
+        );
+        release.send(())?;
+        assert!(
+            !saw.await?,
+            "background work retains its original cancellation behavior"
+        );
+        Ok(())
+    }
+
+    /// Work admitted before the deadline stays held while its caller ends and cancels it.
+    #[tokio::test(start_paused = true)]
+    async fn a_begun_answer_bounds_admitted_work_by_its_deadline() -> TestResult {
+        use futures_util::FutureExt as _;
+        let lane = WorkerLanes::isolated(1).read;
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let (seen, saw) = tokio::sync::oneshot::channel();
+        let deadline = crate::server::RequestDeadline::starting(STEP_MAX);
+        let read = held_read(lane.clone(), started, held, seen);
+        let mut read = Box::pin(crate::server::LIST_DEADLINE.scope(deadline, read));
+        // Keep the paused clock from jumping to the deadline while the
+        // worker thread is starting. Advance it only after the gate is held.
+        let mut ready = ready;
+        loop {
+            tokio::select! {
+                _ = &mut read => return Err("the work must reach its gate".into()),
+                reached = &mut ready => break reached?,
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        tokio::time::advance(STEP_MAX).await;
+        let error = read
+            .as_mut()
+            .now_or_never()
+            .ok_or("held work must refuse at the advanced deadline")?
+            .expect_err("held work cannot extend the request");
+        assert_eq!(error.slug(), errors::server::read_unavailable::SLUG);
+        assert_eq!(lane.operations.available_permits(), 0);
+        release.send(())?;
+        assert!(saw.await?);
+        lane.run("next read", || Ok(())).await?;
+        Ok(())
+    }
+
     /// The client stops waiting while a read that completes its answer waits for the only
     /// permit: the wait ends, though the permit stays taken.
     #[tokio::test(start_paused = true)]
@@ -1708,6 +1884,57 @@ mod tests {
         Ok(())
     }
 
+    /// A reader leaves a started shared build; its successor finds the published directory.
+    #[tokio::test]
+    async fn a_shared_preparation_outlives_its_reader_and_stops_with_the_server() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(
+            directory.path().join("index.ts"),
+            "export function cedar() {}",
+        )?;
+        let index = Arc::new(rift_index::WorkspaceIndex::build(
+            directory.path(),
+            rift_index::WorkspaceIndexLimits::default(),
+            &rift_core::SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+        )?);
+        let lane = WorkerLanes::isolated(1).read;
+        let stopping = tokio_util::sync::CancellationToken::new();
+        let prepare = super::shared_uses(Arc::clone(&index), stopping.clone());
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let first = lane.clone();
+        let caller = tokio::spawn(async move {
+            first
+                .run_prepared_while_awaited(
+                    "edge publications",
+                    move |reader| {
+                        let _ = started.send(());
+                        let _ = held.recv();
+                        prepare(reader)
+                    },
+                    |_| Ok(()),
+                )
+                .await
+        });
+        ready.await?;
+        caller.abort();
+        assert!(caller.await.is_err_and(|error| error.is_cancelled()));
+        release.send(())?;
+        let published = Arc::clone(&index);
+        assert!(
+            lane.run("prepared directory", move || Ok(published.uses_prepared()))
+                .await?
+        );
+        assert!(index.uses_prepared());
+        stopping.cancel();
+        let prepare = super::shared_uses(index, stopping);
+        let error = prepare(&tokio_util::sync::CancellationToken::new())
+            .expect_err("shutdown ends shared preparation");
+        assert_eq!(error.slug(), errors::server::read_cancelled::SLUG);
+        Ok(())
+    }
+
     /// A read that split its work and waits for the other part ends once that part does,
     /// while another read still fills a value it shares. In the pool, the waiting thread would
     /// have taken on the filling and held its own read until the end of it.
@@ -1740,9 +1967,10 @@ mod tests {
         let (started, preparing) = tokio::sync::oneshot::channel();
         let (release, held) = std::sync::mpsc::channel::<()>();
         let edges = tokio::spawn(async move {
-            let prepare = move || {
+            let prepare = move |_: &tokio_util::sync::CancellationToken| {
                 let _ = started.send(());
                 let _ = held.recv();
+                Ok(())
             };
             lane.run_prepared_while_awaited("edge publications", prepare, |_| Ok(1_u8))
                 .await
@@ -1962,7 +2190,13 @@ mod tests {
         let mut ahead = std::pin::pin!(lanes.validation.resume("parse ahead", &cancellation));
         let mut check = std::pin::pin!(lanes.validation.admit("check", &cancellation));
         assert!(ahead.as_mut().now_or_never().is_none());
+        let mut background = std::pin::pin!(lanes.validation.run_unawaited(
+            "background check",
+            cancellation.clone(),
+            |_| Ok(()),
+        ));
         assert!(check.as_mut().now_or_never().is_none());
+        assert!(background.as_mut().now_or_never().is_none());
         let writer = lanes
             .collection
             .resume("repository writer", &cancellation)
@@ -1972,6 +2206,7 @@ mod tests {
         drop(comparison);
         drop(ahead.await?);
         drop(check.await?);
+        background.await?;
         Ok(())
     }
 

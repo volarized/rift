@@ -5799,6 +5799,14 @@ impl WorkspaceIndex {
         }
     }
 
+    /// Prepares use directories in every layer while the caller still waits.
+    pub fn prepare_uses_cancellable(&self, cancelled: &(dyn Fn() -> bool + Sync)) -> bool {
+        self.stated_uses().prepare_uses_cancellable(cancelled)
+            && self
+                .base()
+                .is_none_or(|base| base.index().prepare_uses_cancellable(cancelled))
+    }
+
     /// Whether everything [`Self::prepare_uses`] builds is held.
     #[must_use]
     pub fn uses_prepared(&self) -> bool {

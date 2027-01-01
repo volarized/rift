@@ -452,6 +452,7 @@ fn in_memory(
             &LanguageFileSelections::default(),
         ),
         HistoryConfiguration::default(),
+        &|| false,
     )?)
 }
 
@@ -487,6 +488,7 @@ fn from_repository_within(
             current.index().content_cache().clone(),
             SnapshotDocumentation::LeftOut,
         ),
+        (&|| false, &|| {}),
     )?)
 }
 

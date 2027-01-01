@@ -187,8 +187,8 @@ impl RiftMcp {
         addresses.push(symbol.clone());
         self.lanes
             .read
-            .run("project uses of a library symbol", move || {
-                reads.project_uses_of(&addresses)
+            .run_while_awaited("project uses of a library symbol", move |token| {
+                reads.project_uses_of(&addresses, &|| token.is_cancelled())
             })
             .await
             .map_err(super::read_failure)

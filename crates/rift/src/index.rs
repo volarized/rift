@@ -1014,7 +1014,7 @@ fn built_line(
 type WorktreeBeforeSync = (index_management::MeasuredWorktree, usize);
 
 /// The worktree at `root` as it is now. `None` where `root` is no worktree: a folder outside
-/// Git, a project in a folder below the worktree's root, and a profile.
+/// Git. A project folder has its own state within each checkout.
 ///
 /// # Errors
 /// Reports a worktree state or a working tree status that cannot be read.
@@ -1438,11 +1438,23 @@ fn selected_worktrees(
         }
         for value in &selection.worktree {
             let named = absolute_folder(value);
-            let folder = index_management::worktree_folder(&base.root, &named)
+            let folder = index_management::project_worktree_folder(&base.root, &named)
                 .map_err(|error| unknown_worktree(error, value, &states))?;
             folders.push((folder, false));
         }
         for (folder, newest) in folders {
+            if newest && !folder.is_dir() {
+                eprintln!(
+                    "skipping worktree {}: project folder missing",
+                    shown_folder(&folder)
+                );
+                continue;
+            }
+            let folder = if newest {
+                index_management::project_worktree_folder(&base.root, &folder.to_string_lossy())?
+            } else {
+                folder
+            };
             if let Some((_, skippable)) =
                 targets.iter_mut().find(|(target, _)| target.root == folder)
             {
@@ -1460,7 +1472,7 @@ fn selected_worktrees(
                 each::Target {
                     label: format!("{} worktree {name}", base.label),
                     project: base.project.clone(),
-                    profile: None,
+                    profile: base.profile.clone(),
                     path: folder.clone(),
                     root: folder,
                 },
@@ -1638,38 +1650,56 @@ async fn served_compact(
 #[derive(Default)]
 struct PruneCommand {
     work: index_management::PruneRun,
+    previous: BTreeMap<String, u64>,
     projects: BTreeMap<String, SkippedWorktrees>,
 }
 
 struct SkippedWorktrees {
     root: PathBuf,
     reasons: BTreeMap<PathBuf, String>,
+    served: Option<(usize, String)>,
 }
 
 impl PruneCommand {
+    fn skipped(&mut self, project: &str, root: &Path) -> &mut SkippedWorktrees {
+        self.projects
+            .entry(project.to_owned())
+            .or_insert_with(|| SkippedWorktrees {
+                root: project_root(root),
+                reasons: BTreeMap::new(),
+                served: None,
+            })
+    }
+
     async fn warn_skipped(&self, output: &Output) -> Result<(), RiftError> {
         for (project, skipped) in &self.projects {
             if output.stderr.format == Format::Human
                 && output.stderr.verbosity != Verbosity::Quiet
-                && let Some(example) = skipped.reasons.keys().next()
+                && let Some((count, example)) = skipped.served.clone().or_else(|| {
+                    skipped.reasons.keys().next().map(|path| {
+                        (
+                            skipped.reasons.len(),
+                            path.file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned(),
+                        )
+                    })
+                })
             {
-                let worktrees = counted(skipped.reasons.len() as u64, "worktree", "worktrees");
+                let worktrees = counted(count as u64, "worktree", "worktrees");
                 output.write(
                     Stream::Stderr,
                     &[StatusLine::new(Glyph::Warn)
                         .value(project.clone())
                         .text(format!(" skipped {worktrees}, including "))
-                        .value(
-                            example
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .into_owned(),
-                        )
+                        .value(example)
                         .text(". Kept shared history.")],
                 );
             }
-            index_management::log_prune_skips(&skipped.root, &skipped.reasons).await?;
+            if !skipped.reasons.is_empty() {
+                index_management::log_prune_skips(&skipped.root, &skipped.reasons).await?;
+            }
         }
         Ok(())
     }
@@ -1684,56 +1714,137 @@ async fn prune_index(
     output: &Output,
 ) -> Result<PruneOutcome, RiftError> {
     let progress = Arc::new(StepProgress::new(*output));
-    let shown = Arc::clone(&progress);
-    let root = target.root.clone();
-    let label = target.label.clone();
-    let message = format!("checking {label} worktree history");
-    let mut work = std::mem::take(&mut run.work);
-    let pruning = super::update::run_blocking(move || {
-        let result = work.prune(
-            &root,
-            &|visited, total| {
-                shown.step(visited, total, &message);
-            },
-            &|action, counts| shown.action(action, Some(&label), counts),
-        );
-        Ok((work, result))
-    });
+    let project = target
+        .project
+        .as_ref()
+        .map_or(index_management::IndexScope::Current, |name| {
+            index_management::IndexScope::Project(name.clone())
+        })
+        .to_string();
+    let pruning = prune_target(run, target, &project, &progress);
     // A single SQLite statement can outlast the time between two bar updates.
     // Keep showing elapsed time until it commits and the next count is known.
     tokio::pin!(pruning);
     let started = Instant::now();
     let mut ticks = tokio::time::interval(PRUNE_UPDATE);
-    let (finished, pruned) = loop {
+    let pruned = loop {
         tokio::select! {
-            result = &mut pruning => break result?,
+            result = &mut pruning => break result,
             _ = ticks.tick() => progress.refresh(&target.label, started.elapsed()),
         }
     };
-    run.work = finished;
     progress.finish();
-    if !run.work.skipped().is_empty() {
-        let project = target
-            .project
-            .as_ref()
-            .map_or(index_management::IndexScope::Current, |name| {
-                index_management::IndexScope::Project(name.clone())
-            });
-        let skipped = run
-            .projects
-            .entry(project.to_string())
-            .or_insert_with(|| SkippedWorktrees {
-                root: project_root(&target.root),
-                reasons: BTreeMap::new(),
-            });
-        skipped.reasons.extend(run.work.skipped().clone());
-    }
     pruned.map(|pruned| PruneOutcome {
         revisions: u64::try_from(pruned.revisions).unwrap_or(u64::MAX),
         bytes_before: pruned.bytes_before,
         bytes_after: pruned.bytes_after,
         free_bytes: pruned.free_bytes,
     })
+}
+
+async fn prune_target(
+    run: &mut PruneCommand,
+    target: &each::Target,
+    project: &str,
+    progress: &Arc<StepProgress>,
+) -> Result<index_management::Pruned, RiftError> {
+    let shown = Arc::clone(progress);
+    let root = target.root.clone();
+    let label = target.label.clone();
+    let message = format!("checking {label} worktree history");
+    let mut work = std::mem::take(&mut run.work);
+    let (finished, result) = super::update::run_blocking(move || {
+        if let Some(lock) = rift_mcp::read_serving(&root) {
+            return Ok((work, Err((Box::new(lock), served_prune_root(&root)))));
+        }
+        let result = work.prune(
+            &root,
+            &|visited, total| shown.step(visited, total, &message),
+            &|action, counts| shown.action(action, Some(&label), counts),
+        );
+        Ok((work, Ok(result)))
+    })
+    .await?;
+    run.work = finished;
+    match result {
+        Err((lock, root)) => {
+            progress.action("pruning repository history", Some(&target.label), None);
+            let previous = run.previous.get(project).copied();
+            let status = served_prune((&lock, &root), target, previous, progress).await?;
+            run.previous.insert(project.to_owned(), status.id);
+            if status.skipped.is_some() {
+                run.skipped(project, &target.root).served = status.skipped;
+            }
+            status
+                .result
+                .ok_or_else(|| prune_refused("missing prune result"))
+        }
+        Ok(pruned) => {
+            if !run.work.skipped().is_empty() {
+                let reasons = run.work.skipped().clone();
+                run.skipped(project, &target.root).reasons.extend(reasons);
+            }
+            pruned
+        }
+    }
+}
+
+/// The worktree whose server runs a repository prune: the main one, so no linked worktree is
+/// opened for it. The main worktree never leaves its place, so with one place `root` runs it.
+fn served_prune_root(root: &Path) -> PathBuf {
+    let checkout =
+        rift_mcp::repository::other_than_worktree_root(root).unwrap_or_else(|| root.to_path_buf());
+    rift_mcp::repository::repository_serving(&checkout)
+        .filter(|serving| serving.server.workspaces > 1)
+        .map_or(checkout, |serving| serving.authority_root)
+}
+
+/// Follows one repository prune in the server `lock` records.
+async fn served_prune(
+    (lock, served): (&ServerLock, &Path),
+    target: &each::Target,
+    previous: Option<u64>,
+    progress: &StepProgress,
+) -> Result<rift_mcp::PruneStatus, RiftError> {
+    let folder = target.profile.as_ref().map(|_| target.root.clone());
+    let mut status = match rift_mcp::request_project_prune(lock, served, folder, previous).await {
+        Ok(status) => status,
+        Err(failure) => {
+            rift_mcp::request_storage_refusal(lock, served).await?;
+            return Err(prune_refused(failure));
+        }
+    };
+    loop {
+        if let Some((action, counts)) = &status.progress {
+            progress.action(action, Some(&target.label), *counts);
+        }
+        if status.state.ended() {
+            break;
+        }
+        tokio::time::sleep(SERVED_POLL_INTERVAL).await;
+        status = rift_mcp::read_index_prune(lock, served, status.id)
+            .await
+            .map_err(prune_refused)?;
+    }
+    if let Some(failure) = status.failure {
+        return Err(errors::cli::index_operation_incomplete()
+            .operation("prune")
+            .failed(1_u64)
+            .total(1_u64)
+            .server_slug(failure.slug)
+            .detail(failure.message)
+            .error());
+    }
+    Ok(status)
+}
+
+fn prune_refused(detail: impl std::fmt::Display) -> RiftError {
+    errors::cli::index_operation_incomplete()
+        .operation("prune")
+        .failed(1_u64)
+        .total(1_u64)
+        .detail(detail.to_string())
+        .error()
 }
 
 /// The steps of a long index command: a bar reading `N of X` and the step's action,
@@ -1747,14 +1858,14 @@ struct StepProgress {
 }
 
 /// The counted work or action currently drawn.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum StepState {
     Count {
         number: usize,
         total: usize,
     },
     Action {
-        name: &'static str,
+        name: String,
         counts: Option<(usize, usize)>,
         printed: Instant,
     },
@@ -1805,7 +1916,7 @@ impl StepProgress {
         self.action(step.action(), None, None);
     }
 
-    fn action(&self, name: &'static str, label: Option<&str>, counts: Option<(usize, usize)>) {
+    fn action(&self, name: &str, label: Option<&str>, counts: Option<(usize, usize)>) {
         if !self.shows() {
             return;
         }
@@ -1814,10 +1925,10 @@ impl StepProgress {
             name: previous,
             counts: prior,
             printed,
-        }) = *shown
+        }) = shown.as_ref()
             && name == previous
         {
-            if prior == counts {
+            if *prior == counts {
                 return;
             }
             // Redraw every batch on a terminal. On a pipe keep the first and
@@ -1831,7 +1942,7 @@ impl StepProgress {
             }
         }
         *shown = Some(StepState::Action {
-            name,
+            name: name.to_owned(),
             counts,
             printed: Instant::now(),
         });
@@ -1841,17 +1952,28 @@ impl StepProgress {
 
     fn refresh(&self, label: &str, elapsed: Duration) {
         let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(StepState::Action {
-            name,
-            counts,
-            printed,
-        }) = shown.as_mut()
-            && printed.elapsed() >= PRUNE_UPDATE
-        {
-            *printed = Instant::now();
-            let message = format!("{label} {name} ({:.1} s)", elapsed.as_secs_f64());
-            self.show_action(message, *counts);
+        if !self.shows() || elapsed < PRUNE_UPDATE {
+            return;
         }
+        let (name, counts) = match shown.as_mut() {
+            Some(StepState::Action {
+                name,
+                counts,
+                printed,
+            }) => {
+                if printed.elapsed() < PRUNE_UPDATE {
+                    return;
+                }
+                *printed = Instant::now();
+                (name.as_str(), *counts)
+            }
+            Some(StepState::Count { number, total }) => {
+                ("checking worktree history", Some((*number, *total)))
+            }
+            None => ("checking worktree history", None),
+        };
+        let message = format!("{label} {name} ({:.1} s)", elapsed.as_secs_f64());
+        self.show_action(message, counts);
     }
 
     fn show_action(&self, mut message: String, counts: Option<(usize, usize)>) {
@@ -3148,6 +3270,137 @@ mod tests {
         let text = super::start_line(&start).render(OutputStyle::plain());
         assert!(text.contains("a\\u{1b}[31m\\u{202e}b"), "{text}");
         assert!(!text.contains(['\u{1b}', '\u{202e}']));
+    }
+
+    /// #2080: the main worktree would keep the only place, and its linked worktree none.
+    #[test]
+    fn a_served_prune_leaves_a_single_place_to_its_linked_worktree()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let main = directory.path().canonicalize()?;
+        let parent = tempfile::tempdir()?;
+        let linked = parent.path().join("linked");
+        rift_history::fixture::init(&main);
+        std::fs::write(main.join("lib.rs"), "pub fn beacon() {}\n")?;
+        rift_history::fixture::commit_all(&main, "source");
+        let folder = linked.to_str().ok_or("linked path")?;
+        rift_history::fixture::git(&main, &["worktree", "add", "-q", "--detach", folder]);
+        assert_eq!(super::served_prune_root(&linked), main);
+        std::fs::write(main.join("rift.toml"), "[server]\nworkspaces = 1\n")?;
+        assert_eq!(super::served_prune_root(&linked), linked);
+        Ok(())
+    }
+
+    #[test]
+    fn worktree_sync_keeps_distinct_project_targets() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        rift_history::fixture::init(&root);
+        for name in ["web", "api"] {
+            std::fs::create_dir_all(root.join("packages").join(name))?;
+            std::fs::write(
+                root.join("packages").join(name).join("lib.rs"),
+                "pub fn beacon() {}",
+            )?;
+        }
+        rift_history::fixture::commit_all(&root, "add projects");
+        let bases = || {
+            ["web", "api"]
+                .map(|name| super::each::Target {
+                    project: Some(name.to_owned()),
+                    profile: None,
+                    path: root.join("packages").join(name),
+                    root: root.join("packages").join(name),
+                    label: name.to_owned(),
+                })
+                .into_iter()
+                .collect()
+        };
+        for selection in [
+            super::WorktreeSelection {
+                worktree: vec![".".to_owned()],
+                ..Default::default()
+            },
+            super::WorktreeSelection {
+                worktrees: true,
+                ..Default::default()
+            },
+        ] {
+            let selected = super::selected_worktrees(bases(), &selection)?;
+            assert_eq!(selected.len(), 2);
+            assert_eq!(selected[0].0.root, root.join("packages/web"));
+            assert_eq!(selected[1].0.root, root.join("packages/api"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn newest_worktrees_skip_a_checkout_without_the_project_folder()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        rift_history::fixture::init(&root);
+        std::fs::write(root.join("seed.rs"), "pub fn seed() {}")?;
+        rift_history::fixture::commit_all(&root, "initial files");
+        let parent = tempfile::tempdir()?;
+        let linked = parent.path().join("linked&literal%20");
+        rift_history::fixture::git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                linked.to_str().ok_or("UTF-8 path")?,
+                "HEAD",
+            ],
+        );
+        let project = root.join("packages/web");
+        std::fs::create_dir_all(&project)?;
+        let bases = || {
+            vec![super::each::Target {
+                project: Some("web".to_owned()),
+                profile: None,
+                path: project.clone(),
+                root: project.clone(),
+                label: "web".to_owned(),
+            }]
+        };
+        let selected = super::selected_worktrees(
+            bases(),
+            &super::WorktreeSelection {
+                worktrees: true,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].0.root, project);
+        let explicit = super::WorktreeSelection {
+            worktree: vec![linked.to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        let error = super::selected_worktrees(bases(), &explicit)
+            .expect_err("explicit selection must have the project folder");
+        assert_eq!(
+            error.slug(),
+            errors::server::context_project_folder_missing::SLUG
+        );
+        std::fs::create_dir_all(linked.join("packages/web"))?;
+        let selected = super::selected_worktrees(
+            bases(),
+            &super::WorktreeSelection {
+                worktrees: true,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(selected.len(), 2);
+        assert!(selected.iter().any(|(target, _)| {
+            target.root
+                == linked
+                    .canonicalize()
+                    .expect("linked root")
+                    .join("packages/web")
+        }));
+        Ok(())
     }
 
     #[test]

@@ -139,12 +139,29 @@ impl crate::WorkspaceIndex {
         addresses: &[SymbolAddress],
         direction: TraversalDirection,
     ) -> Result<Vec<StoredOccurrence>, SymbolUnavailableReason> {
+        self.adjacent_records_cancellable(context, addresses, direction, &|| false)
+    }
+
+    /// Reads adjacent records while the caller waits, refusing cancellation.
+    ///
+    /// # Errors
+    /// Refuses unavailable metadata and cancelled work.
+    pub fn adjacent_records_cancellable(
+        &self,
+        context: &LocalContext,
+        addresses: &[SymbolAddress],
+        direction: TraversalDirection,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Vec<StoredOccurrence>, SymbolUnavailableReason> {
+        if cancelled() {
+            return Err(SymbolUnavailableReason::ReadFailed);
+        }
         if addresses.is_empty() {
             return Ok(Vec::new());
         }
         let named = addresses.iter().cloned().collect::<BTreeSet<_>>();
         let outgoing = direction == TraversalDirection::Out;
-        let mut records = self.read_records(context, &|language, syntax, members| {
+        let mut records = self.read_records(context, cancelled, &|language, syntax, members| {
             let declared = self
                 .declared_candidates(language, named.clone())
                 .map_err(|_| SymbolUnavailableReason::ReadFailed)?
@@ -163,9 +180,14 @@ impl crate::WorkspaceIndex {
                 syntax.clone(),
                 &reach,
                 &BTreeMap::new(),
-            );
+                cancelled,
+            )
+            .map_err(PublicationEnd::reason)?;
             rows.taken(&reach, members).map_err(PublicationEnd::reason)
         })?;
+        if cancelled() {
+            return Err(SymbolUnavailableReason::ReadFailed);
+        }
         records.retain(|record| {
             if outgoing {
                 let owner = record.owner.as_ref();
@@ -189,7 +211,7 @@ impl crate::WorkspaceIndex {
         unit: &SourceUnitId,
     ) -> Result<Vec<StoredOccurrence>, SymbolUnavailableReason> {
         let units = BTreeSet::from([unit.clone()]);
-        self.read_records(context, &|_, syntax, members| {
+        self.read_records(context, &|| false, &|_, syntax, members| {
             let mut rows = reached::ReachedUses::read(self, &units, syntax.clone());
             rows.every(members).map_err(PublicationEnd::reason)
         })
@@ -199,6 +221,7 @@ impl crate::WorkspaceIndex {
     fn read_records(
         &self,
         context: &LocalContext,
+        cancelled: &(dyn Fn() -> bool + Sync),
         read: &ReadUses<'_>,
     ) -> Result<Vec<StoredOccurrence>, SymbolUnavailableReason> {
         accept_owner(self.namespace(), context)?;
@@ -212,7 +235,11 @@ impl crate::WorkspaceIndex {
         for language in self.captured_languages().into_values() {
             let shipped = rift_syntax::ShippedLanguage::of(&language)
                 .ok_or(SymbolUnavailableReason::NoResultsFound)?;
-            let mut members = reached::ReachedMembers::new(self, &language, context)?;
+            if cancelled() {
+                return Err(SymbolUnavailableReason::ReadFailed);
+            }
+            let mut members =
+                reached::ReachedMembers::new(self, &language, context)?.cancelled_by(cancelled);
             for found in read(shipped, &syntax, &mut members)? {
                 if found.binds_member() {
                     records.extend(members.members().records(&found, revision));
@@ -444,7 +471,8 @@ impl crate::WorkspaceIndex {
         )?;
         let units = reach.units(self);
         let claimed = reached::claimed_places(&claims.rows, context);
-        let mut rows = reached::ReachedUses::read_reached(self, &units, syntax, &reach, &claimed);
+        let mut rows =
+            reached::ReachedUses::read_reached(self, &units, syntax, &reach, &claimed, cancelled)?;
         let mut uses = rows.taken(&reach, &mut members)?;
         uses.extend(reached::claimed_uses(&claims.rows, &mut members)?);
         for (position, found) in uses.iter().enumerate() {
@@ -525,7 +553,8 @@ impl crate::WorkspaceIndex {
                 syntax.clone(),
                 &reach,
                 &BTreeMap::new(),
-            );
+                cancelled,
+            )?;
             let uses = rows.taken(&reach, &mut members)?;
             for (position, found) in uses.iter().enumerate() {
                 look(position, cancelled)?;

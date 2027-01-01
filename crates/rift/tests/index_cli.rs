@@ -2095,8 +2095,7 @@ fn prune_counts_outdated_projections_before_freeing_space() -> TestResult {
     let folder = root.join(".git/.rift");
     std::fs::create_dir_all(&folder)?;
     let path = folder.join("index");
-    drop(rusqlite::Connection::open(&path)?);
-    assert!(rift_index::WorkspaceContentCache::compact_repository(root)?);
+    drop(rift_index::WorkspaceContentCache::default().for_workspace(root)?);
     let db = rusqlite::Connection::open(path)?;
     db.execute_batch(
         "INSERT INTO repo_scopes VALUES(x'01','previous');

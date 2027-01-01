@@ -331,7 +331,16 @@ impl RiftMcp {
         params: EdgesRequest,
         held: &mut Option<EdgeEvidence>,
     ) -> Result<Json<EdgesResult>, super::ToolFailure> {
-        self.read_edges_cut(params, held, EdgeCut::Answer).await
+        self.under_one_deadline(Box::pin(async {
+            let deadline = self.request_deadline().await;
+            EdgeCut::Answer
+                .read_by(
+                    deadline,
+                    Box::pin(self.read_edges_cut(params, held, EdgeCut::Answer)),
+                )
+                .await?
+        }))
+        .await
     }
 
     /// Reads edges as [`Self::read_edges_held`] does, as many as `cut` says. A release answers
@@ -358,18 +367,10 @@ impl RiftMcp {
                     .as_ref()
                     .is_some_and(|revision| revision.release_version().is_some());
             if let Some(selection) = git_state(params.source.as_ref(), git.as_ref()) {
-                return self
-                    .read_in_source_state(selection, move |reads, ended, _| {
-                        edge_read(reads, &params, cut, &|| ended.is_cancelled())
-                    })
-                    .await;
+                return self.edges_in_state(selection, params, cut).await;
             }
             if let Some(git) = git.filter(|_| !remote) {
-                return self
-                    .read_at((git, SNAPSHOT_DOCUMENTATION), move |reads, ended, _| {
-                        edge_read(reads, &params, cut, &|| ended.is_cancelled())
-                    })
-                    .await;
+                return self.edges_in_state(git, params, cut).await;
             }
             let deadline = self.request_deadline().await;
             let resolved = self
@@ -402,6 +403,123 @@ impl RiftMcp {
         .await
     }
 
+    /// Reads Git-state edges from the shared preparation of commits, staged files and child
+    /// checkouts, which sources and change use too. Only the edge walk belongs to the request.
+    async fn edges_in_state(
+        &self,
+        selection: rift_server::SourceStateSelection,
+        params: EdgesRequest,
+        cut: EdgeCut,
+    ) -> Result<Json<EdgesResult>, super::ToolFailure> {
+        let deadline = self.request_deadline().await;
+        let resolved = self
+            .published_for_answer(
+                super::wire::ErrorPhase::Read,
+                deadline,
+                crate::server::StoreRead::Unread,
+            )
+            .await?;
+        let answer = crate::server::SOURCE_STATE.try_with(Arc::clone).ok();
+        let mut held = match &answer {
+            Some(answer) => Some(answer.lock().await),
+            None => None,
+        };
+        if let Some(state) = held
+            .as_deref()
+            .and_then(|state| state.as_ref())
+            .filter(|state| {
+                state.root == self.root
+                    && state.selection == selection
+                    && state.snapshot.documentation.serves(SNAPSHOT_DOCUMENTATION)
+            })
+        {
+            let reads = self.snapshot_reads(&state.snapshot).await?;
+            drop(held);
+            return self.read_state_edges(reads, params, cut).await;
+        }
+        let requested = selection.clone();
+        let snapshot = self.edge_state_snapshot(&resolved, selection).await?;
+        let reads = self.snapshot_reads(&snapshot).await?;
+        if let Some(held) = held.as_mut() {
+            **held = Some(crate::server::HeldSourceState {
+                root: self.root.clone(),
+                selection: requested,
+                snapshot,
+            });
+        }
+        drop(held);
+        self.read_state_edges(reads, params, cut).await
+    }
+
+    async fn read_state_edges(
+        &self,
+        reads: Arc<rift_server::ReadService>,
+        params: EdgesRequest,
+        cut: EdgeCut,
+    ) -> Result<Json<EdgesResult>, super::ToolFailure> {
+        self.lanes
+            .read
+            .run_while_awaited("revision edges", move |token| {
+                edge_read(&reads, &params, cut, &|| token.is_cancelled())
+            })
+            .await
+            .map(Json)
+            .map_err(read_failure)
+    }
+
+    /// Registers source-state preparation before its worker starts, so every selection
+    /// can finish after the question's deadline and serve its next question.
+    async fn edge_state_snapshot(
+        &self,
+        resolved: &crate::server::ResolvedWorkspace,
+        selection: rift_server::SourceStateSelection,
+    ) -> Result<Arc<crate::server::CommitSnapshot>, super::ToolFailure> {
+        self.revision_read(&resolved.published)?;
+        let (selection, source_key) = self.edge_selection_key(selection).await?;
+        let snapshot = crate::server::CommitSnapshot {
+            selection,
+            source_key,
+            policy: self
+                .validation
+                .commit_policy
+                .load(std::sync::atomic::Ordering::SeqCst),
+            configuration: resolved.published.configuration.file_state.clone(),
+            documentation: SNAPSHOT_DOCUMENTATION,
+            memory_probe: None,
+            reads: std::sync::OnceLock::new(),
+            changed: tokio::sync::Notify::new(),
+            files: Arc::default(),
+            build: std::sync::Mutex::new(None),
+            started: std::sync::atomic::AtomicBool::new(false),
+        };
+        self.commit_snapshots.shared(self, resolved, snapshot)
+    }
+
+    async fn edge_selection_key(
+        &self,
+        mut selection: rift_server::SourceStateSelection,
+    ) -> Result<
+        (
+            rift_server::SourceStateSelection,
+            crate::server::commit_reads::SourceStateKey,
+        ),
+        super::ToolFailure,
+    > {
+        let root = self.root.clone();
+        self.lanes
+            .read
+            .run_while_awaited("edge revision", move |_| {
+                if let Some(revision) = selection.revision.take() {
+                    selection.revision =
+                        Some(rift_server::ReadService::commit_of(&root, &revision)?);
+                }
+                let key = crate::server::commit_reads::source_key(&root, &selection);
+                Ok((selection, key))
+            })
+            .await
+            .map_err(read_failure)
+    }
+
     /// Builds the evidence a read of the local edges `params` and `cut` name serves: the
     /// publication of each symbol once, with what the same records show of its outside targets.
     async fn edge_evidence(
@@ -417,9 +535,17 @@ impl RiftMcp {
             .map(|fqdn| params.candidate(fqdn))
             .collect::<Vec<_>>();
         let claims = match cut {
-            EdgeCut::Answer => self
-                .provider_claims_by(&resolved, &requests, &params.directions(), deadline.at())
-                .await
+            EdgeCut::Answer => cut
+                .read_by(
+                    deadline,
+                    Box::pin(self.provider_claims(
+                        &resolved,
+                        &requests,
+                        &params.directions(),
+                        deadline.at(),
+                    )),
+                )
+                .await?
                 .map_err(read_failure)?,
             EdgeCut::Every => ProviderClaims::default(),
         };
@@ -453,7 +579,7 @@ impl RiftMcp {
             } else {
                 lane.run_prepared_while_awaited(
                     "edge publications",
-                    move || index.prepare_uses(),
+                    crate::blocking::shared_uses(index, self.validation.cancellation.clone()),
                     read,
                 )
                 .await
@@ -472,11 +598,29 @@ impl RiftMcp {
         #[cfg(test)]
         let _ = PUBLICATIONS
             .try_with(|built| built.fetch_add(symbols.len(), std::sync::atomic::Ordering::Relaxed));
+        let (symbols, standard) = self
+            .join_edge_targets(&resolved, symbols, (owners, engine), cut, deadline)
+            .await?;
+        Ok(EdgeEvidence {
+            resolved,
+            symbols: Arc::new(symbols),
+            standard,
+        })
+    }
+
+    async fn join_edge_targets(
+        &self,
+        resolved: &crate::server::ResolvedWorkspace,
+        symbols: Vec<SymbolPublication>,
+        (owners, engine): (TargetOwners, EngineTargets),
+        cut: EdgeCut,
+        deadline: crate::server::RequestDeadline,
+    ) -> Result<(Vec<SymbolPublication>, StandardTargets), super::ToolFailure> {
         let standard = if owners.is_empty() {
             StandardTargets::default()
         } else {
             self.standard_targets_of_uses(
-                &resolved,
+                resolved,
                 edge_records(&symbols),
                 &owners,
                 deadline.graph_walk_end(resolved.capture_elapsed),
@@ -494,18 +638,14 @@ impl RiftMcp {
         } else {
             let joined = standard.clone();
             let lane = &self.lanes.read;
-            let targets = lane.run_while_awaited("edge targets", move |ended| {
-                join_targets(symbols, &joined, ended)
+            let targets = lane.run_while_awaited("edge targets", move |token| {
+                join_targets(symbols, &joined, &|| token.is_cancelled())
             });
             cut.read_by(deadline, Box::pin(targets))
                 .await?
                 .map_err(read_failure)?
         };
-        Ok(EdgeEvidence {
-            resolved,
-            symbols: Arc::new(symbols),
-            standard,
-        })
+        Ok((symbols, standard))
     }
 
     /// The names the project writes for each address of `requests` that declares a library
@@ -945,12 +1085,18 @@ impl EdgeCut {
         deadline: crate::server::RequestDeadline,
         read: impl Future<Output = T>,
     ) -> Result<T, super::ToolFailure> {
-        match self {
-            Self::Every => Ok(read.await),
-            Self::Answer => crate::blocking::answered_by(deadline.at(), read)
-                .await
-                .map_err(|late| edge_answer::late_answer(late, deadline)),
+        // A read spanning both phases is already bounded by timed_request.
+        // Capturing the index deadline here would cut the edge walk short.
+        if matches!(self, Self::Every)
+            || crate::server::REQUEST_TIME
+                .try_with(|time| time.index.at == deadline.at())
+                .unwrap_or(false)
+        {
+            return Ok(read.await);
         }
+        crate::blocking::answered_by(deadline.at(), read)
+            .await
+            .map_err(|late| edge_answer::late_answer(late, deadline))
     }
 }
 
@@ -1035,16 +1181,16 @@ fn edge_publications(
 fn join_targets(
     symbols: Vec<SymbolPublication>,
     standard: &StandardTargets,
-    ended: &tokio_util::sync::CancellationToken,
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<SymbolPublication>, RiftError> {
     symbols
         .into_iter()
         .map(|(request, publication)| {
-            if ended.is_cancelled() {
+            if cancelled() {
                 return errors::server::read_cancelled().fail();
             }
             let publication = publication
-                .map_records(|record| standard.write_as_project(record))
+                .map_records_cancellable(|record| standard.write_as_project(record), cancelled)
                 .map_err(|reason| {
                     reason.read_error("edges", &SymbolReadErrorContext::symbol(&request))
                 })?;
@@ -1791,10 +1937,9 @@ mod tests {
         Ok(())
     }
 
-    /// The places of the project are in the publication, so a spent deadline costs only those
-    /// of a library.
+    /// A spent deadline refuses project places; library places require no project read.
     #[tokio::test]
-    async fn a_spent_deadline_places_the_edges_in_the_project_alone() -> TestResult {
+    async fn a_spent_deadline_refuses_project_places_and_keeps_library_edges() -> TestResult {
         let (_directory, server) =
             edge_server("export function hub() {}\nexport function caller() { hub(); }\n").await?;
         let params: rift_protocol::mcp_symbol::SymbolsParams = serde_json::from_value(json!({
@@ -1812,23 +1957,28 @@ mod tests {
                 // As in an answer, the text resolved the publication before the deadline ended.
                 Box::pin(server.read_symbols(request.clone())).await?;
                 let spent = crate::server::RequestDeadline::starting(std::time::Duration::ZERO);
-                for (library, line) in [(false, Some(2)), (true, None)] {
-                    let group = server.edge_group(&request, &near, edges.clone(), library, spent);
-                    let (group, examined) =
-                        crate::server::LIST_DEADLINE.scope(spent, group).await?;
-                    assert_eq!(group.total, 1);
-                    assert_eq!(group.items[0].line, line, "library: {library}");
-                    assert_eq!(examined, usize::from(!library));
-                }
+                let group = server.edge_group(&request, &near, edges.clone(), false, spent);
+                let error = crate::server::LIST_DEADLINE
+                    .scope(spent, group)
+                    .await
+                    .expect_err("project places require a read before the deadline");
+                let crate::server::ToolFailure::Registered(failure, _) = error else {
+                    return Err("a registered deadline refusal is required".into());
+                };
+                assert_eq!(failure.slug(), errors::server::read_unavailable::SLUG);
+                let group = server.edge_group(&request, &near, edges, true, spent);
+                let (group, examined) = crate::server::LIST_DEADLINE.scope(spent, group).await?;
+                assert_eq!(group.total, 1);
+                assert_eq!(group.items[0].line, None);
+                assert_eq!(examined, 0);
                 TestResult::Ok(())
             })
             .await
     }
 
-    /// A deadline that ended while the text was read costs neither the edges nor their places
-    /// in the project.
+    /// Edges that have not been read when the request deadline ends refuse the whole answer.
     #[tokio::test]
-    async fn a_spent_deadline_keeps_the_edges_of_a_source() -> TestResult {
+    async fn a_spent_deadline_refuses_the_edges_of_a_source() -> TestResult {
         let (_directory, server) =
             edge_server("export function hub() {}\nexport function caller() { hub(); }\n").await?;
         let params: rift_protocol::mcp_symbol::SymbolsParams = serde_json::from_value(json!({
@@ -1845,26 +1995,114 @@ mod tests {
                 crate::server::LIST_DEADLINE.scope(spent, edges).await?;
                 Ok::<_, crate::server::ToolFailure>(result)
             })
+            .await
+            .expect_err("the edge read cannot begin after the deadline");
+        let crate::server::ToolFailure::Registered(failure, _) = result else {
+            return Err("a registered deadline refusal is required".into());
+        };
+        assert_eq!(failure.slug(), errors::server::read_unavailable::SLUG);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_edge_walk_can_outlast_the_index_deadline() -> TestResult {
+        let (_directory, server) = edge_server_with(
+            "[server.timeouts]\nindex = '1s'\nedges = '2s'\n",
+            "export function hub() {}\n",
+        )
+        .await?;
+        tokio::time::pause();
+        let arrived = tokio::time::Instant::now();
+        let answer = async {
+            let deadline = server.request_deadline().await;
+            let walk = async {
+                crate::server::REQUEST_TIME.with(crate::server::RequestTime::start_tool);
+                std::future::pending::<()>().await;
+            };
+            EdgeCut::Answer.read_by(deadline, walk).await
+        };
+        let result = server.timed_request(arrived, "edges", answer).await;
+        assert!(arrived.elapsed() >= Duration::from_secs(2), "{result:?}");
+        let failure = result.expect_err("the edge walk used its whole budget");
+        assert!(failure.to_string().contains("server.timeouts.edges"));
+        Ok(())
+    }
+
+    /// #2082: Git-state edges leave a held worker queue at the answer deadline.
+    #[tokio::test]
+    async fn git_state_edges_end_at_the_deadline() -> TestResult {
+        let (_directory, mut server) = edge_server("export function hub() {}\n").await?;
+        server.lanes = WorkerLanes::isolated(1);
+        let _held = Arc::clone(&server.lanes.read.operations)
+            .acquire_owned()
             .await?;
-        let edges = result.symbols[0].sources[0]
-            .edges
-            .as_ref()
-            .ok_or("the edges stay")?;
+        // The SQLite worker starts on a real thread. Pause only once the server is ready.
+        tokio::time::pause();
+        for (cached, submodule) in [(false, None), (true, None), (false, Some("vendor/lib"))] {
+            let selection = rift_server::SourceStateSelection {
+                revision: (!cached && submodule.is_none())
+                    .then(|| rift_protocol::read::RevisionId("HEAD".to_owned())),
+                cached,
+                submodule: submodule.map(str::to_owned),
+            };
+            let params: EdgesRequest = serde_json::from_value(json!({
+                "fqdn": "rift://symbol/typescript/index#hub"
+            }))?;
+            let deadline = crate::server::RequestDeadline::starting(Duration::from_secs(1));
+            let read = EdgeCut::Answer.read_by(
+                deadline,
+                Box::pin(server.edges_in_state(selection, params, EdgeCut::Answer)),
+            );
+            let mut read = Box::pin(read);
+            assert!(futures_util::poll!(read.as_mut()).is_pending());
+            // Wait for the timer driver to process this instant before polling the read.
+            tokio::time::sleep_until(deadline.at()).await;
+            let std::task::Poll::Ready(Err(failure)) = futures_util::poll!(read.as_mut()) else {
+                return Err("the deadline must end the Git-state answer".into());
+            };
+            let super::super::ToolFailure::Registered(error, _) = failure else {
+                return Err("a registered refusal".into());
+            };
+            assert_eq!(error.slug(), errors::server::read_unavailable::SLUG);
+        }
+        Ok(())
+    }
+
+    /// #2082: edge publication observes cancellation before it walks the snapshot.
+    #[tokio::test]
+    async fn a_cancelled_snapshot_edge_read_returns_its_worker() -> TestResult {
+        let (_directory, server) = edge_server("export function hub() {}\n").await?;
+        let resolved = server
+            .published_workspace(
+                crate::server::wire::ErrorPhase::Read,
+                server.request_deadline().await,
+                crate::server::StoreRead::Unread,
+            )
+            .await?;
+        let reads = Arc::clone(&resolved.published.reads);
+        let params: EdgesRequest = serde_json::from_value(json!({
+            "fqdn": "rift://symbol/typescript/index#hub"
+        }))?;
+        let error = server
+            .lanes
+            .read
+            .run_while_awaited("cancelled edges", move |_| {
+                edge_read(&reads, &params, EdgeCut::Answer, &|| true)
+            })
+            .await
+            .expect_err("a cancelled edge read");
+        assert_eq!(error.slug(), errors::server::read_cancelled::SLUG);
         assert!(
-            edges
-                .incoming
-                .items
-                .iter()
-                .any(|edge| edge.symbol.as_str().ends_with("#caller") && edge.line == Some(2)),
-            "{edges:#?}"
+            Arc::clone(&server.lanes.read.operations)
+                .try_acquire_owned()
+                .is_ok()
         );
         Ok(())
     }
 
-    /// A deadline that ended after the snapshot was built costs an answer at a commit, or of the
-    /// staged files, neither the edges nor their places.
+    /// A ready snapshot also refuses unread edges once the request deadline has ended.
     #[tokio::test]
-    async fn a_spent_deadline_keeps_the_edges_in_a_snapshot() -> TestResult {
+    async fn a_spent_deadline_refuses_the_edges_in_a_snapshot() -> TestResult {
         use rift_protocol::revision::Revision;
 
         let directory = tempfile::tempdir()?;
@@ -1887,7 +2125,6 @@ mod tests {
         }))?;
         for revision in [Revision::commit(&commit)?, Revision::staged()] {
             let request = params.request(Some(revision))?;
-            let mut shown = Vec::new();
             for spent in [false, true] {
                 let reads = crate::server::AnswerReads::default();
                 let answer = crate::server::ANSWER_READS.scope(reads, async {
@@ -1903,19 +2140,24 @@ mod tests {
                     crate::server::LIST_DEADLINE.scope(deadline, edges).await?;
                     Ok::<_, crate::server::ToolFailure>(result)
                 });
-                let result = Box::pin(crate::server::one_source_state(answer)).await?;
-                let edges = result.symbols[0].sources[0].edges.clone();
-                shown.push(edges.ok_or("the edges stay")?);
+                let result = Box::pin(crate::server::one_source_state(answer)).await;
+                if spent {
+                    let error = result.expect_err("the snapshot's unread edges meet the deadline");
+                    let crate::server::ToolFailure::Registered(failure, _) = error else {
+                        return Err("a registered deadline refusal is required".into());
+                    };
+                    assert_eq!(failure.slug(), errors::server::read_unavailable::SLUG);
+                } else {
+                    let result = result?;
+                    let edges = result.symbols[0].sources[0].edges.as_ref().ok_or("edges")?;
+                    assert!(
+                        edges.incoming.items.iter().any(|edge| {
+                            edge.symbol.as_str().ends_with("#caller") && edge.line == Some(3)
+                        }),
+                        "{edges:?}"
+                    );
+                }
             }
-            assert_eq!(shown[0], shown[1], "{request:?}");
-            assert!(
-                shown[1].incoming.items.iter().any(|edge| edge
-                    .symbol
-                    .as_str()
-                    .ends_with("#caller")
-                    && edge.line == Some(3)),
-                "{shown:#?}"
-            );
         }
         Ok(())
     }
@@ -3438,8 +3680,7 @@ mod tests {
         Ok(())
     }
 
-    /// In a project without a language engine nothing is compared after the deadline, and the
-    /// flows the publication holds are the answer they are in time.
+    /// A flow still needs a worker for its uses even when no language engine runs.
     #[tokio::test]
     async fn a_spent_deadline_keeps_a_flow_that_asks_no_engine() -> TestResult {
         let (_directory, server) = edge_server(
@@ -3457,7 +3698,7 @@ mod tests {
         let Json(in_time) = server.read_flows(params.clone()).await?;
         assert!(!flow_steps(&in_time)?.0.is_empty(), "{in_time:#?}");
         let reads = crate::server::AnswerReads::default();
-        let Json(late) = crate::server::ANSWER_READS
+        let late = crate::server::ANSWER_READS
             .scope(reads, async {
                 // The publication arrived before the deadline ended.
                 Box::pin(server.read_symbols(request)).await?;
@@ -3465,8 +3706,20 @@ mod tests {
                 let flows = Box::pin(server.flows_over_one_publication(params));
                 crate::server::LIST_DEADLINE.scope(spent, flows).await
             })
-            .await?;
-        assert_eq!(late, in_time);
+            .await;
+        let Err(crate::server::ToolFailure::Registered(error, _)) = late else {
+            return Err("a spent deadline must refuse the flow read".into());
+        };
+        assert_eq!(
+            error.registered().slug(),
+            errors::server::read_unavailable::SLUG
+        );
+        assert!(
+            error
+                .registered()
+                .to_string()
+                .contains("the request deadline elapsed")
+        );
         Ok(())
     }
 
@@ -3911,6 +4164,40 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn staged_edges_reuse_the_snapshot_within_one_answer() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(directory.path(), "[global]\nenabled = false\n")?;
+        rift_history::fixture::init(directory.path());
+        std::fs::write(
+            directory.path().join("index.ts"),
+            "export function known() {}\n",
+        )?;
+        rift_history::fixture::commit_all(directory.path(), "source");
+        let server =
+            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
+        let before = crate::server::SOURCE_STATE_BUILDS.get();
+        crate::server::one_source_state(async {
+            for _ in 0..2 {
+                let selection = rift_server::SourceStateSelection {
+                    revision: None,
+                    cached: true,
+                    submodule: None,
+                };
+                let params = serde_json::from_value(
+                    json!({"fqdn": "rift://symbol/typescript/index#known"}),
+                )?;
+                server
+                    .edges_in_state(selection, params, EdgeCut::Every)
+                    .await?;
+            }
+            TestResult::Ok(())
+        })
+        .await?;
+        assert_eq!(crate::server::SOURCE_STATE_BUILDS.get() - before, 1);
+        Ok(())
+    }
+
     /// The symbols, their edges and the places of these edges are read from one snapshot of
     /// the commit, for `symbols` and for `edges`.
     #[tokio::test]
@@ -3946,12 +4233,16 @@ mod tests {
         let Json(answer) = Box::pin(one_source_state(edges)).await?;
         let answer = serde_json::to_string(&answer)?;
         assert!(answer.contains(&id("caller")), "{answer}");
-        assert_eq!(SOURCE_STATE_BUILDS.get() - before, 1, "edges");
+        assert_eq!(
+            SOURCE_STATE_BUILDS.get() - before,
+            1,
+            "edges read the commit from memory"
+        );
         Ok(())
     }
 
-    /// Answers in progress share the snapshot of a commit, and only of that commit: `HEAD`
-    /// names another one after the next.
+    /// Answers share the index of a commit held in memory. `HEAD` names another one after
+    /// the next commit; a search prepares the documentation its answer needs.
     #[tokio::test]
     async fn answers_in_progress_share_the_snapshot_of_a_commit() -> TestResult {
         use crate::server::{SOURCE_STATE_BUILDS, one_source_state};
@@ -3961,7 +4252,7 @@ mod tests {
         crate::server::hermetic_workspace(directory.path(), "[global]\nenabled = false\n")?;
         let source = directory.path().join("index.ts");
         std::fs::write(&source, "export function leaf() { return 1; }\n")?;
-        std::fs::write(directory.path().join("README.md"), "# Leaf\n")?;
+        std::fs::write(directory.path().join("README.md"), "# Guide\n")?;
         rift_history::fixture::commit_all(directory.path(), "one");
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
@@ -3992,13 +4283,20 @@ mod tests {
         let at = |revision: &str| documented(revision, super::SNAPSHOT_DOCUMENTATION);
 
         let before = SOURCE_STATE_BUILDS.get();
-        let (first, first_answer) = at("HEAD").await;
-        let first = first.map_err(|error| format!("{error:?}"))?;
         let commit = rift_history::Repository::open(directory.path())?
             .resolve("HEAD")?
             .commit_id();
-        let (second, second_answer) = at(&commit).await;
+        let ((first, first_answer), (second, second_answer)) =
+            tokio::join!(at("HEAD"), at(&commit));
+        let first = first.map_err(|error| format!("{error:?}"))?;
         let second = second.map_err(|error| format!("{error:?}"))?;
+        assert!(
+            Arc::ptr_eq(
+                &first.workspace_index_handle(),
+                &second.workspace_index_handle()
+            ),
+            "memory reads share the commit index"
+        );
         assert!(Arc::ptr_eq(&first, &second), "one commit, one snapshot");
         assert_eq!(SOURCE_STATE_BUILDS.get() - before, 1);
 
@@ -4016,17 +4314,20 @@ mod tests {
         let sources = |reads: &Arc<crate::server::ReadService>| {
             reads.documentation_snapshot().index().sources.clone()
         };
-        // A search asks for the documentation, and what it built serves every read.
+        // Searches share a prepared snapshot with documentation; symbol reads can use memory.
         let collected = rift_index::SnapshotDocumentation::Collected;
         let (searched, _searched_answer) = documented("HEAD", collected).await;
         let searched = searched.map_err(|error| format!("{error:?}"))?;
         assert!(!sources(&searched).is_empty());
+        let (repeated, _repeated_answer) = documented("HEAD", collected).await;
+        let repeated = repeated.map_err(|error| format!("{error:?}"))?;
+        assert!(
+            Arc::ptr_eq(&searched, &repeated),
+            "searches share the prepared documentation"
+        );
         let (read, _read_answer) = at("HEAD").await;
         let read = read.map_err(|error| format!("{error:?}"))?;
-        assert!(
-            Arc::ptr_eq(&searched, &read),
-            "documentation is more than asked for"
-        );
+        assert_eq!(read.workspace_index_handle().symbols("leaf")?.len(), 1);
 
         let (read, _older_answer) = at(&commit).await;
         let read = read.map_err(|error| format!("{error:?}"))?;
@@ -4087,6 +4388,36 @@ mod tests {
             failure.registered().slug(),
             errors::server::read_cancelled::SLUG
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_edge_selection_key_waits_for_a_read_worker() -> TestResult {
+        let (_directory, mut server) = edge_server("export function hub() {}\n").await?;
+        server.lanes = WorkerLanes::isolated(1);
+        let held = Arc::clone(&server.lanes.read.operations)
+            .acquire_owned()
+            .await?;
+        for cached in [true, false] {
+            let selection = rift_server::SourceStateSelection {
+                revision: None,
+                cached,
+                submodule: (!cached).then(|| "child".to_owned()),
+            };
+            let mut reading = Box::pin(server.edge_selection_key(selection));
+            assert!(futures_util::poll!(reading.as_mut()).is_pending());
+        }
+        drop(held);
+        let selection = rift_server::SourceStateSelection {
+            revision: None,
+            cached: true,
+            submodule: None,
+        };
+        let (_, key) = server.edge_selection_key(selection).await?;
+        assert!(matches!(
+            key,
+            crate::server::commit_reads::SourceStateKey::Index(_)
+        ));
         Ok(())
     }
 }

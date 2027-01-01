@@ -527,7 +527,18 @@ impl RepositoryContent {
         common_directory: &Path,
         progress: &dyn Fn(rift_protocol::lock::IndexCompactStep),
     ) -> Result<(), RiftError> {
-        crate::compaction::run(path, |connection| {
+        let indexed = crate::compaction::run(path, |connection| {
+            // History can be the only user of the file. Creating the repository
+            // and search tables just to compact them would grow an empty index.
+            let indexed: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table'
+                    AND (name='source_syntax' OR name GLOB 'repo_*'))",
+                [],
+                |row| row.get(0),
+            )?;
+            if !indexed {
+                return Ok(false);
+            }
             if !holds_schema(connection)? {
                 let schema =
                     connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -536,15 +547,25 @@ impl RepositoryContent {
             }
             crate::repository_generation::compact(connection, (path, common_directory), |tx| {
                 retire(tx, &AnalyzerRevision::current())
-            })
+            })?;
+            Ok(true)
         })
         .map_err(|source| storage_error(path, "compact generations", source))?;
-        crate::repository_lexical::optimize(path, progress)
-            .map_err(|source| storage_error(path, "compact search tables", source))?;
-        crate::compaction::run(path, release_unheld_saves)
-            .map_err(|source| storage_error(path, "compact syntax facts", source))?;
-        crate::compaction::run(path, |db| reclaim_free_pages(db))
-            .map_err(|source| storage_error(path, "reclaim free pages", source))?;
+        if indexed {
+            crate::repository_lexical::optimize(path, progress)
+                .map_err(|source| storage_error(path, "compact search tables", source))?;
+            crate::compaction::run(path, release_unheld_saves)
+                .map_err(|source| storage_error(path, "compact syntax facts", source))?;
+        }
+        crate::compaction::run(path, |db| {
+            if !indexed
+                && db.pragma_query_value(None, "freelist_count", |row| row.get::<_, i64>(0))? == 0
+            {
+                return Ok(());
+            }
+            reclaim_free_pages(db)
+        })
+        .map_err(|source| storage_error(path, "reclaim free pages", source))?;
         if crate::compaction::checkpoint(path)
             .map_err(|source| storage_error(path, "compact", source))?
         {

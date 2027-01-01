@@ -553,8 +553,20 @@ impl ReadService {
     ///
     /// # Errors
     /// Returns the context failure, or the read failure of unavailable candidate metadata.
-    pub fn project_uses_of(&self, targets: &[SymbolAddress]) -> Result<Vec<ProjectUse>, RiftError> {
-        let records = self.index.target_records(&self.local_context()?, targets);
+    pub fn project_uses_of(
+        &self,
+        targets: &[SymbolAddress],
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Vec<ProjectUse>, RiftError> {
+        let records = self.index.adjacent_records_cancellable(
+            &self.local_context()?,
+            targets,
+            rift_protocol::read::TraversalDirection::In,
+            cancelled,
+        );
+        if cancelled() {
+            return rift_error::errors::server::read_cancelled().fail();
+        }
         let records = records.map_err(|reason| {
             reason.read_error(
                 "symbols",
@@ -563,17 +575,20 @@ impl ReadService {
                 ),
             )
         })?;
-        let uses = records
-            .iter()
-            .filter_map(|record| {
-                let from = record.owner.as_ref()?.symbol.clone();
-                Some(record.kinds.iter().map(move |kind| ProjectUse {
-                    kind: *kind,
-                    from: from.clone(),
-                }))
-            })
-            .flatten()
-            .collect::<std::collections::BTreeSet<_>>();
+        let mut uses = std::collections::BTreeSet::new();
+        for record in records {
+            if cancelled() {
+                return rift_error::errors::server::read_cancelled().fail();
+            }
+            if let Some(owner) = record.owner {
+                for kind in record.kinds {
+                    uses.insert(ProjectUse {
+                        kind,
+                        from: owner.symbol.clone(),
+                    });
+                }
+            }
+        }
         Ok(uses.into_iter().collect())
     }
 

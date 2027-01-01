@@ -43,6 +43,46 @@ pub struct PlacedFacts<'a> {
     pub placement: DocumentPlacement,
 }
 
+/// One directory builder per publication. Only the handoff holds the mutex.
+#[derive(Debug, Default)]
+struct UsePreparation {
+    building: std::sync::Mutex<bool>,
+    finished: std::sync::Condvar,
+}
+
+struct UseBuilder<'a>(&'a UsePreparation);
+
+impl UsePreparation {
+    fn acquire(&self, cancelled: &dyn Fn() -> bool) -> Option<UseBuilder<'_>> {
+        while !cancelled() {
+            let mut building = self
+                .building
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !*building {
+                *building = true;
+                return Some(UseBuilder(self));
+            }
+            // Completion wakes all readers. Shutdown can only be observed by polling.
+            let _wait = self
+                .finished
+                .wait_timeout(building, std::time::Duration::from_millis(10));
+        }
+        None
+    }
+}
+
+impl Drop for UseBuilder<'_> {
+    fn drop(&mut self) {
+        *self
+            .0
+            .building
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        self.0.finished.notify_all();
+    }
+}
+
 /// Contribution graph captured by one workspace index publication.
 #[derive(Debug)]
 pub struct WorkspaceSemantics {
@@ -65,6 +105,7 @@ pub struct WorkspaceSemantics {
     /// The files that state the uses of each declaration file, address and owner, made on
     /// the first read by symbol.
     use_units: std::sync::OnceLock<UseUnits>,
+    use_preparation: UsePreparation,
     /// The files that state the uses of each project file, made behind the publication or by
     /// the first edit over it.
     file_users: std::sync::OnceLock<use_units::FileUsers>,
@@ -448,6 +489,7 @@ impl PreparedSemantics {
             static_call_gaps: std::sync::OnceLock::new(),
             static_use_file_counts: std::sync::OnceLock::new(),
             use_units: std::sync::OnceLock::new(),
+            use_preparation: UsePreparation::default(),
             file_users: std::sync::OnceLock::new(),
             outside_modules: std::collections::BTreeSet::new(),
             rust_crates: std::collections::BTreeMap::new(),
@@ -1607,37 +1649,65 @@ impl WorkspaceSemantics {
     /// resolution of an overlay can hold rows of files it does not answer for: they are left
     /// out, because their base's directory names them.
     pub fn use_units(&self) -> &UseUnits {
-        self.use_units.get_or_init(|| {
-            rift_tracing::traced!(component = "analysis", operation = "analysis.use_units", {
-                let resolved_modules = &self.captured_sources.resolved_modules;
-                let uses = self
-                    .static_resolution
-                    .batches()
-                    .into_iter()
-                    .flat_map(|rows| {
-                        let internal = rows
-                            .internal
+        if let Some(units) = self.use_units.get() {
+            return units;
+        }
+        let _building = self.use_preparation.acquire(&|| false);
+        self.use_units
+            .get_or_init(|| self.collect_use_units(&|| false))
+    }
+
+    fn collect_use_units(&self, cancelled: &(dyn Fn() -> bool + Sync)) -> UseUnits {
+        rift_tracing::traced!(component = "analysis", operation = "analysis.use_units", {
+            let resolved_modules = &self.captured_sources.resolved_modules;
+            let uses = self
+                .static_resolution
+                .batches()
+                .into_iter()
+                .flat_map(|rows| {
+                    let internal = rows
+                        .internal
+                        .iter()
+                        .filter(|row| row.edge_kind.is_none() || row.edge_from.is_some())
+                        .map(move |row| internal_use(row, rows.mode, resolved_modules));
+                    internal.chain(
+                        rows.external
                             .iter()
-                            .filter(|row| row.edge_kind.is_none() || row.edge_from.is_some())
-                            .map(move |row| internal_use(row, rows.mode, resolved_modules));
-                        internal.chain(
-                            rows.external
-                                .iter()
-                                .map(move |row| external_use(row, resolved_modules)),
-                        )
-                    })
-                    .filter(|row| self.answers(row.source.unit()));
-                UseUnits::of(uses, self.graph.edges().iter())
-            })
+                            .map(move |row| external_use(row, resolved_modules)),
+                    )
+                })
+                .filter(|row| self.answers(row.source.unit()));
+            UseUnits::of(
+                uses.take_while(|_| !cancelled()),
+                self.graph.edges().iter().take_while(|_| !cancelled()),
+            )
         })
+    }
+
+    /// Prepares shared use directories once, publishing only whole ones.
+    /// Cancellation belongs to the server, so a reader leaving does not discard the build.
+    pub fn prepare_uses_cancellable(&self, cancelled: &(dyn Fn() -> bool + Sync)) -> bool {
+        let Some(_building) = self.use_preparation.acquire(cancelled) else {
+            return false;
+        };
+        if !self.graph.prepare_edge_files_cancellable(cancelled) {
+            return false;
+        }
+        if self.use_units.get().is_none() {
+            let units = self.collect_use_units(cancelled);
+            if cancelled() {
+                return false;
+            }
+            let _ = self.use_units.set(units);
+        }
+        !cancelled()
     }
 
     /// Builds what the first read of the edges of a symbol asks for: the places of the edges
     /// each file states, and the directory of [`Self::use_units`]. Each reads every row once
     /// and is held.
     pub fn prepare_uses(&self) {
-        let _ = self.graph.edge_files();
-        let _ = self.use_units();
+        let _ = self.prepare_uses_cancellable(&|| false);
     }
 
     /// Whether the directory [`Self::use_units`] answers with is held.
@@ -1962,6 +2032,7 @@ impl WorkspaceSemantics {
             static_call_gaps: std::sync::OnceLock::new(),
             static_use_file_counts: std::sync::OnceLock::new(),
             use_units: std::sync::OnceLock::new(),
+            use_preparation: UsePreparation::default(),
             file_users: std::sync::OnceLock::new(),
             outside_modules: std::collections::BTreeSet::new(),
             rust_crates: std::collections::BTreeMap::new(),

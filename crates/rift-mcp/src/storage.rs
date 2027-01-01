@@ -18,7 +18,9 @@ pub(crate) const REFUSAL_CLOSE_BOUND: std::time::Duration = std::time::Duration:
 
 pub(crate) mod linked_logs;
 pub(crate) mod owner;
+pub(crate) mod refusal;
 pub use owner::workspace_state_directory;
+pub use refusal::request_storage_refusal;
 
 /// The index pools shared by the workspaces one repository server serves.
 #[derive(Debug, Default)]

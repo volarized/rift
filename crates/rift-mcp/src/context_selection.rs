@@ -605,6 +605,212 @@ async fn a_change_of_a_worktree_reads_back_under_its_context() -> TestResult {
     workspace.stop().await
 }
 
+/// The full id of the commit `name` names in the checkout at `root`.
+fn commit_named(root: &std::path::Path, name: &str) -> TestResult<String> {
+    let repository = rift_history::Repository::open(root)?;
+    Ok(repository.resolve(name)?.commit_id())
+}
+
+/// The commits of the main checkout and of the linked one, where the first is tagged `v1`.
+fn two_commits(workspace: &Workspace) -> TestResult<(String, String)> {
+    git(&workspace.main, &["tag", "-a", "-m", "first", "v1", "main"]);
+    let first = commit_named(&workspace.main, "HEAD")?;
+    let second = commit_named(&workspace.agent, "HEAD")?;
+    assert_ne!(first, second);
+    Ok((first, second))
+}
+
+/// Asserts that a source at `name`, read in `worktree`, answers in every tool as the source at
+/// the full `commit` does.
+async fn assert_named_revision(
+    workspace: &Workspace,
+    worktree: &str,
+    name: &str,
+    commit: &str,
+) -> TestResult {
+    let context = format!("worktree={worktree}");
+    let file = format!("rift://source?namespace=local&revision={commit}&path=src/lib.rs");
+    let whole = json!({"symbol": SELECTED, "source": file, "context": context});
+    let whole = workspace.call("symbols", whole).await?;
+    let written = live_addresses(&whole, true)?
+        .into_iter()
+        .next()
+        .ok_or("source at the commit")?;
+    assert_eq!(written.selector("revision"), Some(commit));
+    let named = written.with_selector("revision", name)?;
+    let helper = "rift://symbol/rust/example_project#helper";
+    for (tool, field, arguments) in [
+        ("symbols", "symbols", json!({"symbol": SELECTED})),
+        (
+            "edges",
+            "symbols",
+            json!({"symbol": SELECTED, "direction": "out"}),
+        ),
+        ("sources", "sources", json!({})),
+        ("flows", "flows", json!({"to": helper})),
+    ] {
+        let mut answers = Vec::new();
+        for source in [&named, &written] {
+            let mut arguments = arguments.clone();
+            let argument = if tool == "flows" { "from" } else { "source" };
+            arguments[argument] = json!(source.as_str());
+            arguments["context"] = json!(context);
+            let answer = workspace.call(tool, arguments).await?;
+            answers.push(structured(&answer)?[field].clone());
+        }
+        assert!(answers[1].is_array(), "{tool}: {answers:?}");
+        assert_eq!(answers[0], answers[1], "{tool} {worktree} {name}");
+    }
+    Ok(())
+}
+
+/// A source at `HEAD` or the branch of its checkout answers as at its full commit (#2098).
+#[tokio::test]
+async fn a_source_at_head_or_its_branch_answers_as_its_commit() -> TestResult {
+    let workspace = Workspace::serve().await?;
+    let (first, _) = two_commits(&workspace)?;
+    assert_named_revision(&workspace, ".", "HEAD", &first).await?;
+    assert_named_revision(&workspace, ".", "main", &first).await?;
+    workspace.stop().await
+}
+
+/// A source at a tag or a short commit id answers as at its full commit (#2098).
+#[tokio::test]
+async fn a_source_at_a_tag_or_a_short_id_answers_as_its_commit() -> TestResult {
+    let workspace = Workspace::serve().await?;
+    let (first, _) = two_commits(&workspace)?;
+    assert_named_revision(&workspace, ".", "v1", &first).await?;
+    assert_named_revision(&workspace, ".", &first[..8], &first).await?;
+    workspace.stop().await
+}
+
+/// A source at the branch of another worktree answers as at its full commit (#2098).
+#[tokio::test]
+async fn a_source_at_another_branch_answers_as_its_commit() -> TestResult {
+    let workspace = Workspace::serve().await?;
+    let (_, second) = two_commits(&workspace)?;
+    assert_named_revision(&workspace, ".", "agent-a", &second).await?;
+    workspace.stop().await
+}
+
+/// `HEAD` and its parent are the ones of the linked worktree that the call reads (#2098).
+#[tokio::test]
+async fn a_source_at_head_of_a_linked_worktree_answers_as_its_commit() -> TestResult {
+    let workspace = Workspace::serve().await?;
+    let (first, second) = two_commits(&workspace)?;
+    assert_named_revision(&workspace, "agent-a", "HEAD", &second).await?;
+    assert_named_revision(&workspace, "agent-a", "HEAD~1", &first).await?;
+    workspace.stop().await
+}
+
+/// `HEAD` in a source of a registered project is the one of that project's repository, not of
+/// the repository the connection was opened in (#2098).
+#[tokio::test]
+async fn a_source_of_another_repository_at_head_answers_as_its_commit() -> TestResult {
+    let workspace = Workspace::serve().await?;
+    let other = Workspace::serve().await?;
+    let changing = ["commit", "-q", "-m", "change library", "src/lib.rs"];
+    git(&other.main, &changing);
+    let commit = commit_named(&other.main, "HEAD")?;
+    assert_ne!(commit, commit_named(&workspace.main, "HEAD")?);
+    fs::write(
+        workspace.main.join("rift.toml"),
+        format!(
+            "[dependencies]\nresolution = 'static'\n[global]\nenabled = false\n[projects]\nweb = '{}'\n",
+            other.main.display()
+        ),
+    )?;
+    let mut connected = Vec::new();
+    for root in [&workspace.main, &other.main] {
+        let lock = crate::election::read_serving(root).ok_or("serving repository")?;
+        let connecting =
+            crate::proxy::connect_recorded_for_root(&lock, Duration::from_secs(30), root);
+        connected.push(connecting.await?);
+    }
+    let web = connected.pop().ok_or("connection to the project")?;
+    let upstream = connected.pop().ok_or("connection to the repository")?;
+    let identity = crate::identity::product_identity(BuildCheckout::Unversioned).await?;
+    let (client, connection) =
+        crate::proxy::proxied_client(&workspace.main, identity, upstream, vec![("web", web)])
+            .await?;
+    for (tool, mut arguments) in [
+        ("symbols", json!({"symbol": SELECTED})),
+        ("edges", json!({"symbol": SELECTED, "direction": "out"})),
+    ] {
+        arguments["context"] = json!("project=web&worktree=.");
+        let mut answers = Vec::new();
+        for revision in [commit.as_str(), "HEAD"] {
+            arguments["source"] = json!(format!(
+                "rift://source?namespace=local&project=web&revision={revision}&path=src/lib.rs"
+            ));
+            let answer = call_through(&client, tool, arguments.clone()).await?;
+            if tool == "symbols" {
+                for address in live_addresses(&answer, true)? {
+                    assert_eq!(address.selector("revision"), Some(commit.as_str()));
+                }
+            }
+            answers.push(structured(&answer)?["symbols"].clone());
+        }
+        assert!(answers[0].is_array(), "{tool}: {answers:?}");
+        assert_eq!(answers[0], answers[1], "{tool}");
+    }
+    client.cancel().await?;
+    connection.await??;
+    other.stop().await?;
+    workspace.stop().await
+}
+
+/// A source in a submodule at `HEAD` or a branch reads the child commit which that commit of
+/// the project records, as it does at the full commit (#2098).
+#[tokio::test]
+async fn a_source_in_a_submodule_at_a_named_revision_answers_as_its_commit() -> TestResult {
+    let workspace = Workspace::serve().await?;
+    let origin = tempfile::tempdir()?;
+    init(origin.path());
+    fs::create_dir_all(origin.path().join("src"))?;
+    fs::write(
+        origin.path().join("Cargo.toml"),
+        "[package]\nname = 'child'\nversion = '0.1.0'\nedition = '2024'\n",
+    )?;
+    fs::write(origin.path().join("src/lib.rs"), "pub fn recorded() {}\n")?;
+    commit_all(origin.path(), "add child");
+    let folder = origin.path().to_str().ok_or("child path")?;
+    let adding = ["-c", "protocol.file.allow=always", "submodule", "add", "-q"];
+    git(
+        &workspace.main,
+        &[&adding[..], &[folder, "modules/child"]].concat(),
+    );
+    // Staged alone: the linked worktree lies in this checkout and is no file of it.
+    git(&workspace.main, &["commit", "-q", "-m", "add submodule"]);
+
+    let commit = commit_named(&workspace.main, "HEAD")?;
+    let mut answers = Vec::new();
+    for revision in [commit.as_str(), "HEAD", "main", &commit[..8]] {
+        let source = SourceAddress::builder(
+            SourceNamespace::Local,
+            rift_protocol::identity::SourceTarget::Path("src/lib.rs".to_owned()),
+        )
+        .selector("submodule", "modules/child")
+        .selector("revision", revision)
+        .build()?;
+        let arguments = json!({
+            "symbol": "rift://symbol/rust/child#recorded",
+            "source": source.as_str(),
+            "context": "worktree=.",
+        });
+        let answer = workspace.call("symbols", arguments).await?;
+        for address in live_addresses(&answer, true)? {
+            assert_eq!(address.selector("submodule"), Some("modules/child"));
+            assert_eq!(address.selector("revision"), Some(commit.as_str()));
+        }
+        answers.push((revision, structured(&answer)?["symbols"].clone()));
+    }
+    for (revision, answer) in &answers {
+        assert_eq!(answer, &answers[0].1, "{revision}");
+    }
+    workspace.stop().await
+}
+
 /// Every tool that takes a source address refuses one of another worktree than its context,
 /// and reads it under the context of its own worktree, by name or by folder.
 #[tokio::test]

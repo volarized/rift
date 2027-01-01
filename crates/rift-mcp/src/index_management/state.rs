@@ -321,7 +321,7 @@ pub(super) fn index_file_bytes(path: &Path) -> Result<u64, RiftError> {
         .saturating_add(file_bytes(Path::new(&wal))?.unwrap_or(0)))
 }
 
-fn file_bytes(path: &Path) -> Result<Option<u64>, RiftError> {
+pub(super) fn file_bytes(path: &Path) -> Result<Option<u64>, RiftError> {
     match path.symlink_metadata() {
         Ok(data) if data.is_file() => Ok(Some(data.len())),
         Ok(_) => Err(disk(path, io::Error::other("expected a regular file"))),

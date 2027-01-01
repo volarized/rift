@@ -1072,7 +1072,7 @@ impl RiftMcp {
     ) -> Result<StandardTargets, RiftError> {
         let reads = Arc::clone(&resolved.published.reads);
         let index = reads.workspace_index_handle();
-        let prepare = move || index.prepare_uses();
+        let prepare = crate::blocking::shared_uses(index, self.validation.cancellation.clone());
         let (request, claims) = (params.clone(), claims.clone());
         let ends_at = Some(deadline.into_std());
         let found = self

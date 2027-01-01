@@ -55,7 +55,8 @@ impl<'request> FlowAcquisition<'request> {
             let claims_read = claims.clone();
             let reads = std::sync::Arc::clone(&self.resolved.published.reads);
             let index = reads.workspace_index_handle();
-            let prepare = move || index.prepare_uses();
+            let prepare =
+                crate::blocking::shared_uses(index, self.server.validation.cancellation.clone());
             let traversal = self
                 .server
                 .lanes
