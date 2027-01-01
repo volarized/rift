@@ -197,7 +197,8 @@ async fn context_route(
     start: &Path,
     context: rift_protocol::context::ReadContext,
 ) -> Result<(WorktreeRoute, Option<String>), RiftError> {
-    context_routes(start, context, Vec::new(), true)
+    let defer_revision = context.revision().is_some();
+    context_routes(start, context, Vec::new(), defer_revision)
         .await
         .map(|(call, profile)| (call.route, profile))
 }
@@ -871,14 +872,16 @@ impl RiftProxy {
         };
         let start = self.context_start(&context).await?;
         let project = context.project().map(str::to_owned);
+        let defer_revision = request.name == "change"
+            || (matches!(
+                request.name.as_ref(),
+                "search" | "search_retrieval" | "sources"
+            ) && context.revision().is_some());
         let (mut call, profile) = context_routes(
             &start,
             context.without_project(),
             self.registered_folders(),
-            matches!(
-                request.name.as_ref(),
-                "search" | "search_retrieval" | "change" | "sources"
-            ),
+            defer_revision,
         )
         .await?;
         let key = match (project, profile) {

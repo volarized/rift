@@ -36,6 +36,19 @@ mod unreadable;
 use reexports::{NameAddresses, NameChange};
 use unreadable::Unreadable;
 
+/// Checks the history setting for a revision read or a side of a comparison.
+///
+/// # Errors
+/// Returns `read_unsupported` when the selected checkout has history disabled.
+pub fn require_history(configuration: &WorkspaceConfiguration) -> Result<(), RiftError> {
+    if !configuration.providers.history.enabled {
+        return errors::server::read_unsupported()
+            .capability("revision reads (providers.history disabled)")
+            .fail();
+    }
+    Ok(())
+}
+
 /// Accepts the settings of each checkout a comparison selects, in side order.
 ///
 /// # Errors
@@ -61,7 +74,9 @@ fn captured_settings(
 ) -> Result<[(PathBuf, WorkspaceConfiguration); 2], RiftError> {
     crate::search::validate_change_sides(change)?;
     let mut select = |side: &LocalState| {
-        crate::configuration::captured_source_root(root, side, configured)
+        let selected = crate::configuration::captured_source_root(root, side, configured)?;
+        require_history(&selected.1)?;
+        Ok::<_, RiftError>(selected)
     };
     Ok([select(&change.from)?, select(&change.to)?])
 }
@@ -281,6 +296,7 @@ impl SelectedSide {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, RiftError> {
         go_on(cancelled)?;
+        require_history(configuration)?;
         let visibility = Self::visibility(&root, configuration, selector)?;
         let inclusion = TextFileInclusion::from(configuration);
         let languages = LanguageFileSelections::from(configuration);

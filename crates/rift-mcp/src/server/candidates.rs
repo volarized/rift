@@ -980,7 +980,7 @@ impl RiftMcp {
         ),
         RiftError,
     > {
-        let (commit, answer, _) = self.call_context_worktree(context).await?;
+        let (commit, answer, _) = self.call_context_worktree(context, false).await?;
         Ok((commit, answer))
     }
 
@@ -988,6 +988,7 @@ impl RiftMcp {
     pub(in crate::server) async fn call_context_worktree(
         &self,
         context: Option<&rift_protocol::context::ReadContext>,
+        sources: bool,
     ) -> Result<
         (
             Option<rift_protocol::revision::Revision>,
@@ -1003,7 +1004,11 @@ impl RiftMcp {
             .lanes
             .read
             .run("context resolution", move || {
-                revisions.resolve(&root, &context)
+                if sources {
+                    revisions.resolve_sources(&root, &context)
+                } else {
+                    revisions.resolve(&root, &context)
+                }
             })
             .await?;
         let commit = match resolved.reads() {

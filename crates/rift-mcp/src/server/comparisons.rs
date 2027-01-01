@@ -101,6 +101,7 @@ impl RiftMcp {
             .read
             .run_while_awaited("comparison lookup", move |token| {
                 check()?;
+                rift_server::comparison_settings(&root, &selection)?;
                 let pair = Arc::new(CommitPair::capture(&root, selection, current, asked)?);
                 if !pair.reusable {
                     return Ok(None);

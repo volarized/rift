@@ -205,9 +205,7 @@ impl RiftMcp {
             .read
             .run_while_awaited("local source text", move |ended| {
                 check()?;
-                let mut files = selection
-                    .files()?
-                    .map(|files| files.with_revisions(names.0));
+                let mut files = selection.files(names.0)?;
                 let mut outcomes = Vec::with_capacity(addresses.len());
                 for (position, address) in addresses {
                     if ended.is_cancelled() {
@@ -377,27 +375,40 @@ struct SourceSelection {
 
 impl SourceSelection {
     /// The policy of the current configuration, which reads the files selected in it.
-    fn policy(&self) -> Result<rift_index::WorkspaceSourcePolicy, RiftError> {
-        let configuration = ConfigurationState::accept(&self.root);
-        let _ = configuration
+    fn policy<'a>(
+        &self,
+        configuration: &'a ConfigurationState,
+    ) -> Result<
+        (
+            rift_index::WorkspaceSourcePolicy,
+            &'a rift_protocol::configuration::WorkspaceConfiguration,
+        ),
+        RiftError,
+    > {
+        let settings = configuration
             .accepted
             .as_ref()
             .map_err(|error| error.as_ref().clone())?;
         let limits = configuration.index_limits(self.limits)?;
-        rift_index::WorkspaceSourcePolicy::for_sources(
+        let policy = rift_index::WorkspaceSourcePolicy::for_sources(
             &self.root,
             limits,
             &configuration.source_visibility(),
             &configuration.text_inclusion(),
-        )
+        )?;
+        Ok((policy, settings))
     }
 
     /// A reader of local files under the current configuration; `None` when the served root is
     /// no longer the accepted one.
-    fn files(&self) -> Result<Option<rift_server::SourceFiles>, RiftError> {
-        let policy = self.policy()?;
+    fn files(
+        &self,
+        names: rift_history::RevisionNames,
+    ) -> Result<Option<rift_server::SourceFiles>, RiftError> {
+        let configuration = ConfigurationState::accept(&self.root);
+        let (policy, settings) = self.policy(&configuration)?;
         let accepted = policy.source_root() == self.source_root;
-        Ok(accepted.then(|| rift_server::SourceFiles::new(policy)))
+        Ok(accepted.then(|| rift_server::SourceFiles::new(policy).with_context(names, settings)))
     }
 
     /// The policy of the current configuration that reads the file of `address` alone.
@@ -405,7 +416,7 @@ impl SourceSelection {
         &self,
         address: &SourceAddress,
     ) -> Result<rift_index::WorkspaceSourcePolicy, RiftError> {
-        let mut policy = self.policy()?;
+        let (mut policy, _) = self.policy(&ConfigurationState::accept(&self.root))?;
         let SourceTarget::Path(path) = address.target() else {
             return Err(unavailable(address));
         };

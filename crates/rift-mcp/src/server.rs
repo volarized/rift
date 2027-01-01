@@ -2732,7 +2732,7 @@ impl RiftMcp {
                 .tool_failure(wire::ErrorPhase::Read));
         }
         let (commit, context, worktree) = self
-            .call_context_worktree(params.context.as_ref())
+            .call_context_worktree(params.context.as_ref(), true)
             .await
             .map_err(candidates::read_failure)?;
         let mut answer = self
@@ -3163,24 +3163,26 @@ impl RiftMcp {
     async fn await_compared_commit(
         &self,
         change: &rift_protocol::change::ChangeSelection,
-    ) -> Option<rift_server::AwaitedCommit> {
-        if change.from.revision.is_none() && change.to.revision.is_none() {
-            return None;
-        }
+    ) -> Result<Option<rift_server::AwaitedCommit>, ToolFailure> {
+        let root = self.root.clone();
         let (current, _) = read_published(&self.published).await.snapshot();
         // A comparison can already be waiting behind the preparation of HEAD
         // in the shared pool. Let that preparation proceed during discovery.
-        let awaited = current.reads.await_commit();
+        let awaited = (change.from.revision.is_some() || change.to.revision.is_some())
+            .then(|| current.reads.await_commit());
         let (reads, named) = (Arc::clone(&current.reads), change.clone());
-        let head = self
+        let Some(head) = self
             .lanes
             .read
             .run("compared commit discovery", move || {
+                rift_server::comparison_settings(&root, &named)?;
                 Ok(reads.compared_head(&named))
             })
             .await
-            .ok()
-            .flatten()?;
+            .map_err(candidates::read_failure)?
+        else {
+            return Ok(None);
+        };
         self.note_question();
         let preparer = CommitPreparer {
             root: &self.root,
@@ -3190,7 +3192,7 @@ impl RiftMcp {
             peers: self.peers.as_ref(),
         };
         drop(preparer.begin(&head).await);
-        Some(awaited)
+        Ok(awaited)
     }
 
     /// The published state of each other checkout whose live files `change` compares, read as a
@@ -3289,12 +3291,14 @@ impl RiftMcp {
         + Send
         + 'static,
     ) -> Result<T, RiftError> {
+        let root = self.root.clone();
         let check = self.workspace_check();
         tokio::select! {
             biased;
             () = self.validation.cancellation.cancelled() => errors::server::read_cancelled().fail(),
             result = self.lanes.read.run_while_awaited(operation, move |ended| {
                 check()?;
+                rift_server::comparison_settings(&root, &selection)?;
                 let answer = compare(&selection, ended)?;
                 check()?;
                 Ok(answer)
@@ -3495,21 +3499,20 @@ impl RiftMcp {
             activities,
         } = others;
         let listing = self.lanes.memory.listing();
-        let answer = self
-            .run_comparison(
-                "revision comparison read",
-                change,
-                move |change, awaited| {
-                    let _held = (comparing, activities);
-                    let (params, ended) = ((&params, rows), || awaited.is_cancelled());
-                    let reads =
-                        rift_server::ComparedReads::beside(&current, &checkouts, deadline.asked())
-                            .with_listing(&listing);
-                    rift_server::search_change(&root, params, change, reads, limits, &ended)
-                },
-            )
-            .await
-            .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
+        let answer = Box::pin(self.run_comparison(
+            "revision comparison read",
+            change,
+            move |change, awaited| {
+                let _held = (comparing, activities);
+                let (params, ended) = ((&params, rows), || awaited.is_cancelled());
+                let reads =
+                    rift_server::ComparedReads::beside(&current, &checkouts, deadline.asked())
+                        .with_listing(&listing);
+                rift_server::search_change(&root, params, change, reads, limits, &ended)
+            },
+        ))
+        .await
+        .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
         Ok(Json(answer))
     }
 
@@ -4982,13 +4985,7 @@ impl RiftMcp {
         let configuration = published
             .configuration
             .accepted_for_tool(wire::ErrorPhase::Read)?;
-        if !configuration.providers.history.enabled {
-            return errors::server::read_unsupported()
-                .capability("revision reads (providers.history disabled)")
-                .mcp()
-                .tool_failure(wire::ErrorPhase::Read)
-                .fail();
-        }
+        rift_server::require_history(&configuration).map_err(candidates::read_failure)?;
         Ok(configuration)
     }
 
@@ -5481,11 +5478,11 @@ impl RiftMcp {
                 .await?;
             // Discover the commit under the index deadline, as for live
             // comparisons. The reply budget still covers waiting for its tree.
-            let awaited = self.await_compared_commit(change).await;
+            let awaited = self.await_compared_commit(change).await?;
             let _ = REQUEST_TIME.try_with(RequestTime::start_tool);
             return Ok((resolved, awaited, OtherCheckouts::default()));
         }
-        let awaited = self.await_compared_commit(change).await;
+        let awaited = self.await_compared_commit(change).await?;
         let others = self.compared_checkouts(change, deadline).await?;
         let resolved = self
             .published_for_revisions(wire::ErrorPhase::Read, deadline, StoreRead::Unread)
@@ -16507,7 +16504,7 @@ done
         }))?;
         crate::context::QueryRevisions::scope(async {
             let (commit, context, worktree) = server
-                .call_context_worktree(params.context.as_ref())
+                .call_context_worktree(params.context.as_ref(), true)
                 .await?;
             fs::write(root.join("index.ts"), calling_module("harbor"))?;
             rift_history::fixture::commit_all(root, "second");
