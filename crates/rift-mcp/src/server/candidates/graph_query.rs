@@ -9,6 +9,7 @@ use rift_protocol::query::{
     QUERY_MAX_RESULTS, QueryAnswer, QueryConfiguration, QueryParams, QueryReadResult, QueryResult,
 };
 use rift_protocol::read::{Pagination, ReadWarning, SearchHit, SearchHitTarget, SearchResult};
+use rift_protocol::revision::RevisionPoint;
 use rift_protocol::search_read::SearchUnavailable;
 use rift_protocol::symbol_read::{CapturedView, SymbolUnavailableReason};
 use rift_search::sparql::{
@@ -326,6 +327,17 @@ impl RiftMcp {
         .await
         .map_err(|late| read_failure(late_failure(late, deadline.budget())))?
         .map_err(read_failure)?;
+        // The algebra decides what the query needs. Even a single triple or
+        // service must see edits made while the server was stopped.
+        if params.revision.is_none()
+            && params.context.is_local()
+            && addresses.is_empty()
+            && !parsed.reads_base()
+            && parsed.retrieval_requests().is_empty()
+            && let Some(opening) = Box::pin(self.opening_workspace(deadline)).await?
+        {
+            return Ok(Ok((opening, vec![parsed])));
+        }
         let local = symbols.then_some(addresses.as_slice());
         let resolved = self
             .graph_workspace(params, &parsed, read, local, deadline)
@@ -461,6 +473,58 @@ impl RiftMcp {
             return Err(refusal);
         }
         Ok(queries)
+    }
+
+    /// Read the revision from this checkout's complete generation under the
+    /// accepted policy. The supervisor still checks the folder. No read that
+    /// needs file contents can share this selection.
+    async fn opening_workspace(
+        &self,
+        deadline: RequestDeadline,
+    ) -> Result<Option<super::super::ResolvedWorkspace>, ToolFailure> {
+        use super::super::{REQUEST_TIME, RequestTime, ResolvedWorkspace};
+        use crate::validation::{configuration_file_state, derivation_revision, read_published};
+
+        self.supervise().await;
+        if !self.preparation_runs().await {
+            return Ok(None);
+        }
+        let current = Arc::clone(&read_published(&self.published).await.current);
+        let root = self.root.clone();
+        let cache = self.lanes.content_cache();
+        let check = self.workspace_check();
+        let reading = self.lanes.read.run("opening revision", move || {
+            check()?;
+            if current.preparation.is_none()
+                || current.configuration.file_state != configuration_file_state(&root)
+            {
+                return Ok(None);
+            }
+            let owner = current.reads.workspace_index().namespace();
+            let policy = derivation_revision(
+                &rift_analysis::analyzer_revision().0,
+                &current.configuration,
+            );
+            let Some(view) = cache.repository_view(owner, &policy)? else {
+                return Ok(None);
+            };
+            let Some(head) = view.head()? else {
+                return Ok(None);
+            };
+            let mut opening = ResolvedWorkspace::current(current, std::time::Duration::ZERO);
+            opening.opening_revision = Some(Arc::new(rift_protocol::revision::Revision::tree(
+                &head.revision,
+            )?));
+            Ok(Some(opening))
+        });
+        let result = answered_by(deadline.at(), reading)
+            .await
+            .map_err(|late| read_failure(late_failure(late, deadline.budget())))?
+            .map_err(read_failure)?;
+        if result.is_some() {
+            let _ = REQUEST_TIME.try_with(RequestTime::start_tool);
+        }
+        Ok(result)
     }
 
     async fn graph_workspace(
@@ -734,10 +798,8 @@ impl RiftMcp {
             .reads
             .text_revision()
             .map_err(read_failure)?;
-        let served = matches!(
-            revision.point(),
-            rift_protocol::revision::RevisionPoint::Tree(_)
-        );
+        let served = resolved.opening_revision.is_none()
+            && matches!(revision.point(), RevisionPoint::Tree(_));
         let key = query_key(
             query,
             params.language,
@@ -1416,6 +1478,9 @@ fn selected_query_revision(
     requested: Option<&rift_protocol::revision::Revision>,
     context: &rift_protocol::identity::SymbolNamespace,
 ) -> Result<Option<rift_protocol::revision::Revision>, RiftError> {
+    if let Some(revision) = resolved.opening_revision.as_deref() {
+        return Ok(Some(revision.clone()));
+    }
     let Some(requested) = requested.filter(|revision| {
         matches!(
             revision.point(),
