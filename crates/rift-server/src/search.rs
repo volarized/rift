@@ -1490,7 +1490,25 @@ impl ResolvedCandidate<'_> {
         let matched_by = matched_fields(candidate);
         match self {
             Self::Declaration(held, found) => {
-                build_symbol_hit(held, found, score, matched_by, criteria.payloads)
+                // Both local results and captured ranking inputs pass here. Rank the
+                // matching declaration, but locate the symbol as a symbol read would.
+                let (symbol, _) = wire_symbol(held, found)?;
+                let location = match &symbol.fqdn {
+                    Some(address) => held
+                        .symbols_by_identity(address, 1)?
+                        .into_iter()
+                        .next()
+                        .unwrap_or(found),
+                    None => found,
+                };
+                Ok(assembled_symbol_hit(
+                    symbol,
+                    (location.file, location.symbol.range),
+                    project_path(location.file.path()),
+                    score,
+                    matched_by,
+                    criteria.payloads,
+                ))
             }
             Self::SourceFile(file) => {
                 let (line, range, text) = locate_query_line(file.source(), criteria.query);
@@ -2837,6 +2855,64 @@ impl Tower {
         }))?;
         let result = service.search(&params, &store)?;
         assert_eq!(hit_identities(&result), ["docs/note#1"], "{result:#?}");
+        Ok(())
+    }
+
+    #[test]
+    fn search_and_candidate_inputs_locate_the_type_before_its_implementations() -> TestResult {
+        for module in ["facade", "zfacade"] {
+            let directory = tempfile::tempdir()?;
+            let root = directory.path();
+            fs::create_dir(root.join("src"))?;
+            fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname='beacon'\nversion='1.0.0'\n",
+            )?;
+            fs::write(
+                root.join("src/lib.rs"),
+                format!("pub mod task; pub mod {module};"),
+            )?;
+            fs::write(root.join("src/task.rs"), "\npub struct Task;\n")?;
+            fs::write(
+                root.join(format!("src/{module}.rs")),
+                "use crate::task::Task; impl Task { pub fn start() {} }",
+            )?;
+            let service = ReadService::build(
+                root,
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &rift_core::TextFileInclusion::default(),
+                HistoryConfiguration::default(),
+            )?;
+            let params: SearchParams = serde_json::from_value(json!({
+                "query":"Task","target":"symbol","include":{"source":true},"max_results":1
+            }))?;
+            let store = StoreAnswer::identifier_only();
+            let results = service.search(&params, &store)?.results;
+            assert_eq!(results.len(), 1);
+            let inputs = service.search_candidate_inputs(
+                &params,
+                &store,
+                &super::EngineReferences::default(),
+            )?;
+            let hits = inputs
+                .precise
+                .iter()
+                .flat_map(|input| &input.order)
+                .map(|item| item.hit.as_ref())
+                .filter(|hit| {
+                    super::hit_symbol_fqdn(hit).is_some_and(|id| id.as_str().ends_with("#Task"))
+                })
+                .collect::<Vec<_>>();
+            assert!(!hits.is_empty());
+            for hit in results.iter().chain(hits) {
+                let value = serde_json::to_value(hit)?;
+                assert_eq!(value["path"], "src/task.rs");
+                assert_eq!(value["line"], 2);
+                assert_eq!(value["range"]["start"], 1);
+                assert_eq!(value["source"], "pub struct Task;");
+            }
+        }
         Ok(())
     }
 
