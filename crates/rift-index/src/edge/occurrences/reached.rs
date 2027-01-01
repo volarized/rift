@@ -381,6 +381,42 @@ pub(super) struct ReachedUses<'index> {
 }
 
 impl<'index> ReachedUses<'index> {
+    /// Reserves each input row before retaining it for a flow.
+    pub(super) fn read_for_flow(
+        index: &'index crate::WorkspaceIndex,
+        units: &'index BTreeSet<SourceUnitId>,
+        syntax: ProviderId,
+        budget: &rift_provider::traversal::FlowBudget,
+    ) -> Result<Self, SymbolUnavailableReason> {
+        let mut read = Self {
+            rows: Vec::new(),
+            syntax,
+        };
+        for unit in units {
+            let mut refused = false;
+            let mut reserve = || {
+                let allowed = budget
+                    .charge(std::mem::size_of::<CapturedRow<'_>>() + std::mem::size_of::<Use>())
+                    .is_ok();
+                refused |= !allowed;
+                allowed
+            };
+            let edges = index
+                .unit_edges(unit)
+                .filter_map(|edge| Some(CapturedRow::Edge(edge, edge.occurrence()?)))
+                .take_while(|_| reserve())
+                .collect::<Vec<_>>();
+            read.hold(
+                index.unit_static_uses(unit).take_while(|_| reserve()),
+                edges,
+            );
+            if refused {
+                return Err(SymbolUnavailableReason::ResultBound);
+            }
+        }
+        Ok(read)
+    }
+
     /// Reads the rows of the files in `units`, which [`Reach::units`] named.
     pub(super) fn read(
         index: &'index crate::WorkspaceIndex,
