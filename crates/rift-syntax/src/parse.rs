@@ -23,21 +23,6 @@ pub(crate) fn document(
     )
 }
 
-/// Parses all of `source` as [`document`] does, whole or through the tree `held` keeps.
-pub(crate) fn document_held(
-    source: SyntaxSource<'_>,
-    limits: SyntaxLimits,
-    language: &Language,
-    grammar: &Grammar,
-    rules: &dyn GrammarRules,
-    held: Option<&mut crate::HeldTree>,
-) -> Result<SyntaxDocument, RiftError> {
-    let mut parser = parser(source, limits, grammar, &[])?;
-    let tree = crate::held_tree::parse(&mut parser, source.text, limits, held)
-        .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
-    extracted(&tree, source, limits, language, rules)
-}
-
 fn extracted(
     tree: &Tree,
     source: SyntaxSource<'_>,
@@ -74,7 +59,7 @@ pub(crate) fn tree(
 }
 
 /// The parser of `grammar` over `included` for a source `limits` admit.
-fn parser(
+pub(crate) fn parser(
     source: SyntaxSource<'_>,
     limits: SyntaxLimits,
     grammar: &Grammar,

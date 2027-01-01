@@ -17,7 +17,7 @@ use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::read::{EdgeKind, Language, PackageIdentity};
 use rift_syntax::{SyntaxLimits, SyntaxSource, registry};
 
-fn document(path: &str, source: &str) -> IndexedFile {
+pub(super) fn document(path: &str, source: &str) -> IndexedFile {
     let fixture_file_key_1 = super::test_capture::captured_key(source);
     let path = ProjectPath::new(path).expect("fixture path");
     let extension = path.as_str().rsplit_once('.').expect("extension").1;

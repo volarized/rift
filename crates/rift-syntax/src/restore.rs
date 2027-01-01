@@ -867,6 +867,9 @@ impl SyntaxFacts {
                 language,
                 Some(
                     ShippedLanguage::Rust
+                        | ShippedLanguage::Java
+                        | ShippedLanguage::Kotlin
+                        | ShippedLanguage::KotlinScript
                         | ShippedLanguage::JavaScript
                         | ShippedLanguage::TypeScript
                         | ShippedLanguage::TypeScriptTsx

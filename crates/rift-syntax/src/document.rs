@@ -169,7 +169,10 @@ impl SyntaxSymbol {
     /// Whether this is the physical name of a Python parameter.
     #[must_use]
     pub fn is_python_parameter(&self) -> bool {
-        self.kind == crate::python::PARAMETER_KIND_WORD
+        // Python declares the identifier. A JVM parameter uses the same kind
+        // word on the whole parameter and belongs to its method's declarations.
+        (self.kind == crate::python::PARAMETER_KIND_WORD
+            && self.syntax_element_kind == Some("identifier"))
             || self.is_python_lambda_parameter()
             || self.is_python_variadic_parameter()
             || self.is_python_overload_parameter()

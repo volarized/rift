@@ -57,7 +57,8 @@ pub use html::HtmlSyntaxProvider;
 pub use javascript::JavaScriptSyntaxProvider;
 pub use json::JsonSyntaxProvider;
 pub use jvm::{
-    JvmLanguage, JvmOccurrence, JvmOccurrenceKind, JvmOccurrences, java_infers, java_infers_kind,
+    JvmLanguage, JvmOccurrence, JvmOccurrenceKind, JvmOccurrences, JvmPrimitive, JvmReceiver,
+    JvmSourceRoot, java_infers, java_infers_kind,
 };
 pub use language::{LanguageDefinition, ShippedLanguage, definitions};
 pub use markdown::{

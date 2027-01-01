@@ -60,6 +60,166 @@ fn the_primary_pass_joins_results_in_bounded_runs() {
 }
 
 #[test]
+fn jvm_closed_questions_are_reused_only_within_the_root() {
+    resolution_by(
+        "java",
+        &[("Use.java", "class Use {}")],
+        &[],
+        &|graph, documents, namespace| {
+            let mut work = super::Work::new();
+            let index =
+                super::Index::new(graph, (documents, &[]), namespace, &mut work).expect("index");
+            let root = super::jvm::Question::Type(
+                "Use.java".to_owned(),
+                super::ByteRange { start: 0, end: 1 },
+            );
+            let question = super::jvm::Question::Names(
+                "Use.java".to_owned(),
+                "Use".to_owned(),
+                0,
+                super::jvm::Lookup::Type,
+            );
+            assert!(work.jvm.enter(&root));
+            let file = index.files.get("Use.java").expect("file");
+            let target = file.named("Use").next().expect("class");
+            let found = work
+                .jvm_lookup(&index, &question, |_| {
+                    Some(vec![super::Target {
+                        file: file.document,
+                        symbol: target,
+                    }])
+                })
+                .expect("first answer");
+            assert_eq!(found.len(), 1);
+            let found: Vec<super::Target<'_>> = work
+                .jvm_lookup(&index, &question, |_| panic!("closed question repeated"))
+                .expect("closed answer");
+            assert_eq!(found[0].symbol.item_range, target.item_range);
+            assert!(work.jvm.leave(&root));
+            let found: Option<Vec<super::Target<'_>>> =
+                work.jvm_lookup(&index, &question, |_| None);
+            assert!(found.is_none());
+            assert!(work.jvm.enter(&root));
+            let found: Option<Vec<super::Target<'_>>> =
+                work.jvm_lookup(&index, &question, |_| None);
+            assert!(found.is_none());
+            let found: Option<Vec<super::Target<'_>>> =
+                work.jvm_lookup(&index, &question, |_| panic!("closed refusal repeated"));
+            assert!(found.is_none());
+            assert!(work.jvm.leave(&root));
+            super::StaticResolution::default()
+        },
+    );
+}
+
+mod jvm;
+
+#[test]
+fn kotlin_local_callable_names_do_not_select_package_functions() {
+    let source = "fun helper() {}\nfun start() { val helper = {}; helper() }";
+    let result = resolution("kotlin", &[("Use.kt", source)], &[]);
+    assert_eq!(calls(&result, "Use.kt").count(), 0, "{result:?}");
+}
+
+#[test]
+fn inherited_private_jvm_methods_are_not_candidates() {
+    for (language, path, source) in [
+        (
+            "java",
+            "Use.java",
+            "class Base { private void run() {} } class Use extends Base { void start() { run(); this.run(); } }",
+        ),
+        (
+            "kotlin",
+            "Use.kt",
+            "open class Base { private fun run() {} }\nclass Use : Base() { fun start() { run(); this.run() } }",
+        ),
+    ] {
+        let result = resolution(language, &[(path, source)], &[]);
+        let edges = calls(&result, path).collect::<Vec<_>>();
+        // Kotlin explicitly calls the superclass constructor.
+        assert_eq!(edges.len(), usize::from(language == "kotlin"), "{result:?}");
+        if language == "kotlin" {
+            assert_eq!(source_of(edges[0], source), "Base()");
+            assert!(target_path_ends_with(edges[0], &["Base"]));
+        }
+    }
+}
+
+#[test]
+fn kotlin_unknown_receivers_extensions_and_nested_instances_never_supply_calls() {
+    for source in [
+        "class Use { fun stop() {}\nval Other.y get() = stop() }",
+        "class Use { fun stop() {}\nfun start() { val f = fun Other.() { stop() } } }",
+        "fun String.check(x: Boolean) {}\nfun start() { check(true) }",
+        "class Client { fun save() {} }\nclass Outer { val c: Client = Client()\nclass Nested { fun start() { c.save() } } }",
+        "open class Base { fun run() {} }\nclass Derived : Base() { fun run() {} }\nfun start(x: Base) { if (x is Derived) x.run() }",
+    ] {
+        let result = resolution("kotlin", &[("Use.kt", source)], &[]);
+        let edges = calls(&result, "Use.kt").collect::<Vec<_>>();
+        // The field initializer and the superclass clause call constructors
+        // independently of the unresolved receiver in the function body.
+        let constructors = [("Client()", "Client"), ("Base()", "Base")];
+        let expected = constructors
+            .into_iter()
+            .filter(|(call, _)| source.contains(call));
+        assert_eq!(edges.len(), expected.clone().count(), "{result:?}");
+        for (edge, (call, name)) in edges.into_iter().zip(expected) {
+            assert_eq!(source_of(edge, source), call);
+            assert!(target_path_ends_with(edge, &[name]));
+        }
+    }
+    for nested in ["class Nested", "object Nested", "companion object"] {
+        let source = format!(
+            "class Outer {{ fun stop() {{}}\n{nested} {{ fun start() {{ stop() }} }} }}\nfun stop() {{}}"
+        );
+        let result = resolution("kotlin", &[("Use.kt", &source)], &[]);
+        let edges = calls(&result, "Use.kt").collect::<Vec<_>>();
+        assert_eq!(edges.len(), 1, "{source}: {result:?}");
+        assert!(target_path_ends_with(edges[0], &["UseKt", "stop"]));
+    }
+}
+
+#[test]
+fn jvm_anonymous_classes_own_their_methods_and_their_bases() {
+    for (language, path, source, base_path, base) in [
+        (
+            "java",
+            "Use.java",
+            "class Use { void stop() {} void start() { register(new Timer() { void go() { stop(); } void close() {} }); stop(); } }",
+            "Timer.java",
+            "class Timer { void stop() {} }",
+        ),
+        (
+            "kotlin",
+            "Use.kt",
+            "class Use { fun stop() {}\nfun start() { register(object : Timer() { fun go() { stop() }\nfun close() {} }); stop() } }",
+            "Timer.kt",
+            "open class Timer { fun stop() {} }",
+        ),
+    ] {
+        let result = resolution(language, &[(path, source), (base_path, base)], &[]);
+        let edges = calls(&result, path)
+            .filter(|edge| target_path_ends_with(edge, &["stop"]))
+            .collect::<Vec<_>>();
+        assert_eq!(edges.len(), 2, "{result:?}");
+        assert!(target_path_ends_with(edges[0], &["Timer", "stop"]));
+        assert!(target_path_ends_with(edges[1], &["Use", "stop"]));
+    }
+}
+
+#[test]
+fn java_method_names_are_separate_from_variables_and_diamonds_keep_members() {
+    let source = "interface Base { void run(); } interface Left extends Base {} interface Right extends Base {} class Use implements Left, Right { String name; String name() { return name; } void start() { String name = name(); run(); } }";
+    let result = resolution("java", &[("Use.java", source)], &[]);
+    assert!(
+        calls(&result, "Use.java").any(|edge| target_path_ends_with(edge, &["Use", "name"])),
+        "{result:?}"
+    );
+    assert!(calls(&result, "Use.java").any(|edge| target_path_ends_with(edge, &["Base", "run"])));
+}
+
+#[test]
 fn workspace_javascript_initializer_calls_keep_their_execution_owners() {
     let source = concat!(
         "function load() {}\n",
@@ -109,6 +269,19 @@ const KEYOF_REMAINDER_DECLARATION: &str = concat!(
     "export type Guard<R> = R extends keyof Routes ? Routes[R][\"response\"] : never;\n",
     "export type Result<R extends keyof Routes> = Routes[R][\"response\"];\n",
 );
+
+#[test]
+fn jvm_recursive_member_type_lookup_declines_the_whole_question() {
+    let source = "class M extends M.N { class N extends K {} }";
+    let result = resolution("java", &[("M.java", source)], &[]);
+    let bases = result
+        .occurrences
+        .iter()
+        .filter(|edge| edge.edge_kind == Some(super::EdgeKind::Extends))
+        .collect::<Vec<_>>();
+    assert_eq!(bases.len(), 1);
+    assert!(target_path_ends_with(bases[0], &["M", "N"]));
+}
 
 #[test]
 fn keyof_member_expansion_follows_earlier_declaration_selectors() {
@@ -1860,6 +2033,17 @@ fn selected_sources<'source>(
         .collect()
 }
 
+fn fixture_semantics(
+    placed: &[PlacedFacts<'_>],
+    earlier: Option<&WorkspaceSemantics>,
+) -> WorkspaceSemantics {
+    let earlier = earlier.map(WorkspaceSemantics::graph);
+    let revision = earlier.map_or(7, |graph| graph.index_revision().get() + 1);
+    WorkspaceSemantics::build_facts_placed(placed, revision, earlier)
+        .expect("graph")
+        .semantics
+}
+
 /// Resolves `parsed` as `resolution_from_parsed` does, with the replay content of each
 /// document taken from `contents` at its index. A shared content must hold the source text
 /// beside it, as a captured publication shares its text with the replay. The placements are
@@ -1909,7 +2093,10 @@ fn resolution_with_contents(
             path: source.path,
             placement: DocumentPlacement::project_path(source.path)
                 .expect("fixture placement")
-                .with_shared_identity_anchors(namespaces.anchors.remove(source.path.as_str()), None)
+                .with_shared_identity_anchors(
+                    namespaces.anchors.remove(source.path.as_str()),
+                    namespaces.scoped_anchors.remove(source.path.as_str()),
+                )
                 .with_module(namespaces.rust_modules.remove(source.path.as_str()))
                 .with_logical_declarations(
                     namespaces
@@ -1940,11 +2127,7 @@ fn resolution_with_contents(
                 .with_aliases(aliases.remove(placed.path.as_str()).unwrap_or_default());
         }
     }
-    let earlier = earlier.map(WorkspaceSemantics::graph);
-    let revision = earlier.map_or(7, |graph| graph.index_revision().get() + 1);
-    let semantics = WorkspaceSemantics::build_facts_placed(&placed, revision, earlier)
-        .expect("graph")
-        .semantics;
+    let semantics = fixture_semantics(&placed, earlier);
     let placements = placed
         .into_iter()
         .map(|placed| std::sync::Arc::new(placed.placement))

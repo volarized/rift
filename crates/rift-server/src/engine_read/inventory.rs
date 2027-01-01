@@ -1525,6 +1525,39 @@ mod tests {
         }
     }
 
+    /// The language server of a Kotlin declaration is asked about the project, that of a Java one
+    /// about the declaration alone.
+    #[test]
+    fn the_references_of_a_kotlin_declaration_are_read_from_the_project()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        std::fs::write(root.join("three.kt"), "fun three(a: Int, b: Int) = a + b\n")?;
+        std::fs::write(root.join("Four.java"), "class Four { void four() {} }\n")?;
+        let (reads, _) = python_served(root)?;
+        let key = crate::LspProcessKey::named("jvm");
+        let configuration = serde_json::from_value(serde_json::json!({ "command": ["unused"] }))?;
+        let engines = EnginePool::new(
+            root,
+            BTreeMap::from([(key.clone(), configuration)]),
+            BTreeMap::from([("kotlin".to_owned(), key.clone()), ("java".to_owned(), key)]),
+        );
+        let (addresses, _) = reads.local_search_view_input()?.inventory_seeds()?;
+        for (name, expected) in [
+            ("#ThreeKt/three", EngineInventoryScope::Project),
+            ("#Four/four", EngineInventoryScope::Address),
+        ] {
+            let address = addresses
+                .iter()
+                .find(|address| address.as_str().ends_with(name))
+                .ok_or(name)?;
+            let edges = (EdgeKind::References, TraversalDirection::Out);
+            let scope = reads.engine_inventory_scope(address, edges, &engines)?;
+            assert_eq!(scope, expected, "{name}");
+        }
+        Ok(())
+    }
+
     /// Nobody waits for the read any more at its first look, or once its declarations are
     /// grouped and its files begin.
     #[test]

@@ -6,6 +6,7 @@ pub(super) mod changed_rows;
 pub(super) mod codec;
 mod ecmascript_tier;
 mod edited;
+pub(super) mod jvm;
 pub(super) mod lookups;
 mod occurrences;
 pub(super) mod packages;
@@ -546,7 +547,7 @@ pub(super) fn occurrence_target(index: &Index<'_>, target: Target<'_>) -> Option
         let mut follows = false;
         let binding = index.observe_target(target).and_then(|(reference, state)| {
             let bound = validate(state.clone());
-            follows = bound.is_some() && is_rust_module(target);
+            follows = bound.is_some() && (is_rust_module(target) || jvm::is_jvm(language));
             if !reads.uncached {
                 reads.targets.push((
                     reference.into_owned(),
@@ -564,6 +565,7 @@ pub(super) fn occurrence_target(index: &Index<'_>, target: Target<'_>) -> Option
                 Some(ShippedLanguage::Rust) => reads.declaration(target),
                 Some(ShippedLanguage::Python) => reads.name(path, &target.symbol.qualified_name),
                 Some(language) if language.is_ecmascript() => {}
+                language if jvm::is_jvm(language) => {}
                 // The steps over the other languages read what they name through the whole file.
                 _ => reads.file(path),
             }
@@ -2002,6 +2004,7 @@ pub(super) struct RustCarry {
 /// Results retained from one immutable workspace snapshot.
 #[derive(Debug, Default)]
 pub(crate) struct StaticReplay {
+    pub(in crate::static_resolution) jvm: jvm::Names,
     publication: Option<Weak<PublicationSet>>,
     /// Set when this is the publication of an overlay's tree.
     overlaid: Option<Overlaid>,
@@ -2611,10 +2614,15 @@ impl<'index, 'source> Replay<'index, 'source> {
         let shifted_python = shifted.values().filter(|file| file.is_python).count();
         let checks = GraphChecks::new(
             index,
-            previous.filter(|_| javascript_replays || rust_replays || python_matches),
+            previous.filter(|_| {
+                javascript_replays || rust_replays || python_matches || !index.jvm.is_empty()
+            }),
             (&changed, &read_alike),
             &mut stale,
         );
+        if let Some(previous) = previous {
+            stale.extend(previous.askers.of_rows(&index.jvm.changed, |_, _| None));
+        }
         if let (Some(previous), Some(rows)) = (previous, python_rows) {
             stale.extend(previous.askers.of_rows(rows, |_, _| None));
         }
@@ -2635,6 +2643,7 @@ impl<'index, 'source> Replay<'index, 'source> {
             .saturating_add(manifests.as_ref().map_or(0, HeldManifests::bytes))
             .saturating_add(scope_bytes)
             .saturating_add(table_bytes)
+            .saturating_add(index.jvm.bytes())
             .saturating_add(python.as_ref().map_or(0, |python| python.tables.bytes()))
             .saturating_add(2 * std::mem::size_of::<usize>());
         let interned = Arc::new(Interned::beside(&askers));
@@ -2662,6 +2671,7 @@ impl<'index, 'source> Replay<'index, 'source> {
                 rust,
                 rust_paths,
                 rust_tables,
+                jvm: index.jvm.clone(),
                 rust_namespace_used: index.rust_namespace_used,
                 sources,
                 declarations,
@@ -3093,6 +3103,7 @@ impl<'index, 'source> Replay<'index, 'source> {
             Some(language) if language.is_ecmascript() => Some(self.javascript_replays),
             Some(ShippedLanguage::Rust) if self.current.rust.is_some() => Some(self.rust_replays),
             Some(ShippedLanguage::Python) => Some(self.python_matches),
+            language if jvm::is_jvm(language) => Some(true),
             _ => None,
         };
         let Some(context_matches) =
@@ -5135,6 +5146,9 @@ impl Primary {
                 && match &call.callee {
                     rift_syntax::StaticCallee::Member { receiver, member } => {
                         range(receiver) && range(member)
+                    }
+                    rift_syntax::StaticCallee::JvmObject { owner, member } => {
+                        range(owner) && range(member)
                     }
                     _ => true,
                 }

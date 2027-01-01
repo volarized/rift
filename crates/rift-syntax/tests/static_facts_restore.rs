@@ -103,6 +103,35 @@ fn restores_with_export(text: &str, export: Option<StaticCommonJsExport>) -> boo
 /// A closed export of an object literal restores without a default binding, with comments
 /// on either side of its `=`.
 #[test]
+fn jvm_chained_calls_restore_both_argument_lists_without_parsing() {
+    for (language, source) in [
+        (
+            ShippedLanguage::Java,
+            "class Use { void run() { a.b().c(1); } }",
+        ),
+        (
+            ShippedLanguage::Kotlin,
+            "class Use { fun run() { a.b().c(1) } }",
+        ),
+    ] {
+        let document = restored(language, source);
+        let facts = statics(&document);
+        let inner = facts
+            .calls()
+            .iter()
+            .find(|call| spelled(source, call.range) == "a.b()")
+            .expect("inner call");
+        let outer = facts
+            .calls()
+            .iter()
+            .find(|call| spelled(source, call.range) == "a.b().c(1)")
+            .expect("outer call");
+        assert_eq!(facts.jvm_argument_count(inner.range), Some(0));
+        assert_eq!(facts.jvm_argument_count(outer.range), Some(1));
+    }
+}
+
+#[test]
 fn exported_object_literals_restore_with_their_literal() {
     for (text, written) in [
         (
@@ -1173,4 +1202,49 @@ fn javascript_jsdoc_function_methods_keep_type_references() {
             .collect::<Vec<_>>();
         assert_eq!(references, expected, "{written}");
     }
+}
+
+#[test]
+fn jvm_static_calls_imports_and_heritage_restore_with_the_original_source() {
+    for (language, source) in [
+        (
+            ShippedLanguage::Java,
+            "package sample; import other.Base; class Client extends Base { void run(Client client) { client.stop(); } void stop() {} }",
+        ),
+        (
+            ShippedLanguage::Kotlin,
+            "package sample\nimport other.Base\nclass Client : Base() { fun run(client: Client) { client.stop() }\nfun stop() {} }\n",
+        ),
+    ] {
+        let document = restored(language, source);
+        assert_eq!(statics(&document).heritage_edges().len(), 1);
+        assert!(
+            statics(&document)
+                .bindings()
+                .iter()
+                .any(|binding| matches!(binding.kind, StaticBindingKind::JvmImport { .. }))
+        );
+        assert!(
+            statics(&document)
+                .bindings()
+                .iter()
+                .any(|binding| matches!(binding.kind, StaticBindingKind::JvmReceiver { .. }))
+        );
+    }
+}
+
+#[test]
+fn java_resource_catches_restore_inside_their_own_scope() {
+    let source = "class Use { void f() { try (var input = open()) {} catch (IOException e) { e.close(); } } }";
+    let document = restored(ShippedLanguage::Java, source);
+    let binding = statics(&document)
+        .bindings()
+        .iter()
+        .find(|binding| spelled(source, binding.name) == "e")
+        .expect("catch binding");
+    assert!(binding.scope.encloses(binding.name));
+    assert!(matches!(
+        binding.kind,
+        StaticBindingKind::JvmReceiver { .. }
+    ));
 }

@@ -5,6 +5,7 @@
 mod extensions;
 mod framework_reuse;
 mod frameworks;
+mod jvm;
 mod package_syntax;
 mod python_stack;
 mod rust_configuration;

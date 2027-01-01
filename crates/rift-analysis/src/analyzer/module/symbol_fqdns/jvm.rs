@@ -265,6 +265,41 @@ fn java_malformed_overload_has_no_identity_of_another_declaration() {
 }
 
 #[test]
+fn jvm_source_roots_keep_logical_names_as_python_import_roots_do() {
+    for (paths, source, name) in [
+        (
+            [
+                "src/main/java/sample/Client.java",
+                "src/test/java/sample/Client.java",
+                "module/src/main/java/sample/Client.java",
+            ],
+            "package sample; class Client {}",
+            "sample.Client",
+        ),
+        (
+            [
+                "src/main/kotlin/sample/Client.kt",
+                "src/test/kotlin/sample/Client.kt",
+                "module/src/main/kotlin/sample/Client.kt",
+            ],
+            "package sample\nclass Client\n",
+            "sample.Client",
+        ),
+    ] {
+        let files = paths.map(|path| (path, source));
+        let found = prepared(&files, &[]);
+        assert_eq!(
+            identity(&found, paths[0], name),
+            identity(&found, paths[1], name)
+        );
+        assert_eq!(
+            identity(&found, paths[0], name),
+            identity(&found, paths[2], name)
+        );
+    }
+}
+
+#[test]
 fn kotlin_classes_keep_their_address_beside_a_same_named_facade_function() {
     let found = prepared(&[("Use.kt", "class Foo\nfun Foo() {}")], &[]);
     assert_eq!(

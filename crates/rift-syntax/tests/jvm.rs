@@ -35,6 +35,61 @@ fn analyze(filename: &str, text: &str) -> SyntaxDocument {
 }
 
 #[test]
+fn jvm_statement_scopes_and_setter_parameters_retain_their_bindings() {
+    for (path, source, name) in [
+        (
+            "Use.java",
+            "class Use { void f() { for (Other c = null; ready(); step()) { c.run(); } } }",
+            "c",
+        ),
+        (
+            "Use.java",
+            "class Use { void f() { try {} catch (Other c) { c.run(); } } }",
+            "c",
+        ),
+        (
+            "Use.java",
+            "class Use { void f(int n) { switch (n) { case 1: Other c = null; c.run(); } } }",
+            "c",
+        ),
+        (
+            "Use.kt",
+            "fun start() { when (val c = make()) { else -> c.run() } }",
+            "c",
+        ),
+        (
+            "Use.kt",
+            "class Use { var current: Client = Client()\nset(value) { value.save() } }",
+            "value",
+        ),
+    ] {
+        let document = analyze(path, source);
+        let facts = document.facts().static_facts().expect("facts");
+        let binding = facts
+            .bindings()
+            .iter()
+            .find(|binding| {
+                &source[usize::try_from(binding.name.start).expect("source position")
+                    ..usize::try_from(binding.name.end).expect("source position")]
+                    == name
+            })
+            .expect("binding");
+        assert!(binding.scope.encloses(binding.name));
+        assert!(binding.scope.end < source.len() as u64);
+        if name == "value" {
+            let rift_syntax::StaticBindingKind::JvmReceiver { target } = binding.kind else {
+                panic!("setter type");
+            };
+            assert_eq!(
+                &source[usize::try_from(target.start).expect("source position")
+                    ..usize::try_from(target.end).expect("source position")],
+                "Client"
+            );
+        }
+    }
+}
+
+#[test]
 fn java_declares_nested_types_members_and_record_components() {
     let text = r"
 package example /* scope */ . api;
@@ -487,4 +542,226 @@ fn jvm_collection_retains_every_authored_call() {
     assert!(complete);
     assert_eq!(sites.len(), 20_000);
     assert!(sites.iter().all(|site| *site == "f"));
+}
+
+#[test]
+fn jvm_static_facts_retain_calls_imports_and_inheritance() {
+    for (path, source) in [
+        (
+            "Client.java",
+            "package sample; import other.Base; import static other.Tools.run; class Client extends Base implements Runnable { void start() { run(); this.stop(); } void stop() {} }",
+        ),
+        (
+            "Client.kt",
+            "package sample\nimport other.Base\nimport other.run\nclass Client : Base(), Runnable { fun start() { run(); this.stop() }\nfun stop() {} }\n",
+        ),
+    ] {
+        let document = analyze(path, source);
+        let facts = document
+            .facts()
+            .static_facts()
+            .expect("captured static facts");
+        assert_eq!(facts.heritage_edges().len(), 2);
+        assert_eq!(
+            facts
+                .bindings()
+                .iter()
+                .filter(|binding| matches!(
+                    binding.kind,
+                    rift_syntax::StaticBindingKind::JvmImport { .. }
+                ))
+                .count(),
+            2
+        );
+        let names = facts
+            .calls()
+            .iter()
+            .map(|call| {
+                &source[usize::try_from(call.callee_range.start).expect("start")
+                    ..usize::try_from(call.callee_range.end).expect("end")]
+            })
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"run"));
+        assert!(names.contains(&"this.stop"));
+    }
+}
+
+#[test]
+fn jvm_held_extraction_keeps_the_same_static_facts_as_a_cold_parse() {
+    for (path, before, after) in [
+        (
+            "Client.java",
+            "class Client { void run() { stop(); } void stop() {} }",
+            "class Client { void run() { stop(); stop(); } void stop() {} }",
+        ),
+        (
+            "Client.kt",
+            "class Client { fun run() { stop() }\nfun stop() {} }",
+            "class Client { fun run() { stop(); stop() }\nfun stop() {} }",
+        ),
+    ] {
+        let path = ProjectPath::new(path).expect("path");
+        let extension = path.as_str().rsplit_once('.').expect("extension").1;
+        let provider = registry::provider_for_extension(extension).expect("provider");
+        let mut held = rift_syntax::HeldTree::default();
+        for (revision, source) in [before, after].into_iter().enumerate() {
+            let key = rift_core::FileKey::released(
+                "jvm-fixture".into(),
+                revision.to_string(),
+                "source".into(),
+            );
+            let source = SyntaxSource {
+                path: &path,
+                text: source,
+                identity: Some(&key),
+            };
+            let incremental = provider
+                .analyze_held(source, SyntaxLimits::default(), &mut held)
+                .expect("incremental parse");
+            let cold = provider
+                .analyze(source, SyntaxLimits::default())
+                .expect("cold parse");
+            assert_eq!(incremental.symbols(), cold.symbols());
+            assert_eq!(
+                incremental.facts().static_facts(),
+                cold.facts().static_facts()
+            );
+        }
+    }
+}
+
+#[test]
+fn kotlin_annotation_arguments_belong_to_the_annotation() {
+    let source = "@Retry(3) fun save() { helper() }\nfun helper() {}";
+    let document = analyze("Use.kt", source);
+    let calls = document.facts().static_facts().expect("facts").calls();
+    assert_eq!(calls.len(), 1);
+    let range = calls[0].callee_range;
+    assert_eq!(
+        &source[usize::try_from(range.start).expect("source position")
+            ..usize::try_from(range.end).expect("source position")],
+        "helper"
+    );
+}
+
+#[test]
+fn kotlin_anonymous_and_companion_bases_never_belong_to_the_outer_class() {
+    let source =
+        "class Client { val listener = object : Listener {}\ncompanion object : Factory() {} }";
+    let document = analyze("Client.kt", source);
+    let facts = document.facts().static_facts().expect("static facts");
+    assert_eq!(facts.heritage_edges().len(), 2);
+    let edge = &facts.heritage_edges()[1];
+    assert_eq!(
+        &source[usize::try_from(edge.from.start).expect("source position")
+            ..usize::try_from(edge.from.end).expect("source position")],
+        "companion"
+    );
+    assert_eq!(
+        &source[usize::try_from(edge.target.start).expect("source position")
+            ..usize::try_from(edge.target.end).expect("source position")],
+        "Factory"
+    );
+}
+
+#[test]
+fn jvm_bindings_keep_their_declaration_position_and_lexical_scope() {
+    use rift_syntax::StaticBindingKind;
+    for (path, source, name, typed) in [
+        (
+            "Use.java",
+            "class Use { Client c; void start() { c.run(); Other c = null; c.run(); } }",
+            "c",
+            true,
+        ),
+        (
+            "Use.java",
+            "class Use { void start() { for (Other c : values) c.run(); } }",
+            "c",
+            true,
+        ),
+        (
+            "Use.java",
+            "class Use { void start() { values.each(c -> c.run()); } }",
+            "c",
+            false,
+        ),
+        (
+            "Use.java",
+            "class Use { void start() { if (x instanceof Other c) c.run(); } }",
+            "c",
+            false,
+        ),
+        (
+            "Use.java",
+            "class Use { void start() { try (Other c = open()) { c.run(); } } }",
+            "c",
+            true,
+        ),
+        (
+            "Use.kt",
+            "class Use { fun start() { try {} catch (c: Other) { c.run() } } }",
+            "c",
+            true,
+        ),
+        (
+            "Use.kt",
+            "fun start() { for (c in Peers()) c.run() }",
+            "c",
+            false,
+        ),
+    ] {
+        let document = analyze(path, source);
+        let facts = document.facts().static_facts().expect("static facts");
+        let bindings = facts
+            .bindings()
+            .iter()
+            .filter(|binding| {
+                &source[usize::try_from(binding.name.start).expect("source position")
+                    ..usize::try_from(binding.name.end).expect("source position")]
+                    == name
+            })
+            .collect::<Vec<_>>();
+        let binding = bindings.last().expect("local binding");
+        assert_eq!(
+            matches!(binding.kind, StaticBindingKind::JvmReceiver { .. }),
+            typed,
+            "{source}"
+        );
+        assert!(binding.available_from >= binding.name.end, "{source}");
+        assert!(binding.scope.encloses(binding.name));
+    }
+}
+
+#[test]
+fn jvm_fields_stay_inside_all_class_and_object_scopes() {
+    for (path, source) in [
+        ("Use.java", "enum Use { VALUE; Client c; } class Other {}"),
+        (
+            "Use.java",
+            "record Use(int n) { static Client c; } class Other {}",
+        ),
+        (
+            "Use.java",
+            "interface Use { Client c = null; } class Other {}",
+        ),
+        (
+            "Use.kt",
+            "object Use { val c: Client = Client() }\nclass Other",
+        ),
+    ] {
+        let document = analyze(path, source);
+        let facts = document.facts().static_facts().expect("static facts");
+        let binding = facts
+            .bindings()
+            .iter()
+            .find(|binding| {
+                &source[usize::try_from(binding.name.start).expect("source position")
+                    ..usize::try_from(binding.name.end).expect("source position")]
+                    == "c"
+            })
+            .expect("field binding");
+        assert!(binding.scope.end < source.len() as u64, "{source}");
+        assert_eq!(binding.available_from, binding.scope.start);
+    }
 }

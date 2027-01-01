@@ -91,12 +91,13 @@ impl DeclarationKind {
 enum Name<'tree> {
     Authored(Node<'tree>),
     Companion(Node<'tree>),
+    Anonymous(Node<'tree>),
 }
 
 impl<'tree> Name<'tree> {
     fn node(self) -> Node<'tree> {
         match self {
-            Self::Authored(node) | Self::Companion(node) => node,
+            Self::Authored(node) | Self::Companion(node) | Self::Anonymous(node) => node,
         }
     }
 
@@ -111,6 +112,7 @@ impl<'tree> Name<'tree> {
                 )
             }
             Self::Companion(_) => Some("Companion"),
+            Self::Anonymous(_) => Some("anonymous"),
         }
     }
 }
@@ -144,7 +146,12 @@ impl Rules {
             | Kind::Function
             | Kind::Object
             | Kind::InstanceOf
-            | Kind::LocalBinding => named(Field::Name),
+            | Kind::LocalBinding
+            | Kind::Loop => named(Field::Name),
+            Kind::AnonymousClass => self.kinds.token(node, Keyword::Object).map(Name::Anonymous),
+            Kind::ConstructorCall if self.kinds.child(node, Kind::ClassBody).is_some() => {
+                self.kinds.token(node, Keyword::New).map(Name::Anonymous)
+            }
             Kind::Identifier => Some(Name::Authored(node)),
             Kind::PatternVariable | Kind::Catch => identifier(Kind::Identifier),
             Kind::EnumConstant | Kind::Variable | Kind::Parameter | Kind::ClassParameter => {
@@ -191,6 +198,10 @@ impl Rules {
         let kind = match self.kinds.kind(node)? {
             Kind::AnnotationType => Declaration::Annotation,
             Kind::Class => self.class_kind(node),
+            Kind::AnonymousClass => Declaration::Class,
+            Kind::ConstructorCall if self.kinds.child(node, Kind::ClassBody).is_some() => {
+                Declaration::Class
+            }
             Kind::Record => Declaration::Record,
             Kind::Interface => Declaration::Interface,
             Kind::Enum => Declaration::Enum,
@@ -210,9 +221,11 @@ impl Rules {
             {
                 Declaration::Property
             }
-            Kind::Variable | Kind::InstanceOf | Kind::PatternVariable | Kind::LocalBinding => {
-                Declaration::Variable
-            }
+            Kind::Variable
+            | Kind::InstanceOf
+            | Kind::PatternVariable
+            | Kind::LocalBinding
+            | Kind::Loop => Declaration::Variable,
             Kind::Identifier
                 if matches!(parent_kind, Some(Kind::Accessor | Kind::LambdaParameters))
                     || (parent_kind == Some(Kind::Lambda)
@@ -306,7 +319,7 @@ impl Rules {
     fn body<'tree>(&self, node: Node<'tree>) -> Option<Node<'tree>> {
         if matches!(
             self.kinds.kind(node),
-            Some(NodeKind::Catch | NodeKind::LocalBinding)
+            Some(NodeKind::Catch | NodeKind::LocalBinding | NodeKind::Loop)
         ) {
             return None;
         }
@@ -404,6 +417,36 @@ impl Rules {
             }
         }
     }
+
+    /// Adds the kinds that the modifiers of a declaration state, and answers the visibility they
+    /// state.
+    fn stated_visibility(
+        &self,
+        carrier: Visited<'_, '_>,
+        kinds: &mut Vec<SymbolKind>,
+    ) -> Option<Keyword> {
+        let mut visibility = None;
+        if let Some(modifiers) = self
+            .kinds
+            .child(carrier.syntax_element(), NodeKind::Modifiers)
+        {
+            for modifier in modifiers
+                .children(&mut modifiers.walk())
+                .filter_map(|child| self.modifier(child))
+            {
+                match modifier {
+                    Keyword::Public | Keyword::Protected | Keyword::Private | Keyword::Internal => {
+                        visibility = Some(modifier);
+                    }
+                    Keyword::Abstract => kinds.push(SymbolKind::Abstract),
+                    Keyword::Static => kinds.push(SymbolKind::Static),
+                    Keyword::Open => kinds.push(SymbolKind::Extensible),
+                    _ => {}
+                }
+            }
+        }
+        visibility
+    }
 }
 
 impl GrammarRules for Rules {
@@ -438,26 +481,7 @@ impl GrammarRules for Rules {
             .and_then(Visited::parent)
             .and_then(|scope| self.kinds.kind(scope.syntax_element()));
         let mut kinds = kind.kinds();
-        let mut visibility = None;
-        if let Some(modifiers) = self
-            .kinds
-            .child(carrier.syntax_element(), NodeKind::Modifiers)
-        {
-            for modifier in modifiers
-                .children(&mut modifiers.walk())
-                .filter_map(|child| self.modifier(child))
-            {
-                match modifier {
-                    Keyword::Public | Keyword::Protected | Keyword::Private | Keyword::Internal => {
-                        visibility = Some(modifier);
-                    }
-                    Keyword::Abstract => kinds.push(SymbolKind::Abstract),
-                    Keyword::Static => kinds.push(SymbolKind::Static),
-                    Keyword::Open => kinds.push(SymbolKind::Extensible),
-                    _ => {}
-                }
-            }
-        }
+        let visibility = self.stated_visibility(carrier, &mut kinds);
         if parent_kind.is_some_and(Self::is_class_body)
             || matches!(
                 kind,
@@ -469,6 +493,24 @@ impl GrammarRules for Rules {
             || (kind == DeclarationKind::Property && parent_kind != Some(NodeKind::Root))
         {
             kinds.push(SymbolKind::Member);
+        }
+        if self.language == JvmLanguage::Kotlin {
+            if matches!(
+                self.kinds.kind(node),
+                Some(NodeKind::Function | NodeKind::Property)
+            ) && self.kinds.token(node, Keyword::Dot).is_some()
+            {
+                kinds.push(SymbolKind::Extension);
+            }
+            if (matches!(
+                kind,
+                DeclarationKind::Class | DeclarationKind::Interface | DeclarationKind::Enum
+            ) && parent_kind.is_some_and(Self::is_class_body)
+                && !self.has_modifier(node, Keyword::Inner))
+                || kind == DeclarationKind::Object
+            {
+                kinds.push(SymbolKind::Static);
+            }
         }
         let property_visible = property.is_none_or(|property| {
             let node = property.syntax_element();
