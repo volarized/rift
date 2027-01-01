@@ -968,6 +968,7 @@ class LogStore:
         self.received = 0
         self.lock = threading.Lock()
         self.tests = tests
+        self.observe: Callable[[LogEntry], None] | None = None
 
     def record(self, body: bytes) -> StoreReceipt:
         """Decodes one export request, keeps its logs, and reports its resources."""
@@ -992,6 +993,8 @@ class LogStore:
         self.received += 1
         if self.tests is not None:
             self.tests.keep(entry.resource, entry)
+        if self.observe is not None:
+            self.observe(entry)
         if len(self.logs) == self.logs.maxlen:
             self.dropped.logs += 1
         self.logs.append(entry)

@@ -117,20 +117,18 @@ class CorpusPublicationTests(unittest.IsolatedAsyncioTestCase):
                 await await_startup_publication(server)
                 await await_lexical_settled(server)
 
-    async def test_collected_context_counts_only_this_servers_manifests(self) -> None:
-        from types import SimpleNamespace
+    async def test_map_logs_cannot_evict_this_servers_dependency_context(self) -> None:
         from unittest.mock import Mock
 
         from rift_dev.check_corpus import Corpus
-        from rift_dev.trace import PID_KEY, Collector, LogEntry
+        from rift_dev.corpus_cache import pins
+        from rift_dev.trace import PID_KEY, Collector, LogEntry, LogStore
 
-        collector = Collector()
-        corpus = Corpus.__new__(Corpus)
+        collector = Collector(logs=LogStore(logs_max=1))
+        corpus = Corpus(pins()["fastapi"], Path("rift"), Path("report.json"))
         corpus.telemetry = collector
-        corpus.pin = SimpleNamespace(
-            name="project", measurement=SimpleNamespace(package_json=310)
-        )
-        server = SimpleNamespace(process=SimpleNamespace(pid=2))
+        server = corpus.server(Path("workspace"))
+        server.process = Mock(pid=2)
 
         def close(pid: int, count: int) -> None:
             collector.logs.keep(
@@ -150,9 +148,17 @@ class CorpusPublicationTests(unittest.IsolatedAsyncioTestCase):
                 )
             )
 
-        close(1, 5)
-        close(2, 300)
+        page = LogEntry(2, "INFO", "mcp.request", (), ((PID_KEY, "2"),))
+        with collector.logs.lock:
+            close(1, 5)
+            close(2, 300)
+            collector.logs.keep(page)
+        self.assertEqual(collector.logs.dropped.logs, 2)
         with (
+            patch(
+                "rift_dev.check_corpus.asyncio.sleep",
+                side_effect=AssertionError("dependency context already closed"),
+            ),
             patch.object(corpus, "visible_manifests", return_value=300) as visible,
             patch.object(corpus, "record", Mock()) as record,
         ):
@@ -160,6 +166,24 @@ class CorpusPublicationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(record.call_args.kwargs["read"], 300)
             visible.return_value = 301
             with self.assertRaisesRegex(AssertionError, "300 of 301"):
+                await corpus.dependencies(server)
+            visible.return_value = 300
+            with collector.logs.lock:
+                collector.logs.keep(
+                    LogEntry(
+                        3,
+                        "WARN",
+                        "dependency context degraded",
+                        (("component", "dependency"),),
+                        ((PID_KEY, "2"),),
+                    )
+                )
+                collector.logs.keep(page)
+            with self.assertRaisesRegex(AssertionError, "dependency resolver"):
+                await corpus.dependencies(server)
+            with collector.logs.lock:
+                close(2, 300)
+            with self.assertRaisesRegex(AssertionError, "context 2 times"):
                 await corpus.dependencies(server)
 
 
