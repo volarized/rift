@@ -79,7 +79,7 @@ fn computed_writes_do_not_walk_nested_subscripts() {
     for at in 0..256 {
         let start = at * "o.p.q[".len();
         let end = source.len() - at * "]=0".len() - 2;
-        targets.add(&source[start..end], 0, at);
+        targets.add(&source[start..end], 0, at, |_| None);
     }
     assert!(targets.member_writes.is_empty());
     let steps = SUBSCRIPT_STEPS.get();
@@ -88,9 +88,9 @@ fn computed_writes_do_not_walk_nested_subscripts() {
         .iter()
         .enumerate()
     {
-        targets.add(literal, 0, at);
+        targets.add(literal, 0, at, |_| None);
     }
-    assert_eq!(targets.writes_to("run").collect::<Vec<_>>(), [0, 1, 2]);
+    assert_eq!(targets.writes_to("run", 0).collect::<Vec<_>>(), [0, 1, 2]);
 }
 
 #[test]
@@ -110,7 +110,7 @@ fn member_calls_visit_only_writes_that_can_replace_the_member() {
         ("javascript", "src/index.js", &large),
         PACKAGE,
         &|index, file, call, work| {
-            let writes = file.assignments.writes_to("run").collect::<Vec<_>>();
+            let writes = file.assignments.writes_to("run", 0).collect::<Vec<_>>();
             assert_eq!(writes, [12_000, 12_001, 12_002]);
             index.javascript_call(file, call, work);
             work.used
@@ -119,6 +119,66 @@ fn member_calls_visit_only_writes_that_can_replace_the_member() {
     assert!(work <= small + 10, "{small} steps grew to {work}");
     let result = resolution("javascript", &[("src/index.js", &large)], &[PACKAGE]);
     assert!(calls(&result, "#Task/run"));
+
+    // Writes to this owner and writes that can concern any owner interleave.
+    let mut targets = crate::static_resolution::AssignmentTargets::default();
+    for (at, target) in [
+        "Task.run",
+        "this.prototype",
+        "other.run",
+        "Task.constructor",
+        "this.run",
+        "other.prototype",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        targets.add(target, 0, at, |name| match name {
+            "Task" => Some(1),
+            "other" => Some(2),
+            _ => None,
+        });
+    }
+    targets.member_writes.sort_unstable();
+    assert_eq!(
+        targets.writes_to("run", 1).collect::<Vec<_>>(),
+        [0, 1, 3, 4]
+    );
+    assert_eq!(
+        targets.writes_to("run", 2).collect::<Vec<_>>(),
+        [1, 2, 4, 5]
+    );
+}
+
+#[test]
+fn member_calls_visit_only_writes_to_possible_receivers() {
+    use crate::static_resolution::javascript_members::WRITE_VISITS;
+
+    let visits = |count: usize| {
+        let mut source = String::from("class Task { run() {} }\nconst other = {};\n");
+        source.push_str(&"other.run = 0;\n".repeat(count));
+        // This receiver needs a class lookup. It must still be checked for each call.
+        source.push_str("class Peer { clear() { this.run = 0; } }\nfunction go() {\n");
+        source.push_str(&"new Task().run();\n".repeat(count));
+        source.push_str("}\n");
+        let read = Cell::new(0);
+        most_work(
+            ("javascript", "src/index.js", &source),
+            PACKAGE,
+            &|index, file, call, work| {
+                WRITE_VISITS.set(0);
+                index.javascript_call(file, call, work);
+                read.set(read.get() + WRITE_VISITS.get());
+                work.used
+            },
+        );
+        let result = resolution("javascript", &[("src/index.js", &source)], &[PACKAGE]);
+        assert_eq!(call_count(&result, "#Task/run"), count);
+        read.get()
+    };
+    let small = visits(64);
+    let large = visits(128);
+    assert_eq!((small, large), (64, 128));
 }
 
 #[test]

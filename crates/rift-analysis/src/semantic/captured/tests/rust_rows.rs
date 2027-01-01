@@ -649,7 +649,8 @@ fn shared_calls_reread_only_the_features_of_the_compiling_crate() {
         (
             "left/right/src/shared.rs",
             r#"pub fn wide(){} pub fn narrow(){}
-          #[cfg(feature="wide")] pub fn enabled(){wide();}
+          #[cfg(feature="wide")] pub fn helper(){}
+          #[cfg(feature="wide")] pub fn enabled(){wide(); self::helper();}
           #[cfg(not(feature="wide"))] pub fn disabled(){narrow();}
             pub fn probe(){enabled(); disabled();}"#,
         ),
@@ -659,9 +660,11 @@ fn shared_calls_reread_only_the_features_of_the_compiling_crate() {
             configured_calls(view),
             [
                 "rift://symbol/rust/left/shared#enabled",
+                "rift://symbol/rust/left/shared#helper",
                 "rift://symbol/rust/left/shared#narrow",
                 "rift://symbol/rust/left/shared#wide",
                 right,
+                "rift://symbol/rust/right/shared#helper",
                 "rift://symbol/rust/right/shared#narrow",
                 "rift://symbol/rust/right/shared#wide",
             ]
@@ -673,6 +676,13 @@ fn shared_calls_reread_only_the_features_of_the_compiling_crate() {
     let cold = build(&files, &[ROOT, LEFT, WIDE], 2, None);
     assert_equals_cold(&warm, &cold, "projected package features changed");
     check(&warm, "rift://symbol/rust/right/shared#enabled");
+
+    // Even when the right crate no longer enables the feature, the call
+    // inside its conditional body still names the helper under the same guard.
+    let restored = build(&files, &[ROOT, LEFT, RIGHT], 3, Some(&warm));
+    let cold = build(&files, &[ROOT, LEFT, RIGHT], 3, None);
+    assert_equals_cold(&restored, &cold, "only the right crate turns wide off");
+    check(&restored, "rift://symbol/rust/right/shared#disabled");
 }
 
 #[test]

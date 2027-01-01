@@ -1194,6 +1194,9 @@ struct File<'source> {
     /// The shipped language of `document`, read once for every lookup in the file.
     language: Option<ShippedLanguage>,
     facts: &'source StaticFacts,
+    /// The nearest package directory, borrowed from the importing path. A fresh
+    /// selection starts empty even when it carries the previous file's facts.
+    javascript_package: OnceLock<Option<&'source str>>,
     /// The other crate, by its position among the file's crate keys after the first, whose
     /// module tree this reading of a Rust file follows; `None` reads it in its own crate.
     rust_crate_context: Option<usize>,
@@ -1402,29 +1405,45 @@ struct FileTables<'source> {
 type MemberWrites<'source> =
     BTreeMap<(ByteRange, Option<std::borrow::Cow<'source, str>>), Option<u64>>;
 
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct WriteTarget<'source> {
+    /// A constructor or prototype write can replace any property.
+    property: Option<&'source str>,
+    /// Start of the only possible declaration, or a receiver that needs resolution.
+    owner: Option<u64>,
+}
+
 #[derive(Default)]
 struct AssignmentTargets<'source> {
     names: BTreeSet<&'source str>,
     /// Start offsets of the writes to each plain name.
     name_writes: BTreeMap<&'source str, Vec<u64>>,
     members: BTreeSet<(&'source str, std::borrow::Cow<'source, str>)>,
-    /// Named writes by property and then assignment ordinal. A write to
-    /// the constructor or prototype matters to every property and sorts first.
-    member_writes: Vec<(Option<&'source str>, usize)>,
+    /// Assignment ordinals in source order within each target.
+    member_writes: Vec<(WriteTarget<'source>, usize)>,
     unknown: bool,
 }
 
 impl<'source> AssignmentTargets<'source> {
-    fn add(&mut self, target: &'source str, start: u64, ordinal: usize) {
+    fn add(
+        &mut self,
+        target: &'source str,
+        start: u64,
+        ordinal: usize,
+        owner: impl FnOnce(&str) -> Option<u64>,
+    ) {
         let target = target.trim();
         if target.starts_with('(') || target.contains(['[', ']', '\\', '/']) {
             self.unknown = true;
         }
-        if let Some((_, Some(property))) = written_member(target) {
+        if let Some((receiver, Some(property))) = written_member(target) {
             use rift_syntax::EcmaScriptWellKnownName::{Constructor, Prototype};
             let specific = property != Constructor.as_str() && property != Prototype.as_str();
-            self.member_writes
-                .push((specific.then_some(property), ordinal));
+            let key = WriteTarget {
+                property: specific.then_some(property),
+                owner: owner(receiver),
+            };
+            self.member_writes.push((key, ordinal));
         }
         let Some((receiver, path)) = target.split_once('.') else {
             self.names.insert(target);
@@ -1437,23 +1456,32 @@ impl<'source> AssignmentTargets<'source> {
         }
     }
 
-    /// Merge the writes specific to this member with the ones that can
-    /// replace any member. Preserve the order of the original lookups.
-    fn writes_to(&self, member: &str) -> impl Iterator<Item = usize> + '_ {
+    /// A write can apply to one property or all of them, and to one receiver
+    /// or several. Merge the four runs by ordinal so resolution asks the same
+    /// questions in the same order up to the first replacement.
+    fn writes_to(&self, member: &str, owner: u64) -> impl Iterator<Item = usize> + '_ {
         let rows = &self.member_writes;
-        let (shared, named) = rows.split_at(rows.partition_point(|(key, _)| key.is_none()));
-        let start = named.partition_point(|(key, _)| *key < Some(member));
-        let rest = &named[start..];
-        let count = rest.partition_point(|(key, _)| *key == Some(member));
-        let mut specific = rest[..count].iter().peekable();
-        let mut common = shared.iter().peekable();
+        let mut runs = [
+            (None, None),
+            (None, Some(owner)),
+            (Some(member), None),
+            (Some(member), Some(owner)),
+        ]
+        .map(|(property, owner)| {
+            let target = WriteTarget { property, owner };
+            let start = rows.partition_point(|(key, _)| *key < target);
+            let rest = &rows[start..];
+            let count = rest.partition_point(|(key, _)| *key == target);
+            &rest[..count]
+        });
         std::iter::from_fn(move || {
-            match (specific.peek(), common.peek()) {
-                (Some(a), Some(b)) if a.1 < b.1 => specific.next(),
-                (_, Some(_)) => common.next(),
-                _ => specific.next(),
-            }
-            .map(|&(_, ordinal)| ordinal)
+            let run = runs
+                .iter_mut()
+                .filter(|run| !run.is_empty())
+                .min_by_key(|run| run[0].1)?;
+            let (&(_, ordinal), rest) = run.split_first()?;
+            *run = rest;
+            Some(ordinal)
         })
     }
 }
@@ -1698,6 +1726,7 @@ impl<'source> File<'source> {
             document,
             language: document.language(),
             facts,
+            javascript_package: OnceLock::new(),
             rust_crate_context: None,
             rust_placement: OnceLock::new(),
             rust_admissions: OnceLock::new(),
@@ -1728,6 +1757,7 @@ impl<'source> File<'source> {
             document,
             language,
             facts,
+            javascript_package: OnceLock::new(),
             rust_crate_context: None,
             rust_placement: OnceLock::new(),
             rust_admissions: OnceLock::new(),
@@ -1771,6 +1801,7 @@ impl<'source> File<'source> {
         self.index_python_deletions(work)?;
         self.index_bindings(work)?;
         self.index_symbols(admitted_binding, work, previous)?;
+        self.index_written_types(work)?;
         self.index_javascript_members(work)?;
         self.callbacks = javascript_callbacks::Callbacks::index(self.facts, work);
         Some(())
@@ -1950,7 +1981,7 @@ impl<'source> File<'source> {
             }
             self.index_python_operations(work);
         }
-        self.index_written_types(work)
+        Some(())
     }
 
     fn index_python_operations(&mut self, work: &mut Work) {
@@ -2019,12 +2050,16 @@ impl<'source> File<'source> {
             work.charge();
             self.type_signatures.insert(signature);
         }
+        let mut assignments = AssignmentTargets::default();
         for (ordinal, range) in self.facts.assignments().iter().enumerate() {
             work.charge();
             let target = self.text(*range)?;
-            self.assignments.add(target, range.start, ordinal);
+            assignments.add(target, range.start, ordinal, |receiver| {
+                self.javascript_write_owner(receiver)
+            });
         }
-        self.assignments.member_writes.sort_unstable();
+        assignments.member_writes.sort_unstable();
+        self.assignments = assignments;
         Some(())
     }
 

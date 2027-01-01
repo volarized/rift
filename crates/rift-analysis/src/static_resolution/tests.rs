@@ -2469,6 +2469,47 @@ fn javascript_js_modules_follow_the_nearest_explicit_package_mode() {
 }
 
 #[test]
+fn javascript_package_lookups_share_the_importing_files_scope() {
+    use super::javascript::{ImportKind, SCOPE_READS};
+
+    resolution_by(
+        "javascript",
+        &[
+            ("src/lib/main.js", "export function main() {}"),
+            ("run.js", "export function run() {}"),
+        ],
+        &[(
+            "package.json",
+            r#"{"type":"module","name":"tasks","exports":"./run.js"}"#,
+        )],
+        &|graph, documents, namespace| {
+            let mut work = super::Work::new();
+            let index =
+                super::Index::new(graph, (documents, &[]), namespace, &mut work).expect("index");
+            let from = index.files.get("src/lib/main.js").expect("importer");
+            SCOPE_READS.set(0);
+            let lookup = |name| {
+                super::javascript_exports::package_module_file(
+                    &index.files,
+                    &index.javascript,
+                    from,
+                    name,
+                    ImportKind::Static,
+                    &mut super::Work::new(),
+                )
+                .map(|file| file.document.path.as_str())
+            };
+            for _ in 0..32 {
+                assert_eq!(lookup("tasks"), Some("run.js"));
+                assert_eq!(lookup("unrelated"), None);
+            }
+            assert_eq!(SCOPE_READS.get(), 1);
+            resolve_unshared(graph, documents, namespace)
+        },
+    );
+}
+
+#[test]
 fn typescript_1738_json_module_imports_keep_the_written_file() {
     for options in [
         r#"{"moduleResolution":"NodeNext","resolveJsonModule":true}"#,

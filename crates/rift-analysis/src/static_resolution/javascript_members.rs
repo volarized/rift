@@ -17,6 +17,11 @@ use super::javascript::MemberMode;
 use super::replay::{record_result, record_tree};
 use super::{File, Index, Target, Work};
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static WRITE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<'source> Index<'source> {
     pub(super) fn javascript_object_member(
         &self,
@@ -856,7 +861,12 @@ impl<'source> Index<'source> {
         constructed: Option<rift_syntax::ByteRange>,
         work: &mut Work,
     ) -> bool {
-        for ordinal in file.assignments.writes_to(member) {
+        for ordinal in file
+            .assignments
+            .writes_to(member, class.symbol.item_range.start)
+        {
+            #[cfg(test)]
+            WRITE_VISITS.set(WRITE_VISITS.get() + 1);
             work.charge();
             let range = file.facts.assignments()[ordinal];
             let start = range.start;
@@ -1480,6 +1490,41 @@ impl<'source> File<'source> {
             |binding, is_first| named = is_first.then_some(binding),
         );
         self.target_at(named?.name).map(|target| target.symbol)
+    }
+
+    /// A plain name with a single binding can only pass the direct comparison
+    /// in `javascript_receiver_denotes` unless its initializer names a binding,
+    /// its type is written, or it is constructed. Leave those lookups with the
+    /// caller so each reader still records the questions it asks.
+    pub(super) fn javascript_write_owner(&self, receiver: &str) -> Option<u64> {
+        use rift_syntax::StaticBindingKind::{JavaScriptConstInstance, JavaScriptInstance};
+
+        if !self
+            .language
+            .is_some_and(rift_syntax::ShippedLanguage::is_ecmascript)
+            || receiver == EcmaScriptKeyword::This.as_str()
+            || receiver.contains(['(', '.', '!'])
+        {
+            return None;
+        }
+        let [binding] = self.by_name.get(receiver)?.as_slice() else {
+            return None;
+        };
+        if matches!(
+            binding.kind,
+            JavaScriptInstance { .. } | JavaScriptConstInstance { .. }
+        ) || matches!(self.declared_types.get(&binding.name), Some(Some(_)))
+        {
+            return None;
+        }
+        let symbol = self.target_at(binding.name)?.symbol;
+        if symbol.syntax_element_kind == Some(EcmaScriptNodeKind::VariableDeclarator.as_str())
+            && let Some(value) = symbol.body_range.and_then(|range| self.text(range))
+            && self.by_name.contains_key(value)
+        {
+            return None;
+        }
+        Some(symbol.item_range.start)
     }
 
     pub(super) fn index_javascript_object_write(

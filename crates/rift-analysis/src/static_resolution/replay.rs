@@ -104,6 +104,8 @@ struct Reads {
     targets: Vec<(ContributionReference, Observed)>,
     locations: BTreeMap<(usize, usize), Option<TargetBinding>>,
     location_hits: usize,
+    /// The paths selected for this reader's own specifiers, including misses.
+    mapped: BTreeMap<Box<str>, Option<ProjectPath>>,
     /// The last Rust module path checked against this step's tables, and its answer.
     checked_module: Option<(usize, bool)>,
     /// The questions put to the tables, which have their own bound.
@@ -168,6 +170,7 @@ impl Recording {
         // Other pieces start with their own location cache. Only the observations
         // belong to the record, so release the cached bindings before the join.
         reads.locations.clear();
+        reads.mapped.clear();
         (result, reads)
     }
 }
@@ -432,6 +435,31 @@ fn reads(update: impl FnOnce(&mut Reads)) {
 
 pub(super) fn record_file(path: &str) {
     reads(|reads| reads.file(path));
+}
+
+/// The first probe records the configuration and every candidate file. Share its
+/// answer only within that recording, never with another importer or another piece.
+pub(super) fn mapped_file<'index, 'source>(
+    files: &'index dyn super::javascript_exports::ExportFiles<'source>,
+    from: &str,
+    specifier: &str,
+    probe: impl FnOnce() -> Option<&'index File<'source>>,
+) -> Option<&'index File<'source>> {
+    let previous = READS.with_borrow(|slot| {
+        let step = slot.as_ref().filter(|step| step.path == from)?;
+        step.mapped.get(specifier).cloned()
+    });
+    if let Some(selected) = previous {
+        return selected.and_then(|path| files.get(path.as_str()));
+    }
+    let selected = probe();
+    reads(|step| {
+        if step.path == from && step.asking.is_complete() {
+            let path = selected.map(|file| file.document.path.clone());
+            step.mapped.insert(specifier.into(), path);
+        }
+    });
+    selected
 }
 
 /// Consecutive sites in a module ask about the same prefixes. The first lookup records
