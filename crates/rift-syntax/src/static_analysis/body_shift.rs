@@ -459,6 +459,8 @@ impl StaticFacts {
             python_keyword_arguments: _,
             non_none_guards: _,
             class_checks: _,
+            python_returns: _,
+            python_operations: _,
             closure_calls: _,
         } = &self.0;
         let now = &new.0;

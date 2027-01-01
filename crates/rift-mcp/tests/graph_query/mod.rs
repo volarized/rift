@@ -659,12 +659,13 @@ async fn embedded_edge_provider_filters_inferred_python_calls() -> TestResult {
         "the static fixture captures the direct call: {outgoing:?}"
     );
     assert!(
-        !outgoing
+        outgoing
             .iter()
             .any(|edge| edge.kind() == rift_protocol::read::EdgeKind::Calls
                 && edge.to().as_str().ends_with("/perform")),
-        "the method receiver requires subscript inference: {outgoing:?}"
+        "static resolution follows the element type of list[Worker]: {outgoing:?}"
     );
+    assert_edge_provider(&client, "root", "static").await?;
     assert_edge_provider(&client, "root", "engine").await?;
     client.cancel().await?;
     task.await?;

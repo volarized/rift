@@ -272,9 +272,7 @@ impl<'source> Index<'source> {
             start: range.start,
             end: range.start + u64::try_from(receiver.len()).ok()?,
         };
-        let Value::Module(name) =
-            work.python_lookup(|work| self.python_name(file, receiver, work))?
-        else {
+        let Value::Module(name) = self.python_name_value(file, receiver, work)? else {
             return None;
         };
         let module = self.files.names(self.python.module_path(&name)?)?;

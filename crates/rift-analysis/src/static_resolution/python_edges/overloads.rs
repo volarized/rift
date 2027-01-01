@@ -3,6 +3,8 @@
 use rift_syntax::{PythonOverload, StaticBinding, StaticBindingKind};
 
 use super::super::{Binding, File, Index, Work};
+use super::Scope;
+use super::names::{Name, imports};
 use super::star_imports::StarName;
 
 impl<'source> Index<'source> {
@@ -63,6 +65,45 @@ impl<'source> Index<'source> {
         let implementation = implementation?;
         (signatures_end <= file.target_at(implementation.name)?.symbol.item_range.start)
             .then_some(implementation)
+    }
+
+    /// The import that gives a name its value at `position`, or at the end of the module
+    /// without one, where each other binding is an import of the same declaration, or a
+    /// `None` in a branch beside an import. A `None` has no member and cannot be called.
+    pub(super) fn python_agreed_import(
+        &self,
+        file: &File<'source>,
+        bindings: impl Iterator<Item = &'source StaticBinding>,
+        position: Option<u64>,
+        work: &mut Work,
+    ) -> Option<&'source StaticBinding> {
+        let (imported, others): (Vec<&StaticBinding>, Vec<&StaticBinding>) =
+            bindings.partition(|binding| imports(binding));
+        let is_beside = |other: &&StaticBinding| {
+            let StaticBindingKind::PythonNone {
+                branch: Some(branch),
+            } = other.kind
+            else {
+                return false;
+            };
+            imported.iter().any(|import| branch.is_beside(import.name))
+                && position.is_none_or(|position| !branch.clause.contains(position))
+        };
+        let first = *imported.first()?;
+        let name = file.text(first.name)?;
+        if !others.iter().all(is_beside)
+            || (Scope::of(file, first).module
+                && (file.python_globals.contains_key(name)
+                    || !self.python_module_slot_available(file, name, work)))
+        {
+            return None;
+        }
+        let agrees = imported.len() == 1
+            || matches!(
+                self.python_one_declaration(file, &imported, work),
+                Name::Declared(_)
+            );
+        agrees.then_some(first)
     }
 
     fn python_overload_import(

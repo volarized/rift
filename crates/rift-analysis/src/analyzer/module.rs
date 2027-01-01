@@ -617,9 +617,11 @@ fn python_file_module(
         .or_else(|| python_module_with_inventory(path, roots, ordinary_python_paths))
         .or_else(|| selected_python_script(input, source, roots).then(|| vec![format!("./{path}")]))
         .or_else(|| {
+            // No import statement can name a project file whose path is no module path, so it is
+            // addressed by that path. The suffix keeps that address apart from every module.
             local_fallback
-                .then(|| python::local_module(projects, path))
-                .flatten()
+                .then(|| python::local_module(projects, path))?
+                .or_else(|| PythonExtension::split(path).map(|_| vec![format!("./{path}")]))
         })
 }
 

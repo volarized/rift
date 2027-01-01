@@ -13,6 +13,8 @@
 //! - a function or a class whose header differs, and a loop, a comprehension or a lambda that
 //!   came, went or has other ends, every name declared, bound or appended to inside it;
 //! - an `append`, the list; the call that makes a value, the names bound to that value;
+//! - a `with` that became `async` or is no longer, the names its items bind;
+//! - a returned value, the result of its function ([`PythonReturn::result_name`]);
 //! - a deletion, a check, a base and a generated initializer, the name they are about.
 //!
 //! What no single name answers for is not followed: a parse error, a star import that came,
@@ -23,11 +25,11 @@
 use std::collections::BTreeSet;
 
 use super::edit_shift::{DeclarationEdit, EditShift};
-use super::python_edit::{Moves, Names, constructs, runs, text};
+use super::python_edit::{Moves, Names, constructs, entered, runs, text};
 use super::{ByteRange, SyntaxExportBinding, SyntaxFacts, SyntaxSymbol};
 use crate::{
-    PythonKeyword, PythonName, StaticBinding, StaticBindingKind, StaticCall, StaticCallee,
-    StaticFacts,
+    PythonKeyword, PythonName, PythonReturn, StaticBinding, StaticBindingKind, StaticCall,
+    StaticCallee, StaticFacts,
 };
 
 /// The qualified name of the declaration that stands for the module.
@@ -88,6 +90,12 @@ impl<'facts> Side<'facts> {
         })
     }
 
+    fn add_result(&self, returned: &PythonReturn, touched: &mut Names) {
+        if let Some(function) = self.text(returned.function) {
+            touched.0.insert(PythonReturn::result_name(function));
+        }
+    }
+
     /// The list an `append` adds to.
     fn appended(&self, call: &StaticCall) -> Option<ByteRange> {
         let StaticCallee::Member { receiver, member } = call.callee else {
@@ -105,6 +113,8 @@ struct Ranges {
     inside: Vec<ByteRange>,
     /// The calls that came, went or differ.
     calls: Vec<ByteRange>,
+    /// The `with` items that came, went or differ.
+    entered: BTreeSet<ByteRange>,
 }
 
 /// `ranges` in order, those that overlap as one.
@@ -145,12 +155,18 @@ impl Ranges {
         }
         for binding in side.facts.bindings() {
             // `Name = wrap(Name)` keeps the class of that name, so its arguments count.
-            let is_made = matches!(
-                binding.kind,
-                StaticBindingKind::PythonInstance { constructor } if holds(&calls, constructor)
-            );
+            let is_made = match binding.kind {
+                StaticBindingKind::PythonInstance { constructor } => holds(&calls, constructor),
+                StaticBindingKind::PythonAlias { value } => self.entered.contains(&value),
+                _ => false,
+            };
             if is_made || holds(&inside, binding.name) {
                 touched.add(side.text(binding.name));
+            }
+        }
+        for returned in side.facts.python_returns() {
+            if holds(&inside, returned.value) {
+                side.add_result(returned, touched);
             }
         }
         for call in side.facts.calls() {
@@ -281,7 +297,21 @@ impl<'facts> Compared<'facts> {
         }
     }
 
-    /// Deletions, checks and bases, each about the name it stands at.
+    fn entered(&mut self) {
+        let moves = self.moves;
+        let rows = apart(
+            self.sides().map(|side| entered(side.facts)),
+            |item| item.range,
+            |old, new| moves.entered(old, new),
+        );
+        for (ranges, rows) in self.ranges.iter_mut().zip(rows) {
+            ranges
+                .entered
+                .extend(rows.into_iter().map(|item| item.range));
+        }
+    }
+
+    /// Deletions, checks, returned values and bases, each about one name.
     fn names(&mut self) {
         let (moves, sides) = (self.moves, self.sides());
         let deletions = apart(
@@ -302,6 +332,16 @@ impl<'facts> Compared<'facts> {
         for (side, checks) in sides.into_iter().zip(class_checks) {
             for check in checks {
                 self.touched.add(side.text(check.name));
+            }
+        }
+        let returns = apart(
+            sides.map(|side| side.facts.python_returns()),
+            |returned| returned.value,
+            |old, new| moves.returned(old, new),
+        );
+        for (side, returns) in sides.into_iter().zip(returns) {
+            for returned in returns {
+                side.add_result(returned, &mut self.touched);
             }
         }
         let bases = apart(
@@ -381,6 +421,7 @@ impl<'facts> Compared<'facts> {
         self.symbols();
         self.bindings()?;
         self.calls();
+        self.entered();
         self.names();
         self.scopes();
         self.stated_lists()?;
@@ -545,6 +586,12 @@ mod tests {
             "    global LIMIT\n    LIMIT = count\n    total = count\n",
             &["LIMIT"],
             &["Shape", "part", "make", "after"],
+        );
+        assert_reaches(
+            "    return total\n",
+            "    return count\n",
+            &["make()"],
+            &["Shape", "LIMIT", "make", "after"],
         );
         // Whether the list holds the value at a place above depends on the loop.
         assert_reaches(

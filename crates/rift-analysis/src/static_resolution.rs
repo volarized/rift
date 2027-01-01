@@ -49,9 +49,9 @@ use rift_core::{
 use rift_protocol::read::SymbolKind;
 use rift_provider::{NormalizedGraph, NormalizedTarget};
 use rift_syntax::{
-    ByteRange, DocumentPlacement, PythonDeletion, RustSymbolKind, SYNTAX_PROVIDER_ID,
-    ShippedLanguage, StaticBinding, StaticBindingKind, StaticCall, StaticFacts, StaticParameter,
-    SyntaxFacts, SyntaxSymbol,
+    ByteRange, DocumentPlacement, PythonClassCheck, PythonDeletion, PythonOperation,
+    RustSymbolKind, SYNTAX_PROVIDER_ID, ShippedLanguage, StaticBinding, StaticBindingKind,
+    StaticCall, StaticFacts, StaticParameter, SyntaxFacts, SyntaxSymbol,
 };
 
 pub(crate) use captured_rows::{CapturedRows, ProjectSymbolOrdinals};
@@ -862,6 +862,10 @@ struct Work {
     python_appends: BTreeMap<(usize, ByteRange), Option<PythonAppends>>,
     /// Whether the assignments of one Python attribute are being compared.
     python_comparing: bool,
+    /// What the Python method whose values are being read is called on.
+    python_called: Option<python_edges::lookups::Receiver>,
+    /// Whether a function without a return annotation gives no class.
+    python_written: bool,
     python_reads: python_edges::lookups::Reads,
     javascript_depth: u8,
     javascript_reads: javascript_lookups::Reads,
@@ -876,6 +880,8 @@ impl Work {
             python_expressions: Vec::new(),
             python_appends: BTreeMap::new(),
             python_comparing: false,
+            python_called: None,
+            python_written: false,
             python_reads: python_edges::lookups::Reads::default(),
             javascript_depth: 0,
             javascript_reads: javascript_lookups::Reads::default(),
@@ -897,9 +903,13 @@ impl Work {
 
     fn python_lookup<T>(&mut self, lookup: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
         const DEPTH_MAX: u8 = 32;
+        if self.python_reads.waits() {
+            return None;
+        }
         if self.python_depth >= DEPTH_MAX
             || self.python_reads.run >= python_edges::lookups::LOOKUPS_MAX
         {
+            self.python_reads.refusals.cuts += 1;
             return None;
         }
         self.python_reads.run += 1;
@@ -909,7 +919,7 @@ impl Work {
         if self.python_depth == 0 {
             let is_cut = self.python_reads.run >= python_edges::lookups::LOOKUPS_MAX;
             // The next lookup does not depend on this one.
-            self.python_reads = python_edges::lookups::Reads::default();
+            self.python_reads.end();
             // A write of a member that was not read would count as no write of it, so a
             // lookup that used up its bound finds nothing.
             if is_cut {
@@ -929,7 +939,7 @@ impl Work {
     ) -> Option<T> {
         let expression = (file.as_ptr() as usize, range);
         if self.python_expressions.contains(&expression) {
-            self.python_reads.cycles += 1;
+            self.python_reads.refusals.cycles += 1;
             return None;
         }
         self.python_expressions.push(expression);
@@ -948,6 +958,34 @@ impl Work {
         let result = compare(self);
         self.python_comparing = false;
         result
+    }
+
+    /// Reads a value that a Python method states: by written types alone, with the receiver of
+    /// the class that declares the method, or else with what functions return and with the
+    /// receiver `called`. So a class below that replaces a method without a written type
+    /// decides, and what a written type tells stays.
+    fn python_written_first<T>(
+        &mut self,
+        called: Option<python_edges::lookups::Receiver>,
+        lookup: impl Fn(&mut Self) -> Option<T>,
+    ) -> Option<T> {
+        let stated = self.python_written_only(&lookup);
+        if stated.is_some() || self.python_written || self.python_reads.waits() {
+            return stated;
+        }
+        let around = std::mem::replace(&mut self.python_called, called);
+        let found = lookup(self);
+        self.python_called = around;
+        found
+    }
+
+    /// Reads a value by written types alone.
+    fn python_written_only<T>(&mut self, lookup: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        let around = (self.python_called, self.python_written);
+        (self.python_called, self.python_written) = (None, true);
+        let stated = lookup(self);
+        (self.python_called, self.python_written) = around;
+        stated
     }
 
     fn charge(&mut self) {
@@ -1205,6 +1243,10 @@ struct FileTables<'source> {
     python_expressions: EnclosingDefinitions<ByteRange>,
     /// The Python loop statements around a position.
     python_loops: EnclosingDefinitions<ByteRange>,
+    /// The star imports of a Python file, the last one first.
+    python_stars: Vec<&'source StaticBinding>,
+    /// The Python `isinstance` checks that hold around a position.
+    python_class_checks: EnclosingDefinitions<&'source PythonClassCheck>,
     /// The bindings of each Python name in the scopes that declare it `global`.
     python_globals: Named<'source, Vec<&'source StaticBinding>>,
     /// Python annotation ranges by start, which can be evaluated after later statements.
@@ -1215,6 +1257,8 @@ struct FileTables<'source> {
     python_receivers: BTreeMap<ByteRange, Vec<&'source StaticBinding>>,
     /// The calls of a Python file by their first byte, the shortest first.
     python_calls: BTreeMap<u64, Vec<&'source StaticCall>>,
+    /// The operations of a Python file by their first byte, the shortest first.
+    python_operations: BTreeMap<u64, Vec<&'source PythonOperation>>,
     declared_types: BTreeMap<ByteRange, Option<ByteRange>>,
     /// Declaration name to the named element type its written array type states.
     element_types: BTreeMap<ByteRange, Option<ByteRange>>,
@@ -1392,11 +1436,14 @@ impl<'source> FileTables<'source> {
             python_evaluated_outside: BTreeMap::new(),
             python_expressions: EnclosingDefinitions::new([]),
             python_loops: EnclosingDefinitions::new([]),
+            python_stars: Vec::new(),
+            python_class_checks: EnclosingDefinitions::new([]),
             python_globals: Named::new(python),
             python_annotations: BTreeMap::new(),
             python_non_none: Named::new(python),
             python_receivers: BTreeMap::new(),
             python_calls: BTreeMap::new(),
+            python_operations: BTreeMap::new(),
             declared_types: BTreeMap::new(),
             element_types: BTreeMap::new(),
             spread_values: BTreeMap::new(),
@@ -1620,6 +1667,12 @@ impl<'source> File<'source> {
             loops.push((range.start, range.end, range));
         }
         self.python_loops = EnclosingDefinitions::new(loops);
+        let mut checks = Vec::new();
+        for check in self.facts.class_checks() {
+            work.charge();
+            checks.push((check.holds.start, check.holds.end, check));
+        }
+        self.python_class_checks = EnclosingDefinitions::new(checks);
         Some(())
     }
 
@@ -1675,6 +1728,7 @@ impl<'source> File<'source> {
             }
         }
         self.index_rust_runtime_aliases(runtime_aliases);
+        self.index_python_stars();
         if has_python_global {
             self.index_python_globals(work);
         }
@@ -1712,8 +1766,22 @@ impl<'source> File<'source> {
             for calls in self.python_calls.values_mut() {
                 calls.sort_by_key(|call| call.range.end);
             }
+            self.index_python_operations(work);
         }
         self.index_written_types(work)
+    }
+
+    fn index_python_operations(&mut self, work: &mut Work) {
+        for operation in self.facts.python_operations() {
+            work.charge();
+            self.python_operations
+                .entry(operation.range.start)
+                .or_default()
+                .push(operation);
+        }
+        for operations in self.python_operations.values_mut() {
+            operations.sort_by_key(|operation| operation.range.end);
+        }
     }
 
     /// The bindings that a `global` statement gives to the module.
@@ -1730,11 +1798,9 @@ impl<'source> File<'source> {
             }
             for &binding in bindings {
                 work.charge();
-                let bound = !matches!(
-                    binding.kind,
-                    StaticBindingKind::PythonGlobal | StaticBindingKind::PythonGuard { .. }
-                );
-                if bound && global.contains(&binding.scope) {
+                if binding.kind != StaticBindingKind::PythonGlobal
+                    && global.contains(&binding.scope)
+                {
                     let rows = &mut tables.python_globals.rows;
                     rows.entry(name).or_default().push(binding);
                 }

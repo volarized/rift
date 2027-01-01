@@ -384,7 +384,10 @@ pub enum StaticBindingKind {
         value: ByteRange,
     },
     /// A Python name assigned the `None` literal.
-    PythonNone,
+    PythonNone {
+        /// The branch that holds the assignment, when another one can run in its place.
+        branch: Option<PythonBranch>,
+    },
     /// A Python `for` target, in a loop or a comprehension, bound to each element of the
     /// iterated value or to one part of it.
     PythonElement {
@@ -407,17 +410,14 @@ pub enum StaticBindingKind {
         /// Authored receiver of the assignment target.
         receiver: ByteRange,
     },
-    /// A Python name checked by an `isinstance` condition.
-    PythonGuard {
-        /// Authored class argument.
-        annotation: ByteRange,
-    },
     /// A Python function with an authored return annotation.
     PythonFunction {
         /// Authored return annotation.
         annotation: ByteRange,
         /// Single identifier decorator, absent for other decorator forms.
         decorator: Option<ByteRange>,
+        /// What a call gives of the annotated type.
+        result: PythonResult,
     },
     /// Dotted Python module import without a local alias.
     PythonModule {
@@ -452,6 +452,35 @@ pub enum StaticBindingKind {
         /// Authored initializer expression.
         initializer: ByteRange,
     },
+}
+
+/// What the call of a Python function gives of the type it is annotated with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PythonResult {
+    /// A value of the type.
+    Value,
+    /// A coroutine: only `await` gives a value of the type.
+    Coroutine,
+    /// Either one: a decorator can put a plain function in place of an `async` one.
+    Unknown,
+}
+
+/// One branch of a Python `if`, or one `except` of a `try`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PythonBranch {
+    /// The statement with all its branches.
+    pub statement: ByteRange,
+    /// The branch.
+    pub clause: ByteRange,
+}
+
+impl PythonBranch {
+    /// Whether `range` stands in a branch that runs in place of this one, or in the `try`
+    /// that this one follows.
+    #[must_use]
+    pub fn is_beside(self, range: ByteRange) -> bool {
+        self.statement.encloses(range) && !self.clause.encloses(range)
+    }
 }
 
 /// Place of one name in a Python target that unpacks a value without a starred name.
@@ -670,18 +699,26 @@ impl StaticBindingKind {
                 value: range(value)?,
                 position,
             },
+            Self::PythonNone { branch } => Self::PythonNone {
+                branch: match branch {
+                    Some(branch) => Some(PythonBranch {
+                        statement: range(branch.statement)?,
+                        clause: range(branch.clause)?,
+                    }),
+                    None => None,
+                },
+            },
             Self::PythonMemberWrite { receiver } => Self::PythonMemberWrite {
                 receiver: range(receiver)?,
-            },
-            Self::PythonGuard { annotation } => Self::PythonGuard {
-                annotation: range(annotation)?,
             },
             Self::PythonFunction {
                 annotation,
                 decorator,
+                result,
             } => Self::PythonFunction {
                 annotation: range(annotation)?,
                 decorator: shift.optional(decorator)?,
+                result,
             },
             Self::PythonModule { module } => Self::PythonModule {
                 module: range(module)?,
@@ -700,7 +737,6 @@ impl StaticBindingKind {
             | Self::Shadow
             | Self::TypeScriptInference
             | Self::JavaScriptTypeDeclaration
-            | Self::PythonNone
             | Self::PythonEmptyList
             | Self::PythonGlobal
             | Self::PythonNonlocal
@@ -1002,6 +1038,10 @@ pub struct StaticFactsParts {
     pub non_none_guards: Vec<(ByteRange, ByteRange)>,
     /// Python `isinstance` checks of a plain name.
     pub class_checks: Vec<PythonClassCheck>,
+    /// The values Python functions without a return annotation return, by the function name.
+    pub python_returns: Vec<PythonReturn>,
+    /// The Python expressions inside values and receivers that are no name, attribute or call.
+    pub python_operations: Vec<PythonOperation>,
     /// Rust calls with a closure argument and the range of every argument in order, which
     /// relate the closure's parameters to the callee's declared parameters.
     pub closure_calls: Vec<(ByteRange, Vec<ByteRange>)>,
@@ -1086,6 +1126,8 @@ crate::extract::row_lists! {
         python_keyword_arguments,
         non_none_guards,
         class_checks,
+        python_returns,
+        python_operations,
         closure_calls,
     } values {
         javascript_module_syntax,
@@ -1137,8 +1179,95 @@ pub struct PythonClassCheck {
     pub name: ByteRange,
     /// The class it is checked for.
     pub annotation: ByteRange,
+    /// The condition that states the check, evaluated as a whole before the part runs.
+    pub condition: ByteRange,
     /// The part that runs only when the name held the class.
     pub holds: ByteRange,
+}
+
+/// One value a Python function without a return annotation returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PythonReturn {
+    /// The name of the function.
+    pub function: ByteRange,
+    /// The returned expression.
+    pub value: ByteRange,
+}
+
+/// An expression whose value follows from those of its operands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PythonOperation {
+    /// The whole expression.
+    pub range: ByteRange,
+    /// How the operands give the value.
+    pub kind: PythonOperationKind,
+}
+
+/// How a Python expression gets its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PythonOperationKind {
+    /// It has the value of one part: the expression inside its parentheses or behind its
+    /// `:=`, or the side of a conditional expression that is not `None`.
+    Same {
+        /// That part.
+        operand: ByteRange,
+    },
+    /// It has the value of one of two expressions.
+    Either {
+        /// The value when the condition holds.
+        first: ByteRange,
+        /// The value when it does not.
+        second: ByteRange,
+    },
+    /// `container[index]` gives one element of the container.
+    Indexed {
+        /// The container.
+        container: ByteRange,
+        /// The index, which is no slice.
+        index: ByteRange,
+        /// Whether the index is written as a number or as arithmetic.
+        is_number: bool,
+    },
+    /// `with context as name` gives the name what entering the context gives.
+    Entered {
+        /// The context.
+        context: ByteRange,
+        /// Whether the statement is an `async with`.
+        is_async: bool,
+    },
+    /// `await` gives what the coroutine of a call returns.
+    Await {
+        /// The call.
+        call: ByteRange,
+    },
+}
+
+impl PythonOperation {
+    /// Whether every operand is a shorter part of the expression.
+    fn valid(&self, valid: impl Fn(ByteRange) -> bool) -> bool {
+        let part =
+            |operand| valid(operand) && contains(self.range, operand) && operand != self.range;
+        valid(self.range)
+            && match self.kind {
+                PythonOperationKind::Same { operand } => part(operand),
+                PythonOperationKind::Either { first, second } => part(first) && part(second),
+                PythonOperationKind::Indexed {
+                    container, index, ..
+                } => part(container) && part(index),
+                PythonOperationKind::Entered { context, .. } => part(context),
+                PythonOperationKind::Await { call } => part(call),
+            }
+    }
+}
+
+impl PythonReturn {
+    /// What stands for the result of a function among the names another file asks for. No
+    /// declaration has such a name, so an edit of a body reaches the readers of the result
+    /// and leaves those of the function.
+    #[must_use]
+    pub fn result_name(function: &str) -> String {
+        format!("{function}()")
+    }
 }
 
 impl StaticFacts {
@@ -1946,6 +2075,32 @@ impl StaticFacts {
         &self.0.class_checks
     }
 
+    /// The values that Python functions without a return annotation return, in the order the
+    /// functions are written and then in the order of the values. A function that has another
+    /// result than one of its values, or a value no lookup can read, has none here.
+    #[must_use]
+    pub fn python_returns(&self) -> &[PythonReturn] {
+        &self.0.python_returns
+    }
+
+    /// The Python expressions inside values and receivers that are no name, attribute or call.
+    /// A row states nothing beyond the text of the value or receiver it stands in, so the
+    /// same text has the same rows. Only [`PythonOperationKind::Entered`] also states whether
+    /// the `with` before the item is `async`.
+    #[must_use]
+    pub fn python_operations(&self) -> &[PythonOperation] {
+        &self.0.python_operations
+    }
+
+    /// The rows of [`Self::python_returns`] for the function named at `function`.
+    #[must_use]
+    pub fn python_returns_of(&self, function: ByteRange) -> &[PythonReturn] {
+        let rows = &self.0.python_returns;
+        let first = rows.partition_point(|row| row.function.start < function.start);
+        let end = rows.partition_point(|row| row.function.start <= function.start);
+        &rows[first..end]
+    }
+
     fn retained_call_bytes(&self) -> usize {
         vector_capacity(&self.0.calls).saturating_add(
             self.1
@@ -2062,6 +2217,8 @@ impl StaticFacts {
             vector_capacity(&self.0.python_keyword_arguments),
             vector_capacity(&self.0.non_none_guards),
             vector_capacity(&self.0.class_checks),
+            vector_capacity(&self.0.python_returns),
+            vector_capacity(&self.0.python_operations),
             vector_capacity(&self.0.commonjs_writes),
             vector_capacity(&self.0.skippable),
             vector_capacity(&self.0.closure_calls),
@@ -2150,6 +2307,8 @@ impl StaticFacts {
             self.python_keyword_arguments().len(),
             self.non_none_guards().len(),
             self.class_checks().len(),
+            self.python_returns().len(),
+            self.python_operations().len(),
             self.commonjs_writes().len(),
             self.skippable().len(),
             self.closure_calls().len(),
@@ -2617,8 +2776,24 @@ impl StaticFacts {
                 valid(check.name)
                     && valid(check.annotation)
                     && valid(check.holds)
-                    && check.name.end <= check.annotation.start
+                    && valid(check.condition)
+                    && (check.name.end <= check.annotation.start
+                        || check.annotation.end <= check.name.start)
+                    && contains(check.condition, check.name)
+                    && contains(check.condition, check.annotation)
             })
+            && self.python_returns().iter().all(|returned| {
+                valid(returned.function)
+                    && valid(returned.value)
+                    && returned.function.end <= returned.value.start
+            })
+            && self
+                .python_returns()
+                .is_sorted_by_key(|returned| (returned.function.start, returned.value.start))
+            && self
+                .python_operations()
+                .iter()
+                .all(|operation| operation.valid(&valid))
     }
 }
 
@@ -2663,11 +2838,11 @@ impl StaticBinding {
             | StaticBindingKind::JavaScriptConstInstance { constructor }
             | StaticBindingKind::PythonInstance { constructor } => valid(constructor),
             StaticBindingKind::PythonReceiver { class_name } => valid(class_name),
-            StaticBindingKind::PythonAnnotation { annotation }
-            | StaticBindingKind::PythonGuard { annotation } => valid(annotation),
+            StaticBindingKind::PythonAnnotation { annotation } => valid(annotation),
             StaticBindingKind::PythonFunction {
                 annotation,
                 decorator,
+                result: _,
             } => valid(annotation) && decorator.is_none_or(&valid),
             StaticBindingKind::PythonAlias { value } => valid(value),
             StaticBindingKind::PythonElement { iterable, position } => {
@@ -2676,6 +2851,11 @@ impl StaticBinding {
             StaticBindingKind::PythonUnpacked { value, position } => {
                 valid(value) && position.index < position.count
             }
+            StaticBindingKind::PythonNone { branch } => branch.is_none_or(|branch| {
+                valid(branch.statement)
+                    && contains(branch.statement, branch.clause)
+                    && contains(branch.clause, self.name)
+            }),
             StaticBindingKind::PythonMemberWrite { receiver } => valid(receiver),
             StaticBindingKind::RustUse { path } => valid(path),
             StaticBindingKind::RustExternCrate { crate_name } => {
@@ -2689,7 +2869,6 @@ impl StaticBinding {
             | StaticBindingKind::Shadow
             | StaticBindingKind::TypeScriptInference
             | StaticBindingKind::JavaScriptTypeDeclaration
-            | StaticBindingKind::PythonNone
             | StaticBindingKind::PythonEmptyList
             | StaticBindingKind::PythonGlobal
             | StaticBindingKind::PythonNonlocal

@@ -21,6 +21,7 @@ const BLOCKS: &[&str] = &[
     "__all__ = ['helper', 'Shape']\n",
     "\n\ndef helper():\n    return 1\n",
     "\n\ndef make() -> Leaf:\n    return Leaf()\n",
+    "\n\ndef made():\n    leaf = Leaf()\n    return leaf\n",
     "\n\nclass Shape(Base):\n    size: int\n\n    def __init__(self, part: Leaf):\n        \
      self.part = part\n",
     "\n    def area(self):\n        return 1\n",
@@ -61,8 +62,9 @@ const AROUND: &[(&str, &str)] = &[
     ),
     (
         "use.py",
-        "from app import Shape, helper, late, make\n\n\ndef run():\n    helper()\n    \
-         late.run()\n    make().leaf()\n    shape = Shape(make())\n    shape.part.leaf()\n    \
+        "from app import Shape, helper, late, made, make\n\n\ndef run():\n    helper()\n    \
+         late.run()\n    make().leaf()\n    made().leaf()\n    \
+         shape = Shape(make())\n    shape.part.leaf()\n    \
          shape.whole.leaf()\n    return shape.area()\n",
     ),
 ];
@@ -290,6 +292,17 @@ fn a_name_that_comes_or_goes_reaches_the_files_that_asked_for_it() {
             "from .base import Base, Leaf\n\n\ndef make() -> Leaf:\n    return Leaf()\n",
             "from .base import Base, Leaf\n\n\ndef make() -> Base:\n    return Leaf()\n",
         ),
+        // What a function without a return annotation returns.
+        (
+            LEAF_USER,
+            "from .base import Base, Leaf\n\n\ndef make():\n    one = Leaf()\n    return one\n",
+            "from .base import Base, Leaf\n\n\ndef make():\n    one = Base()\n    return one\n",
+        ),
+        (
+            LEAF_USER,
+            "from .base import Leaf\n\n\ndef make():\n    return Leaf()\n",
+            "from .base import Leaf\n\n\ndef make():\n    yield 1\n    return Leaf()\n",
+        ),
     ] {
         let tree = [
             ("app/__init__.py", before),
@@ -377,4 +390,276 @@ fn an_importer_follows_the_places_of_the_last_edit() {
     let gone = tree.warm(8, &renamed, "the file goes");
     tree.edit(("app/__init__.py", Some(APP)));
     tree.warm(9, &gone, "the file is back");
+}
+
+/// The importers of a package read a module it star imports by the names they ask for.
+#[test]
+fn a_name_a_package_star_imports_follows_the_module_that_declares_it() {
+    const LISTED: &str = "__all__ = ['run', 'helper']\n\n\ndef run():\n    return 1\n\n\n\
+                          def helper():\n    return run()\n";
+    const UNLISTED: &str = "__all__ = ['run']\n\n\ndef run():\n    return 1\n\n\n\
+                            def helper():\n    return run()\n";
+    let tree = |module| {
+        [
+            ("app/__init__.py", "from .late import *\n"),
+            ("app/late.py", module),
+            (
+                "use.py",
+                "from app import helper\n\n\ndef use():\n    return helper()\n",
+            ),
+        ]
+    };
+    for (before, after) in [
+        (LATE, "def run():\n    return 1\n"),
+        (LATE, "from .other import *\n"),
+        (LISTED, UNLISTED),
+    ] {
+        assert_edits(
+            &tree(before),
+            &[("app/late.py", Some(after))],
+            Some("use.py"),
+        );
+    }
+    // The list decides whether the star import replaces the name imported before it.
+    let [_, late, user] = tree(LISTED);
+    let replaced = [
+        (
+            "app/__init__.py",
+            "from .old import helper\nfrom .late import *\n",
+        ),
+        ("app/old.py", LATE),
+        late,
+        user,
+    ];
+    let edit = ("app/late.py", Some(UNLISTED));
+    assert_edits(&replaced, &[edit], Some("use.py"));
+    let mut tree = Tree::of(&tree(LATE));
+    let first = tree.publish(1, None);
+    let more = "def run():\n    return 1\n\n\ndef helper():\n    return run()\n\n\n\
+                def more():\n    return helper()\n";
+    tree.edit(("app/late.py", Some(more)));
+    let edited = tree.warm(2, &first, "a name nobody asked for");
+    assert_eq!(counts(&edited).0, 1);
+}
+
+/// A changed result reaches the files that read it, and leaves those that only call.
+#[test]
+fn an_edit_of_a_returned_value_runs_the_readers_of_the_result_only() {
+    const APP: &str = "from .base import Base, Leaf\n\n\ndef make():\n    return Leaf()\n";
+    let mut tree = Tree::of(&[
+        ("app/__init__.py", APP),
+        ("app/base.py", BASES),
+        (
+            "calls.py",
+            "from app import make\n\n\ndef run():\n    make()\n",
+        ),
+        (
+            "reads.py",
+            "from app import make\n\n\ndef run():\n    return make().leaf()\n",
+        ),
+    ]);
+    let first = tree.publish(1, None);
+    let leaf = used_by(&first, "reads.py");
+    assert!(
+        leaf.iter().any(|used| used.contains("#Leaf/leaf")),
+        "{leaf:?}"
+    );
+    let other = APP.replacen("return Leaf()", "return Base()", 1);
+    tree.edit(("app/__init__.py", Some(other.leak())));
+    let edited = tree.warm(2, &first, "another class");
+    assert_eq!(counts(&edited).0, 2);
+    assert_ne!(used_by(&edited, "reads.py"), leaf);
+}
+
+/// The `yield` in a body tells whether a call of an `async` function can be iterated.
+#[test]
+fn an_edit_that_makes_a_coroutine_reaches_the_readers_of_the_result() {
+    const APP: &str = "from typing import Iterator\nfrom .base import Leaf\n\n\n\
+                       async def make() -> Iterator[Leaf]:\n    yield Leaf()\n";
+    let tree = [
+        ("app/__init__.py", APP),
+        ("app/base.py", BASES),
+        (
+            "use.py",
+            "from app import make\n\n\nasync def run():\n    async for one in make():\n        \
+             one.leaf()\n",
+        ),
+    ];
+    let other = APP.replacen("yield Leaf()", "return Leaf()", 1);
+    assert_edits(
+        &tree,
+        &[("app/__init__.py", Some(other.leak()))],
+        Some("use.py"),
+    );
+}
+
+/// `with` and `async with` enter a context by other methods, though the item is the same.
+#[test]
+fn an_edit_that_makes_a_with_async_reaches_the_files_that_read_its_name() {
+    const APP: &str = "from .base import Base, Leaf\n\n\nclass Opens:\n    \
+                       def __enter__(self) -> Leaf: ...\n    \
+                       async def __aenter__(self) -> Base: ...\n\n\nclass Shape:\n    \
+                       async def open(self):\n        with Opens() as part:\n            \
+                       self.part = part\n";
+    let tree = [
+        ("app/__init__.py", APP),
+        ("app/base.py", BASES),
+        (
+            "use.py",
+            "from app import Shape\n\n\ndef run(shape: Shape):\n    shape.part.leaf()\n",
+        ),
+    ];
+    let other = APP.replacen("with Opens", "async with Opens", 1);
+    assert_edits(
+        &tree,
+        &[("app/__init__.py", Some(other.leak()))],
+        Some("use.py"),
+    );
+}
+
+/// What `with` gives follows the method that enters the context, also when it states no type.
+#[test]
+fn an_edit_of_what_a_context_gives_reaches_the_files_that_enter_it() {
+    const APP: &str = "from .base import Base, Leaf\n\n\nclass Opens:\n    \
+                       def __enter__(self):\n        return Leaf()\n";
+    let tree = [
+        ("app/__init__.py", APP),
+        ("app/base.py", BASES),
+        (
+            "use.py",
+            "from app import Opens\n\n\ndef run():\n    with Opens() as made:\n        \
+             made.leaf()\n",
+        ),
+    ];
+    for (old, new) in [("return Leaf()", "return Base()"), ("__enter__", "enter")] {
+        let other = APP.replacen(old, new, 1);
+        assert_edits(
+            &tree,
+            &[("app/__init__.py", Some(other.leak()))],
+            Some("use.py"),
+        );
+    }
+}
+
+/// What a method of a generic class gives follows the type parameters the class states.
+#[test]
+fn an_edit_of_the_type_parameters_reaches_the_files_that_give_arguments() {
+    const APP: &str = "from .base import Base, Leaf\n\n\nclass Pair[T, U]:\n    \
+                       def get(self) -> T:\n        return self.one\n";
+    let tree = [
+        ("app/__init__.py", APP),
+        ("app/base.py", BASES),
+        (
+            "use.py",
+            "from app import Base, Leaf, Pair\n\n\ndef run(pair: Pair[Leaf, Base]):\n    \
+             pair.get().leaf()\n",
+        ),
+    ];
+    for (old, new) in [("[T, U]", "[U, T]"), ("-> T", "-> U")] {
+        let other = APP.replacen(old, new, 1);
+        assert_edits(
+            &tree,
+            &[("app/__init__.py", Some(other.leak()))],
+            Some("use.py"),
+        );
+    }
+}
+
+/// The class of an element follows the annotation of its container in another file.
+#[test]
+fn an_edit_of_a_container_type_reaches_the_files_that_index_it() {
+    const APP: &str = "from .base import Base, Leaf\n\n\nclass Holder:\n    \
+                       rows: list[Base]\n    named: dict[str, Leaf]\n";
+    let tree = [
+        ("app/__init__.py", APP),
+        ("app/base.py", BASES),
+        (
+            "use.py",
+            "from app import Holder\n\n\ndef run(holder: Holder):\n    \
+             holder.rows[0].area()\n    holder.named.get(\"a\").leaf()\n",
+        ),
+    ];
+    for (old, new) in [("list[Base]", "set[Base]"), ("str, Leaf", "str, Base")] {
+        let other = APP.replacen(old, new, 1);
+        assert_edits(
+            &tree,
+            &[("app/__init__.py", Some(other.leak()))],
+            Some("use.py"),
+        );
+    }
+}
+
+/// Only the call of an `async` function can be awaited.
+#[test]
+fn an_edit_that_makes_a_coroutine_reaches_the_files_that_await_it() {
+    const APP: &str = "from .base import Base, Leaf\n\n\nasync def make() -> Leaf:\n    \
+                       return Leaf()\n";
+    let tree = [
+        ("app/__init__.py", APP),
+        ("app/base.py", BASES),
+        (
+            "use.py",
+            "from app import make\n\n\nasync def run():\n    made = await make()\n    \
+             made.leaf()\n    return (await make()).leaf()\n",
+        ),
+    ];
+    for (old, new) in [("async def", "def"), ("-> Leaf", "-> Base")] {
+        let other = APP.replacen(old, new, 1);
+        assert_edits(
+            &tree,
+            &[("app/__init__.py", Some(other.leak()))],
+            Some("use.py"),
+        );
+    }
+}
+
+/// A result follows the last function of a chain through several files, and the class a
+/// method is called on.
+#[test]
+fn a_returned_value_at_the_end_of_a_chain_reaches_the_reader() {
+    const PARENT: &str = "from .base import Base, Leaf\n\n\nclass Parent:\n    \
+                          def fresh(self):\n        return self.new()\n\n    \
+                          def new(self):\n        return Leaf()\n";
+    const CHILD: &str = "from .late import Parent\n\n\nclass Child(Parent):\n    size = 1\n";
+    const FORWARD: &str = "from .late import made\n\n\ndef make():\n    return made()\n";
+    const MADE: &str = "from .base import Base, Leaf\n\n\ndef made():\n    return Leaf()\n";
+    const USER: &str = "from app import make\n\n\ndef run():\n    return make().leaf()\n";
+    let tree = [
+        ("app/__init__.py", FORWARD),
+        ("app/base.py", BASES),
+        ("app/late.py", MADE),
+        ("use.py", USER),
+    ];
+    for made in [
+        "from .base import Base, Leaf\n\n\ndef made():\n    return Base()\n",
+        "from .base import Leaf\n\n\ndef made():\n    Leaf()\n",
+        "from .base import Leaf\n\n\nasync def made():\n    return Leaf()\n",
+        "from .base import Leaf\n\n\n@print\ndef made():\n    return Leaf()\n",
+        "from .base import Leaf\n\n\ndef made():\n    def inner(value=(yield 1)):\n        \
+         return value\n\n    return Leaf()\n",
+        "from .base import Leaf\n\n\ndef made():\n    try:\n        return Leaf()\n    \
+         finally:\n        return\n",
+    ] {
+        assert_edits(&tree, &[("app/late.py", Some(made))], Some("use.py"));
+    }
+
+    let tree = [
+        ("app/__init__.py", CHILD),
+        ("app/base.py", BASES),
+        ("app/late.py", PARENT),
+        (
+            "use.py",
+            "from app import Child\n\n\ndef run():\n    return Child().fresh().leaf()\n",
+        ),
+    ];
+    let other = "from .base import Base\nfrom .late import Parent\n\n\n\
+                 class Child(Parent):\n    size = 1\n\n    \
+                 def new(self):\n        return Base()\n";
+    assert_edits(&tree, &[("app/__init__.py", Some(other))], Some("use.py"));
+    let other = PARENT.replacen("return Leaf()", "return Base()", 1);
+    assert_edits(
+        &tree,
+        &[("app/late.py", Some(other.leak()))],
+        Some("use.py"),
+    );
 }

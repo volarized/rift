@@ -1761,7 +1761,12 @@ fn retain_fallback_bindings(
             if let Some(name) = binding_text(source, binding.name) {
                 redirects.insert((binding.scope, name));
             }
-        } else if binding.kind == StaticBindingKind::Shadow {
+        } else if matches!(
+            binding.kind,
+            StaticBindingKind::Shadow
+                | StaticBindingKind::PythonInstance { .. }
+                | StaticBindingKind::PythonAlias { .. }
+        ) {
             scopes.insert(binding.name, binding.scope);
         }
     }

@@ -256,6 +256,209 @@ fn test_python_checked_receivers_end_at_a_later_binding_that_runs_first() {
     }
 }
 
+/// What follows a check runs only for the class, whichever statement leaves otherwise.
+#[test]
+fn test_python_checks_that_leave_a_block_give_the_name_its_class() {
+    for leave in ["continue", "break", "return", "raise ValueError"] {
+        let source = format!(
+            "class A:\n    def m(self): pass\ndef f(rows):\n    for value in rows:\n        \
+             if not isinstance(value, A):\n            {leave}\n        value.m()\n"
+        );
+        assert_eq!(called(&source), ["f -> A/m"], "{leave}");
+    }
+}
+
+/// Every form that lets a read run only for the class.
+#[test]
+fn test_python_reads_behind_a_check_that_found_the_class() {
+    let checked = |body: &str| {
+        let source = format!("class A:\n    def m(self): pass\ndef f(value, rows):\n{body}");
+        called(&source)
+    };
+    for body in [
+        "    if isinstance(value, A):\n        value.m()\n",
+        "    if rows and isinstance(value, A) and rows:\n        value.m()\n",
+        "    if (value := rows) and isinstance(value, A):\n        value.m()\n",
+        "    if rows: pass\n    elif isinstance(value, A):\n        value.m()\n",
+        "    if not isinstance(value, A): pass\n    else:\n        value.m()\n",
+        "    if not isinstance(value, A): return\n    elif rows: value.m()\n",
+        "    if not isinstance(value, A):\n        value = rows\n        return\n    value.m()\n",
+        "    assert isinstance(value, A), rows\n    value.m()\n",
+        "    while isinstance(value, A):\n        value.m()\n        value = rows\n",
+        "    return isinstance(value, A) and value.m()\n",
+        "    return not isinstance(value, A) or value.m()\n",
+        "    return value.m() if isinstance(value, A) else rows\n",
+        "    if isinstance(value, A):\n        return [value.m() for row in rows]\n",
+        "    for value in rows:\n        if isinstance(value, A):\n            value.m()\n",
+    ] {
+        assert_eq!(checked(body), ["f -> A/m"], "{body}");
+    }
+    for body in [
+        "    if isinstance(value, A): pass\n    value.m()\n",
+        "    if isinstance(value, A) or rows:\n        value.m()\n",
+        "    if not isinstance(value, A):\n        value.m()\n",
+        "    if not (isinstance(value, A) and rows): pass\n    elif rows: pass\n    value.m()\n",
+        "    if isinstance(value, A):\n        value = rows\n        value.m()\n",
+        "    if isinstance(value, A) and (value := rows):\n        value.m()\n",
+        "    if not isinstance(value, A) or not (value := rows): return\n    value.m()\n",
+        "    return value.m() if isinstance(value, A) and (value := rows) else rows\n",
+        "    if isinstance(value, A):\n        for value in rows: value.m()\n",
+        "    return isinstance(value, A) and [value.m() for value in rows]\n",
+        "    if isinstance(value, (A, int)):\n        value.m()\n",
+        "    try:\n        assert isinstance(value, A)\n    except AssertionError: pass\n    value.m()\n",
+    ] {
+        assert_eq!(checked(body), Vec::<String>::new(), "{body}");
+    }
+}
+
+/// The body of a `case` with a class pattern runs only for an instance of the class.
+#[test]
+fn test_python_reads_in_a_case_of_a_class_pattern_have_the_class() {
+    let checked = |body: &str| {
+        let source = format!(
+            "class A:\n    def m(self): pass\nclass B(A): ...\ndef f(value, rows):\n    {body}\n"
+        );
+        called(&source)
+    };
+    for body in [
+        "match value:\n        case A(): value.m()",
+        "match value:\n        case int(): pass\n        case A(part=1): value.m()",
+        "match value:\n        case A() if value.m(): pass",
+        "match value:\n        case A() as one: value.m()",
+        "match value:\n        case A() as one: one.m()",
+        "match rows[0]:\n        case A() as one if rows: one.m()",
+        "match value:\n        case B() as value: value.m()",
+        "for value in rows:\n        match value:\n            case A(): value.m()",
+    ] {
+        assert_eq!(checked(body), ["f -> A/m"], "{body}");
+    }
+    for body in [
+        "match value:\n        case A(): pass\n    value.m()",
+        "match value:\n        case A(): pass\n        case _: value.m()",
+        "match value:\n        case A(), : value.m()",
+        "match value, rows:\n        case A(): value.m()",
+        "match value:\n        case [A()]: value.m()",
+        "match value:\n        case A() | int(): value.m()",
+        "match value:\n        case A(part=value): value.m()",
+        "match value:\n        case A() if (value := rows): value.m()",
+        "match value:\n        case A():\n            value = rows\n            value.m()",
+        "match value:\n        case [value]: pass\n        case A(): value.m()",
+        "match value:\n        case A(part=one): one.m()",
+        "match value:\n        case A() as one: pass\n    one.m()",
+        "match value.part:\n        case A(): value.m()",
+    ] {
+        assert_eq!(checked(body), Vec::<String>::new(), "{body}");
+    }
+}
+
+/// A checked name of a known class is of both classes. A type checker reads the more derived
+/// one, and of two that do not inherit each other the known one first.
+#[test]
+fn test_python_checks_narrow_the_class_a_name_has() {
+    const CLASSES: &str = "class A:\n    def m(self): pass\n    def a(self): pass\n\
+                           class B(A):\n    def m(self): pass\n    def b(self): pass\n\
+                           class C:\n    def m(self): pass\n    def c(self): pass\n";
+    for (known, checked, member, expected) in [
+        ("B", "A", "m", vec!["f -> B/m"]),
+        ("B", "A", "a", vec!["f -> A/a"]),
+        ("B", "A", "b", vec!["f -> B/b"]),
+        ("A", "B", "m", vec!["f -> B/m"]),
+        ("A", "B", "b", vec!["f -> B/b"]),
+        ("A", "C", "m", vec!["f -> A/m"]),
+        ("A", "C", "a", vec!["f -> A/a"]),
+        ("A", "C", "c", vec!["f -> C/c"]),
+        ("A", "C", "b", vec![]),
+        ("A", "int", "m", vec!["f -> A/m"]),
+        ("int", "A", "m", vec!["f -> A/m"]),
+    ] {
+        for leave in ["continue", "return"] {
+            for read in [
+                format!("value.{member}()"),
+                format!("other = value\n        other.{member}()"),
+            ] {
+                let source = format!(
+                    "{CLASSES}def f(value: {known}, rows):\n    for row in rows:\n        \
+                     if not isinstance(value, {checked}): {leave}\n        {read}\n"
+                );
+                assert_eq!(called(&source), expected, "{source}");
+            }
+        }
+    }
+}
+
+/// Two checks of one name hold together, and a binding between them ends the first alone.
+#[test]
+fn test_python_checks_of_two_classes_hold_together() {
+    for (between, member, expected) in [
+        ("", "a", vec!["f -> A/a"]),
+        ("", "b", vec!["f -> B/b"]),
+        ("", "m", vec!["f -> A/m"]),
+        ("value = rows", "a", vec![]),
+        ("value = rows", "b", vec!["f -> B/b"]),
+        ("value = rows", "m", vec!["f -> B/m"]),
+    ] {
+        let source = format!(
+            "class A:\n    def m(self): pass\n    def a(self): pass\n\
+             class B:\n    def m(self): pass\n    def b(self): pass\n\
+             def f(value, rows):\n    if not isinstance(value, A): return\n    {between}\n    \
+             if not isinstance(value, B): return\n    value.{member}()\n"
+        );
+        assert_eq!(called(&source), expected, "{source}");
+    }
+}
+
+/// Every check that holds counts, however many classes that do not inherit each other they
+/// name. A class takes the place of the ones it inherits.
+#[test]
+fn test_python_checks_for_several_classes_all_hold() {
+    let classes = "class A:\n    def a(self): pass\nclass B:\n    def b(self): pass\n\
+                   class C:\n    def c(self): pass\nclass Both(A, B):\n    def b(self): pass\n";
+    for (checks, member, expected) in [
+        (&["A", "B", "C"][..], "a", "f -> A/a"),
+        (&["A", "B", "C"], "b", "f -> B/b"),
+        (&["A", "B", "C"], "c", "f -> C/c"),
+        (&["A", "B", "C", "Both"], "b", "f -> Both/b"),
+        (&["A", "B", "C", "Both"], "c", "f -> C/c"),
+        (&["C", "A", "Both"], "c", "f -> C/c"),
+        (&["C", "A", "Both"], "b", "f -> Both/b"),
+        (&["Both", "C", "B"], "b", "f -> Both/b"),
+    ] {
+        let checks = checks
+            .iter()
+            .map(|class| format!("    if not isinstance(value, {class}): return\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        let source = format!("{classes}def f(value):\n{checks}    value.{member}()\n");
+        assert_eq!(called(&source), [expected], "{source}");
+    }
+}
+
+/// A name keeps what its bindings say where a check of it does not hold.
+#[test]
+fn test_python_names_keep_their_class_where_a_check_has_ended() {
+    let classes = "class A:\n    def m(self): pass\nclass C:\n    def m(self): pass\n";
+    for (body, expected) in [
+        (
+            "def f(value: C, rows):\n    for row in rows:\n        \
+             if not isinstance(value, A): continue\n        value = C()\n        value.m()\n",
+            vec!["f -> C", "f -> C/m"],
+        ),
+        (
+            "def f(value: C):\n    if not isinstance(value, A):\n        value.m()\n        \
+             return\n",
+            vec!["f -> C/m"],
+        ),
+        (
+            "def f(value: C):\n    if not isinstance(value, A): return\n    \
+             def g(): value.m()\n",
+            vec!["f/g -> C/m"],
+        ),
+    ] {
+        let source = format!("{classes}{body}");
+        assert_eq!(called(&source), expected, "{body}");
+    }
+}
+
 /// A module variable that a function between the check and the call can rebind.
 #[test]
 fn test_python_checked_module_names_end_at_a_global_binding() {

@@ -4,10 +4,8 @@ use rift_error::RiftError;
 use tree_sitter::{Language, Node};
 
 use crate::extract::{Visited, byte_range};
-use crate::static_analysis::{
-    PythonClassCheck, StaticBinding, StaticBindingKind, StaticFactsParts, field, kind,
-};
-use crate::{ByteRange, PythonBuiltin, PythonKeyword, PythonNodeKind};
+use crate::static_analysis::{PythonClassCheck, StaticFactsParts, field, kind};
+use crate::{ByteRange, PythonBuiltin, PythonNodeKind};
 
 pub(super) struct TypeGuards {
     statement: u16,
@@ -15,21 +13,24 @@ pub(super) struct TypeGuards {
     repeated: u16,
     conditional: u16,
     assertion: u16,
+    matched: u16,
+    case: u16,
+    pattern: u16,
+    as_pattern: u16,
+    class_pattern: u16,
+    subject: u16,
     call: u16,
     negative: u16,
     boolean: u16,
     comparison: u16,
     none: u16,
     parenthesized: u16,
-    returns: [u16; 2],
     /// The statements after which the rest of a block does not run.
     leaves: [u16; 4],
     names: [u16; 2],
     condition: u16,
     consequence: u16,
     body: u16,
-    alternative: u16,
-    argument: u16,
     left: u16,
     right: u16,
     operator: u16,
@@ -48,16 +49,18 @@ impl TypeGuards {
             repeated: id(PythonNodeKind::WhileStatement),
             conditional: id(PythonNodeKind::ConditionalExpression),
             assertion: id(PythonNodeKind::AssertStatement),
+            matched: id(PythonNodeKind::MatchStatement),
+            case: id(PythonNodeKind::CaseClause),
+            pattern: id(PythonNodeKind::CasePattern),
+            as_pattern: id(PythonNodeKind::AsPattern),
+            class_pattern: id(PythonNodeKind::ClassPattern),
+            subject: field("subject"),
             call: id(PythonNodeKind::Call),
             negative: id(PythonNodeKind::NotOperator),
             boolean: id(PythonNodeKind::BooleanOperator),
             comparison: id(PythonNodeKind::ComparisonOperator),
             none: id(PythonNodeKind::None),
             parenthesized: id(PythonNodeKind::ParenthesizedExpression),
-            returns: [
-                id(PythonNodeKind::ReturnStatement),
-                id(PythonNodeKind::RaiseStatement),
-            ],
             leaves: [
                 id(PythonNodeKind::ReturnStatement),
                 id(PythonNodeKind::RaiseStatement),
@@ -71,8 +74,6 @@ impl TypeGuards {
             condition: field("condition"),
             consequence: field("consequence"),
             body: field("body"),
-            alternative: field("alternative"),
-            argument: field("argument"),
             left: field("left"),
             right: field("right"),
             operator: field("operator"),
@@ -92,25 +93,13 @@ impl TypeGuards {
         if statement.kind_id() == self.call {
             return self.record_class_check(visited, source, facts);
         }
+        if statement.kind_id() == self.case {
+            return self.record_class_pattern(visited, facts);
+        }
         if statement.kind_id() != self.statement {
             return Ok(());
         }
-        self.record_non_none(statement, facts)?;
-        let Some((name, annotation, scope)) = self.guard(visited, source) else {
-            return Ok(());
-        };
-        facts.bindings.push(StaticBinding {
-            name: byte_range(name)?,
-            scope: ByteRange {
-                start: byte_range(name)?.start,
-                end: byte_range(scope)?.end,
-            },
-            available_from: byte_range(statement)?.end,
-            kind: StaticBindingKind::PythonGuard {
-                annotation: byte_range(annotation)?,
-            },
-        });
-        Ok(())
+        self.record_non_none(statement, facts)
     }
 
     /// Records the parts that run only when an `isinstance` call found the class: the other
@@ -129,14 +118,17 @@ impl TypeGuards {
             return Ok(());
         };
         let (name, annotation) = (byte_range(name)?, byte_range(annotation)?);
-        let mut hold = |holds: ByteRange| {
+        let mut hold = |condition: Node<'_>, holds: ByteRange| {
             if holds.start < holds.end {
+                let condition = byte_range(condition)?;
                 facts.class_checks.push(PythonClassCheck {
                     name,
                     annotation,
+                    condition,
                     holds,
                 });
             }
+            Ok::<_, RiftError>(())
         };
         // What `condition` is when the call found the class. `not` turns it around.
         let mut found = true;
@@ -159,11 +151,11 @@ impl TypeGuards {
                     .child_by_field_id(self.right)
                     .filter(|right| right.id() != condition.id())
                 {
-                    hold(byte_range(right)?);
+                    hold(condition, byte_range(right)?)?;
                 }
             } else if kind != self.parenthesized {
                 if let Some(holds) = self.part_that_holds(current, condition, found)? {
-                    hold(holds);
+                    hold(condition, holds)?;
                 }
                 return Ok(());
             }
@@ -171,6 +163,78 @@ impl TypeGuards {
             parent = current.parent();
         }
         Ok(())
+    }
+
+    /// Records that the guard and the body of `case K():` run only when the matched name held
+    /// the class, and the same for the name behind `case K() as name`.
+    fn record_class_pattern(
+        &self,
+        visited: Visited<'_, '_>,
+        facts: &mut StaticFactsParts,
+    ) -> Result<(), RiftError> {
+        let clause = visited.syntax_element();
+        // Patterns with a comma behind them match a sequence.
+        let pattern = clause.named_child(0).filter(|pattern| {
+            let behind = pattern.next_sibling();
+            pattern.kind_id() == self.pattern
+                && !pattern.has_error()
+                && behind.is_some_and(|behind| !PythonNodeKind::Comma.matches(behind.kind()))
+        });
+        let body = clause.child_by_field_id(self.consequence);
+        let Some((pattern, body)) = pattern.zip(body) else {
+            return Ok(());
+        };
+        let Some((class, bound)) = self.class_pattern(pattern) else {
+            return Ok(());
+        };
+        let holds = behind(pattern, body)?;
+        let mut hold = |name: Node<'_>, start: Node<'_>| {
+            facts.class_checks.push(PythonClassCheck {
+                name: byte_range(name)?,
+                annotation: byte_range(class)?,
+                // An earlier case can bind the name before this one is tried.
+                condition: ByteRange {
+                    start: byte_range(start)?.start,
+                    end: holds.start,
+                },
+                holds,
+            });
+            Ok::<_, RiftError>(())
+        };
+        if let Some(name) = bound {
+            hold(name, pattern)?;
+        }
+        let statement = visited.parent().and_then(Visited::parent);
+        let subject = statement
+            .map(Visited::syntax_element)
+            .filter(|statement| statement.kind_id() == self.matched)
+            .and_then(|statement| statement.child_by_field_id(self.subject));
+        if let Some(subject) = subject.filter(|subject| {
+            let behind = subject.next_sibling();
+            subject.kind_id() == self.names[0]
+                && behind.is_some_and(|behind| !PythonNodeKind::Comma.matches(behind.kind()))
+        }) {
+            hold(subject, subject)?;
+        }
+        Ok(())
+    }
+
+    /// The class of `K()` or of `K() as name`, and that name.
+    fn class_pattern<'tree>(
+        &self,
+        pattern: Node<'tree>,
+    ) -> Option<(Node<'tree>, Option<Node<'tree>>)> {
+        let mut inner = pattern.named_child(0)?;
+        let mut name = None;
+        if inner.kind_id() == self.as_pattern {
+            name = inner
+                .named_child(1)
+                .filter(|name| name.kind_id() == self.names[0]);
+            inner = inner.named_child(0)?.named_child(0)?;
+        }
+        (inner.kind_id() == self.class_pattern)
+            .then(|| inner.named_child(0))?
+            .map(|class| (class, name))
     }
 
     /// The part of `visited`, or behind it, that runs only when its `condition` is `found`.
@@ -296,39 +360,6 @@ impl TypeGuards {
             (none, name) if name == self.names[0] && none == self.none => Some(right),
             _ => None,
         }
-    }
-
-    fn guard<'tree>(
-        &self,
-        visited: Visited<'_, 'tree>,
-        source: &str,
-    ) -> Option<(Node<'tree>, Node<'tree>, Node<'tree>)> {
-        let statement = visited.syntax_element();
-        let mut condition = statement.child_by_field_id(self.condition)?;
-        while condition.kind_id() == self.parenthesized || condition.kind_id() == self.boolean {
-            condition = if condition.kind_id() == self.boolean {
-                let operator = statement_text(condition.child_by_field_id(self.operator)?, source)?;
-                if !PythonKeyword::Or.matches(operator) {
-                    return None;
-                }
-                condition.child_by_field_id(self.left)?
-            } else {
-                condition.named_child(0)?
-            };
-        }
-        if condition.kind_id() != self.negative
-            || statement.child_by_field_id(self.alternative).is_some()
-        {
-            return None;
-        }
-        let call = condition.child_by_field_id(self.argument)?;
-        let (name, annotation) = self.checked_class(call, source)?;
-        let body = statement.child_by_field_id(self.consequence)?;
-        if !ends_with(body, &self.returns) {
-            return None;
-        }
-        let scope = visited.parent()?.syntax_element();
-        Some((name, annotation, scope))
     }
 
     /// The plain name and the class an `isinstance` call asks for.

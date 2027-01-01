@@ -40,9 +40,7 @@ impl<'source> Index<'source> {
         let place = alias.symbol.name_range?;
         let declaring = self.files.declaring(alias)?;
         let name = declaring.text(place)?;
-        let [binding] = declaring.by_name.get(name)?.as_slice() else {
-            return None;
-        };
+        let binding = declaring.python_only_binding(name)?;
         if binding.name != place || !matches!(binding.kind, StaticBindingKind::PythonAlias { .. }) {
             return None;
         }
@@ -81,7 +79,7 @@ impl<'source> Index<'source> {
             }
             _ => return None,
         }
-        match work.python_lookup(|work| self.python_name(file, value, work))? {
+        match self.python_name_value(file, value, work)? {
             Value::Symbol(target) => Some(target),
             _ => None,
         }
@@ -92,13 +90,11 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         name: &str,
     ) -> Option<&'source StaticBinding> {
-        let [binding] = file.by_name.get(name)?.as_slice() else {
-            return None;
-        };
+        let binding = file.python_only_binding(name)?;
         (file.python_module_binding(binding)
             && !file.python_globals.contains_key(name)
             && !self.python.writes_to(name))
-        .then_some(*binding)
+        .then_some(binding)
     }
 }
 

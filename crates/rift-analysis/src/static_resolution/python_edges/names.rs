@@ -15,7 +15,7 @@ use crate::analyzer::module::python::is_scoped_alias;
 
 /// What one read or written name names.
 #[derive(Clone)]
-enum Name<'source> {
+pub(super) enum Name<'source> {
     /// A name without a declaration that another scope can read: a local, a parameter, a
     /// comprehension name, a builtin.
     Local,
@@ -40,9 +40,55 @@ impl Name<'_> {
     }
 }
 
-/// What the names of modules that one lookup passed through name. A name whose lookup has not
-/// ended is refused, so an import cycle ends.
-type ImportedNames<'index, 'source> = BTreeMap<ModuleName<'index>, Name<'source>>;
+/// The names of modules that one lookup passed through.
+#[derive(Default)]
+struct ImportedNames<'index, 'source> {
+    /// The names whose lookup has not ended, each one asked for by the one before it.
+    open: Vec<OpenName<'index>>,
+    /// What the others name.
+    ended: BTreeMap<ModuleName<'index>, Name<'source>>,
+}
+
+/// A name of a module whose lookup has not ended.
+pub(super) struct OpenName<'index> {
+    name: ModuleName<'index>,
+    /// Whether it waits for a star import of the module.
+    is_starred: bool,
+}
+
+impl<'index> OpenName<'index> {
+    pub(super) const fn new(name: ModuleName<'index>) -> Self {
+        Self {
+            name,
+            is_starred: false,
+        }
+    }
+}
+
+pub(super) fn is_open(open: &[OpenName<'_>], name: ModuleName<'_>) -> bool {
+    open.iter().any(|open| open.name == name)
+}
+
+/// Marks the last name as one that a star import of its module gives.
+pub(super) fn wait_for_star(open: &mut [OpenName<'_>]) {
+    if let Some(last) = open.last_mut() {
+        last.is_starred = true;
+    }
+}
+
+/// Where a lookup that leads back to the open `name` goes on: at the first name from it on
+/// that waits for a star import. The module bound that name before the star import ran, and
+/// `name` got its value from there. It waits no longer, so a cycle ends. `None` when no name
+/// waits.
+pub(super) fn starred_behind<'index>(
+    open: &mut [OpenName<'index>],
+    name: ModuleName<'_>,
+) -> Option<ModuleName<'index>> {
+    let first = open.iter().position(|open| open.name == name)?;
+    let starred = open.iter_mut().skip(first).find(|open| open.is_starred)?;
+    starred.is_starred = false;
+    Some(starred.name)
+}
 
 /// One earlier direct initialization whose scope has other bindings to verify.
 pub(in crate::static_resolution) struct ReassignedLocalRead<'source> {
@@ -462,10 +508,7 @@ impl<'source> Index<'source> {
         let Some(name) = file.text(range) else {
             return Name::Refused;
         };
-        let bindings = file
-            .bindings_around(name, range)
-            .filter(|binding| !matches!(binding.kind, StaticBindingKind::PythonGuard { .. }))
-            .collect::<Vec<_>>();
+        let bindings = file.bindings_around(name, range).collect::<Vec<_>>();
         let selected = match file.python_scope(&bindings, range.start, work) {
             ScopeLookup::Found(selected) => selected,
             ScopeLookup::Missing => return self.python_module_name(file, name, range.start, work),
@@ -544,7 +587,7 @@ impl<'source> Index<'source> {
                     return Name::Refused;
                 };
                 let name = (selected.document.path.as_str(), name);
-                return self.python_exported_name(name, &mut ImportedNames::new(), work);
+                return self.python_exported_name(name, &mut ImportedNames::default(), work);
             }
             StarName::Unknown => return Name::Refused,
         }
@@ -568,13 +611,13 @@ impl<'source> Index<'source> {
         self.python_one_declaration(file, &reached, work)
     }
 
-    fn python_one_declaration(
+    pub(super) fn python_one_declaration(
         &self,
         file: &File<'source>,
         bindings: &[&'source StaticBinding],
         work: &mut Work,
     ) -> Name<'source> {
-        self.python_agreed_name(file, bindings, &mut ImportedNames::new(), work)
+        self.python_agreed_name(file, bindings, &mut ImportedNames::default(), work)
     }
 
     /// The one declaration `bindings` name. Bindings of one scope bind one name, so the ones
@@ -683,14 +726,28 @@ impl<'source> Index<'source> {
         let Some(name) = self.python.follow(path, name) else {
             return Name::Refused;
         };
-        if let Some(known) = followed.get(&name) {
+        if let Some(known) = followed.ended.get(&name) {
             return known.clone();
         }
-        followed.insert(name, Name::Refused);
+        if is_open(&followed.open, name) {
+            let Some(before) = starred_behind(&mut followed.open, name) else {
+                return Name::Refused;
+            };
+            let file = self.files.names(before.0);
+            let named =
+                file.and_then(|file| self.python_own_export(file, before.1, followed, work));
+            // Another binding can lead back to the same name.
+            for open in &mut followed.open {
+                open.is_starred |= open.name == before;
+            }
+            return named.unwrap_or(Name::Refused);
+        }
+        followed.open.push(OpenName::new(name));
         let named = self
             .python_module_export(name, followed, work)
             .unwrap_or(Name::Refused);
-        followed.insert(name, named.clone());
+        followed.open.pop();
+        followed.ended.insert(name, named.clone());
         named
     }
 
@@ -701,6 +758,27 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Name<'source>> {
         let file = self.files.names(path)?;
+        if let StarName::Module(starred) = self.python_star_passed_on(file, name, work) {
+            if !self.python_module_slot_available(file, name, work) {
+                return None;
+            }
+            wait_for_star(&mut followed.open);
+            let file = self.python_export_file(starred, name, work)?;
+            let name = (file.document.path.as_str(), name);
+            return work
+                .python_lookup(|work| Some(self.python_exported_name(name, followed, work)));
+        }
+        self.python_own_export(file, name, followed, work)
+    }
+
+    /// What the bindings of `name` in the module `file` name, without its star imports.
+    fn python_own_export<'index>(
+        &'index self,
+        file: &'index File<'source>,
+        name: &'index str,
+        followed: &mut ImportedNames<'index, 'source>,
+        work: &mut Work,
+    ) -> Option<Name<'source>> {
         let bindings = file.python_held_bindings(name);
         if bindings.is_empty() {
             let identity = file.qualified_target(".")?.admitted_identity()?;
@@ -733,7 +811,7 @@ impl<'source> Index<'source> {
     }
 }
 
-fn imports(binding: &StaticBinding) -> bool {
+pub(super) fn imports(binding: &StaticBinding) -> bool {
     matches!(
         binding.kind,
         StaticBindingKind::PythonImport { .. } | StaticBindingKind::PythonModule { .. }
@@ -741,10 +819,7 @@ fn imports(binding: &StaticBinding) -> bool {
 }
 
 fn physical_local_binding(binding: &StaticBinding) -> bool {
-    !matches!(
-        binding.kind,
-        StaticBindingKind::PythonGuard { .. } | StaticBindingKind::PythonMemberWrite { .. }
-    )
+    !matches!(binding.kind, StaticBindingKind::PythonMemberWrite { .. })
 }
 
 /// Whether a binding of a function scope declares or imports what it names.
@@ -997,14 +1072,25 @@ impl<'source> File<'source> {
             })
     }
 
+    /// Every binding of a name.
+    pub(super) fn python_bindings(
+        &self,
+        name: &str,
+    ) -> impl Iterator<Item = &'source StaticBinding> {
+        self.by_name.get(name).into_iter().flatten().copied()
+    }
+
+    /// The only binding of a name.
+    pub(super) fn python_only_binding(&self, name: &str) -> Option<&'source StaticBinding> {
+        let mut bindings = self.python_bindings(name);
+        let binding = bindings.next()?;
+        bindings.next().is_none().then_some(binding)
+    }
+
     /// The bindings of a name in module statements.
     pub(super) fn python_module_bindings(&self, name: &str) -> Vec<&'source StaticBinding> {
-        let bindings = self.by_name.get(name).into_iter().flatten().copied();
-        bindings
-            .filter(|binding| {
-                self.python_module_binding(binding)
-                    && !matches!(binding.kind, StaticBindingKind::PythonGuard { .. })
-            })
+        self.python_bindings(name)
+            .filter(|binding| self.python_module_binding(binding))
             .collect()
     }
 

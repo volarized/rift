@@ -66,21 +66,33 @@ impl<'source> Index<'source> {
         }
         self.python.writes(name).all(|(path, range)| {
             work.charge();
-            let (written, instance_write) = match self.python_written_receiver(path, range, work) {
+            let receiver = self.python_written_receiver(path, range, work);
+            let (written, instance_write, checked) = match receiver {
                 Some(Value::Symbol(target))
                     if target.symbol.kinds.contains(&SymbolKind::Module) =>
                 {
                     return true;
                 }
-                Some(Value::Symbol(target)) => (target, false),
-                Some(Value::Instance(target)) if instance && !property => (target, true),
-                // A writer static lookup cannot resolve is not attributed to this class.
-                Some(Value::Instance(_) | Value::Member { .. } | Value::Module(_)) | None => {
-                    return true;
+                Some(Value::Symbol(target)) => (target, false, Vec::new()),
+                Some(Value::Instance(target)) if instance && !property => {
+                    (target, true, Vec::new())
                 }
+                Some(Value::Checked { class, checked }) if instance && !property => {
+                    (class, true, checked)
+                }
+                // A writer static lookup cannot resolve is not attributed to this class.
+                Some(
+                    Value::Instance(_)
+                    | Value::Checked { .. }
+                    | Value::Member { .. }
+                    | Value::Module(_),
+                )
+                | None => return true,
             };
-            self.python_slot_relation(class, written, declaration, instance_write, work)
-                == Some(false)
+            std::iter::once(written).chain(checked).all(|written| {
+                self.python_slot_relation(class, written, declaration, instance_write, work)
+                    == Some(false)
+            })
         })
     }
 

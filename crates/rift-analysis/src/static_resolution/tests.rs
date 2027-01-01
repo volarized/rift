@@ -5366,7 +5366,7 @@ fn rust_shadowed_value_and_conditional_module_do_not_reach_decoys() {
 }
 
 #[test]
-fn test_python_static_receiver_depth_declines_without_blocking_later_reads() {
+fn test_python_static_receivers_are_known_to_the_end_of_a_chain() {
     let deep = ".again()".repeat(40);
     let source = format!(
         "class Value:\n    count: int\n    def again(self) -> 'Value': return self\ndef deep(value: Value): return value{deep}.count\ndef short(value: Value): return value.again().count\n"
@@ -5380,14 +5380,19 @@ fn test_python_static_receiver_depth_declines_without_blocking_later_reads() {
                 && edge.edge_kind.is_none()
                 && target(edge) == "rift://symbol/python/main#Value/count"
         })
+        .map(|edge| {
+            edge.edge_from
+                .as_ref()
+                .map(rift_protocol::identity::SymbolAddress::as_str)
+        })
         .collect::<Vec<_>>();
-    assert_eq!(reads.len(), 1, "{result:?}");
     assert_eq!(
-        reads[0]
-            .edge_from
-            .as_ref()
-            .map(rift_protocol::identity::SymbolAddress::as_str),
-        Some("rift://symbol/python/main#short")
+        reads,
+        [
+            Some("rift://symbol/python/main#deep"),
+            Some("rift://symbol/python/main#short"),
+        ],
+        "{result:?}"
     );
 }
 
@@ -5927,18 +5932,14 @@ fn test_python_static_module_chains_and_decorated_calls_keep_their_owners() {
 
 #[test]
 fn test_python_static_constructor_bindings_follow_named_members_only() {
-    let source = "class Value:\n    def run(self): pass\nclass Owner:\n    def __init__(self): self.value = Value()\n    def run(self): self.value.run()\ndef factory(): return Value()\ndef root():\n    value.run()\n    value = Value()\n    value.run()\n    unknown = factory()\n    unknown.run()\n    first, second = Value()\n    first.run()\n    second.run()\n";
+    let source = "class Value:\n    def run(self): pass\nclass Owner:\n    def __init__(self): self.value = Value()\n    def run(self): self.value.run()\ndef factory(): return Value()\ndef root():\n    value.run()\n    value = Value()\n    value.run()\n    made = factory()\n    made.run()\n    first, second = Value()\n    first.run()\n    second.run()\n";
     let result = resolution("python", &[("main.py", source)], &[]);
     let methods = calls(&result, "main.py")
         .filter(|call| target_path_ends_with(call, &["run"]))
         .map(target)
         .collect::<Vec<_>>();
     assert_eq!(
-        methods,
-        [
-            "rift://symbol/python/main#Value/run",
-            "rift://symbol/python/main#Value/run"
-        ],
+        methods, ["rift://symbol/python/main#Value/run"; 3],
         "{result:?}"
     );
 }

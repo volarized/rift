@@ -1,11 +1,128 @@
-//! Python receiver types established by guards over conditionally assigned values.
+//! Python receiver types established by guards over checked and conditionally assigned values.
 
-use rift_syntax::{ByteRange, StaticBinding, StaticBindingKind};
+use std::cmp::Reverse;
+use std::collections::BTreeSet;
 
-use super::super::{File, Index, Work};
-use super::{ReceiverJoin, Scope};
+use rift_syntax::{ByteRange, PythonBuiltin, PythonClassCheck, StaticBinding, StaticBindingKind};
+
+use super::super::{File, Index, Target, Work};
+use super::star_imports::StarName;
+use super::{ReceiverJoin, Scope, ScopeLookup, Value};
 
 impl<'source> Index<'source> {
+    /// What `name` holds at `position`, where its binding gives it `value` and `isinstance`
+    /// checks before the read can tell more. A check for a class that is no declaration of the
+    /// selected sources tells nothing.
+    pub(super) fn python_checked_value(
+        &self,
+        file: &File<'source>,
+        name: &str,
+        position: u64,
+        mut value: Option<Value<'source>>,
+        work: &mut Work,
+    ) -> Option<Value<'source>> {
+        for check in self.python_checks(file, name, position, work).iter().rev() {
+            if let Some(checked) = self.python_annotation(file, check.annotation, work) {
+                value = Some(self.python_narrowed(value, checked, work));
+            }
+        }
+        value
+    }
+
+    /// The `isinstance` checks that hold for a read of `name` at `position`, the closest one
+    /// first, and one for each class as written.
+    fn python_checks(
+        &self,
+        file: &File<'source>,
+        name: &str,
+        position: u64,
+        work: &mut Work,
+    ) -> Vec<PythonClassCheck> {
+        let mut checks = file
+            .python_checks_around(position)
+            .filter(|check| file.text(check.name) == Some(name))
+            .copied()
+            .collect::<Vec<_>>();
+        if checks.is_empty() || file.blocked(position) {
+            return Vec::new();
+        }
+        let around = ByteRange {
+            start: position,
+            end: position.saturating_add(1),
+        };
+        let bindings = file.bindings_around(name, around).collect::<Vec<_>>();
+        let scope = match file.python_scope(&bindings, position, work) {
+            ScopeLookup::Found(selected) => Some(selected.scope),
+            ScopeLookup::Missing => None,
+            ScopeLookup::Blocked => return Vec::new(),
+        };
+        checks.sort_unstable_by_key(|check| Reverse(check.name.start));
+        let mut classes = BTreeSet::new();
+        let checks = checks
+            .into_iter()
+            // A smaller scope binds a name of its own.
+            .filter(|check| {
+                scope.is_none_or(|scope| {
+                    let holds = |part| scope.module || scope.range.encloses(part);
+                    holds(check.name) && holds(check.holds)
+                })
+            })
+            .filter(|check| classes.insert(file.text(check.annotation)))
+            // What ends a check ends the ones before it.
+            .take_while(|check| file.python_guard_available(check, position, work))
+            .collect::<Vec<_>>();
+        let builtin = PythonBuiltin::Isinstance.as_str();
+        // A star import can bind the `isinstance` a check reads.
+        if !checks.is_empty()
+            && !matches!(
+                self.python_star(file, builtin, position, work),
+                StarName::None
+            )
+        {
+            return Vec::new();
+        }
+        checks
+    }
+
+    /// What `value` is once a check found it to be an instance of `checked`: one of `checked`
+    /// in place of the classes that it inherits, beside the others. A class object and a
+    /// module keep the members they have.
+    fn python_narrowed(
+        &self,
+        value: Option<Value<'source>>,
+        checked: Target<'source>,
+        work: &mut Work,
+    ) -> Value<'source> {
+        let Some(value) = value else {
+            return Value::Instance(checked);
+        };
+        let (class, mut known) = match self.python_receiver(value.clone(), work) {
+            None => return Value::Instance(checked),
+            Some(Value::Instance(class)) => (class, Vec::new()),
+            Some(Value::Checked { class, checked }) => (class, checked),
+            Some(Value::Symbol(_) | Value::Member { .. } | Value::Module(_)) => return value,
+        };
+        let is_known = |class: &Target<'source>| self.python_inherits(*class, checked);
+        if is_known(&class) || known.iter().any(is_known) {
+            return value;
+        }
+        known.retain(|class| !self.python_inherits(checked, *class));
+        let class = if self.python_inherits(checked, class) {
+            checked
+        } else {
+            known.push(checked);
+            class
+        };
+        if known.is_empty() {
+            Value::Instance(class)
+        } else {
+            Value::Checked {
+                class,
+                checked: known,
+            }
+        }
+    }
+
     pub(super) fn python_guarded_receiver(
         &self,
         file: &File<'source>,

@@ -4,6 +4,9 @@ mod guards;
 mod initializers;
 mod lists;
 mod names;
+mod operations;
+mod return_flow;
+mod returns;
 
 pub(super) use names::{NameRows, Names};
 
@@ -13,12 +16,24 @@ use rift_error::RiftError;
 use tree_sitter::Node;
 
 use super::{
-    PythonPosition, StaticBinding, StaticBindingKind, StaticCallee, StaticFactsParts,
-    StaticReference, call, field, identifier, kind,
+    PythonBranch, PythonPosition, PythonResult, StaticBinding, StaticBindingKind, StaticCallee,
+    StaticFactsParts, StaticReference, call, field, identifier, kind,
 };
 use crate::ByteRange;
 use crate::extract::{Visited, byte_range};
 use crate::{PythonKeyword, PythonName, PythonNodeKind};
+
+/// The decorators that leave an `async` function one.
+const COROUTINE_DECORATORS: [PythonName; 8] = [
+    PythonName::Abstractmethod,
+    PythonName::Abstractproperty,
+    PythonName::CachedProperty,
+    PythonName::Classmethod,
+    PythonName::Overload,
+    PythonName::Override,
+    PythonName::Property,
+    PythonName::Staticmethod,
+];
 
 /// Where a target stands in the target of its statement.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,6 +83,8 @@ pub(super) struct EdgePythonKinds {
     left: u16,
     right: u16,
     guards: guards::TypeGuards,
+    returns: returns::ReturnKinds,
+    operations: operations::OperationKinds,
     names: names::NameKinds,
     alternative: u16,
     return_type: u16,
@@ -78,6 +95,9 @@ pub(super) struct EdgePythonKinds {
     /// Compound statements and clauses a class body may define methods under.
     conditional: [u16; 6],
     block: u16,
+    if_statement: u16,
+    try_statement: u16,
+    except_clause: u16,
 }
 
 pub(super) fn edge_python_kinds() -> &'static EdgePythonKinds {
@@ -156,7 +176,12 @@ pub(super) fn edge_python_kinds() -> &'static EdgePythonKinds {
             left: field("left"),
             right: field("right"),
             guards: guards::TypeGuards::new(&grammar),
+            returns: returns::ReturnKinds::new(&grammar),
+            operations: operations::OperationKinds::new(&grammar),
             names: names::NameKinds::new(&grammar),
+            if_statement: id(PythonNodeKind::IfStatement),
+            try_statement: id(PythonNodeKind::TryStatement),
+            except_clause: id(PythonNodeKind::ExceptClause),
             alternative: field("alternative"),
             return_type: field("return_type"),
             parameter_list: field("parameters"),
@@ -202,7 +227,8 @@ impl EdgePythonKinds {
         }
         if id == self.call {
             if let Some(callee) = syntax_element.child_by_field_id(self.function) {
-                let call = call(syntax_element, callee, self.edge_callee(callee)?)?;
+                let form = self.edge_callee(callee, facts)?;
+                let call = call(syntax_element, callee, form)?;
                 self.edge_initializer_keywords(syntax_element, call, source, facts)?;
                 facts.calls.push(call);
             }
@@ -215,16 +241,15 @@ impl EdgePythonKinds {
                     [self.identifier, self.attribute].contains(&expression.kind_id())
                 })
             {
-                facts
-                    .calls
-                    .push(call(expression, expression, self.edge_callee(expression)?)?);
+                let form = self.edge_callee(expression, facts)?;
+                facts.calls.push(call(expression, expression, form)?);
             }
         } else if self.definitions.contains(&id) {
             if id == self.definitions[1] {
                 names.class(byte_range(syntax_element)?);
                 self.edge_initializer(visited, source, facts)?;
             }
-            self.edge_definition(visited, facts)?;
+            self.edge_definition(visited, source, facts)?;
         } else if self.imports.contains(&id) {
             self.edge_import(visited, facts)?;
         } else if self.parameters.contains(&id) {
@@ -265,25 +290,43 @@ impl EdgePythonKinds {
         } else if id == self.unsupported
             && let Some(scope) = edge_enclosing(visited, &self.scopes)
         {
-            facts.unsupported_bindings.push(self.scope_range(scope)?);
-            if let Some(module) = visited
-                .parent()
-                .and_then(|parent| parent.syntax_element().child_by_field_id(self.module))
-            {
-                facts.bindings.push(self.scoped_binding(
-                    syntax_element,
-                    scope,
-                    self.scope_range(scope)?.start,
-                    StaticBindingKind::PythonImport {
-                        module: byte_range(module)?,
-                        export: None,
-                    },
-                )?);
-            }
+            self.edge_star_import(visited, scope, facts)?;
         }
         self.guards.record(visited, source, facts)?;
         self.edge_reference(visited, source, facts, names)?;
         self.edge_pattern_path(visited, facts)?;
+        Ok(())
+    }
+
+    /// Records what nothing tells the names of, and the module when it is a star import.
+    fn edge_star_import(
+        &self,
+        visited: Visited<'_, '_>,
+        scope: Node<'_>,
+        facts: &mut StaticFactsParts,
+    ) -> Result<(), RiftError> {
+        facts.unsupported_bindings.push(self.scope_range(scope)?);
+        let statement = visited.parent();
+        let Some(module) = statement
+            .and_then(|statement| statement.syntax_element().child_by_field_id(self.module))
+        else {
+            return Ok(());
+        };
+        // A star import in a branch may not run, so it counts from its own place on.
+        let around = statement.and_then(Visited::parent);
+        let around = around.map(Visited::syntax_element);
+        let star = visited.syntax_element();
+        let available = if around.is_some_and(|around| around.id() == scope.id()) {
+            self.scope_range(scope)?.start
+        } else {
+            byte_range(star)?.end
+        };
+        let kind = StaticBindingKind::PythonImport {
+            module: byte_range(module)?,
+            export: None,
+        };
+        let binding = self.scoped_binding(star, scope, available, kind)?;
+        facts.bindings.push(binding);
         Ok(())
     }
 
@@ -450,18 +493,22 @@ impl EdgePythonKinds {
         Ok(())
     }
 
-    fn edge_callee(&self, callee: Node<'_>) -> Result<StaticCallee, RiftError> {
+    fn edge_callee(
+        &self,
+        callee: Node<'_>,
+        facts: &mut StaticFactsParts,
+    ) -> Result<StaticCallee, RiftError> {
         if callee.kind_id() == self.identifier {
             return Ok(StaticCallee::Direct);
         }
         if callee.kind_id() == self.attribute {
-            let receiver = callee.child_by_field_id(self.object).filter(|value| {
-                [self.identifier, self.attribute, self.call].contains(&value.kind_id())
-            });
+            let receiver = callee.child_by_field_id(self.object);
             let member = callee
                 .child_by_field_id(self.member)
                 .and_then(|value| identifier(value, self.identifier));
-            if let Some((receiver, member)) = receiver.zip(member) {
+            if let Some((receiver, member)) = receiver.zip(member)
+                && self.operations.record(receiver, facts)?
+            {
                 return Ok(StaticCallee::Member {
                     receiver: byte_range(receiver)?,
                     member: byte_range(member)?,
@@ -474,6 +521,7 @@ impl EdgePythonKinds {
     fn edge_definition(
         &self,
         visited: Visited<'_, '_>,
+        source: &str,
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
         let syntax_element = visited.syntax_element();
@@ -481,6 +529,16 @@ impl EdgePythonKinds {
         let scope = edge_enclosing(visited, &self.scopes);
         if let Some((name, scope)) = name.zip(scope) {
             let annotation = syntax_element.child_by_field_id(self.return_type);
+            let is_decorated = visited
+                .parent()
+                .is_some_and(|parent| parent.syntax_element().kind_id() == self.decorated);
+            // A decorator can put anything in place of the function.
+            if annotation.is_none()
+                && !is_decorated
+                && syntax_element.kind_id() == self.definitions[0]
+            {
+                self.returns.record(syntax_element, name, source, facts)?;
+            }
             let kind = match annotation {
                 Some(annotation) if syntax_element.kind_id() == self.definitions[0] => {
                     StaticBindingKind::PythonFunction {
@@ -489,6 +547,7 @@ impl EdgePythonKinds {
                             .edge_function_decorator(visited)
                             .map(byte_range)
                             .transpose()?,
+                        result: self.edge_function_result(visited, source),
                     }
                 }
                 _ => StaticBindingKind::Local,
@@ -506,6 +565,32 @@ impl EdgePythonKinds {
         self.edge_evaluated_outside(syntax_element, facts)
     }
 
+    fn edge_function_result(&self, visited: Visited<'_, '_>, source: &str) -> PythonResult {
+        if !self.returns.is_coroutine(visited.syntax_element()) {
+            return PythonResult::Value;
+        }
+        let decorated = visited.parent().map(Visited::syntax_element);
+        let Some(decorated) = decorated.filter(|around| around.kind_id() == self.decorated) else {
+            return PythonResult::Coroutine;
+        };
+        let mut cursor = decorated.walk();
+        let mut decorators = decorated
+            .named_children(&mut cursor)
+            .filter(|element| element.kind_id() == self.decorator);
+        let is_kept = decorators.all(|decorator| {
+            let written = decorator.named_child(0);
+            let written = written.and_then(|written| source.get(written.byte_range()));
+            let name = written.and_then(|written| written.rsplit('.').next());
+            let name = name.and_then(PythonName::parse);
+            name.is_some_and(|name| COROUTINE_DECORATORS.contains(&name))
+        });
+        if is_kept {
+            PythonResult::Coroutine
+        } else {
+            PythonResult::Unknown
+        }
+    }
+
     fn edge_function_decorator<'tree>(&self, visited: Visited<'_, 'tree>) -> Option<Node<'tree>> {
         let decorated = visited.parent()?.syntax_element();
         if decorated.kind_id() != self.decorated {
@@ -516,8 +601,8 @@ impl EdgePythonKinds {
             .named_children(&mut cursor)
             .filter(|element| element.kind_id() == self.decorator);
         let expression = decorators.next()?.named_child(0)?;
-        (decorators.next().is_none() && expression.kind_id() == self.identifier)
-            .then_some(expression)
+        let is_named = [self.identifier, self.attribute].contains(&expression.kind_id());
+        (decorators.next().is_none() && is_named).then_some(expression)
     }
 
     fn edge_import(
@@ -903,22 +988,8 @@ impl EdgePythonKinds {
                         names::BodyBindingKind::Local,
                     );
                 }
-                let kind = self.edge_assignment_kind(visited, target, place)?;
-                let available = match kind {
-                    StaticBindingKind::PythonInstance { .. }
-                    | StaticBindingKind::PythonAlias { .. }
-                    | StaticBindingKind::PythonUnpacked { .. }
-                    | StaticBindingKind::PythonEmptyList
-                    | StaticBindingKind::PythonNone => byte_range(visited.syntax_element())?.end,
-                    // The loop body reads each element after the iterated value. A
-                    // comprehension writes its result before the value.
-                    StaticBindingKind::PythonElement { iterable, .. }
-                        if visited.syntax_element().kind_id() == self.assignment[2] =>
-                    {
-                        iterable.end
-                    }
-                    _ => self.scope_range(scope)?.start,
-                };
+                let kind = self.edge_assignment_kind(visited, target, place, facts)?;
+                let available = self.edge_available(statement, scope, place, kind)?;
                 facts
                     .bindings
                     .push(self.scoped_binding(target, scope, available, kind)?);
@@ -937,7 +1008,7 @@ impl EdgePythonKinds {
                         },
                     )?);
                 }
-                let kind = self.edge_assignment_kind(visited, target, place)?;
+                let kind = self.edge_assignment_kind(visited, target, place, facts)?;
                 if kind != StaticBindingKind::Shadow {
                     facts.bindings.push(self.scoped_binding(
                         target,
@@ -951,6 +1022,42 @@ impl EdgePythonKinds {
             }
         }
         Ok(())
+    }
+
+    /// The position from which on a name of `scope` holds what `statement` gives it.
+    fn edge_available(
+        &self,
+        statement: Node<'_>,
+        scope: Node<'_>,
+        place: TargetPlace,
+        kind: StaticBindingKind,
+    ) -> Result<u64, RiftError> {
+        let is_plain = place == TargetPlace::Whole
+            && statement.kind_id() == self.assignment[0]
+            && statement
+                .child_by_field_id(self.right)
+                .is_some_and(|value| self.operations.is_plain(value));
+        let is_function = [self.scopes[1], self.scopes[3]].contains(&scope.kind_id());
+        Ok(match kind {
+            StaticBindingKind::PythonUnpacked { .. }
+            | StaticBindingKind::PythonEmptyList
+            | StaticBindingKind::PythonNone { .. } => byte_range(statement)?.end,
+            // A name of a module or a class can be read above its statement: by a function
+            // that runs later, or in an annotation.
+            StaticBindingKind::PythonInstance { .. } | StaticBindingKind::PythonAlias { .. }
+                if is_plain || is_function =>
+            {
+                byte_range(statement)?.end
+            }
+            // The loop body reads each element after the iterated value. A comprehension
+            // writes its result before the value.
+            StaticBindingKind::PythonElement { iterable, .. }
+                if statement.kind_id() == self.assignment[2] =>
+            {
+                iterable.end
+            }
+            _ => self.scope_range(scope)?.start,
+        })
     }
 
     /// Queues the targets one pattern holds, with the part of the value each takes.
@@ -984,6 +1091,7 @@ impl EdgePythonKinds {
         visited: Visited<'_, '_>,
         target: Node<'_>,
         place: TargetPlace,
+        facts: &mut StaticFactsParts,
     ) -> Result<StaticBindingKind, RiftError> {
         let assignment = visited.syntax_element();
         let position = match place {
@@ -994,6 +1102,7 @@ impl EdgePythonKinds {
         if self.assignment[2..].contains(&assignment.kind_id()) {
             return match assignment.child_by_field_id(self.right) {
                 Some(iterable) if target.kind_id() == self.identifier => {
+                    self.operations.record(iterable, facts)?;
                     Ok(StaticBindingKind::PythonElement {
                         iterable: byte_range(iterable)?,
                         position,
@@ -1002,14 +1111,23 @@ impl EdgePythonKinds {
                 _ => Ok(StaticBindingKind::Shadow),
             };
         }
+        if assignment.kind_id() == self.named
+            && let Some(value) = assignment.child_by_field_id(self.default_value)
+        {
+            return self.edge_value_kind(value, facts);
+        }
         if assignment.kind_id() != self.assignment[0] {
             return Ok(StaticBindingKind::Shadow);
         }
         if let Some(position) = position {
             return match assignment.child_by_field_id(self.right) {
-                Some(value)
-                    if [self.identifier, self.attribute, self.call].contains(&value.kind_id()) =>
-                {
+                Some(value) if self.operations.is_display(value) => {
+                    match self.operations.displayed(value, position) {
+                        Some(part) => self.edge_value_kind(part, facts),
+                        None => Ok(StaticBindingKind::Shadow),
+                    }
+                }
+                Some(value) if self.operations.record(value, facts)? => {
                     Ok(StaticBindingKind::PythonUnpacked {
                         value: byte_range(value)?,
                         position,
@@ -1029,7 +1147,8 @@ impl EdgePythonKinds {
             assigned = next.child_by_field_id(self.right);
         }
         if assigned.is_some_and(|value| value.kind_id() == self.none && !value.is_missing()) {
-            return Ok(StaticBindingKind::PythonNone);
+            let branch = self.edge_branch(visited)?;
+            return Ok(StaticBindingKind::PythonNone { branch });
         }
         let chained = visited
             .parent()
@@ -1046,24 +1165,60 @@ impl EdgePythonKinds {
         {
             return Ok(StaticBindingKind::PythonEmptyList);
         }
-        let constructor = assignment
-            .child_by_field_id(self.right)
-            .filter(|value| value.kind_id() == self.call)
-            .and_then(|call| call.child_by_field_id(self.function))
-            .filter(|callee| [self.identifier, self.attribute].contains(&callee.kind_id()));
-        match constructor {
-            Some(constructor) => Ok(StaticBindingKind::PythonInstance {
-                constructor: byte_range(constructor)?,
-            }),
-            None => match assignment.child_by_field_id(self.right) {
-                Some(value) if [self.identifier, self.attribute].contains(&value.kind_id()) => {
-                    Ok(StaticBindingKind::PythonAlias {
-                        value: byte_range(value)?,
-                    })
-                }
-                _ => Ok(StaticBindingKind::Shadow),
-            },
+        match assignment.child_by_field_id(self.right) {
+            Some(value) => self.edge_value_kind(value, facts),
+            None => Ok(StaticBindingKind::Shadow),
         }
+    }
+
+    /// What a name holds that `value` is assigned to.
+    fn edge_value_kind(
+        &self,
+        value: Node<'_>,
+        facts: &mut StaticFactsParts,
+    ) -> Result<StaticBindingKind, RiftError> {
+        if value.kind_id() == self.call {
+            let constructor = value
+                .child_by_field_id(self.function)
+                .filter(|callee| [self.identifier, self.attribute].contains(&callee.kind_id()));
+            return match constructor {
+                Some(constructor) => Ok(StaticBindingKind::PythonInstance {
+                    constructor: byte_range(constructor)?,
+                }),
+                None => Ok(StaticBindingKind::Shadow),
+            };
+        }
+        if self.operations.record(value, facts)? {
+            return Ok(StaticBindingKind::PythonAlias {
+                value: byte_range(value)?,
+            });
+        }
+        Ok(StaticBindingKind::Shadow)
+    }
+}
+
+impl EdgePythonKinds {
+    /// The branch of an `if` or the `except` of a `try` that `visited` stands in, in the same
+    /// scope.
+    fn edge_branch(&self, visited: Visited<'_, '_>) -> Result<Option<PythonBranch>, RiftError> {
+        let mut clause = visited;
+        // Each step ascends within the admitted tree.
+        while let Some(statement) = clause.parent() {
+            let (around, part) = (statement.syntax_element(), clause.syntax_element());
+            let kind = around.kind_id();
+            if self.scopes.contains(&kind) {
+                break;
+            }
+            let is_except = kind == self.try_statement && part.kind_id() == self.except_clause;
+            if kind == self.if_statement || is_except {
+                return Ok(Some(PythonBranch {
+                    statement: byte_range(around)?,
+                    clause: byte_range(part)?,
+                }));
+            }
+            clause = statement;
+        }
+        Ok(None)
     }
 }
 
