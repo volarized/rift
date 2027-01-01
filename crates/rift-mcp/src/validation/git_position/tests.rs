@@ -276,9 +276,8 @@ async fn named_files_are_published_while_git_holds_its_index_lock() -> TestResul
     Ok(())
 }
 
-/// A new directory, a changed ignore file and a rescan ask for the whole workspace, which
-/// waits while Git holds `index.lock`. The files named beside them are published without
-/// that wait, and the whole comparison follows once the lock is gone.
+/// Directory and ignore events queue whole work. A rescan requests a background
+/// comparison. Both leave named files free to publish under the Git lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn files_named_beside_whole_work_are_published_under_the_index_lock() -> TestResult {
     for case in ["a new directory", "an ignore file", "a rescan"] {
@@ -290,6 +289,7 @@ async fn files_named_beside_whole_work_are_published_under_the_index_lock() -> T
         init(&root);
         fs::write(root.join("lib.rs"), "pub fn before() {}\n")?;
         fs::write(root.join("hidden.rs"), "pub fn hidden() {}\n")?;
+        fs::write(root.join("silent.rs"), "pub fn silent() {}\n")?;
         commit_all(&root, "add the sources");
         let (context, invalidations) = initial_preparation_context(&root)?;
         let validation = Arc::clone(&context.validation);
@@ -321,7 +321,10 @@ async fn files_named_beside_whole_work_are_published_under_the_index_lock() -> T
                 fs::write(root.join(".gitignore"), "hidden.rs\n")?;
                 Event::new(EventKind::Create(CreateKind::File)).add_path(root.join(".gitignore"))
             }
-            _ => Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan),
+            _ => {
+                fs::write(root.join("silent.rs"), "pub fn missed() {}\n")?;
+                Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan)
+            }
         };
         // The files are named before and after the whole observation.
         validation.observe_paths([ProjectPath::new("lib.rs")?])?;
@@ -337,27 +340,53 @@ async fn files_named_beside_whole_work_are_published_under_the_index_lock() -> T
         })
         .await?;
         assert!(lock.exists());
-        assert!(
-            validation.locked_pending().covers_whole_workspace(),
-            "{case}: the whole work waits for the lock"
-        );
-        assert!(
-            published.read().await.current.epoch < validation.observed_epoch(),
-            "{case}: the publication does not answer the whole observation"
-        );
-
-        fs::remove_file(&lock)?;
-        until(
-            "the whole work is answered once the lock is gone",
-            async || published.read().await.current.epoch >= validation.observed_epoch(),
-        )
-        .await?;
+        if case == "a rescan" {
+            check_rescan_under_lock(&validation, &published, &lock).await?;
+        } else {
+            assert!(
+                validation.locked_pending().covers_whole_workspace(),
+                "{case}: the whole work waits for the lock"
+            );
+            assert!(
+                published.read().await.current.epoch < validation.observed_epoch(),
+                "{case}: the publication does not answer the whole observation"
+            );
+            fs::remove_file(&lock)?;
+            until(
+                "the whole work is answered once the lock is gone",
+                async || published.read().await.current.epoch >= validation.observed_epoch(),
+            )
+            .await?;
+        }
         let after = Arc::clone(&published.read().await.current);
         let hidden = after.reads.workspace_index().symbols("hidden")?.len();
         assert_eq!(hidden, usize::from(case != "an ignore file"), "{case}");
         validation.cancellation.cancel();
         tokio::time::timeout(STEP_MAX, supervisor).await??;
     }
+    Ok(())
+}
+
+async fn check_rescan_under_lock(
+    validation: &IndexValidation,
+    published: &tokio::sync::RwLock<super::super::IndexState>,
+    lock: &Path,
+) -> TestResult {
+    assert!(!validation.locked_pending().covers_whole_workspace());
+    let current = Arc::clone(&published.read().await.current);
+    assert_eq!(current.reads.workspace_index().symbols("silent")?.len(), 1);
+    fs::remove_file(lock)?;
+    // No event names silent.rs. Only the requested check can find
+    // this edit before the first periodic validation.
+    until("the rescan finds the unreported edit", async || {
+        let current = Arc::clone(&published.read().await.current);
+        current
+            .reads
+            .workspace_index()
+            .symbols("missed")
+            .is_ok_and(|symbols| symbols.len() == 1)
+    })
+    .await?;
     Ok(())
 }
 

@@ -117,8 +117,7 @@ impl Default for Comparison {
     }
 }
 
-/// A worker can take this check while waiting for part of a read on another
-/// worker. Return to that read as soon as the check sees it.
+/// Give way between files until the check has spent its pause budget.
 struct CheckPause<'a> {
     gate: &'a CollectionGate,
     can_pause: bool,
@@ -128,7 +127,7 @@ struct CheckPause<'a> {
 
 impl CheckPause<'_> {
     fn is_cancelled(&self) -> bool {
-        if self.can_pause && self.gate.is_urgent() && !self.gate.memory.under_pressure() {
+        if self.can_pause && self.gate.is_urgent() {
             self.yielded.store(true, Ordering::Relaxed);
         }
         self.cancellation.is_cancelled() || self.yielded.load(Ordering::Relaxed)
@@ -226,9 +225,10 @@ impl Found {
         let mut last = last
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let limits = current.configuration.index_limits(limits)?;
         let (indexed, visible) = capture_visible_file_states_retaining_with_languages_cancellable(
             root,
-            current.configuration.index_limits(limits)?,
+            limits,
             &current.configuration.source_visibility(),
             (
                 &current.configuration.text_inclusion(),
@@ -253,16 +253,42 @@ impl Found {
             .paths()
             .map(|path| (path.clone(), visible.get(path)))
             .collect();
-        let paths: BTreeSet<_> = changes
+        let mut paths: BTreeSet<_> = changes
             .paths()
             .chain(visible_changes.paths())
             .cloned()
             .collect();
+        // Ignore rules can change for paths that do not exist yet. Compare
+        // the rules of this discovery before trusting the next named event.
+        let mut rules_moved = false;
+        if current.preparation.is_none()
+            && let Some(policy) = last.discovered_policy(root, limits)?
+        {
+            rules_moved = current
+                .source_policy
+                .as_deref()
+                .is_none_or(|held| !policy.same_inclusion_rules(held));
+            // A file past the size bound has a warning instead of a key.
+            let refused = current
+                .visible_refused
+                .keys()
+                .chain(indexed.left_out())
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            if !refused.is_empty()
+                && let Some(records) =
+                    super::observed_records(root, &current.reads, &refused, &policy)
+            {
+                let moved = PathChanges::resolve(records, |path| current.file_record(path));
+                paths.extend(moved.paths().cloned());
+            }
+        }
         let build_paths_moved =
             !super::captured_build_paths_match(root, &current.reads, &|| pause.is_cancelled())?;
         let configuration = configuration_file_state(root);
         let whole = (current.preparation.is_some() && !changes.is_empty())
             || known_path_removed
+            || rules_moved
             || configuration != current.configuration.file_state;
         // Naming a file does not reach one an ignore file decides, nor one rewritten under
         // the stat it was read with: where no status change time tells the two apart, the
@@ -402,14 +428,15 @@ impl BackgroundValidation {
                 std::panic::resume_unwind(error.into_panic());
             }
         }
-        if !self.owed {
+        if !self.owed && Instant::now() < self.deadline {
             tokio::time::sleep_until(self.deadline).await;
         }
     }
 
     /// The trigger of a turn that starts without waiting for an event: a due check is one.
-    pub(super) fn trigger_now(&self) -> Trigger {
-        if self.running.is_none() && (self.owed || Instant::now() >= self.deadline) {
+    pub(super) fn trigger_now(&mut self) -> Trigger {
+        // An uninterrupted stream of edits can bypass next() on every turn.
+        if futures_util::FutureExt::now_or_never(self.due()).is_some() {
             Trigger::Validation
         } else {
             Trigger::Filesystem
@@ -418,6 +445,10 @@ impl BackgroundValidation {
 
     /// Starts one check beside the supervisor's turns. The supervisor's cancellation ends it.
     pub(super) fn begin(&mut self, context: &IndexSupervisorContext) {
+        if self.owed {
+            // A new gap gives a retained refusal one more try.
+            *self.comparison.previous_input() = None;
+        }
         self.owed = false;
         let comparison = self.comparison.clone();
         let context = context.for_check();
@@ -465,10 +496,20 @@ async fn hold_ahead(context: &IndexSupervisorContext) {
 }
 
 impl Comparison {
+    fn previous_input(&self) -> std::sync::MutexGuard<'_, Option<ValidatedInput>> {
+        self.observed_input
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Compares the tree with the publication in force and observes what moved. It
     /// publishes nothing: the rebuild that follows reads the named files itself.
     async fn check(&self, context: &IndexSupervisorContext) -> Result<(), CheckFailure> {
-        let found = self.compare(context).await?;
+        // Returning to the input before a failed capture is a repair.
+        let found = self
+            .compare(context)
+            .await
+            .inspect_err(|_| *self.previous_input() = None)?;
         self.report(context, found)
             .await
             .map_err(|error| CheckFailure::new(None, error))
@@ -482,7 +523,7 @@ impl Comparison {
         let mut left = self.pause_max;
         let mut wait = gate.is_urgent();
         loop {
-            if wait && !left.is_zero() && !gate.memory.under_pressure() {
+            if wait && !left.is_zero() {
                 let started = Instant::now();
                 tokio::select! {
                     () = cancellation.cancelled() => return Err(CheckFailure::new(None, errors::server::read_cancelled().error())),
@@ -499,30 +540,26 @@ impl Comparison {
             let compared = context
                 .lanes
                 .validation
-                .run_unawaited(
-                    "background workspace validation",
-                    cancellation.clone(),
-                    move |token| {
-                        let pause = CheckPause {
-                            gate: &worker_gate,
-                            can_pause: !left.is_zero(),
-                            yielded: AtomicBool::new(false),
-                            cancellation: token,
-                        };
-                        if pause.is_cancelled() {
-                            if token.is_cancelled() {
-                                return errors::server::read_cancelled().fail();
-                            }
-                            return Ok(None);
+                .run_comparison(cancellation.clone(), move |token| {
+                    let pause = CheckPause {
+                        gate: &worker_gate,
+                        can_pause: !left.is_zero(),
+                        yielded: AtomicBool::new(false),
+                        cancellation: token,
+                    };
+                    if pause.is_cancelled() {
+                        if token.is_cancelled() {
+                            return errors::server::read_cancelled().fail();
                         }
-                        let observed = validation.observed_epoch();
-                        let current = published.blocking_read().snapshot().0;
-                        let settled = (current.epoch == observed).then_some(observed);
-                        let found = Found::capture((&root, limits), &last, current, &pause);
-                        Ok((!pause.yielded.into_inner())
-                            .then(|| found.map_err(|error| CheckFailure::new(settled, error))))
-                    },
-                )
+                        return Ok(None);
+                    }
+                    let observed = validation.observed_epoch();
+                    let current = published.blocking_read().snapshot().0;
+                    let settled = (current.epoch == observed).then_some(observed);
+                    let found = Found::capture((&root, limits), &last, current, &pause);
+                    Ok((!pause.yielded.into_inner())
+                        .then(|| found.map_err(|error| CheckFailure::new(settled, error))))
+                })
                 .await
                 .map_err(|error| CheckFailure::new(None, error))?;
             if let Some(found) = compared {
@@ -546,10 +583,7 @@ impl Comparison {
         drop(state);
         let input = found.input.take();
         let unchanged = {
-            let mut observed = self
-                .observed_input
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut observed = self.previous_input();
             let unchanged = input.is_some() && *observed == input;
             *observed = input;
             unchanged
@@ -558,6 +592,8 @@ impl Comparison {
             return Ok(());
         }
         let Some((paths, whole)) = found.owed(&current) else {
+            // The new configuration or preparation may still owe missed edits.
+            context.validation.check_requested.notify_one();
             return Ok(());
         };
         if whole {
@@ -1112,7 +1148,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_read_can_run_the_queued_check_and_return_while_it_waits()
+    async fn a_read_waiting_for_a_parallel_branch_cannot_take_the_full_check()
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = pinned_workspace()?;
         std::fs::write(directory.path().join("lib.rs"), "pub fn current() {}\n")?;
@@ -1126,8 +1162,8 @@ mod tests {
         let (start, queued) = std::sync::mpsc::channel();
         let read = tokio::spawn(async move {
             lane.run_with_cancellation("workspace capture", CancellationToken::new(), move |_| {
-                // Both workers belong to this read. Only its first branch can take
-                // the check, just as a worker waiting for the other branch can.
+                // Both workers belong to this read. Offer the first branch
+                // any pending work while it waits for the other branch.
                 let barrier = std::sync::Barrier::new(2);
                 let (release, other) = std::sync::mpsc::channel::<()>();
                 let first = &barrier;
@@ -1137,7 +1173,7 @@ mod tests {
                         first.wait();
                         ready.send(()).expect("reader started");
                         queued.recv().expect("check queued");
-                        assert_eq!(rayon::yield_now(), Some(rayon::Yield::Executed));
+                        assert_eq!(rayon::yield_now(), Some(rayon::Yield::Idle));
                         drop(release);
                     },
                     move || {
@@ -1165,11 +1201,12 @@ mod tests {
             .await
         });
         held.await?;
+        let publication = context.published.write().await;
         let comparison = Comparison::default();
         let mut check = std::pin::pin!(comparison.found(&context));
         tokio::select! {
             biased;
-            _ = &mut check => return Err("workers held by the read".into()),
+            _ = &mut check => return Err("the publication is held".into()),
             () = tokio::task::yield_now() => {}
         }
         assert_eq!(context.lanes.validation.operations.available_permits(), 0);
@@ -1178,6 +1215,7 @@ mod tests {
         let source = tokio::time::timeout(Duration::from_secs(2), read).await???;
         assert_eq!(source.trim(), "pub fn current() {}");
         std::fs::write(directory.path().join("missed.rs"), "pub fn missed() {}\n")?;
+        drop(publication);
         drop(comparing);
         assert!(check.await?.paths.contains(&ProjectPath::new("missed.rs")?));
         Ok(())
@@ -1242,18 +1280,75 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn validation_does_not_pause_with_the_last_memory_reservation() {
+    async fn a_check_gives_way_under_pressure_until_its_pause_budget_ends() -> TestResult {
         let gate = CollectionGate::new(None).with_memory(1);
-        let _validation = gate.memory.admit(1, true).await.expect("validation");
-        let _request = gate.memory.admit(1, false).await.expect("request");
+        let _validation = gate.memory.admit(1, false).await?;
+        let _request = gate.memory.admit(1, false).await?;
         let _comparison = gate.comparing();
-        let pause = CheckPause {
-            gate: &gate,
-            can_pause: true,
-            yielded: AtomicBool::new(false),
-            cancellation: &CancellationToken::new(),
+        assert!(gate.memory.under_pressure());
+        for can_pause in [true, false] {
+            let pause = CheckPause {
+                gate: &gate,
+                can_pause,
+                yielded: AtomicBool::new(false),
+                cancellation: &CancellationToken::new(),
+            };
+            assert_eq!(pause.is_cancelled(), can_pause);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_full_check_under_pressure_leaves_room_for_source_edges() -> TestResult {
+        use futures_util::FutureExt as _;
+
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        std::fs::write(root.join("lib.rs"), "pub fn current() {}\n")?;
+        let (context, _invalidations) = stable_context(root)?;
+        let lanes = &context.lanes;
+        let _full = lanes.memory.admit(lanes.memory.limit(), false).await?;
+        let current = context.published.read().await.snapshot().0;
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        lanes.validation.rayon_pool.spawn(move || {
+            let _ = started.send(());
+            let _ = held.recv();
+        });
+        ready.await?;
+
+        // Keep the check admitted while the worker is held. Even a check
+        // that cannot pause again must let the read reach its worker.
+        let publication = context.published.write().await;
+        let comparison = Comparison {
+            pause_max: Duration::ZERO,
+            ..Comparison::default()
         };
-        assert!(!pause.is_cancelled());
+        let mut check = std::pin::pin!(comparison.found(&context));
+        assert!(check.as_mut().now_or_never().is_none());
+        assert_eq!(lanes.validation.operations.available_permits(), 0);
+        assert!(lanes.memory.under_pressure());
+        let mut read = std::pin::pin!(
+            lanes
+                .read
+                .run_large_while_awaited("edge publications", move |_| Ok(current
+                    .reads
+                    .workspace_index()
+                    .symbols("current")?
+                    .len()))
+        );
+        assert!(read.as_mut().now_or_never().is_none());
+        assert_eq!(
+            lanes.read.operations.available_permits(),
+            0,
+            "source edges are waiting for the check's memory"
+        );
+        std::fs::write(root.join("missed.rs"), "pub fn missed() {}\n")?;
+        release.send(())?;
+        assert_eq!(read.await?, 1);
+        drop(publication);
+        assert!(check.await?.paths.contains(&ProjectPath::new("missed.rs")?));
+        Ok(())
     }
 
     fn denied(_: &Path) -> std::io::Result<()> {
@@ -1336,7 +1431,13 @@ mod tests {
     fn stable_context(
         root: &std::path::Path,
     ) -> Result<(IndexSupervisorContext, mpsc::Receiver<()>), Box<dyn std::error::Error>> {
-        let limits = rift_index::WorkspaceIndexLimits::default();
+        stable_context_with_limits(root, rift_index::WorkspaceIndexLimits::default())
+    }
+
+    fn stable_context_with_limits(
+        root: &std::path::Path,
+        limits: rift_index::WorkspaceIndexLimits,
+    ) -> Result<(IndexSupervisorContext, mpsc::Receiver<()>), Box<dyn std::error::Error>> {
         let super::super::WorkspaceCandidate::Stable {
             published: current, ..
         } = super::super::build_workspace_candidate(
@@ -1447,6 +1548,12 @@ mod tests {
         {
             tokio::task::yield_now().await;
         }
+        assert_eq!(
+            background.trigger_now(),
+            Trigger::Validation,
+            "an immediate turn collects the finished check"
+        );
+        assert!(background.running.is_none());
         sender.try_send(()).expect("an event waits");
         let started = Instant::now();
         assert_eq!(
@@ -1476,6 +1583,53 @@ mod tests {
             }
         })
         .await?
+    }
+
+    #[tokio::test]
+    async fn a_watch_gap_publishes_named_files_before_the_full_check() -> TestResult {
+        let directory = pinned_workspace()?;
+        let root = directory.path().canonicalize()?;
+        let source = root.join("lib.rs");
+        std::fs::write(&source, "pub fn old() {}\n")?;
+        let (context, invalidations) = stable_context(&root)?;
+        let published = Arc::clone(&context.published);
+        let validation = Arc::clone(&context.validation);
+        validation.install_publication(&published.read().await.snapshot().0);
+        let held = Arc::clone(&context.lanes.validation.operations)
+            .acquire_owned()
+            .await?;
+        let watcher = super::super::unwatched(&root, &validation)?;
+        let roots = super::super::WatchRoots::resolve(&root)?;
+        std::fs::write(root.join("missed.rs"), "pub fn missed() {}\n")?;
+        std::fs::write(&source, "pub fn edited() {}\n")?;
+        let event = notify::Event::new(notify::EventKind::Other)
+            .add_path(root.clone())
+            .add_path(source)
+            .set_flag(notify::event::Flag::Rescan);
+        super::super::report_watch_outcome(&roots, &validation, Ok(event));
+        assert_eq!(validation.discovery_epoch(), 0, "a gap forced discovery");
+        let supervisor = tokio::spawn(super::super::run_index_supervisor(
+            watcher,
+            invalidations,
+            context,
+        ));
+        let current = declares(&published, &validation, "edited").await?;
+        assert!(
+            current
+                .reads
+                .workspace_index()
+                .symbols("missed")?
+                .is_empty()
+        );
+        drop(held);
+        let recovered = declares(&published, &validation, "missed").await?;
+        assert_eq!(
+            recovered.reads.workspace_index().symbols("edited")?.len(),
+            1
+        );
+        validation.cancellation.cancel();
+        supervisor.await?;
+        Ok(())
     }
 
     /// A check that gives way keeps no edit waiting, also in a process with one
@@ -1718,7 +1872,9 @@ mod tests {
         std::fs::write(root.join("lib.rs"), "pub fn old() {}\n")?;
         let (context, _invalidations) = stable_context(root)?;
         std::fs::write(root.join("lib.rs"), "pub fn edited() {}\n")?;
-        let found = Comparison::default().found(&context).await?;
+        let comparison = Comparison::default();
+        let found = comparison.found(&context).await?;
+        let discarded = comparison.found(&context).await?;
 
         let mut configuration = std::fs::read_to_string(root.join("rift.toml"))?;
         configuration.push_str("files = 2000\n");
@@ -1727,6 +1883,12 @@ mod tests {
         publish_owed(&context).await?;
         let current = context.published.read().await.snapshot().0;
         assert!(found.owed(&current).is_none());
+        comparison.report(&context, discarded).await?;
+        assert_eq!(context.validation.observed_epoch(), current.epoch);
+        assert!(
+            futures_util::FutureExt::now_or_never(context.validation.check_requested.notified())
+                .is_some()
+        );
         Ok(())
     }
 
@@ -2442,6 +2604,119 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_check_updates_an_ignore_rule_before_the_file_exists() -> TestResult {
+        let directory = pinned_workspace()?;
+        let root = directory.path().canonicalize()?;
+        rift_history::fixture::init(&root);
+        std::fs::write(root.join("lib.rs"), "pub fn old() {}\n")?;
+        let exclude = root.join(".git/info/exclude");
+        std::fs::create_dir_all(exclude.parent().ok_or("info directory")?)?;
+        std::fs::write(&exclude, "future.rs\n")?;
+        let (context, _invalidations) = stable_context(&root)?;
+        let future = root.join("future.rs");
+        let before = context.published.read().await.snapshot().0;
+        assert!(
+            !before
+                .source_policy
+                .as_ref()
+                .ok_or("policy")?
+                .visible(&future)
+        );
+        std::fs::write(exclude, "")?;
+        let comparison = Comparison::default();
+        let found = comparison.found(&context).await?;
+        assert!(found.paths.is_empty());
+        comparison.report(&context, found).await?;
+        let request = context.validation.take_pending();
+        assert!(request.work.covers_whole_workspace());
+        let outcome =
+            super::super::rebuild_workspace(&context, request, super::super::workspace_capture())
+                .await?;
+        assert_eq!(outcome, super::super::RebuildOutcome::Unchanged);
+        let after = context.published.read().await.snapshot().0;
+        assert!(
+            after
+                .source_policy
+                .as_ref()
+                .ok_or("new policy")?
+                .visible(&future)
+        );
+        std::fs::write(&future, "pub fn arrived() {}\n")?;
+        publish_edit(&context, "future.rs").await?;
+        let current = context.published.read().await.snapshot().0;
+        assert_eq!(current.reads.workspace_index().symbols("arrived")?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_check_clears_the_warning_of_a_deleted_oversized_file() -> TestResult {
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        std::fs::write(
+            root.join("rift.toml"),
+            "[providers.syntax]\nmax_file = \"1kb\"\n[search.text]\nlarge_files = \"skip\"\n",
+        )?;
+        std::fs::write(root.join("lib.rs"), "pub fn old() {}\n")?;
+        std::fs::write(root.join("large.rs"), vec![b'x'; 2048])?;
+        let limits = rift_index::WorkspaceIndexLimits::new(100, 1024, 1 << 20, 32)?;
+        let (context, _invalidations) = stable_context_with_limits(root, limits)?;
+        let path = ProjectPath::new("large.rs")?;
+        assert!(
+            context
+                .published
+                .read()
+                .await
+                .current
+                .visible_refused
+                .contains_key(&path)
+        );
+        let mut background = BackgroundValidation::new(&ServerConfiguration::default());
+        background.validate(&context).await?;
+        assert_eq!(context.validation.observed_epoch(), 0);
+        std::fs::remove_file(root.join("large.rs"))?;
+        background.validate(&context).await?;
+        assert!(context.validation.locked_pending().paths.contains(&path));
+        publish_owed(&context).await?;
+        assert!(
+            context
+                .published
+                .read()
+                .await
+                .current
+                .reads
+                .file_warning(&path)
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn each_new_gap_retries_a_refused_input_once() -> TestResult {
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        std::fs::write(root.join("lib.rs"), "pub fn old() {}\n")?;
+        let (context, _invalidations) = stable_context(root)?;
+        let mut background = BackgroundValidation::new(&ServerConfiguration::default());
+        background.validate(&context).await?;
+        for epoch in 0..2 {
+            let refusal = errors::index::workspace_too_many_files()
+                .path(root.join("lib.rs"))
+                .field("source.files")
+                .observed(2_usize)
+                .maximum(1_usize)
+                .error();
+            super::super::publish_rebuild_failure(&context, epoch, refusal).await;
+            background.validate(&context).await?;
+            assert_eq!(context.validation.observed_epoch(), epoch);
+            background.owe();
+            background.begin(&context);
+            background.running.take().ok_or("a check runs")?.await?;
+            assert_eq!(context.validation.observed_epoch(), epoch + 1);
+        }
+        Ok(())
+    }
+
     /// Source bounds recover through validation after removal or configuration repair.
     #[tokio::test]
     async fn source_limit_repair_without_a_watcher_event_resumes_preparation()
@@ -2452,13 +2727,14 @@ mod tests {
             std::fs::write(root.join("rift.toml"), "[source]\nfiles = 1000\n")?;
             std::fs::write(root.join("lib.rs"), "pub fn old() {}\n")?;
             let (context, _invalidations) = stable_context(root)?;
+            let mut background = BackgroundValidation::new(&ServerConfiguration::default());
+            background.validate(&context).await?;
             for index in 0..1000 {
                 std::fs::write(
                     root.join(format!("added-{index}.rs")),
                     "pub fn added() {}\n",
                 )?;
             }
-            let mut background = BackgroundValidation::new(&ServerConfiguration::default());
             let error = background
                 .validate(&context)
                 .await

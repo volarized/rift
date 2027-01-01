@@ -72,6 +72,9 @@ pub(crate) trait LaneKind: Send + Sync + 'static {
     const LABEL: &'static str;
     /// Whole-workspace operations can need an entire batch in memory.
     const LARGE: bool = true;
+    /// A validation job queued behind a comparison must leave memory free
+    /// for the writer whose blocking thread the comparison may need.
+    const PERMIT_FIRST: bool = false;
     /// The lock a permit of the lane is recorded under, waits and holds alike.
     const LOCK: &'static str;
 }
@@ -206,6 +209,7 @@ impl LaneKind for Collection {
 }
 
 impl LaneKind for Validation {
+    const PERMIT_FIRST: bool = true;
     const LABEL: &'static str = "validation";
     const LOCK: &'static str = "worker.validation";
 }
@@ -234,6 +238,34 @@ pub(crate) struct Lane<Kind> {
     /// lane.
     withholds: Option<CollectionGate>,
     kind: PhantomData<fn() -> Kind>,
+}
+
+impl ValidationLane {
+    /// Only one comparison can run across all workspaces. Charge its full
+    /// working set after taking that place. Like a short read, it must never
+    /// hold the large operation lock that a request or an edit may need.
+    /// Keep the serial directory walk off the compute pool. A worker
+    /// waiting for part of a read there could otherwise take the whole walk.
+    pub(crate) async fn run_comparison<Output: Send + 'static>(
+        &self,
+        cancellation: CancellationToken,
+        work: impl FnOnce(&CancellationToken) -> Result<Output, RiftError> + Send + 'static,
+    ) -> Result<Output, RiftError> {
+        let operation = "background workspace validation";
+        let worker = self.readmitted(operation, &cancellation).await?;
+        let memory = self
+            .memory
+            .admit(rift_search::sparql::COMPUTED_BYTES_MAX as u64, false)
+            .await?;
+        self.run_guarded(
+            (worker, memory),
+            operation,
+            Execution::Blocking,
+            cancellation,
+            move |token, _| work(token),
+        )
+        .await
+    }
 }
 
 impl<Kind> Clone for Lane<Kind> {
@@ -343,8 +375,14 @@ impl<Kind: LaneKind> Lane<Kind> {
             .try_with(CancellationToken::child_token)
             .unwrap_or_default();
         let _ends_with_the_caller = awaited.clone().drop_guard();
-        let memory = self.reserve(operation, true, &awaited).await?;
-        let permit = Box::pin(self.admitted(operation, &awaited)).await?;
+        let (permit, memory) = self
+            .admit_batch(
+                operation,
+                true,
+                &awaited,
+                Box::pin(self.admitted(operation, &awaited)),
+            )
+            .await?;
         let reading = self.withholds.as_ref().map(CollectionGate::reading);
         self.run_guarded(
             (reading, permit, memory),
@@ -375,8 +413,14 @@ impl<Kind: LaneKind> Lane<Kind> {
             .try_with(CancellationToken::child_token)
             .unwrap_or_default();
         let _ends_with_the_caller = awaited.clone().drop_guard();
-        let memory = self.reserve(operation, true, &awaited).await?;
-        let permit = Box::pin(self.admitted(operation, &awaited)).await?;
+        let (permit, memory) = self
+            .admit_batch(
+                operation,
+                true,
+                &awaited,
+                Box::pin(self.admitted(operation, &awaited)),
+            )
+            .await?;
         let reading = self.withholds.as_ref().map(CollectionGate::reading);
         self.run_guarded(
             (reading, permit, memory),
@@ -480,16 +524,19 @@ impl<Kind: LaneKind> Lane<Kind> {
         .await
     }
 
-    /// Reserve a batch before competing for a worker, including when a
-    /// publication resumes after yielding to an edit.
+    /// Take a batch and a worker again after yielding to an edit.
     pub(crate) async fn resume(
         &self,
         operation: &'static str,
         cancellation: &CancellationToken,
     ) -> Result<Admission, RiftError> {
-        let memory = self.reserve(operation, Kind::LARGE, cancellation).await?;
-        let worker = self.readmitted(operation, cancellation).await?;
-        Ok((worker, memory))
+        self.admit_batch(
+            operation,
+            Kind::LARGE,
+            cancellation,
+            self.readmitted(operation, cancellation),
+        )
+        .await
     }
 
     /// Queue for the blocking pool before taking any permit a running
@@ -573,13 +620,31 @@ impl<Kind: LaneKind> Lane<Kind> {
         operation: &'static str,
         cancellation: &CancellationToken,
     ) -> Result<Admission, RiftError> {
-        // Reserve before taking a worker. A queued memory request must leave
-        // workers free for operations that can already run.
-        let memory = self.reserve(operation, Kind::LARGE, cancellation).await?;
         // The admission's timer and lock records live on the heap: every blocking operation
         // awaits this body, and its callers' futures sit near `clippy::large_futures`.
-        let permit = Box::pin(self.admitted(operation, cancellation)).await?;
-        Ok((permit, memory))
+        self.admit_batch(
+            operation,
+            Kind::LARGE,
+            cancellation,
+            Box::pin(self.admitted(operation, cancellation)),
+        )
+        .await
+    }
+
+    async fn admit_batch(
+        &self,
+        operation: &'static str,
+        large: bool,
+        cancellation: &CancellationToken,
+        worker: impl Future<Output = Result<WorkerPermit, RiftError>>,
+    ) -> Result<Admission, RiftError> {
+        let memory = self.reserve(operation, large, cancellation);
+        if Kind::PERMIT_FIRST {
+            return Ok((worker.await?, memory.await?));
+        }
+        // Reads and collection leave workers free while they wait for memory.
+        let memory = memory.await?;
+        Ok((worker.await?, memory))
     }
 
     async fn reserve(
@@ -1882,6 +1947,32 @@ mod tests {
         let mut gate = super::CollectionGate::new(None);
         gate.memory = Arc::new(crate::memory::MemoryBudget::new(PARSER_LIMIT).with_usage(used));
         WorkerLanes::sized(workers, gate)
+    }
+
+    #[tokio::test]
+    async fn queued_validation_leaves_the_writer_its_memory() -> TestResult {
+        use futures_util::FutureExt as _;
+
+        let lanes = parser_lanes(1, || PARSER_LIMIT + 1)?;
+        let cancellation = super::CancellationToken::new();
+        let comparison = lanes
+            .validation
+            .readmitted("comparison", &cancellation)
+            .await?;
+        let mut ahead = std::pin::pin!(lanes.validation.resume("parse ahead", &cancellation));
+        let mut check = std::pin::pin!(lanes.validation.admit("check", &cancellation));
+        assert!(ahead.as_mut().now_or_never().is_none());
+        assert!(check.as_mut().now_or_never().is_none());
+        let writer = lanes
+            .collection
+            .resume("repository writer", &cancellation)
+            .now_or_never()
+            .ok_or("a waiting validation took the writer's memory")??;
+        drop(writer);
+        drop(comparison);
+        drop(ahead.await?);
+        drop(check.await?);
+        Ok(())
     }
 
     fn publish_sources(

@@ -78,8 +78,9 @@ pub(crate) const INDEX_CAPTURE_ATTEMPTS_MAX: usize = 3;
 ///
 /// A watcher event and a change tool both name paths, so an ordinary rebuild reads only
 /// what moved. An ignore-file write or directory event asks for the whole workspace and
-/// retains the event paths. A rescan, watch failure, or path-count overflow retains no
-/// trustworthy paths and requires another complete capture. A `rift.toml` write keeps its
+/// retains the event paths. A watch failure or path-count overflow requires another
+/// complete capture. A gap in events asks the background to check all files alongside
+/// any paths the watcher did report. A `rift.toml` write keeps its
 /// exact path so acceptance can decide whether index-owned configuration changed.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PendingWork {
@@ -1344,8 +1345,9 @@ pub(crate) struct IndexValidation {
     server_settings: std::sync::OnceLock<ServerSettings>,
     /// Fired when [`Self::server_settings`] is set.
     server_settings_fed: Notify,
-    /// Told once the native watcher runs. A change made before that raised no event.
-    watch_started: Notify,
+    /// A full comparison is due when the watch starts or reports a gap.
+    /// A notice during a comparison asks for another one after it ends.
+    check_requested: Notify,
     /// The server's retained views, notified when a workspace publication becomes current.
     local_views: std::sync::OnceLock<Arc<std::sync::OnceLock<rift_server::LocalSymbolViews>>>,
     /// The watch failures recorded since the last report of their repeats.
@@ -1832,7 +1834,7 @@ impl IndexValidation {
                 configuration_edits: std::sync::OnceLock::new(),
                 server_settings: std::sync::OnceLock::new(),
                 server_settings_fed: Notify::new(),
-                watch_started: Notify::new(),
+                check_requested: Notify::new(),
                 local_views: std::sync::OnceLock::new(),
                 watch_failures: SyncMutex::new(WatchFailures::default()),
                 preparation_rate: SyncMutex::new(PreparationSampler::default()),
@@ -2298,6 +2300,7 @@ impl IndexValidation {
             return Ok(self.take_pending());
         }
         let epoch = self.observed_epoch();
+        self.invalidate_discovery_locked();
         self.advance_locked(&mut pending)?;
         let work = pending.split_files();
         drop(pending);
@@ -2343,6 +2346,19 @@ impl IndexValidation {
         pending: &mut PendingWork,
         event: &'static str,
     ) -> Result<u64, RiftError> {
+        if pending.whole_workspace {
+            self.invalidate_discovery_locked();
+        }
+        self.notify_locked(pending, event)
+    }
+
+    /// Advances the observation and wakes the supervisor. The caller has
+    /// already decided whether readers must repeat discovery.
+    fn notify_locked(
+        &self,
+        pending: &mut PendingWork,
+        event: &'static str,
+    ) -> Result<u64, RiftError> {
         let epoch = self.advance_locked(pending)?;
         self.signal_locked(pending, event)?;
         Ok(epoch)
@@ -2350,9 +2366,6 @@ impl IndexValidation {
 
     /// Advances the observed epoch while caller owns publication lane.
     fn advance_locked(&self, pending: &mut PendingWork) -> Result<u64, RiftError> {
-        if pending.whole_workspace {
-            self.invalidate_discovery_locked();
-        }
         let previous = self
             .observed_epoch
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |epoch| {
@@ -2566,6 +2579,11 @@ impl IndexValidation {
     /// Classify without locks. A path may need a disk probe. If a writer
     /// changed the publication, classify again against its new policy.
     fn observe_event(&self, roots: &WatchRoots, event: &Event) -> Result<Option<u64>, RiftError> {
+        // A gap says nothing about which files moved. Check all of them
+        // beside reads, and deliver any named changes on their usual turn.
+        if event.need_rescan() {
+            self.check_requested.notify_one();
+        }
         self.observe_classified(roots, event, || watch_event_impact(roots, self, event))
     }
 
@@ -2592,7 +2610,11 @@ impl IndexValidation {
                 break (writer, publication, impact);
             }
         };
-        let route = impact.route();
+        let route = if event.need_rescan() {
+            WATCH_ROUTE_WHOLE_WORKSPACE
+        } else {
+            impact.route()
+        };
         WATCH_EVENTS
             .labeled([watch_event_kind(event.kind), route])
             .add(1);
@@ -2612,7 +2634,19 @@ impl IndexValidation {
                     Some(paths) if !paths.is_empty() => publication.scope(paths, self.paths_max),
                     Some(_) | None => publication.escalate(),
                 }
-                self.observe_locked(&mut publication, route).map(Some)
+                // Creation reports can arrive long after a checkout. The
+                // supervisor still checks the entire subtree. A reader can
+                // first verify the retained folders, policy and file stats.
+                // New folders and changed rules still force discovery.
+                if matches!(
+                    event.kind,
+                    EventKind::Create(CreateKind::Folder | CreateKind::File | CreateKind::Any)
+                ) && !publication.is_unscoped()
+                {
+                    self.notify_locked(&mut publication, route).map(Some)
+                } else {
+                    self.observe_locked(&mut publication, route).map(Some)
+                }
             }
             WatchImpact::Paths(paths) => {
                 let current = self.current_publication();
@@ -3017,7 +3051,7 @@ pub(crate) fn workspace_watcher(
         }
     })
     .map_err(|error| workspace_watch_error(&error))?;
-    validation.watch_started.notify_one();
+    validation.check_requested.notify_one();
     Ok(watcher)
 }
 
@@ -3601,9 +3635,6 @@ pub(crate) fn watch_event_impact(
     validation: &IndexValidation,
     event: &Event,
 ) -> WatchImpact {
-    if event.need_rescan() {
-        return WatchImpact::WholeWorkspace;
-    }
     if matches!(event.kind, EventKind::Access(_)) {
         return WatchImpact::None;
     }
@@ -3611,6 +3642,8 @@ pub(crate) fn watch_event_impact(
         .paths
         .iter()
         .filter(|path| hard_floor_includes_watch_path(roots, path))
+        // A rescan may name the folder the gap covers, including the root.
+        .filter(|path| !event.need_rescan() || !names_a_directory(validation, event.kind, path))
         .map(|path| watch_path_impact(roots, validation, event.kind, path))
         .fold(WatchImpact::None, WatchImpact::absorb)
 }
@@ -8178,6 +8211,14 @@ async fn next_rebuild_trigger(
     loop {
         follow_server_settings(context, settings, background, version_control).await;
         background.hold_large_sources(context).await;
+        if validation
+            .check_requested
+            .notified()
+            .now_or_never()
+            .is_some()
+        {
+            background.owe();
+        }
         if immediate {
             return Some(background.trigger_now());
         }
@@ -8186,7 +8227,7 @@ async fn next_rebuild_trigger(
             biased;
             next = background.next(invalidations, &validation.cancellation) => return next,
             () = validation.server_settings_moved(settings) => {}
-            () = validation.watch_started.notified() => background.owe(),
+            () = validation.check_requested.notified() => background.owe(),
         }
     }
 }
@@ -11754,24 +11795,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn pathless_rescan_event_schedules_a_whole_workspace_rebuild() -> TestResult {
+    fn pathless_rescan_event_schedules_a_whole_workspace_check() -> TestResult {
         let directory = tempfile::tempdir()?;
         let root = directory.path().canonicalize()?;
         let (validation, _invalidations) =
             IndexValidation::new(WorkspaceIndexLimits::default().files_max());
         let event = Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
         let roots = super::WatchRoots::resolve(&root)?;
-
-        assert_eq!(
-            super::watch_event_impact(&roots, &validation, &event),
-            super::WatchImpact::WholeWorkspace,
-            "rescan says event history may have gaps, even when event has no paths"
-        );
-        assert_eq!(validation.observe_event(&roots, &event)?, Some(1));
-        let pending = validation.take_pending();
+        assert_eq!(validation.observe_event(&roots, &event)?, None);
+        assert_eq!(validation.observed_epoch(), 0);
         assert!(
-            pending.work.covers_whole_workspace(),
-            "pathless rescan must retain whole-workspace recovery"
+            futures_util::FutureExt::now_or_never(validation.check_requested.notified()).is_some(),
+            "a pathless rescan must request a full comparison"
         );
         Ok(())
     }
@@ -14587,7 +14622,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn git_control_changes_are_noted_and_rescans_invalidate_the_workspace() -> TestResult {
+    fn git_control_changes_are_noted_and_rescans_request_a_full_check() -> TestResult {
         use notify::event::{AccessKind, AccessMode, DataChange, Flag};
 
         let root = std::path::PathBuf::from("/rift-workspace");
@@ -14623,9 +14658,11 @@ pub(crate) mod tests {
             assert_eq!(pending.paths().collect::<Vec<_>>(), [&named]);
 
             super::report_watch_outcome(&roots, &validation, Ok(rescan));
-            assert_eq!(validation.observed_epoch(), epoch + 1);
-            assert!(receiver.try_recv().is_ok());
-            assert!(validation.take_pending().work.covers_whole_workspace());
+            assert_eq!(validation.observed_epoch(), epoch);
+            assert!(
+                futures_util::FutureExt::now_or_never(validation.check_requested.notified())
+                    .is_some()
+            );
         }
         Ok(())
     }
