@@ -635,7 +635,7 @@ impl RevisionPaths {
                 .may_include_descendant(&self.root.join(submodule))
         {
             return errors::server::read_source_unavailable()
-                .path(submodule)
+                .path(rift_core::excerpt(submodule))
                 .fail();
         }
         self.submodule = Some(submodule.to_owned());
@@ -1111,6 +1111,10 @@ mod tests {
         for child in ["target/lib", "vendor/.git/lib", "vendor/.GIT/lib"] {
             assert!(visible().below(child).is_err(), "{child}");
         }
+        let long = format!("target/{}", "a".repeat(1_000));
+        let error = visible().below(&long).expect_err("a hard-floor folder");
+        let shown = format!("{}...", &long[..200]);
+        assert!(error.message().ends_with(&shown), "{error}");
         let child = visible().below("vendor/lib").expect("visible child");
         assert!(child.includes("src/lib.rs"));
         assert!(!child.includes("src/.rift/lib.rs"));

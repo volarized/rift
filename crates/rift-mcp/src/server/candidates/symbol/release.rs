@@ -198,6 +198,7 @@ pub(super) fn served_flow(
         targets.push((owner, registry, None));
     }
     for (owner, registry, revision) in targets {
+        rift_server::require_runtime_version(dependencies, &owner).map_err(super::read_failure)?;
         crate::global::served_release(
             dependencies,
             &owner,
@@ -323,6 +324,39 @@ mod tests {
                 unserved_package(&address, &context, &registries).as_ref(),
                 refused,
                 "{address}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_flow_reports_the_failed_version_command() -> Result<(), Box<dyn std::error::Error>> {
+        for (library, command) in [
+            (rift_dependency::StandardLibrary::Rust, "rustc --version"),
+            (rift_dependency::StandardLibrary::Node, "node --version"),
+        ] {
+            let mut context = rift_dependency::DependencyContext::default();
+            context.add_standard_libraries(rift_dependency::StandardLibraryAnswer {
+                failed_versions: vec![(library, format!("{command}: toolchain missing"))],
+                ..Default::default()
+            });
+            let request = serde_json::from_value(serde_json::json!({
+                "context": library.symbol_namespace(),
+                "from": "rift://symbol/rust/demo#parse",
+                "to": "rift://symbol/rust/demo#entry"
+            }))?;
+            let failure = super::served_flow(
+                &request,
+                &context,
+                &rift_protocol::configuration::RegistryConfiguration::default(),
+            )
+            .expect_err("the flow needs the selected runtime");
+            let message = rmcp::ErrorData::from(failure).message;
+            assert!(
+                message.contains(command)
+                    && message.contains("toolchain missing")
+                    && message.contains("Fix the toolchain"),
+                "{message}"
             );
         }
         Ok(())

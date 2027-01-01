@@ -28,22 +28,28 @@ fn cli_overrides_saved_names_but_duplicate_cli_names_are_refused() {
 }
 
 /// Windows writes a canonical folder as `\\?\C:\work`; the list of projects prints `C:\work`.
+/// Hidden characters of a folder are escapes, so each project keeps one row.
 #[test]
-fn a_listed_project_has_no_verbatim_prefix() {
-    let registrations = Registrations {
-        roots: BTreeMap::from([(
-            "docs-site".to_owned(),
-            Registered {
-                root: r"\\?\C:\work\docs-site".into(),
-                scope: IndexScope::Project("docs-site".to_owned()),
-            },
-        )]),
-        ..Registrations::default()
-    };
-    assert_eq!(
-        registrations.listed_projects(),
-        "Registered projects are:\n\ncontext: project=docs-site  | C:\\work\\docs-site"
-    );
+fn a_listed_project_is_one_row_without_a_verbatim_prefix() {
+    for (root, shown) in [
+        (r"\\?\C:\work\docs-site", r"C:\work\docs-site"),
+        ("/work/docs\na", r"/work/docs\na"),
+    ] {
+        let registrations = Registrations {
+            roots: BTreeMap::from([(
+                "docs-site".to_owned(),
+                Registered {
+                    root: root.into(),
+                    scope: IndexScope::Project("docs-site".to_owned()),
+                },
+            )]),
+            ..Registrations::default()
+        };
+        assert_eq!(
+            registrations.listed_projects(),
+            format!("Registered projects are:\n\ncontext: project=docs-site  | {shown}")
+        );
+    }
 }
 
 #[test]
@@ -621,6 +627,34 @@ fn a_folder_refusal_names_the_registration_in_use() -> TestResult {
             .expect_err("missing registered folder");
         assert!(error.to_string().contains(origin), "{error}");
     }
+    Ok(())
+}
+
+/// The detail of the refusal holds the folder as it is registered, for the message to escape.
+#[test]
+fn a_folder_refusal_keeps_the_registered_text() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let folder = "missing/a\u{202e}b";
+    let saved = ProjectsConfiguration(BTreeMap::from([("web".into(), folder.into())]));
+    let accepted = Registrations::accept(directory.path(), &saved, &[], None)?;
+    let error = accepted
+        .naming("web")
+        .ok_or("registered project")?
+        .accept_root()
+        .expect_err("missing registered folder");
+    assert!(
+        error.to_string().contains("`missing/a\\u{202e}b`"),
+        "{error}"
+    );
+    let detail = error
+        .fields()
+        .iter()
+        .find(|field| field.key() == "detail")
+        .ok_or("detail")?;
+    assert!(
+        matches!(detail.value(), rift_error::ErrorValue::Display(text) if text.contains(folder)),
+        "{error}"
+    );
     Ok(())
 }
 

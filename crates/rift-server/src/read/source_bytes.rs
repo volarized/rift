@@ -2,7 +2,7 @@
 
 mod local;
 
-pub use local::SourceFiles;
+pub use local::{SourceFiles, source_refusal};
 
 use rift_error::{RiftError, errors};
 use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget};

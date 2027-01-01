@@ -3,6 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::address_list::{self, AddressListViolation};
 use crate::context::{AnswerContext, ReadContext};
 use crate::error::ErrorCode;
 use crate::identity::SourceAddress;
@@ -13,29 +14,6 @@ pub const SOURCES_MAX: usize = 100;
 pub const SOURCES_MAX_RESULTS_DEFAULT: u64 = 1000;
 /// Most lines per page a call may ask for.
 pub const SOURCES_MAX_RESULTS: u64 = 10_000;
-
-/// Why a list of source addresses is refused.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SourceAddressesViolation {
-    /// The list holds no address.
-    Empty,
-    /// The list holds more than [`SOURCES_MAX`] addresses.
-    TooMany,
-    /// The list names one address twice.
-    Repeated,
-}
-
-impl std::fmt::Display for SourceAddressesViolation {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::Empty => "the list holds no source address",
-            Self::TooMany => "the list holds more than 100 source addresses",
-            Self::Repeated => "the list names one source address twice",
-        })
-    }
-}
-
-impl std::error::Error for SourceAddressesViolation {}
 
 /// One source address or a list of distinct source addresses, at most [`SOURCES_MAX`]. A single
 /// address and a one-element list name the same request; it serializes as the single address.
@@ -52,19 +30,26 @@ impl SourceAddresses {
     /// Selects every address of `addresses`, in order.
     ///
     /// # Errors
-    /// Returns the [`SourceAddressesViolation`] `addresses` breaks.
-    pub fn new(addresses: Vec<SourceAddress>) -> Result<Self, SourceAddressesViolation> {
-        if addresses.is_empty() {
-            return Err(SourceAddressesViolation::Empty);
-        }
-        if addresses.len() > SOURCES_MAX {
-            return Err(SourceAddressesViolation::TooMany);
-        }
-        let distinct = addresses.iter().collect::<std::collections::BTreeSet<_>>();
-        if distinct.len() != addresses.len() {
-            return Err(SourceAddressesViolation::Repeated);
-        }
+    /// Returns the [`AddressListViolation`] `addresses` breaks.
+    pub fn new(addresses: Vec<SourceAddress>) -> Result<Self, AddressListViolation> {
+        address_list::check(&addresses, SOURCES_MAX)?;
         Ok(Self(addresses))
+    }
+
+    /// Parses the text of one address.
+    ///
+    /// # Errors
+    /// Returns [`AddressListViolation::Invalid`] for a text that is no source address.
+    pub fn parse(text: &str) -> Result<Self, AddressListViolation> {
+        address_list::parse_one(text).map(Self::one)
+    }
+
+    /// Parses the texts of a list, in order.
+    ///
+    /// # Errors
+    /// Returns the [`AddressListViolation`] the list breaks, with the entry at fault.
+    pub fn parse_list(texts: &[String]) -> Result<Self, AddressListViolation> {
+        address_list::parse_list(texts, SOURCES_MAX).map(Self)
     }
 
     /// The selected addresses in request order.
@@ -91,19 +76,11 @@ impl<'de> Deserialize<'de> for SourceAddresses {
             One(String),
             Many(Vec<String>),
         }
-        let parse = |text: &str| SourceAddress::parse(text).map_err(serde::de::Error::custom);
-        let addresses = match Shape::deserialize(deserializer)? {
-            Shape::One(one) => vec![parse(&one)?],
-            Shape::Many(many) => {
-                if many.len() > SOURCES_MAX {
-                    return Err(serde::de::Error::custom(SourceAddressesViolation::TooMany));
-                }
-                many.iter()
-                    .map(|text| parse(text))
-                    .collect::<Result<_, _>>()?
-            }
-        };
-        Self::new(addresses).map_err(serde::de::Error::custom)
+        match Shape::deserialize(deserializer)? {
+            Shape::One(one) => Self::parse(&one),
+            Shape::Many(many) => Self::parse_list(&many),
+        }
+        .map_err(serde::de::Error::custom)
     }
 }
 
@@ -340,19 +317,49 @@ mod tests {
     fn a_list_must_be_distinct_and_bounded() {
         assert_eq!(
             SourceAddresses::new(Vec::new()),
-            Err(SourceAddressesViolation::Empty)
+            Err(AddressListViolation::Empty)
         );
         assert_eq!(
-            SourceAddresses::new(vec![address("a"), address("a")]),
-            Err(SourceAddressesViolation::Repeated)
+            SourceAddresses::new(vec![address("b"), address("a"), address("a")]),
+            Err(AddressListViolation::Repeated {
+                address: "rift://source?namespace=local&path=a".to_owned(),
+                first: 2,
+                again: 3,
+            })
         );
         let many = (0..=SOURCES_MAX)
             .map(|n| address(&format!("f{n}")))
             .collect();
         assert_eq!(
             SourceAddresses::new(many),
-            Err(SourceAddressesViolation::TooMany)
+            Err(AddressListViolation::TooMany { max: SOURCES_MAX })
         );
+    }
+
+    #[test]
+    fn a_wrong_address_is_named_with_its_entry_and_the_right_form() {
+        let refused = |value: serde_json::Value| {
+            serde_json::from_value::<SourceAddresses>(value)
+                .expect_err("the argument is refused")
+                .to_string()
+        };
+        assert_eq!(
+            refused(serde_json::json!([
+                "rift://source?namespace=local&path=a",
+                "src/lib.rs"
+            ])),
+            "entry 2, `src/lib.rs`, is no source address: it must have a form such as \
+             rift://source?namespace=local&path=src/lib.rs"
+        );
+        assert_eq!(
+            refused(serde_json::json!(
+                "rift://source?namespace=local&path=app/base.py&worktree=w1"
+            )),
+            "`rift://source?namespace=local&path=app/base.py&worktree=w1` must be written \
+             rift://source?namespace=local&worktree=w1&path=app/base.py"
+        );
+        let long = refused(serde_json::json!("x".repeat(100_000)));
+        assert!(long.len() < 400, "{}", long.len());
     }
 
     #[test]

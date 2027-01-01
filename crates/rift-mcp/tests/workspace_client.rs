@@ -378,39 +378,19 @@ pub(crate) async fn query_after_population(
 }
 
 /// The settled answer and its request warnings from the server log.
-///
-/// Retries a stale captured index while readiness waits remain inside each request.
 pub(crate) async fn populated_answer(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
     tool: &'static str,
     arguments: &Value,
 ) -> TestResult<(Value, Vec<Value>)> {
-    const ATTEMPTS: usize = 60;
-    const DELAY: std::time::Duration = std::time::Duration::from_millis(50);
     let mut diagnostics = ReadDiagnostics::capture()?;
-    let mut answer = call_retrying_acceptance(client, tool_request(tool, arguments)).await?;
-    let mut warnings = diagnostics.take()?;
-    for _attempt in 0..ATTEMPTS {
-        assert!(answer.get("warnings").is_none(), "{answer:#}");
-        let mut pending = false;
-        for warning in &warnings {
-            pending |= matches!(
-                serde_json::from_value::<ReadWarning>(warning.clone())?,
-                ReadWarning::StaleIndex { .. }
-            );
-        }
-        if !pending {
-            return Ok((answer, warnings));
-        }
-        tokio::time::sleep(DELAY).await;
-        answer = call_retrying_acceptance(client, tool_request(tool, arguments)).await?;
-        warnings = diagnostics.take()?;
+    let answer = call_retrying_acceptance(client, tool_request(tool, arguments)).await?;
+    let warnings = diagnostics.take()?;
+    assert!(answer.get("warnings").is_none(), "{answer:#}");
+    for warning in &warnings {
+        serde_json::from_value::<ReadWarning>(warning.clone())?;
     }
-    Err(format!(
-        "{tool} population did not settle: request {arguments}; last answer {answer}; \
-         last warnings {warnings:?}"
-    )
-    .into())
+    Ok((answer, warnings))
 }
 
 /// The path from the process working directory to `target`, as one `..`

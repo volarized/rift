@@ -32,7 +32,7 @@ use regex_syntax::hir::{
 };
 
 use crate::trigram::{fold, trigram_set};
-use rift_error::{RiftError, errors};
+use rift_error::{RiftError, errors, shown::indented_lines};
 
 /// Most distinct folded characters a class expands into before it requires nothing.
 /// `['"]` and every case class of one letter fit; `[0-9a-f]` and `\w` do not.
@@ -195,7 +195,7 @@ impl Pattern {
             .parse(pattern)
             .map_err(|error| {
                 errors::ranking::pattern_syntax()
-                    .subject(error.to_string())
+                    .subject(indented_lines(&error.to_string()))
                     .error()
             })?;
         let hir = without_line_feed_in_classes(&parsed);
@@ -211,7 +211,7 @@ impl Pattern {
                     .subject(format!("the compiled pattern exceeds {size_limit} bytes"))
                     .error(),
                 None => errors::ranking::pattern_syntax()
-                    .subject(error.to_string())
+                    .subject(indented_lines(&error.to_string()))
                     .error(),
             })?;
         Ok(Self {

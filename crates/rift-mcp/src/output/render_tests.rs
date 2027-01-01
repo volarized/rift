@@ -233,14 +233,6 @@ fn commit_target(commit: CommitHit) -> SearchHit {
     })
 }
 
-fn stale_index() -> ReadWarning {
-    ReadWarning::StaleIndex {
-        index_tree_revision: rift_protocol::read::TreeRevision("3f9a1c2e00000000.1".to_owned()),
-        captured_tree_revision: rift_protocol::read::TreeRevision("3f9a1c2e00000000.2".to_owned()),
-        detail: "index lags the captured tree".to_owned(),
-    }
-}
-
 /// Joins `lines` with a line feed after each, the way the writer ends every line.
 fn text(lines: &[&str]) -> String {
     let mut joined = lines.join("\n");
@@ -1613,7 +1605,7 @@ fn no_line_of_a_sample_of_each_tool_starts_with_a_space() {
         rendered(&search_result(
             vec![readme_hit(), main_hit(), reload_hit()],
             pagination(0, 1),
-            vec![stale_index()],
+            vec![ReadWarning::GlobalAccessDisabled],
         )),
     ];
     texts.extend(examples_of::<SearchResult>().iter().map(rendered));
@@ -1823,7 +1815,7 @@ fn warnings_leave_the_edge_tree_text_unchanged() {
     let answer = search_result(
         vec![readme_hit(), main_hit()],
         pagination(0, 1),
-        vec![stale_index()],
+        vec![ReadWarning::GlobalAccessDisabled],
     );
     golden(
         &answer,
@@ -3649,6 +3641,47 @@ fn a_library_symbol_in_edges_names_its_library_or_its_uses_in_text() {
 }
 
 #[test]
+fn a_long_missing_address_is_shown_in_part_and_the_closest_one_whole() {
+    use rift_protocol::{identity::SymbolAddress, symbol_read::SymbolCandidatesResult};
+    let closest = format!("rift://symbol/rust/docs_example#{}", "a".repeat(300));
+    let missing = format!("{closest}n");
+    let sentence = format!("{}... does not exist. Closest:", &missing[..200]);
+    let expected = [
+        sentence.as_str(),
+        "context: worktree=. (main worktree)",
+        "",
+        closest.as_str(),
+    ];
+    let address = |text: &str| SymbolAddress::parse(text).expect("public address");
+    let symbols = presented(rift_protocol::mcp_symbol::SymbolCandidateReads {
+        context: Some(answer_context("worktree=.")),
+        revision: tree_revision(),
+        symbols: vec![SymbolCandidatesResult {
+            fqdn: address(&missing),
+            candidates: Vec::new(),
+            pagination: Pagination::new(1, 10, 0),
+            library: None,
+            unreadable: None,
+            closest: vec![address(&closest)],
+        }],
+        warnings: Vec::new(),
+    });
+    golden(&symbols, &expected);
+    let edges: rift_protocol::mcp_edges::EdgesToolResult = serde_json::from_value(json!({
+        "context": {"value": "worktree=.", "worktree": "/work/example-project", "branch": "main"},
+        "symbols": [{
+            "symbol": missing,
+            "edges": {"in": {"total": 0, "items": []}, "out": {"total": 0, "items": []}},
+            "closest": [closest],
+            "page": 1,
+            "pages": 1,
+        }],
+    }))
+    .expect("the missing edges answer");
+    golden(&edges, &expected);
+}
+
+#[test]
 fn a_standard_library_symbol_names_its_library_in_text() {
     use rift_protocol::{identity::SymbolAddress, symbol_read::SymbolCandidatesResult};
     let fqdn = SymbolAddress::parse("rift://symbol/rust/core/result#Result").expect("address");
@@ -3672,6 +3705,34 @@ fn a_standard_library_symbol_names_its_library_in_text() {
         &answer,
         &[
             "rift://symbol/rust/core/result#Result belongs to the standard library, rust 1.98.0.",
+            "context: worktree=. (main worktree)",
+            "",
+            "Rift does not read that library here, so it cannot check whether the symbol exists.",
+        ],
+    );
+}
+
+#[test]
+fn a_long_library_address_is_shown_in_part() {
+    let missing = format!("rift://symbol/python/json#{}", "a".repeat(300));
+    let edges: rift_protocol::mcp_edges::EdgesToolResult = serde_json::from_value(json!({
+        "context": {"value": "worktree=.", "worktree": "/work/example-project", "branch": "main"},
+        "symbols": [{
+            "symbol": missing,
+            "edges": {"in": {"total": 0, "items": []}, "out": {"total": 0, "items": []}},
+            "library": {"name": "cpython", "version": "3.12"},
+            "page": 1,
+            "pages": 1,
+        }],
+    }))
+    .expect("the edges answer");
+    golden(
+        &edges,
+        &[
+            &format!(
+                "{}... belongs to the standard library, cpython 3.12.",
+                &missing[..200]
+            ),
             "context: worktree=. (main worktree)",
             "",
             "Rift does not read that library here, so it cannot check whether the symbol exists.",
@@ -3708,7 +3769,12 @@ fn a_symbol_read_renders_candidates_with_operator_diagnostics() {
 fn a_search_renders_no_results_found() {
     use rift_protocol::symbol_read::SymbolUnavailableReason;
     let reason = SymbolUnavailableReason::NoResultsFound;
-    let mut unavailable = unavailable_search(reason, vec![ReadWarning::DependencyContextPending]);
+    let mut unavailable = unavailable_search(
+        reason,
+        vec![ReadWarning::DocumentationUnavailable {
+            detail: "Documentation exceeds the limit.".to_owned(),
+        }],
+    );
     unavailable.log_warnings();
     let text = rendered(&unavailable);
     assert_eq!(text, "unavailable | no_results_found\n");
@@ -3719,7 +3785,9 @@ fn a_query_renders_no_results_found_with_operator_diagnostics() {
     use rift_protocol::query::QueryReadResult;
     use rift_protocol::symbol_read::SymbolUnavailableReason;
     let reason = SymbolUnavailableReason::NoResultsFound;
-    let warnings = vec![ReadWarning::DependencyContextPending];
+    let warnings = vec![ReadWarning::DocumentationUnavailable {
+        detail: "Documentation exceeds the limit.".to_owned(),
+    }];
     let answer = QueryReadResult::Unavailable(unavailable_search(reason, warnings));
     let mut output = super::QueryOutput::from(answer);
     output.log_warnings();
@@ -3806,6 +3874,29 @@ fn a_flow_names_each_step_with_its_kind_and_place() {
             "rift://symbol/rust/example_project/config#load_default_config | src/config.rs:17",
             "↳ calls | rift://symbol/rust/example_project/config#load_config  | src/config.rs:11",
             "↳ calls | rift://symbol/rust/example_project/config#parse_config | src/config.rs:21",
+        ],
+    );
+}
+
+#[test]
+fn a_flow_shows_the_hidden_characters_of_a_path_as_escapes() {
+    use rift_protocol::{mcp_flows::CandidateFlow, read::ProjectPath};
+
+    let mut steps = vec![
+        config_step("load_config", None, Some(11)),
+        config_step("parse_config", Some("calls"), Some(21)),
+    ];
+    for step in &mut steps {
+        step.path = Some(ProjectPath("src/\u{202e}config.rs".to_owned()));
+    }
+    golden(
+        &walked_flows(vec![CandidateFlow { steps }]),
+        &[
+            "flow 1 (1 hop):",
+            "context: worktree=. (main worktree)",
+            "",
+            "rift://symbol/rust/example_project/config#load_config | src/\\u{202e}config.rs:11",
+            "↳ calls | rift://symbol/rust/example_project/config#parse_config | src/\\u{202e}config.rs:21",
         ],
     );
 }
@@ -4732,6 +4823,21 @@ fn aligned_rows_count_characters_of_a_non_ascii_path() {
 }
 
 #[test]
+fn aligned_rows_keep_a_path_with_hidden_characters_on_one_line() {
+    let lines = super::layout::aligned_rows(&[
+        cells(&[Some("calls"), Some("src/a\nb.rs:1"), Some("at a")]),
+        cells(&[Some("calls"), Some("src/\u{202e}b.rs:1"), Some("at b")]),
+    ]);
+    assert_eq!(
+        lines,
+        [
+            "calls | src/a\\nb.rs:1      | at a",
+            "calls | src/\\u{202e}b.rs:1 | at b",
+        ]
+    );
+}
+
+#[test]
 fn an_address_of_seventy_thousand_characters_pads_the_other_rows_to_the_clamp_alone() {
     let long = "x".repeat(70_000);
     let lines = super::layout::aligned_rows(&[
@@ -4811,7 +4917,7 @@ fn sources_text_names_each_address_that_could_not_be_read() {
             {
                 "source": "rift://source?namespace=local&project=web&path=logo.png",
                 "context": {"value": "worktree=.&project=web", "worktree": "/work/web"},
-                "code": "content_unavailable", "message": "not text",
+                "code": "content_unavailable", "message": "not\u{2028}text\u{202e}",
             },
         ],
     }))
@@ -4829,5 +4935,8 @@ fn sources_text_names_each_address_that_could_not_be_read() {
         "{second}"
     );
     assert!(second.contains("project=web"), "{second}");
-    assert!(second.ends_with("\n\nnot text\n"), "{second}");
+    assert!(
+        second.ends_with("\n\nnot\\u{2028}text\\u{202e}\n"),
+        "{second}"
+    );
 }

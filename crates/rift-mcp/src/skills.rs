@@ -3,6 +3,7 @@
 use rmcp::ErrorData;
 use rmcp::model::{
     ReadResourceResult, ResourceContents, Skill, SkillFrontmatter, SkillResource, SkillResources,
+    skill_name_from_uri,
 };
 
 use crate::skill::{GeneratedSkill, SKILL_DESCRIPTION, SKILL_NAME, SkillForm, generate};
@@ -29,12 +30,21 @@ pub(crate) fn entry() -> Skill {
 
 pub(crate) fn get(uri: &str) -> Result<Skill, ErrorData> {
     if uri != SKILL_URI {
-        return Err(ErrorData::invalid_params(
-            format!("no skill is published at {uri:?}"),
-            None,
-        ));
+        return Err(ErrorData::invalid_params(unpublished_message(uri), None));
     }
     Ok(entry())
+}
+
+fn unpublished_message(uri: &str) -> String {
+    format!("no skill is published at \"{}\"", rift_core::excerpt(uri))
+}
+
+/// Keeps the address bounded when rmcp refuses a skill URI before calling the handler.
+pub(crate) fn bounded_uri_refusal(message: &str) -> Option<String> {
+    let uri = message.strip_suffix(" is not the uri of a SKILL.md")?;
+    skill_name_from_uri(uri)
+        .is_none()
+        .then(|| unpublished_message(uri))
 }
 
 pub(crate) fn read(uri: &str) -> Option<ReadResourceResult> {

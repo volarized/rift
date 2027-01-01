@@ -74,7 +74,7 @@ error_namespace! {
         action = "fix or remove the file, then run `rift configure mcp` again",
         fields = {
             path: required(path),
-            source: required(source),
+            source: required(source, hidden),
         },
     }
 
@@ -158,7 +158,7 @@ error_namespace! {
         fields = {
             project: required(path),
             worktree: required(string),
-            worktrees: required(string),
+            worktrees: required(lines),
         },
     }
 

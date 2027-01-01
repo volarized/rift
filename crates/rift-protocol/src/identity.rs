@@ -9,6 +9,7 @@ mod origin;
 mod path;
 mod registry;
 mod source_address;
+mod source_violation;
 mod symbol_address;
 
 pub use symbol_address::{SYMBOL_ADDRESS_PATTERN, SymbolAddress};
@@ -16,6 +17,8 @@ pub use symbol_address::{SYMBOL_ADDRESS_PATTERN, SymbolAddress};
 pub use source_address::{
     SOURCE_ADDRESS_PREFIX, SourceAddress, SourceAddressBuilder, SourceNamespace, SourceTarget,
 };
+
+pub(crate) use source_violation::SourceAddressViolation;
 
 pub use origin::ReleaseOrigin;
 pub use path::SymbolPath;
@@ -783,6 +786,11 @@ pub fn source_unit_key_byte_is_safe(byte: u8) -> bool {
 /// # Errors
 /// Returns a violation for malformed escapes or invalid UTF-8.
 pub fn decode_source_unit_key(value: &str) -> Result<String, RiftError> {
+    decode_source_value(value).map_err(RiftError::from)
+}
+
+/// As [`decode_source_unit_key`], with the rule the value breaks.
+fn decode_source_value(value: &str) -> Result<String, SourceAddressViolation> {
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -791,22 +799,22 @@ pub fn decode_source_unit_key(value: &str) -> Result<String, RiftError> {
             let high = bytes
                 .get(index + 1)
                 .and_then(|byte| source_hex_value(*byte))
-                .ok_or_else(source_unit_encoding_error)?;
+                .ok_or(SourceAddressViolation::Encoding)?;
             let low = bytes
                 .get(index + 2)
                 .and_then(|byte| source_hex_value(*byte))
-                .ok_or_else(source_unit_encoding_error)?;
+                .ok_or(SourceAddressViolation::Encoding)?;
             decoded.push((high << 4) | low);
             index += 3;
         } else {
             if !source_unit_key_byte_is_safe(bytes[index]) {
-                return Err(source_unit_encoding_error());
+                return Err(SourceAddressViolation::Encoding);
             }
             decoded.push(bytes[index]);
             index += 1;
         }
     }
-    String::from_utf8(decoded).map_err(|_| source_unit_encoding_error())
+    String::from_utf8(decoded).map_err(|_| SourceAddressViolation::Utf8)
 }
 
 fn source_hex_value(byte: u8) -> Option<u8> {

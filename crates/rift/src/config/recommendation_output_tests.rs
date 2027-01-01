@@ -85,6 +85,23 @@ fn grouped_recommendations_snapshot() {
 }
 
 #[test]
+fn recommended_folders_show_their_hidden_characters_as_escapes() {
+    let mut recommendations = fixture();
+    recommendations.root = PathBuf::from("/work/a\nb");
+    recommendations.items.truncate(1);
+    recommendations.items[0].root = "app\nweb".to_owned();
+    recommendations.items[0].origin = "app\nweb/a.ts".to_owned();
+    let output = rendered(
+        &recommendation_lines(&recommendations, OutputStyle::plain()),
+        OutputStyle::plain(),
+    );
+    assert!(output.contains("recommended for /work/a\\nb\n"), "{output}");
+    assert!(output.contains("(roots: app\\nweb)"), "{output}");
+    assert!(output.contains("app\\nweb/a.ts"), "{output}");
+    assert!(!output.contains("\nweb"), "{output}");
+}
+
+#[test]
 fn scope_lines_group_unique_roots_by_scope_enum() {
     let mut items = Vec::new();
     for (root, scope) in [

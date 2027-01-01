@@ -829,7 +829,7 @@ impl RiftMcp {
         &self,
         resolved: &ResolvedWorkspace,
     ) -> Result<(), RiftError> {
-        if resolved.published.serves_git_files() || self.tree_matches(&resolved.published).await? {
+        if resolved.published.serves_git_files() || self.tree_matches(resolved).await? {
             return Ok(());
         }
         Err(refuse_moved_tree("engine references"))
@@ -1007,9 +1007,6 @@ impl<'request> AdjacencyWalk<'request> {
     }
 
     async fn ensure_local(&mut self) -> Result<(), RiftError> {
-        if self.resolved.stale.is_some() {
-            return Err(coverage_failure());
-        }
         if self.local.is_some() {
             return Ok(());
         }

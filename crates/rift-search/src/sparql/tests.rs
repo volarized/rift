@@ -1492,6 +1492,70 @@ fn a_shared_property_is_read_of_symbols_alone() {
     }
 }
 
+#[test]
+fn a_refused_query_is_repeated_in_part_when_it_is_long() {
+    let limits = GraphLimits::default();
+    let long = "a".repeat(1_000);
+    let (word, link) = (&long[..200], format!("<urn:{}...", &long[..195]));
+    for (text, unserved) in [
+        (
+            format!("SELECT ?s {{ ?s :{long} 'a' }}"),
+            format!("the unknown property `:{word}...`"),
+        ),
+        (
+            format!("SELECT ?s {{ ?s <urn:{long}> 'a' }}"),
+            format!("the unknown property `{link}`"),
+        ),
+        (
+            format!("SELECT ?s {{ ?s a :{long} }}"),
+            format!("the unknown class `:{word}...`"),
+        ),
+        (
+            format!("SELECT ?s {{ ?s a <urn:{long}> }}"),
+            format!("the unknown class `{link}`"),
+        ),
+        (
+            format!("SELECT ?t {{ ?s ?{long} ?t }}"),
+            format!(
+                "a variable as the property, `?{}...`; write the property, such as `:calls`",
+                &long[..199]
+            ),
+        ),
+        (
+            format!("SELECT ?k {{ <urn:{long}> :kind ?k }}"),
+            format!(
+                "`:kind` of `{link}`, which can be more than a symbol; add its class, such as \
+                 `{link} a :Symbol`"
+            ),
+        ),
+        (
+            format!("SELECT ?t {{ ?s :{long}+ ?t }}"),
+            format!("`:{word}...` in a property path"),
+        ),
+        (
+            format!("SELECT ?s {{ GRAPH <urn:{long}> {{ ?s :name 'a' }} }}"),
+            format!("GRAPH {link}"),
+        ),
+    ] {
+        let query = GraphQuery::parse(&text, &limits).expect("query parses");
+        assert_eq!(query.unserved(), unserved, "{text}");
+    }
+    let service = format!("SELECT ?s {{ SERVICE <urn:{long}> {{ ?s :name 'a' }} }}");
+    let error = GraphQuery::parse(&service, &limits).expect_err("no such service");
+    let shown = format!("SERVICE {link}");
+    assert!(error.message().contains(&shown), "{error}");
+    assert!(error.message().len() < 300, "{error}");
+    for input in [
+        format!(":target '{long}'"),
+        format!(":include '[\"{long}\"]'^^rdf:JSON"),
+    ] {
+        let search = format!("SELECT ?h {{ SERVICE :search {{ ?h :query 'a'; {input} }} }}");
+        let error = GraphQuery::parse(&search, &limits).expect_err("no such value");
+        assert!(error.message().ends_with("aaa..."), "{error}");
+        assert!(error.message().len() < 300, "{error}");
+    }
+}
+
 /// What the query shows of a symbol holds in a nested `OPTIONAL`, `MINUS` and `EXISTS`, as long
 /// as the pattern beside these always binds the variable.
 #[test]

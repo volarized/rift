@@ -819,24 +819,6 @@ pub enum ReadWarning {
         #[schemars(length(max = 4096))]
         detail: String,
     },
-    /// The answer was computed from an index that lags the tree the read captured. Facts
-    /// derived from the index may miss the newest writes; the revisions state which two
-    /// trees disagree. When the two revisions are equal, only the configuration file
-    /// moved, and `detail` says so.
-    StaleIndex {
-        /// Tree revision the published index covers.
-        index_tree_revision: TreeRevision,
-        /// Tree revision the captured tree publishes as: the next serial after
-        /// `index_tree_revision` when a file moved.
-        captured_tree_revision: TreeRevision,
-        /// Why the warning was raised - prose for a reader; nothing keys on it.
-        #[schemars(length(max = 4096))]
-        detail: String,
-    },
-    /// The dependency context of the workspace is still being read. The answer covers
-    /// project files; package and runtime facts selected by that context are missing
-    /// until a later read finds it.
-    DependencyContextPending,
     /// The server left a file out of the index because it kept changing during the read.
     SourceChanging {
         /// The file the server left out.
@@ -3084,7 +3066,6 @@ mod tests {
             .map(|arm| arm["properties"]["code"].clone())
             .collect();
         for code in [
-            "stale_index",
             "source_unavailable",
             "large_file_skipped",
             "large_file_unparsed",

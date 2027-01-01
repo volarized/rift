@@ -318,8 +318,17 @@ pub(super) const COLUMN_WIDTH_MAX: usize = 200;
 /// flow. A column with no value in any row is left out. A missing cell before a filled one is
 /// blank padding so the next column still lines up. A row stops after its last filled cell,
 /// which is never padded, so no line ends in a separator or spaces. A width is clamped to
-/// `COLUMN_WIDTH_MAX`.
+/// `COLUMN_WIDTH_MAX`. Hidden characters of a cell stand as escapes, so a path keeps its row on
+/// one line.
 pub(super) fn aligned_rows(rows: &[Vec<Option<String>>]) -> Vec<String> {
+    let rows = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|cell| cell.as_deref().map(visible))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     let widths = (0..columns)
         .map(|column| {

@@ -18,10 +18,10 @@ use rift_core::acceptance::{ConfigurationEnvironment, accept_configuration_namin
 use rift_core::constants::WORKSPACE_CONFIGURATION_FILE;
 use rift_core::is_command_word;
 use rift_core::line::{LineEnding, lines_inclusive};
-use rift_error::{RiftError, errors};
+use rift_error::{RiftError, errors, shown::indented_lines};
 use rift_protocol::configuration::{CONFIGURATION_FILE_BYTES_MAX, WorkspaceConfiguration};
 use rift_server::{LspRecommendation, LspRecommendationStatus};
-use toml_edit::{Document, DocumentMut, Item, Value};
+use toml_edit::{Document, DocumentMut, Item, TomlError, Value};
 
 use self::property::Application;
 
@@ -549,7 +549,7 @@ fn grouped_recommendation_lines(
         if !installs_above.is_empty() {
             lines.push(StatusLine::bare().plain(format!(
                 "    install command listed above (roots: {})",
-                installs_above.into_iter().collect::<Vec<_>>().join(", ")
+                shown_roots(&installs_above.into_iter().collect::<Vec<_>>())
             )));
         }
         let mut listed_above = BTreeSet::new();
@@ -573,13 +573,18 @@ fn grouped_recommendation_lines(
         if !listed_above.is_empty() {
             lines.push(StatusLine::bare().plain(format!(
                 "    command listed above (roots: {})",
-                listed_above.into_iter().collect::<Vec<_>>().join(", ")
+                shown_roots(&listed_above.into_iter().collect::<Vec<_>>())
             )));
         }
         lines.extend(recommendation_scope_lines(&members));
         lines.extend(recommendation_warning_lines(&members, style));
     }
     lines
+}
+
+/// The project folders of one line, their hidden characters written as escapes.
+fn shown_roots(roots: &[&str]) -> String {
+    rift_core::visible(&roots.join(", ")).into_owned()
 }
 
 /// Retain each scope's affected roots, including groups with shared commands.
@@ -604,7 +609,7 @@ fn recommendation_scope_lines(members: &[&LspRecommendation]) -> Vec<StatusLine>
         }
     }
     for (scope, roots) in scopes {
-        let roots = roots.join(", ");
+        let roots = shown_roots(&roots);
         let guidance = match scope {
             SearchScope::ProfileLocal { name } => {
                 format!(
@@ -639,7 +644,7 @@ fn recommendation_server_lines(members: &[&LspRecommendation]) -> Vec<StatusLine
     for (server, roots) in servers {
         lines.push(StatusLine::bare().plain(format!(
             "    server: {server} (roots: {})",
-            roots.join(", ")
+            shown_roots(&roots)
         )));
     }
     lines
@@ -679,7 +684,7 @@ fn recommendation_warning_lines(
         };
         lines.push(StatusLine::bare().plain(format!("    {glyph} ")).styled(
             Role::Warning,
-            format!("{message} (roots: {})", roots.join(", ")),
+            format!("{message} (roots: {})", shown_roots(&roots)),
         ));
     }
     lines
@@ -1150,6 +1155,25 @@ enum Target<'a> {
     Project { root: &'a Path, file: &'a str },
 }
 
+/// The refusal of a TOML file that does not parse, with the parser's excerpt of the file and
+/// the mark below the character it stopped at. A tab of the file is one space there, as the
+/// parser counts it, so the mark stays in place.
+pub(super) fn toml_invalid(error: &TomlError) -> RiftError {
+    let excerpt = error.to_string().replace('\t', " ");
+    errors::core::configuration_toml_invalid()
+        .excerpt(indented_lines(&excerpt))
+        .error()
+}
+
+/// The refusal to set `field` in the file at `path`, which does not parse.
+fn unparsable(path: &Path, field: &str, error: &TomlError) -> RiftError {
+    errors::core::configuration_invalid()
+        .file(rift_server::home_relative(path))
+        .field(field)
+        .cause(toml_invalid(error))
+        .error()
+}
+
 pub(super) fn invalid(path: &Path, field: &str, detail: &str) -> RiftError {
     errors::core::configuration_invalid()
         .file(rift_server::home_relative(path))
@@ -1256,8 +1280,7 @@ fn edit(
             "configuration exceeds the file byte limit",
         ));
     }
-    let document =
-        Document::parse(raw).map_err(|error| invalid(path, &property, &error.to_string()))?;
+    let document = Document::parse(raw).map_err(|error| unparsable(path, &property, &error))?;
     let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
     let rendered = match editing::lookup(&document, &keys) {
         Some(item) if item.as_value().is_none() => replace_table(path, raw, &keys, value)?,
@@ -1291,7 +1314,7 @@ fn replace_table(path: &Path, raw: &str, keys: &[&str], value: Value) -> Result<
     let property = keys.join(".");
     let mut document = raw
         .parse::<DocumentMut>()
-        .map_err(|error| invalid(path, &property, &error.to_string()))?;
+        .map_err(|error| unparsable(path, &property, &error))?;
     let (last, parents) = keys
         .split_last()
         .unwrap_or_else(|| unreachable!("properties carry at least one key"));
@@ -1634,6 +1657,39 @@ mod tests {
                 original.replacen("disabled = false", "disabled = true", 1)
             );
         }
+    }
+
+    /// Each line of the excerpt is indented, so a line of the file cannot pass for one that
+    /// Rift writes, and a hidden character stays an escape.
+    #[test]
+    fn a_syntax_error_of_a_toml_file_shows_the_line_and_its_mark() {
+        let raw = "[source]\n\tinclude\u{202e} = []\r\n";
+        let error = Document::parse(raw).expect_err("the document does not parse");
+        let refused = super::unparsable(Path::new("rift.toml"), "source.include", &error);
+        assert!(!refused.to_string().contains('\n'), "{refused}");
+        let causes = rift_error::causes(&refused);
+        let [cause] = causes.as_slice() else {
+            panic!("the syntax error is the one cause: {causes:?}");
+        };
+        let mut lines = cause.lines();
+        assert!(
+            lines
+                .next()
+                .is_some_and(|line| line.starts_with("TOML syntax is invalid: ")),
+            "{cause}"
+        );
+        assert!(lines.clone().all(|line| line.starts_with("  ")), "{cause}");
+        assert!(
+            lines
+                .clone()
+                .any(|line| line.contains(" |  include\\u{202e} = [")),
+            "{cause}"
+        );
+        assert!(
+            lines.any(|line| line.trim_start().starts_with('|') && line.contains('^')),
+            "{cause}"
+        );
+        assert!(!cause.contains(['\r', '\t', '\u{202e}']), "{cause}");
     }
 
     #[test]

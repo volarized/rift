@@ -164,18 +164,36 @@ impl WorkspaceSourcePolicy {
         }
         let absolute = self.source_root().join(path);
         if !self.visible(&absolute) {
-            return Err(unavailable(path));
+            // An ignore file below a folder with another spelling describes the
+            // recorded path only. Do not disclose it through a filesystem alias.
+            if let Ok(canonical) = std::fs::canonicalize(&absolute)
+                && let Some(recorded) = self.project_path(&canonical)
+                && recorded.as_str() != path
+                && recorded.as_str().to_lowercase() == path.to_lowercase()
+            {
+                return Err(not_found(path));
+            }
+            return Err(self.hidden_refusal(path));
         }
         #[cfg(windows)]
         if path.contains(':') {
             return Err(unavailable(path));
         }
         // A filesystem alias must not bypass an exclusion written for the recorded name.
-        validate_source_name(self, &absolute, path)?;
+        validate_source_name(self, &absolute, path)
+            .map_err(|error| self.name_refusal(path, &absolute, error))?;
         let metadata =
             std::fs::symlink_metadata(&absolute).map_err(|error| unopened(path, error))?;
+        if metadata.is_dir() {
+            // A rule for a folder alone, such as `build/`, does not match its bare name as a file.
+            return Err(if self.may_include_descendant(&absolute) {
+                excluded(path, "it is a folder; name a file in it")
+            } else {
+                not_found(path)
+            });
+        }
         if !metadata.is_file() {
-            return Err(unavailable(path));
+            return Err(excluded(path, "it is not a regular file"));
         }
         let stat = FileStat::of(&metadata);
         observe(SourceReadStep::Validated);
@@ -197,6 +215,40 @@ impl WorkspaceSourcePolicy {
             return Err(unavailable(path));
         }
         Ok((bytes, stat))
+    }
+
+    /// The refusal of `path`, whose name was not accepted with `error`: [`Self::alias_refusal`]
+    /// when the path leads to another name.
+    fn name_refusal(&self, path: &str, absolute: &Path, error: RiftError) -> RiftError {
+        if error.slug() != errors::server::read_source_unavailable::SLUG {
+            return error;
+        }
+        match std::fs::canonicalize(absolute) {
+            Ok(canonical) if canonical != absolute => self.alias_refusal(path, &canonical),
+            _ => error,
+        }
+    }
+
+    /// The refusal of `path`, which a link or a disk that ignores case leads to `canonical`: the
+    /// recorded name of a file this policy serves, or `read_not_found`. A disk can also hold the
+    /// file of `path` itself under a name in decomposed Unicode, which is no other name.
+    fn alias_refusal(&self, path: &str, canonical: &Path) -> RiftError {
+        let served = self.project_path(canonical).filter(|recorded| {
+            std::fs::symlink_metadata(canonical).is_ok_and(|metadata| metadata.is_file())
+                && self
+                    .serves(recorded.as_str())
+                    .is_ok_and(std::convert::identity)
+        });
+        served.map_or_else(
+            || not_found(path),
+            |recorded| {
+                if recorded.as_str() == path {
+                    return unavailable(path);
+                }
+                let recorded = rift_core::excerpt(recorded.as_str());
+                excluded(path, &format!("it is another name of {recorded}"))
+            },
+        )
     }
 
     /// The most pauses the reads of one request make for files that are being changed.
@@ -309,7 +361,9 @@ impl OpenedSource {
         {
             // Still a visible regular file: it was written or replaced since its first stat.
             if metadata.is_file() && named_metadata.is_file() && policy.visible(absolute) {
-                return errors::server::read_source_changing().path(path).fail();
+                return errors::server::read_source_changing()
+                    .path(rift_core::excerpt(path))
+                    .fail();
             }
             return Err(unavailable(path));
         }
@@ -549,8 +603,23 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn excluded(path: &str, reason: &str) -> RiftError {
+    errors::server::read_source_excluded()
+        .path(rift_core::excerpt(path))
+        .reason(reason)
+        .error()
+}
+
+fn not_found(path: &str) -> RiftError {
+    errors::server::read_not_found()
+        .path(rift_core::excerpt(path))
+        .error()
+}
+
 fn unavailable(path: &str) -> RiftError {
-    errors::server::read_source_unavailable().path(path).error()
+    errors::server::read_source_unavailable()
+        .path(rift_core::excerpt(path))
+        .error()
 }
 
 /// Why the file at `path` was not opened: its permissions, or another failure of the system.
@@ -564,7 +633,7 @@ fn unopened(path: &str, error: std::io::Error) -> RiftError {
 fn not_opened(entry: &str, path: &str, reason: &std::io::Error) -> RiftError {
     errors::server::read_permission_denied()
         .entry(entry)
-        .path(path)
+        .path(rift_core::excerpt(path))
         .reason(reason)
         .error()
 }
@@ -572,7 +641,7 @@ fn not_opened(entry: &str, path: &str, reason: &std::io::Error) -> RiftError {
 fn storage(path: &str, error: impl std::fmt::Display) -> RiftError {
     errors::server::read_storage()
         .operation("read source bytes")
-        .path(path)
+        .path(rift_core::excerpt(path))
         .io(error)
         .error()
 }
@@ -580,9 +649,9 @@ fn storage(path: &str, error: impl std::fmt::Display) -> RiftError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rift_history::fixture::{commit_all, init};
+    use rift_history::fixture::{commit_all, git, init};
 
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
     fn file(root: &Path, path: &str) -> rift_history::GitSourceFile {
         rift_history::Repository::open(root)
@@ -686,6 +755,300 @@ mod tests {
             "link",
         )?;
         assert!(linked.source_bytes("link").is_err());
+        Ok(())
+    }
+
+    /// The refusal of a request for `path` alone, by a policy that excludes `drop/**`.
+    fn refused(root: &Path, path: &str) -> TestResult<RiftError> {
+        let mut policy = WorkspaceSourcePolicy::for_sources(
+            root,
+            WorkspaceIndexLimits::default(),
+            &rift_core::SourceVisibility::new(Vec::new(), vec!["drop/**".into()], true),
+            &rift_core::TextFileInclusion::default(),
+        )?;
+        let read = policy
+            .select_source(path)
+            .and_then(|()| policy.source_bytes(path));
+        read.err().ok_or_else(|| format!("{path} was read").into())
+    }
+
+    fn assert_not_found(root: &Path, path: &str) -> TestResult {
+        let error = refused(root, path)?;
+        assert_eq!(
+            error.slug(),
+            errors::server::read_not_found::SLUG,
+            "{error}"
+        );
+        assert_eq!(
+            error.message(),
+            format!("requested source path does not exist: {path}")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_path_that_is_no_served_file_is_refused_with_its_reason() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        for folder in ["app", "build", "drop", "target"] {
+            std::fs::create_dir(root.join(folder))?;
+        }
+        for path in ["app/base.py", "secret.txt", "drop/a.py", "target/x"] {
+            std::fs::write(root.join(path), "x = 1\n")?;
+        }
+        std::fs::write(root.join(".gitignore"), "secret.txt\nbuild/\n")?;
+        let long = format!("target/{}", "a".repeat(100_000));
+        let long_shown = format!("target/{}...", "a".repeat(193));
+        for (path, shown, reason) in [
+            ("secret.txt", "secret.txt", "Git ignores it"),
+            (
+                "drop/a.py",
+                "drop/a.py",
+                "an `exclude` pattern of `[source]`",
+            ),
+            (
+                "drop/none.py",
+                "drop/none.py",
+                "an `exclude` pattern of `[source]`",
+            ),
+            (
+                "drop/a\u{2028}b",
+                "drop/a\\u{2028}b",
+                "an `exclude` pattern",
+            ),
+            (
+                "drop/a\u{202e}b",
+                "drop/a\\u{202e}b",
+                "an `exclude` pattern",
+            ),
+            ("app", "app", "it is a folder"),
+            (
+                "target/x",
+                "target/x",
+                "Rift reads no file or folder named `target`",
+            ),
+            (long.as_str(), long_shown.as_str(), "Rift reads no file"),
+        ] {
+            let error = refused(root, path)?;
+            assert_eq!(error.slug(), errors::server::read_source_excluded::SLUG);
+            assert!(
+                error
+                    .message()
+                    .starts_with(&format!("{shown} cannot be read: {reason}")),
+                "{error}"
+            );
+        }
+        assert_not_found(root, "build")?;
+        assert_not_found(root, "drop")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_names_the_served_file_it_leads_to() -> TestResult {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        let root = directory.path();
+        std::fs::create_dir(root.join("app"))?;
+        std::fs::write(root.join("app/base.py"), "x = 1\n")?;
+        std::fs::write(root.join("app/secret.txt"), "x\n")?;
+        std::fs::write(root.join("app/.gitignore"), "secret.txt\n")?;
+        std::fs::write(outside.path().join("other.py"), "x = 1\n")?;
+        symlink("app", root.join("linked"))?;
+        symlink(outside.path(), root.join("away"))?;
+        symlink("gone", root.join("dangling"))?;
+        assert_eq!(
+            refused(root, "linked/base.py")?.message(),
+            "linked/base.py cannot be read: it is another name of app/base.py"
+        );
+        assert_not_found(root, "linked/secret.txt")?;
+        assert_not_found(root, "away/other.py")?;
+        assert_eq!(
+            refused(root, "dangling")?.slug(),
+            errors::server::read_storage::SLUG
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_names_no_file_below_the_accepted_depth() -> TestResult {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        std::fs::create_dir_all(root.join("a/b"))?;
+        for path in ["a/near.py", "a/b/deep.py"] {
+            std::fs::write(root.join(path), "x = 1\n")?;
+        }
+        symlink("a/near.py", root.join("near"))?;
+        symlink("a/b/deep.py", root.join("deep"))?;
+        let limits = WorkspaceIndexLimits::default().with_read_bounds(1)?;
+        for force_include in [vec![], vec!["a/b/deep.py".to_owned()]] {
+            let visibility = rift_core::SourceVisibility::new(Vec::new(), Vec::new(), false)
+                .with_force_include(force_include);
+            let mut policy = WorkspaceSourcePolicy::for_sources(
+                root,
+                limits,
+                &visibility,
+                &rift_core::TextFileInclusion::default(),
+            )?;
+            assert!(policy.select_source("a/b/deep.py").is_err());
+            for (path, message) in [
+                (
+                    "near",
+                    "near cannot be read: it is another name of a/near.py",
+                ),
+                ("deep", "requested source path does not exist: deep"),
+            ] {
+                policy.select_source(path)?;
+                let error = policy.source_bytes(path).expect_err("a link is refused");
+                assert_eq!(error.message(), message);
+            }
+        }
+        Ok(())
+    }
+
+    /// One policy answers every link by the ignore files as it first read them; the next one
+    /// reads them anew.
+    #[cfg(unix)]
+    #[test]
+    fn one_policy_reads_the_ignore_files_of_linked_files_once() -> TestResult {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        std::fs::create_dir(root.join("app"))?;
+        for name in ["one", "two"] {
+            std::fs::write(root.join("app").join(name), "x\n")?;
+            symlink(root.join("app").join(name), root.join(format!("to-{name}")))?;
+        }
+        std::fs::write(root.join("app/.gitignore"), "other\n")?;
+        let refused = |policy: &mut WorkspaceSourcePolicy, path: &str| -> TestResult<RiftError> {
+            policy.select_source(path)?;
+            Ok(policy.source_bytes(path).expect_err("a link is refused"))
+        };
+        let policy = || {
+            WorkspaceSourcePolicy::for_sources(
+                root,
+                WorkspaceIndexLimits::default(),
+                &rift_core::SourceVisibility::default(),
+                &rift_core::TextFileInclusion::default(),
+            )
+        };
+        let mut first = policy()?;
+        let named = "to-one cannot be read: it is another name of app/one";
+        assert_eq!(refused(&mut first, "to-one")?.message(), named);
+        std::fs::write(root.join("app/.gitignore"), "two\n")?;
+        let named = "to-two cannot be read: it is another name of app/two";
+        assert_eq!(refused(&mut first, "to-two")?.message(), named);
+        let missing = "requested source path does not exist: to-two";
+        assert_eq!(refused(&mut policy()?, "to-two")?.message(), missing);
+        Ok(())
+    }
+
+    #[test]
+    fn a_path_in_decomposed_unicode_is_refused_with_its_reason() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        std::fs::write(root.join("cafe\u{301}.txt"), "x\n")?;
+        assert_eq!(
+            refused(root, "cafe\u{301}.txt")?.message(),
+            "cafe\u{301}.txt cannot be read: it is not in composed Unicode (NFC), \
+             the form in which answers print a path"
+        );
+        Ok(())
+    }
+
+    /// On macOS the composed path leads to the file that the disk holds under a decomposed name.
+    #[test]
+    fn a_path_is_never_called_another_name_of_itself() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        std::fs::write(root.join("cafe\u{301}.txt"), "x\n")?;
+        let mut policy = WorkspaceSourcePolicy::for_sources(
+            root,
+            WorkspaceIndexLimits::default(),
+            &rift_core::SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+        )?;
+        policy.select_source("caf\u{e9}.txt")?;
+        if let Err(error) = policy.source_bytes("caf\u{e9}.txt") {
+            assert!(!error.message().contains("another name"), "{error}");
+        }
+        Ok(())
+    }
+
+    /// Only a disk that ignores case finds a file under another case of its name.
+    #[test]
+    fn another_case_of_a_name_leads_only_to_a_served_file() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        std::fs::create_dir(root.join("app"))?;
+        for path in ["app/base.py", "app/secret.txt"] {
+            std::fs::write(root.join(path), "x\n")?;
+        }
+        std::fs::write(root.join("app/.gitignore"), "secret.txt\n")?;
+        if !root.join("APP").exists() {
+            return Ok(());
+        }
+        assert_eq!(
+            refused(root, "APP/BASE.py")?.message(),
+            "APP/BASE.py cannot be read: it is another name of app/base.py"
+        );
+        for path in ["APP/SECRET.txt", "APP/secret.txt", "app/SECRET.txt", "APP"] {
+            assert_not_found(root, path)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn another_worktree_is_named_only_as_git_lists_it() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (root, other) = (
+            directory.path().join("main"),
+            directory.path().join("other"),
+        );
+        for repository in [&root, &other] {
+            std::fs::create_dir(repository)?;
+            init(repository);
+            std::fs::write(repository.join("base.py"), "x = 1\n")?;
+            std::fs::write(repository.join(".gitignore"), "scratch/\nshortcut\n")?;
+            commit_all(repository, "add base");
+        }
+        let hidden = ["scratch/other/base.py", "shortcut/base.py"];
+        let absent = "nested/base.py";
+        let before = hidden
+            .map(|path| refused(&root, path).map(|error| error.to_string()))
+            .into_iter()
+            .collect::<TestResult<Vec<_>>>()?;
+        for message in &before {
+            assert!(message.contains("Git ignores it"), "{message}");
+        }
+
+        let add = |repository: &Path, folder: &Path| -> TestResult {
+            let folder = folder.to_str().ok_or("temporary path is UTF-8")?;
+            git(
+                repository,
+                &["worktree", "add", "-q", "--detach", folder, "HEAD"],
+            );
+            Ok(())
+        };
+        add(&other, &root.join("scratch/other"))?;
+        add(&other, &root.join("nested"))?;
+        add(&root, &root.join("scratch/topic"))?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("scratch/other"), root.join("shortcut"))?;
+        for (path, message) in hidden.into_iter().zip(before) {
+            assert_eq!(refused(&root, path)?.to_string(), message);
+        }
+        assert_not_found(&root, absent)?;
+        assert_eq!(
+            refused(&root, "scratch/topic/base.py")?.message(),
+            "scratch/topic/base.py cannot be read: \
+             it is in the worktree topic; name that worktree instead"
+        );
         Ok(())
     }
 

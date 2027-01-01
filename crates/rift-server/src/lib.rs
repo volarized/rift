@@ -29,7 +29,7 @@ pub use configuration::{
     home_relative, load_configuration, load_configuration_document, load_configuration_within,
     local_source_root, profile_roots, validate_configuration_file,
 };
-pub use dependency::project_site_packages;
+pub use dependency::{project_site_packages, require_runtime_version};
 pub use engine::{EnginePool, EngineSlot, EngineWalkDeadline, LspProcessKey};
 pub use engine_read::{
     CallCorroboration, CallDestination, CallProvider, DocumentSources, EngineInventory,
@@ -48,7 +48,7 @@ pub use read::{
     CommitPreparation, ComparisonInProgress, DependencyContextState, DependencyHolders,
     InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, NamedFacts, ProjectUse, ReadService,
     ReadServiceBuild, RetainedViewLimits, SourceFiles, SourceStateSelection, SymbolPresence,
-    accept_page, accepted_limit, accepted_max_results, page_candidate_edges,
+    accept_page, accepted_limit, accepted_max_results, page_candidate_edges, source_refusal,
 };
 
 pub use recommendations::{LspRecommendation, LspRecommendationInputs, LspRecommendationStatus};

@@ -39,6 +39,11 @@ macro_rules! __rift_error_kind {
             @emit bound [::core::fmt::Display] convert display flags $flags $($rest)*
         }
     };
+    (@flags $flags:tt [] lines $($rest:tt)*) => {
+        $crate::__rift_error_field! {
+            @emit bound [::core::fmt::Display] convert lines flags $flags $($rest)*
+        }
+    };
     (@flags $flags:tt [] bool $($rest:tt)*) => {
         $crate::__rift_error_field! {
             @emit bound [::core::borrow::Borrow<bool>] convert bool_value flags $flags $($rest)*
@@ -102,7 +107,7 @@ macro_rules! __rift_error_kind {
             ::core::stringify!($field),
             "` has unknown kind `",
             ::core::stringify!($kind),
-            "`; expected one of string, bool, integer, unsigned, pid, port, path, ",
+            "`; expected one of string, lines, bool, integer, unsigned, pid, port, path, ",
             "duration, source, cause",
         ));
     };

@@ -1368,6 +1368,52 @@ fn edges_follow_candidate_and_direction_selection_over_every_use() -> TestResult
     Ok(())
 }
 
+/// The refusal of a cursor shows the start of a long cursor and of a long address.
+#[test]
+fn a_refused_edge_cursor_is_shown_in_part_when_it_is_long() -> TestResult {
+    use rift_protocol::{
+        context::{LocalContext, ResolverInputs},
+        identity::SourceAddress,
+        mcp_edges::EdgesInclude,
+        read::TraversalDirection,
+    };
+    let name = "a".repeat(250);
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("index.ts"),
+        format!("export function {name}() {{}}\n"),
+    )?;
+    let service = build(directory.path())?;
+    let context = LocalContext::capture(
+        SourceAddress::parse(
+            "rift://source?namespace=local&project=app&worktree=main&path=index.ts",
+        )?,
+        ResolverInputs::default(),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let symbol = format!("rift://symbol/typescript/index#{name}");
+    let cursor = "c".repeat(100_000);
+    let request: SymbolCandidatesParams =
+        serde_json::from_value(serde_json::json!({"fqdn": symbol, "max_results": 1}))?;
+    let error = service
+        .symbol_edges_in_context(
+            &request,
+            &[TraversalDirection::In],
+            EdgesInclude::default(),
+            Some(&cursor),
+            &context,
+            &rift_index::ProviderClaims::default(),
+        )
+        .expect_err("invalid cursor");
+    let shown = format!(
+        "cursor {}... does not match the selected symbol {}... and publication",
+        &cursor[..200],
+        &symbol[..200]
+    );
+    assert!(error.message().contains(&shown), "{error}");
+    Ok(())
+}
+
 /// A retargeted record is the one the edges read groups and serves.
 #[test]
 fn edges_serve_the_retargeted_records() -> TestResult {

@@ -163,20 +163,22 @@ impl ReadService {
     pub fn flow_bound(request: &FlowsToolParams, ends_at: Option<Instant>) -> RiftError {
         log_walk_end(request, ends_at);
         rift_error::errors::server::read_flows_bound()
-            .from(SymbolReadErrorContext::endpoint(&request.from).detail)
+            .from(&*SymbolReadErrorContext::endpoint(&request.from).detail)
             .page(request.page)
-            .to(SymbolReadErrorContext::endpoint(&request.to).detail)
+            .to(&*SymbolReadErrorContext::endpoint(&request.to).detail)
             .error()
     }
 
-    /// Describes a refused flow endpoint, with closest names when it does not exist.
+    /// Describes the refused endpoint `argument`, `from` or `to`, with closest names when it does
+    /// not exist.
     #[must_use]
     pub fn flow_endpoint_error(
         &self,
+        argument: &str,
         endpoint: &FlowEndpoint,
         reason: SymbolUnavailableReason,
     ) -> RiftError {
-        endpoint_error(self, endpoint, reason)
+        endpoint_error(self, argument, endpoint, reason)
     }
 }
 
@@ -238,13 +240,13 @@ fn walk_endpoints(
     ends_at: Option<Instant>,
 ) -> Result<FlowWalk, RiftError> {
     let starts = endpoint_visits(evidence, &request.from, request)
-        .map_err(|reason| endpoint_error(reads, &request.from, reason))?;
+        .map_err(|reason| endpoint_error(reads, "from", &request.from, reason))?;
     let ends = match endpoint_visits(evidence, &request.to, request) {
         Ok(ends) => ends,
         Err(SymbolUnavailableReason::NoResultsFound) if outside_symbol(&request.to).is_some() => {
             Vec::new()
         }
-        Err(reason) => return Err(endpoint_error(reads, &request.to, reason)),
+        Err(reason) => return Err(endpoint_error(reads, "to", &request.to, reason)),
     };
     // A symbol the project does not hold can still be the last hop: a target accepted outside it.
     let external: BTreeSet<rift_protocol::identity::SymbolAddress> = if ends.is_empty() {
@@ -290,6 +292,7 @@ fn walk_endpoints(
     {
         return Err(endpoint_error(
             reads,
+            "to",
             &request.to,
             SymbolUnavailableReason::NoResultsFound,
         ));
@@ -402,7 +405,7 @@ fn unreadable_endpoint(
     Ok(place.map(|place| {
         errors::server::read_permission_denied()
             .entry(place.kind.as_str())
-            .path(place.path)
+            .path(rift_core::excerpt(&place.path))
             .reason(UnreadablePlace::REASON)
             .error()
     }))
@@ -410,6 +413,7 @@ fn unreadable_endpoint(
 
 fn endpoint_error(
     reads: &ReadService,
+    argument: &str,
     endpoint: &FlowEndpoint,
     reason: SymbolUnavailableReason,
 ) -> RiftError {
@@ -422,7 +426,7 @@ fn endpoint_error(
             .is_ok_and(|path| reads.workspace_index().file(&path).is_some())
     {
         let detail = format!(
-            "{} is not the exact source of a declaration",
+            "`{argument}` {} is not the exact source of a declaration",
             context.detail
         );
         return reason.read_error("flows", &SymbolReadErrorContext::new(&detail));
@@ -431,7 +435,7 @@ fn endpoint_error(
         Ok(None) => {}
         Ok(Some(error)) | Err(error) => return error,
     }
-    let mut detail = format!("{} does not exist", context.detail);
+    let mut detail = format!("`{argument}` {} does not exist", context.detail);
     let symbol = match endpoint {
         FlowEndpoint::Symbol(symbol) => Some(symbol),
         FlowEndpoint::Selection(selected) => Some(&selected.fqdn),

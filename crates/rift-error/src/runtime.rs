@@ -1,4 +1,7 @@
-use crate::IntoRiftError;
+use crate::{
+    IntoRiftError,
+    shown::{visible, visible_lines},
+};
 
 use std::{borrow::Borrow, error::Error, fmt, path::Path, sync::Arc, time::Duration};
 
@@ -11,24 +14,38 @@ pub const CAUSE_DEPTH_MAX: usize = 8;
 /// The causes below `error`, outermost first, each rendered once.
 ///
 /// A carrier whose `source` renders the same text as itself contributes no
-/// repeated line. The walk visits at most [`CAUSE_DEPTH_MAX`] sources.
+/// repeated line. The walk visits at most [`CAUSE_DEPTH_MAX`] sources, and each text is
+/// written as [`cause_text`] writes it.
 #[must_use]
 pub fn causes(error: &(dyn Error + 'static)) -> Vec<String> {
     let mut rendered = Vec::new();
-    let mut previous = error.to_string();
+    let mut previous = visible(&error.to_string()).into_owned();
     let mut source = error.source();
     for _ in 0..CAUSE_DEPTH_MAX {
         let Some(cause) = source else {
             break;
         };
-        let text = cause.to_string();
-        if text != previous {
-            rendered.push(text.clone());
-            previous = text;
+        let text = cause_text(cause);
+        let line = visible(&text).into_owned();
+        if line != previous {
+            rendered.push(text);
+            previous = line;
         }
         source = cause.source();
     }
     rendered
+}
+
+/// The text of one cause as a message shows it: on one line, with every hidden character as
+/// an escape, since a foreign error repeats names it read. A [`RiftError`] has written its own
+/// evidence that way already and keeps the lines of its `lines` fields.
+#[must_use]
+pub fn cause_text(cause: &(dyn Error + 'static)) -> String {
+    let text = cause.to_string();
+    if cause.is::<RiftError>() {
+        return text;
+    }
+    visible(&text).into_owned()
 }
 
 /// Converts an unsigned primitive accepted by an `unsigned` registry field.
@@ -101,8 +118,10 @@ impl fmt::Display for ErrorSlug {
 /// Field value retained by a registered error.
 #[derive(Clone)]
 pub enum ErrorValue {
-    /// Human-readable field value.
+    /// Human-readable field value, which a message shows on one line.
     Display(String),
+    /// Text of several lines, such as the rows a caller picks from.
+    Lines(String),
     /// Underlying Rust error exposed through `Error::source`.
     Source(Arc<SourceView>),
     /// Another registered Rift error carried as the cause.
@@ -114,6 +133,15 @@ impl ErrorValue {
     #[must_use]
     pub fn display(value: impl fmt::Display) -> Self {
         Self::Display(value.to_string())
+    }
+
+    /// Stores a text that a message shows on several lines, such as a list of rows or the
+    /// excerpt of a syntax error. The caller writes each part it did not make itself with
+    /// [`visible`], or with [`indented_lines`](crate::shown::indented_lines) when it has several
+    /// lines, so that no line of such a part looks like one that Rift writes.
+    #[must_use]
+    pub fn lines(value: impl fmt::Display) -> Self {
+        Self::Lines(value.to_string())
     }
 
     /// Stores an admitted unsigned primitive.
@@ -177,10 +205,13 @@ impl ErrorValue {
         Self::Cause(Arc::new(value.into_rift_error()))
     }
 
+    /// The value as every message, action and context line shows it: with each hidden
+    /// character as an escape, and on one line unless the field is declared as `lines`.
     fn rendered(&self) -> String {
         match self {
-            Self::Display(value) => value.clone(),
-            Self::Source(value) => value.to_string(),
+            Self::Display(value) => visible(value).into_owned(),
+            Self::Lines(value) => visible_lines(value),
+            Self::Source(value) => value.rendered(),
             Self::Cause(value) => value.to_string(),
         }
     }
@@ -196,7 +227,7 @@ impl ErrorValue {
                 inner: cause,
                 redacted: true,
             })),
-            Self::Display(value) => Self::Display(value),
+            kept @ (Self::Display(_) | Self::Lines(_)) => kept,
         };
     }
 }
@@ -205,6 +236,7 @@ impl fmt::Debug for ErrorValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Display(value) => f.debug_tuple("Display").field(value).finish(),
+            Self::Lines(value) => f.debug_tuple("Lines").field(value).finish(),
             Self::Source(_) => f.write_str("Source([hidden])"),
             Self::Cause(_) => f.write_str("Cause([registered error])"),
         }
@@ -223,6 +255,14 @@ impl SourceView {
         Self {
             inner,
             redacted: false,
+        }
+    }
+
+    fn rendered(&self) -> String {
+        if self.redacted {
+            self.to_string()
+        } else {
+            cause_text(self.inner.as_ref())
         }
     }
 }
@@ -559,7 +599,7 @@ impl RiftError {
                 }
             }
             ErrorValue::Cause(cause) => Some(cause.as_ref() as &(dyn Error + 'static)),
-            ErrorValue::Display(_) => None,
+            ErrorValue::Display(_) | ErrorValue::Lines(_) => None,
         })
     }
 }
@@ -706,6 +746,106 @@ mod tests {
         let chain = causes(error.as_ref());
         assert_eq!(chain.len(), CAUSE_DEPTH_MAX);
         assert!(!chain.iter().any(|cause| cause == "bottom"));
+    }
+
+    #[test]
+    fn a_cause_is_one_line_unless_it_is_a_registered_error_with_lines() {
+        let outer = Forwarding {
+            text: "read failed".to_owned(),
+            source: Box::new(Forwarding {
+                text: "key a\nb\tis unknown".to_owned(),
+                source: Box::new(RiftError::new(
+                    ErrorSlug::new("rift.test.rows"),
+                    "no worktree {name}. Available:\n{rows}",
+                    "",
+                    vec![
+                        ErrorContext::new("name", "a\nb"),
+                        ErrorContext::new("rows", ErrorValue::lines("main\ndocs\t| x")),
+                    ],
+                )),
+            }),
+        };
+        assert_eq!(
+            causes(&outer),
+            [
+                "key a\\nb\\tis unknown",
+                "no worktree a\\nb. Available:\nmain\ndocs\\t| x; ",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_carrier_of_a_registered_error_with_lines_adds_no_second_cause() {
+        let registered = RiftError::new(
+            ErrorSlug::new("rift.test.rows"),
+            "Available:\n{rows}",
+            "pass one",
+            vec![ErrorContext::new("rows", ErrorValue::lines("main\ndocs"))],
+        );
+        let carrier = Forwarding {
+            text: registered.to_string(),
+            source: Box::new(registered),
+        };
+        assert!(causes(&carrier).is_empty());
+    }
+
+    /// A text that a caller, a repository or a configuration file supplies stands on one line
+    /// wherever an error shows it, however the error carries it. Its field keeps the text.
+    #[test]
+    fn a_supplied_text_is_one_line_wherever_an_error_shows_it() {
+        let supplied = "agent\na\u{202e}b";
+        let shown = "agent\\na\\u{202e}b";
+        let inner = RiftError::new(
+            ErrorSlug::new("rift.test.inner"),
+            "key {key} is unknown",
+            "remove {key}",
+            vec![ErrorContext::new("key", supplied)],
+        );
+        assert_eq!(inner.message(), format!("key {shown} is unknown"));
+        assert_eq!(inner.action(), format!("remove {shown}"));
+        assert_eq!(inner.visible_action(), inner.action());
+        assert_eq!(inner.context().next(), Some(("key", shown.to_owned())));
+        let ErrorValue::Display(kept) = inner.fields()[0].value() else {
+            panic!("a text field keeps its text");
+        };
+        assert_eq!(kept, supplied);
+
+        let whole = inner.to_string();
+        let outer = RiftError::new(
+            ErrorSlug::new("rift.test.outer"),
+            "read failed: {cause}",
+            "retry",
+            vec![
+                ErrorContext::new("cause", ErrorValue::cause(inner)),
+                ErrorContext::new("name", ErrorValue::display(supplied)),
+                ErrorContext::new(
+                    "source",
+                    ErrorValue::source(std::io::Error::other(supplied)),
+                ),
+            ],
+        )
+        .with(ErrorContext::new("workspace", supplied));
+        assert_eq!(
+            outer.detail(),
+            format!("read failed: {whole}: name {shown}, source {shown}, workspace {shown}")
+        );
+    }
+
+    #[test]
+    fn a_sensitive_text_with_hidden_characters_stays_redacted() {
+        let error = RiftError::new(
+            ErrorSlug::new("rift.test.sensitive"),
+            "request {token} failed: {answer}",
+            "retry",
+            vec![
+                ErrorContext::new("answer", "refused a\nb"),
+                ErrorContext::with_flags("token", "a\nb", true, true),
+            ],
+        );
+        assert_eq!(
+            error.detail(),
+            "request [redacted] failed: refused [redacted]"
+        );
     }
 
     #[test]
@@ -1010,6 +1150,17 @@ mod tests {
         assert_eq!(ErrorValue::pid(pid_ref).rendered(), "42");
         let port_ref = &port;
         assert_eq!(ErrorValue::port(port_ref).rendered(), "8080");
+    }
+
+    #[test]
+    fn a_path_is_one_line_with_its_hidden_characters_as_escapes() {
+        for (path, shown) in [
+            ("src/lib.rs", "src/lib.rs"),
+            ("notes\nerror.py", "notes\\nerror.py"),
+            ("a\u{202e}yp.b", "a\\u{202e}yp.b"),
+        ] {
+            assert_eq!(ErrorValue::path(path).rendered(), shown);
+        }
     }
 
     #[test]

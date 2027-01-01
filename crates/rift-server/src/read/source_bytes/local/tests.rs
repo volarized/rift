@@ -3,6 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rift_core::{SourceVisibility, TextFileInclusion};
+use rift_error::errors;
 use rift_history::fixture::{commit_all, git, init};
 use rift_index::{WorkspaceContentCache, WorkspaceIndexLimits, WorkspaceSourcePolicy};
 use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget};
@@ -468,6 +469,67 @@ fn a_file_saved_during_its_read_answers() -> TestResult {
             }
         });
         read?;
+    }
+    Ok(())
+}
+
+/// A refusal shows a bounded part of a very long address, whichever part of it is long, and the
+/// same for a path in an unlisted checkout as for one where nothing exists.
+#[test]
+fn a_refusal_shows_a_bounded_part_of_a_long_address() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let (root, other) = (
+        directory.path().join("main"),
+        directory.path().join("other"),
+    );
+    for repository in [&root, &other] {
+        fs::create_dir(repository)?;
+        init(repository);
+        fs::write(repository.join("file"), "text")?;
+        commit_all(repository, "initial");
+    }
+    let nested = root.join("nested");
+    let folder = nested.to_str().expect("UTF-8 path");
+    git(&other, &["worktree", "add", "-q", "--detach", folder]);
+    let mut files = super::SourceFiles::new(reader(&root).0);
+    let cache = WorkspaceContentCache::default();
+    let long = "z".repeat(3_000);
+    for (state, path) in [
+        (vec![], format!("nested/{long}")),
+        (vec![("revision", "HEAD")], format!("nested/{long}")),
+        (vec![("revision", "HEAD")], format!("gone/{long}")),
+        (vec![("cached", "true")], format!("gone/{long}")),
+        (vec![], long.clone()),
+        (vec![], format!("{long}/file")),
+        (vec![("cached", "true")], format!("{long}/file")),
+        (vec![("revision", "HEAD")], format!("{long}/file")),
+    ] {
+        let address = address(&state, &path);
+        let error = files
+            .read(&address, &cache, &|| false)
+            .expect_err("no served file");
+        assert_eq!(
+            error.slug(),
+            errors::server::read_not_found::SLUG,
+            "{error}"
+        );
+        let shown: String = address.to_string().chars().take(200).collect();
+        assert_eq!(
+            error.message(),
+            format!("requested source path does not exist: {shown}...")
+        );
+    }
+    for key in ["project", "worktree", "profile", "revision"] {
+        let address = address(&[(key, long.as_str())], "file");
+        let error = files
+            .read(&address, &cache, &|| false)
+            .expect_err("nothing has that name");
+        let message = error.message();
+        assert!(
+            message.ends_with(&format!("{}...", "z".repeat(200))),
+            "{key}: {message}"
+        );
+        assert!(message.len() < 300, "{key}: {}", message.len());
     }
     Ok(())
 }

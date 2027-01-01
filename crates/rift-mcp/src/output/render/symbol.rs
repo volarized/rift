@@ -7,7 +7,7 @@ use rift_protocol::mcp_edges::{EdgeItem, EdgePage, EdgeWarning, SymbolEdges};
 use rift_protocol::mcp_symbol::SymbolEntry;
 use rift_protocol::read::EdgeProvider;
 
-use crate::output::text::{TextError, visible};
+use crate::output::text::TextError;
 
 /// The line after the context of a symbol whose standard library Rift does not read.
 const UNREAD_LIBRARY: &str =
@@ -166,11 +166,14 @@ fn unread_library(
     library: &rift_protocol::symbol_read::SymbolLibrary,
     context: Option<&rift_protocol::context::AnswerContext>,
 ) -> Result<(), TextError> {
+    let symbol = rift_core::excerpt(symbol.as_str());
+    let library = library.to_string();
     super::layout::element(
         out,
-        &visible(&format!(
-            "{symbol} belongs to the standard library, {library}."
-        )),
+        &format!(
+            "{symbol} belongs to the standard library, {}.",
+            rift_core::visible(&library)
+        ),
         &super::layout::context_label(context),
     )?;
     out.raw_line(0, UNREAD_LIBRARY)
@@ -183,21 +186,27 @@ fn unreadable_place(
     place: &rift_protocol::symbol_read::UnreadablePlace,
     context: Option<&rift_protocol::context::AnswerContext>,
 ) -> Result<(), TextError> {
-    out.raw_line(0, &visible(&format!("{symbol} cannot be read: {place}.")))?;
+    let symbol = rift_core::excerpt(symbol.as_str());
+    let place = place.to_string();
+    out.raw_line(
+        0,
+        &format!("{symbol} cannot be read: {}.", rift_core::visible(&place)),
+    )?;
     for (label, context) in super::layout::context_label(context) {
         out.raw_line(0, &format!("{label}: {context}"))?;
     }
     Ok(())
 }
 
-/// Writes the answer for an address that does not exist: the sentence and context line, then
-/// the closest addresses.
+/// Writes the answer for an address that does not exist: the sentence with the start of the
+/// address and the context line, then the closest addresses, whole.
 fn missing(
     out: &mut crate::output::text::TextWriter,
     symbol: &rift_protocol::identity::SymbolAddress,
     closest: &[rift_protocol::identity::SymbolAddress],
     context: Option<&rift_protocol::context::AnswerContext>,
 ) -> Result<(), TextError> {
+    let symbol = rift_core::excerpt(symbol.as_str());
     let sentence = if closest.is_empty() {
         format!("{symbol} does not exist.")
     } else {

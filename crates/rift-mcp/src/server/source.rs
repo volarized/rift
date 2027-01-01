@@ -126,7 +126,7 @@ impl RiftMcp {
                 self.published_for_revisions(
                     wire::ErrorPhase::Read,
                     deadline,
-                    super::StoreRead::Unread,
+                    super::StoreRead::Code,
                 )
                 .await,
             )
@@ -276,7 +276,7 @@ impl RiftMcp {
             .published_for_revisions(
                 wire::ErrorPhase::Read,
                 deadline,
-                crate::server::StoreRead::Unread,
+                crate::server::StoreRead::Code,
             )
             .await
             .map_err(ErrorData::from)?;
@@ -314,13 +314,15 @@ impl RiftMcp {
         };
         let ReadSourceResult::Read(read) = result else {
             return Err(refused(format!(
-                "source bytes are unavailable at {address}"
+                "source bytes are unavailable at {}",
+                shown(address)
             )));
         };
         let mut contents = read.contents.into_iter();
         let (Some(content), None) = (contents.next(), contents.next()) else {
             return Err(refused(format!(
-                "source answer of {address} is not one content"
+                "source answer of {} is not one content",
+                shown(address)
             )));
         };
         Ok(content)
@@ -371,7 +373,9 @@ impl SourceSelection {
         let relative = address
             .selector("submodule")
             .map_or_else(|| path.clone(), |child| format!("{child}/{path}"));
-        policy.select_source(&relative)?;
+        policy
+            .select_source(&relative)
+            .map_err(|error| rift_server::source_refusal(address, error))?;
         if policy.source_root() != self.source_root {
             return Err(unavailable(address));
         }
@@ -402,9 +406,14 @@ fn local_source_text(
     })
 }
 
+/// The bounded part of `address` that a refusal shows.
+fn shown(address: &SourceAddress) -> String {
+    rift_core::excerpt(&address.to_string())
+}
+
 fn unavailable(address: &SourceAddress) -> RiftError {
     errors::server::read_source_unavailable()
-        .path(address.to_string())
+        .path(shown(address))
         .error()
 }
 
@@ -464,8 +473,22 @@ fn line_after(before: &[u8]) -> u64 {
 
 fn not_text(address: &SourceAddress) -> RiftError {
     errors::server::read_source_not_text()
-        .path(address.to_string())
+        .path(shown(address))
         .error()
+}
+
+/// The refusal of `address` that the global index does not read, for its `reason`.
+fn not_read(address: &SourceAddress, reason: SymbolUnavailableReason) -> RiftError {
+    match reason {
+        SymbolUnavailableReason::NoResultsFound => errors::server::read_not_found()
+            .path(shown(address))
+            .error(),
+        SymbolUnavailableReason::ResultBound => errors::server::read_invalid()
+            .field("source")
+            .violation("the source is larger than one read; name a byte range")
+            .error(),
+        reason => reason.read_error("sources", &SymbolReadErrorContext::new(&shown(address))),
+    }
 }
 
 /// The bytes `range` holds in the global file of `address`, read in pieces of the bound of one
@@ -495,20 +518,10 @@ async fn global_read(
         .read_source_with_evidence(&ReadSourceParams::bytes(address.clone()))
         .await?
         .value;
-    let detail = address.to_string();
     let content = match result {
         ReadSourceResult::Read(read) => read.contents.into_iter().next(),
         ReadSourceResult::Unavailable(SourceUnavailable::Unavailable { reason }) => {
-            return Err(match reason {
-                SymbolUnavailableReason::NoResultsFound => {
-                    errors::server::read_not_found().path(detail).error()
-                }
-                SymbolUnavailableReason::ResultBound => errors::server::read_invalid()
-                    .field("source")
-                    .violation("the source is larger than one read; name a byte range")
-                    .error(),
-                reason => reason.read_error("sources", &SymbolReadErrorContext::new(&detail)),
-            });
+            return Err(not_read(address, reason));
         }
     };
     match content {
@@ -517,9 +530,7 @@ async fn global_read(
         Some(SourceContent::Blob { blob, .. }) => data_encoding::BASE64
             .decode(blob.as_bytes())
             .map_err(|_| not_text(address)),
-        None => errors::server::read_source_unavailable()
-            .path(detail)
-            .fail(),
+        None => Err(unavailable(address)),
     }
 }
 
@@ -604,4 +615,37 @@ fn qualified_address(
 
 pub(super) fn is_source(uri: &str) -> bool {
     uri.starts_with(SOURCE_ADDRESS_PREFIX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{not_read, not_text, unavailable};
+    use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget};
+    use rift_protocol::symbol_read::SymbolUnavailableReason;
+
+    #[test]
+    fn a_refusal_shows_a_bounded_part_of_a_long_address() {
+        let path = SourceTarget::Path("a".repeat(100_000));
+        let address = SourceAddress::builder(SourceNamespace::Cargo, path)
+            .selector("package", "demo")
+            .selector("revision", "1.0.0")
+            .build()
+            .expect("source address");
+        let refused = |reason| not_read(&address, reason);
+        for error in [
+            unavailable(&address),
+            not_text(&address),
+            refused(SymbolUnavailableReason::NoResultsFound),
+            refused(SymbolUnavailableReason::Selection),
+            refused(SymbolUnavailableReason::CorruptPublication),
+        ] {
+            let message = error.message();
+            assert!(
+                message.contains("&package=demo&revision=1.0.0&path=aaa"),
+                "{message}"
+            );
+            assert!(message.contains("a..."), "{message}");
+            assert!(message.len() < 400, "{}", message.len());
+        }
+    }
 }

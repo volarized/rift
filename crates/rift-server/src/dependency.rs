@@ -22,6 +22,25 @@ use rift_error::errors;
 
 use crate::process::{BoundedRun, Command, RunEnding, run_bounded};
 
+/// Checks the version command before a read selects a standard library release.
+///
+/// # Errors
+/// Returns the failed command, cause and repair for the selected runtime.
+pub fn require_runtime_version(
+    context: &DependencyContext,
+    owner: &rift_protocol::identity::SymbolAddressNamespace,
+) -> Result<(), RiftError> {
+    if let rift_protocol::identity::SymbolNamespace::Runtime { runtime } = owner
+        && let Some(reason) = context.version_failure(runtime)
+    {
+        return errors::server::read_unavailable()
+            .operation(format!("read the {runtime} standard library"))
+            .detail(reason)
+            .fail();
+    }
+    Ok(())
+}
+
 /// The reason every probe is refused under `resolution = "static"`.
 const STATIC_RESOLUTION_REASON: &str = "resolution = static: toolchains are not run";
 
@@ -56,10 +75,31 @@ impl Default for ResolutionPolicy {
     }
 }
 
+/// Programs still running for one dependency context, across its parallel probes.
+#[derive(Debug, Default)]
+pub(crate) struct VersionCommands(
+    std::sync::Mutex<std::collections::BTreeMap<&'static str, String>>,
+);
+
+impl VersionCommands {
+    fn running(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<&'static str, String>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn names(&self) -> Vec<String> {
+        self.running().values().cloned().collect()
+    }
+}
+
 /// The context inputs that answer from this machine: its files and its `PATH`.
 pub(crate) struct FilesystemInputs<'cancel> {
     policy: ResolutionPolicy,
     search: Option<OsString>,
+    commands: Option<&'cancel VersionCommands>,
     /// Returns true when the read that owns these inputs should stop: no probe starts
     /// after it does, and a running probe's child is killed.
     cancelled: &'cancel (dyn Fn() -> bool + Sync),
@@ -81,6 +121,7 @@ impl FilesystemInputs<'static> {
         Self {
             policy,
             search: None,
+            commands: None,
             cancelled: &never_cancelled,
         }
     }
@@ -95,6 +136,7 @@ impl<'cancel> FilesystemInputs<'cancel> {
         Self {
             policy,
             search: None,
+            commands: None,
             cancelled,
         }
     }
@@ -208,14 +250,23 @@ impl ContextInputs for FilesystemInputs<'_> {
         for name in &command.environment_removed {
             process.env_remove(name);
         }
+        if let Some(commands) = self.commands {
+            commands.running().insert(
+                program,
+                format!("{program} {}", command.arguments.join(" ")),
+            );
+        }
         let run = run_recorded(
             program,
             &mut process,
             self.policy.command_timeout,
             usize::try_from(self.policy.collection.toolchain_output.bytes()).unwrap_or(usize::MAX),
             self.cancelled,
-        )
-        .map_err(|io| failure(program, format!("failed to launch: {io}")))?;
+        );
+        if let Some(commands) = self.commands {
+            commands.running().remove(program);
+        }
+        let run = run.map_err(|io| failure(program, format!("failed to launch: {io}")))?;
         output_of(program, run, self.policy.command_timeout)
     }
 }
@@ -357,6 +408,7 @@ fn read_standard_libraries(
     root: &Path,
     libraries: &[StandardLibrary],
     policy: ResolutionPolicy,
+    commands: Option<&VersionCommands>,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> StandardLibraryAnswer {
     let request = StandardLibraryRequest {
@@ -365,6 +417,7 @@ fn read_standard_libraries(
         execution: policy.execution,
     };
     let mut inputs = FilesystemInputs::cancellable(policy, cancelled);
+    inputs.commands = commands;
     rift_tracing::traced!(component = "dependency", operation = "dependency.stdlib", {
         rift_dependency::standard_library_answer(&request, &mut inputs)
     })
@@ -398,6 +451,7 @@ pub(crate) fn read_workspace_context(
     configured: &[ConfiguredPackage],
     policy: ResolutionPolicy,
     libraries: &[StandardLibrary],
+    commands: Option<&VersionCommands>,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<DependencyContext, RiftError> {
     let span = rift_tracing::info_span!(
@@ -419,7 +473,7 @@ pub(crate) fn read_workspace_context(
                     let span = span.clone();
                     scope.spawn(move || {
                         span.in_scope(|| {
-                            read_standard_libraries(root, &libraries, policy, cancelled)
+                            read_standard_libraries(root, &libraries, policy, commands, cancelled)
                         })
                     })
                 })
@@ -567,9 +621,16 @@ mod tests {
                 },
                 &mut inputs,
             ));
-            let read =
-                read_workspace_context(root, &visible, &[], static_policy(), libraries, &|| false)
-                    .expect("nothing cancels the read");
+            let read = read_workspace_context(
+                root,
+                &visible,
+                &[],
+                static_policy(),
+                libraries,
+                None,
+                &|| false,
+            )
+            .expect("nothing cancels the read");
             assert_eq!(read, expected, "{libraries:?}");
         }
     }
@@ -646,6 +707,7 @@ mod tests {
             &[],
             ResolutionPolicy::from(&dependencies),
             &[],
+            None,
             &|| false,
         )
         .expect("dependency context");
@@ -662,6 +724,7 @@ mod tests {
             &[],
             ResolutionPolicy::from(&dependencies),
             &[],
+            None,
             &|| false,
         )
         .expect("dependency context");
@@ -892,7 +955,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let records = closed_operations("dependency.context", || {
-            read_workspace_context(root, &visible, &[], static_policy(), &[], &|| false)
+            read_workspace_context(root, &visible, &[], static_policy(), &[], None, &|| false)
                 .expect("dependency context");
         });
         assert_eq!(records[0]["package_manifests"], "257");
@@ -904,7 +967,7 @@ mod tests {
         let root = directory.path();
         let visible = write_locked_project(root);
         let records = closed_operations("dependency.context", || {
-            read_workspace_context(root, &visible, &[], static_policy(), &[], &|| false)
+            read_workspace_context(root, &visible, &[], static_policy(), &[], None, &|| false)
                 .expect("dependency context");
         });
         assert_eq!(records.len(), 1);
@@ -1052,6 +1115,7 @@ mod tests {
             &[],
             ResolutionPolicy::default(),
             &[StandardLibrary::Rust],
+            None,
             &cancelled,
         );
         // The recorder holds for this thread alone, and the read above probes on another one.
@@ -1059,6 +1123,7 @@ mod tests {
             directory.path(),
             &[StandardLibrary::Rust],
             ResolutionPolicy::default(),
+            None,
             &cancelled,
         );
         drop(recorder);
@@ -1241,6 +1306,7 @@ mod tests {
                 StandardLibrary::Node,
                 StandardLibrary::Python,
             ],
+            None,
             &|| false,
         )
         .expect("nothing cancels the read");
@@ -1252,16 +1318,18 @@ mod tests {
             .iter()
             .map(|entry| format!("{}/{}", entry.manager, entry.name))
             .collect();
-        assert_eq!(
-            named,
-            [
-                "cargo/serde",
-                "npm/typescript",
-                "stdlib/node",
-                "stdlib/python",
-                "stdlib/rust"
-            ]
-        );
+        let mut expected = vec![
+            "cargo/serde",
+            "npm/typescript",
+            "stdlib/node",
+            "stdlib/python",
+        ];
+        if let Some(reason) = context.version_failure("rust") {
+            assert!(reason.contains("rustc --version"), "{reason}");
+        } else {
+            expected.push("stdlib/rust");
+        }
+        assert_eq!(named, expected);
         let cargo: Vec<_> = context
             .entries()
             .iter()
@@ -1280,12 +1348,9 @@ mod tests {
                 .find(|entry| entry.manager == "stdlib" && entry.name == name)
                 .map(|entry| (entry.version.clone(), entry.requirement.clone()))
         };
-        assert_eq!(
-            selector("rust"),
-            Some((Some("1.80.0".to_owned()), None)),
-            "the pin goes out whether or not rustc could run it: {:?}",
-            context.degradations()
-        );
+        if context.version_failure("rust").is_none() {
+            assert_eq!(selector("rust"), Some((Some("1.80.0".to_owned()), None)));
+        }
         assert_eq!(selector("node"), Some((Some("22.3.0".to_owned()), None)));
         assert_eq!(selector("python"), Some((None, Some(">=0".to_owned()))));
     }

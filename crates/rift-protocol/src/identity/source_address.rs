@@ -7,7 +7,7 @@ use rift_error::RiftError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{
-    Registry, SymbolAddressNamespace, SymbolNamespace, decode_source_unit_key,
+    Registry, SourceAddressViolation, SymbolAddressNamespace, SymbolNamespace, decode_source_value,
     source_unit_address_error, source_unit_path_is_valid, source_unit_spelling_error,
 };
 use crate::read::TextRange;
@@ -70,7 +70,7 @@ impl SourceNamespace {
         }
     }
 
-    fn parse(value: &str) -> Result<Self, RiftError> {
+    fn parse(value: &str) -> Result<Self, SourceAddressViolation> {
         match value {
             "local" => Ok(Self::Local),
             "git" => Ok(Self::Git),
@@ -80,11 +80,11 @@ impl SourceNamespace {
             "maven" => Ok(Self::Maven),
             "stdlib" => Ok(Self::Stdlib),
             "url" => Ok(Self::Url),
-            _ => Err(source_unit_address_error()),
+            _ => Err(SourceAddressViolation::Namespace),
         }
     }
 
-    fn selectors(self) -> &'static [&'static str] {
+    pub(super) const fn selectors(self) -> &'static [&'static str] {
         match self {
             Self::Local => &[
                 "project",
@@ -294,28 +294,38 @@ impl SourceAddress {
     /// Refuses unknown namespaces, repeated or unknown selectors, invalid ranges, paths and
     /// escapes.
     pub fn parse(value: &str) -> Result<Self, RiftError> {
+        let address = Self::parse_lenient(value)?;
+        if address.as_str() != value {
+            return Err(source_unit_spelling_error());
+        }
+        Ok(address)
+    }
+
+    /// [`Self::parse`] for any order of the selectors and any escapes. The address has its
+    /// canonical spelling, which a refusal can show.
+    ///
+    /// # Errors
+    /// Returns the first [`SourceAddressViolation`] of `value`.
+    pub(crate) fn parse_lenient(value: &str) -> Result<Self, SourceAddressViolation> {
+        use SourceAddressViolation as Violation;
         let address = value
             .strip_prefix(SOURCE_ADDRESS_PREFIX)
-            .ok_or_else(source_unit_address_error)?;
+            .ok_or(Violation::Structure)?;
         let (query, range) = match address.split_once('#') {
             Some((query, fragment)) => (query, Some(parse_range(fragment)?)),
             None => (address, None),
         };
-        let (namespace, fields) = query
-            .split_once('&')
-            .ok_or_else(source_unit_address_error)?;
+        let (namespace, fields) = query.split_once('&').ok_or(Violation::Structure)?;
         let namespace = SourceNamespace::parse(namespace)?;
         let mut selectors = Vec::new();
         let mut target = None;
         for field in fields.split('&') {
-            let (key, encoded) = field
-                .split_once('=')
-                .ok_or_else(source_unit_address_error)?;
-            let decoded = decode_source_unit_key(encoded)?;
+            let (key, encoded) = field.split_once('=').ok_or(Violation::Pair)?;
+            let decoded = decode_source_value(encoded)?;
             match key {
                 "path" | "key" | "url" => {
                     if target.is_some() {
-                        return Err(source_unit_address_error());
+                        return Err(Violation::Target(namespace));
                     }
                     target = Some(match key {
                         "path" => SourceTarget::Path(decoded),
@@ -327,7 +337,7 @@ impl SourceAddress {
                     if !namespace.selectors().contains(&key)
                         || selectors.iter().any(|(held, _)| held == key)
                     {
-                        return Err(source_unit_address_error());
+                        return Err(Violation::Selector(namespace));
                     }
                     selectors.push((key.to_owned(), decoded));
                 }
@@ -336,19 +346,16 @@ impl SourceAddress {
         let mut address = Self {
             namespace,
             selectors,
-            target: target.ok_or_else(source_unit_address_error)?,
+            target: target.ok_or(Violation::Target(namespace))?,
             range,
-            text: std::sync::Arc::from(value),
+            text: std::sync::Arc::from(""),
         };
         address.validate()?;
         let order = namespace.selectors();
         address
             .selectors
             .sort_by_key(|(key, _)| order.iter().position(|held| *held == key));
-        if Spelling(&address).to_string() != value {
-            return Err(source_unit_spelling_error());
-        }
-        Ok(address)
+        Ok(address.spelled())
     }
 
     /// The source authority, independent of file-state resolution.
@@ -452,59 +459,67 @@ impl SourceAddress {
         builder.build()
     }
 
-    fn validate(&self) -> Result<(), RiftError> {
-        let invalid = || Err(source_unit_address_error());
-        if self.selectors.len() > self.namespace.selectors().len() {
-            return invalid();
+    fn validate(&self) -> Result<(), SourceAddressViolation> {
+        use SourceAddressViolation as Violation;
+        let known = self.namespace.selectors();
+        if self.selectors.len() > known.len() {
+            return Err(Violation::Selector(self.namespace));
         }
         for (index, (key, value)) in self.selectors.iter().enumerate() {
-            if !self.namespace.selectors().contains(&key.as_str())
-                || !valid_value(value)
+            if !known.contains(&key.as_str())
                 || self.selectors[..index].iter().any(|(held, _)| held == key)
             {
-                return invalid();
+                return Err(Violation::Selector(self.namespace));
             }
-            if key == "cached" && value != "true" {
-                return invalid();
+            if !valid_value(value) {
+                return Err(Violation::Value);
             }
-            if key == "registry" && Registry::parse(value).is_err() {
-                return invalid();
-            }
-            if key == "submodule" && !source_unit_path_is_valid(value) {
-                return invalid();
+            match key.as_str() {
+                "cached" if value != "true" => return Err(Violation::Cached),
+                "registry" if Registry::parse(value).is_err() => return Err(Violation::Registry),
+                "submodule" if !source_unit_path_is_valid(value) => {
+                    return Err(Violation::Submodule);
+                }
+                _ => {}
             }
         }
         if self.selector("revision").is_some() && self.selector("cached").is_some() {
-            return invalid();
+            return Err(Violation::States);
         }
+        self.validate_target()
+    }
+
+    fn validate_target(&self) -> Result<(), SourceAddressViolation> {
+        use SourceAddressViolation as Violation;
         let (_, value) = self.target.parts();
         if !valid_value(value) {
-            return invalid();
+            return Err(Violation::Value);
         }
+        let of_url = self.namespace == SourceNamespace::Url;
         match &self.target {
-            SourceTarget::Path(path) if self.namespace != SourceNamespace::Url => {
+            SourceTarget::Path(path) if !of_url => {
                 if !source_unit_path_is_valid(path) {
-                    return invalid();
+                    return Err(Violation::Path);
                 }
             }
-            SourceTarget::Key(_) if self.namespace != SourceNamespace::Url => {
+            SourceTarget::Key(_) if !of_url => {
                 if self.range.is_some() {
-                    return invalid();
+                    return Err(Violation::KeyRange);
                 }
             }
-            SourceTarget::Url(value) if self.namespace == SourceNamespace::Url => {
+            SourceTarget::Url(value) if of_url => {
                 if !url::Url::parse(value).is_ok_and(|url| url.as_str() == value) {
-                    return invalid();
+                    return Err(Violation::Url);
                 }
             }
-            _ => return invalid(),
+            _ => return Err(Violation::Target(self.namespace)),
         }
         if self
             .range
             .as_ref()
             .is_some_and(|range| range.start > range.end)
         {
-            return invalid();
+            return Err(Violation::Range);
         }
         Ok(())
     }
@@ -591,25 +606,27 @@ fn valid_value(value: &str) -> bool {
     !value.is_empty() && !value.chars().any(char::is_control)
 }
 
-fn parse_range(fragment: &str) -> Result<TextRange, RiftError> {
-    fn offset(value: &str) -> Result<u64, RiftError> {
-        if value.is_empty()
-            || !value.bytes().all(|byte| byte.is_ascii_digit())
-            || value.len() > 1 && value.starts_with('0')
-        {
-            return Err(source_unit_address_error());
+fn parse_range(fragment: &str) -> Result<TextRange, SourceAddressViolation> {
+    let offset = |value: &str| {
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(SourceAddressViolation::Range);
         }
-        value.parse().map_err(|_| source_unit_address_error())
-    }
+        if value.len() > 1 && value.starts_with('0') {
+            return Err(SourceAddressViolation::LeadingZero);
+        }
+        value
+            .parse::<u64>()
+            .map_err(|_| SourceAddressViolation::Offset)
+    };
     let (start, end) = fragment
         .split_once('-')
-        .ok_or_else(source_unit_address_error)?;
+        .ok_or(SourceAddressViolation::Range)?;
     let range = TextRange {
         start: offset(start)?,
         end: offset(end)?,
     };
     if range.start > range.end {
-        return Err(source_unit_address_error());
+        return Err(SourceAddressViolation::Range);
     }
     Ok(range)
 }

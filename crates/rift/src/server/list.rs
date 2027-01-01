@@ -330,14 +330,15 @@ fn worktrees(folder: &Path) -> bool {
             .is_some_and(|name| name == rift_core::constants::RIFT_STATE_DIRECTORY)
 }
 
-/// `path` with the home folder spelled `~`.
+/// `path` with the home folder spelled `~` and hidden characters written as escapes.
 fn shown(path: &Path, home: Option<&Path>) -> String {
     let path = rift_core::without_verbatim_prefix(path);
-    match home.and_then(|home| path.strip_prefix(home).ok()) {
+    let shown = match home.and_then(|home| path.strip_prefix(home).ok()) {
         Some(relative) if relative.as_os_str().is_empty() => "~".to_owned(),
         Some(relative) => format!("~/{}", relative.display()),
         None => path.display().to_string(),
-    }
+    };
+    rift_core::visible(&shown).into_owned()
 }
 
 impl Listing {
@@ -689,6 +690,7 @@ mod tests {
             "~/projects/rift"
         );
         assert_eq!(shown(Path::new("/srv/demo"), Some(home)), "/srv/demo");
+        assert_eq!(shown(Path::new("/srv/a\nb"), Some(home)), "/srv/a\\nb");
     }
 
     #[test]

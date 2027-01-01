@@ -625,6 +625,9 @@ pub struct WorkspaceSourcePolicy {
     limits: WorkspaceIndexLimits,
     matcher: Arc<PathMatcher>,
     gitignore: Option<GitignoreChain>,
+    /// The ignore files on the way to the recorded files that other names led to, for a policy
+    /// of [`Self::for_sources`], whose `gitignore` holds those of the requested paths.
+    recorded_ignore_files: Mutex<Option<GitignoreChain>>,
     language: WorkspaceLanguagePolicy,
 }
 
@@ -729,22 +732,35 @@ impl WorkspaceSourcePolicy {
         self.selected_source = Some(self.root.clone());
         self.closed_folder = None;
         let selected = self.root.join(path);
-        if !rift_protocol::identity::source_unit_path_is_valid(path)
-            || path.matches('/').count() > self.limits.directory_depth_max()
-            || !hard_floor_includes_path(&self.root, &selected)
-        {
-            return errors::server::read_source_unavailable().path(path).fail();
+        if !self.accepts(path) {
+            return errors::server::read_source_unavailable()
+                .path(rift_core::excerpt(path))
+                .fail();
         }
+        if ignored_name(path).is_some() {
+            return Err(self.hidden_refusal(path));
+        }
+        // The ignore files inside another checkout say nothing about this workspace.
+        let checkout = linked_worktree_above(&self.root, &selected);
         // Looked for before its ignore file, so that a folder opened meanwhile is not read without.
         let closed = crate::source_bytes::closed_folder(&self.root, path);
         if let Some(gitignore) = &mut self.gitignore {
-            gitignore.read_ancestors(&selected, self.limits)?;
+            gitignore.read_ancestors(checkout.unwrap_or(&selected), self.limits)?;
+        }
+        if checkout.is_some() {
+            return Err(self.hidden_refusal(path));
         }
         // The rules for files, asked of the source, do not tell whether a folder is shown.
         self.closed_folder =
             closed.filter(|folder| folder.path != path || self.may_include_descendant(&selected));
         self.selected_source = Some(selected);
         Ok(())
+    }
+
+    /// Whether the root-relative `path` is well formed and within the accepted folder depth.
+    fn accepts(&self, path: &str) -> bool {
+        rift_protocol::identity::source_unit_path_is_valid(path)
+            && path.matches('/').count() <= self.limits.directory_depth_max()
     }
 
     /// Compiles path policy with configured language entries.
@@ -809,6 +825,7 @@ impl WorkspaceSourcePolicy {
             limits,
             matcher,
             gitignore,
+            recorded_ignore_files: Mutex::new(None),
             language,
         })
     }
@@ -825,6 +842,103 @@ impl WorkspaceSourcePolicy {
             return false;
         };
         self.visible_normalized(path.as_ref())
+    }
+
+    /// The refusal of a read of the root-relative `path`, which this policy hides: the rule that
+    /// hides it, or `read_not_found` when no rule names it.
+    #[must_use]
+    pub fn hidden_refusal(&self, path: &str) -> RiftError {
+        let shown = rift_core::excerpt(path);
+        self.hiding_rule(path).map_or_else(
+            || errors::server::read_not_found().path(&shown).error(),
+            |rule| {
+                errors::server::read_source_excluded()
+                    .path(&shown)
+                    .reason(rule)
+                    .error()
+            },
+        )
+    }
+
+    /// The rule that hides the root-relative `path`, read from the names in it, the
+    /// configuration, the ignore files and the worktrees Git lists. `None` when none of them
+    /// names it.
+    fn hiding_rule(&self, path: &str) -> Option<String> {
+        if let Some(name) = ignored_name(path) {
+            return Some(format!("Rift reads no file or folder named `{name}`"));
+        }
+        if rift_core::composed(path).is_some() {
+            return Some(
+                "it is not in composed Unicode (NFC), the form in which answers print a path"
+                    .to_owned(),
+            );
+        }
+        let absolute = self.root.join(path);
+        if let Some(name) = linked_worktree_above(&self.root, &absolute)
+            .and_then(|checkout| self.listed_worktree(checkout))
+        {
+            let name = rift_core::excerpt(&name);
+            return Some(format!(
+                "it is in the worktree {name}; name that worktree instead"
+            ));
+        }
+        let rule = match self.matcher.verdict(&absolute) {
+            PathVerdict::Excluded => "an `exclude` pattern of `[source]` in rift.toml matches it",
+            PathVerdict::NotIncluded => {
+                "no `include` pattern of `[source]` in rift.toml matches it"
+            }
+            PathVerdict::ForceIncluded => return None,
+            PathVerdict::Included => {
+                let ignore_files = self.gitignore.as_ref()?;
+                if !ignore_files.excludes(&absolute, false) {
+                    return None;
+                }
+                "Git ignores it, by a rule in `.gitignore` or `.git/info/exclude`"
+            }
+        };
+        Some(rule.to_owned())
+    }
+
+    /// The name of the linked worktree at `checkout`, when it is one of the worktrees of this
+    /// repository that a context can name.
+    fn listed_worktree(&self, checkout: &Path) -> Option<String> {
+        rift_history::Repository::open(&self.root)
+            .ok()?
+            .worktrees()
+            .ok()?
+            .iter()
+            .find(|worktree| worktree.root() == checkout)?
+            .name()
+            .map(str::to_owned)
+    }
+
+    /// Whether a request for the file recorded as the root-relative `path` is one this policy
+    /// serves, by the ignore files of the folders on that path. A policy of
+    /// [`Self::for_sources`] reads each of them once.
+    ///
+    /// # Errors
+    /// Refuses unreadable ignore files.
+    pub(crate) fn serves(&self, path: &str) -> Result<bool, RiftError> {
+        let absolute = self.root.join(path);
+        if !self.accepts(path) || !hard_floor_includes_path(&self.root, &absolute) {
+            return Ok(false);
+        }
+        if self.gitignore.is_none() || self.selected_source.is_none() {
+            let ignore_files = self.gitignore.as_ref();
+            return Ok(selection_includes(&self.matcher, ignore_files, &absolute));
+        }
+        let mut held = self
+            .recorded_ignore_files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut ignore_files = match held.take() {
+            Some(read) => read,
+            None => GitignoreChain::for_root(&self.root, self.limits)?,
+        };
+        ignore_files.read_ancestors(&absolute, self.limits)?;
+        let served = selection_includes(&self.matcher, Some(&ignore_files), &absolute);
+        *held = Some(ignore_files);
+        Ok(served)
     }
 
     /// Effective language entry matching one path after visibility accepts it.
@@ -2831,7 +2945,7 @@ impl WorkspaceIndexPreparation {
         self.root == previous.root
             && self.owner == previous.owner
             && self.limits == previous.limits
-            && self.text_inclusion == previous.text_inclusion
+            && self.text_inclusion.same_text(&previous.text_inclusion)
             && Arc::ptr_eq(&self.language, &previous.language)
             && self.composition.id() == previous.composition.id()
             && self.composition.steps() == previous.composition.steps()
@@ -4454,6 +4568,77 @@ impl WorkspaceIndex {
             split_line_files: OnceLock::new(),
             notebooks: notebooks.into(),
             warnings,
+            leftover: release::Leftover::default(),
+        })
+    }
+
+    /// Collects documentation from held files under a new selection. An overlay needs
+    /// the same selection on its base, including pages that have no entry in the overlay.
+    ///
+    /// # Errors
+    /// Returns the selection, collection or cancellation failure.
+    pub fn reselect_documentation(
+        &self,
+        selection: &rift_protocol::documentation::DocumentationConfiguration,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Self, RiftError> {
+        check_cancelled(cancelled)?;
+        let text_inclusion = self
+            .text_inclusion
+            .clone()
+            .with_documentation(selection.clone());
+        let files = self.files.own();
+        let (declarations, _) = accepted_declarations(
+            files,
+            &self.semantics,
+            &self.owner,
+            AttachmentSelection::DuringAdmission,
+            Some(&self.documentation_declarations),
+        );
+        let (documentation, notebooks) = crate::documentation::build(
+            files,
+            self.text_files.own(),
+            declarations.inputs(),
+            &documentation_selection(&text_inclusion)?,
+            checked_chunk_bytes_max(text_inclusion.chunk_bytes_max()),
+            reusable_documentation(Some(self)),
+            cancelled,
+        )?;
+        let layer = self.layer.reselect_documentation(selection, cancelled)?;
+        Ok(Self {
+            files: self.files.with_layer(&layer),
+            text_files: self.text_files.with_layer(&layer),
+            framework_sources: self.framework_sources.with_layer(&layer),
+            raw_syntax: self.raw_syntax.with_layer(&layer),
+            left_out: self.left_out.with_layer(&layer),
+            notebooks: self.notebooks.with_entries(&layer, notebooks),
+            layer,
+            root: self.root.clone(),
+            owner: self.owner.clone(),
+            build_path_requests: self.build_path_requests.clone(),
+            build_paths: self.build_paths.clone(),
+            composition: self.composition.clone(),
+            limits: self.limits,
+            language: Arc::clone(&self.language),
+            frameworks: Arc::clone(&self.frameworks),
+            lexical_projection_changes: self.lexical_projection_changes.clone(),
+            content_cache: self.content_cache.clone(),
+            text_inclusion,
+            revision: self.revision,
+            text_revision: self.text_revision,
+            lineage: self.lineage.clone(),
+            read_proof: self.read_proof.clone(),
+            semantics: Arc::clone(&self.semantics),
+            documentation: Arc::new(documentation),
+            documentation_declarations: declarations.into_filed(),
+            documentation_layer: OnceLock::new(),
+            symbol_declarations: self.symbol_declarations.clone(),
+            symbol_view: self.symbol_view.clone(),
+            left_out_reads: self.left_out_reads.clone(),
+            candidate_reads: Arc::clone(&self.candidate_reads),
+            canonical_examples: self.canonical_examples.clone(),
+            split_line_files: self.split_line_files.clone(),
+            warnings: self.warnings.clone(),
             leftover: release::Leftover::default(),
         })
     }
@@ -8703,10 +8888,13 @@ impl GitignoreChain {
                     self.source_layers(&directory, limits)?;
                 }
                 Ok(_) => break,
+                // A name the file system refuses names no folder there either.
                 Err(error)
                     if matches!(
                         error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                        std::io::ErrorKind::NotFound
+                            | std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::InvalidFilename
                     ) =>
                 {
                     break;
@@ -10288,12 +10476,22 @@ fn hard_floor_includes_path(root: &Path, path: &Path) -> bool {
     let allowed_names = !relative
         .components()
         .any(|component| rift_core::is_ignored_workspace_name(component.as_os_str()));
-    let linked_worktree = allowed_names
-        && path
-            .ancestors()
-            .take_while(|ancestor| *ancestor != root)
-            .any(rift_history::Repository::is_linked_worktree);
-    allowed_names && !linked_worktree
+    allowed_names && linked_worktree_above(root, path).is_none()
+}
+
+/// The first name in the root-relative `path` that the hard floor keeps out.
+fn ignored_name(path: &str) -> Option<&str> {
+    path.split('/')
+        .find(|name| rift_core::is_ignored_workspace_name(OsStr::new(name)))
+}
+
+/// The outermost folder below `root` on the way to `path`, `path` included, that is the
+/// checkout of another worktree.
+fn linked_worktree_above<'a>(root: &Path, path: &'a Path) -> Option<&'a Path> {
+    path.ancestors()
+        .take_while(|ancestor| *ancestor != root)
+        .filter(|ancestor| rift_history::Repository::is_linked_worktree(ancestor))
+        .last()
 }
 
 /// The path one `ignore` walk failure names, when its cause names one.

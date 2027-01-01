@@ -86,6 +86,18 @@ fn small_classes_expand_and_large_ones_close_the_literal() {
 }
 
 #[test]
+fn a_syntax_error_shows_the_pattern_and_its_mark_on_lines_of_their_own() {
+    let refused = Pattern::parse("a\t(b", SIZE_LIMIT).expect_err("the group has no end");
+    let lines: Vec<&str> = refused.message().lines().collect();
+    assert!(lines.contains(&"      a\\t(b"), "{lines:?}");
+    assert!(
+        lines[1..].iter().all(|line| line.starts_with("  ")),
+        "{lines:?}"
+    );
+    assert!(lines.iter().any(|line| line.trim() == "^"), "{lines:?}");
+}
+
+#[test]
 fn a_translator_in_utf8_mode_refuses_a_byte_class_past_ascii() {
     let refused = Pattern::parse(r"(?-u:[\x80\x81])abc", SIZE_LIMIT)
         .expect_err("a byte class past ASCII can match invalid UTF-8");

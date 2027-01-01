@@ -74,18 +74,15 @@ fn has_project_edge(
 /// What `query` reads beside the published tree. A query whose searches all match a
 /// `pattern` reads file text alone.
 fn store_read(query: &GraphQuery) -> StoreRead {
-    let searches = query.retrieval_requests();
     if query.history_selection().is_some() {
         StoreRead::History
-    } else if searches.is_empty() {
-        StoreRead::Unread
-    } else if searches
-        .iter()
-        .all(|search| search.request.pattern.is_some())
-    {
-        StoreRead::Text
     } else {
-        StoreRead::Rows
+        StoreRead::searches(
+            query
+                .retrieval_requests()
+                .iter()
+                .map(|search| &search.request),
+        )
     }
 }
 
@@ -99,6 +96,36 @@ struct ReleasedCandidates {
     >,
     /// The refusal of a query no address of which resolves.
     refusal: Option<ToolFailure>,
+}
+
+impl ReleasedCandidates {
+    /// A failed probe leaves no release entry. Keep its cause ahead of a
+    /// missing package when no project edge or other release answers.
+    fn note_missing_release(
+        &mut self,
+        address: &rift_protocol::identity::SymbolAddress,
+        dependencies: &rift_dependency::DependencyContext,
+        inferred: Option<&rift_server::DependencyHolders>,
+        unplaced: Option<&str>,
+    ) {
+        if let Some(holders) = inferred {
+            for owner in holders.owners.iter().chain(holders.fallback.as_ref()) {
+                if let Err(error) = rift_server::require_runtime_version(dependencies, owner) {
+                    self.refusal = Some(read_failure(error));
+                    return;
+                }
+            }
+        }
+        if let Some(manager) = unplaced
+            && self.refusal.is_none()
+        {
+            rift_tracing::info!(
+                component = "search",
+                "no locked package is known to hold a searched symbol"
+            );
+            self.refusal = Some(unplaced_address(address, manager));
+        }
+    }
 }
 
 impl RiftMcp {
@@ -225,15 +252,8 @@ impl RiftMcp {
                     Err(error) => return Err(error),
                 }
             }
-            if let Some(manager) = unplaced
-                && answer.refusal.is_none()
-            {
-                rift_tracing::info!(
-                    component = "search",
-                    "no locked package is known to hold a searched symbol"
-                );
-                answer.refusal = Some(unplaced_address(&address, manager));
-            }
+            let inferred = (named.is_none() && !used && owners.is_empty()).then_some(&holders);
+            answer.note_missing_release(&address, dependencies, inferred, unplaced);
             answer.owners.insert(address, owners);
         }
         if !left_out.is_empty() {
@@ -360,21 +380,30 @@ impl RiftMcp {
         let resolved = self
             .published_workspace(super::super::wire::ErrorPhase::Read, deadline, read)
             .await?;
-        let mut resolved = self.with_known_dependency_context(resolved, deadline).await;
+        let mut resolved = self
+            .with_known_dependency_context(resolved, deadline)
+            .await?;
+        if let Some(owner) = named_dependency(params) {
+            rift_server::require_runtime_version(
+                resolved.published.reads.dependency_context(),
+                &owner,
+            )
+            .map_err(read_failure)?;
+        }
         if let Some(files) = files {
-            // A query over the tree alone can share the commit index with symbols and edges.
-            // Searches inside a query need the documentation of the same snapshot.
+            // Only queries without retrieval can share the commit index with symbols and edges.
             let documentation = match read {
-                StoreRead::Unread => rift_index::SnapshotDocumentation::LeftOut,
-                StoreRead::Rows | StoreRead::Text | StoreRead::History => {
-                    rift_index::SnapshotDocumentation::Collected
-                }
+                StoreRead::Unread | StoreRead::Code => rift_index::SnapshotDocumentation::LeftOut,
+                StoreRead::Rows
+                | StoreRead::Text
+                | StoreRead::CodeRows
+                | StoreRead::CodeText
+                | StoreRead::History => rift_index::SnapshotDocumentation::Collected,
             };
             let reads = self
                 .source_state_snapshot(&resolved, files, documentation)
                 .await?;
             resolved.published = Arc::new(resolved.published.at_reads(reads));
-            resolved.stale = None;
             resolved.current_tree_refusal = None;
         }
         // The wait for the dependency context can return another publication, so the store is
@@ -555,7 +584,7 @@ impl RiftMcp {
         resolved: &super::super::ResolvedWorkspace,
         deadline: RequestDeadline,
     ) {
-        if resolved.stale.is_some() || deadline.is_spent() || tree_ended_attempt() {
+        if deadline.is_spent() || tree_ended_attempt() {
             return;
         }
         let compared = Box::pin(self.accept_unmoved_tree(resolved));
@@ -760,9 +789,7 @@ impl RiftMcp {
         };
         if !retrieved.is_empty()
             && reads_current_tree
-            && !self
-                .searched_tree_matches(&resolved.published, deadline)
-                .await?
+            && !self.searched_tree_matches(resolved, deadline).await?
         {
             return Err(read_failure(refuse_moved_tree("search")));
         }
@@ -786,18 +813,18 @@ impl RiftMcp {
         }))
     }
 
-    /// Whether the tree still matches `published` once the searches of a query are done. A
+    /// Whether the tree still matches `resolved` once the searches of a query are done. A
     /// query whose time ends before that is known took too long: the same query would again.
     pub(super) async fn searched_tree_matches(
         &self,
-        published: &Arc<super::super::PublishedWorkspace>,
+        resolved: &super::super::ResolvedWorkspace,
         deadline: RequestDeadline,
     ) -> Result<bool, ToolFailure> {
         let late = || read_failure(deadline_failure(deadline.budget()));
         if deadline.is_spent() {
             return Err(late());
         }
-        let matches = Box::pin(self.engine_tree_matches(published));
+        let matches = Box::pin(self.engine_tree_matches(resolved));
         tokio::time::timeout_at(deadline.at(), matches)
             .await
             .map_err(|_elapsed| late())?
@@ -958,7 +985,7 @@ fn unplaced_address(
     address: &rift_protocol::identity::SymbolAddress,
     manager: &str,
 ) -> ToolFailure {
-    let module = address.path().module().join("/");
+    let module = rift_core::excerpt(&address.path().module().join("/"));
     read_failure(
         errors::server::read_invalid()
             .field("context")
@@ -1104,8 +1131,6 @@ fn add_read_warnings(
     resolved: &super::super::ResolvedWorkspace,
     retrieved: &[AcquiredRetrieval],
 ) {
-    warnings.extend(resolved.stale.iter().cloned());
-    warnings.extend(resolved.context_pending.iter().cloned());
     extend_warnings(warnings, resolved.published.reads.moving_sources());
     let retrieved = retrieved.iter().flat_map(|entry| &entry.result.warnings);
     extend_warnings(warnings, retrieved.cloned());
@@ -1920,6 +1945,27 @@ mod tests {
             ToolFailure::Registered(failure, phase) => Some(failure.wire_error(*phase).code),
             ToolFailure::Router(_) => None,
         }
+    }
+
+    #[test]
+    fn an_unplaced_address_shows_a_bounded_part_of_its_module() -> TestResult {
+        let long = "a".repeat(100_000);
+        for (module, shown) in [
+            ("yaml/nodes".to_owned(), "yaml/nodes".to_owned()),
+            (format!("yaml/{long}"), format!("yaml/{}...", &long[..195])),
+        ] {
+            let address = format!("rift://symbol/python/{module}#load");
+            let address = rift_protocol::identity::SymbolAddress::parse(&address)?;
+            let ToolFailure::Registered(error, _) = unplaced_address(&address, "pypi") else {
+                return Err("a registered failure".into());
+            };
+            let expected = format!(
+                "no locked package is known to hold `{shown}`; name the package in `context`, \
+                 such as `package=pkg:pypi/<name>@<version>`"
+            );
+            assert!(error.registered().message().contains(&expected), "{error}");
+        }
+        Ok(())
     }
 
     #[test]

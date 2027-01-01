@@ -173,7 +173,7 @@ impl EdgeRow {
 /// Refuses a page or an entry count the tool does not accept, before the internal reads
 /// replace them.
 fn accept_paging(params: &EdgesParams) -> Result<(), super::super::ToolFailure> {
-    rift_protocol::symbol_read::check_page("edges", params.page, params.max_results)
+    rift_protocol::symbol_read::check_page(params.page, params.max_results)
         .map_err(super::super::read_failure)
 }
 

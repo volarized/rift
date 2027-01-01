@@ -5,8 +5,8 @@
 //!
 //! A workspace past `workspace_size` refuses to build naming the key and its maximum, and
 //! the same workspace under the default serves; lowering `workspace_size` on a served
-//! workspace fails the rebuild, and a read fails with indexing progress at its readiness
-//! deadline.
+//! workspace fails the rebuild. A read reports indexing progress while the rebuild is
+//! pending and the size violation once the rebuild fails.
 //! A workspace holding one file past the syntax depth bound still answers
 //! `search` from its other file, and from the deep file's text alone; raising
 //! `[providers.syntax] max_depth` parses it. A force-included file the
@@ -316,6 +316,27 @@ fn workspace_files() -> Vec<(String, String)> {
     files
 }
 
+/// Wait for the first build or a rebuild to report its size violation.
+async fn workspace_size_refusal(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+) -> TestResult<workspace_client::ToolFailure> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let params = tool_request("search_retrieval", &json!({"query": "beacon"}));
+    loop {
+        let result = tokio::time::timeout_at(deadline, client.call_tool(params.clone())).await??;
+        if result.is_error == Some(true) {
+            let failure = tool_failure(&result)?;
+            if failure.message.contains("source.workspace_size") {
+                return Ok(failure);
+            }
+            if failure.retry != RetryDirective::SameRequest {
+                return Err(format!("unexpected failure: {}", failure.text).into());
+            }
+        }
+        tokio::time::sleep(ANSWER_POLL).await;
+    }
+}
+
 #[tokio::test]
 async fn a_workspace_past_workspace_size_refuses_to_build_naming_the_key() -> TestResult {
     let directory = tempfile::tempdir()?;
@@ -327,21 +348,7 @@ async fn a_workspace_past_workspace_size_refuses_to_build_naming_the_key() -> Te
     fs::write(directory.path().join("rift.toml"), configuration)?;
 
     let (client, server_task) = served_root_unsettled(directory.path()).await?;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
-    let params = tool_request("search_retrieval", &json!({"query": "beacon"}));
-    let refusal = loop {
-        let result = tokio::time::timeout_at(deadline, client.call_tool(params.clone())).await??;
-        if result.is_error == Some(true) {
-            let failure = tool_failure(&result)?;
-            if failure.message.contains("source.workspace_size") {
-                break failure;
-            }
-            if failure.retry != RetryDirective::SameRequest {
-                return Err(format!("unexpected failure: {}", failure.text).into());
-            }
-        }
-        tokio::time::sleep(ANSWER_POLL).await;
-    };
+    let refusal = workspace_size_refusal(&client).await?;
     let refused_path = directory.path().canonicalize()?.join("bulk-16.txt");
     assert!(
         refusal.message
@@ -369,37 +376,44 @@ async fn a_workspace_past_workspace_size_refuses_to_build_naming_the_key() -> Te
 #[tokio::test]
 async fn the_same_workspace_serves_under_the_default_workspace_size_and_a_change_rebuilds()
 -> TestResult {
-    let files = workspace_files();
+    let mut files = workspace_files();
+    // Leave room for rift.toml in the first 16 MiB. The last file crosses the bound.
+    files[1].1.truncate(WORKSPACE_FILE_BYTES - 1024);
+    let timeouts = "[server.timeouts]\nindex = \"1s\"\n".to_owned();
     let (directory, client, server_task) = workspace_size_phase(
         "Waiting for workspace startup under the default workspace_size",
         "workspace file contents prepared",
-        Box::pin(served_workspace(&borrowed(&files), None)),
+        Box::pin(served_workspace(&borrowed(&files), Some(timeouts))),
     )
     .await?;
 
+    let search = tool_request("search_retrieval", &json!({"query": "beacon"}));
     let answer = workspace_size_phase(
         "Waiting for search under the default workspace_size",
         "workspace startup completed",
-        search_page(&client, "beacon"),
+        workspace_client::call_retrying_acceptance(&client, search.clone()),
     )
     .await?;
     assert!(hit_paths(&answer).contains(&"lib.rs"), "{answer:#}");
 
-    let mut lowered = hermetic_search::HERMETIC_TABLES.to_owned();
-    lowered.push_str(WORKSPACE_SIZE_CONFIGURATION);
+    // Keep the rebuild pending for the first read, even on a fast machine.
+    let (release, wait) = std::sync::mpsc::channel();
+    rift_index::on_catalog_read(
+        &directory.path().join("bulk-00.txt"),
+        Box::new(move || {
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(30));
+        }),
+    );
     let configuration = directory.path().join("rift.toml");
+    let original = fs::read_to_string(&configuration)?;
     eprintln!("Lowering workspace_size in rift.toml. Default search returned lib.rs");
-    fs::write(&configuration, lowered)?;
+    fs::write(
+        &configuration,
+        format!("{original}{WORKSPACE_SIZE_CONFIGURATION}"),
+    )?;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
     let refusal = loop {
-        let answer = tokio::time::timeout_at(
-            deadline,
-            client.call_tool(tool_request(
-                "search_retrieval",
-                &json!({"query": "beacon"}),
-            )),
-        )
-        .await??;
+        let answer = tokio::time::timeout_at(deadline, client.call_tool(search.clone())).await??;
         if answer.is_error == Some(true) {
             break tool_failure(&answer)?;
         }
@@ -414,8 +428,26 @@ async fn the_same_workspace_serves_under_the_default_workspace_size_and_a_change
     assert!(refusal.message.contains("index"), "{}", refusal.text);
     assert!(refusal.message.contains("ms"), "{}", refusal.text);
 
-    fs::write(&configuration, hermetic_search::HERMETIC_TABLES)?;
-    let restored = search_page(&client, "beacon").await?;
+    release.send(())?;
+    let refusal = workspace_size_refusal(&client).await?;
+    assert_eq!(refusal.code, ErrorCode::LimitExceeded, "{}", refusal.text);
+    assert_eq!(refusal.retry, RetryDirective::Never, "{}", refusal.text);
+    assert!(refusal.message.contains("16777216"), "{}", refusal.text);
+    assert!(refusal.message.contains("bulk-16.txt"), "{}", refusal.text);
+
+    fs::write(&configuration, original)?;
+    // The failed build remains visible until the watcher publishes the restored project.
+    let probe = tool_request("search", &json!({"query": "ASK {}"}));
+    for _attempt in 0..ANSWER_ATTEMPTS_MAX {
+        let answer = client.call_tool(probe.clone()).await?;
+        if answer.is_error != Some(true) {
+            break;
+        }
+        let pending = tool_failure(&answer)?;
+        assert_eq!(pending.message, refusal.message, "{}", pending.text);
+        tokio::time::sleep(ANSWER_POLL).await;
+    }
+    let restored = workspace_client::call_retrying_acceptance(&client, search).await?;
     assert!(hit_paths(&restored).contains(&"lib.rs"), "{restored:#}");
 
     workspace_size_phase(

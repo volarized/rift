@@ -72,10 +72,15 @@ impl SymbolAddress {
         Ok(address)
     }
 
+    /// [`Self::parse`] for any escapes in the path. The address has its canonical spelling,
+    /// which a refusal can show.
+    pub(crate) fn parse_lenient(value: &str) -> Result<Self, RiftError> {
+        let (language, path) = split_language(value)?;
+        Self::new(&language, &SymbolPath::decode(path)?)
+    }
+
     fn decode(value: &str) -> Result<(Language, SymbolPath), RiftError> {
-        let (language, path) = split_address(value).ok_or(SymbolAddressViolation::Structure)?;
-        let language = Language::from_identity_segment(language)
-            .map_err(|_| RiftError::from(SymbolAddressViolation::Language))?;
+        let (language, path) = split_language(value)?;
         Ok((language, SymbolPath::parse(path)?))
     }
 
@@ -130,6 +135,14 @@ impl SymbolAddress {
     fn split(&self) -> (&str, &str) {
         split_address(self.as_str()).expect("validated logical symbol address")
     }
+}
+
+/// The language and the encoded path of `value`.
+fn split_language(value: &str) -> Result<(Language, &str), RiftError> {
+    let (language, path) = split_address(value).ok_or(SymbolAddressViolation::Structure)?;
+    let language = Language::from_identity_segment(language)
+        .map_err(|_| RiftError::from(SymbolAddressViolation::Language))?;
+    Ok((language, path))
 }
 
 /// The language segment and the encoded path of `value`, or `None` without the prefix of a

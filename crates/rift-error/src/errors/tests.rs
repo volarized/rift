@@ -26,6 +26,9 @@ fn registry_definitions_match_ordered_builder_slugs() {
         for field in error.fields {
             assert!(valid_name(field.name), "{}: {}", error.slug, field.name);
             assert_ne!(field.name, "mcp", "{}", error.slug);
+            if ["folder", "path", "root"].contains(&field.name) {
+                assert_eq!(field.kind, "path", "{}: {}", error.slug, field.name);
+            }
         }
         for kind in ["source", "cause"] {
             assert!(

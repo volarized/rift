@@ -143,7 +143,7 @@ class CorpusSyntaxTests(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         warned = answer(1, 0, 0, 4, "lamp")
-        warned["warnings"] = [{"code": "dependency_context_pending"}]
+        warned["warnings"] = [{"code": "global_access_disabled"}]
         with self.assertRaisesRegex(AssertionError, "complete coverage"):
             await self.read_pages([warned])
         pages = [

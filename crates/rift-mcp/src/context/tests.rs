@@ -669,6 +669,44 @@ fn an_address_is_accepted_for_the_checkout_it_names() {
 }
 
 #[test]
+fn a_refused_address_is_shown_in_part_when_it_is_long() {
+    let fixture = Fixture::new();
+    let long = "z".repeat(100_000);
+    let refused = |context: &str, address: &str| {
+        let arguments = serde_json::json!({"context": context, "source": [address]});
+        accept_addresses(
+            &mut super::ListedCheckouts::default(),
+            &fixture.root,
+            "sources",
+            arguments.as_object().expect("arguments"),
+        )
+        .expect_err("the address is refused")
+        .message()
+        .to_owned()
+    };
+    let unknown = format!("rift://source?namespace=local&worktree={long}&path=src/lib.rs");
+    let message = refused("worktree=.", &unknown);
+    let shown = "z".repeat(200);
+    assert!(
+        message.starts_with(&format!(
+            "There is no worktree {shown}... in this repository."
+        )),
+        "{}",
+        message.len()
+    );
+    let other = format!("rift://source?namespace=local&worktree=agent-a&path={long}");
+    let message = refused("worktree=.", &other);
+    let shown = &other[..200];
+    assert_eq!(
+        message,
+        format!(
+            "source address {shown}... names worktree agent-a, but context worktree=. reads it \
+             in worktree ."
+        )
+    );
+}
+
+#[test]
 fn an_unknown_worktree_lists_every_worktree() {
     let fixture = Fixture::new();
     let root = printed_folder(&fixture.root);
@@ -729,6 +767,23 @@ fn worktree_rows_match_the_mock_layout() {
         "context: worktree=.        | /work/example-project                            | main\n\
          context: worktree=agent-a  | /work/example-project/.claude/worktrees/agent-a  | feat/toml-errors\n\
          context: worktree=codex-1  | /work/example-project/.codex/worktrees/codex-1   | detached"
+    );
+}
+
+#[test]
+fn a_worktree_with_hidden_characters_keeps_one_row() {
+    let rows = worktree_rows(&[super::ContextWorktree {
+        worktree: Worktree::Name("agent-a".to_owned()),
+        root: PathBuf::from("/work/agent\na"),
+        branch: Some("feat/\u{202e}a".to_owned()),
+        head: None,
+        created: None,
+        unreadable: None,
+    }]);
+
+    assert_eq!(
+        rows,
+        "context: worktree=agent-a  | /work/agent\\na  | feat/\\u{202e}a"
     );
 }
 

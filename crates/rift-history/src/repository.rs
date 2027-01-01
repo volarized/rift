@@ -459,7 +459,7 @@ impl Repository {
     pub fn resolve(&self, rev: &str) -> Result<ResolvedRevision, RiftError> {
         let unknown = || {
             errors::history::revision_unknown()
-                .rev(rev)
+                .rev(rift_core::excerpt(rev))
                 .requires("a revision the repository resolves - a branch, tag, or commit id")
                 .error()
         };
@@ -472,7 +472,7 @@ impl Repository {
             .peel_to_kind(gix::object::Kind::Commit)
             .map_err(|_| {
                 errors::history::revision_not_commit()
-                    .rev(rev)
+                    .rev(rift_core::excerpt(rev))
                     .resolved_kind(object_kind(&self.inner, id.detach()))
                     .requires("a revision that names a commit")
                     .error()

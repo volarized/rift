@@ -10,7 +10,7 @@ use super::facts::{quoted_value, wire_name};
 use super::layout::{Sections, aligned_rows, counted};
 use super::symbol::indented;
 use crate::output::policy::OutputPolicy;
-use crate::output::text::{TextError, TextWriter, visible};
+use crate::output::text::{TextError, TextWriter};
 use crate::skill::USAGE_COUNT_QUERY;
 
 /// How many of the most used symbols the text names. The JSON body holds every symbol.
@@ -188,19 +188,13 @@ fn worktree_lines(
             }
             MapWorktreeState::NotIndexed => "not indexed".to_owned(),
         };
-        let cells = [
-            format!("context: {}", worktree.context),
-            worktree.folder.clone(),
-            branch.to_owned(),
-            format!("HEAD {head}"),
-            state,
-        ];
-        rows.push(
-            cells
-                .iter()
-                .map(|cell| Some(visible(cell).into_owned()))
-                .collect::<Vec<_>>(),
-        );
+        rows.push(vec![
+            Some(format!("context: {}", worktree.context)),
+            Some(worktree.folder.clone()),
+            Some(branch.to_owned()),
+            Some(format!("HEAD {head}")),
+            Some(state),
+        ]);
     }
     for line in aligned_rows(&rows) {
         indented(out, 1, &line)?;

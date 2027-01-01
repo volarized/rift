@@ -76,6 +76,7 @@ async fn the_documentation_table_overrides_the_default_selection_on_the_next_req
 {
     let directory = tempfile::tempdir()?;
     write_workspace(directory.path())?;
+    fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
     fs::write(
         directory.path().join("rift.toml"),
         hermetic_search::HERMETIC_TABLES,
@@ -88,21 +89,22 @@ async fn the_documentation_table_overrides_the_default_selection_on_the_next_req
         "the change log and the archived page stay out by default"
     );
 
+    let configured = fs::read_to_string(directory.path().join("rift.toml"))?;
     let force_included = format!(
-        "{}\n[documentation]\nforce_include = [\"CHANGELOG.md\"]\nexclude = [\"docs/guide.md\"]\n",
-        hermetic_search::HERMETIC_TABLES
+        "{configured}\n[documentation]\nforce_include = [\"CHANGELOG.md\"]\nexclude = [\"docs/guide.md\"]\n"
     );
     fs::write(directory.path().join("rift.toml"), force_included)?;
+    let symbols = json!({"query": "beacon", "target": "symbol"});
+    let answer = search_after_population(&client, &symbols).await?;
+    assert_eq!(answer["results"][0]["path"], "lib.rs", "{answer}");
+
     assert_eq!(
         documentation_paths(&client).await?,
         ["CHANGELOG.md", "README.md"],
         "force_include adds the change log back, and exclude drops the guide"
     );
 
-    let disabled = format!(
-        "{}\n[documentation]\nenabled = false\n",
-        hermetic_search::HERMETIC_TABLES
-    );
+    let disabled = format!("{configured}\n[documentation]\nenabled = false\n");
     fs::write(directory.path().join("rift.toml"), disabled)?;
     assert!(
         documentation_paths(&client).await?.is_empty(),

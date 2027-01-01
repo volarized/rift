@@ -682,6 +682,53 @@ mod tests {
             })
     }
 
+    /// A name or value of `rift.toml` stands on one line in the text of its error, and the
+    /// field keeps it as the file has it.
+    #[test]
+    fn test_a_text_of_the_document_stays_on_one_line_in_its_error() {
+        for (document, field, kept, shown) in [
+            (
+                "[telemetry]\n\"agent\\na\" = true\n",
+                "key",
+                "telemetry.agent\na",
+                "key telemetry.agent\\na",
+            ),
+            (
+                "[source]\ninclude = [\"docs\\na/**\"]\n",
+                "pattern",
+                "docs\na/**",
+                "pattern docs\\na/**",
+            ),
+            (
+                "[projects]\n\"docs\\na\" = \"../docs\"\n",
+                "name",
+                "docs\na",
+                "name docs\\na",
+            ),
+            (
+                "[profiles.\"docs\\na\"]\nroot = \"docs\"\n",
+                "name",
+                "docs\na",
+                "name docs\\na",
+            ),
+        ] {
+            let error = accept(Some(document), &[]).map_or_else(
+                |error| error,
+                |(configuration, _)| {
+                    let violation = configuration.validate().expect_err(document);
+                    crate::configuration_violation_error(&violation)
+                },
+            );
+            assert_eq!(context_value(&error, field).as_deref(), Some(kept));
+            let text = error.to_string();
+            assert!(text.contains(shown), "{text}");
+            assert!(!text.contains('\n'), "{text}");
+            for cause in rift_error::causes(&error) {
+                assert!(!cause.contains('\n'), "{cause}");
+            }
+        }
+    }
+
     #[test]
     fn test_a_variable_prevails_over_the_document_and_the_default() {
         let document = "[providers.syntax]\nmax_syntax_elements = 1000\nmax_depth = 64\n";

@@ -70,6 +70,7 @@ impl RiftMcp {
         }
         let configuration = resolved.published.configuration.global_configuration();
         let context = resolved.published.reads.dependency_context();
+        rift_server::require_runtime_version(context, &selected_owner.address_namespace())?;
         let identity = SymbolAddress::parse(id)?;
         let owner = selected_owner;
         let registry = match owner {

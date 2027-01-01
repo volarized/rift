@@ -353,12 +353,12 @@ fn read_document(root: &Path, named: &str) -> Result<Option<String>, RiftError> 
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) if path.is_dir() => errors::core::configuration_is_directory()
             .file(named)
-            .path(path.display().to_string())
+            .path(&path)
             .detail("directory")
             .fail(),
         Err(error) => errors::core::configuration_unreadable()
             .file(named)
-            .path(path.display().to_string())
+            .path(&path)
             .io(&error)
             .source(error)
             .fail(),
@@ -461,7 +461,11 @@ pub(crate) fn captured_source_root(
 ) -> Result<(PathBuf, WorkspaceConfiguration), RiftError> {
     let configured =
         |root: &Path| captured(root).map_or_else(|| crate::load_configuration(root), Ok);
-    let unavailable = |path: &str| errors::server::read_source_unavailable().path(path).error();
+    let unavailable = |path: &str| {
+        errors::server::read_source_unavailable()
+            .path(rift_core::excerpt(path))
+            .error()
+    };
     let mut selected = root.to_path_buf();
     let primary = configured(root)?;
     if let Some(project) = selector

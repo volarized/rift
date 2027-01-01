@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use rift_error::{RiftError, errors};
 use rift_protocol::context::PublicationAgreement;
-use rift_protocol::read::{ReadWarning, SearchParams};
+use rift_protocol::read::SearchParams;
 use rift_protocol::symbol_read::CapturedView;
 use rift_server::{SearchCandidateInputs, SearchCandidateMatches, SearchRows};
 use rmcp::handler::server::tool::IntoCallToolResult as _;
@@ -19,7 +19,7 @@ use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, MetaO
 use crate::failure::{McpErrorExt as _, WireFailure as _};
 use serde::{Deserialize, Serialize};
 
-use super::{ReadAnswer, RiftMcp, ToolFailure, wire};
+use super::{RiftMcp, ToolFailure, wire};
 
 const BYTES_MAX: usize = crate::global::candidates::CANDIDATE_BYTES_MAX;
 /// Publication agreement carried by an internal retrieval producer, including empty pages.
@@ -60,6 +60,8 @@ pub(crate) fn retrieval_publication(
 const SLOTS_DEFAULT: usize = 256;
 // The largest `[search.query] retained_views`, `QUERY_RETAINED_VIEWS_MAX`; a test pins it.
 const RELEASED_KEYS_MAX: usize = 4096;
+/// Most symbols the refusal of a source selection names; the rest are counted.
+const REFUSED_SYMBOLS_NAMED_MAX: usize = 3;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -124,12 +126,6 @@ struct SavedResponse<Params = SearchParams, Response = SearchCandidateResponse> 
     response: Response,
 }
 
-impl ReadAnswer for SearchCandidateInputs {
-    fn warnings_mut(&mut self) -> &mut Vec<ReadWarning> {
-        &mut self.warnings
-    }
-}
-
 #[cfg(test)]
 tokio::task_local! {
     /// Called each time a search asks whether its caller still waits, on the thread it asks on.
@@ -145,7 +141,6 @@ struct CandidateRead {
     params: SearchParams,
     answer: rift_server::StoreAnswer,
     references: rift_server::EngineReferences,
-    warnings: Vec<ReadWarning>,
     #[cfg(test)]
     asks: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -173,15 +168,13 @@ impl CandidateRead {
             }
             ended()
         };
-        let (mut inputs, material) = self.reads.search_candidate_view_input(
+        self.reads.search_candidate_view_input(
             &self.params,
             &self.answer,
             &self.references,
             matches,
             &stopped,
-        )?;
-        inputs.warnings.extend(self.warnings.iter().cloned());
-        Ok((inputs, material.with_warnings(self.warnings)?))
+        )
     }
 }
 
@@ -367,15 +360,11 @@ impl RiftMcp {
         if let Some(history) = &self.history {
             reads.attach_history_store(history.stored());
         }
-        let mut warnings = Vec::new();
-        warnings.extend(resolved.stale.clone());
-        warnings.extend(resolved.context_pending.clone());
         let read = CandidateRead {
             reads,
             params,
             answer,
             references,
-            warnings,
             #[cfg(test)]
             asks: SEARCH_ASKS.try_with(Arc::clone).ok(),
         };
@@ -791,15 +780,27 @@ pub(in crate::server) fn naming_context(
         errors::server::read_selection()
             .operation(operation)
             .detail(format!(
-                "source {source} is not a source of {} in context {context}",
-                symbols
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                "source {} is not a source of {} in context {context}",
+                rift_core::excerpt(source.as_str()),
+                named_symbols(symbols)
             ))
             .error(),
     )
+}
+
+/// The first `REFUSED_SYMBOLS_NAMED_MAX` of `symbols`, each shortened, and how many follow.
+fn named_symbols(symbols: &rift_protocol::symbol_read::SymbolFqdns) -> String {
+    let mut symbols = symbols.iter();
+    let named: Vec<_> = symbols
+        .by_ref()
+        .take(REFUSED_SYMBOLS_NAMED_MAX)
+        .map(|symbol| rift_core::excerpt(symbol.as_str()))
+        .collect();
+    let named = named.join(", ");
+    match symbols.count() {
+        0 => named,
+        remaining => format!("{named} and {remaining} more"),
+    }
 }
 
 pub(in crate::server) fn read_failure(error: RiftError) -> ToolFailure {
@@ -996,7 +997,7 @@ mod captured_search_startup_tests {
         let merge = Box::pin(server.captured_query(&params, rows, Some(&compared)));
         let merged = LIST_DEADLINE.scope(spent, merge).await.map(drop);
         let matched = server
-            .searched_tree_matches(&compared.published, spent)
+            .searched_tree_matches(&compared, spent)
             .await
             .map(drop);
         for (step, outcome) in [("keep", kept), ("merge", merged), ("compare", matched)] {
@@ -1495,6 +1496,47 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn a_refused_selection_shows_a_bounded_part_of_its_addresses() -> TestResult {
+        let long = "a".repeat(100_000);
+        let source = format!("rift://source?namespace=local&path={long}");
+        let symbols =
+            ["b", "c", "d", "e", "f"].map(|name| format!("rift://symbol/rust/app#{name}{long}"));
+        let shown = symbols
+            .each_ref()
+            .map(|symbol| format!("{}...", &symbol[..200]));
+        for (count, named) in [
+            (1, shown[0].clone()),
+            (3, shown[..3].join(", ")),
+            (5, format!("{} and 2 more", shown[..3].join(", "))),
+        ] {
+            let refused = super::read_failure(
+                rift_error::errors::server::read_selection()
+                    .operation("edges")
+                    .detail("selection")
+                    .error(),
+            );
+            let refused = super::naming_context(
+                refused,
+                "edges",
+                &serde_json::from_value(serde_json::json!(symbols[..count]))?,
+                Some(&rift_protocol::identity::SourceAddress::parse(&source)?),
+                &serde_json::from_value(
+                    serde_json::json!({"value": "worktree=.", "worktree": "/work"}),
+                )?,
+            );
+            let super::ToolFailure::Registered(error, _) = refused else {
+                return Err("a registered failure".into());
+            };
+            let expected = format!(
+                "source {}... is not a source of {named} in context worktree=.",
+                &source[..200]
+            );
+            assert!(error.registered().message().contains(&expected), "{error}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn retrieval_publication_requires_explicit_valid_metadata() {

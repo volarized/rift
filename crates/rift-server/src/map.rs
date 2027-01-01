@@ -129,7 +129,17 @@ pub(crate) fn build_workspace_map(
             .map(|entry| map_package(context, entry))
             .collect(),
         recommendations: Vec::new(),
-        warnings: Vec::new(),
+        warnings: context
+            .degradations()
+            .iter()
+            .filter(|item| matches!(item.resolver, rift_dependency::Degraded::Version(_)))
+            .map(
+                |item| rift_protocol::read::ReadWarning::PackageContextDegraded {
+                    resolver: item.resolver.as_str().to_owned(),
+                    reason: item.reason.clone(),
+                },
+            )
+            .collect(),
     };
     (!cancelled()).then_some(map)
 }

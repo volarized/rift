@@ -15,7 +15,7 @@ fn workspace_map_renders_indexed_totals_and_language_settings_together() {
             "execution": false, "syntax": true,
             "lsp": {"process": "typescript:tsx", "state": "ready"}
         }],
-        "warnings": [{"code": "dependency_context_pending"}],
+        "warnings": [{"code": "global_access_disabled"}],
     }))
     .expect("the map fixture deserializes");
     assert_eq!(

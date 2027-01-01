@@ -715,6 +715,33 @@ mod read_context {
         );
     }
 
+    #[test]
+    fn spaces_beside_the_separators_are_left_out() {
+        for spaced in [
+            "worktree=. & revision=HEAD",
+            " worktree = . &revision= HEAD ",
+            "context: worktree=. & revision=HEAD (main worktree)",
+        ] {
+            assert_eq!(
+                parsed(spaced),
+                parsed("worktree=.&revision=HEAD"),
+                "{spaced}"
+            );
+        }
+        for named in ["revision=HEAD & worktree=agent-a", "worktree =agent-a"] {
+            assert!(ReadContext::names_worktree(named), "{named}");
+            assert!(!ReadContext::lacks_worktree(named), "{named}");
+        }
+        // A space of the value itself is written as `%20` and stays.
+        let folder = parsed("worktree=/work/last%20 & revision=main");
+        assert_eq!(folder.worktree(), &Worktree::Path("/work/last ".to_owned()));
+        assert_round_trip("worktree=/work/last%20 & revision=main");
+        assert_eq!(
+            refused("worktree=. & rev=HEAD").message(),
+            "context has no key rev; the keys are worktree, revision, staged, package, project, profile"
+        );
+    }
+
     /// Live files, staged files and a revision each worktree has for itself need a worktree;
     /// a branch, a tag, a commit id and a package mean the same in every one.
     #[test]

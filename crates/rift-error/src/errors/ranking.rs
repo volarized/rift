@@ -32,7 +32,7 @@ error_namespace! {
         message = "pattern syntax is invalid: {subject}",
         action = "correct the pattern syntax and retry",
         fields = {
-            subject: required(string),
+            subject: required(lines),
         },
     }
 

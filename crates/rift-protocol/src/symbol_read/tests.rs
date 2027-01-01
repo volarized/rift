@@ -298,7 +298,8 @@ fn a_project_history_carries_no_release_edge() {
 
 #[test]
 fn symbol_fqdns_name_the_refused_field_and_the_broken_rule() {
-    use super::{SYMBOL_FQDNS_MAX, SymbolFqdns, SymbolFqdnsViolation};
+    use super::{SYMBOL_FQDNS_MAX, SymbolFqdns};
+    use crate::address_list::AddressListViolation;
 
     #[derive(Debug, serde::Deserialize)]
     struct Selection {
@@ -324,9 +325,41 @@ fn symbol_fqdns_name_the_refused_field_and_the_broken_rule() {
     let (field, text) = refusal(json!({"fqdn": [ID, 5]}));
     assert_eq!(field, "fqdn[1]");
     assert!(text.contains("expected a symbol FQDN"), "{text}");
+    let repeated = || AddressListViolation::Repeated {
+        address: ID.to_owned(),
+        first: 1,
+        again: 2,
+    };
+    let many = (0..=SYMBOL_FQDNS_MAX)
+        .map(|index| format!("{ID}{index}"))
+        .collect::<Vec<_>>();
     for (value, violation) in [
-        (json!({"fqdn": []}), SymbolFqdnsViolation::Empty),
-        (json!({"fqdn": [ID, ID]}), SymbolFqdnsViolation::Repeated),
+        (json!({"fqdn": []}), AddressListViolation::Empty),
+        (json!({"fqdn": [ID, ID]}), repeated()),
+        (
+            json!({"fqdn": many}),
+            AddressListViolation::TooMany {
+                max: SYMBOL_FQDNS_MAX,
+            },
+        ),
+        (
+            json!({"fqdn": [ID, "parser#parse"]}),
+            AddressListViolation::Invalid {
+                entry: Some(2),
+                text: "parser#parse".to_owned(),
+                expected: "is no symbol address of the form \
+                           rift://symbol/<language>[/<module>][#<member>]"
+                    .to_owned(),
+            },
+        ),
+        (
+            json!({"fqdn": "rift://symbol/rust/my app#parse"}),
+            AddressListViolation::Invalid {
+                entry: None,
+                text: "rift://symbol/rust/my app#parse".to_owned(),
+                expected: "must be written rift://symbol/rust/my%20app#parse".to_owned(),
+            },
+        ),
     ] {
         let (field, text) = refusal(value);
         assert_eq!(field, "fqdn");
@@ -335,22 +368,11 @@ fn symbol_fqdns_name_the_refused_field_and_the_broken_rule() {
             Some(violation.to_string().as_str())
         );
     }
-    let many = (0..=SYMBOL_FQDNS_MAX)
-        .map(|index| format!("{ID}{index}"))
-        .collect::<Vec<_>>();
-    let (_, text) = refusal(json!({"fqdn": many}));
-    assert!(
-        text.starts_with(&SymbolFqdnsViolation::TooMany.to_string()),
-        "{text}"
-    );
     let id = SymbolAddress::parse(ID).expect("a symbol FQDN");
-    assert_eq!(
-        SymbolFqdns::new(vec![id.clone(), id]),
-        Err(SymbolFqdnsViolation::Repeated)
-    );
+    assert_eq!(SymbolFqdns::new(vec![id.clone(), id]), Err(repeated()));
     assert_eq!(
         SymbolFqdns::new(Vec::new()),
-        Err(SymbolFqdnsViolation::Empty)
+        Err(AddressListViolation::Empty)
     );
 }
 
@@ -406,7 +428,10 @@ fn unavailable_reasons_name_the_failure_and_next_step() {
             release: detail.to_owned(),
             ..super::SymbolReadErrorContext::symbol(&request)
         };
-        let context = super::SymbolReadErrorContext { detail, ..context };
+        let context = super::SymbolReadErrorContext {
+            detail: detail.into(),
+            ..context
+        };
         let error = reason.read_error("flows", &context);
         assert_eq!(error.slug(), slug, "{reason:?}");
         assert_eq!(error.action(), action, "{reason:?}");
@@ -480,20 +505,60 @@ fn a_page_or_page_size_of_zero_names_its_field() {
         (
             "max_results",
             super::SYMBOL_MAX_RESULTS + 1,
-            server::read_result_bound::SLUG,
+            server::read_limit_exceeded::SLUG,
         ),
     ] {
         let mut request: SymbolCandidatesParams =
             serde_json::from_value(json!({ "fqdn": ID })).expect("symbol request");
-        request.check_page("symbols").expect("default page");
+        request.check_page().expect("default page");
         match field {
             "page" => request.page = value,
             _ => request.max_results = value,
         }
-        let error = request.check_page("symbols").expect_err("refused page");
+        let error = request.check_page().expect_err("refused page");
         assert_eq!(error.slug(), slug, "{field} {value}");
         assert!(error.to_string().contains(field) || error.action().contains(field));
     }
+}
+
+#[test]
+fn a_read_error_shows_a_bounded_part_of_a_long_address() {
+    use super::{SymbolReadErrorContext, SymbolUnavailableReason as Reason};
+    use crate::mcp_flows::FlowEndpoint;
+    let long = "a".repeat(100_000);
+    let symbol = format!("rift://symbol/rust/app#{long}");
+    let source =
+        format!("rift://source?namespace=cargo&package={long}&revision=1.0.0&path=src/lib.rs");
+    let request: SymbolCandidatesParams =
+        serde_json::from_value(json!({"fqdn": symbol, "source": source})).expect("request");
+    let endpoints = [
+        json!(symbol),
+        json!(source),
+        json!({"fqdn": symbol, "source": source}),
+    ]
+    .map(|value| serde_json::from_value::<FlowEndpoint>(value).expect("endpoint"));
+    for reason in [
+        Reason::NoResultsFound,
+        Reason::Selection,
+        Reason::ExactRelease,
+        Reason::CorruptPublication,
+        Reason::ReadFailed,
+    ] {
+        let contexts = endpoints
+            .iter()
+            .map(SymbolReadErrorContext::endpoint)
+            .chain([SymbolReadErrorContext::symbol(&request)]);
+        for context in contexts {
+            let text = reason.read_error("flows", &context).to_string();
+            assert!(text.len() < 1_000, "{reason:?}: {}", text.len());
+        }
+    }
+    let error =
+        Reason::NoResultsFound.read_error("edges", &SymbolReadErrorContext::symbol(&request));
+    assert!(
+        error.message().ends_with(&format!("{}...", &symbol[..200])),
+        "{error}"
+    );
 }
 
 #[test]

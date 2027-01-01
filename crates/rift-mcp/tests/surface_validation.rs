@@ -521,14 +521,18 @@ async fn symbols_proved_miss_reports_matches_and_schema_validates() -> TestResul
     let result = client
         .call_tool(tools_call_request("symbols", &request)?)
         .await?;
-    assert_definite_miss(output, &result)?;
+    assert_definite_miss(output, &request, &result)?;
     assert!(!output.is_valid(&json!({"outcome":"missing"})));
     client.cancel().await?;
     server_task.await?;
     Ok(())
 }
 
-fn assert_definite_miss(output: &Validator, result: &CallToolResult) -> TestResult {
+fn assert_definite_miss(
+    output: &Validator,
+    request: &Value,
+    result: &CallToolResult,
+) -> TestResult {
     assert_eq!(result.is_error, Some(false), "{result:?}");
     let [content] = result.content.as_slice() else {
         return Err("a definite miss carries one text block".into());
@@ -540,11 +544,17 @@ fn assert_definite_miss(output: &Validator, result: &CallToolResult) -> TestResu
         .ok_or("structured answer absent")?;
     assert_validates(output, answer, "symbols miss");
     let miss = &answer["symbols"][0];
-    let id = miss["symbol"].as_str().ok_or("the missing address")?;
+    let id = request["symbol"].as_str().ok_or("the requested address")?;
+    assert_eq!(miss["symbol"], id);
+    let shown = if id.chars().count() > 200 {
+        format!("{}...", id.chars().take(200).collect::<String>())
+    } else {
+        id.to_owned()
+    };
     assert!(
         text.lines()
             .next()
-            .is_some_and(|line| line.starts_with(&format!("{id} does not exist"))),
+            .is_some_and(|line| line.starts_with(&format!("{shown} does not exist."))),
         "{text}"
     );
     assert_eq!(miss["sources"], json!([]));
@@ -570,7 +580,7 @@ async fn symbols_miss_bounds_matches_with_many_similar_declarations() -> TestRes
     let result = client
         .call_tool(tools_call_request("symbols", &request)?)
         .await?;
-    assert_definite_miss(output, &result)?;
+    assert_definite_miss(output, &request, &result)?;
     client.cancel().await?;
     server_task.await?;
     Ok(())
@@ -586,7 +596,7 @@ async fn symbols_captures_requested_revision_and_keeps_remote_matches() -> TestR
         let result = client
             .call_tool(tools_call_request("symbols", &request)?)
             .await?;
-        assert_definite_miss(output, &result)?;
+        assert_definite_miss(output, &request, &result)?;
     }
 
     let remote = release_symbol(&fixture).await?;
@@ -1501,7 +1511,7 @@ async fn a_revision_spelling_past_the_advertised_form_refuses_naming_the_field()
         (
             "symbols",
             json!({ "symbol": workspace_client::symbol_request(&id)?["symbol"], "context": "revision=main..HEAD" }),
-            "field context",
+            "context revision main..HEAD is a range, not one commit",
         ),
         (
             "search",

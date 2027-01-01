@@ -695,8 +695,7 @@ again. One background reader owns every read of the context and its version prob
 of each standard library run beside the read of the manifests and lockfiles, not after it. No rebuild
 reads the context or runs a probe. A rebuild that changes what the context is read from, such
 as a dependency in a manifest, a pinned version in a lockfile, the first file of a language, or
-a full rescan, publishes its files with the context pending again and keeps serving the context it holds until the reader
-publishes the new one onto the rebuilt index. A rebuild that changes none of that keeps a known
+a full rescan, publishes its files while the reader collects the new context. A rebuild that changes none of that keeps a known
 context known, and keeps a read under way when the context is pending. An edited manifest,
 lockfile, registry setting or Gradle or Maven file is parsed once, and the values its readers
 take are compared with the ones the context holds: a comment, or a key no reader takes, starts
@@ -704,19 +703,28 @@ no read. An edit to a toolchain or version pin file always starts one, because t
 managers a probe runs under read the whole file. While the context is pending, an edit to any of
 its inputs starts a new read.
 
-Every read that answers from the context waits for that second publication at most 1 second,
-and at most half of what is left of its request budget: a `search` outside the `local` scope or
-with an outgoing walk, `symbols` for a symbol the project does not hold, `edges` that are
-outgoing or that reach a symbol outside the project, `flows`, a graph query, and the
-workspace map. A search that captures again waits again. A read whose wait ends first answers
-from the project files with a `dependency_context_pending` warning; package and runtime facts
-are missing from that answer, and a client that needs them reads again. A read that does not
-use the context does not wait.
+When files or installed packages change, Rift waits up to `server.timeouts.index` for the
+current index. At that limit, Rift refuses the read with the indexing progress. If a
+rebuild fails, Rift reports the cause immediately for reads of the working tree, including
+folders without Git. When only `[documentation] exclude` changes, code reads can use the
+current symbols and edges while Rift collects the selected pages.
 
-A context read that fails does not leave the workspace pending. The same index is published
-with an empty context that holds one degradation naming the failed read, so reads stop waiting
-and a read that reaches packages carries a `package_context_degraded` warning whose `resolver`
-is `context`. That context knows none of its inputs, so the next change to any file a read
+Once the index is ready, the tool gets its full time. Reads that need package facts spend
+part of that time waiting for the dependency context. These include searches that can
+reach the global index, outgoing walks, symbols outside the project, edges that reach a
+package, flows, graph queries and `rift://map`. If another index arrives during the wait,
+Rift checks it and continues with the time left. The map uses `server.timeouts.map` for
+the wait and the rest of the answer together.
+
+A project symbol can answer while the reader runs. With `[global] enabled = false`,
+a symbol search with `scope: "all"` and no traversal can also answer then.
+
+- If the context is still pending at the tool deadline, Rift reports the time limit and
+  the version commands still running. Retry after the commands finish.
+- If the context reader fails, Rift refuses the read immediately with the cause. Fix the
+  reported problem and update the affected dependency file to start another read.
+
+A failed context records none of its inputs, so the next change to any file a read
 takes as input reads it again: a manifest or lockfile a resolver claims, or a standard library
 pin at the workspace root such as `rust-toolchain.toml` or `.python-version`.
 
@@ -1690,6 +1698,10 @@ filesystem root, where no toolchain file applies. Below 1.28.1, or when its firs
 version, `rustc` does not run and the entry keeps its static reading. The output decides, because
 `rustup --version` exits 0 whether or not it reached the active toolchain. Where no `rustup`
 starts, as beside a distribution's `rustc`, `rustc --version` runs directly.
+
+If `rustc --version` or `node --version` fails, Rift records the failure for that standard
+library. Reads of the library report the command, the cause and how to repair the toolchain.
+Other packages remain available.
 
 ## Package analysis
 

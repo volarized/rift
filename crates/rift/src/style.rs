@@ -13,6 +13,7 @@ use std::sync::{Mutex, PoisonError};
 
 use anstyle::{AnsiColor, Style};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle, TermLike};
+use rift_core::visible;
 
 /// Redraw interval of a spinner standing for a running stage.
 pub(crate) const SPINNER_TICK: std::time::Duration = std::time::Duration::from_millis(80);
@@ -481,10 +482,12 @@ impl StatusLine {
         self.span(text, role)
     }
 
-    /// Appends one value the line reports: an address, pid, path, count, or version.
+    /// Appends one value the line reports: an address, pid, path, count, or version. Its
+    /// hidden characters are written as escapes ([`visible`]).
     #[must_use]
     pub(crate) fn value(self, text: impl Into<String>) -> Self {
-        self.span(text, Some(Role::Value))
+        let text: String = text.into();
+        self.span(visible(&text), Some(Role::Value))
     }
 
     /// Appends a command the operator can copy.
@@ -1168,12 +1171,16 @@ impl Table {
         self
     }
 
-    /// Appends one row; a cell is text with an optional role.
+    /// Appends one row; a cell is text with an optional role, its hidden characters written
+    /// as escapes ([`visible`]).
     pub(crate) fn row(&mut self, cells: Vec<(String, Option<Role>)>) {
         self.rows.push(
             cells
                 .into_iter()
-                .map(|(text, role)| Span { text, role })
+                .map(|(text, role)| Span {
+                    text: visible(&text).into_owned(),
+                    role,
+                })
                 .collect(),
         );
     }
@@ -1666,6 +1673,21 @@ mod tests {
         ]);
         assert_eq!(bare[0].words(), "last");
         assert!(super::quiet(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn a_value_and_a_cell_keep_a_path_with_hidden_characters_on_one_line() {
+        let mut table = super::Table::new(&[("PATH", false), ("SIZE", true)]);
+        table.row(vec![
+            ("/work/a\nb".to_owned(), None),
+            ("1 MB".to_owned(), None),
+        ]);
+        let mut lines = vec![StatusLine::bare().text("wrote ").value("/work/\u{202e}a")];
+        lines.extend(table.lines());
+        let text = super::rendered(&lines, OutputStyle::plain());
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert!(text.contains("wrote /work/\\u{202e}a\n"), "{text}");
+        assert!(text.contains("/work/a\\nb  "), "{text}");
     }
 
     #[test]

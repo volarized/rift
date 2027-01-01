@@ -163,7 +163,7 @@ impl ReadService {
         claims: &rift_index::ProviderClaims,
         retarget: impl FnMut(StoredOccurrence) -> StoredOccurrence,
     ) -> Result<SymbolEdgesResult, RiftError> {
-        request.check_page("edges")?;
+        request.check_page()?;
         let publication = self
             .edge_publication(request, directions, context, claims, &|| false)?
             .map_records(retarget)
@@ -232,7 +232,7 @@ impl ReadService {
         include: EdgesInclude,
         context: &LocalContext,
     ) -> Result<SymbolEdgesResult, RiftError> {
-        request.check_page("edges")?;
+        request.check_page()?;
         let unavailable = |reason: SymbolUnavailableReason| Err(edge_error(reason, request));
         let mut pagination: Option<Pagination> = None;
         let mut candidates = BTreeMap::<SymbolCandidateIdentity, CandidateEdgeProjection>::new();
@@ -353,8 +353,8 @@ impl ReadService {
                     .field("edge_cursor")
                     .violation(format!(
                         "cursor {} does not match the selected symbol {} and publication",
-                        edge_cursor.unwrap_or("(missing)"),
-                        request.fqdn
+                        rift_core::excerpt(edge_cursor.unwrap_or("(missing)")),
+                        rift_core::excerpt(request.fqdn.as_str())
                     ))
                     .error());
             }

@@ -103,7 +103,9 @@ impl SourceFiles {
     ) -> Result<(SourceAddress, Arc<Vec<u8>>), RiftError> {
         let address = &address.without_range();
         let relative = relative_path(address, local_path(address)?);
-        self.served.select_source(&relative)?;
+        self.served
+            .select_source(&relative)
+            .map_err(|error| source_refusal(address, error))?;
         let policy: &WorkspaceSourcePolicy = match other_root(address, &self.served) {
             None => &self.served,
             Some(state) => {
@@ -117,7 +119,9 @@ impl SourceFiles {
                     .1
                     .as_mut()
                     .map_err(|error| error.clone())?;
-                policy.select_source(&relative)?;
+                policy
+                    .select_source(&relative)
+                    .map_err(|error| source_refusal(address, error))?;
                 policy
             }
         };
@@ -146,7 +150,9 @@ fn resolved_file(
         return selected_file(address, policy, cache, cancelled, &mut pauses);
     };
     let mut policy = root_policy(policy, &state)?;
-    policy.select_source(&relative)?;
+    policy
+        .select_source(&relative)
+        .map_err(|error| source_refusal(address, error))?;
     selected_file(address, &policy, cache, cancelled, &mut pauses)
 }
 
@@ -215,7 +221,7 @@ fn selected_file(
     let relative = relative_path(address, path);
     let absolute = root.join(&relative);
     if !policy.visible(&absolute) {
-        return Err(unavailable(address));
+        return Err(source_refusal(address, policy.hidden_refusal(&relative)));
     }
     // The rules for files show a folder that those for folders hide: it answers as a missing one.
     let hides_folder = !policy.may_include_descendant(&absolute);
@@ -273,7 +279,7 @@ fn selected_file(
                 if absent(&absolute) || hides_folder && !absolute.is_file() {
                     not_found(address)
                 } else {
-                    error
+                    source_refusal(address, error)
                 }
             })?;
             ((Arc::new(bytes), FileIdentity::Stat(stat)), None)
@@ -353,25 +359,38 @@ fn resolved_address(
     builder.build()
 }
 
-/// Whether nothing exists at `path`.
+/// Whether nothing exists at `path`, also because no file there can have its name.
 fn absent(path: &std::path::Path) -> bool {
     std::fs::symlink_metadata(path).is_err_and(|error| {
         matches!(
             error.kind(),
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            std::io::ErrorKind::NotFound
+                | std::io::ErrorKind::NotADirectory
+                | std::io::ErrorKind::InvalidFilename
         )
     })
 }
 
+/// The refusal of `address` for `error`, which a source policy gave its path. A
+/// `read_not_found` names the address, as it does for a path where nothing exists.
+#[must_use]
+pub fn source_refusal(address: &SourceAddress, error: RiftError) -> RiftError {
+    if error.slug() == errors::server::read_not_found::SLUG {
+        not_found(address)
+    } else {
+        error
+    }
+}
+
 fn not_found(address: &SourceAddress) -> RiftError {
     errors::server::read_not_found()
-        .path(address.to_string())
+        .path(rift_core::excerpt(&address.to_string()))
         .error()
 }
 
 fn unavailable(address: &SourceAddress) -> RiftError {
     errors::server::read_source_unavailable()
-        .path(address.to_string())
+        .path(rift_core::excerpt(&address.to_string()))
         .error()
 }
 

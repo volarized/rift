@@ -118,12 +118,8 @@ pub struct SymbolCandidatesParams {
 ///
 /// # Errors
 /// Returns `read_invalid` naming `page` or `max_results` when either is 0, and
-/// `read_result_bound` when `max_results` exceeds [`SYMBOL_MAX_RESULTS`].
-pub fn check_page(
-    operation: &str,
-    page: u64,
-    max_results: u64,
-) -> Result<(), rift_error::RiftError> {
+/// `read_limit_exceeded` when `max_results` exceeds [`SYMBOL_MAX_RESULTS`].
+pub fn check_page(page: u64, max_results: u64) -> Result<(), rift_error::RiftError> {
     use rift_error::errors::server;
     if page == 0 {
         return server::read_invalid()
@@ -138,9 +134,10 @@ pub fn check_page(
             .fail();
     }
     if max_results > SYMBOL_MAX_RESULTS {
-        return server::read_result_bound()
-            .operation(operation)
-            .argument("max_results")
+        return server::read_limit_exceeded()
+            .field("max_results")
+            .limit(SYMBOL_MAX_RESULTS)
+            .observed(max_results)
             .fail();
     }
     Ok(())
@@ -151,8 +148,8 @@ impl SymbolCandidatesParams {
     ///
     /// # Errors
     /// Refuses a page outside these bounds as [`check_page`] does.
-    pub fn check_page(&self, operation: &str) -> Result<(), rift_error::RiftError> {
-        check_page(operation, self.page, self.max_results)
+    pub fn check_page(&self) -> Result<(), rift_error::RiftError> {
+        check_page(self.page, self.max_results)
     }
 
     /// Whether a candidate at `defined`, holding `sources`, answers this request: the requested

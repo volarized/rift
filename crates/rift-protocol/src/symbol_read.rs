@@ -7,10 +7,14 @@ pub use candidates::{
     UnreadablePlaceKind, check_page,
 };
 
+use std::borrow::Cow;
+
+use rift_error::shown::excerpt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    address_list::{self, AddressListViolation},
     identity::SymbolAddress,
     read::{ProjectPath, SourceAddress, Symbol, SymbolOrigin, TextRange},
 };
@@ -111,32 +115,6 @@ pub struct CapturedView {
 /// Most symbol FQDNs one request names.
 pub const SYMBOL_FQDNS_MAX: usize = 100;
 
-/// Why a list of symbol FQDNs is refused.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SymbolFqdnsViolation {
-    /// The list names no symbol FQDN.
-    Empty,
-    /// The list names more than [`SYMBOL_FQDNS_MAX`] symbol FQDNs.
-    TooMany,
-    /// The list names one symbol FQDN twice.
-    Repeated,
-}
-
-impl std::fmt::Display for SymbolFqdnsViolation {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Empty => formatter.write_str("a symbol list names at least one symbol FQDN"),
-            Self::TooMany => write!(
-                formatter,
-                "a symbol list names at most {SYMBOL_FQDNS_MAX} symbol FQDNs"
-            ),
-            Self::Repeated => formatter.write_str("a symbol list names each symbol FQDN once"),
-        }
-    }
-}
-
-impl std::error::Error for SymbolFqdnsViolation {}
-
 /// One symbol FQDN or a list of distinct symbol FQDNs, at most [`SYMBOL_FQDNS_MAX`]. A single FQDN
 /// and a one-element list name the same request; it serializes as the single FQDN.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -153,19 +131,28 @@ impl SymbolFqdns {
     ///
     /// # Errors
     ///
-    /// Returns the [`SymbolFqdnsViolation`] `fqdns` breaks.
-    pub fn new(fqdns: Vec<SymbolAddress>) -> Result<Self, SymbolFqdnsViolation> {
-        if fqdns.is_empty() {
-            return Err(SymbolFqdnsViolation::Empty);
-        }
-        if fqdns.len() > SYMBOL_FQDNS_MAX {
-            return Err(SymbolFqdnsViolation::TooMany);
-        }
-        let distinct = fqdns.iter().collect::<std::collections::BTreeSet<_>>();
-        if distinct.len() != fqdns.len() {
-            return Err(SymbolFqdnsViolation::Repeated);
-        }
+    /// Returns the [`AddressListViolation`] `fqdns` breaks.
+    pub fn new(fqdns: Vec<SymbolAddress>) -> Result<Self, AddressListViolation> {
+        address_list::check(&fqdns, SYMBOL_FQDNS_MAX)?;
         Ok(Self(fqdns))
+    }
+
+    /// Parses the text of one FQDN.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AddressListViolation::Invalid`] for a text that is no symbol FQDN.
+    pub fn parse(text: &str) -> Result<Self, AddressListViolation> {
+        address_list::parse_one(text).map(Self::one)
+    }
+
+    /// Parses the texts of a list, in order.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`AddressListViolation`] the list breaks, with the entry at fault.
+    pub fn parse_list(texts: &[String]) -> Result<Self, AddressListViolation> {
+        address_list::parse_list(texts, SYMBOL_FQDNS_MAX).map(Self)
     }
 
     /// The selected FQDNs in request order.
@@ -198,23 +185,21 @@ impl Serialize for SymbolFqdns {
     }
 }
 
-/// One canonical symbol FQDN inside a list.
-struct ListedSymbolAddress(SymbolAddress);
+/// The text of one symbol FQDN inside a list.
+struct ListedText(String);
 
-impl<'de> Deserialize<'de> for ListedSymbolAddress {
+impl<'de> Deserialize<'de> for ListedText {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Visitor;
         impl serde::de::Visitor<'_> for Visitor {
-            type Value = ListedSymbolAddress;
+            type Value = ListedText;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 formatter.write_str("a symbol FQDN")
             }
 
-            fn visit_str<E: serde::de::Error>(self, fqdn: &str) -> Result<ListedSymbolAddress, E> {
-                SymbolAddress::parse(fqdn)
-                    .map(ListedSymbolAddress)
-                    .map_err(E::custom)
+            fn visit_str<E: serde::de::Error>(self, fqdn: &str) -> Result<ListedText, E> {
+                Ok(ListedText(fqdn.to_owned()))
             }
         }
         deserializer.deserialize_str(Visitor)
@@ -232,9 +217,7 @@ impl<'de> Deserialize<'de> for SymbolFqdns {
             }
 
             fn visit_str<E: serde::de::Error>(self, fqdn: &str) -> Result<SymbolFqdns, E> {
-                SymbolAddress::parse(fqdn)
-                    .map(SymbolFqdns::one)
-                    .map_err(E::custom)
+                SymbolFqdns::parse(fqdn).map_err(E::custom)
             }
 
             fn visit_seq<A: serde::de::SeqAccess<'de>>(
@@ -242,13 +225,13 @@ impl<'de> Deserialize<'de> for SymbolFqdns {
                 mut listed: A,
             ) -> Result<SymbolFqdns, A::Error> {
                 let mut fqdns = Vec::new();
-                while let Some(ListedSymbolAddress(fqdn)) = listed.next_element()? {
-                    if fqdns.len() == SYMBOL_FQDNS_MAX {
-                        return Err(serde::de::Error::custom(SymbolFqdnsViolation::TooMany));
-                    }
+                while let Some(ListedText(fqdn)) = listed.next_element()? {
                     fqdns.push(fqdn);
+                    if fqdns.len() > SYMBOL_FQDNS_MAX {
+                        break;
+                    }
                 }
-                SymbolFqdns::new(fqdns).map_err(serde::de::Error::custom)
+                SymbolFqdns::parse_list(&fqdns).map_err(serde::de::Error::custom)
             }
         }
         deserializer.deserialize_any(Visitor)
@@ -376,8 +359,8 @@ pub enum SymbolUnavailableReason {
 
 /// Facts used to describe a failed read, kept separate for each failure reason.
 pub struct SymbolReadErrorContext<'a> {
-    /// What the read attempted.
-    pub detail: &'a str,
+    /// What the read attempted. An address of the request stands in it as [`excerpt`] shows it.
+    pub detail: Cow<'a, str>,
     /// Request argument to lower when the result exceeds its bound; `None` when no argument
     /// controls the bound.
     pub argument: Option<&'a str>,
@@ -394,10 +377,18 @@ impl<'a> SymbolReadErrorContext<'a> {
     #[must_use]
     pub fn new(detail: &'a str) -> Self {
         Self {
-            detail,
+            detail: Cow::Borrowed(detail),
             argument: None,
             release: SERVED_WORKSPACE.to_owned(),
             selection: None,
+        }
+    }
+
+    /// Starts with an address of the request.
+    fn of_address(address: &str) -> Self {
+        Self {
+            detail: Cow::Owned(excerpt(address)),
+            ..Self::new("")
         }
     }
 
@@ -425,7 +416,7 @@ impl<'a> SymbolReadErrorContext<'a> {
                 .source
                 .as_ref()
                 .map(|source| (source, Some(&request.fqdn))),
-            ..Self::new(request.fqdn.as_str()).bounded_by("max_results")
+            ..Self::of_address(request.fqdn.as_str()).bounded_by("max_results")
         }
     }
 
@@ -434,11 +425,11 @@ impl<'a> SymbolReadErrorContext<'a> {
     pub fn endpoint(endpoint: &'a crate::mcp_flows::FlowEndpoint) -> Self {
         use crate::mcp_flows::FlowEndpoint;
         match endpoint {
-            FlowEndpoint::Symbol(symbol) => Self::new(symbol.as_str()),
+            FlowEndpoint::Symbol(symbol) => Self::of_address(symbol.as_str()),
             FlowEndpoint::Source(source) => Self {
                 release: source_release(source),
                 selection: Some((source, None)),
-                ..Self::new(source.as_str())
+                ..Self::of_address(source.as_str())
             },
             FlowEndpoint::Selection(selected) => Self {
                 release: selected
@@ -449,7 +440,7 @@ impl<'a> SymbolReadErrorContext<'a> {
                     .source
                     .as_ref()
                     .map(|source| (source, Some(&selected.fqdn))),
-                ..Self::new(selected.fqdn.as_str())
+                ..Self::of_address(selected.fqdn.as_str())
             },
         }
     }
@@ -488,15 +479,20 @@ impl SymbolUnavailableReason {
         match self {
             Self::NoResultsFound => server::read_no_results()
                 .operation(operation)
-                .detail(context.detail)
+                .detail(&*context.detail)
                 .error(),
             Self::Selection | Self::ViewExpired | Self::ViewContext => server::read_selection()
                 .operation(operation)
                 .detail(context.selection.map_or_else(
                     || format!("selection {}", context.detail),
-                    |(source, symbol)| match symbol {
-                        Some(symbol) => format!("source {source}, symbol {symbol}"),
-                        None => format!("source {source}"),
+                    |(source, symbol)| {
+                        let source = excerpt(source.as_str());
+                        match symbol {
+                            Some(symbol) => {
+                                format!("source {source}, symbol {}", excerpt(symbol.as_str()))
+                            }
+                            None => format!("source {source}"),
+                        }
                     },
                 ))
                 .error(),
@@ -507,20 +503,20 @@ impl SymbolUnavailableReason {
                     .error(),
                 None => server::read_internal_bound()
                     .operation(operation)
-                    .detail(context.detail)
+                    .detail(&*context.detail)
                     .error(),
             },
             Self::ExactRelease => server::read_exact_release()
                 .operation(operation)
-                .release(&context.release)
+                .release(excerpt(&context.release))
                 .error(),
             Self::CorruptPublication => server::read_corrupt_publication()
                 .operation(operation)
-                .detail(context.detail)
+                .detail(&*context.detail)
                 .error(),
             Self::ReadFailed => server::read_unavailable()
                 .operation(operation)
-                .detail(context.detail)
+                .detail(&*context.detail)
                 .error(),
         }
     }
