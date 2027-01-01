@@ -683,11 +683,12 @@ errors.
 Send `resources/read` with `rift://map` to see project directories, documentation paths,
 and dependencies at the indexed revision. Languages with indexed files or symbols appear by name
 with their counts and settings. The sorted `unused, but can be configured:` list names the rest.
-Open JSON for their effective settings. The text names the 20 most referenced symbols with their
+Open JSON for their effective settings. The text names up to 20 symbols with the most references and their
 reference counts. When there are more, it adds the total and a [search](#tool-search) query that
-counts the usages of any other symbol. With `--output=all`, the JSON pages list every symbol
-and its reference count. Read the address in `pagination.next`, such as `rift://map?page=2`,
-until the last page omits it.
+counts the usages of any other symbol. With `--output=all`, the first JSON page shows how many
+symbols have references in `referenced_symbols`. Each page lists up to 20 symbols, most referenced
+first. The total in `pagination.total` includes symbols with no references. Follow
+`pagination.next`, such as `rift://map?page=2`, until the last page omits it.
 The map also lists worktrees with their folders,
 branches, context values and indexing states. Copy the context for the checkout the agent works in.
 Resources have no context argument; source resources read the main worktree unless their

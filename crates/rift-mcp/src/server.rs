@@ -1803,18 +1803,20 @@ impl RiftMcp {
         if asked {
             self.lanes.gate.ask(&self.root);
         }
+        // The first read may start this supervisor from another worktree.
+        let span = rift_tracing::info_span!(parent: None, "workspace.supervisor", component = "index", workspace = %self.root.display());
         if let Some(fill) = parts.history_fill {
-            fill.start();
+            span.in_scope(|| fill.start());
         }
-        tokio::spawn(sample_preparation(
+        tokio::spawn(span.clone().instrument(sample_preparation(
             Arc::clone(&self.published),
             Arc::clone(&self.validation),
-        ));
-        *held = Some(tokio::spawn(run_index_supervisor(
+        )));
+        *held = Some(tokio::spawn(span.instrument(run_index_supervisor(
             parts.watcher,
             parts.invalidations,
             parts.context,
-        )));
+        ))));
     }
 }
 
@@ -1910,6 +1912,11 @@ impl RiftMcp {
         checkout: BuildCheckout,
         (lanes, peers): (WorkerLanes, crate::peers::PeerIndexes),
     ) -> Result<Self, RiftError> {
+        rift_tracing::info!(
+            component = "mcp",
+            operation = "workspace.build",
+            "assembling workspace"
+        );
         let assembled = Self::assemble_with_executor(
             absolute_root(root)?,
             limits,
@@ -5787,7 +5794,7 @@ impl RiftMcp {
             map.worktree_limit = u32::try_from(server.workspaces).ok();
         }
         if !map.languages.iter().any(|language| language.lsp.is_some()) {
-            return resource::map_answer(uri, map, output, cached.max_results);
+            return resource::map_answer(uri, &map, output);
         }
         let pool = self.engine_pool_for(&current).await;
         for language in &mut map.languages {
@@ -5798,7 +5805,7 @@ impl RiftMcp {
                     .unwrap_or(LspState::Stopped);
             }
         }
-        resource::map_answer(uri, map, output, cached.max_results)
+        resource::map_answer(uri, &map, output)
     }
     /// Refuses cached workspace resources after their root disappears.
     async fn ensure_workspace_root(&self) -> Result<(), ErrorData> {
@@ -11948,6 +11955,54 @@ done
                 .is_some_and(|packages| packages.iter().any(|entry| entry["name"] == "demo")),
             "{body}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_package_graphs_wait_for_the_version_command() -> TestResult {
+        use rift_protocol::query::{QueryAnswer, QueryParams, QueryReadResult};
+
+        let directory = tempfile::tempdir()?;
+        let (server, release) = server_with_held_context(directory.path()).await?;
+        let ask = |query: &str| {
+            server.graph_query(QueryParams {
+                context: rift_protocol::identity::SymbolNamespace::Local,
+                query: query.to_owned(),
+                ..Default::default()
+            })
+        };
+        for query in ["ASK { ?s a :Symbol }", "SELECT ?s { ?s a :Symbol } LIMIT 1"] {
+            let result = tokio::time::timeout(Duration::from_secs(1), ask(query))
+                .await
+                .map_err(|_| "a symbol read waited for rustc")?
+                .map_err(|error| format!("{error:?}"))?
+                .0
+                .result;
+            let QueryReadResult::Results(answer) = result else {
+                return Err(format!("{query}: {result:?}").into());
+            };
+            assert!(
+                matches!(&answer.answer, QueryAnswer::Boolean { value: true })
+                    || matches!(&answer.answer, QueryAnswer::Bindings { bindings, .. } if bindings.len() == 1)
+            );
+        }
+        let mut packages = Box::pin(ask(
+            "SELECT ?value { <rift://namespace/local> :packageNamespace ?value }",
+        ));
+        tokio::select! {
+            result = &mut packages => {
+                let result = result.map(|answer| answer.0.result);
+                return Err(format!("packages finished during rustc: {result:?}").into());
+            }
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        drop(release);
+        let result = packages
+            .await
+            .map_err(|error| format!("{error:?}"))?
+            .0
+            .result;
+        assert!(matches!(result, QueryReadResult::Results(_)), "{result:?}");
         Ok(())
     }
 

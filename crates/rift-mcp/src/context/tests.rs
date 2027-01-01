@@ -1030,3 +1030,19 @@ fn a_bare_commit_uses_the_checkout_holding_the_project() {
     assert_eq!(resolved.folder(), project);
     assert_eq!(resolved.context().worktree().as_str(), "two");
 }
+
+#[test]
+#[cfg(unix)]
+fn a_listed_name_can_look_like_a_windows_path() {
+    let name = r"dev\qa&1";
+    let tree = super::ContextWorktree {
+        worktree: Worktree::Name(name.to_owned()),
+        ..super::ContextWorktree::unversioned(PathBuf::from("/work/example-project"))
+    };
+    let listed = [tree];
+    assert_eq!(
+        super::select_worktree(&listed, &Worktree::parse(name)).expect("literal name"),
+        &listed[0]
+    );
+    assert!(super::select_worktree(&listed, &Worktree::parse(r"dev\qa&2")).is_err());
+}

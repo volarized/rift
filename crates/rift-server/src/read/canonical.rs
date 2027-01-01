@@ -368,12 +368,12 @@ impl LocalSymbolViewInput {
                 found.insert(address.clone());
             }
         }
-        let modules = reads.index().undeclared_file_modules();
-        found.extend(
-            modules
-                .into_iter()
-                .filter(|module| names.contains(&module.path().specifier())),
-        );
+        for module in reads.index().undeclared_file_modules(|| Ok(())) {
+            let module = module?;
+            if names.contains(&module.path().specifier()) {
+                found.insert(module);
+            }
+        }
         for symbol in index.unestablished_objects() {
             if names.contains(symbol?.facts().name()) {
                 return Ok(None);
@@ -400,6 +400,34 @@ impl LocalSymbolViewInput {
         cancellation: &rift_search::sparql::QueryCancellation,
         deadline: std::time::Instant,
     ) -> Result<InventoryCoverage, RiftError> {
+        self.project_symbol_rows(reads, selection, None, dataset, cancellation, deadline)?;
+        Ok(
+            if matches!(
+                selection,
+                rift_search::sparql::SymbolSelection::Identified(_)
+                    | rift_search::sparql::SymbolSelection::AnyIdentified(_)
+            ) {
+                InventoryCoverage::Complete
+            } else {
+                self.inventory_coverage()
+            },
+        )
+    }
+
+    /// Projects symbol details until enough subjects prove the query's outer slice.
+    /// Without a scan proof, every selected symbol is projected.
+    ///
+    /// # Errors
+    /// Returns the captured publication failure or a graph admission refusal.
+    pub fn project_symbol_rows(
+        &self,
+        reads: &ReadService,
+        selection: rift_search::sparql::SymbolSelection<'_>,
+        scan: Option<&rift_search::sparql::SymbolScan<'_>>,
+        dataset: &mut rift_search::sparql::GraphDatasetBuilder,
+        cancellation: &rift_search::sparql::QueryCancellation,
+        deadline: std::time::Instant,
+    ) -> Result<(), RiftError> {
         use rift_search::sparql::{GraphFact, RevisionIri, SymbolNode, SymbolSelection};
 
         let metadata: CapturedMetadata = serde_json::from_slice(&self.material.metadata)
@@ -407,23 +435,13 @@ impl LocalSymbolViewInput {
         let revision = RevisionIri::of(&metadata.revision)?;
         let index = &self.material.index;
         let check = || check_graph_projection(cancellation, deadline);
-        let mut write = |id: &SymbolAddress| {
-            for contribution in symbol_contributions(reads, id)?.contributions() {
-                let candidate =
-                    rift_protocol::occurrence::OccurrenceCandidate::from(contribution.identity());
-                let facts = contribution.symbol();
-                dataset.insert_under(BTreeSet::from([candidate]), |dataset| {
-                    dataset.insert(GraphFact::SymbolDetails {
-                        address: SymbolNode::Established(contribution.identity().owner()),
-                        name: &facts.name,
-                        kind: &facts.kind.0,
-                        language: &contribution.source().language,
-                        revision: &revision,
-                    })
-                })?;
-            }
-            Ok::<_, RiftError>(())
-        };
+        check()?;
+        let mut remaining = scan.map_or(u64::MAX, |scan| scan.rows);
+        if remaining == 0 {
+            return Ok(());
+        }
+        let mut write =
+            |id: &SymbolAddress| project_symbol_address(reads, id, &revision, scan, dataset);
 
         let mut identified = |selected: &str| {
             let identity = rift_protocol::identity::SymbolAddress::parse(selected)?;
@@ -444,37 +462,42 @@ impl LocalSymbolViewInput {
         match selection {
             SymbolSelection::Identified(selected) => {
                 identified(selected)?;
-                return Ok(InventoryCoverage::Complete);
+                return Ok(());
             }
             SymbolSelection::AnyIdentified(addresses) => {
                 for address in addresses {
                     identified(address)?;
                 }
-                return Ok(InventoryCoverage::Complete);
+                return Ok(());
             }
             _ => {}
         }
-        let coverage = if index.objects_complete() {
-            InventoryCoverage::Complete
-        } else {
-            InventoryCoverage::Partial
-        };
         for (identity, symbol) in selected_objects(index, selection) {
             check()?;
             // A symbol is selected by the name of any of its declarations.
             symbol?;
-            write(identity)?;
+            if write(identity)? {
+                remaining -= 1;
+                if remaining == 0 {
+                    return check();
+                }
+            }
         }
-        for module in reads.index().undeclared_file_modules() {
-            check()?;
+        for module in reads.index().undeclared_file_modules(check) {
+            let module = module?;
             if matches_symbol(
                 selection,
                 SymbolNode::Established(&module),
                 &module.path().specifier(),
-            ) {
-                write(&module)?;
+            ) && write(&module)?
+            {
+                remaining -= 1;
+                if remaining == 0 {
+                    return check();
+                }
             }
         }
+        let mut blanks = BTreeSet::new();
         for symbol in index.unestablished_objects() {
             check()?;
             let symbol = symbol?;
@@ -493,10 +516,21 @@ impl LocalSymbolViewInput {
                     language: facts.language(),
                     revision: &revision,
                 })?;
+                let reference = contribution.reference();
+                if scan.is_some_and(|scan| {
+                    scan.matches(facts.name(), &facts.kind().0, facts.language())
+                }) && blanks.insert((
+                    reference.provider().as_str().to_owned(),
+                    reference.symbol().as_str().to_owned(),
+                )) {
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
             }
         }
-        check()?;
-        Ok(coverage)
+        check()
     }
 
     /// Projects the source syntax of each contribution of the selected canonical symbols, read
@@ -1108,6 +1142,60 @@ fn invalid(field: &'static str, violation: &'static str) -> RiftError {
         .field(field)
         .violation(violation)
         .error()
+}
+
+/// Writes every contribution before deciding whether the address guarantees a row.
+fn project_symbol_address(
+    reads: &ReadService,
+    id: &SymbolAddress,
+    revision: &rift_search::sparql::RevisionIri,
+    scan: Option<&rift_search::sparql::SymbolScan<'_>>,
+    dataset: &mut rift_search::sparql::GraphDatasetBuilder,
+) -> Result<bool, RiftError> {
+    use rift_search::sparql::{GraphFact, SymbolNode};
+    let catalog = symbol_contributions(reads, id)?;
+    let first = catalog.contributions().next();
+    let mut sole = true;
+    let mut unconditional = false;
+    let mut proven = first.is_some() && scan.is_some();
+    // A Rust field and method can be present at once. Selecting one for a
+    // source read does not make the other disappear from a name search.
+    let field_and_method = ShippedLanguage::of(&id.language()) == Some(ShippedLanguage::Rust)
+        && catalog
+            .contributions()
+            .any(|row| row.symbol().kind.0 == "field_declaration")
+        && catalog
+            .contributions()
+            .any(|row| row.symbol().kind.0 == "function");
+    for contribution in catalog.contributions() {
+        let candidate =
+            rift_protocol::occurrence::OccurrenceCandidate::from(contribution.identity());
+        let facts = contribution.symbol();
+        sole &= first.is_some_and(|row| row.identity() == contribution.identity());
+        unconditional |= candidate.binding.is_empty();
+        proven = proven
+            && scan.is_some_and(|scan| {
+                scan.matches(&facts.name, &facts.kind.0, &contribution.source().language)
+            });
+        let details = GraphFact::SymbolDetails {
+            address: SymbolNode::Established(contribution.identity().owner()),
+            name: &facts.name,
+            kind: &facts.kind.0,
+            language: &contribution.source().language,
+            revision,
+        };
+        if field_and_method && candidate.binding.is_empty() {
+            dataset.insert(details)?;
+        } else {
+            dataset.insert_under(BTreeSet::from([candidate]), |dataset| {
+                dataset.insert(details)
+            })?;
+        }
+    }
+    // As in the dataset's candidate settlement, an address with several choices
+    // can disappear if every choice requires resolver facts. Count each address
+    // at most once and only when every remaining choice satisfies the pattern.
+    Ok(proven && (sole || unconditional))
 }
 
 /// The established objects `selection` can name, for [`matches_symbol`] to compare. One

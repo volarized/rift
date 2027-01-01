@@ -219,7 +219,7 @@ mod tests {
             Arc::new(PathMatcher::build(root, &[], &["too/**".to_owned()]).expect("source policy"));
         let limits = WorkspaceIndexLimits::default();
         let chain = respect_gitignore.then(|| {
-            GitignoreChain::build_cancellable(root, limits, Arc::clone(&matcher), &|| false)
+            GitignoreChain::build_cancellable(root, limits, Arc::clone(&matcher), None, &|| false)
                 .map(Arc::new)
                 .expect("ignore files")
         });

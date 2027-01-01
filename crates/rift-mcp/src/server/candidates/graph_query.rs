@@ -278,19 +278,29 @@ impl RiftMcp {
     > {
         let text = params.query.clone();
         let released = !params.context.is_local();
-        let (parsed, addresses, read) = answered_by(
+        let (parsed, addresses, read, symbols) = answered_by(
             deadline.at(),
             self.lanes.read.run("graph query parse", move || {
                 let query = GraphQuery::parse(&text, &limits)?;
                 let read = store_read(&query);
                 let addresses = GraphQuery::symbol_addresses(&text, &limits)?;
-                Ok((query, addresses, read))
+                let symbols = query.symbol_selection().is_some()
+                    && query.retrieval_requests().is_empty()
+                    && !query.reads_package_namespaces();
+                Ok((query, addresses, read, symbols))
             }),
         )
         .await
         .map_err(|late| read_failure(late_failure(late, deadline.budget())))?
         .map_err(read_failure)?;
-        let resolved = self.graph_workspace(params, read, deadline).await?;
+        let resolved = self
+            .graph_workspace(
+                params,
+                read,
+                symbols.then_some(addresses.as_slice()),
+                deadline,
+            )
+            .await?;
         if released && read == StoreRead::History {
             return Err(read_failure(not_served(
                 "history of released packages and runtimes",
@@ -371,6 +381,7 @@ impl RiftMcp {
         &self,
         params: &QueryParams,
         read: StoreRead,
+        symbols: Option<&[rift_protocol::identity::SymbolAddress]>,
         deadline: RequestDeadline,
     ) -> Result<super::super::ResolvedWorkspace, ToolFailure> {
         let files = crate::server::git_files(params.revision.as_ref());
@@ -380,10 +391,48 @@ impl RiftMcp {
         let resolved = self
             .published_workspace(super::super::wire::ErrorPhase::Read, deadline, read)
             .await?;
-        let mut resolved = self
-            .with_known_dependency_context(resolved, deadline)
-            .await?;
-        if let Some(owner) = named_dependency(params) {
+        let owner = named_dependency(params);
+        // Only addresses that might need a release can make a local symbol
+        // inventory depend on the version probe. A revision can change its declarations.
+        let local = match symbols {
+            None => false,
+            Some([]) => true,
+            Some(_)
+                if !resolved
+                    .published
+                    .configuration
+                    .global_configuration()
+                    .enabled =>
+            {
+                true
+            }
+            Some(_) if files.is_some() => false,
+            Some(addresses) => {
+                let addresses = addresses.to_vec();
+                let reads = Arc::clone(&resolved.published.reads);
+                answered_by(
+                    deadline.at(),
+                    self.lanes.read.run("local graph symbols", move || {
+                        for address in &addresses {
+                            if !reads.declares(address)? {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    }),
+                )
+                .await
+                .map_err(|late| read_failure(late_failure(late, deadline.budget())))?
+                .map_err(read_failure)?
+            }
+        };
+        let mut resolved = if local && owner.is_none() {
+            resolved
+        } else {
+            self.with_known_dependency_context(resolved, deadline)
+                .await?
+        };
+        if let Some(owner) = owner {
             rift_server::require_runtime_version(
                 resolved.published.reads.dependency_context(),
                 &owner,
@@ -1361,9 +1410,10 @@ fn project_inventory(
         return Ok(reads_inventory(selection.symbols));
     }
     if let Some(selection) = query.symbol_selection() {
-        input.project_symbols(
+        input.project_symbol_rows(
             reads,
             selection,
+            query.symbol_scan().as_ref(),
             dataset,
             cancellation,
             deadline.at().into_std(),

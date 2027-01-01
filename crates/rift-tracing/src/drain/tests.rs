@@ -674,9 +674,35 @@ async fn a_routing_drain_writes_each_record_into_its_own_workspace_store() {
     let second = RunningLogDrain::for_workspace("/second", Arc::clone(&second_store))
         .expect("a routing drain starts a consumer");
 
+    let long = format!("/work/example-project/{}", "a".repeat(1100));
+    let (_directory, linked) = store().await;
+    let consumer =
+        RunningLogDrain::for_workspace(&long, Arc::clone(&linked)).expect("linked route");
+    tracing::info_span!("parent", workspace = "/first").in_scope(|| {
+        tracing::info_span!("linked", workspace = %long).in_scope(|| {
+            tracing::info_span!("inside", component = "index").in_scope(|| {
+                tracing::info!("long workspace event");
+                tracing::info!(workspace = "/first", "explicit override");
+            });
+        });
+    });
+    let deadline = tokio::time::Instant::now() + STOP_DEADLINE;
+    assert_eq!(consumer.stop(deadline).await, None);
+    assert_eq!(
+        stored_messages(&linked),
+        ["long workspace event", "inside", "linked"]
+    );
+
     tracing::info_span!("mcp.request", component = "mcp", workspace = "/first").in_scope(|| {
         tracing::info_span!("index.read", component = "index")
             .in_scope(|| tracing::info!("read inside the first workspace's request"));
+    });
+    tracing::info_span!("outer", component = "mcp").in_scope(|| {
+        tracing::info_span!("workspace", component = "mcp", workspace = "/first").in_scope(|| {
+            tracing::info_span!("nested", component = "index").in_scope(|| {
+                tracing::info!("nested workspace event");
+            });
+        });
     });
     tracing::info!(workspace = "/second", "named by its own field");
     tracing::info!("named by nothing");
@@ -685,6 +711,12 @@ async fn a_routing_drain_writes_each_record_into_its_own_workspace_store() {
     assert_eq!(second.stop(deadline).await, None);
 
     let first_messages = stored_messages(&first_store);
+    for expected in ["nested workspace event", "nested", "explicit override"] {
+        assert!(
+            first_messages.iter().any(|message| message == expected),
+            "{first_messages:?}"
+        );
+    }
     assert!(
         first_messages.contains(&"read inside the first workspace's request".to_owned()),
         "{first_messages:?}"

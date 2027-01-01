@@ -26,6 +26,34 @@ pub enum SymbolSelection<'query> {
     AnyIdentified(&'query BTreeSet<String>),
 }
 
+/// A lower bound on solution rows can finish a scan of independent symbol subjects.
+/// Each qualifying subject supplies at least one row, even if it has several declarations.
+#[derive(Debug)]
+pub struct SymbolScan<'query> {
+    /// Rows needed before the evaluator applies the outer offset and limit.
+    pub rows: u64,
+    name: Option<&'query str>,
+    kind: Option<&'query str>,
+    language: Option<&'query str>,
+}
+
+impl SymbolScan<'_> {
+    /// Whether these details satisfy every literal in the symbol pattern.
+    #[must_use]
+    pub fn matches(
+        &self,
+        name: &str,
+        kind: &str,
+        language: &rift_protocol::read::Language,
+    ) -> bool {
+        self.name.is_none_or(|value| value == name)
+            && self.kind.is_none_or(|value| value == kind)
+            && self
+                .language
+                .is_none_or(|value| value == language.identity_segment())
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct HistoryRequirements {
     pub(super) required: bool,
@@ -183,6 +211,92 @@ impl GraphQuery {
             }
             (selection, _) => selection,
         }
+    }
+
+    /// Proves how many independent symbol matches suffice for this query. Inspect the
+    /// original algebra here. Stripping modifiers as for inventory selection would hide
+    /// ordering, aggregation, filters and inner slices that need later facts.
+    #[must_use]
+    pub fn symbol_scan(&self) -> Option<SymbolScan<'_>> {
+        if self.names_local_graph() || self.is_ordered() {
+            return None;
+        }
+        let (expression, ask) = match self.query() {
+            Query::Ask(query) if self.admits_witness() => (&query.expression, true),
+            Query::Select(query) if !self.is_exact() => (&query.expression, false),
+            _ => return None,
+        };
+        let (inner, rows) = match expression {
+            QueryExpression::Slice {
+                inner,
+                offset,
+                limit,
+            } => {
+                let rows = match limit {
+                    Some(0) => 0,
+                    _ if ask => offset.checked_add(1)?,
+                    Some(limit) => offset.checked_add(*limit)?,
+                    None => return None,
+                };
+                (inner.as_ref(), rows)
+            }
+            _ if ask => (expression, 1),
+            _ => return None,
+        };
+        let (inner, distinct) = match inner {
+            QueryExpression::Distinct { inner } | QueryExpression::Reduced { inner } => {
+                (inner.as_ref(), true)
+            }
+            _ => (inner, false),
+        };
+        let QueryExpression::Project { inner, variables } = inner else {
+            return None;
+        };
+        let QueryExpression::Bgp { patterns } = inner.as_ref() else {
+            return None;
+        };
+        let first = patterns.first()?;
+        let TermPattern::Variable(subject) = &first.subject else {
+            return None;
+        };
+        if distinct && !variables.contains(subject) {
+            return None;
+        }
+
+        let mut scan = SymbolScan {
+            rows,
+            name: None,
+            kind: None,
+            language: None,
+        };
+        let mut bound = BTreeSet::from([subject]);
+        for pattern in patterns {
+            if pattern.subject != first.subject {
+                return None;
+            }
+            if is_symbol_class(pattern) {
+                continue;
+            }
+            let field = property(pattern)?;
+            match &pattern.object {
+                TermPattern::Variable(variable)
+                    if matches!(field, "name" | "kind" | "language" | "revision")
+                        && bound.insert(variable) => {}
+                TermPattern::Literal(value) if *value.datatype() == xsd::STRING => {
+                    let slot = match field {
+                        "name" => &mut scan.name,
+                        "kind" => &mut scan.kind,
+                        "language" => &mut scan.language,
+                        _ => return None,
+                    };
+                    if slot.replace(value.value()).is_some() {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(scan)
     }
 
     /// Proves that a graph pattern needs only the syntax elements of selected declarations.

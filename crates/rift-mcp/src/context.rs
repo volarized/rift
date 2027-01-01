@@ -826,6 +826,15 @@ fn select_worktree<'a>(
     worktrees: &'a [ContextWorktree],
     wanted: &Worktree,
 ) -> Result<&'a ContextWorktree, RiftError> {
+    // A backslash can be part of a Git name even when the argument parser
+    // recognizes a path spelling used on another platform.
+    if let Worktree::Path(path) = wanted
+        && let Some(listed) = worktrees
+            .iter()
+            .find(|tree| matches!(&tree.worktree, Worktree::Name(name) if name == path))
+    {
+        return Ok(listed);
+    }
     let found = match (wanted, worktrees) {
         (Worktree::Main, [only]) => Some(only),
         (Worktree::Main | Worktree::Name(_), _) => worktrees

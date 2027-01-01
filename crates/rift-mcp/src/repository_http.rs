@@ -1224,17 +1224,22 @@ impl RepositoryWorkspaceRegistry {
         let database = storage.database();
         let database_use = storage.database_use();
         let logs = storage.logs();
+        let log_consumer =
+            RunningLogDrain::for_workspace(&root.display().to_string(), Arc::clone(&logs));
+        // A background opening has no request span. The tasks it starts can outlive
+        // any request that opened the workspace.
+        let span = rift_tracing::info_span!(parent: None, "workspace.build", component = "mcp", workspace = %root.display());
         // A stop wins over a build in progress: the build ends at once and its storage
         // closes inside the workspace stop bound.
         let built = tokio::select! {
             () = self.stop.cancelled() => None,
-            built = RiftMcp::build_with_storage_and_executor(
+            built = span.instrument(RiftMcp::build_with_storage_and_executor(
                 &root,
                 self.limits,
                 storage,
                 self.checkout,
                 (self.lanes.clone(), self.peers.clone()),
-            ) => Some(built),
+            )) => Some(built),
         };
         let Some(Ok(server)) = built else {
             // The storage workers hold the store lease: the refusal answers once they
@@ -1246,6 +1251,11 @@ impl RepositoryWorkspaceRegistry {
                     (StatusCode::SERVICE_UNAVAILABLE, "workspace build failed"),
                 ),
             };
+            if let Some(consumer) = log_consumer {
+                consumer
+                    .stop(reserved_before(deadline, WORKSPACE_DATABASE_STOP_RESERVE))
+                    .await;
+            }
             close_refused_storage(&self.databases, &root, &database, &logs, deadline).await;
             return Err(refusal);
         };
@@ -1263,10 +1273,6 @@ impl RepositoryWorkspaceRegistry {
         let compactions =
             crate::index_compact::ServedCompactions::new(server.clone(), Arc::clone(&activity));
         let service = RepositoryWorkspace::http_service(&server, service_stop.clone());
-        // The consumer starts once the workspace serves: no record names a workspace before
-        // its first request.
-        let log_consumer =
-            RunningLogDrain::for_workspace(&root.display().to_string(), Arc::clone(&logs));
         Ok(RepositoryWorkspace {
             root_identity,
             root_replaced: std::sync::atomic::AtomicBool::new(false),
@@ -2163,6 +2169,7 @@ fn started_settings(authority_root: &Path) -> Option<Vec<serde_json::Value>> {
     let started = ConfigurationState::accept(authority_root);
     started.server_start_settings().or_else(|| {
         ConfigurationState {
+            path_rules: Arc::default(),
             accepted: Ok(rift_protocol::configuration::WorkspaceConfiguration::default()),
             file_state: started.file_state.clone(),
         }
@@ -7070,7 +7077,10 @@ mod tests {
         let database = Arc::clone(&cells[0].get().ok_or("main is built")?.database);
 
         for (position, root) in [&main, &linked, &second].into_iter().enumerate() {
-            registry.workspaces.lock().await.remove(root);
+            // A release pass may already hold this cell. Serialize the manual
+            // stop with that pass so only one of them closes the metrics writer.
+            let pass = registry.release_gate.lock().await;
+            assert!(registry.workspaces.lock().await.remove(root).is_some());
             let workspace = cells[position].get().ok_or("the workspace is built")?;
             super::stop_repository_workspace(
                 &registry.databases,
@@ -7079,6 +7089,7 @@ mod tests {
                 tokio::time::Instant::now() + STEP_MAX,
             )
             .await?;
+            drop(pass);
             let _lease = crate::claim(root).expect("the stopped workspace releases its election");
             if position < 2 {
                 drop(database.hold_connection().await?);

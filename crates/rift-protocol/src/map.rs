@@ -17,6 +17,9 @@ pub const MAP_LSP_PROCESS_KEY_BYTES_MAX: usize = 129;
 /// `lsp` property.
 pub const MAP_RECOMMENDATION_COMMANDS_MAX: usize = 2;
 
+/// Maximum number of symbols on a map page.
+pub const MAP_HUBS_MAX: u64 = 20;
+
 /// Position in the map's ranked list of symbols.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -60,6 +63,9 @@ pub struct WorkspaceMap {
     /// the other sections. Absent on the complete, unpublished list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pagination: Option<MapPagination>,
+    /// Number of symbols with at least one reference across all pages.
+    #[serde(default)]
+    pub referenced_symbols: usize,
     /// Symbols on this page, ranked by reference count descending with identity
     /// breaking ties. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -373,6 +379,7 @@ mod tests {
                 }],
             }],
             pagination: None,
+            referenced_symbols: 1,
             hubs: vec![MapHub {
                 symbol: SymbolAddress::parse("rift://symbol/rust/rift_server/read#ReadService")
                     .expect("canonical symbol FQDN"),
@@ -535,6 +542,7 @@ mod tests {
         empty.languages.clear();
         empty.modules.clear();
         empty.hubs.clear();
+        empty.referenced_symbols = 0;
         empty.entry_points.clear();
         empty.docs.clear();
         empty.module_edges.clear();

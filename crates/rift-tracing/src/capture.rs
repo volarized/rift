@@ -308,7 +308,9 @@ where
                 .get::<SpanEntry>()
                 .and_then(SpanEntry::context)
         });
-        let labeled = span.metadata().target().starts_with(RIFT_TARGET)
+        let explicit = fields.rest.iter().any(|(name, _)| name == "workspace");
+        let labeled = explicit
+            || span.metadata().target().starts_with(RIFT_TARGET)
             || !(fields.component.is_empty() && fields.operation.is_empty());
         let syntax_element = Arc::new(SpanElement::opened(span.name(), &fields, parent.clone()));
         span.extensions_mut().replace(SpanEntry {
@@ -527,8 +529,14 @@ impl SpanElement {
         let root = parent
             .as_ref()
             .map(|parent| parent.root.clone().unwrap_or_else(|| Arc::clone(parent)));
+        let mut labels = SpanLabels::opened(name, fields);
+        if labels.workspace.is_none() {
+            labels.workspace = parent
+                .as_ref()
+                .and_then(|span| span.labels().workspace.clone());
+        }
         Self {
-            labels: RwLock::new(SpanLabels::opened(name, fields)),
+            labels: RwLock::new(labels),
             parent,
             root,
         }
@@ -649,6 +657,7 @@ where
         own.insert(ERROR_TYPE_MEMBER.to_owned(), Value::from("panic"));
     }
     let (component, operation) = (labels.component.clone(), labels.operation.clone());
+    let workspace = labels.workspace.clone();
     drop(labels);
     let root = entry.syntax_element.root.clone();
     drop(extensions);
@@ -657,7 +666,7 @@ where
         .map(|root| (ROOT_SPAN_MEMBER, root))
         .into_iter()
         .collect::<Vec<_>>();
-    Some(LogRecord::new(
+    let mut record = LogRecord::new(
         now_ms(),
         span.metadata().level().as_str(),
         span.metadata().target(),
@@ -665,7 +674,9 @@ where
         &operation,
         span.name(),
         &record_fields(own, &spans),
-    ))
+    );
+    record.workspace = workspace;
+    Some(record)
 }
 
 /// The record of `event`: a log record carrying the event's fields, then `root_span` and
@@ -695,10 +706,19 @@ where
             None => spans.push((ROOT_SPAN_MEMBER, nearest)),
         }
     }
+    let workspace = rest
+        .iter()
+        .find(|(name, _)| name == "workspace")
+        .map(|(_, value)| Arc::<str>::from(value.as_str()))
+        .or_else(|| {
+            nearest
+                .as_ref()
+                .and_then(|span| span.labels().workspace.clone())
+        });
     let own = rest
         .into_iter()
         .map(|(name, value)| (name, Value::String(value)));
-    LogRecord::new(
+    let mut record = LogRecord::new(
         now_ms(),
         event.metadata().level().as_str(),
         event.metadata().target(),
@@ -706,7 +726,9 @@ where
         &operation,
         &message,
         &record_fields(own, &spans),
-    )
+    );
+    record.workspace = workspace;
+    record
 }
 
 /// One record's fields as the JSON object `serde_json` writes: the `own` members in the
@@ -763,6 +785,7 @@ fn record_fields(
 /// `outcome` it recorded that is not a completion, so its close states it did not complete.
 #[derive(Debug)]
 struct SpanLabels {
+    workspace: Option<Arc<str>>,
     component: String,
     operation: String,
     fields: BoundedMembers,
@@ -787,6 +810,7 @@ impl SpanLabels {
             }
         }
         let mut labels = Self {
+            workspace: None,
             component,
             operation,
             fields: BoundedMembers::new(SPAN_FIELDS_BYTES_MAX),
@@ -807,7 +831,9 @@ impl SpanLabels {
             return;
         }
         for (name, value) in rest {
-            if name == ERROR_TYPE_MEMBER {
+            if name == "workspace" {
+                self.workspace = Some(Arc::from(value.as_str()));
+            } else if name == ERROR_TYPE_MEMBER {
                 self.error_type = Some(error_type_label(value));
             } else if name == OUTCOME_FIELD {
                 self.failed_outcome = (!completed_outcome(value)).then(|| error_type_label(value));

@@ -39,6 +39,38 @@ struct Resolution<'a> {
 }
 
 impl<'a> Resolutions<'a> {
+    /// Try facts shared by every resolution before enumerating choices. The evaluator
+    /// applies the offset itself. Only a positive witness or a full unordered slice
+    /// can stand without reading the remaining graphs.
+    pub(super) fn evaluate<E>(
+        choices: &'a BTreeMap<BTreeSet<OccurrenceCandidate>, NamedNode>,
+        read: impl Fn(&NamedNode) -> bool,
+        most: usize,
+        query: &GraphQuery,
+        run: impl Fn(&Query, &[GraphName]) -> Result<GraphAnswer, E>,
+    ) -> Result<Result<GraphAnswer, SymbolUnavailableReason>, E> {
+        if !choices.is_empty() && query.admits_witness() {
+            if let answer @ GraphAnswer::Boolean(true) =
+                run(query.query(), &[GraphName::DefaultGraph])?
+            {
+                return Ok(Ok(answer));
+            }
+        } else if !choices.is_empty()
+            && query.symbol_scan().is_some()
+            && query.symbol_selection().is_some()
+            // Keep the candidate annotations of shared IRIs even on a settled row.
+            && let Ok(settled) = Self::of(choices, |_| false, most)
+            && let Ok(GraphAnswer::Solutions(table)) = settled.answer(query, &run)?
+            && query.unsliced().2.is_some_and(|limit| u64::try_from(table.rows.len()).ok() == Some(limit))
+        {
+            return Ok(Ok(GraphAnswer::Solutions(table)));
+        }
+        match Self::of(choices, read, most) {
+            Ok(resolutions) => resolutions.answer(query, run),
+            Err(reason) => Ok(Err(reason)),
+        }
+    }
+
     /// Enumerates one resolution per value of each resolver fact that tells candidates of a
     /// shared IRI apart, times the candidates those facts still leave at one IRI. Only the
     /// graphs `read` accepts hold a fact the query can read, so the other ones, and the IRIs
@@ -46,7 +78,7 @@ impl<'a> Resolutions<'a> {
     ///
     /// # Errors
     /// Returns `result_bound` past `resolutions_max`.
-    pub(super) fn of(
+    fn of(
         choices: &'a BTreeMap<BTreeSet<OccurrenceCandidate>, NamedNode>,
         read: impl Fn(&NamedNode) -> bool,
         resolutions_max: usize,

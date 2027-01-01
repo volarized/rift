@@ -112,6 +112,7 @@ pub(crate) fn build_workspace_map(
         .into_values()
         .map(|(language, counts)| MapLanguage::indexed(language, counts.files, counts.symbols))
         .collect();
+    let (hubs, referenced_symbols) = hubs(&records_by_identity, &index.usage_counts(), cancelled)?;
     let map = WorkspaceMap {
         revision,
         worktrees: Vec::new(),
@@ -119,7 +120,8 @@ pub(crate) fn build_workspace_map(
         languages,
         modules: module_tree(&directory_counts),
         pagination: None,
-        hubs: hubs(&records_by_identity, &index.usage_counts()),
+        hubs,
+        referenced_symbols,
         entry_points: entry_points(&records),
         docs: docs(index),
         module_edges: module_edges(&references, &unit_paths, &records_by_identity, cancelled)?,
@@ -515,29 +517,29 @@ fn entry_points(records: &[TreeRecord<'_>]) -> Vec<SymbolAddress> {
     ids
 }
 
-/// Every symbol, ranked by reference count descending with identity breaking ties.
-/// `records_by_identity` is the caller's one index over the established identities, shared
-/// with [`module_edges`]. A record for which no provider contributed portable facts is
-/// skipped rather than reported with a guessed kind. `reference_counts` holds how many
-/// places of the tree use each declaration.
+/// Rank every portable declaration, keeping identity order for ties.
 fn hubs(
     records_by_identity: &BTreeMap<&SymbolAddress, &TreeRecord<'_>>,
     reference_counts: &BTreeMap<&SymbolAddress, u64>,
-) -> Vec<MapHub> {
+    cancelled: &dyn Fn() -> bool,
+) -> Option<(Vec<MapHub>, usize)> {
     let syntax = syntax_provider_id();
-    let mut hubs = records_by_identity
-        .iter()
-        .filter_map(|(identity, record)| {
-            Some(MapHub {
-                symbol: (*identity).clone(),
-                kind: record.kind(&syntax)?.clone(),
+    let mut ranked = Vec::with_capacity(records_by_identity.len());
+    for (&identity, record) in records_by_identity {
+        if cancelled() {
+            return None;
+        }
+        if let Some(kind) = record.kind(&syntax) {
+            ranked.push(MapHub {
+                symbol: identity.clone(),
+                kind: kind.clone(),
                 references: reference_counts.get(identity).copied().unwrap_or(0),
-            })
-        })
-        .collect::<Vec<_>>();
-    // The map is keyed by identity, so a stable sort by count alone keeps ties in order.
-    hubs.sort_by_key(|hub| std::cmp::Reverse(hub.references));
-    hubs
+            });
+        }
+    }
+    ranked.sort_by_key(|hub| std::cmp::Reverse(hub.references));
+    let referenced = ranked.partition_point(|hub| hub.references > 0);
+    Some((ranked, referenced))
 }
 
 /// The syntax provider's identity, the same precedence [`WorkspaceIndex::assembled_symbol`]
@@ -836,20 +838,22 @@ mod tests {
 
     /// The hub ranking over one graph that answers for every file, with `counts` uses of
     /// each symbol named there.
-    fn hubs(graph: &NormalizedGraph, counts: &[(&str, u64)]) -> TestResult<Vec<MapHub>> {
+    fn hubs(graph: &NormalizedGraph, counts: &[(&str, u64)]) -> TestResult<(Vec<MapHub>, usize)> {
         let layers = [(graph, |_: &SourceUnitId| true)];
         let records = super::tree_records(&layers, &|| false).expect("the read continues");
         let counts = counts
             .iter()
             .map(|(symbol, count)| Ok((SymbolAddress::parse(&graph_identity(symbol))?, *count)))
             .collect::<TestResult<BTreeMap<_, _>>>()?;
-        Ok(super::hubs(
-            &super::records_by_identity(&records),
-            &counts
-                .iter()
-                .map(|(symbol, count)| (symbol, *count))
-                .collect(),
-        ))
+        let counts = counts
+            .iter()
+            .map(|(symbol, count)| (symbol, *count))
+            .collect::<BTreeMap<_, _>>();
+        let records = super::records_by_identity(&records);
+        if !counts.is_empty() {
+            assert!(super::hubs(&records, &counts, &|| true).is_none());
+        }
+        Ok(super::hubs(&records, &counts, &|| false).expect("continued"))
     }
 
     /// The module edges of one graph that answers for every file.
@@ -1023,7 +1027,7 @@ mod tests {
             ],
             &[],
         )?;
-        let hubs = hubs(&graph, &[("alpha", 1), ("beta", 1), ("use_alpha", 2)])?;
+        let (hubs, _) = hubs(&graph, &[("alpha", 1), ("beta", 1), ("use_alpha", 2)])?;
 
         let ranked: Vec<(&str, u64)> = hubs
             .iter()
@@ -1068,10 +1072,12 @@ mod tests {
             .collect();
         let ghost: &[Definition<'_>] = &[("ghost", GHOST_IDENTITY, "src/lib.rs", (20_000, 20_010))];
         let graph = published_graph(&definitions, ghost, &[])?;
-        let hubs = hubs(&graph, &counts)?;
+        let (hubs, total) = hubs(&graph, &counts)?;
+        assert_eq!(hubs.len(), usize::try_from(callee_count)?);
+        assert_eq!(hubs[19].symbol.as_str(), graph_identity("callee_19"));
 
         assert_eq!(
-            hubs.len(),
+            total,
             usize::try_from(callee_count)?,
             "every referenced callee ranks; the ghost has no portable facts"
         );
@@ -1161,16 +1167,16 @@ mod tests {
             directory.path().join("src/lib.rs"),
             "pub fn alpha() {}\npub fn beta() {}\n",
         )?;
-        let map = ReadService::build(
+        let service = ReadService::build(
             directory.path(),
             WorkspaceIndexLimits::default(),
             &SourceVisibility::default(),
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
-        )?
-        .workspace_map();
-
+        )?;
+        let map = service.workspace_map();
         assert!(map.entry_points.is_empty());
+        assert_eq!(map.referenced_symbols, 0);
         assert_eq!(map.hubs.len(), 5);
         assert!(map.hubs.iter().all(|hub| hub.references == 0));
         assert!(
@@ -1178,14 +1184,25 @@ mod tests {
                 .windows(2)
                 .all(|pair| pair[0].symbol.as_str() < pair[1].symbol.as_str())
         );
-        let names = map
-            .hubs
-            .iter()
-            .map(|hub| {
-                let identity = rift_protocol::identity::SymbolAddress::parse(hub.symbol.as_str())?;
-                Ok(identity.qualified_path().last().cloned())
-            })
-            .collect::<TestResult<Vec<_>>>()?;
+        assert_eq!(
+            serde_json::to_value(&map)?["hubs"]
+                .as_array()
+                .expect("hubs")
+                .len(),
+            5
+        );
+        let view = service.workspace_index().symbol_view()?;
+        let names = view
+            .established_identities()
+            .map(|identity| identity.qualified_path().last().cloned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            map.hubs
+                .iter()
+                .map(|hub| hub.symbol.qualified_path().last().cloned())
+                .collect::<Vec<_>>(),
+            names
+        );
         assert_eq!(
             names,
             [
@@ -1249,7 +1266,7 @@ mod tests {
             resolved_targets(&graph).contains(&ghost),
             "the ghost target must resolve to an established identity so the skip arm runs"
         );
-        let hubs = hubs(&graph, &[("ghost", 1)])?;
+        let (hubs, _) = hubs(&graph, &[("ghost", 1)])?;
         assert!(
             hubs.iter()
                 .all(|hub| !hub.symbol.as_str().to_owned().ends_with("/ghost")),
@@ -1526,6 +1543,10 @@ mod tests {
             let layered = overlay.workspace_map();
             let mut whole = worktree.whole()?.workspace_map();
             assert!(!whole.hubs.is_empty(), "{tree}");
+            assert_eq!(
+                layered.referenced_symbols, whole.referenced_symbols,
+                "{tree}"
+            );
             assert!(!whole.entry_points.is_empty(), "{tree}");
             whole.revision = layered.revision.clone();
             assert_eq!(

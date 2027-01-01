@@ -63,7 +63,19 @@ pub struct PathMatcher {
     force_include_reach: ForceIncludeReach,
 }
 
+#[cfg(feature = "fixtures")]
+thread_local! {
+    static BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl PathMatcher {
+    /// Matcher builds on the calling thread, for comparing successive captures.
+    #[cfg(feature = "fixtures")]
+    #[must_use]
+    pub fn builds() -> usize {
+        BUILDS.get()
+    }
+
     /// Compiles `include` and `exclude` glob lists rooted at `root`, reaching past
     /// `.gitignore` nowhere. [`Self::build_with_force_include`] compiles the reaching list too.
     ///
@@ -87,6 +99,8 @@ impl PathMatcher {
         exclude: &[String],
         force_include: &[String],
     ) -> Result<Self, RiftError> {
+        #[cfg(feature = "fixtures")]
+        BUILDS.set(BUILDS.get() + 1);
         let compiled_include = compiled_override(root, include)?;
         let compiled_exclude = compiled_override(root, exclude)?;
         let excluded_subtrees =

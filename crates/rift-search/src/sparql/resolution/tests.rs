@@ -264,6 +264,58 @@ fn test_one_resolver_fact_gives_one_resolution_per_value() -> Result<(), RiftErr
 }
 
 #[test]
+fn settled_symbol_answers_before_ambiguous_resolutions() -> Result<(), RiftError> {
+    let java = Language {
+        name: "java".to_owned(),
+        dialect: None,
+    };
+    for plain in [false, true] {
+        let mut graph = GraphDataset::builder(GraphLimits::default().with_resolutions_max(1));
+        for module in ["reader", "writer"] {
+            graph.insert_under(BTreeSet::from([choice(PARSER, module, "0")]), |graph| {
+                graph.insert(GraphFact::Symbol {
+                    symbol: &symbol(PARSER),
+                    kind: "class",
+                    language: &java,
+                })
+            })?;
+        }
+        if plain {
+            graph.insert(GraphFact::Symbol {
+                symbol: &symbol(WRITER),
+                kind: "class",
+                language: &java,
+            })?;
+        }
+        let dataset = graph.build();
+        let ask = "ASK { ?s a :Symbol }";
+        let first = "SELECT ?s { ?s a :Symbol } LIMIT 1";
+        if plain {
+            assert_eq!(outcome(&dataset, ask)?, Ok(GraphAnswer::Boolean(true)));
+            assert_eq!(rows(&dataset, first)?, [row(&[WRITER], &[])]);
+        } else {
+            for query in [ask, first] {
+                assert_eq!(
+                    outcome(&dataset, query)?,
+                    Err(SymbolUnavailableReason::ResultBound)
+                );
+            }
+        }
+        for query in [
+            "SELECT ?s { ?s a :Symbol } OFFSET 1 LIMIT 1",
+            "SELECT ?s { ?s a :Symbol } ORDER BY ?s LIMIT 1",
+            "SELECT (COUNT(?s) AS ?count) { ?s a :Symbol }",
+        ] {
+            assert_eq!(
+                outcome(&dataset, query)?,
+                Err(SymbolUnavailableReason::ResultBound)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn test_resolutions_past_the_bound_refuse_the_read() -> Result<(), RiftError> {
     let text = "SELECT DISTINCT ?callee { ?caller :calls ?callee }";
     let dataset = shared(7, &["reader"], &["0", "1"], GraphLimits::default())?;

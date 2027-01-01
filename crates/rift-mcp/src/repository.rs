@@ -295,6 +295,7 @@ fn write_hold(
         return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
     }
     let settings = ConfigurationState {
+        path_rules: std::sync::Arc::default(),
         accepted: rift_server::load_configuration_document(&authority_root, document)
             .map_err(std::sync::Arc::new),
         file_state: crate::validation::configuration_file_state(&authority_root),

@@ -279,10 +279,6 @@ impl GraphDataset {
             })
         };
         let most = self.limits().resolutions_max();
-        let resolutions = match Resolutions::of(self.choices(), read, most) {
-            Ok(resolutions) => resolutions,
-            Err(reason) => return Ok(Err(reason)),
-        };
         let limits = self.limits();
         let expired = AtomicBool::new(false);
         let budget = ExpressionBudget::new(limits, cancellation.0.clone());
@@ -301,9 +297,15 @@ impl GraphDataset {
         let named_local = query.names_local_graph();
         let outcome = query_thread::run(watch, || {
             let query = query.for_evaluation()?;
-            Ok::<_, RiftError>(resolutions.answer(&query, |query, graphs| {
-                self.evaluate_here(&evaluator, query, graphs, &checkpoint, named_local)
-            }))
+            Ok::<_, RiftError>(Resolutions::evaluate(
+                self.choices(),
+                read,
+                most,
+                &query,
+                |query, graphs| {
+                    self.evaluate_here(&evaluator, query, graphs, &checkpoint, named_local)
+                },
+            ))
         })??;
         match outcome {
             Ok(answer) => Ok(answer),

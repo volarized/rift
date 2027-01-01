@@ -1381,6 +1381,7 @@ pub(crate) fn workspace_context_reader() -> DependencyContextReader {
 /// request and an unchanged one is not re-parsed per call.
 #[derive(Debug, Clone)]
 pub(crate) struct ConfigurationState {
+    pub(crate) path_rules: Arc<rift_index::WorkspacePathRules>,
     pub(crate) accepted: Result<WorkspaceConfiguration, Arc<RiftError>>,
     pub(crate) file_state: ConfigurationFileState,
 }
@@ -1390,6 +1391,7 @@ impl ConfigurationState {
     pub(crate) fn accept(root: &Path) -> Self {
         let file_state = configuration_file_state(root);
         Self {
+            path_rules: Arc::default(),
             accepted: load_configuration(root).map_err(Arc::new),
             file_state,
         }
@@ -3687,6 +3689,7 @@ fn scoped_repository_replay(
             );
             cache.clone()
         })
+        .with_path_rules(Arc::clone(&configuration.path_rules))
 }
 
 /// Compares captured entry kinds without reading or hashing file contents.
@@ -4022,7 +4025,12 @@ fn build_workspace_candidate_with_cache(
         epoch = request.epoch,
         "index capture started"
     );
-    let configuration = ConfigurationState::accept(root);
+    let mut configuration = ConfigurationState::accept(root);
+    if let Some(previous) = &request.previous {
+        // The index can survive a configuration edit. Share its slot, which
+        // compares the loaded path settings before reusing any compiled rules.
+        configuration.path_rules = Arc::clone(&previous.configuration.path_rules);
+    }
     let change_set = request.change_set(root, &configuration);
     let rebase = matches!(change_set, ChangeSet::Full)
         .then(|| RebaseTarget::of_whole_capture(request, &configuration))
@@ -4165,26 +4173,19 @@ fn named_changes(
     let visibility = configuration.source_visibility();
     let text_inclusion = configuration.text_inclusion();
     let languages = configuration.language_file_selections();
-    let policy = WorkspaceSourcePolicy::build_with_languages_cancellable(
-        root,
-        limits,
-        &visibility,
-        &text_inclusion,
-        &languages,
-        cancelled,
-    )?;
     if previous.reads.project_environment_moved()
         || !captured_build_paths_match(root, &previous.reads, cancelled)?
     {
         return Ok(None);
     }
     let index = previous.reads.workspace_index();
+    let mut capture = LastCapture::default();
     let compared = rift_index::capture_visible_file_states_retaining_with_languages_cancellable(
         root,
         limits,
         &visibility,
         (&text_inclusion, &languages),
-        (index, &mut LastCapture::default()),
+        (index, &mut capture),
         cancelled,
     );
     let (indexed, visible) = match compared {
@@ -4192,6 +4193,9 @@ fn named_changes(
             return Ok(None);
         }
         compared => compared?,
+    };
+    let Some(policy) = capture.discovered_policy(root, limits)? else {
+        return Ok(None);
     };
     let observed: BTreeSet<ProjectPath> = indexed
         .changes()
@@ -4472,12 +4476,14 @@ fn whole_workspace_standing(
     let Some(previous_policy) = previous.source_policy.as_deref() else {
         return Ok(WholeWorkspaceStanding::RulesChanged);
     };
-    let policy = WorkspaceSourcePolicy::build_with_languages_cancellable(
+    let policy = configuration.path_rules.policy(
         root,
         limits,
         &configuration.source_visibility(),
-        &configuration.text_inclusion(),
-        &configuration.language_file_selections(),
+        (
+            &configuration.text_inclusion(),
+            &configuration.language_file_selections(),
+        ),
         cancelled,
     )?;
     if !policy.same_inclusion_rules(previous_policy) {
@@ -4648,18 +4654,24 @@ async fn prepare_behind(
     let retired = Arc::downgrade(&published);
     drop(published);
     if !(whole.edits_prepared() && whole.uses_prepared() && whole.counts_prepared()) {
+        let span = rift_tracing::Span::current();
         drop(tokio::task::spawn_blocking(move || {
-            whole.content_cache().on_workers(|| prepare_tables(&whole));
+            whole
+                .content_cache()
+                .on_workers(|| span.in_scope(|| prepare_tables(&whole)));
         }));
     }
     if index.view_prepared() {
         return;
     }
+    let span = rift_tracing::Span::current();
     let _ = tokio::task::spawn_blocking(move || {
-        rift_tracing::traced!(component = "index", operation = "index.prepare_view", {
-            index.content_cache().on_workers(|| {
-                index.prepare_view(&|| {
-                    observed.load(Ordering::SeqCst) > epoch || retired.strong_count() == 0
+        index.content_cache().on_workers(|| {
+            span.in_scope(|| {
+                rift_tracing::traced!(component = "index", operation = "index.prepare_view", {
+                    index.prepare_view(&|| {
+                        observed.load(Ordering::SeqCst) > epoch || retired.strong_count() == 0
+                    });
                 });
             });
         });
@@ -5373,7 +5385,7 @@ impl LexicalLane {
             cancellation,
             analyzer_revision,
         };
-        tokio::spawn(task.run());
+        tokio::spawn(rift_tracing::Span::current().instrument(task.run()));
         Self { queue }
     }
 
@@ -6214,7 +6226,7 @@ impl PopulationLane {
         let (publications, mut requests) = watch::channel::<Option<PopulationRequest>>(None);
         let publications = Arc::new(publications);
         let waiting = Arc::downgrade(&publications);
-        tokio::spawn(async move {
+        tokio::spawn(rift_tracing::Span::current().instrument(async move {
             loop {
                 let received = tokio::select! {
                     () = cancellation.cancelled() => return,
@@ -6246,7 +6258,7 @@ impl PopulationLane {
                     prepare_behind(published, Arc::clone(observed), prepare_tables).await;
                 }
             }
-        });
+        }));
         Self { publications }
     }
 
@@ -6496,6 +6508,7 @@ async fn discover_workspace(
         Some(peers) => peers.published_beside(&context.root).await,
         None => None,
     };
+    let path_rules = Arc::clone(&configuration.path_rules);
     let overlay_root = context.root.clone();
     let (preparation, source_policy, total, discovered_paths, empty_index) = context
         .lanes
@@ -6506,19 +6519,18 @@ async fn discover_workspace(
             move |token| {
                 let cancelled = || token.is_cancelled();
                 let empty_index = preparation.empty_snapshot()?;
-                let policy = WorkspaceSourcePolicy::build_with_languages_cancellable(
-                    &root,
-                    effective_limits,
-                    &visibility,
-                    &text_inclusion,
-                    &languages,
-                    &cancelled,
-                )?;
                 let mut preparation = preparation;
                 if let Some((base, base_root)) = published_base {
                     offer_base(&mut preparation, &overlay_root, base, &base_root);
                 }
                 let total = preparation.discover(&visibility, &cancelled)?;
+                let policy = path_rules.policy(
+                    &root,
+                    effective_limits,
+                    &visibility,
+                    (&text_inclusion, &languages),
+                    &cancelled,
+                )?;
                 let discovered_paths = preparation.discovered_paths()?;
                 // `rift index sync` counts the pages while the sources are still read.
                 if total > 0 {
@@ -6928,7 +6940,8 @@ fn prepare_initial_batch(
         index = index.rebuilt_cancellable(&omitted, &cancelled)?;
         batch.validation.observe_paths(pending)?;
     }
-    let mut candidate = preparation_publication(
+    let from_base = preparation.files_taken_from_base();
+    let mut candidate = match preparation_publication(
         &batch.root,
         index,
         Arc::clone(&source_policy),
@@ -6936,7 +6949,15 @@ fn prepare_initial_batch(
         None,
         epoch,
         &cancelled,
-    )?;
+    ) {
+        Ok(candidate) => candidate,
+        // A visible walk can find changed ignore rules before the final selection check.
+        // The batch is superseded and the startup caller schedules a whole capture.
+        Err(error) if error.slug() == errors::index::workspace_changed_during_capture::SLUG => {
+            return Ok((RebuildOutcome::Superseded, from_base));
+        }
+        Err(error) => return error.fail(),
+    };
     let selection = finish_initial_capture(
         &batch.root,
         &mut candidate,
@@ -6946,7 +6967,6 @@ fn prepare_initial_batch(
         &mut last,
         &cancelled,
     )?;
-    let from_base = preparation.files_taken_from_base();
     if selection == CompleteSelection::RulesChanged {
         return Ok((RebuildOutcome::Superseded, from_base));
     }
@@ -7049,12 +7069,14 @@ fn complete_preparation_matches(
 ) -> Result<CompleteSelection, RiftError> {
     let visibility = configuration.source_visibility();
     let selected = preparation.retain_complete_capture_selection(&visibility, last, cancelled)?;
-    let current = WorkspaceSourcePolicy::build_with_languages_cancellable(
+    let current = configuration.path_rules.policy(
         root,
         limits,
         &visibility,
-        &configuration.text_inclusion(),
-        &configuration.language_file_selections(),
+        (
+            &configuration.text_inclusion(),
+            &configuration.language_file_selections(),
+        ),
         cancelled,
     )?;
     Ok(if !source_policy.same_inclusion_rules(&current) {
@@ -7219,92 +7241,96 @@ fn publish_dependency_context_after(
     let cancellation = context.validation.cancellation.clone();
     let reading = DependencyContextRead(Arc::clone(&context.validation.dependency_context_read));
     let reader = Arc::clone(&context.context_reader);
+    let span = rift_tracing::Span::current();
     tokio::task::spawn_blocking(move || {
-        let mut pending = pending;
-        loop {
-            let Some(source_policy) = pending.source_policy.as_deref() else {
-                return;
-            };
-            let cancelled = || {
-                cancellation.is_cancelled()
-                    || !awaits_same_context(&published.blocking_read().current, &pending)
-            };
-            let read = reader(&root, source_policy, &pending.reads, &cancelled);
-            let Some(validation) = owner.upgrade() else {
-                return;
-            };
-            let PublicationEntry {
-                mut state,
-                pending: lane,
-                writer,
-                ..
-            } = enter_publication(&validation, &published, |_, _| ());
-            let previous = Arc::clone(&state.current);
-            let awaited = !validation.cancellation.is_cancelled()
-                && previous.preparation.is_none()
-                && previous.reads.dependency_context_state() == DependencyContextState::Pending;
-            if awaited && !awaits_same_context(&previous, &pending) {
+        span.in_scope(|| {
+            let mut pending = pending;
+            loop {
+                let Some(source_policy) = pending.source_policy.as_deref() else {
+                    return;
+                };
+                let cancelled = || {
+                    cancellation.is_cancelled()
+                        || !awaits_same_context(&published.blocking_read().current, &pending)
+                };
+                let read = reader(&root, source_policy, &pending.reads, &cancelled);
+                let Some(validation) = owner.upgrade() else {
+                    return;
+                };
+                let PublicationEntry {
+                    mut state,
+                    pending: lane,
+                    writer,
+                    ..
+                } = enter_publication(&validation, &published, |_, _| ());
+                let previous = Arc::clone(&state.current);
+                let awaited = !validation.cancellation.is_cancelled()
+                    && previous.preparation.is_none()
+                    && previous.reads.dependency_context_state() == DependencyContextState::Pending;
+                if awaited && !awaits_same_context(&previous, &pending) {
+                    drop(state);
+                    drop(lane);
+                    drop(writer);
+                    drop(validation);
+                    pending = previous;
+                    continue;
+                }
+                let answer = match read {
+                    Ok(dependency_context) if awaited => Some(Arc::new(
+                        previous.with_dependency_context(Arc::new(dependency_context)),
+                    )),
+                    // A failed read ends the wait: the context is known to be unavailable, so
+                    // reads refuse at once with its cause. A later change to a context
+                    // input reads again.
+                    Err(error) if awaited => {
+                        rift_tracing::warn!(
+                            component = "index",
+                            operation = "index.build",
+                            error.slug = error.slug().as_str(),
+                            error = %error,
+                            "dependency context read after the complete publication failed"
+                        );
+                        let unavailable = DependencyContext::unavailable(format!(
+                            "the dependency context could not be read: {error}"
+                        ));
+                        Some(Arc::new(
+                            previous.with_dependency_context(Arc::new(unavailable)),
+                        ))
+                    }
+                    Ok(_) | Err(_) => None,
+                };
+                let answer =
+                    answer.filter(|answer| state.publish_dependency_context(Arc::clone(answer)));
+                if let Some(answer) = &answer {
+                    validation.replace_publication_locked(answer);
+                    if let Some(engines) = validation.engines.get() {
+                        engines.owe_publication(
+                            &previous,
+                            answer,
+                            &ChangeSet::Incremental(PathChanges::default()),
+                        );
+                    }
+                }
+                // The flag clears under the state lock: a publication that lands pending
+                // after this one takes that lock first and then finds no read under way.
+                drop(reading);
                 drop(state);
                 drop(lane);
                 drop(writer);
-                drop(validation);
-                pending = previous;
-                continue;
-            }
-            let answer = match read {
-                Ok(dependency_context) if awaited => Some(Arc::new(
-                    previous.with_dependency_context(Arc::new(dependency_context)),
-                )),
-                // A failed read ends the wait: the context is known to be unavailable, so
-                // reads refuse at once with its cause. A later change to a context
-                // input reads again.
-                Err(error) if awaited => {
-                    rift_tracing::warn!(
+                if let Some(answer) = answer {
+                    validation.changed.notify_waiters();
+                    rift_tracing::info!(
                         component = "index",
-                        operation = "index.build",
-                        error.slug = error.slug().as_str(),
-                        error = %error,
-                        "dependency context read after the complete publication failed"
-                    );
-                    let unavailable = DependencyContext::unavailable(format!(
-                        "the dependency context could not be read: {error}"
-                    ));
-                    Some(Arc::new(
-                        previous.with_dependency_context(Arc::new(unavailable)),
-                    ))
-                }
-                Ok(_) | Err(_) => None,
-            };
-            let answer =
-                answer.filter(|answer| state.publish_dependency_context(Arc::clone(answer)));
-            if let Some(answer) = &answer {
-                validation.replace_publication_locked(answer);
-                if let Some(engines) = validation.engines.get() {
-                    engines.owe_publication(
-                        &previous,
-                        answer,
-                        &ChangeSet::Incremental(PathChanges::default()),
+                        operation = "index.publish",
+                        trigger = REBUILD_TRIGGER_STARTUP,
+                        epoch = answer.epoch,
+                        tree_revision = answer.reads.tree_revision(),
+                        "dependency context published"
                     );
                 }
+                return;
             }
-            // The flag clears under the state lock: a publication that lands pending
-            // after this one takes that lock first and then finds no read under way.
-            drop(reading);
-            drop(state);
-            drop(lane);
-            drop(writer);
-            if let Some(answer) = answer {
-                validation.changed.notify_waiters();
-                rift_tracing::info!(
-                    component = "index",
-                    operation = "index.publish",
-                    trigger = REBUILD_TRIGGER_STARTUP,
-                    epoch = answer.epoch,
-                    "dependency context published"
-                );
-            }
-            return;
-        }
+        });
     })
 }
 
@@ -7492,7 +7518,7 @@ pub(crate) async fn run_index_supervisor_with(
     // The watcher asks for its turn once the initial build is done, so it never takes the
     // lane ahead of the build a read waits on.
     let (prepared, prepared_signal) = tokio::sync::oneshot::channel::<()>();
-    let watch = tokio::spawn(async move {
+    let watch = tokio::spawn(rift_tracing::Span::current().instrument(async move {
         let pending = match pending {
             PendingWatcher::Running(watcher) => {
                 return Some(WatchRunning::new(watcher, &validation));
@@ -7504,7 +7530,7 @@ pub(crate) async fn run_index_supervisor_with(
             Ok(()) = prepared_signal => {}
         }
         pending.settle(&lanes, &validation).await
-    });
+    }));
     Box::pin(run_index_supervisor_loop(
         invalidations,
         context,
@@ -7634,18 +7660,20 @@ impl CommitPreparer<'_> {
             validation,
             found,
         };
-        Some(tokio::spawn(async move {
-            let reads = Arc::clone(&ended.reads);
-            let awaited = Arc::clone(&reads);
-            let prepared = work
-                .run_awaited(
-                    move || awaited.is_comparison_waiting(),
-                    move |gives_way| reads.prepare_commit(gives_way),
-                )
-                .await;
-            drop(taken);
-            ended.settle(prepared);
-        }))
+        Some(tokio::spawn(rift_tracing::Span::current().instrument(
+            async move {
+                let reads = Arc::clone(&ended.reads);
+                let awaited = Arc::clone(&reads);
+                let prepared = work
+                    .run_awaited(
+                        move || awaited.is_comparison_waiting(),
+                        move |gives_way| reads.prepare_commit(gives_way),
+                    )
+                    .await;
+                drop(taken);
+                ended.settle(prepared);
+            },
+        )))
     }
 }
 
@@ -11420,6 +11448,41 @@ pub(crate) mod tests {
             current,
             failure: None,
         })))
+    }
+
+    #[test]
+    fn rebuild_comparisons_share_the_accepted_path_rules() -> TestResult {
+        use rift_analysis::PathMatcher;
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub fn example() {}\n")?;
+        fs::write(root.join(".gitignore"), "one.rs\n")?;
+        for name in ["a.rs", "b.rs", "c.rs"] {
+            fs::write(root.join(name), "pub fn example() {}\n")?;
+        }
+        let previous = stable_candidate(root, 0)?;
+        let mut request = RebuildRequest::initial(1);
+        request.previous = Some(Arc::clone(&previous));
+        let compare = || {
+            super::named_changes(
+                root,
+                WorkspaceIndexLimits::default(),
+                &request,
+                &previous.configuration,
+                &|| false,
+            )
+        };
+        let built = PathMatcher::builds();
+        assert!(compare()?.is_some());
+        assert!(compare()?.is_some());
+        assert_eq!(PathMatcher::builds(), built);
+        fs::write(root.join(".gitignore"), "two.rs\n")?;
+        assert!(compare()?.is_some());
+        let rebuilt = PathMatcher::builds();
+        assert!(rebuilt > built);
+        assert!(compare()?.is_some());
+        assert_eq!(PathMatcher::builds(), rebuilt);
+        Ok(())
     }
 
     /// Folder names a directory event carries: one plain, and one with a dot the way a file

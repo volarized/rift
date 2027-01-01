@@ -396,6 +396,69 @@ async fn settled_repository_logs(root: &Path) -> TestResult<std::process::Output
     Err("the owner's logs kept growing before the competing start".into())
 }
 
+/// Inspect the stores only once the foreground process joined both drains.
+async fn check_build_logs(root: &Path, revision: &str, owner: bool) -> TestResult {
+    let logs = run_rift(root, &["server", "logs", "--tail", "all", "--json"]).await?;
+    require_success(&logs, "workspace build logs")?;
+    let records = std::str::from_utf8(&logs.stdout)?
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let assembled = records.iter().any(|record| {
+        record["message"] == "assembling workspace"
+            && record["fields"]["root_span"]["fields"]["workspace"]
+                .as_str()
+                .is_some_and(|path| Path::new(path).ends_with("worktree-é-quartz"))
+    });
+    assert_eq!(assembled, owner, "linked assembly in {}", root.display());
+    for message in ["lexical commit settled", "dependency context published"] {
+        let found = records.iter().any(|record| {
+            record["message"] == message && record["fields"]["tree_revision"] == revision
+        });
+        assert_eq!(
+            found,
+            owner,
+            "{message} for {revision} in {}",
+            root.display()
+        );
+    }
+    assert!(
+        records
+            .iter()
+            .any(|record| record["message"] == "index snapshot published")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_linked_build_reaches_only_its_own_workspace_log() -> TestResult {
+    let names = ["amber", "quartz"];
+    let main = laid_out_workspace(
+        &[
+            ("lib.rs", "pub fn amber() {}\n"),
+            (
+                "Cargo.toml",
+                "[package]\nname='fixture'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+            ),
+        ],
+        &harness::assigned_port_key()?,
+    )?;
+    let (_parent, roots) = repository_linked_workspaces(main.path(), &names)?;
+    let state = rift_mcp::repository::serving_state_directory(main.path());
+    let (mut child, _) = repository_foreground(main.path(), &state).await?;
+    let (first, main_revision) = Box::pin(repository_workspace_facts(&roots[0], names[0], &names))
+        .await?
+        .ok_or("main workspace")?;
+    let (second, linked_revision) =
+        Box::pin(repository_workspace_facts(&roots[1], names[1], &names))
+            .await?
+            .ok_or("linked workspace")?;
+    assert_ne!(main_revision, linked_revision);
+    stop_repository_clients(main.path(), &mut child, vec![first, second]).await?;
+    check_build_logs(&roots[1], &linked_revision, true).await?;
+    check_build_logs(&roots[0], &linked_revision, false).await
+}
+
 async fn a_competing_foreground_start_preserves_repository_logs(root: &Path) -> TestResult {
     let before = settled_repository_logs(root).await?;
     let refused = within(

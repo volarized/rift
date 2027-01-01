@@ -67,7 +67,9 @@ pub enum Worktree {
 }
 
 impl Worktree {
-    fn parse(value: &str) -> Self {
+    /// Classify a literal selector after any transport-specific decoding.
+    #[must_use]
+    pub fn parse(value: &str) -> Self {
         if value == MAIN_WORKTREE {
             return Self::Main;
         }
