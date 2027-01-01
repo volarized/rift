@@ -892,6 +892,99 @@ async fn an_edit_holds_the_fill_until_the_reads_after_it_ended() -> TestResult {
 }
 
 #[tokio::test]
+async fn an_edit_publishes_while_history_waits_on_the_same_worker() -> TestResult {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::validation::{self, RebuildOutcome, RebuildRequest};
+
+    let directory = committed_workspace("")?;
+    let root = directory.path();
+    let (mut context, _invalidations) = validation::tests::initial_preparation_context(root)?;
+    validation::prepare_initial_workspace(&context).await?;
+    context.lanes = crate::blocking::WorkerLanes::isolated(1);
+    let mut task = history_task(root, None)?;
+    task.builds = context.lanes.gate.clone();
+    let (rebuilding, gate) = rebuilding_gate(&task.builds, 1);
+    task.gate = Some(gate);
+
+    fs::write(root.join("lib.rs"), "pub fn edited() {}\n")?;
+    context
+        .validation
+        .observe_paths([rift_core::ProjectPath::new("lib.rs")?])?;
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::clone(&ready);
+    let resumed = Arc::new(AtomicBool::new(false));
+    let capturing = Arc::clone(&resumed);
+    let capture = move |root: &Path, limits, request: &RebuildRequest| {
+        // A worker waiting for another branch of its capture can take the
+        // queued analysis. Only this worker can take it here.
+        if !capturing.load(Ordering::Acquire) {
+            started.notify_one();
+            while rayon::yield_now() == Some(rayon::Yield::Idle) {
+                std::thread::yield_now();
+            }
+            capturing.store(true, Ordering::Release);
+        }
+        validation::build_workspace_candidate(root, limits, request)
+    };
+    let pool = task
+        .builds
+        .pool()
+        .ok_or("the edit and history share a pool")?;
+    let mut edit = std::pin::pin!(validation::rebuild_workspace(
+        &context,
+        context.validation.take_pending(),
+        capture,
+    ));
+    tokio::select! {
+        _ = &mut edit => return Err("the edit must enter the capture".into()),
+        () = ready.notified() => {}
+    }
+
+    // Register the rebuild as the analysis starts, after the fill's check
+    // between batches. Keep it registered until publication.
+    {
+        let cancellation = CancellationToken::new();
+        let mut fill = std::pin::pin!(task.fill(None, &cancellation));
+        tokio::select! {
+            _ = &mut fill => return Err("history finished before the edit".into()),
+            outcome = async {
+                while !context.lanes.gate.waiting_for_calm() {
+                    tokio::task::yield_now().await;
+                }
+                // The next job can run even inside a stalled analysis. Check
+                // that the worker returned to the edit before taking that job.
+                let returned = crate::blocking::on_pool(&pool, move || {
+                    resumed.load(Ordering::Acquire)
+                })
+                .await
+                .expect("worker answered");
+                assert!(returned, "history kept the edit on its own stack");
+                edit.await
+            } => assert_eq!(outcome?, RebuildOutcome::Published),
+        }
+        assert!(
+            context.lanes.gate.waiting_for_calm(),
+            "the edit must publish during the pause"
+        );
+        let published = context.published.read().await.snapshot().0;
+        assert!(
+            !published
+                .reads
+                .workspace_index()
+                .symbols("edited")?
+                .is_empty()
+        );
+        drop(rebuilding.lock().expect("rebuild").take());
+        fill.await;
+    }
+    let commits = task.store.reader().connect()?.held()?;
+    assert_eq!(commits.len(), 2);
+    assert!(commits.values().all(|commit| commit.failure.is_none()));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_running_batch_gives_way_to_a_rebuild_before_its_next_file() -> TestResult {
     let directory = committed_workspace("")?;
     let mut task = history_task(directory.path(), None)?;
