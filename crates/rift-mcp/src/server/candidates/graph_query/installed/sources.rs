@@ -527,10 +527,9 @@ fn target_language(owner: &SymbolNamespace, extension: &str) -> Result<ShippedLa
         {
             Ok(ShippedLanguage::JavaScript)
         }
-        (SymbolNamespace::Runtime { runtime }, "ts" | "mts" | "cts") if runtime == "node" => {
-            Ok(ShippedLanguage::TypeScript)
-        }
-        (SymbolNamespace::Runtime { runtime }, "js" | "mjs" | "cjs") if runtime == "node" => {
+        (SymbolNamespace::Runtime { runtime }, "ts" | "mts" | "cts" | "js" | "mjs" | "cjs")
+            if runtime == "node" =>
+        {
             Ok(ShippedLanguage::JavaScript)
         }
         _ => Err(coverage_failure()),

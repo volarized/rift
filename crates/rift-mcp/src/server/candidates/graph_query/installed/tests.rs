@@ -329,3 +329,49 @@ fn a_refused_package_is_logged_once_with_its_file_and_bound() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn node_runtime_definition_uses_the_static_javascript_address() -> TestResult {
+    let runtime = RuntimeIdentity {
+        runtime: "node".to_owned(),
+        version: "22.14.0".to_owned(),
+    };
+    let owner = runtime.namespace()?;
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Stdlib {
+            runtime: Some(runtime),
+        }),
+        SourceKind::Authored,
+    )?;
+    let language = rift_protocol::language::ShippedLanguage::JavaScript.language();
+    for (module, name) in [
+        ("fs", "readFileSync"),
+        ("fs", "writeFileSync"),
+        ("sqlite", "DatabaseSync"),
+    ] {
+        let path = ProjectPath::new(format!("{module}.d.ts"))?;
+        let text = format!(
+            r#"declare module "node:{module}" {{ export function {name}(path: string): string; }}"#
+        );
+        let files = [PackageSource::new(&path, &text)];
+        let input = ExactPackageInput::new(
+            &owner,
+            &language,
+            &origin,
+            &files,
+            ExactPackageLimits::new(4, 4096),
+        )?;
+        let analysis = PackageAnalyzer::analyze(input, 1)?;
+        let selected = declaration_at(
+            &analysis,
+            &path,
+            u64::try_from(text.find(name).ok_or("name")?)?,
+        )?;
+        assert_eq!(
+            selected.symbol.as_str(),
+            format!("rift://symbol/javascript/{module}#{name}")
+        );
+        assert_eq!(analysis.publication().namespace, owner);
+    }
+    Ok(())
+}

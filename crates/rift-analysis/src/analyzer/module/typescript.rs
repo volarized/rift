@@ -214,6 +214,7 @@ fn prepare_with(
         prepare_ambient_modules(input, &files, selected, &mut prepared);
         map_declared_types(&files, metadata, selected, &mut prepared);
     }
+    prepare_node_builtins(input, &files, selected, &mut prepared);
     observations::prepare(
         input,
         &files,
@@ -238,6 +239,49 @@ fn prepare_with(
     prepare_local_files(input, &files, selected, &mut prepared, local_file);
     prepare_relative_augmentations(input, &files, selected, &mut prepared);
     (prepared, files.placement_queries())
+}
+
+fn prepare_node_builtins(
+    input: &ModulePlacementInput<'_>,
+    files: &PackageFiles<'_>,
+    selected: &[SelectedFile<'_>],
+    prepared: &mut PreparedModule,
+) {
+    if matches!(input.namespace(), SymbolNamespace::Runtime { runtime } if runtime == "node")
+        && ShippedLanguage::of(input.language()) == Some(ShippedLanguage::JavaScript)
+        && input.modules().is_empty()
+    {
+        for file in selected {
+            if !crate::static_resolution::is_declaration_file(file.path.as_str())
+                || !selected_source_is_valid(files, file)
+            {
+                continue;
+            }
+            let mut anchors = declaration_anchors(input, file, None);
+            let mut mappings = BTreeMap::new();
+            anchors.retain(|name, anchor| {
+                let Some(identity) = crate::static_resolution::node_builtin_address(anchor) else {
+                    return false;
+                };
+                mappings.insert(
+                    name.clone(),
+                    LogicalDeclaration {
+                        identity,
+                        language: ShippedLanguage::JavaScript.language(),
+                    },
+                );
+                true
+            });
+            if !anchors.is_empty() {
+                prepared
+                    .anchors
+                    .insert(file.path.as_str().to_owned(), anchors.into());
+                prepared
+                    .mappings
+                    .insert(file.path.as_str().to_owned(), mappings);
+            }
+        }
+    }
 }
 
 fn prepare_local_files(

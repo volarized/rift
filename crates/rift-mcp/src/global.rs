@@ -811,6 +811,9 @@ fn callee_position(
     callee: &PackageCallee,
     origin: &rift_protocol::read::SourceLocation,
 ) -> Option<CalleePosition> {
+    if callee.needs_installed_position() {
+        return None;
+    }
     let position = callee.position();
     let line = u64::from(position.line);
     let character = u64::from(position.character);

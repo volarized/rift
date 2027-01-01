@@ -406,6 +406,34 @@ impl InstalledAnalyses {
         is_same.then_some(target)
     }
 
+    /// Search references use the same installed bytes and positional lookup as graph walks.
+    pub(in crate::server) fn installed_declaration(
+        &mut self,
+        kept: &KeptAnalyses,
+        callee: &PackageCallee,
+        roots: &CalleeRoots,
+        tree: &Path,
+        accepted: &rift_protocol::configuration::WorkspaceConfiguration,
+        refusals: &InstalledRefusals,
+    ) -> Option<rift_server::CalleeDeclaration> {
+        let CalleePackage::Runtime(runtime) = callee.package() else {
+            return None;
+        };
+        let target = self
+            .target(kept, callee.clone(), roots, tree, accepted, refusals)
+            .ok()?;
+        Some(rift_server::CalleeDeclaration {
+            id: target.symbol.id,
+            kind: rift_protocol::read::ExactKind(target.symbol.kind),
+            origin: rift_core::SourceLocation::Stdlib {
+                runtime: Some(runtime.clone()),
+            },
+            revision: target.revision,
+            target_source: Some(target.target_source),
+            target_origin: None,
+        })
+    }
+
     /// Places `callee` in its source set's analysis, which is taken from `kept` or captured
     /// the first time a target of this walk lands in it. A set whose capture or analysis
     /// failed names none of its targets, and `refusals` logs why once per package.

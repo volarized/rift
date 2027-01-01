@@ -1,4 +1,5 @@
 mod graph_query;
+pub(super) use graph_query::installed::InstalledAnalyses;
 mod parts;
 pub(crate) use graph_query::{EngineInventoryCache, EngineTargetReads, Installation, KeptAnalyses};
 pub(crate) use graph_query::{

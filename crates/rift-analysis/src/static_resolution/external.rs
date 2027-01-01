@@ -110,6 +110,30 @@ fn bun_module(specifier: &str) -> Option<&str> {
     Some(module)
 }
 
+/// The promises namespace and the subpath expose the same functions.
+fn node_path<'a>(module: &'a str, names: &mut Vec<String>) -> &'a str {
+    if module == "fs" && names.first().is_some_and(|name| name == "promises") {
+        names.remove(0);
+        "fs/promises"
+    } else {
+        module
+    }
+}
+
+/// The runtime symbol named by a declaration in one of Node's ambient modules.
+#[must_use]
+pub(crate) fn node_builtin_address(address: &SymbolAddress) -> Option<SymbolAddress> {
+    let path = address.path();
+    let specifier = path.specifier();
+    let mut names = path.declarations().to_vec();
+    let module = node_path(node_module(&specifier)?, &mut names);
+    SymbolAddress::new(
+        &ShippedLanguage::JavaScript.language(),
+        &SymbolPath::module_specifier(module, names),
+    )
+    .ok()
+}
+
 const NPM_INSTALL_DIRECTORY: &str = "node_modules";
 /// Suffixes of a package entry written in TypeScript.
 const TYPESCRIPT_SUFFIXES: [EcmaScriptExtension; 4] = [

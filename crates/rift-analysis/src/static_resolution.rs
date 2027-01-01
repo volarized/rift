@@ -3,8 +3,8 @@
 mod captured_rows;
 mod declarations;
 mod external;
-pub(crate) use external::registry_crates;
 pub use external::standard_library_of;
+pub(crate) use external::{node_builtin_address, registry_crates};
 mod javascript;
 mod javascript_callbacks;
 mod javascript_class_checks;
