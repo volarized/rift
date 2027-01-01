@@ -1289,6 +1289,10 @@ find declarations and follow calls across parts. The entire file counts towards
 
 When memory is busy, Rift waits before indexing the file so that you can still
 find its declarations and follow calls after the save.
+If the declarations in one file would use more than an eighth of `server.limits.memory`,
+Rift keeps the file searchable as text and leaves its declarations and calls out of the index.
+The server log names the file and the setting. At the default 4 GiB, up to 174,762
+declarations fit in one file. Raise the memory setting if you need more.
 Rift cannot read declarations in files of 4 GiB or more because the parser uses 32-bit byte offsets.
 
 <VersionBadge version="v0.0.66" languages={["Angular"]} />
