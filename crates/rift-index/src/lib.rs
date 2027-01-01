@@ -60,8 +60,6 @@ pub use rift_analysis::{
 };
 pub use rift_error::RiftError;
 pub use trigram_store::{PatternCandidate, PatternCandidates, TrigramBatch, UnindexedRows};
-#[cfg(any(test, feature = "fixtures"))]
-pub use workspace::objects_assembled;
 pub use workspace::{
     EarlierTree, GraphLayer, IndexedFile, PreparationProgress, ReadableSymbol,
     SnapshotDocumentation, SymbolMatch, TextSourceFile, TreeCapture, WorkspaceBase, WorkspaceIndex,
@@ -72,6 +70,8 @@ pub use workspace::{
     capture_visible_keys_with_languages_cancellable, composed_below, declaration_identity,
     relative_path, source_line_matches, symbol_matches, text_line_matches, validate_project_owner,
 };
+#[cfg(any(test, feature = "fixtures"))]
+pub use workspace::{advance_capture_clock, objects_assembled};
 
 /// Compile-time marker for index-layer ownership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

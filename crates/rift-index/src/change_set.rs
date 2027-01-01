@@ -212,6 +212,10 @@ impl<K: Clone> WorkspaceFileKeys<K> {
         }
     }
 
+    pub(crate) const fn as_map(&self) -> &BTreeMap<ProjectPath, K> {
+        &self.files
+    }
+
     /// The key recorded at `path`, or nothing when no file was recorded there.
     #[must_use]
     pub fn get(&self, path: &ProjectPath) -> Option<K> {

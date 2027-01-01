@@ -17,7 +17,9 @@ use rift_error::{RiftError, errors};
 use rift_history::{GitIndexSnapshot, GitIndexSource};
 
 use super::{ReadRecord, TextSourceFile, WorkspaceIndex, metadata_is_executable};
-use crate::capture::{CaptureBoundary, RootIdentity, StatusChangeTime, root_identity};
+use crate::capture::{
+    CaptureBoundary, RootIdentity, SelectionInputs, StatusChangeTime, root_identity,
+};
 
 /// The file below the state directory that records a store's revision origin.
 const ORIGIN_FILE: &str = "tree-origin";
@@ -267,9 +269,16 @@ const fn splitmix(mut value: u64) -> u64 {
 pub(crate) struct ReadProof {
     pub(crate) boundary: Option<CaptureBoundary>,
     pub(crate) root_identity: Option<RootIdentity>,
+    /// Keep the original discovery time even when a later edit extends the index.
+    pub(crate) discovery: Option<Arc<(CaptureBoundary, Arc<SelectionInputs>)>>,
 }
 
 impl ReadProof {
+    pub(crate) fn with_inputs(mut self, inputs: Option<&Arc<SelectionInputs>>) -> Self {
+        self.discovery = self.boundary.zip(inputs.cloned()).map(Arc::new);
+        self
+    }
+
     /// Whether a capture under `boundary` of the root `root_identity` names may trust the
     /// records these reads proved.
     pub(crate) fn trusted_by(
@@ -296,7 +305,10 @@ impl ReadProof {
             _ => false,
         };
         if follows && self.root_identity == next.root_identity {
-            next
+            Self {
+                discovery: self.discovery.clone(),
+                ..next
+            }
         } else {
             Self::default()
         }
@@ -433,6 +445,7 @@ impl BuildRead {
             proof: ReadProof {
                 boundary: CaptureBoundary::create(root, StatusChangeTime::of(root)),
                 root_identity: root_identity(root),
+                discovery: None,
             },
             git: git.and_then(GitIndexSource::snapshot),
             base: None,

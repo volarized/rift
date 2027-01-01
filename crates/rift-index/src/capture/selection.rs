@@ -25,6 +25,15 @@ enum ObservedValue {
     Metadata(FileStat),
 }
 
+impl ObservedValue {
+    fn old_at(self, boundary: CaptureBoundary) -> bool {
+        match self {
+            Self::Metadata(stat) => boundary.proves_old_file(stat),
+            Self::Missing | Self::Directory => true,
+        }
+    }
+}
+
 impl InputKind {
     fn read(self, path: &Path) -> Option<ObservedValue> {
         let read = match self {
@@ -220,10 +229,7 @@ impl SelectionInputs {
             if cancelled() {
                 return false;
             }
-            let old = match held {
-                ObservedValue::Metadata(stat) => boundary.proves_old_file(*stat),
-                ObservedValue::Missing | ObservedValue::Directory => true,
-            };
+            let old = held.old_at(boundary);
             let observed = kind.read(path);
             if old && observed == Some(*held) {
                 return true;
@@ -258,6 +264,32 @@ impl SelectionInputs {
             }
         }
         inputs
+    }
+
+    /// A named entry must still be the same kind and have the same identity and times.
+    pub(crate) fn matches_entry(&self, path: &Path, metadata: &fs::Metadata) -> bool {
+        self.position(path)
+            .ok()
+            .and_then(|position| self.paths.get(position))
+            .is_some_and(|(_, (kind, held))| {
+                let same_kind = match kind {
+                    InputKind::Directory => metadata.is_dir(),
+                    InputKind::Policy => metadata.is_file(),
+                };
+                same_kind && *held == ObservedValue::Metadata(FileStat::of(metadata))
+            })
+    }
+
+    /// Every walked folder must still have the same entries. An edit of
+    /// an ignore file can also change the selection without moving its parent.
+    pub(crate) fn matches_below(&self, folder: &Path, boundary: CaptureBoundary) -> bool {
+        let Ok(start) = self.position(folder) else {
+            return false;
+        };
+        self.paths[start + 1..]
+            .iter()
+            .take_while(|(path, _)| path.starts_with(folder))
+            .all(|(path, (kind, held))| held.old_at(boundary) && kind.read(path) == Some(*held))
     }
 
     /// Whether the discovery observed `path`, as a folder or as a policy file.

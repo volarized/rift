@@ -3016,7 +3016,7 @@ impl WorkspaceIndexPreparation {
                 self.content_cache
                     .make_room_for_graph(self.progress.symbols().unwrap_or_default());
             }
-            let index = self.snapshot(previous, target == total)?;
+            let index = self.snapshot(previous, target == total, paths.inputs.as_ref())?;
             self.progress.assembled(&index);
             Ok(index)
         })();
@@ -3096,6 +3096,7 @@ impl WorkspaceIndexPreparation {
         &self,
         previous: Option<&WorkspaceIndex>,
         complete: bool,
+        inputs: Option<&Arc<SelectionInputs>>,
     ) -> Result<WorkspaceIndex, RiftError> {
         let mut contents = self.contents.clone();
         contents.partial = !complete;
@@ -3108,7 +3109,7 @@ impl WorkspaceIndexPreparation {
             (
                 self.content_cache.clone(),
                 self.lineage.clone(),
-                self.read.proof(),
+                self.read.proof().with_inputs(inputs),
             ),
         );
         match &self.base {
@@ -4554,7 +4555,16 @@ impl WorkspaceIndex {
                     content_cache,
                     cancelled,
                 )
-                .map(|(built, frameworks)| (built, frameworks, (revision, read.proof())))
+                .map(|(built, frameworks)| {
+                    (
+                        built,
+                        frameworks,
+                        (
+                            revision,
+                            read.proof().with_inputs(classified.inputs.as_ref()),
+                        ),
+                    )
+                })
         })
     }
 
@@ -4613,7 +4623,11 @@ impl WorkspaceIndex {
                 limits,
                 language,
                 text_inclusion.clone(),
-                (content_cache.clone(), lineage, read.proof()),
+                (
+                    content_cache.clone(),
+                    lineage,
+                    read.proof().with_inputs(classified.inputs.as_ref()),
+                ),
             ),
             (previous, None),
             cancelled,
@@ -10011,6 +10025,131 @@ impl WorkspaceIndex {
         })
     }
 
+    /// Whether a creation or write names an entry already read by this build.
+    /// A later edit cannot prove a folder or ignore file old on behalf of discovery.
+    #[must_use]
+    pub fn holds_watch_entry(
+        &self,
+        path: &ProjectPath,
+        visible: &WorkspaceFileKeys<FileState>,
+        refused: &BTreeMap<ProjectPath, WorkspaceIndexWarning>,
+    ) -> bool {
+        let Some(boundary) = self.read_proof.boundary else {
+            return false;
+        };
+        let absolute = self.root.join(path.as_str());
+        let Ok(metadata) = fs::symlink_metadata(&absolute) else {
+            return false;
+        };
+        let stat = FileStat::of(&metadata);
+        if let Some(discovery) = &self.read_proof.discovery
+            && discovery.0.proves_old_file(stat)
+        {
+            if discovery.1.matches_entry(&absolute, &metadata) {
+                // A folder report may be the only notice of writes made
+                // before the watch covered its children.
+                return !metadata.is_dir()
+                    || (discovery.1.matches_below(&absolute, discovery.0)
+                        && self.holds_files_under(path, boundary, visible, refused));
+            }
+            // Discovery skips links. An old link in the same unchanged folder
+            // was already skipped. A rule file can depend on its target.
+            if metadata.is_symlink()
+                && path.as_str() != WORKSPACE_CONFIGURATION_FILE
+                && absolute.file_name() != Some(OsStr::new(VCS_IGNORE_FILE))
+                && let Some(parent) = absolute.parent()
+                && let Ok(folder) = fs::symlink_metadata(parent)
+                && discovery.0.proves_old_file(FileStat::of(&folder))
+                && discovery.1.matches_entry(parent, &folder)
+            {
+                return true;
+            }
+        }
+        if !metadata.is_file() || !boundary.proves_old_file(stat) {
+            return false;
+        }
+        self.holds_watch_file(path, &absolute, stat, visible)
+    }
+
+    fn holds_watch_file(
+        &self,
+        path: &ProjectPath,
+        absolute: &Path,
+        stat: FileStat,
+        visible: &WorkspaceFileKeys<FileState>,
+    ) -> bool {
+        match self.held_record(path) {
+            Some(held) => held.holds(stat) && held.read.is_some_and(|read| read.proven),
+            None => visible
+                .get(path)
+                .is_some_and(|state| state == stat_key(absolute, stat)),
+        }
+    }
+
+    /// Check only the reported subtree. Each folder proves membership,
+    /// but a write to an existing file leaves its folder unchanged.
+    fn holds_files_under(
+        &self,
+        folder: &ProjectPath,
+        boundary: CaptureBoundary,
+        visible: &WorkspaceFileKeys<FileState>,
+        refused: &BTreeMap<ProjectPath, WorkspaceIndexWarning>,
+    ) -> bool {
+        let prefix = format!("{}/", folder.as_str());
+        if overlay::paths_below(refused, &prefix).next().is_some()
+            || self.denied_at_or_below(folder)
+        {
+            return false;
+        }
+        let warnings = self
+            .warnings
+            .partition_point(|warning| warning.path().as_str() < prefix.as_str());
+        if self.warnings[warnings..]
+            .iter()
+            .take_while(|warning| warning.path().as_str().starts_with(&prefix))
+            .any(|warning| matches!(warning, WorkspaceIndexWarning::Rewritten(_)))
+        {
+            return false;
+        }
+        let files = self
+            .text_files
+            .keys_below(&prefix)
+            .chain(self.left_out.keys_below(&prefix))
+            .chain(
+                self.files
+                    .keys_below(&prefix)
+                    .filter(|path| !self.text_files.contains_key(*path)),
+            )
+            .chain(overlay::paths_below(visible.as_map(), &prefix));
+        for path in files {
+            let absolute = self.root.join(path.as_str());
+            let Ok(metadata) = fs::symlink_metadata(&absolute) else {
+                return false;
+            };
+            let stat = FileStat::of(&metadata);
+            if !metadata.is_file()
+                || !boundary.proves_old_file(stat)
+                || !self.holds_watch_file(path, &absolute, stat, visible)
+            {
+                return false;
+            }
+        }
+
+        // A manifest can name entries outside the source selection.
+        let requests = self
+            .build_path_requests
+            .range(rift_protocol::read::ProjectPath(prefix.clone())..)
+            .take_while(|path| path.0.starts_with(&prefix))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        observed_build_paths(&self.root, &requests, &|| false).is_ok_and(|observed| {
+            observed.len() == requests.len()
+                && observed
+                    .iter()
+                    .all(|(path, kind)| self.build_paths.get(path) == Some(kind))
+        })
+    }
+
     /// Every held and read-then-left-out file's bytes and executable bit, keyed by path:
     /// what two publications of one tree share, whatever revision and identity keys each
     /// carries.
@@ -12607,6 +12746,44 @@ fn text_document(
         fields,
         left_out,
     )
+}
+
+/// Waits until a filesystem marker has newer modification and status-change times than
+/// every path, so the next capture can prove unchanged file keys safe to reuse.
+///
+/// # Panics
+/// Panics if a fixture path is missing or the filesystem clock does not advance.
+#[cfg(any(test, feature = "fixtures"))]
+pub fn advance_capture_clock(root: &Path, paths: &[PathBuf]) {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt as _;
+
+    fs::create_dir_all(root.join(".rift")).expect("state directory");
+    let marker = root.join(".rift/stat-probe");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        fs::write(&marker, b"timestamp probe").expect("advance filesystem timestamp");
+        let marker_metadata = fs::metadata(&marker).expect("marker stat");
+        #[cfg(unix)]
+        let marker_changed = (marker_metadata.ctime(), marker_metadata.ctime_nsec());
+        let marker_modified = marker_metadata.modified().expect("marker mtime");
+        let old_files = paths.iter().all(|path| {
+            let metadata = fs::symlink_metadata(path).expect("source stat");
+            #[cfg(unix)]
+            let old_status = (metadata.ctime(), metadata.ctime_nsec()) < marker_changed;
+            #[cfg(not(unix))]
+            let old_status = true;
+            metadata.modified().expect("source mtime") < marker_modified && old_status
+        });
+        if old_files {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "filesystem timestamps advance beyond every fixture file"
+        );
+        std::thread::yield_now();
+    }
 }
 
 #[cfg(test)]
@@ -21991,40 +22168,6 @@ mod tests {
             .chain(paths.text)
             .chain(paths.lockfiles)
             .collect()
-    }
-
-    /// Waits until a filesystem marker has newer modification and status-change times than
-    /// every path, so the next capture can prove unchanged file keys safe to reuse.
-    fn advance_capture_clock(root: &Path, paths: &[PathBuf]) {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt as _;
-
-        fs::create_dir_all(root.join(".rift")).expect("state directory");
-        let marker = root.join(".rift/stat-probe");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            fs::write(&marker, b"timestamp probe").expect("advance filesystem timestamp");
-            let marker_metadata = fs::metadata(&marker).expect("marker stat");
-            #[cfg(unix)]
-            let marker_changed = (marker_metadata.ctime(), marker_metadata.ctime_nsec());
-            let marker_modified = marker_metadata.modified().expect("marker mtime");
-            let old_files = paths.iter().all(|path| {
-                let metadata = fs::metadata(path).expect("source stat");
-                #[cfg(unix)]
-                let old_status = (metadata.ctime(), metadata.ctime_nsec()) < marker_changed;
-                #[cfg(not(unix))]
-                let old_status = true;
-                metadata.modified().expect("source mtime") < marker_modified && old_status
-            });
-            if old_files {
-                return;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "filesystem timestamps advance beyond every fixture file"
-            );
-            std::thread::yield_now();
-        }
     }
 
     /// A two-file workspace a server has claimed, `src/lib.rs` and `notes.txt`, and the
