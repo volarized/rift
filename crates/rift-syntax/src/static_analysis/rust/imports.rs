@@ -20,7 +20,10 @@ impl Kinds {
         macros: &mut Macros<'_>,
     ) -> Result<(), RiftError> {
         let declaration = visited.syntax_element();
-        let Some(scope) = enclosing(visited, &self.scopes).map(Visited::syntax_element) else {
+        let Some(scope) = enclosing(visited, &self.scopes)
+            .map(Visited::syntax_element)
+            .or_else(|| super::recovered_file(visited))
+        else {
             return Ok(());
         };
         let Some(crate_name) = declaration.child_by_field_id(self.name) else {
@@ -59,7 +62,10 @@ impl Kinds {
         macros: &mut Macros<'_>,
     ) -> Result<(), RiftError> {
         let element = visited.syntax_element();
-        let Some(scope) = enclosing(visited, &self.scopes).map(Visited::syntax_element) else {
+        let Some(scope) = enclosing(visited, &self.scopes)
+            .map(Visited::syntax_element)
+            .or_else(|| super::recovered_file(visited))
+        else {
             return Ok(());
         };
         let Some(argument) = element.child_by_field_id(self.argument) else {

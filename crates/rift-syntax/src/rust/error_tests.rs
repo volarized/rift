@@ -1,5 +1,6 @@
 //! A retained Rust walk validates the same declaration ranges as a cold parse.
 
+use super::declaration_tests::parse;
 use super::*;
 use crate::HeldTree;
 use rift_core::{FileKey, ProjectPath};
@@ -60,4 +61,19 @@ fn rust_error_root_facts_follow_break_second_edit_and_repair() {
             );
         }
     }
+}
+
+#[test]
+fn unfinished_function_leaves_earlier_calls_readable() {
+    let text = "fn leaf() {} fn run() { leaf(); } pub(crate) fn draft() {";
+    let doc = parse(text);
+    let facts = doc.facts().static_facts().expect("static facts");
+    let call = text.rfind("leaf").expect("call") as u64;
+    assert!(doc.has_errors());
+    assert!(
+        facts
+            .unsupported_bindings()
+            .iter()
+            .all(|range| !range.contains(call))
+    );
 }

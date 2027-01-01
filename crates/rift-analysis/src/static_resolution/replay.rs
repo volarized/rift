@@ -678,7 +678,7 @@ pub(super) struct Source {
     pub(super) scopes: usize,
     /// What the features, target and flags admit of the conditional items of a Rust file.
     pub(super) conditions: Box<[(ByteRange, crate::analyzer::module::RustAdmission)]>,
-    chain_modules: Box<[(Box<str>, Option<bool>)]>,
+    chain_modules: Box<[(Box<str>, crate::analyzer::module::RustAdmission)]>,
     /// The headers of a Rust file, when the publication read them.
     pub(super) headers: Option<Arc<FileHeaders>>,
     identity: Option<FileKey>,

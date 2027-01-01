@@ -7917,3 +7917,21 @@ fn a_child_module_must_be_enabled_in_the_same_build_as_its_parent() {
     assert_eq!(admitted["parent"], tests);
     assert_eq!(admitted["child"], Admission::both(Some(false)));
 }
+
+#[test]
+fn unnamed_modules_cannot_place_children_in_the_parent_directory() {
+    for source in [
+        "mod { mod child; } pub fn kept() {}",
+        r#"#[path "a.rs"] mod child; pub fn kept() {}"#,
+        "mod /* note */ { pub fn lost() {} mod child; } pub fn kept() {}",
+    ] {
+        let found = selected_anchors(
+            &[("Cargo.toml", MANIFEST)],
+            &[("src/lib.rs", source), ("src/child.rs", "pub fn lost() {}")],
+            None,
+            false,
+        );
+        assert!(found["src/lib.rs"].contains_key("kept"));
+        assert!(!found.contains_key("src/child.rs"));
+    }
+}

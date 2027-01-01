@@ -141,14 +141,27 @@ impl ManifestConfiguration {
     ) -> Self {
         let package = metadata.package.as_ref();
         // The ancestor walk removes one path segment per step, under the source path bound.
-        let edition = package.and_then(|package| {
-            Configurations::workspace_edition(directory, package, manifests, &mut || {}).1
-        });
-        let registry_cfg_if = matches!(
-            namespace,
-            SymbolNamespace::Package { manager, registry, .. }
-                if manager == "cargo" && registry == "crates.io"
-        ) && metadata.registry_cfg_if(edition);
+        let (workspace, edition) = package
+            .map(|package| {
+                Configurations::workspace_edition(directory, package, manifests, &mut || {})
+            })
+            .unwrap_or_default();
+        let project = namespace.is_local()
+            && workspace.is_none_or(|(root, _)| {
+                manifests
+                    .at(root)
+                    .and_then(CargoManifest::table)
+                    .is_some_and(|table| {
+                        !table.contains_key("patch") && !table.contains_key("replace")
+                    })
+            });
+        let registry_cfg_if = (project
+            || matches!(
+                namespace,
+                SymbolNamespace::Package { manager, registry, .. }
+                    if manager == "cargo" && registry == "crates.io"
+            ))
+            && metadata.registry_cfg_if(edition);
         // Cargo reads a manifest that names no edition as edition 2015.
         let global_paths_are_crate_rooted = package
             .is_some_and(|package| !package.contains_key("edition"))

@@ -3573,7 +3573,21 @@ impl<'source> Capture<'source> {
             Grammar::Rust(kinds, ..) => {
                 #[cfg(test)]
                 ANCESTOR_VISITS.set(ANCESTOR_VISITS.get() + 1);
-                blocked |= syntax_element.is_error() || syntax_element.is_missing();
+                // An error at the root may still have complete items before the
+                // unfinished function. record_error marks the unread tail first.
+                let root_error = visited.enclosing(0).syntax_element().is_error();
+                blocked |= syntax_element.is_missing()
+                    || (syntax_element.is_error() && visited.position() != 0)
+                    || (root_error
+                        && self
+                            .facts
+                            .0
+                            .unsupported_bindings
+                            .first()
+                            .is_some_and(|tail| {
+                                u64::try_from(syntax_element.end_byte())
+                                    .is_ok_and(|end| end > tail.start)
+                            }));
                 if blocked || kinds.opaque(syntax_element) {
                     self.opaque.get_or_insert(depth);
                 }

@@ -8089,3 +8089,27 @@ fn empty_imports_and_wrapped_requires_belong_to_their_written_sites() {
         ]
     );
 }
+
+#[test]
+fn rust_unfinished_body_preserves_calls_and_reexports() {
+    use rust_read_values::{ROOT, calls_in};
+    let path = "src/lib.rs";
+    let source = "pub mod other; pub use other::leaf; fn run() { leaf(); } pub(crate) fn draft() {";
+    let files = [
+        (path, source),
+        (
+            "src/other.rs",
+            "pub fn leaf() {} fn run() { crate::leaf(); }",
+        ),
+    ];
+    assert_eq!(
+        calls_in(&files, path, "leaf()"),
+        [format!("{ROOT}/other#leaf")]
+    );
+    assert_eq!(
+        calls_in(&files, "src/other.rs", "crate::leaf()"),
+        [format!("{ROOT}/other#leaf")]
+    );
+    let broken = "mod other; use other::leaf; fn run() { leaf(); } use other::{";
+    assert!(calls_in(&[(path, broken), files[1]], path, "leaf()").is_empty());
+}

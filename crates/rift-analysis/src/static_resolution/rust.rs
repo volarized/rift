@@ -924,10 +924,23 @@ impl<'source> Namespaces<'source> {
         }
         self.reselected = held.map(|_| reselected);
         work.used = work.used.saturating_add(selection.used());
+        for path in selection.normal_only() {
+            if let Some(file) = files.get(path.as_str()) {
+                file.rust_placement
+                    .get_or_init(|| crate::analyzer::module::RustAdmission {
+                        normal: Some(true),
+                        test: Some(false),
+                    });
+            }
+        }
         let keys = selection.keys().filter_map(|(path, keys)| {
             let (&path, file) = files.get_key_value(path.as_str())?;
             if keys.first().is_some_and(|key| test_build::is_test(key)) {
-                file.rust_test_module.get_or_init(|| ());
+                file.rust_placement
+                    .get_or_init(|| crate::analyzer::module::RustAdmission {
+                        normal: Some(false),
+                        test: Some(true),
+                    });
             }
             Some((path, keys.clone()))
         });

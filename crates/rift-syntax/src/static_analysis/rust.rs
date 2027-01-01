@@ -496,6 +496,47 @@ impl Kinds {
     ) -> Result<(), RiftError> {
         let element = visited.syntax_element();
         let mut ancestor = visited.parent();
+        if ancestor.is_none()
+            || (element.is_error()
+                && ancestor.is_some_and(|parent| {
+                    parent.parent().is_none()
+                        && element.end_byte() == parent.syntax_element().end_byte()
+                }))
+        {
+            let start = if ancestor.is_none() {
+                crate::parse_errors::rust_prefix(element)
+            } else {
+                element.start_byte()
+            };
+            let mut cursor = element.walk();
+            let mut header = element
+                .children(&mut cursor)
+                .filter(|node| node.start_byte() >= start && !node.is_extra())
+                .skip_while(|node| node.kind_id() == self.visibility_modifier);
+            if header
+                .next()
+                .is_some_and(|token| RustKeyword::Fn.matches(token.kind()))
+                && let Some(name) = header
+                    .next()
+                    .filter(|node| node.kind_id() == self.identifier)
+                && header.any(|node| node.kind() == "{")
+                && let Some(name) = source.get(name.byte_range())
+            {
+                let mut place = byte_range(element)?;
+                if !identifiers(&source[..start]).any(|range| &source[range] == name) {
+                    place.start = u64::try_from(start).unwrap_or(place.start);
+                } else if let Some(parent) = ancestor {
+                    place = byte_range(parent.syntax_element())?;
+                }
+                facts.unsupported_bindings.push(place);
+                unread.push(place);
+                return Ok(());
+            }
+            if ancestor.is_none() {
+                facts.unsupported_bindings.push(byte_range(element)?);
+                return Ok(());
+            }
+        }
         let mut scope = None;
         while let Some(current) = ancestor {
             let element = current.syntax_element();
@@ -1224,7 +1265,9 @@ impl Kinds {
         let name = declaration.child_by_field_id(self.name).filter(|name| {
             [self.identifier, self.type_identifier].contains(&name.kind_id()) && !name.is_missing()
         });
-        let scope = enclosing(item, &self.scopes).map(Visited::syntax_element);
+        let scope = enclosing(item, &self.scopes)
+            .map(Visited::syntax_element)
+            .or_else(|| recovered_file(item));
         if let Some((name, scope)) = name.zip(scope) {
             facts.bindings.push(binding(
                 name,
@@ -1411,4 +1454,10 @@ fn identifiers(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ 
             let start = word.as_ptr() as usize - text.as_ptr() as usize;
             start..start + word.len()
         })
+}
+
+fn recovered_file<'tree>(item: Visited<'_, 'tree>) -> Option<Node<'tree>> {
+    item.parent()
+        .filter(|parent| parent.parent().is_none() && parent.syntax_element().is_error())
+        .map(Visited::syntax_element)
 }

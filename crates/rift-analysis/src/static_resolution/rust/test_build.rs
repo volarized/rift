@@ -48,13 +48,9 @@ pub(super) fn same_module(left: &[String], right: &[String]) -> bool {
 impl File<'_> {
     pub(super) fn admission_at(&self, position: u64) -> RustAdmission {
         let admission = self.item_admission(position);
-        if self.rust_test_module.get().is_some() {
-            return RustAdmission {
-                normal: Some(false),
-                test: admission.test,
-            };
-        }
-        admission
+        self.rust_placement
+            .get()
+            .map_or(admission, |placement| admission.inside(*placement))
     }
 
     /// The condition written in this file, independent of the parent module.
@@ -72,7 +68,7 @@ impl File<'_> {
     /// predicates separately so ending an inner item restores the outer one.
     /// Even overlapping items in damaged source have at most nine distinct
     /// (normal, test) readings. Parent module selection stays outside this table.
-    fn rust_admission(&self) -> Box<[(u64, RustAdmission)]> {
+    fn rust_admission(&self) -> std::sync::Arc<[(u64, RustAdmission)]> {
         #[cfg(test)]
         {
             use super::call_admission_tests::ADMISSIONS;
@@ -115,7 +111,7 @@ impl File<'_> {
                 previous = item;
             }
         }
-        starts.into_boxed_slice()
+        starts.into()
     }
 
     pub(in crate::static_resolution) fn visible_from(
@@ -143,7 +139,10 @@ impl<'source> Namespaces<'source> {
             .and_then(|scope| scope.base.first())
             .is_some_and(|key| is_test(key))
         {
-            file.rust_test_module.get_or_init(|| ());
+            file.rust_placement.get_or_init(|| RustAdmission {
+                normal: Some(false),
+                test: Some(true),
+            });
         }
     }
 
@@ -215,5 +214,58 @@ impl<'source> Namespaces<'source> {
             (Stated::Declared(a), Stated::Declared(b)) if same_declaration(a, b) => test,
             _ => Stated::Ambiguous,
         }
+    }
+}
+
+impl<'source> File<'source> {
+    /// Read the same syntax and declarations with the test module selection.
+    fn test_read(&self, work: &mut super::Work) -> Option<Self> {
+        let mut file = Self::unread(self.document, self.facts);
+        file.rust_crate_context = self.rust_crate_context;
+        file.rust_placement
+            .set(RustAdmission {
+                normal: Some(false),
+                test: Some(true),
+            })
+            .ok()?;
+        file.conditions.clone_from(&self.conditions);
+        file.rust_admissions = self.rust_admissions.clone();
+        let next = std::cell::Cell::new(0_usize);
+        let admitted = |_: Target<'source>| {
+            let at = next.get();
+            next.set(at + 1);
+            self.package_binding_admission
+                .get(at)
+                .copied()
+                .unwrap_or(false)
+        };
+        file.index(&admitted, work, Some(self.declarations()))?;
+        Some(file)
+    }
+}
+
+impl<'source> super::super::Index<'source> {
+    /// The second target of a call compiled under both module selections.
+    /// Keep the cache of inferred receiver types separate for each build.
+    pub(in crate::static_resolution) fn test_call(
+        &self,
+        file: &File<'source>,
+        call: &rift_syntax::StaticCall,
+        normal: &super::super::StaticOccurrence,
+        state: &mut Option<(Option<File<'source>>, super::Work)>,
+    ) -> Option<super::super::StaticOccurrence> {
+        if file.language != Some(rift_syntax::ShippedLanguage::Rust)
+            || !self.rust_input.namespace().is_local()
+            || file.admission_at(call.range.start) != RustAdmission::both(Some(true))
+        {
+            return None;
+        }
+        let (test, work) = state.get_or_insert_with(|| {
+            let mut work = super::Work::new();
+            (file.test_read(&mut work), work)
+        });
+        let other = self.call_occurrence(test.as_ref()?, call, work)?;
+        (other.target_binding != normal.target_binding || other.target != normal.target)
+            .then_some(other)
     }
 }

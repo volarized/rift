@@ -2195,14 +2195,14 @@ impl Read for &K { fn go(self) {} }
             None,
         );
         let replay = result.replay.expect("pointer reader");
-        let reached = |shape: &str, build: &str, member: &str| {
+        let reached = |shape: &str, build: &str, owner: &str, member: &str| {
             let mut rows = ChangedRows::default();
             let key = [
                 shape,
                 build,
                 member,
                 "",
-                "fixture",
+                owner,
                 "src/other.rs",
                 "0",
                 "fixture",
@@ -2217,11 +2217,15 @@ impl Read for &K { fn go(self) {} }
             );
             !replay.askers.of_rows(&rows, |_, _| None).is_empty()
         };
-        assert!(reached("boxed::Box", "0", "go"));
-        assert!(reached("", "0", "go"));
-        assert!(!reached("rc::Rc", "0", "go"));
-        assert!(!reached("boxed::Box", "1", "go"));
-        assert!(!reached("boxed::Box", "0", "other"));
+        // An unguarded call is read twice. In the test build only the
+        // local crate changes, while dependencies use the normal build.
+        assert!(reached("boxed::Box", "0", "fixture", "go"));
+        assert!(reached("", "0", "fixture", "go"));
+        assert!(reached("boxed::Box", "1", "fixture", "go"));
+        assert!(reached("boxed::Box", "0", "dependency", "go"));
+        assert!(!reached("boxed::Box", "1", "dependency", "go"));
+        assert!(!reached("rc::Rc", "0", "fixture", "go"));
+        assert!(!reached("boxed::Box", "0", "fixture", "other"));
     }
 
     #[test]

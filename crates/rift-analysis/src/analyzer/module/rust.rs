@@ -51,29 +51,38 @@ pub(crate) fn chain_modules<'a>(
     source: &'a str,
     syntax: &SyntaxFacts,
     configuration: Option<&configuration::Configuration<'_>>,
-) -> BTreeMap<&'a str, Option<bool>> {
+) -> BTreeMap<&'a str, configuration::Admission> {
     let mut modules = BTreeMap::new();
     let Some(limits) = syntax.syntax_limits() else {
         return modules;
     };
+    let registry = configuration.is_some_and(configuration::Configuration::registry_cfg_if)
+        && macros::allows_registry_path(syntax);
     for (range, _, _) in syntax.macro_invocations().unwrap_or_default() {
         let Some(tokens) = macros::chain::token_texts(source, *range, limits) else {
             continue;
         };
-        let Some(chain) = macros::chain::modules(&tokens, limits.syntax_depth_max()) else {
+        let named = if registry {
+            macros::chain::registry_path(&tokens)
+                .filter(|_| {
+                    tokens.starts_with(&[":", ":"]) || !macros::binds_cfg_if(syntax, source, *range)
+                })
+                .unwrap_or(&tokens)
+        } else {
+            &tokens
+        };
+        let Some(chain) = macros::chain::modules(named, limits.syntax_depth_max()) else {
             continue;
         };
         for (name, condition) in chain {
-            let admitted =
-                configuration.and_then(|configuration| configuration.condition(&condition));
+            let admitted = configuration
+                .map_or_else(configuration::Admission::default, |configuration| {
+                    configuration.conditions(&condition)
+                });
             modules
                 .entry(name)
-                .and_modify(|status| {
-                    *status = match (*status, admitted) {
-                        (Some(true), _) | (_, Some(true)) => Some(true),
-                        (Some(false), Some(false)) => Some(false),
-                        _ => None,
-                    }
+                .and_modify(|status: &mut configuration::Admission| {
+                    *status = status.either(admitted);
                 })
                 .or_insert(admitted);
         }
@@ -2452,7 +2461,9 @@ fn module_paths(
             prefix.push_str(name);
             source_identifier(name).is_none()
                 || !symbols.get(prefix.as_str()).is_some_and(|parent| {
-                    module_has_default_path(parent) && parent.body_range.is_some()
+                    !invalid.contains(&parent.item_range)
+                        && module_has_default_path(parent)
+                        && parent.body_range.is_some()
                 })
         }) {
             continue;
@@ -2469,30 +2480,7 @@ fn module_paths(
             continue;
         };
         let written = path.is_some();
-        let candidates = if let Some(path) = path {
-            let parent = if local.len() == 1 {
-                folder(file.path.as_str()).to_owned()
-            } else {
-                let inline = local[..local.len() - 1].join("/");
-                if directory.is_empty() {
-                    inline
-                } else {
-                    format!("{directory}/{inline}")
-                }
-            };
-            rift_syntax::RustModulePath::source_file(&parent, &path)
-                .map(|path| path.as_str().to_owned())
-                .into_iter()
-                .collect()
-        } else {
-            let relative = local.join("/");
-            let stem = if directory.is_empty() {
-                relative
-            } else {
-                format!("{directory}/{relative}")
-            };
-            vec![format!("{stem}.rs"), format!("{stem}/mod.rs")]
-        };
+        let candidates = module_candidates(file.path.as_str(), directory, &local, path);
         let admitted = candidates
             .iter()
             .filter(|path| ProjectPath::new(path.as_str()).is_ok() && contains(path.as_str()))
@@ -2506,6 +2494,38 @@ fn module_paths(
         }
     }
     children
+}
+
+fn module_candidates(
+    file: &str,
+    directory: &str,
+    local: &[String],
+    path: Option<String>,
+) -> Vec<String> {
+    if let Some(path) = path {
+        let parent = if local.len() == 1 {
+            folder(file).to_owned()
+        } else {
+            let inline = local[..local.len() - 1].join("/");
+            if directory.is_empty() {
+                inline
+            } else {
+                format!("{directory}/{inline}")
+            }
+        };
+        rift_syntax::RustModulePath::source_file(&parent, &path)
+            .map(|path| path.as_str().to_owned())
+            .into_iter()
+            .collect()
+    } else {
+        let relative = local.join("/");
+        let stem = if directory.is_empty() {
+            relative
+        } else {
+            format!("{directory}/{relative}")
+        };
+        vec![format!("{stem}.rs"), format!("{stem}/mod.rs")]
+    }
 }
 
 /// Scopes of `syntax` where an attribute whose prelude macro `prelude` replaces expands

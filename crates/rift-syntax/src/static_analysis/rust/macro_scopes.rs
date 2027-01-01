@@ -130,7 +130,7 @@ impl Kinds {
         &self,
         scope: Node<'_>,
     ) -> Result<crate::document::ScopeRange, RiftError> {
-        Ok(if scope.kind_id() == self.scopes[0] {
+        Ok(if scope.kind_id() == self.scopes[0] || scope.is_error() {
             crate::document::ScopeRange::File
         } else {
             crate::document::ScopeRange::Inner(byte_range(scope)?)

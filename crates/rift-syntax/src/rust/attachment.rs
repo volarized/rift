@@ -143,15 +143,29 @@ fn outer_attributes<'walk, 'tree>(
     visited: Visited<'walk, 'tree>,
 ) -> impl Iterator<Item = Node<'tree>> + use<'walk, 'tree> {
     let kinds = attachment_kinds();
-    std::iter::successors(visited.previous_sibling(), |sibling| {
+    let mut siblings = std::iter::successors(visited.previous_sibling(), |sibling| {
         sibling.previous_sibling()
     })
     .map(Visited::syntax_element)
-    .take_while(|sibling| {
-        let kind = sibling.kind_id();
-        kind == kinds.attribute_item || kind == kinds.line_comment || kind == kinds.block_comment
+    .filter(move |sibling| {
+        sibling.kind_id() != kinds.line_comment && sibling.kind_id() != kinds.block_comment
     })
-    .filter(|sibling| sibling.kind_id() == kinds.attribute_item)
+    .peekable();
+    std::iter::from_fn(move || {
+        let sibling = siblings.next()?;
+        // Recovery can split `#[path "a.rs"]` into an incomplete attribute
+        // and a separate error containing the literal and closing bracket.
+        // An error in an unrelated item still ends the attribute list.
+        let damaged = sibling.is_error()
+            && (sibling.child(0).is_some_and(|first| {
+                first.kind() == "#" || first.kind_id() == kinds.attribute_item
+            }) || siblings.peek().is_some_and(|previous| {
+                previous.kind_id() == kinds.attribute_item && previous.has_error()
+            }));
+        (damaged || sibling.is_missing() || sibling.kind_id() == kinds.attribute_item)
+            .then_some(sibling)
+    })
+    .fuse()
 }
 
 /// Captures semantic module attributes independently of documentation attachment gaps.
@@ -194,6 +208,9 @@ pub(super) fn module_path(
     let mut paths = Vec::new();
     let mut conditional = false;
     for syntax_element in outer_attributes(visited) {
+        if syntax_element.has_error() || syntax_element.is_missing() {
+            return Ok(crate::RustModulePath::Unknown);
+        }
         let Some(attribute) = syntax_element
             .named_child(0)
             .filter(|syntax_element| syntax_element.kind_id() == K::Attribute.id())

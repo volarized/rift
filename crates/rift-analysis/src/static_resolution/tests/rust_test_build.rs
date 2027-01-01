@@ -77,7 +77,7 @@ fn the_reader_selects_imports_and_enclosing_conditions_in_one_build() {
     let source = "fn real() {} fn fake() {}
         #[cfg(not(test))] use crate::real as selected;
         #[cfg(test)] use crate::fake as selected;
-        fn normal() { selected(); }
+        #[cfg(not(test))] fn normal() { selected(); }
         #[cfg(any(test, any()))] fn check() {
             selected();
             hidden();
@@ -172,7 +172,7 @@ fn only_an_override_in_the_callers_build_hides_a_default() {
         let source = format!(
             "pub struct K; pub trait Go {{fn go(&self) {{}}}}
             impl Go for K {{ #[cfg({condition})] fn go(&self) {{}} }}
-            pub fn run(a: K) {{ a.go(); }} #[cfg(test)] fn check(b: K) {{ b.go(); }}"
+            #[cfg(not(test))] pub fn run(a: K) {{ a.go(); }} #[cfg(test)] fn check(b: K) {{ b.go(); }}"
         );
         for (site, owner) in [("a.go()", normal), ("b.go()", test)] {
             assert_eq!(
@@ -221,4 +221,106 @@ fn a_test_imports_the_librarys_ordinary_trait_implementation() {
         .map(|row| target(row).to_owned())
         .collect::<Vec<_>>();
     assert_eq!(calls, ["rift://symbol/rust/a#K/go"]);
+}
+
+#[test]
+fn each_module_file_is_read_only_in_the_build_that_places_it() {
+    let root = r#"#[cfg(not(test))] #[path="a.rs"] mod selected;
+ #[cfg(test)] #[path="b.rs"] mod selected;
+ #[cfg(test)] fn check(){ selected::run(); selected::ordinary(); }
+ #[cfg(not(test))] fn normal(){ selected::run(); selected::test_only(); }"#;
+    let files = [
+        ("src/lib.rs", root),
+        ("src/a.rs", "pub fn run() {} pub fn ordinary() {}"),
+        ("src/b.rs", "pub fn run() {} pub fn test_only() {}"),
+    ];
+    let result = resolution("rust", &files, &[MANIFEST]);
+    let found = result
+        .occurrences
+        .iter()
+        .filter(|row| row.role == ReferenceRole::Call)
+        .map(|row| {
+            (
+                source_of(row, root),
+                row.target_binding
+                    .as_ref()
+                    .expect("target declaration")
+                    .unit()
+                    .key()
+                    .as_str(),
+            )
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        found,
+        std::collections::BTreeSet::from([
+            ("selected::run()", "src/a.rs"),
+            ("selected::run()", "src/b.rs")
+        ])
+    );
+}
+
+#[test]
+fn a_conditional_chain_can_place_a_test_module() {
+    let root = "cfg_if::cfg_if! { if #[cfg(test)] { mod selected; } }
+ #[cfg(test)] fn check(){selected::run();} fn normal(){selected::run();}";
+    let files = [("src/lib.rs", root), ("src/selected.rs", "pub fn run() {}")];
+    let manifest = format!("{}[dependencies]\ncfg-if='1'\n", MANIFEST.1);
+    let result = resolution("rust", &files, &[("Cargo.toml", &manifest)]);
+    let found = result
+        .occurrences
+        .iter()
+        .filter(|row| row.role == ReferenceRole::Call && source_of(row, root) == "selected::run()")
+        .collect::<Vec<_>>();
+    assert_eq!(found.len(), 1);
+    assert_eq!(target(found[0]), format!("{ROOT}/selected#run"));
+    assert_eq!(
+        found[0].binding.range().start(),
+        root.find("selected::run()").expect("test call") as u64
+    );
+}
+
+#[test]
+fn one_call_reaches_both_builds_and_a_local_macro_cannot_add_a_route() {
+    for shadow in [
+        "",
+        "mod cfg_if {macro_rules! nothing {($($t:tt)*)=>{}} pub(crate) use nothing as cfg_if;}",
+    ] {
+        let invocation = if shadow.is_empty() {
+            ""
+        } else {
+            "cfg_if::cfg_if! { if #[cfg(test)] { mod selected; } }"
+        };
+        let root = format!(
+            r#"{shadow}
+        #[cfg(not(test))] mod selected;
+        #[cfg(test)] #[path="b.rs"] mod selected;
+        {invocation}
+        fn both() {{ selected::run(); }}"#
+        );
+        let files = [
+            ("src/lib.rs", root.as_str()),
+            ("src/selected.rs", "pub fn run() {}"),
+            ("src/b.rs", "pub fn run() {}"),
+        ];
+        let manifest = format!("{}[dependencies]\ncfg-if='1'\n", MANIFEST.1);
+        let result = resolution("rust", &files, &[("Cargo.toml", &manifest)]);
+        let mut targets = result
+            .occurrences
+            .iter()
+            .filter(|row| {
+                row.role == ReferenceRole::Call && source_of(row, &root) == "selected::run()"
+            })
+            .map(|row| {
+                row.target_binding
+                    .as_ref()
+                    .expect("target")
+                    .unit()
+                    .key()
+                    .as_str()
+            })
+            .collect::<Vec<_>>();
+        targets.sort_unstable();
+        assert_eq!(targets, ["src/b.rs", "src/selected.rs"], "{root}");
+    }
 }
