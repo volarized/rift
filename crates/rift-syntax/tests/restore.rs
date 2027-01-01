@@ -38,6 +38,7 @@ fn parsed(shipped: ShippedLanguage, text: &str) -> SyntaxDocument {
 fn parts(facts: &SyntaxFacts) -> SyntaxFactsParts {
     SyntaxFactsParts {
         origin: facts.origin(),
+        places: facts.places().clone(),
         language: facts.language().clone(),
         symbols: facts.symbols().to_vec(),
         left_out_symbols: facts.left_out_symbols().to_vec(),

@@ -237,3 +237,42 @@ fn analyze(
         .with_framework_context(&context, &[])?;
     Ok(PackageAnalyzer::analyze(input, 1)?.into_parts().0)
 }
+
+#[test]
+fn restored_places_keep_nested_declaration_roots() {
+    let source = "pub mod lamp { pub fn light() -> u8 { 1 } }";
+    let files = vec![("src/lib.rs", source)];
+    let rust = rift_syntax::ShippedLanguage::Rust;
+    let fresh = super::fixture::package_result(rust, files.clone(), None).expect("fresh");
+    let restored = super::fixture::package_result_with_syntax(rust, files, None, None, |input| {
+        let parsed = input.parse().expect("parse once");
+        let facts = rift_syntax::SyntaxFacts::decode(
+            input.text(),
+            input.identity().source_identity.clone(),
+            input.identity().limits,
+            &parsed.facts().encode().expect("encode"),
+        )
+        .expect("decode");
+        Some(crate::PackageSyntax::new(
+            input.identity().clone(),
+            std::sync::Arc::new(facts),
+        ))
+    })
+    .expect("restored");
+    assert_eq!(restored.syntax_work().provider_calls, 1);
+    let (file, places) = restored.declaration_places().next().expect("unit");
+    assert_eq!(places, fresh.declaration_places().next().expect("unit").1);
+    let facts = file.file().syntax();
+    assert!(facts.syntax_elements().is_none());
+    for name in ["lamp", "light"] {
+        let index = file
+            .declaration_symbols()
+            .position(|symbol| symbol.name == name)
+            .expect("symbol");
+        assert!(places.contains(&rift_syntax::SyntaxPlace {
+            holder: rift_syntax::SyntaxHolder::Declaration(index),
+            index: 0,
+            parent: None,
+        }));
+    }
+}

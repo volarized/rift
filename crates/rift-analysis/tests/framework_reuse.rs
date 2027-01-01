@@ -62,7 +62,7 @@ fn supplied_angular_template_facts_are_refused_when_current_context_is_unresolve
             .iter()
             .any(|symbol| symbol.name == "lamp" && symbol.kind == "variable")
     );
-    let restored = checked_facts(text, limits, enriched.facts());
+    let restored = checked_facts(text, limits, &enriched.into_package_facts());
     assert_eq!(restored.origin(), SyntaxOrigin::Framework);
     let selection = SyntaxFrameworkConfiguration {
         include: vec![PathPattern("view.ts".to_owned())],
@@ -106,6 +106,7 @@ fn checked_facts(text: &str, limits: SyntaxLimits, facts: &SyntaxFacts) -> Synta
         limits,
         SyntaxFactsParts {
             origin: facts.origin(),
+            places: facts.places().clone(),
             language: facts.language().clone(),
             symbols: facts.symbols().to_vec(),
             left_out_symbols: facts.left_out_symbols().to_vec(),
@@ -159,7 +160,7 @@ fn raw_embedded_provider_facts_remain_reusable_after_checked_restoration() {
                 limits,
             )
             .expect("raw embedded source");
-        let restored = checked_facts(text, limits, raw.facts());
+        let restored = checked_facts(text, limits, &raw.into_package_facts());
         assert_eq!(restored.origin(), SyntaxOrigin::Provider);
         assert!(
             restored

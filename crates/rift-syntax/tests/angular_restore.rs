@@ -104,6 +104,7 @@ fn assert_nested_template(shipped: ShippedLanguage) {
 fn captured_parts(document: &SyntaxDocument) -> SyntaxFactsParts {
     SyntaxFactsParts {
         origin: document.facts().origin(),
+        places: document.facts().places().clone(),
         language: document.language().clone(),
         symbols: document.symbols().to_vec(),
         left_out_symbols: document.facts().left_out_symbols().to_vec(),

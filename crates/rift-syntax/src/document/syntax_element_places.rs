@@ -46,37 +46,190 @@ impl SyntaxDocument {
         &self,
         holds: impl Fn(usize, &SyntaxSymbol) -> bool,
     ) -> Vec<SyntaxPlace> {
-        let syntax_elements = self.syntax_elements();
-        let mut spans: BTreeMap<(u64, u64), Vec<usize>> = BTreeMap::new();
-        for (position, syntax_element) in syntax_elements.iter().enumerate() {
-            spans
-                .entry((syntax_element.range.start, syntax_element.range.end))
-                .or_default()
-                .push(position);
+        if self.facts().syntax_elements().is_none() {
+            return Vec::new();
         }
-        let mut items: BTreeMap<usize, usize> = BTreeMap::new();
-        for (declaration, symbol) in self.symbols().iter().enumerate() {
-            if !holds(declaration, symbol) {
+        SyntaxPlaces::capture(self.syntax_elements(), self.symbols()).number(
+            self.symbols(),
+            self.symbols().iter(),
+            holds,
+        )
+    }
+}
+
+/// Package-only preorder data. One shared allocation holds the element count,
+/// one-based parents, one root per original declaration and the identifier
+/// positions inside macro calls that placement can turn into declarations.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SyntaxPlaces(Option<std::sync::Arc<[u32]>>);
+
+impl SyntaxPlaces {
+    /// Whether the package parser captured positions before releasing its tree.
+    #[must_use]
+    pub const fn captured(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(super) const fn is_empty(&self) -> bool {
+        !self.captured()
+    }
+
+    pub(super) fn capture(elements: &[super::SyntaxElement], symbols: &[SyntaxSymbol]) -> Self {
+        let position = |n| u32::try_from(n).expect("syntax positions fit the parser's byte domain");
+        let mut spans = BTreeMap::new();
+        for (index, symbol) in symbols.iter().enumerate() {
+            spans
+                .entry(symbol.item_range)
+                .or_insert_with(Vec::new)
+                .push(index);
+        }
+        let roots = 1 + elements.len();
+        let mut data = vec![0; roots + symbols.len()];
+        data[0] = position(elements.len());
+        let mut invocation_end = 0;
+        for (index, element) in elements.iter().enumerate() {
+            data[index + 1] = element.parent.map_or(0, |parent| position(parent + 1));
+            if let Some(matches) = spans.get(&element.range) {
+                for &slot in matches {
+                    if data[roots + slot] == 0
+                        && symbols[slot]
+                            .syntax_element_kind
+                            .is_none_or(|kind| element.kind == kind)
+                    {
+                        data[roots + slot] = position(index + 1);
+                    }
+                }
+            }
+            if element.kind == "macro_invocation" {
+                invocation_end = invocation_end.max(element.range.end);
+            } else if element.kind == "identifier" && element.range.end <= invocation_end {
+                data.extend([
+                    u32::try_from(element.range.start).expect("parser byte"),
+                    u32::try_from(element.range.end).expect("parser byte"),
+                    position(index + 1),
+                ]);
+            }
+        }
+        Self(Some(data.into()))
+    }
+
+    pub(crate) fn valid(&self, source: &str, limits: crate::SyntaxLimits, symbols: usize) -> bool {
+        let Some(data) = self.0.as_deref() else {
+            return true;
+        };
+        let Some((&count, rest)) = data.split_first() else {
+            return false;
+        };
+        let n = count as usize;
+        if n > limits.syntax_elements_max() || n > rest.len() {
+            return false;
+        }
+        let (parents, rest) = rest.split_at(n);
+        if rest.len() < symbols {
+            return false;
+        }
+        let (roots, extra) = rest.split_at(symbols);
+        let mut depths = vec![0usize];
+        for &parent in parents {
+            let Some(&depth) = depths.get(parent as usize) else {
+                return false;
+            };
+            if depth > limits.syntax_depth_max() {
+                return false;
+            }
+            depths.push(depth + 1);
+        }
+        roots.iter().all(|&root| root <= count)
+            && extra.len().is_multiple_of(3)
+            && extra.len() / 3 <= n
+            && extra.as_chunks::<3>().0.iter().all(|row| {
+                row[2] > 0
+                    && row[2] <= count
+                    && crate::restore::range(
+                        source,
+                        super::ByteRange {
+                            start: row[0].into(),
+                            end: row[1].into(),
+                        },
+                    )
+                    .is_ok()
+            })
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.0.as_deref().map_or(0, std::mem::size_of_val)
+    }
+
+    fn number<'a>(
+        &self,
+        original: &[SyntaxSymbol],
+        selected: impl Iterator<Item = &'a SyntaxSymbol>,
+        holds: impl Fn(usize, &SyntaxSymbol) -> bool,
+    ) -> Vec<SyntaxPlace> {
+        fn key(
+            symbol: &SyntaxSymbol,
+        ) -> (
+            super::ByteRange,
+            &str,
+            Option<&str>,
+            Option<super::ByteRange>,
+        ) {
+            (
+                symbol.item_range,
+                &symbol.qualified_name,
+                symbol.syntax_element_kind,
+                symbol.name_range,
+            )
+        }
+        let Some(data) = self.0.as_deref() else {
+            return Vec::new();
+        };
+        let (parents, rest) = data[1..].split_at(data[0] as usize);
+        let Some((roots, extra)) = rest.split_at_checked(original.len()) else {
+            return Vec::new();
+        };
+        let parsed = original
+            .iter()
+            .map(key)
+            .zip(roots.iter().copied())
+            .collect::<BTreeMap<_, _>>();
+        let identifiers = extra
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|row| {
+                (
+                    super::ByteRange {
+                        start: row[0].into(),
+                        end: row[1].into(),
+                    },
+                    row[2],
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut items = BTreeMap::new();
+        for (index, symbol) in selected.enumerate() {
+            if !holds(index, symbol) {
                 continue;
             }
-            let item = spans
-                .get(&(symbol.item_range.start, symbol.item_range.end))
-                .and_then(|candidates| {
-                    candidates.iter().copied().find(|candidate| {
-                        symbol
-                            .syntax_element_kind
-                            .is_none_or(|kind| syntax_elements[*candidate].kind == kind)
-                    })
-                });
-            if let Some(item) = item {
-                items.entry(item).or_insert(declaration);
+            let root = if symbol.is_rust_library_root() || symbol.is_rust_module_source() {
+                Some(1)
+            } else if symbol.syntax_element_kind == Some("identifier")
+                && !parsed.contains_key(&key(symbol))
+            {
+                identifiers.get(&symbol.item_range).copied()
+            } else {
+                parsed.get(&key(symbol)).copied()
+            };
+            if let Some(position) = root.and_then(|n| n.checked_sub(1)) {
+                items.entry(position as usize).or_insert(index);
             }
         }
         let mut counts: BTreeMap<SyntaxHolder, usize> = BTreeMap::new();
-        let mut places: Vec<SyntaxPlace> = Vec::with_capacity(syntax_elements.len());
-        for (position, syntax_element) in syntax_elements.iter().enumerate() {
-            let enclosing = syntax_element
-                .parent
+        let mut places: Vec<SyntaxPlace> = Vec::with_capacity(parents.len());
+        for (position, parent) in parents.iter().enumerate() {
+            let enclosing = (*parent as usize)
+                .checked_sub(1)
                 .filter(|parent| *parent < position)
                 .map(|parent| places[parent]);
             let holder = items.get(&position).map_or_else(
@@ -100,6 +253,24 @@ impl SyntaxDocument {
             });
         }
         places
+    }
+}
+
+impl super::SyntaxFacts {
+    /// Shared package positions, empty on ordinary workspace facts.
+    #[must_use]
+    pub const fn places(&self) -> &SyntaxPlaces {
+        &self.places
+    }
+
+    /// Numbers the original elements inside declarations in placement order.
+    #[must_use]
+    pub fn placed_element_places<'a>(
+        &self,
+        selected: impl Iterator<Item = &'a SyntaxSymbol>,
+        holds: impl Fn(usize, &SyntaxSymbol) -> bool,
+    ) -> Vec<SyntaxPlace> {
+        self.places.number(self.symbols(), selected, holds)
     }
 }
 
@@ -129,6 +300,35 @@ mod tests {
                 SyntaxLimits::default(),
             )
             .expect("the fixture parses")
+    }
+
+    #[test]
+    fn only_package_placement_shares_a_parent_table() {
+        let parsed = document(NESTED);
+        assert!(!parsed.clone().into_facts().places().captured());
+        let shared = parsed.shared_facts().into_package_facts();
+        let facts = parsed.into_package_facts();
+        assert_eq!(shared.places(), facts.places());
+        let cloned = (*facts).clone();
+        assert!(std::sync::Arc::ptr_eq(
+            facts.places().0.as_ref().expect("captured places"),
+            cloned.places().0.as_ref().expect("captured places")
+        ));
+        let mut symbols = facts.symbols().to_vec();
+        let mut other = symbols[0].clone();
+        other.qualified_name.push_str("_other");
+        symbols.insert(0, other);
+        let places = facts.placed_element_places(symbols.iter(), |_, _| true);
+        assert!(
+            places
+                .iter()
+                .any(|place| place.holder == SyntaxHolder::Declaration(1))
+        );
+        assert!(
+            !places
+                .iter()
+                .any(|place| place.holder == SyntaxHolder::Declaration(0))
+        );
     }
 
     fn holder_of(document: &crate::SyntaxDocument, name: &str) -> SyntaxHolder {

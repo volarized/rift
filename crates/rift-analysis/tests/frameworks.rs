@@ -413,6 +413,7 @@ fn package_framework_publication_matches_fresh_supplied_and_restored_syntax() {
                 syntax.identity().limits,
                 SyntaxFactsParts {
                     origin: facts.origin(),
+                    places: facts.places().clone(),
                     language: facts.language().clone(),
                     symbols,
                     left_out_symbols: facts.left_out_symbols().to_vec(),

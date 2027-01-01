@@ -43,7 +43,7 @@ pub use document::{
     ByteRange, DeclarationEdit, EcmaScriptBodyEdit, EditShift, MacroInvocation, Mapped, ModuleEdit,
     PythonBodyEdit, PythonOverload, RustModulePath, Scope, ScopeRange, SyntaxDocument,
     SyntaxElement, SyntaxExportBinding, SyntaxExportKind, SyntaxFacts, SyntaxHolder, SyntaxMatch,
-    SyntaxOrigin, SyntaxPlace, SyntaxSymbol,
+    SyntaxOrigin, SyntaxPlace, SyntaxPlaces, SyntaxSymbol,
 };
 pub use ecmascript::{
     CheckedInlineTypeImport, CheckedKeyofBound, CheckedPropertySelector, EcmaScriptDirective,

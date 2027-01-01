@@ -233,7 +233,13 @@ impl Sources {
                     .clone();
                 parsed.insert(
                     path.clone(),
-                    IndexedFile::new(path.clone(), Arc::clone(source), file_key, false, document),
+                    IndexedFile::new_with_shared_syntax(
+                        path.clone(),
+                        Arc::clone(source),
+                        file_key,
+                        false,
+                        document.into_package_facts(),
+                    ),
                 );
             }
             let documents = parsed.values().collect::<Vec<_>>();
