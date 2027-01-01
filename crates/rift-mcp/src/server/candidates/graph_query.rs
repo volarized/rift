@@ -732,7 +732,9 @@ impl RiftMcp {
         answered_by(
             deadline.at(),
             self.lanes.read.run("retained query page", move || {
-                let Some((view, bytes)) = views.get().and_then(|views| views.query(&key.answer))
+                let Some((view, bytes)) = views
+                    .get()
+                    .and_then(|views| views.query(&key.answer, paging.1))
                 else {
                     return Ok(None);
                 };
@@ -1646,9 +1648,10 @@ impl QueryRetention<'_> {
             QueryAnswer::Graph { triples } => triples.len(),
             QueryAnswer::Boolean { .. } => 1,
         };
-        let paged = u64::try_from(rows).unwrap_or(u64::MAX) > self.paging.1;
-        let compares = paged && !self.key.ordered;
-        let mut held = compares.then(|| views.query(&self.key.answer)).flatten();
+        let pagination = Pagination::new(1, self.paging.1, u64::try_from(rows).unwrap_or(u64::MAX));
+        let compares = pagination.pages > 1 && !self.key.ordered;
+        let current = || views.query(&self.key.answer, self.paging.1);
+        let mut held = compares.then(current).flatten();
         let mut comparisons = 1;
         loop {
             let alike = match &held {
@@ -1674,13 +1677,19 @@ impl QueryRetention<'_> {
             let storing = STORING
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let now = views.query(&self.key.answer);
+            let now = current();
             let same = match (&held, &now) {
                 (Some((_, before)), Some((_, stored))) => Arc::ptr_eq(before, stored),
                 (_, stored) => stored.is_none(),
             };
             if same || !compares || comparisons == COMPARISONS_MAX {
-                return self.capture(views, input, (answer, bytes, display), paged, cancellation);
+                return self.capture(
+                    views,
+                    input,
+                    (answer, bytes, display),
+                    &pagination,
+                    cancellation,
+                );
             }
             drop(storing);
             held = now;
@@ -1693,7 +1702,7 @@ impl QueryRetention<'_> {
         views: &rift_server::LocalSymbolViews,
         input: rift_server::LocalSymbolViewInput,
         (answer, bytes, display): (&QueryAnswer, Vec<u8>, QueryDisplay),
-        paged: bool,
+        pagination: &Pagination,
         cancellation: &QueryCancellation,
     ) -> Result<QueryOutput, RiftError> {
         let expires = self
@@ -1702,7 +1711,7 @@ impl QueryRetention<'_> {
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .min();
-        let input = input.with_query(self.key.answer.clone(), bytes, expires, paged);
+        let input = input.with_query(self.key.answer.clone(), bytes, expires, pagination);
         let mut response = None;
         let limits = views.limits_for(self.configuration);
         views.capture_with(input, limits, |view| {
@@ -2576,6 +2585,71 @@ mod tests {
             }
         }
         assert_eq!(rows, ["1", "2", "3", "4", "5"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn memory_pressure_between_pages_keeps_both_searches() -> TestResult {
+        use rift_protocol::configuration::SERVER_MEMORY_DEFAULT;
+
+        let directory = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(directory.path(), "")?;
+        let root = directory.path().canonicalize()?;
+        let server =
+            RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+        let budget = Arc::new(
+            crate::memory::MemoryBudget::new(SERVER_MEMORY_DEFAULT)
+                .with_usage(|| SERVER_MEMORY_DEFAULT - (1 << 20)),
+        );
+        budget.workspace(&server.validation);
+        let mut readers = [(43, None, Vec::new()), (56, None, Vec::new())];
+        for page in 1..=3 {
+            // Both readers have their first page before the next worker needs memory.
+            if page > 1 {
+                drop(
+                    budget
+                        .admit(rift_search::sparql::COMPUTED_BYTES_MAX as u64, true)
+                        .await?,
+                );
+            }
+            for (count, view, rows) in &mut readers {
+                let values = (1..=*count)
+                    .rev()
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let request = QueryParams {
+                    context: SymbolNamespace::Local,
+                    query: format!("SELECT ?n {{ VALUES ?n {{ {values} }} }} ORDER BY ?n"),
+                    max_results: 20,
+                    page,
+                    ..Default::default()
+                };
+                let output = server
+                    .graph_query(request)
+                    .await
+                    .map_err(|error| format!("{error:?}"))?
+                    .0;
+                let QueryReadResult::Results(answer) = output.result else {
+                    return Err("query result".into());
+                };
+                assert_eq!(answer.pagination, Some(Pagination::new(page, 20, *count)));
+                let held = answer.view.ok_or("missing view")?;
+                assert_eq!(view.get_or_insert_with(|| held.clone()), &held);
+                let QueryAnswer::Bindings { bindings, .. } = answer.answer else {
+                    return Err("query bindings".into());
+                };
+                for row in bindings {
+                    let rift_protocol::query::RdfTerm::Literal { value, .. } = &row["n"] else {
+                        return Err("literal".into());
+                    };
+                    rows.push(value.parse::<u64>()?);
+                }
+            }
+        }
+        for (count, _, rows) in readers {
+            assert_eq!(rows, (1..=count).collect::<Vec<_>>());
+        }
         Ok(())
     }
 

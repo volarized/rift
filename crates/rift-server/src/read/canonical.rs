@@ -195,12 +195,13 @@ impl LocalSymbolViewInput {
         key: impl Into<Vec<u8>>,
         bytes: Vec<u8>,
         expires: Option<SystemTime>,
-        paged: bool,
+        pagination: &rift_protocol::read::Pagination,
     ) -> Self {
         self.query = Some(HeldQuery {
             key: key.into(),
             bytes: Arc::from(bytes),
-            paged,
+            rows: pagination.total,
+            keep_pages: pagination.pages > 1,
         });
         self.expires = expires;
         self
@@ -687,7 +688,9 @@ struct CapturedMetadata {
 struct HeldQuery {
     key: Vec<u8>,
     bytes: Arc<[u8]>,
-    paged: bool,
+    rows: u64,
+    /// A reader can still ask for another page of this key's latest answer.
+    keep_pages: bool,
 }
 
 /// What a later page of one answer reads: whose view it is, until when, and the encoded
@@ -785,14 +788,14 @@ impl State {
         self.uses
     }
 
-    /// Releases the least recently used view other than `kept`, answering whether one was.
+    /// Releases the least recently used eligible view outside a transfer.
     ///
     /// One call scans every retained view once, at most `views_max` entries.
-    fn release_least_recent(&mut self, kept: Option<&str>) -> bool {
+    fn release_least_recent(&mut self, eligible: impl Fn(&str, &HeldView) -> bool) -> bool {
         let Some(key) = self
             .views
             .iter()
-            .filter(|(key, held)| Some(key.as_str()) != kept && held.transfer.strong_count() == 0)
+            .filter(|(key, held)| held.transfer.strong_count() == 0 && eligible(key, held))
             .min_by_key(|(_, held)| held.used)
             .map(|(key, _)| key.clone())
         else {
@@ -831,24 +834,19 @@ pub struct LocalSymbolViews {
 }
 
 impl LocalSymbolViews {
-    /// Releases the oldest retained answer under memory pressure.
+    /// Releases the oldest answer that no later page needs under memory pressure.
     #[must_use]
     pub fn release_oldest(&self) -> bool {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // The workspace alone can exceed the budget. Reclaiming the last paged
-        // answer then loses it as its next page takes a worker. Expiry and the
-        // store's count and byte bounds still apply.
-        if state.views.len() == 1
-            && let Some(view) = state.views.values().next()
-            && view.query.as_ref().is_some_and(|query| query.paged)
-            && view.expires > SystemTime::now()
-        {
-            return false;
-        }
-        state.release_least_recent(None)
+        // Taking a worker for one page can reclaim memory while other readers
+        // are between pages. Only expiry and the store bounds can cut them off.
+        let now = SystemTime::now();
+        state.release_least_recent(|_, held| {
+            held.expires <= now || !held.query.as_ref().is_some_and(|query| query.keep_pages)
+        })
     }
 
     /// The server budget in effect for the publication.
@@ -896,7 +894,7 @@ impl LocalSymbolViews {
         if let Some(limits) = state.current_limits {
             while (state.views.len() > limits.views_max
                 || state.retained_bytes() > limits.bytes_max)
-                && state.release_least_recent(None)
+                && state.release_least_recent(|_, _| true)
             {}
         }
     }
@@ -972,7 +970,7 @@ impl LocalSymbolViews {
             id: CapturedViewId::parse(&id)?,
             expires_at: chrono::DateTime::<chrono::Utc>::from(expires).to_rfc3339(),
         };
-        let held = HeldView {
+        let mut held = HeldView {
             root: input.root().to_owned(),
             namespace: input.namespace().clone(),
             view: view.clone(),
@@ -990,6 +988,18 @@ impl LocalSymbolViews {
             refuse_view(&state, limits, alone);
             return Ok(None);
         }
+        // Later pages follow the latest page 1 for the key, even when another
+        // reader asks for more rows per page. Protect only that answer, and
+        // leave the previous one protected if the new response fails.
+        let previous = held.query.as_mut().and_then(|next| {
+            let (key, _) = state.views.iter().find(|(_, view)| {
+                view.query
+                    .as_ref()
+                    .is_some_and(|old| old.keep_pages && old.key == next.key)
+            })?;
+            next.keep_pages = true;
+            Some(key.clone())
+        });
         let (released, fits) = Self::admit(&mut state, &id, held, limits);
         if !fits {
             // A transfer can still occupy a slot or the remaining bytes.
@@ -1018,17 +1028,29 @@ impl LocalSymbolViews {
                 return Err(error);
             }
         }
+        if let Some(previous) = previous
+            && let Some(old) = state
+                .views
+                .get_mut(&previous)
+                .and_then(|held| held.query.as_mut())
+        {
+            old.keep_pages = false;
+        }
         Ok(Some(view))
     }
 
-    /// Reads an encoded answer while its original view remains retained: of several under one
-    /// key, the one captured or read last.
+    /// Reads the current answer and keeps it if the requested page size leaves more pages.
     #[must_use]
-    pub fn query(&self, key: &[u8]) -> Option<(CapturedView, Arc<[u8]>)> {
-        self.query_at(key, SystemTime::now())
+    pub fn query(&self, key: &[u8], max_results: u64) -> Option<(CapturedView, Arc<[u8]>)> {
+        self.query_at(key, max_results, SystemTime::now())
     }
 
-    fn query_at(&self, key: &[u8], now: SystemTime) -> Option<(CapturedView, Arc<[u8]>)> {
+    fn query_at(
+        &self,
+        key: &[u8],
+        max_results: u64,
+        now: SystemTime,
+    ) -> Option<(CapturedView, Arc<[u8]>)> {
         let mut state = self
             .state
             .lock()
@@ -1036,15 +1058,21 @@ impl LocalSymbolViews {
         state.expire(now);
         let used = state.next_use();
         // The configured view bound caps this lookup at `retained_views` entries.
-        let named =
-            |held: &&mut HeldView| held.query.as_ref().is_some_and(|query| query.key == key);
+        // Looking up a superseded view by ID can make it more recent. A page
+        // still belongs to the answer kept for this query.
         let held = state
             .views
             .values_mut()
-            .filter(named)
-            .max_by_key(|held| held.used)?;
+            .filter(|held| held.query.as_ref().is_some_and(|query| query.key == key))
+            .max_by_key(|held| {
+                (
+                    held.query.as_ref().is_some_and(|query| query.keep_pages),
+                    held.used,
+                )
+            })?;
         held.used = used;
-        let query = held.query.as_ref()?;
+        let query = held.query.as_mut()?;
+        query.keep_pages |= query.rows > max_results;
         Some((held.view.clone(), Arc::clone(&query.bytes)))
     }
 
@@ -1060,14 +1088,14 @@ impl LocalSymbolViews {
     ) -> (usize, bool) {
         let mut released = 0;
         while state.views.len() >= limits.views_max {
-            if !state.release_least_recent(None) {
+            if !state.release_least_recent(|_, _| true) {
                 return (released, false);
             }
             released += 1;
         }
         state.insert(id.to_owned(), held);
         while state.retained_bytes() > limits.bytes_max {
-            if state.release_least_recent(Some(id)) {
+            if state.release_least_recent(|key, _| key != id) {
                 released += 1;
             } else if let Some(key) = state.expired.pop_first() {
                 state.held_bytes = state.held_bytes.saturating_sub(key.capacity());
