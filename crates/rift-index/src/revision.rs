@@ -79,12 +79,35 @@ impl WorkspaceIndex {
         cache: &crate::WorkspaceContentCache,
         (files_written, cancelled): (&crate::FileProgress, &(dyn Fn() -> bool + Sync)),
     ) -> Result<(), RiftError> {
+        crate::repository_generation::complete(self.syntax_in_turns(
+            visibility,
+            (commits_max, policy),
+            cache,
+            (files_written, cancelled),
+            None,
+        ))
+    }
+
+    /// Releases the collection turn between syntax batches. The same worker
+    /// driver as for commit imports runs each batch on the shared CPU pool.
+    ///
+    /// # Errors
+    /// As [`Self::seed_repository_syntax`].
+    pub async fn syntax_in_turns(
+        &self,
+        visibility: &SourceVisibility,
+        (commits_max, policy): (usize, &str),
+        cache: &crate::WorkspaceContentCache,
+        (files_written, cancelled): (&crate::FileProgress, &(dyn Fn() -> bool + Sync)),
+        capacity: Option<&std::sync::Arc<dyn crate::repository_generation::WorkCapacity>>,
+    ) -> Result<(), RiftError> {
+        use crate::repository_generation::compute;
+
         if !cache.has_repository() {
             files_written.skip(crate::WriteStep::Syntax);
             return Ok(());
         }
-        let repository = Repository::open(self.root())?;
-        let Some(head) = repository.default_branch_head()? else {
+        let Some(head) = Repository::open(self.root())?.default_branch_head()? else {
             files_written.skip(crate::WriteStep::Syntax);
             return Ok(());
         };
@@ -98,75 +121,101 @@ impl WorkspaceIndex {
             files_written.skip(crate::WriteStep::Syntax);
             return Ok(());
         }
-        let bounds = self.limits();
-        let language = self.language_policy();
-        let paths = RevisionPaths::build(self.root(), visibility)?;
-        let includes = |path: &str| paths.includes(path);
-        let baseline = repository.tree_files(&head, &includes)?;
-        let seed = |files: Vec<TreeFile>| -> Result<(), RiftError> {
-            // A file an overlay takes from its base as this very blob has its syntax facts
-            // in the repository content table already, whichever commit of the window
-            // names it: only the files of the delta go through the table.
-            let files = files
-                .into_iter()
-                .filter(|file| !self.takes_committed_blob_from_base(file.path(), file.blob()))
-                .collect::<Vec<_>>();
+        let (paths, baseline, window) = compute(capacity, || {
+            let repository = Repository::open(self.root())?;
+            let paths = RevisionPaths::build(self.root(), visibility)?;
+            let baseline = repository.tree_files(&head, &|path| paths.includes(path))?;
+            let window = repository.first_parent_window(&head, commits_max)?;
+            Ok((paths, baseline, window))
+        })
+        .await?;
+        let seed = async |files: Vec<TreeFile>| -> Result<(), RiftError> {
+            let files = compute(capacity, || {
+                Ok(files
+                    .into_iter()
+                    .filter(|file| !self.takes_committed_blob_from_base(file.path(), file.blob()))
+                    .collect::<Vec<_>>())
+            })
+            .await?;
             files_written.grow(crate::WriteStep::Syntax, files.len());
             let mut workspace_bytes = 0;
             let mut previous_files = 0;
-            for files in files.chunks(SEED_BATCH_FILES) {
-                let mut batch = IndexContents::default();
-                for file in files {
-                    if cancelled() {
-                        return errors::index::workspace_cancelled().fail();
-                    }
-                    let path = Path::new(file.path());
-                    if language.excludes_lockfile(path)
-                        || !matches!(language.classifies(path)?, Some(ClassifiedPath::Source(_)))
-                    {
-                        continue;
-                    }
-                    let source = read_revision_file(
-                        &mut batch,
-                        (&mut workspace_bytes, previous_files),
-                        file,
-                        language,
-                        bounds,
-                        (cache, true),
-                        &mut |file, limit| repository.blob_bytes(file, limit).map(Some),
-                    )?;
-                    batch.hold_unparsed_sources(
-                        source.into_iter().collect(),
-                        bounds,
+            for batch in files.chunks(SEED_BATCH_FILES) {
+                tokio::task::yield_now().await;
+                let contents = compute(capacity, || {
+                    self.syntax_batch(
+                        batch,
                         cache,
                         cancelled,
-                    )?;
-                }
-                // A batch's facts are written by one flush, so its files count together.
+                        (&mut workspace_bytes, previous_files),
+                    )
+                })
+                .await?;
+                // Pending cache writes hold weak references to the batch's syntax.
+                // Keep it alive until the writer has encoded its facts.
                 cache.flush_repository()?;
-                files_written.advance(crate::WriteStep::Syntax, files.len());
-                previous_files += batch.held_count();
+                previous_files += contents.held_count();
+                files_written.advance(crate::WriteStep::Syntax, batch.len());
             }
             Ok(())
         };
-        seed(baseline)?;
-        let window = repository.first_parent_window(&head, commits_max)?;
+        seed(baseline).await?;
         for pair in window.windows(2) {
-            let delta = repository.changed_blobs(
-                Some(pair[1].revision()),
-                pair[0].revision(),
-                &includes,
-            )?;
-            let older = delta
-                .blobs()
-                .iter()
-                .filter_map(|change| change.old_blob())
-                .cloned()
-                .collect::<Vec<_>>();
-            seed(older)?;
+            tokio::task::yield_now().await;
+            let older = compute(capacity, || {
+                let repository = Repository::open(self.root())?;
+                let delta = repository.changed_blobs(
+                    Some(pair[1].revision()),
+                    pair[0].revision(),
+                    &|path| paths.includes(path),
+                )?;
+                Ok(delta
+                    .blobs()
+                    .iter()
+                    .filter_map(|change| change.old_blob())
+                    .cloned()
+                    .collect::<Vec<_>>())
+            })
+            .await?;
+            seed(older).await?;
         }
         cache.flush_repository()?;
         cache.mark_syntax_seeded(&head_commit, commits_max, &seeded)
+    }
+
+    fn syntax_batch(
+        &self,
+        files: &[TreeFile],
+        cache: &crate::WorkspaceContentCache,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        (workspace_bytes, previous_files): (&mut usize, usize),
+    ) -> Result<IndexContents, RiftError> {
+        let language = self.language_policy();
+        let bounds = self.limits();
+        let repository = Repository::open(self.root())?;
+        let mut batch = IndexContents::default();
+        for file in files {
+            if cancelled() {
+                return errors::index::workspace_cancelled().fail();
+            }
+            let path = Path::new(file.path());
+            if language.excludes_lockfile(path)
+                || !matches!(language.classifies(path)?, Some(ClassifiedPath::Source(_)))
+            {
+                continue;
+            }
+            let source = read_revision_file(
+                &mut batch,
+                (workspace_bytes, previous_files),
+                file,
+                language,
+                bounds,
+                (cache, true),
+                &mut |file, limit| repository.blob_bytes(file, limit).map(Some),
+            )?;
+            batch.hold_unparsed_sources(source.into_iter().collect(), bounds, cache, cancelled)?;
+        }
+        Ok(batch)
     }
 
     /// Builds read index over one committed tree.

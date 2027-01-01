@@ -32,6 +32,7 @@ use rift_core::constants::{VCS_IGNORE_FILE, WORKSPACE_CONFIGURATION_FILE};
 use rift_core::{LanguageFileSelections, SourceVisibility, TextFileInclusion};
 use rift_dependency::DependencyContext;
 use rift_error::{RiftError, errors};
+use rift_index::repository_generation::CheckoutHead;
 use rift_index::{
     ChangeSet, FileRecord, LastCapture, LexicalChange, LexicalSource, LexicalStamp, PathChange,
     PathChanges, TreeCapture, TrigramBatch, WorkspaceFileKeys, WorkspaceIndexLimits,
@@ -1361,6 +1362,8 @@ pub(crate) struct IndexValidation {
     pub(crate) watch_failed: Arc<AtomicBool>,
     pub(crate) invalidations: mpsc::Sender<()>,
     pub(crate) changed: Arc<Notify>,
+    #[cfg(test)]
+    pub(crate) waiting_for_context: Notify,
     read_capture: Notify,
     /// Latest epoch no publication answers yet: that of a capture superseded while it ran
     /// or at publication, or the observed epoch a publication landed behind. A publication at or
@@ -1913,6 +1916,8 @@ impl IndexValidation {
                 supervisor_panic: OnceLock::new(),
                 invalidations,
                 changed: Arc::new(Notify::new()),
+                #[cfg(test)]
+                waiting_for_context: Notify::new(),
                 read_capture: Notify::new(),
                 superseded_epoch: AtomicU64::new(0),
                 questioned: AtomicBool::new(false),
@@ -5487,6 +5492,7 @@ impl LexicalLaneBounds {
 #[derive(Debug)]
 struct LexicalCommit {
     write: LexicalWrite,
+    head: CheckoutHead,
     /// The publication the write answers for. It names the tree revision the last
     /// transaction stamps, and derives the units the store is owed.
     published: Arc<PublishedWorkspace>,
@@ -5502,6 +5508,7 @@ impl LexicalCommit {
         let answers = VecDeque::from([published.reads.tree_revision().to_owned()]);
         Self {
             write,
+            head: CheckoutHead::Current,
             published,
             answers,
             files: None,
@@ -5517,6 +5524,7 @@ impl LexicalCommit {
         answers.drain(..past);
         let merged = Self {
             write: self.write.merged_with(newer.write),
+            head: newer.head,
             published: newer.published,
             answers,
             // One sync runs per workspace at a time: it holds the sync lock
@@ -5562,6 +5570,8 @@ struct LexicalBacklog {
     held: Option<LexicalCommit>,
     /// The tree revisions the running write answers for, while one runs.
     running: Vec<String>,
+    /// Number of completed turns, including failed writes.
+    settled: u64,
     /// Whether the running write covers the whole tree, while one runs.
     running_whole: bool,
     /// Why the store missed a commit, while it has. The next write then compares every file
@@ -5610,6 +5620,7 @@ impl LexicalBacklog {
 
     /// Records that the running write ended, success or failure.
     fn end_running(&mut self) {
+        self.settled = self.settled.wrapping_add(1);
         self.running.clear();
         self.running_whole = false;
         self.running_since = None;
@@ -5749,8 +5760,9 @@ impl LexicalCommitReport {
 
 #[cfg(test)]
 type HeldColdBatch = (
+    usize,
     tokio::sync::oneshot::Sender<()>,
-    std::sync::mpsc::Receiver<()>,
+    tokio::sync::oneshot::Receiver<()>,
 );
 
 /// The backlog and the wake-ups the lane's handles and its task share.
@@ -5759,7 +5771,7 @@ struct LexicalQueue {
     #[cfg(test)]
     first_base: OnceLock<WorkspaceRevision>,
     #[cfg(test)]
-    hold_after_edit: SyncMutex<Option<HeldColdBatch>>,
+    pauses: SyncMutex<VecDeque<HeldColdBatch>>,
     backlog: SyncMutex<LexicalBacklog>,
     /// Coalesce saves behind a whole write into one waiter for the latest HEAD.
     comparison_waiter: Arc<tokio::sync::Mutex<()>>,
@@ -5784,6 +5796,21 @@ struct QueuedEdits<'a> {
     configuration: &'a ConfigurationState,
 }
 
+#[cfg(test)]
+impl LexicalQueue {
+    async fn pause_before(&self, turn: usize) {
+        let hold = self
+            .pauses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front_if(|(at, _, _)| *at == turn);
+        if let Some((_, arrived, release)) = hold {
+            let _ = arrived.send(());
+            let _ = release.await;
+        }
+    }
+}
+
 impl rift_index::repository_generation::PublicationEdits for QueuedEdits<'_> {
     fn visible(&self) {
         self.queue.landed.notify_waiters();
@@ -5792,36 +5819,27 @@ impl rift_index::repository_generation::PublicationEdits for QueuedEdits<'_> {
     fn pending(
         &self,
         revision: &WorkspaceRevision,
+        commit: Option<&str>,
     ) -> Option<(Arc<rift_index::WorkspaceIndex>, BTreeSet<ProjectPath>)> {
-        let backlog = self.queue.locked();
-        let held = backlog.held.as_ref()?;
-        if held.published.reads.workspace_revision() == revision {
-            #[cfg(test)]
-            {
-                drop(backlog);
-                if let Some((arrived, release)) = self
-                    .queue
-                    .hold_after_edit
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
-                {
-                    let _ = arrived.send(());
-                    let _ = release.recv();
-                }
-            }
+        let mut backlog = self.queue.locked();
+        let held = backlog.held.as_mut()?;
+        // A save across a branch change keeps its place for the next checkout.
+        let CheckoutHead::Captured(captured) = &held.head else {
             return None;
-        }
-        let paths = held.write.changed_paths()?;
-        let published = Arc::clone(&held.published);
-        drop(backlog);
-        if self
-            .configuration
-            .index_configuration_differs(&published.configuration)
+        };
+        if captured.as_deref() != commit
+            || held.write.is_whole()
+            || held.published.reads.workspace_revision() == revision
+            || self
+                .configuration
+                .index_configuration_differs(&held.published.configuration)
         {
             return None;
         }
-        Some((published.reads.workspace_index_handle(), paths))
+        // Keep the publication queued for settlement. On failure the lane
+        // owes a full comparison. Only later paths need another replacement.
+        let paths = std::mem::replace(&mut held.write, LexicalWrite::Hold).named_paths()?;
+        Some((held.published.reads.workspace_index_handle(), paths))
     }
 }
 
@@ -5866,6 +5884,33 @@ pub(crate) struct LexicalLane {
 }
 
 impl LexicalLane {
+    /// A sync must leave the worker to a queued edit. A whole publication
+    /// can itself be waiting for this sync's seed lock.
+    pub(crate) async fn edits_first(&self) {
+        // Only the running and held writes at entry can delay this batch.
+        // A stream of later saves must not keep the seed lock forever.
+        let (start, count) = {
+            let queue = self.queue.locked();
+            (
+                queue.settled,
+                u64::from(!queue.running.is_empty()) + u64::from(queue.held.is_some()),
+            )
+        };
+        loop {
+            let landed = self.landed();
+            {
+                let queue = self.queue.locked();
+                if queue.ended
+                    || queue.whole_unwritten()
+                    || queue.settled.wrapping_sub(start) >= count
+                {
+                    return;
+                }
+            }
+            landed.await;
+        }
+    }
+
     pub(crate) fn track_reads(&self, activity: Arc<crate::http::IdleTracker>) {
         self.queue
             .activity
@@ -6094,17 +6139,28 @@ impl LexicalLane {
 pub(crate) struct LexicalHandoff {
     lane: LexicalLane,
     write: LexicalWrite,
+    head: CheckoutHead,
 }
 
 impl LexicalHandoff {
     pub(crate) const fn new(lane: LexicalLane, write: LexicalWrite) -> Self {
-        Self { lane, write }
+        Self {
+            lane,
+            write,
+            head: CheckoutHead::Current,
+        }
     }
 
     /// Hands the write to the lane for `published`, the candidate that just became
     /// current.
     fn hand_over(self, published: Arc<PublishedWorkspace>) {
-        self.lane.request(self.write, published);
+        if matches!(self.head, CheckoutHead::Captured(_)) {
+            let mut commit = LexicalCommit::new(self.write, published);
+            commit.head = self.head;
+            self.lane.hand(commit);
+        } else {
+            self.lane.request(self.write, published);
+        }
     }
 }
 
@@ -6397,6 +6453,7 @@ impl<Store: LexicalStore> LexicalTask<Store> {
             write,
             published,
             files,
+            head,
             ..
         } = commit;
         let files = files.unwrap_or_default();
@@ -6420,30 +6477,46 @@ impl<Store: LexicalStore> LexicalTask<Store> {
             let visibility = published.configuration.source_visibility();
             let commits_max = published.configuration.revisions_max();
             let counted = Arc::clone(&files);
+            #[cfg(test)]
+            let mut turns = 0..;
             let shared = self
                 .collection
-                .run_lending(
+                .run_steps(
                     "repository index publication",
                     self.cancellation.clone(),
-                    move |token, workers, capacity| {
+                    || {
+                        #[cfg(test)]
+                        let turn = turns.next().expect("next publication turn");
+                        async move {
+                            #[cfg(test)]
+                            if whole {
+                                self.queue.pause_before(turn).await;
+                            }
+                            Ok(None)
+                        }
+                    },
+                    move |token, _, capacity| async move {
                         let edits = QueuedEdits {
                             queue: &queue,
                             configuration: &configuration,
                         };
                         let work = rift_index::repository_generation::PublicationWork {
                             edits: whole.then_some(&edits),
-                            pool: Some(workers),
-                            capacity: Some(capacity),
+                            pool: None,
+                            capacity: Some(&capacity),
                             transaction,
                         };
-                        reads.publish_repository_generation_on(
-                            &policy,
-                            (bounds, work),
-                            refresh,
-                            changed.as_ref().map(|(base, paths)| (base, paths)),
-                            (&visibility, commits_max),
-                            (&counted, &|| token.is_cancelled()),
-                        )
+                        reads
+                            .workspace_index()
+                            .publish_in_turns(
+                                &policy,
+                                (bounds, work),
+                                refresh,
+                                changed.as_ref().map(|(base, paths)| (base, paths)),
+                                (&visibility, commits_max),
+                                (&counted, || token.is_cancelled(), head),
+                            )
+                            .await
                     },
                 )
                 .await
@@ -8172,6 +8245,13 @@ pub(crate) async fn prepare_commit_behind(
     context: &IndexSupervisorContext,
 ) -> Option<JoinHandle<()>> {
     let commit = context.validation.compared_commit()?;
+    prepare_commit_at(context, &commit).await
+}
+
+async fn prepare_commit_at(
+    context: &IndexSupervisorContext,
+    commit: &str,
+) -> Option<JoinHandle<()>> {
     // Do not claim the commit while the search rows are being written.
     // A client calls CommitPreparer::begin directly and can still claim it.
     if let Some(lane) = &context.lexical {
@@ -8191,7 +8271,7 @@ pub(crate) async fn prepare_commit_behind(
         lanes: &context.lanes,
         peers: context.peers.as_ref(),
     };
-    preparer.begin(&commit).await
+    preparer.begin(commit).await
 }
 
 /// Wait without holding a worker, a revision, or the supervisor's next turn.
@@ -8835,7 +8915,8 @@ pub(crate) async fn rebuild_workspace(
 /// Work that does not ask for the whole workspace runs on the turn of an edit first, and so
 /// does work that asks for it while a read waits. When the capture finds that it needs a whole
 /// index, that turn ends and the same work is captured again on a turn that may build one.
-/// That happens once: no turn after the first is an edit's.
+/// A move of `HEAD` during capture also requires a whole capture at the new commit.
+/// No turn after the first is an edit's.
 async fn rebuild_captured<Capture: CaptureWorkspace + Send + 'static>(
     context: &IndexSupervisorContext,
     mut request: RebuildRequest,
@@ -8846,7 +8927,14 @@ async fn rebuild_captured<Capture: CaptureWorkspace + Send + 'static>(
     loop {
         match rebuild_on_turn(context, request, capture, trigger).await? {
             RebuildAttempt::Ended(outcome) => return Ok(outcome),
-            RebuildAttempt::NeedsWhole(again, used) => (request, capture) = (again, used),
+            RebuildAttempt::NeedsWhole(again, used, head) => {
+                // A retry skips the supervisor turn that normally starts the new
+                // commit alongside the build of the save that followed it.
+                if let Some(head) = head {
+                    drop(prepare_commit_at(context, &head).await);
+                }
+                (request, capture) = (again, used);
+            }
         }
     }
 }
@@ -8854,8 +8942,8 @@ async fn rebuild_captured<Capture: CaptureWorkspace + Send + 'static>(
 /// How one attempt of [`rebuild_captured`] ended.
 enum RebuildAttempt<Capture> {
     Ended(RebuildOutcome),
-    /// The request to capture again on the turn its work names, with the capture it runs.
-    NeedsWhole(RebuildRequest, Capture),
+    /// The request to capture again, its capture, and the new commit if `HEAD` moved.
+    NeedsWhole(RebuildRequest, Capture, Option<String>),
 }
 
 /// Captures and publishes `request` on the turn its work names.
@@ -8889,7 +8977,7 @@ async fn rebuild_on_turn<Capture: CaptureWorkspace + Send + 'static>(
         .peers
         .as_ref()
         .is_some_and(|peers| peers.is_main(&root));
-    let (captured, capture, captured_at) = tokio::select! {
+    let (captured, capture, captured_at, next_head) = tokio::select! {
         () = context.validation.cancellation.cancelled() => {
             return Ok(RebuildAttempt::Ended(RebuildOutcome::Cancelled));
         }
@@ -8897,25 +8985,33 @@ async fn rebuild_on_turn<Capture: CaptureWorkspace + Send + 'static>(
             let _turn = capture_turn;
             // Read HEAD on the edit worker, just before capturing files. The first
             // publication can still be using every Tokio blocking thread.
-            let captured_at = if is_main {
-                crate::peers::main_head(&root).map(|head| {
-                    let complete = request.work.completes(&head);
-                    (head, complete)
-                })
-            } else {
-                None
-            };
-            let captured = capture_rebuild_with(
-                &root,
-                limits,
-                &captured_state,
-                &captured_validation,
-                request,
-                &capture,
+            let captured_at = crate::peers::main_head(&root).map(|head| {
+                let complete = is_main && request.work.completes(&head);
+                (head, complete)
+            });
+            let mut moved = false;
+            let mut next_head = None;
+            let mut captured = capture_rebuild_with(
+                &root, limits, &captured_state, &captured_validation, request,
+                |root, limits, request| {
+                    let result = capture(root, limits, request)?;
+                    let after = crate::peers::main_head(root);
+                    if after.as_ref() == captured_at.as_ref().map(|(head, _)| head) {
+                        return Ok(result);
+                    }
+                    moved = true;
+                    next_head = after;
+                    Ok(WorkspaceCandidate::NeedsWhole { compared: false })
+                },
             )?;
-            Ok((captured, capture, captured_at))
+            if moved && let CapturedRebuild::NeedsWhole(again) = &mut captured {
+                again.work.escalate();
+            }
+            Ok((captured, capture, captured_at, next_head))
         }) => captured?,
     };
+    let head = CheckoutHead::Captured(captured_at.as_ref().map(|(head, _)| head.clone()));
+    let captured_at = captured_at.filter(|_| is_main);
     let outcome = match captured {
         CapturedRebuild::Candidate {
             published,
@@ -8926,7 +9022,7 @@ async fn rebuild_on_turn<Capture: CaptureWorkspace + Send + 'static>(
             let lexical = context
                 .lexical
                 .clone()
-                .map(|lane| LexicalHandoff::new(lane, write));
+                .map(|lane| LexicalHandoff { lane, write, head });
             let outcome =
                 publish_captured(context, published, change_set, work, lexical, turn).await?;
             if outcome == RebuildOutcome::Published {
@@ -8950,7 +9046,7 @@ async fn rebuild_on_turn<Capture: CaptureWorkspace + Send + 'static>(
             }
         }
         CapturedRebuild::NeedsWhole(again) => {
-            return Ok(RebuildAttempt::NeedsWhole(again, capture));
+            return Ok(RebuildAttempt::NeedsWhole(again, capture, next_head));
         }
         CapturedRebuild::Superseded => RebuildOutcome::Superseded,
         CapturedRebuild::Cancelled => RebuildOutcome::Cancelled,
@@ -20076,32 +20172,65 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_queued_edit_writes_between_the_first_publications_transactions() -> TestResult {
+        check_queued_edit(None).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_before_the_first_import_precedes_it() -> TestResult {
+        check_queued_edit(Some(0)).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_after_the_first_import_precedes_the_second() -> TestResult {
+        check_queued_edit(Some(1)).await
+    }
+
+    fn hold_one_batch(
+        lane: &LexicalLane,
+        turn: usize,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived, waiting) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        lane.queue
+            .pauses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back((turn, arrived, held));
+        (waiting, release)
+    }
+
+    async fn check_queued_edit(commits: Option<usize>) -> TestResult {
+        tokio::time::timeout(Duration::from_secs(120), queued_edit(commits)).await?
+    }
+
+    async fn queued_edit(commits: Option<usize>) -> TestResult {
+        let import = commits.is_some();
         let directory = pinned_workspace()?;
         let root = directory.path();
         rift_history::fixture::init(root);
         fs::write(root.join("d.rs"), "pub fn later() {}\n")?;
+        if import {
+            rift_history::fixture::commit_all(root, "first");
+        }
         write_three_files(root)?;
-        let collection = WorkerLanes::isolated(1).collection;
-        let worker = Arc::clone(&collection.operations).acquire_owned().await?;
+        if import {
+            rift_history::fixture::commit_all(root, "second");
+        }
         let (server, mut context, _invalidations) =
-            crate::server::RiftMcp::with_test_writer(root, collection, ONE_FILE_PER_PART).await?;
+            crate::server::RiftMcp::with_test_writer(root, ONE_FILE_PER_PART).await?;
         let lane = context.lexical.clone().ok_or("missing writer")?;
-        let (arrived, waiting) = tokio::sync::oneshot::channel();
-        let (release, held) = std::sync::mpsc::channel();
-        *lane
-            .queue
-            .hold_after_edit
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((arrived, held));
+        // Pause outside the worker, just before the save poll, then again
+        // before any further import or search batch can run.
+        let turn = 1 + commits.unwrap_or_default();
+        let (started, resume) = hold_one_batch(&lane, turn);
+        let (waiting, release) = hold_one_batch(&lane, turn + 1);
         let reader = HeldContextReader::install(&mut context);
         pending_complete_publication(&context).await?;
-        // The first write has left the queue and cannot yet derive its first file.
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !lane.queue.locked().running_whole {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?;
+        started.await?;
+        check_turns(root, commits, 0)?;
         fs::write(root.join("c.rs"), "pub fn edited() {}\n")?;
         context
             .validation
@@ -20122,8 +20251,17 @@ pub(crate) mod tests {
             &edited.configuration,
         );
         let reads = Arc::clone(&edited.reads);
-        drop(worker);
-        tokio::time::timeout(std::time::Duration::from_secs(5), waiting).await??;
+        resume.send(()).map_err(|()| "writer stopped before save")?;
+        waiting.await?;
+        check_turns(root, commits, 1)?;
+        if import {
+            compare_with_head(root, &reads)?;
+        }
+        let source = reads
+            .workspace_index()
+            .file(&ProjectPath::new("c.rs")?)
+            .ok_or("source")?;
+        assert_eq!(source.source(), "pub fn edited() {}\n");
         assert_eq!(lane.commit_state(&revision), LexicalCommitState::Committing);
         {
             assert!(reads.repository_generation(&policy)?.is_none());
@@ -20141,9 +20279,9 @@ pub(crate) mod tests {
             assert_eq!(reads.workspace_index().symbols("edited")?.len(), 1);
         }
         let outcome = server.check_partial_search(&edited).await;
-        release.send(())?;
+        release.send(()).map_err(|()| "writer stopped after save")?;
         outcome?;
-        commit_state_within_bound(&lane, &revision, LexicalCommitState::Settled).await?;
+        lane.write_finished(&revision, "saved edit").await?;
         server.check_completed_search(|| reader.release()).await?;
         assert_eq!(
             lane.queue.first_base.get(),
@@ -20161,13 +20299,34 @@ pub(crate) mod tests {
             )?;
             assert_eq!(!hits.matches().is_empty(), expected, "{word}");
         }
-        check_edited_row_order(root, &revision)
+        check_edited_row_order(root, &revision, import)
     }
 
-    fn check_edited_row_order(root: &std::path::Path, revision: &str) -> TestResult {
+    fn check_turns(root: &std::path::Path, expected: Option<usize>, edits: usize) -> TestResult {
         let path = rift_index::WorkspaceContentCache::repository_database_path(root)?
             .ok_or("repository")?;
         let db = rusqlite::Connection::open(path)?;
+        let (commits, staged): (i64, i64) = db.query_row(
+            "SELECT (SELECT count(*) FROM repo_commits), count(*)
+             FROM repo_paths JOIN repo_stages USING(generation)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(commits, i64::try_from(expected.unwrap_or_default())?);
+        assert_eq!(
+            staged,
+            i64::from(expected.is_none()) + i64::try_from(edits)?
+        );
+        Ok(())
+    }
+
+    fn check_edited_row_order(root: &std::path::Path, revision: &str, import: bool) -> TestResult {
+        let path = rift_index::WorkspaceContentCache::repository_database_path(root)?
+            .ok_or("repository")?;
+        let db = rusqlite::Connection::open(path)?;
+        let commits: i64 =
+            db.query_row("SELECT count(*) FROM repo_commits", [], |row| row.get(0))?;
+        assert_eq!(commits, if import { 2 } else { 0 });
         let mut query = db.prepare(
             "SELECT l.path, CAST(b.bytes AS TEXT) FROM repo_views v
              JOIN repo_live l ON l.view=v.id
@@ -20181,13 +20340,141 @@ pub(crate) mod tests {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         assert_eq!(rows.len(), 4);
-        assert_eq!(rows[0].0, "a.rs");
+        assert_eq!(rows[usize::from(import)].0, "a.rs");
         assert_eq!(
-            rows[1],
+            rows[usize::from(!import)],
             ("c.rs".to_owned(), "pub fn edited() {}\n".to_owned())
         );
         assert_eq!(rows[2].0, "b.rs");
         assert_eq!(rows[3].0, "d.rs");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_public_seed_can_be_awaited_on_the_runtime_thread() -> TestResult {
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        rift_history::fixture::init(root);
+        write_three_files(root)?;
+        rift_history::fixture::commit_all(root, "first");
+        let published = stable_candidate(root, 0)?;
+        let cache = rift_index::WorkspaceContentCache::default().for_workspace(root)?;
+        let visibility = published.configuration.source_visibility();
+        published
+            .reads
+            .seed_repository_generations(
+                &visibility,
+                1,
+                "public",
+                &cache,
+                (&Arc::default(), || false),
+            )
+            .await?;
+        let view = cache
+            .repository_view(published.reads.workspace_index().namespace(), "public")?
+            .ok_or("repository")?
+            .selecting(&visibility);
+        let head = crate::peers::main_head(root).ok_or("commit")?;
+        assert!(view.commit(&head)?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_sync_waits_only_for_the_writes_already_queued() -> TestResult {
+        use futures_util::FutureExt as _;
+        let directory = pinned_workspace()?;
+        let published = three_file_publication(directory.path())?;
+        let lane = LexicalLane {
+            queue: Arc::default(),
+        };
+        let queue = || {
+            let commit = super::LexicalCommit::new(LexicalWrite::Hold, Arc::clone(&published));
+            drop(lane.queue.locked().hand(commit));
+        };
+        queue();
+        drop(lane.queue.locked().take_next());
+        queue();
+        let mut wait = std::pin::pin!(lane.edits_first());
+        for turn in 0..2 {
+            assert!(wait.as_mut().now_or_never().is_none(), "turn {turn}");
+            lane.queue.locked().end_running();
+            drop(lane.queue.locked().take_next());
+            queue();
+            lane.queue.landed.notify_waiters();
+        }
+        assert!(
+            wait.as_mut().now_or_never().is_some(),
+            "later saves must wait"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_first_commit_during_capture_requires_a_new_snapshot() -> TestResult {
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        rift_history::fixture::init(root);
+        write_three_files(root)?;
+        let (mut context, _invalidations) = initial_preparation_context(root)?;
+        let _reader = HeldContextReader::install(&mut context);
+        pending_complete_publication(&context).await?;
+        fs::write(root.join("c.rs"), "pub fn edited() {}")?;
+        context
+            .validation
+            .observe_paths([ProjectPath::new("c.rs")?])?;
+        let request = context.validation.take_pending();
+        let capture = super::workspace_capture();
+        let changed = std::sync::atomic::AtomicBool::new(false);
+        let outcome = super::rebuild_workspace(
+            &context,
+            request,
+            move |root: &std::path::Path, limits, request: &RebuildRequest| {
+                let result = capture(root, limits, request)?;
+                if matches!(result, WorkspaceCandidate::Stable { .. })
+                    && !changed.swap(true, Ordering::SeqCst)
+                {
+                    fs::write(root.join("a.rs"), "pub fn committed() {}")
+                        .expect("write at checkout");
+                    rift_history::fixture::commit_all(root, "first");
+                }
+                Ok(result)
+            },
+        )
+        .await?;
+        assert_eq!(outcome, RebuildOutcome::Published);
+        let reads = Arc::clone(&context.published.read().await.current.reads);
+        assert_eq!(reads.workspace_index().symbols("committed")?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_save_keeps_its_head_and_only_new_paths_replace_earlier_rows() -> TestResult {
+        use rift_index::repository_generation::PublicationEdits as _;
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        let first = three_file_publication(root)?;
+        let queue = super::LexicalQueue::default();
+        let edits = super::QueuedEdits {
+            queue: &queue,
+            configuration: &first.configuration,
+        };
+        let mut revision = first.revision;
+        for (path, head) in [("a.rs", None), ("b.rs", Some("new"))] {
+            fs::write(root.join(path), "pub fn updated() {}")?;
+            let next = stable_candidate(root, 1)?;
+            let paths = [ProjectPath::new(path)?]
+                .into_iter()
+                .collect::<BTreeSet<_>>();
+            let newest = next.revision;
+            let mut save = super::LexicalCommit::new(LexicalWrite::Paths(paths.clone()), next);
+            save.head = super::CheckoutHead::Captured(head.map(str::to_owned));
+            drop(queue.locked().hand(save));
+            assert!(edits.pending(&revision, Some("old")).is_none());
+            let (index, written) = edits.pending(&revision, head).ok_or("missing save")?;
+            assert_eq!(written, paths);
+            assert_eq!(index.tree_revision(), newest.to_string());
+            revision = newest;
+        }
         Ok(())
     }
 

@@ -1377,12 +1377,10 @@ mod tests {
         assert_answers_as_built_from_nothing(&linked).await
     }
 
-    /// Git moves the main checkout's `HEAD` while a capture that holds a part of the
-    /// commit's files runs. Its publication is no base for the worktree; the one captured
-    /// at the new `HEAD` is.
+    /// A commit lands after the main checkout read only part of its files.
+    /// Only the retry at the new `HEAD` may publish or offer a base.
     #[tokio::test]
-    async fn a_publication_captured_before_the_head_move_is_replaced_by_the_complete_one()
-    -> TestResult {
+    async fn a_capture_crossing_a_head_move_offers_only_the_complete_publication() -> TestResult {
         let Checkouts {
             _folders,
             _invalidations,
@@ -1397,25 +1395,31 @@ mod tests {
 
         std::fs::write(main.root.join("wide.rs"), "pub fn maple() {}\n")?;
         main.validation.observe_whole_workspace()?;
-        let capture = |root: &Path, limits, request: &RebuildRequest| {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let recorded = Arc::clone(&attempts);
+        let observing = Arc::clone(&linked.validation);
+        let capture = move |root: &Path, limits, request: &RebuildRequest| {
+            assert_eq!(observing.observed_epoch(), asked, "no partial offer");
+            let previous = request.previous.as_ref().expect("published main checkout");
+            assert!(std::ptr::eq(
+                previous.reads.workspace_index(),
+                first.as_ref()
+            ));
             let candidate = build_workspace_candidate(root, limits, request)?;
-            std::fs::write(root.join("fresh.rs"), "pub fn fresh() {}\n")
-                .expect("the commit's last file is written after the capture");
-            commit_all(root, "main moves");
+            if recorded.fetch_add(1, Ordering::SeqCst) == 0 {
+                std::fs::write(root.join("fresh.rs"), "pub fn fresh() {}\n")
+                    .expect("the commit's last file is written after the capture");
+                commit_all(root, "main moves");
+            }
             Ok(candidate)
         };
         assert_eq!(rebuilt(&main, capture).await?, RebuildOutcome::Published);
-        let partial = held(&main).await;
-        assert!(!partial.symbols("maple")?.is_empty());
-        assert!(partial.symbols("fresh")?.is_empty());
-        assert_eq!(
-            linked.validation.observed_epoch(),
-            asked,
-            "a capture that started before the HEAD move is no new base"
-        );
-
-        main.validation.observe_whole_workspace()?;
-        assert_rebases_onto_the_complete_publication(&main, &linked).await
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        let complete = held(&main).await;
+        for name in ["maple", "fresh"] {
+            assert_eq!(complete.symbols(name)?.len(), 1);
+        }
+        assert_linked_rebases(&main, &linked, asked).await
     }
 
     /// The events of a commit arrive one by one, so a capture that starts at the new `HEAD`
@@ -1467,6 +1471,14 @@ mod tests {
             RebuildOutcome::Published
         );
         assert!(!held(main).await.symbols("fresh")?.is_empty());
+        assert_linked_rebases(main, linked, asked).await
+    }
+
+    async fn assert_linked_rebases(
+        main: &IndexSupervisorContext,
+        linked: &IndexSupervisorContext,
+        asked: u64,
+    ) -> TestResult {
         let complete = offered_base(main, linked, asked).await?;
         assert!(!complete.symbols("fresh")?.is_empty());
         assert_eq!(

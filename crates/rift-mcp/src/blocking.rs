@@ -14,7 +14,7 @@ use rift_search::sparql::QueryCancellation;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-use crate::collection_gate::CollectionGate;
+use crate::collection_gate::{CollectionGate, CollectionTurn};
 use crate::metrics::SCOPE;
 
 /// Schedules CPU work without occupying a Tokio blocking thread while the pool is busy.
@@ -606,7 +606,7 @@ impl<Kind: LaneKind> Lane<Kind> {
     }
 
     /// Queue for the blocking pool before taking any permit a running
-    /// publication needs to resume. The blocking thread stays occupied across batches.
+    /// publication needs to resume. Hold the place until the blocking task returns.
     pub(crate) async fn admit_blocking(
         &self,
         operation: &'static str,
@@ -626,6 +626,7 @@ impl<Kind: LaneKind> Lane<Kind> {
 
     /// Admits one operation under one of the lane's permits. A serial database write runs
     /// on Tokio's blocking thread; its CPU batches can enter the lane's pool.
+    #[cfg(test)]
     pub(crate) async fn run_on_blocking_thread<Output>(
         &self,
         operation: &'static str,
@@ -643,7 +644,7 @@ impl<Kind: LaneKind> Lane<Kind> {
         .await
     }
 
-    /// Admits one operation as [`Self::run_on_blocking_thread`] does and lends it its permit:
+    /// Admits one blocking operation and lends it its permit:
     /// the work gives the permit back before it waits for something other than the lane's
     /// threads, such as a database's write turn, and takes one again before it computes.
     pub(crate) async fn run_lending<Output>(
@@ -661,23 +662,88 @@ impl<Kind: LaneKind> Lane<Kind> {
     where
         Output: Send + 'static,
     {
-        let (place, permit) = self.admit_blocking(operation, &cancellation).await?;
+        self.run_steps(
+            operation,
+            cancellation,
+            || std::future::ready(Ok(None)),
+            move |token, pool, capacity| async move { work(&token, &pool, &capacity) },
+        )
+        .await
+    }
+
+    /// Each batch starts and ends on a blocking thread. CPU steps go through
+    /// the collection lane's build queue. Between batches a save can claim
+    /// the collection turn, blocking place, worker and memory reservation.
+    pub(crate) async fn run_steps<Output, Before, F>(
+        &self,
+        operation: &'static str,
+        cancellation: CancellationToken,
+        mut before: impl FnMut() -> Before,
+        work: impl FnOnce(CancellationToken, Arc<ThreadPool>, Arc<dyn WorkCapacity>) -> F,
+    ) -> Result<Output, RiftError>
+    where
+        Before: Future<Output = Result<Option<CollectionTurn>, RiftError>>,
+        F: Future<Output = Result<Output, RiftError>> + Send + 'static,
+        Output: Send + 'static,
+    {
+        use futures_util::FutureExt as _;
+
         let lent = Arc::new(LentPermit {
             lane: self.clone(),
             operation,
             cancellation: cancellation.clone(),
             runtime: tokio::runtime::Handle::current(),
-            permit: std::sync::Mutex::new(Some(permit)),
+            permit: std::sync::Mutex::new(None),
+            compute: std::sync::atomic::AtomicBool::new(false),
         });
-        let capacity: Arc<dyn WorkCapacity> = Arc::clone(&lent) as Arc<dyn WorkCapacity>;
-        self.run_guarded(
-            (place, lent),
-            operation,
-            Execution::Blocking,
-            cancellation,
-            move |token, pool| work(token, pool, &capacity),
-        )
-        .await
+        let mut task = Box::pin(work(
+            cancellation.clone(),
+            Arc::clone(&self.rayon_pool),
+            Arc::clone(&lent) as Arc<dyn WorkCapacity>,
+        ));
+        loop {
+            let turn = tokio::select! {
+                () = cancellation.cancelled() => return errors::server::read_cancelled().fail(),
+                turn = before() => turn?,
+            };
+            let (place, permit) = self.admit_blocking(operation, &cancellation).await?;
+            *lent.held() = Some(permit);
+            // Keep admission while the same batch moves to the shared CPU pool
+            // and back. Only the blocking thread waits for the database.
+            let guard = Arc::new((turn, place));
+            let mut execution = Execution::Blocking;
+            loop {
+                let (next, answer) = self
+                    .run_guarded(
+                        Arc::clone(&guard),
+                        operation,
+                        execution,
+                        cancellation.clone(),
+                        move |_, _| {
+                            let answer = task.as_mut().now_or_never();
+                            Ok((task, answer))
+                        },
+                    )
+                    .await?;
+                if let Some(answer) = answer {
+                    lent.give_back();
+                    return answer;
+                }
+                task = next;
+                execution = match execution {
+                    Execution::Compute => Execution::Blocking,
+                    Execution::Blocking if lent.compute.swap(false, Ordering::Relaxed) => {
+                        if lent.held().is_none() {
+                            let permit = self.resume(operation, &cancellation).await?;
+                            *lent.held() = Some(permit);
+                        }
+                        Execution::Compute
+                    }
+                    Execution::Blocking => break,
+                };
+            }
+            lent.give_back();
+        }
     }
 
     /// Takes a permit before taking any lock the operation needs.
@@ -893,6 +959,7 @@ struct LentPermit<Kind> {
     /// The runtime a blocking thread waits for a permit on.
     runtime: tokio::runtime::Handle,
     permit: std::sync::Mutex<Option<Admission>>,
+    compute: std::sync::atomic::AtomicBool,
 }
 
 impl<Kind> LentPermit<Kind> {
@@ -930,6 +997,10 @@ impl<Kind: LaneKind> WorkCapacity for LentPermit<Kind> {
         let charge = self.lane.memory.listing();
         charge(bytes).ok()?;
         Some((&self.lane.rayon_pool, Box::new((held.take()?, charge))))
+    }
+
+    fn start_compute(&self) {
+        self.compute.store(true, Ordering::Relaxed);
     }
 
     fn give_back(&self) {
@@ -2117,6 +2188,144 @@ mod tests {
         workers.sort_unstable();
         assert_eq!(workers, [0, 1]);
         assert_eq!(executor.operations.available_permits(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_import_checks_each_blob_on_the_shared_pool() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().to_path_buf();
+        rift_history::fixture::init(&root);
+        std::fs::write(root.join("a.rs"), "pub fn first() {}")?;
+        rift_history::fixture::commit_all(&root, "first");
+        let lane = WorkerLanes::isolated(1).collection;
+        let import = lane.run_steps(
+            "import",
+            tokio_util::sync::CancellationToken::new(),
+            || std::future::ready(Ok(None)),
+            move |stop, pool, capacity| async move {
+                let cache = rift_index::WorkspaceContentCache::default().for_workspace(&root)?;
+                let index = publish_sources(&root, &cache)?;
+                let view = cache
+                    .repository_view(index.namespace(), "import")?
+                    .expect("repository")
+                    .with_capacity(capacity);
+                let worker = AtomicBool::new(false);
+                let visibility = rift_core::SourceVisibility::default();
+                std::future::poll_fn(index.seed_steps(&visibility, 1, &view, || {
+                    if pool.current_thread_index().is_some() {
+                        worker.store(true, Ordering::Relaxed);
+                    }
+                    stop.is_cancelled()
+                }))
+                .await?;
+                Ok(worker.load(Ordering::Relaxed))
+            },
+        );
+        assert!(tokio::time::timeout(Duration::from_secs(120), import).await??);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_save_takes_the_only_worker_between_history_versions() -> TestResult {
+        tokio::time::timeout(Duration::from_secs(120), history_handoff()).await?
+    }
+
+    async fn history_handoff() -> TestResult {
+        use rift_history::fixture::{commit_all, init};
+        use rift_index::repository_generation::{
+            GenerationChange, PublishResult, RepositoryLexicalBounds,
+        };
+        use tokio_util::sync::CancellationToken;
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().to_path_buf();
+        init(&root);
+        for name in ["first", "second"] {
+            std::fs::write(root.join("old.rs"), format!("pub fn {name}() {{}}"))?;
+            commit_all(&root, name);
+        }
+        std::fs::remove_file(root.join("old.rs"))?;
+        std::fs::write(root.join("live.rs"), "pub fn live() {}")?;
+        let lane = WorkerLanes::isolated(1).collection;
+        let token = CancellationToken::new();
+        let (index, view, visibility) = lane
+            .run_on_blocking_thread("prepare history", token.clone(), move |_, _| {
+                let visibility = rift_core::SourceVisibility::default();
+                let cache = rift_index::WorkspaceContentCache::default().for_workspace(&root)?;
+                let index = publish_sources(&root, &cache)?;
+                let bounds = RepositoryLexicalBounds {
+                    unit_bytes_max: 65_536,
+                };
+                assert!(index.publish_repository_generation(
+                    "history",
+                    bounds,
+                    false,
+                    None,
+                    (&visibility, 2),
+                    &|| false
+                )?);
+                let view = cache
+                    .repository_view(index.namespace(), "history")?
+                    .expect("repository")
+                    .selecting(&visibility);
+                assert_eq!(view.unfilled_versions()?.len(), 2);
+                Ok((index, view, visibility))
+            })
+            .await?;
+
+        let turns = std::cell::Cell::new(0);
+        let writer = view.clone();
+        let path = rift_core::ProjectPath::new("live.rs")?;
+        let before = || async {
+            let turn = turns.get();
+            turns.set(turn + 1);
+            // The plan and the first version have returned. A second blocking
+            // operation on the same lane must get all three permits here.
+            if turn == 2 {
+                assert_eq!(lane.blocking.available_permits(), 1);
+                assert_eq!(lane.operations.available_permits(), 1);
+                let writer = writer.clone();
+                let path = path.clone();
+                lane.run_on_blocking_thread("save", token.clone(), move |_, _| {
+                    assert_eq!(writer.unfilled_versions()?.len(), 1);
+                    let base = Some(writer.head()?.expect("checkout").id);
+                    let remove = GenerationChange {
+                        path: &path,
+                        file: None,
+                    };
+                    assert!(matches!(
+                        writer.publish(base, base, "saved", None, &[remove])?,
+                        PublishResult::Published(_)
+                    ));
+                    Ok(())
+                })
+                .await
+                .expect("save must finish before the next fill");
+            }
+            Ok(None)
+        };
+        let fill = lane
+            .run_steps(
+                "history",
+                token.clone(),
+                before,
+                move |stop, _, capacity| async move {
+                    index
+                        .history_in_turns(
+                            &visibility,
+                            &view.with_capacity(capacity),
+                            (65_536, None),
+                            (Duration::ZERO, |_| {}),
+                            &|| stop.is_cancelled(),
+                        )
+                        .await
+                },
+            )
+            .await?;
+        assert_eq!(turns.get(), 3);
+        assert_eq!(fill.paths, 2);
+        assert_eq!(writer.head()?.expect("checkout").revision, "saved");
         Ok(())
     }
 

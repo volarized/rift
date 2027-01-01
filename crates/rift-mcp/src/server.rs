@@ -4029,7 +4029,6 @@ impl RiftMcp {
     #[cfg(test)]
     pub(crate) async fn with_test_writer(
         root: &Path,
-        collection: CollectionLane,
         bounds: crate::validation::LexicalLaneBounds,
     ) -> Result<
         (
@@ -4039,16 +4038,22 @@ impl RiftMcp {
         ),
         RiftError,
     > {
-        let assembled = Self::assemble(
+        let assembled = Self::assemble_with_executor(
             absolute_root(root)?,
             WorkspaceIndexLimits::default(),
-            None,
-            BuildCheckout::Unversioned,
             crate::validation::unwatched,
-            |store, _, stop, revision| {
+            |store, collection, stop, revision| {
                 LexicalLane::spawn_over(store, bounds, collection, stop, revision)
             },
-            None,
+            AssembleOptions {
+                owner: rift_protocol::identity::SymbolNamespace::Local,
+                storage: None,
+                checkout: BuildCheckout::Unversioned,
+                history_gate: None,
+                lanes: Some(WorkerLanes::isolated(1)),
+                one_shot: false,
+                peers: None,
+            },
         )
         .await?;
         Ok((assembled.server, assembled.context, assembled.invalidations))
@@ -4076,12 +4081,7 @@ impl RiftMcp {
         };
         assert_eq!(failure.slug(), errors::server::read_unavailable::SLUG);
         assert!(failure.to_string().contains("first text index"));
-        let answer = tokio::time::timeout(
-            Duration::from_secs(2),
-            Box::pin(self.search_edited_symbol()),
-        )
-        .await
-        .map_err(|_| "public search waited for dependency discovery during indexing")?;
+        let answer = Box::pin(self.search_edited_symbol()).await;
         let Err(ToolFailure::Registered(failure, _)) = answer else {
             return Err("public search must refuse an unfinished index".into());
         };
@@ -4099,17 +4099,13 @@ impl RiftMcp {
         release_discovery: impl FnOnce(),
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut search = Box::pin(self.search_edited_symbol());
+        let waiting = self.validation.waiting_for_context.notified();
         tokio::select! {
             _ = &mut search => return Err("completed search bypassed dependency discovery".into()),
-            () = tokio::time::sleep(Duration::from_millis(100)) => {},
+            () = waiting => {},
         }
         release_discovery();
-        let hits = serde_json::to_value(
-            tokio::time::timeout(Duration::from_secs(5), search)
-                .await??
-                .0
-                .result,
-        )?;
+        let hits = serde_json::to_value(search.await?.0.result)?;
         let bindings = hits["answer"]["bindings"]
             .as_array()
             .ok_or("missing search bindings")?;
@@ -5049,6 +5045,8 @@ impl RiftMcp {
                 }
                 DependencyContextState::Pending => {}
             }
+            #[cfg(test)]
+            self.validation.waiting_for_context.notify_waiters();
             let _ = REQUEST_TIME.try_with(|time| {
                 time.unfinished
                     .set(Some(Unfinished::Dependencies(Arc::clone(reads))));

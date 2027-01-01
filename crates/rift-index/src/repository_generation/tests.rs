@@ -2473,6 +2473,7 @@ mod overlap {
         fn pending(
             &self,
             revision: &crate::WorkspaceRevision,
+            _commit: Option<&str>,
         ) -> Option<(Arc<crate::WorkspaceIndex>, BTreeSet<ProjectPath>)> {
             (self.projected.load(Ordering::Acquire) && revision != self.edit.revision())
                 .then(|| (Arc::clone(&self.edit), BTreeSet::from([self.path.clone()])))
@@ -2562,13 +2563,16 @@ fn the_joined_write_releases_a_replaced_file_before_deriving_it_again() -> TestR
     struct Edit {
         index: Arc<crate::WorkspaceIndex>,
         path: ProjectPath,
+        commit: String,
         turns: Arc<CountedTurns>,
     }
     impl super::PublicationEdits for Edit {
         fn pending(
             &self,
             revision: &crate::WorkspaceRevision,
+            commit: Option<&str>,
         ) -> Option<(Arc<crate::WorkspaceIndex>, BTreeSet<ProjectPath>)> {
+            assert_eq!(commit, Some(self.commit.as_str()));
             if revision == self.index.revision() {
                 return None;
             }
@@ -2592,7 +2596,15 @@ fn the_joined_write_releases_a_replaced_file_before_deriving_it_again() -> TestR
     let first = index_with_pressure(root, &pressure)?;
     let replacement = "fn replacement() {}";
     std::fs::write(root.join("b.rs"), replacement)?;
+    // Import first so the save arrives between the two data writes.
+    // A cold import would offer it a turn before either file was written.
+    let store = view(root, "replace")?;
+    let visibility = SourceVisibility::default();
+    let seeded = first
+        .seed_repository_generations(&visibility, 1, &store, &|| false)?
+        .ok_or("seeded commit")?;
     let edit = Edit {
+        commit: seeded.commit.ok_or("commit id")?,
         index: Arc::new(index_with_pressure(root, &pressure)?),
         path: ProjectPath::new("b.rs")?,
         turns: Arc::new(CountedTurns::default()),
@@ -2619,13 +2631,12 @@ fn the_joined_write_releases_a_replaced_file_before_deriving_it_again() -> TestR
         ),
         true,
         None,
-        (&SourceVisibility::default(), 1),
+        (&visibility, 1),
         (&Arc::default(), &|| false),
     )?;
     assert_eq!(written.as_ref(), Some(edit.index.revision()));
     assert_eq!(RETAINED_BEFORE_EDIT.get(), Some(0));
     assert_eq!(edit.turns.projections.load(Ordering::SeqCst), 3);
-    let store = view(root, "replace")?;
     let head = store.head()?.ok_or("head")?;
     assert_eq!(
         store
@@ -3339,6 +3350,34 @@ fn a_cancelled_checkout_cannot_publish_on_its_last_retry() -> TestResult {
         rift_error::errors::index::workspace_cancelled::SLUG
     );
     assert!(writer.is_autocommit());
+    assert!(store.head()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn cancellation_inside_the_writer_rolls_back_publication() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let store = view(tmp.path(), "p")?;
+    let stopped = std::cell::Cell::new(false);
+    let cancel = |_: &rusqlite::Transaction<'_>, _| {
+        stopped.set(true);
+        Ok(())
+    };
+    let error = store
+        .publish_with_wait(
+            (None, None),
+            "tree",
+            None,
+            &[],
+            &super::BusyWait::new(&|| stopped.get()),
+            cancel,
+        )
+        .expect_err("the writer was cancelled before commit");
+    assert_eq!(
+        error.slug(),
+        rift_error::errors::index::workspace_cancelled::SLUG
+    );
     assert!(store.head()?.is_none());
     Ok(())
 }
