@@ -83,6 +83,7 @@ impl RiftMcp {
         awaited: &mut Option<rift_server::AwaitedCommit>,
         asked: SystemTime,
     ) -> Result<Option<ChangeResult>, RiftError> {
+        let check = self.workspace_check();
         let mut page = CommitPage::change(&selection)?;
         let settings = self
             .validation
@@ -99,6 +100,7 @@ impl RiftMcp {
             .lanes
             .read
             .run_while_awaited("comparison lookup", move |token| {
+                check()?;
                 let pair = Arc::new(CommitPair::capture(&root, selection, current, asked)?);
                 if !pair.reusable {
                     return Ok(None);
@@ -108,6 +110,7 @@ impl RiftMcp {
                 let hit = store
                     .as_ref()
                     .is_some_and(|store| store.read(&pair.key, &mut page, &ended));
+                check()?;
                 if ended() || !pair.current() {
                     return errors::server::read_cancelled().fail();
                 }
@@ -130,11 +133,15 @@ impl RiftMcp {
         }
         let children = if page.submodules.iter().any(|links| !links.is_empty()) {
             let recorded = std::mem::take(&mut page.submodules);
+            let check = self.workspace_check();
             let selected = Arc::clone(&pair);
             self.lanes
                 .read
                 .run_while_awaited("comparison submodules", move |token| {
-                    selected.submodules(recorded, &|| token.is_cancelled())
+                    check()?;
+                    let children = selected.submodules(recorded, &|| token.is_cancelled())?;
+                    check()?;
+                    Ok(children)
                 })
                 .await?
         } else {
@@ -157,6 +164,7 @@ impl RiftMcp {
         let lanes = self.lanes.clone();
         let store_root = self.root.clone();
         let changed = Arc::clone(&self.validation.changed);
+        let check = self.workspace_check();
         self.comparison(Arc::clone(&selected.key), move |token| async move {
             // The server already watches its own checkout. Other selected
             // worktrees may have no server, so listen at their roots only.
@@ -175,7 +183,9 @@ impl RiftMcp {
                     .comparison_step(token.clone(), move |stop| {
                         let _held = (guard, awaited);
                         let ended = || stop.is_cancelled();
+                        check()?;
                         let answer = inputs.build(&ended)?;
+                        check()?;
                         if ended() || !inputs.current() {
                             return errors::server::read_cancelled().fail();
                         }

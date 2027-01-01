@@ -183,13 +183,50 @@ impl RiftMcp {
         let phase = wire::ErrorPhase::Read;
         let read = super::super::StoreRead::Unread;
         if params.target == rift_protocol::read::SearchParamsTarget::Commit {
+            rift_server::ReadService::check_commit_selectors(params).map_err(read_failure)?;
             self.commit_workspace().await
+        } else if super::super::searches_commits(params, None) {
+            if params.view.is_some() || params.change.is_some() {
+                self.revision_workspace(deadline, read).await
+            } else {
+                self.revision_for_snapshot(deadline, read).await
+            }
         } else if params.change.is_some() && params.view.is_none() {
             // The comparison starts the tool clock once both checkouts are ready.
             self.wait_for_publication(phase, deadline, read).await
         } else {
             self.published_for_answer(phase, deadline, read).await
         }
+    }
+
+    async fn retrieval_key(
+        &self,
+        params: &SearchParams,
+        resolved: &super::super::ResolvedWorkspace,
+    ) -> Result<Vec<u8>, ToolFailure> {
+        let settings = resolved.published.configuration.accepted.as_ref().ok();
+        let mut key = serde_json::to_vec(&(params, settings)).map_err(transport_failure)?;
+        if let Some(change) = params.change.clone() {
+            let root = self.root.clone();
+            key = self
+                .lanes
+                .read
+                .run("comparison page settings", move || {
+                    for (folder, settings) in rift_server::comparison_settings(&root, &change)? {
+                        serde_json::to_writer(
+                            &mut key,
+                            &(folder.as_os_str().as_encoded_bytes(), settings),
+                        )
+                        .map_err(|error| {
+                            errors::mcp::answer_structure_failed().source(error).error()
+                        })?;
+                    }
+                    Ok(key)
+                })
+                .await
+                .map_err(read_failure)?;
+        }
+        Ok(key)
     }
 
     /// Reads one encoded part of a page, keeping transport captures separate from user views.
@@ -205,6 +242,7 @@ impl RiftMcp {
             id: params.view.clone().or_else(|| capture.clone()),
         };
         let resolved = self.retrieval_workspace(&params).await?;
+
         let owner = resolved
             .published
             .reads
@@ -226,7 +264,7 @@ impl RiftMcp {
             return retrieval_part(&answer, &publication, 0, limit).map_err(read_failure);
         }
         let selected = params.view.take();
-        let key = serde_json::to_vec(&params).map_err(transport_failure)?;
+        let key = self.retrieval_key(&params, &resolved).await?;
         if let Some(selected) = selected {
             let (result, next) = self
                 .retained_retrieval_part(selected, owner, key, after, limit)
@@ -397,10 +435,7 @@ impl RiftMcp {
     ) -> Result<rift_server::StagedSourceState, ToolFailure> {
         Ok(rift_server::StagedSourceState {
             index: self.staged_index_stat().await?,
-            configuration: match &resolved.published.configuration.file_state {
-                crate::validation::ConfigurationFileState::Captured { stat, .. } => Some(*stat),
-                crate::validation::ConfigurationFileState::MissingOrUnreadable => None,
-            },
+            configuration: resolved.published.configuration.file_state.stat(),
         })
     }
 
@@ -704,6 +739,59 @@ mod tests {
             page.text_revisions = text_revisions;
         }
         Ok((answer, next))
+    }
+
+    async fn comparison_checkouts() -> Result<
+        (tempfile::TempDir, RiftMcp, std::path::PathBuf),
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let main = root.join("main");
+        let linked = root.join("agent-a");
+        std::fs::create_dir(&main)?;
+        crate::server::hermetic_workspace(&main, "[global]\nenabled = false\n")?;
+        rift_history::fixture::init(&main);
+        std::fs::write(main.join("lib.rs"), beacon_functions(1))?;
+        rift_history::fixture::commit_all(&main, "first function");
+        std::fs::write(main.join("lib.rs"), beacon_functions(32))?;
+        rift_history::fixture::commit_all(&main, "more functions");
+        rift_history::fixture::git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                linked.to_str().ok_or("linked folder")?,
+                "HEAD",
+            ],
+        );
+        let server =
+            RiftMcp::build_settled_unwatched(&main, rift_index::WorkspaceIndexLimits::default())
+                .await?;
+        Ok((directory, server, linked))
+    }
+
+    #[tokio::test]
+    async fn a_retained_change_page_tracks_the_linked_checkout_settings()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let (_directory, server, linked) = comparison_checkouts().await?;
+        let mut request: SearchParams = serde_json::from_value(serde_json::json!({
+            "change": {
+                "from": {"revision": "HEAD~1"},
+                "to": {"worktree": linked, "revision": "HEAD"}
+            },
+            "max_results": 100
+        }))?;
+        let (first, next) = read_part(&server, request.clone(), None, 0, 4096).await?;
+        let SearchReadResult::Results(first) = first else {
+            return Err("expected the first part of the comparison".into());
+        };
+        request.view = Some(first.view.as_ref().ok_or("retained page")?.id.clone());
+        crate::server::hermetic_workspace(&linked, "[source]\nexclude = ['lib.rs']\n")?;
+        let (answer, _) = read_part(&server, request, None, next.ok_or("next part")?, 4096).await?;
+        assert!(matches!(answer, SearchReadResult::Unavailable(_)));
+        Ok(())
     }
 
     #[tokio::test]

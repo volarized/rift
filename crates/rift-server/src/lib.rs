@@ -24,8 +24,8 @@ mod traversal;
 
 pub use callee::{CalleeDeclaration, CalleePackage, CalleeRoots, PackageCallee};
 pub use change::{
-    CommitComparison, CommitPage, CommitPair, ComparedCheckout, ComparedReads, local_change,
-    search_change,
+    CommitComparison, CommitPage, CommitPair, ComparedCheckout, ComparedReads, comparison_settings,
+    local_change, search_change,
 };
 pub use configuration::{
     CONFIGURATION_FILE_BYTES_MAX, ProjectOrigin, accept_root_document, configuration_file,

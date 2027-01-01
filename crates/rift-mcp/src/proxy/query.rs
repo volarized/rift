@@ -36,7 +36,13 @@ type CollectedProducers = (
     Vec<SearchResult>,
     Vec<QueryServiceContext>,
     BTreeMap<String, u64>,
+    ProducerSettings,
 );
+
+/// Settings are local to the proxy. Keep one copy per selected folder,
+/// including worktrees and profiles, even if several services read it.
+type ProducerSettings =
+    BTreeMap<Arc<Path>, Box<rift_protocol::configuration::WorkspaceConfiguration>>;
 
 type Response = Result<CallToolResponse, rmcp::ErrorData>;
 
@@ -310,7 +316,16 @@ impl RiftProxy {
         for service in query.retrieval_requests() {
             let backends = self.candidate_backends(&service.request)?;
             combined |= service.context.as_ref().is_some_and(|context| {
-                Some(context) != parameters.context.as_ref()
+                let local_flow = parameters.context.is_none()
+                    && !query.reads_base()
+                    && query.retrieval_requests().len() == 1
+                    && service.flow_limit.is_some()
+                    && context.revision().is_some()
+                    && context.project().is_none()
+                    && context.profile().is_none()
+                    && context.package().is_none();
+                !local_flow
+                    && Some(context) != parameters.context.as_ref()
                     && !(context.package().is_some()
                         && (context.project(), context.profile())
                             == parameters.context.as_ref().map_or((None, None), |default| {
@@ -489,13 +504,30 @@ impl RiftProxy {
         limits: GraphLimits,
         params: QueryParams,
         context: rift_protocol::context::AnswerContext,
-        (selected, contexts, history): CollectedProducers,
+        (selected, contexts, history, settings): CollectedProducers,
     ) -> Result<Response, RiftError> {
         let revision = self
             .query_routes
             .combined_revision(selected.iter().map(|result| result.revision.as_ref()))?;
         served_revision(params.revision.as_ref(), revision.as_ref())?;
-        let mut key = answer_key(&query, params.language, &context, &selected)?;
+        let key = answer_key(&query, params.language, &context, &selected)?;
+        let mut key = self
+            .query_routes
+            .work(move || {
+                let mut key = key;
+                for (root, accepted) in settings {
+                    if *accepted != rift_server::load_configuration(&root)? {
+                        return Err(query_failure("project settings changed during the search"));
+                    }
+                    serde_json::to_writer(
+                        &mut key,
+                        &(root.as_os_str().as_encoded_bytes(), accepted),
+                    )
+                    .map_err(encoding_failure)?;
+                }
+                Ok(key)
+            })
+            .await?;
         key.extend(serde_json::to_vec(&(&contexts, history)).map_err(encoding_failure)?);
         if let Some(response) = self
             .retained_page(&key, &params, &context, revision.as_ref())
@@ -629,17 +661,45 @@ impl RiftProxy {
         )))
     }
 
+    async fn producer_settings(
+        &self,
+        request: &SearchParams,
+        settings: &mut ProducerSettings,
+    ) -> Result<(), RiftError> {
+        // The call route here is the service's own worktree.
+        for (_, backend) in self.candidate_backends(request)? {
+            let root = backend.query_root()?;
+            if let std::collections::btree_map::Entry::Vacant(entry) = settings.entry(root) {
+                let folder = Arc::clone(entry.key());
+                let accepted = self
+                    .query_routes
+                    .work(move || rift_server::load_configuration(&folder).map(Box::new))
+                    .await?;
+                entry.insert(accepted);
+            }
+        }
+        Ok(())
+    }
+
     async fn collect_producers_in_capture(
         &self,
         query: &GraphQuery,
     ) -> Result<Result<CollectedProducers, Box<Response>>, ProducerFailure> {
         let mut selected = Vec::new();
         let mut contexts = Vec::new();
+        let root = self.query_root()?;
+        let folder = Arc::clone(&root);
+        let accepted = self
+            .query_routes
+            .work(move || rift_server::load_configuration(&folder).map(Box::new))
+            .await?;
+        let mut settings = BTreeMap::from([(root, accepted)]);
         let mut publication = PublicationAgreement::default();
         let staged = Revision::staged();
         for (index, service) in query.retrieval_requests().iter().enumerate() {
             let (mut request, reader, route) = self.routed_producer(service, &staged).await?;
             let producer = Box::pin(async {
+                reader.producer_settings(&request, &mut settings).await?;
                 if request.pattern.is_some() && request.scope == SearchScope::All {
                     reader.combined_pattern(service, &request).await
                 } else {
@@ -720,7 +780,7 @@ impl RiftProxy {
             selected.push(*result);
         }
         let history = HISTORY_PUBLICATIONS.with(std::cell::RefCell::take);
-        Ok(Ok((selected, contexts, history)))
+        Ok(Ok((selected, contexts, history, settings)))
     }
 
     async fn routed_producer<'a>(

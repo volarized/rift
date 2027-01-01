@@ -74,6 +74,17 @@ pub(super) fn commit_conflict(params: &SearchParams) -> Option<RiftError> {
 }
 
 impl ReadService {
+    /// Rejects incompatible selectors before waiting for the history store.
+    ///
+    /// # Errors
+    /// Returns the same field refusal as [`Self::search_commits`].
+    pub fn check_commit_selectors(params: &SearchParams) -> Result<(), RiftError> {
+        if let Some(conflict) = commit_conflict(params) {
+            return conflict.fail();
+        }
+        Ok(())
+    }
+
     /// Answers one commit search from the attached history store: the commits whose
     /// message carries every term of `query`, then the ones carrying some, each group
     /// newest first. The caller waits for the history fill before reading; a store that
@@ -116,9 +127,7 @@ impl ReadService {
         check: &impl Fn() -> Result<(), RiftError>,
     ) -> Result<SearchResult, RiftError> {
         check()?;
-        if let Some(conflict) = commit_conflict(params) {
-            return conflict.fail();
-        }
+        Self::check_commit_selectors(params)?;
         self.accept_revision(params.revision.as_ref())?;
         let query = required_query(params)?;
         let limit = rows.limit(params)?;

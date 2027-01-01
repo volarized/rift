@@ -1823,8 +1823,10 @@ impl ConfigurationState {
 /// Captured stat identity of the configuration policy source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConfigurationFileState {
-    /// No readable configuration file exists.
-    MissingOrUnreadable,
+    /// There is no configuration file. Defaults apply.
+    Missing,
+    /// The file could not be opened or is not a regular file.
+    Unreadable,
     /// The selected readable file and its captured stat.
     Captured {
         path: PathBuf,
@@ -1835,8 +1837,12 @@ pub(crate) enum ConfigurationFileState {
 /// The current `rift.toml` file state. Acceptance reads bytes only when this state changes.
 pub(crate) fn configuration_file_state(root: &Path) -> ConfigurationFileState {
     let path = rift_server::configuration_file(root);
-    let Ok((_, metadata)) = rift_server::open_configuration_file(&path) else {
-        return ConfigurationFileState::MissingOrUnreadable;
+    let metadata = match rift_server::open_configuration_file(&path) {
+        Ok((_, metadata)) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ConfigurationFileState::Missing;
+        }
+        Err(_) => return ConfigurationFileState::Unreadable,
     };
     ConfigurationFileState::Captured {
         path,
@@ -1845,6 +1851,13 @@ pub(crate) fn configuration_file_state(root: &Path) -> ConfigurationFileState {
 }
 
 impl ConfigurationFileState {
+    pub(crate) fn stat(&self) -> Option<rift_protocol::file_identity::FileStat> {
+        match self {
+            Self::Captured { stat, .. } => Some(*stat),
+            Self::Missing | Self::Unreadable => None,
+        }
+    }
+
     /// Whether the file exists and holds at least one byte.
     pub(crate) fn holds_text(&self) -> bool {
         matches!(self, Self::Captured { stat, .. } if stat.length > 0)
@@ -10087,7 +10100,7 @@ impl ConfigurationState {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::ConfigurationState;
+    use super::{ConfigurationFileState, ConfigurationState};
     use crate::failure::{McpErrorExt as _, WireFailure as _};
     use rift_core::{ProjectPath, SourceVisibility};
     use rift_error::errors;
@@ -10214,12 +10227,11 @@ pub(crate) mod tests {
         LANE_ATTEMPTS_MAX, LANE_WAIT_MAX, StoreDouble, wait_for_lane_poll,
     };
     use super::{
-        ChangeSet, ConfigurationFileState, IndexState, IndexValidation, LEXICAL_COMMIT_TIMEOUT,
-        LEXICAL_COMMIT_TIMEOUT_MAX, LEXICAL_HELD_PATHS_MAX, LEXICAL_HELD_REVISIONS_MAX,
-        LEXICAL_UNIT_COMMIT_BUDGET, LexicalCommitState, LexicalLane, LexicalWrite, PathChanges,
-        PublishedWorkspace, RebuildOutcome, RebuildRequest, WorkerLanes, WorkspaceCandidate,
-        build_workspace_candidate, commit_deadline, publish_rebuild, publish_rebuild_after,
-        record_rebuild_failure, unwatched,
+        ChangeSet, IndexState, IndexValidation, LEXICAL_COMMIT_TIMEOUT, LEXICAL_COMMIT_TIMEOUT_MAX,
+        LEXICAL_HELD_PATHS_MAX, LEXICAL_HELD_REVISIONS_MAX, LEXICAL_UNIT_COMMIT_BUDGET,
+        LexicalCommitState, LexicalLane, LexicalWrite, PathChanges, PublishedWorkspace,
+        RebuildOutcome, RebuildRequest, WorkerLanes, WorkspaceCandidate, build_workspace_candidate,
+        commit_deadline, publish_rebuild, publish_rebuild_after, record_rebuild_failure, unwatched,
     };
 
     type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -15501,26 +15513,51 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn an_unreadable_configuration_reads_as_missing() -> TestResult {
+    fn an_unreadable_configuration_differs_from_an_absent_one() -> TestResult {
         use std::os::unix::fs::PermissionsExt as _;
         let directory = tempfile::tempdir()?;
+        let missing = super::configuration_file_state(directory.path());
         let path = directory.path().join("rift.toml");
         fs::write(&path, "[providers.history]\nenabled = true\n")?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o000))?;
+        let opened = rift_server::open_configuration_file(&path);
         let file_state = super::configuration_file_state(directory.path());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
-        assert_eq!(file_state, ConfigurationFileState::MissingOrUnreadable);
+        assert_eq!(missing, ConfigurationFileState::Missing);
+        match opened {
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                assert_eq!(file_state, ConfigurationFileState::Unreadable);
+            }
+            // A privileged account can read mode 000. Also exercise the
+            // refusal with a path that no account can open as a file.
+            Ok(_) => {
+                assert!(matches!(
+                    file_state,
+                    ConfigurationFileState::Captured { .. }
+                ));
+                fs::remove_file(&path)?;
+                fs::create_dir(&path)?;
+                assert_eq!(
+                    super::configuration_file_state(directory.path()),
+                    ConfigurationFileState::Unreadable
+                );
+            }
+            Err(error) => return Err(error.into()),
+        }
         Ok(())
     }
 
     #[cfg(unix)]
     #[test]
-    fn unreadable_configuration_bytes_read_as_missing() -> TestResult {
+    fn a_directory_cannot_supply_default_settings() -> TestResult {
         let directory = tempfile::tempdir()?;
+        let missing = super::configuration_file_state(directory.path());
         fs::create_dir(directory.path().join("rift.toml"))?;
-        assert_eq!(
-            super::configuration_file_state(directory.path()),
-            ConfigurationFileState::MissingOrUnreadable
+        assert_ne!(super::configuration_file_state(directory.path()), missing);
+        assert!(
+            super::ConfigurationState::accept(directory.path())
+                .accepted
+                .is_err()
         );
         Ok(())
     }

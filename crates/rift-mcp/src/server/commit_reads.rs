@@ -431,7 +431,7 @@ mod tests {
             },
             policy: 0,
             source_key: SourceStateKey::Commit,
-            configuration: ConfigurationFileState::MissingOrUnreadable,
+            configuration: ConfigurationFileState::Missing,
             documentation: rift_index::SnapshotDocumentation::LeftOut,
             memory_probe: None,
             reads: OnceLock::new(),

@@ -198,10 +198,12 @@ impl RiftMcp {
             return Ok(Vec::new());
         }
         let selection = self.source_selection();
+        let check = self.workspace_check();
         let cache = self.lanes.content_cache();
         self.lanes
             .read
             .run_while_awaited("local source text", move |ended| {
+                check()?;
                 let mut files = selection.files()?;
                 let mut outcomes = Vec::with_capacity(addresses.len());
                 for (position, address) in addresses {
@@ -213,6 +215,7 @@ impl RiftMcp {
                     });
                     outcomes.push((position, SourceOutcome::of(address, text, lines)));
                 }
+                check()?;
                 Ok(outcomes)
             })
             .await
@@ -299,16 +302,19 @@ impl RiftMcp {
         let selected = connection_source(address).map_err(|error| refused(error.to_string()))?;
         let request = ReadSourceParams::bytes(selected);
         let deadline = self.request_deadline().await;
-        let resolved = self
-            .published_for_revisions(
-                wire::ErrorPhase::Read,
-                deadline,
-                crate::server::StoreRead::Code,
-            )
-            .await
-            .map_err(ErrorData::from)?;
+        let read = crate::server::StoreRead::Code;
+        let resolved = if address.namespace() == SourceNamespace::Local
+            && address.selector("revision").is_some()
+        {
+            self.revision_workspace(deadline, read).await
+        } else {
+            self.published_for_revisions(wire::ErrorPhase::Read, deadline, read)
+                .await
+        }
+        .map_err(ErrorData::from)?;
         let result = if address.namespace() == SourceNamespace::Local {
             let selection = self.source_selection();
+            let check = self.workspace_check();
             let cache = self.lanes.content_cache();
             let reads = std::sync::Arc::clone(&resolved.published.reads);
             #[cfg(test)]
@@ -316,14 +322,17 @@ impl RiftMcp {
             self.lanes
                 .read
                 .run_while_awaited("local source bytes", move |ended| {
+                    check()?;
                     let policy = selection.policy_of(&request.uri)?;
-                    reads.read_source_until(&request, &policy, &cache, &|| {
+                    let answer = reads.read_source_until(&request, &policy, &cache, &|| {
                         #[cfg(test)]
                         if let Some(observe) = &observe {
                             observe(ended);
                         }
                         ended.is_cancelled()
-                    })
+                    })?;
+                    check()?;
+                    Ok(answer)
                 })
                 .await
                 .map_err(|error| refused(error.to_string()))?

@@ -830,6 +830,29 @@ fn pattern_search(scope_input: &str) -> TestResult<CallToolRequestParams> {
         .with_arguments(serde_json::from_value(json!({"query": statement}))?))
 }
 
+#[tokio::test]
+async fn a_local_flow_at_a_commit_reaches_the_server() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    rift_history::fixture::init(primary.path());
+    std::fs::write(
+        primary.path().join("index.ts"),
+        "export function caller() {}\n",
+    )?;
+    rift_history::fixture::commit_all(primary.path(), "add caller");
+    let proxy = proxy_with_api(primary.path(), registered.path())?;
+    let (local, _connection) = connect_recording_upstream(&proxy).await?;
+    let request =
+        CallToolRequestParams::new("search").with_arguments(serde_json::from_value(json!({
+            "query": "SELECT ?target { SERVICE :flows { ?flow :context 'revision=HEAD'; \
+                      :from <rift://symbol/typescript/index#caller>; :steps ?step . \
+                      ?step :index ?index; :value ?target } }"
+        }))?);
+    proxy.query_forward(&request).await??;
+    assert_eq!(tools(&local), ["search"]);
+    Ok(())
+}
+
 /// A query over several projects reads through its searches alone: each other part is refused
 /// by name before a project is asked.
 #[tokio::test]
@@ -1428,6 +1451,45 @@ async fn combined_pages_stop_waiting_for_a_worker_after_the_producers_answer() -
             "{text}"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_combined_page_tracks_the_registered_projects_settings() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let root = registered.path();
+    rift_history::fixture::init(root);
+    std::fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+    rift_history::fixture::commit_all(root, "first beacon");
+    let proxy = proxy_with_api(primary.path(), root)?;
+    let recording = RecordingUpstream {
+        pinned: true,
+        ..RecordingUpstream::default()
+    };
+    let (_api, _connection) = connect_upstream(&proxy.backends["api"], recording).await?;
+    let request = selected_search(
+        "worktree=.",
+        &[":pattern 'beacon'; :context 'project=api&worktree=.&revision=HEAD';"],
+    )?;
+    proxy.query_forward(&request).await??;
+    let key = || {
+        proxy
+            .query_routes
+            .retained
+            .lock()
+            .expect("pages")
+            .last()
+            .expect("a retained search")
+            .key
+            .clone()
+    };
+    let first = key();
+    proxy.query_forward(&request).await??;
+    assert_eq!(first, key());
+    std::fs::write(root.join("rift.toml"), "[source]\nexclude = ['other.rs']\n")?;
+    proxy.query_forward(&request).await??;
+    assert_ne!(first, key());
     Ok(())
 }
 
@@ -2755,7 +2817,7 @@ async fn a_changed_index_restarts_both_staged_services_from_the_first() -> TestR
             continue;
         }
         let rows = rows?;
-        let (rows, _, _) = rows.map_err(|error| format!("{error:?}"))?;
+        let (rows, _, _, _) = rows.map_err(|error| format!("{error:?}"))?;
         assert_eq!(rows.len(), 2);
         for service in rows {
             let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &service.results[0].hit

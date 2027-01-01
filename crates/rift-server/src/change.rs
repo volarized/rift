@@ -36,6 +36,28 @@ mod unreadable;
 use reexports::{NameAddresses, NameChange};
 use unreadable::Unreadable;
 
+/// Accepts the settings of each checkout a comparison selects, in side order.
+///
+/// # Errors
+/// Returns the refusal of either selector or configuration.
+pub fn comparison_settings(
+    root: &Path,
+    change: &ChangeSelection,
+) -> Result<[(PathBuf, WorkspaceConfiguration); 2], RiftError> {
+    let mut configurations = BTreeMap::new();
+    let mut configured = |folder: &Path| {
+        configurations
+            .entry(folder.to_path_buf())
+            .or_insert_with(|| crate::load_configuration(folder))
+            .clone()
+    };
+    crate::search::validate_change_sides(change)?;
+    let mut select = |side: &LocalState| {
+        crate::configuration::captured_source_root(root, side, &mut configured)
+    };
+    Ok([select(&change.from)?, select(&change.to)?])
+}
+
 /// The state one checkout published, and the configuration it was captured under.
 #[derive(Clone, Debug)]
 pub struct ComparedCheckout {
@@ -514,18 +536,29 @@ impl SelectedSide {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Side<'a>, RiftError> {
         let visible = rift_index::RevisionPaths::build(&self.root, &self.visibility)?;
-        // A template is read under the component that names it. The published index names the
-        // component that no edit touched: it is read with the compared files, and since it is
-        // the same on both sides, it is not compared itself.
+        // A checkout can be empty or have entirely different component owners.
+        // On a committed side of a Git comparison discover owners in that tree.
+        // Only the changed paths themselves enter the comparison.
+        let committed = repository_form && self.selector.revision.is_some();
+        let published = published.filter(|_| !committed);
         let mut asked = paths.clone();
-        asked.extend(
-            published
-                .into_iter()
-                .flat_map(WorkspaceIndex::component_templates)
-                .filter(|(_, template)| paths.contains(template.as_str()))
-                .map(|(component, _)| component.as_str().to_owned())
-                .filter(|component| visible.includes(component)),
-        );
+        if committed && self.held.is_none() {
+            asked.extend(
+                rift_analysis::FrameworkContext::template_inputs(
+                    paths.iter().map(String::as_str),
+                    self.files.keys().map(String::as_str),
+                )
+                .map(str::to_owned),
+            );
+        } else if let Some(index) = published {
+            asked.extend(
+                index
+                    .component_templates()
+                    .filter(|(_, template)| paths.contains(template.as_str()))
+                    .map(|(component, _)| component.as_str().to_owned())
+                    .filter(|component| visible.includes(component)),
+            );
+        }
         let forms = (repository_form && self.selected.is_none())
             .then(|| {
                 stored_forms::StoredForms::of(
