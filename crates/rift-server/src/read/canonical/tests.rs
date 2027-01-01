@@ -3,6 +3,51 @@ use rift_core::{SourceVisibility, TextFileInclusion};
 use rift_index::WorkspaceIndexLimits;
 use rift_protocol::configuration::HistoryConfiguration;
 
+thread_local! {
+    pub(super) static VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn exact_name_search_visits_only_the_selected_symbols() -> Result<(), RiftError> {
+    use rift_search::sparql::{GraphLimits, GraphQuery};
+
+    let root = tempfile::tempdir().expect("workspace");
+    std::fs::write(
+        root.path().join("entry.py"),
+        "def beacon(): pass\ndef other(): pass\ndef another(): pass\n",
+    )
+    .expect("functions");
+    std::fs::write(root.path().join("entry.js"), "export function beacon() {}")
+        .expect("same name in another language");
+    let reads = ReadService::build(
+        root.path(),
+        WorkspaceIndexLimits::default(),
+        &SourceVisibility::default(),
+        &TextFileInclusion::default(),
+        HistoryConfiguration::default(),
+    )?;
+    let input = reads.local_search_view_input()?;
+    for pattern in [
+        "VALUES ?n { 'beacon' 'missing' } ?s a :Symbol; :name ?n; :language 'python'",
+        "?s :name 'beacon'; :language 'python'",
+    ] {
+        let query = GraphQuery::parse(
+            &format!("SELECT DISTINCT ?s {{ {pattern} }} ORDER BY ?s"),
+            &GraphLimits::default(),
+        )?;
+        let selection = query.symbol_selection().expect("symbol query");
+        VISITED.set(0);
+        let names = selected_objects(&input.material.index, selection)
+            .map(|(_, symbol)| {
+                symbol.map(|s| (s.facts().name(), s.facts().language().identity_segment()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(VISITED.get(), 1, "{pattern}");
+        assert_eq!(names, [("beacon", "python".to_owned())]);
+    }
+    Ok(())
+}
+
 fn fixture(
     metadata: bool,
 ) -> (

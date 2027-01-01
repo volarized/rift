@@ -945,13 +945,19 @@ impl WorkspaceIndex {
             .chain(shadowed.iter().flat_map(|path| below.declared_in(path)))
             .chain(recorded)
             .collect::<BTreeSet<_>>();
+        let mut failures = Vec::new();
         for identity in touched {
-            selected.insert(identity.clone(), self.select_object(identity, below));
+            let choice = self.select_object(identity, below);
+            if matches!(&choice, Selected::Recovered(object) if object.is_err()) {
+                failures.push(identity.clone());
+            }
+            selected.insert(identity.clone(), choice);
         }
         declarations.under = Some(DeclarationsUnder {
             base: Arc::clone(below),
             shadowed: Arc::clone(shadowed),
             selected,
+            failures,
         });
         Ok(())
     }
@@ -2035,6 +2041,8 @@ pub(super) struct DeclarationsUnder {
     /// The object of every symbol the base's directory alone cannot answer for: one the
     /// overlay holds a record of, and one with a declaration in a shadowed path.
     selected: BTreeMap<SymbolAddress, Selected>,
+    /// Failed assemblies have no declaration name to look up.
+    failures: Vec<SymbolAddress>,
 }
 
 /// The object that answers for one symbol, chosen among the visible records of both
@@ -2098,7 +2106,7 @@ impl RecordNames {
         let mut names = Self::default();
         let mut first = Vec::with_capacity(graph.record_count());
         for (pos, row) in rows.iter().enumerate() {
-            let Some((_, Some(id))) = graph.record_state(pos) else {
+            let Some((_, id)) = graph.record_state(pos) else {
                 continue;
             };
             if !row.readable {
@@ -2115,7 +2123,9 @@ impl RecordNames {
             for alias in members.filter(|alias| *alias != name) {
                 names.other.entry(alias.into()).or_default().push(pos);
             }
-            if !id.as_str().contains('#') {
+            if let Some(id) = id
+                && !id.as_str().contains('#')
+            {
                 let specifier = id.path().specifier();
                 if specifier != name {
                     names
@@ -2131,22 +2141,17 @@ impl RecordNames {
         names
     }
 
-    fn collect<'a>(
+    fn visit(
         &self,
-        graph: &'a rift_provider::NormalizedGraph,
+        graph: &rift_provider::NormalizedGraph,
         names: &[&str],
-        out: &mut BTreeSet<&'a SymbolAddress>,
+        mut add: impl FnMut(&usize),
     ) {
         let first = |pos: usize| {
             graph
                 .record_member_facts(pos)
                 .find_map(|(_, facts)| facts.map(rift_core::PortableSymbolFacts::name))
                 .expect("indexed name")
-        };
-        let mut add = |&pos: &usize| {
-            if let Some((_, Some(id))) = graph.record_state(pos) {
-                out.insert(id);
-            }
         };
         self.failures.iter().for_each(&mut add);
         for &name in names {
@@ -2478,18 +2483,64 @@ impl SymbolDeclarations {
         }
     }
 
-    pub(super) fn named<'a>(&'a self, names: &[&str], out: &mut BTreeSet<&'a SymbolAddress>) {
+    pub(super) fn named<'a>(
+        &'a self,
+        names: &[&str],
+        accepts: &impl Fn(&SymbolAddress, &rift_provider::NormalizedGraph, usize) -> bool,
+        out: &mut BTreeSet<&'a SymbolAddress>,
+    ) {
         if let Some(records) = &self.records {
-            records.names.collect(records.semantics.graph(), names, out);
+            let graph = records.semantics.graph();
+            records.names.visit(graph, names, |&pos| {
+                let Some((_, Some(id))) = graph.record_state(pos) else {
+                    return;
+                };
+                if !records.readable(pos) || accepts(id, graph, pos) {
+                    out.insert(id);
+                }
+            });
         }
         if let Some(under) = &self.under {
-            under.base.named(names, out);
-            // These objects were assembled from both layers. Their names can
-            // differ from the first declaration of either original record.
-            out.extend(under.selected.iter().filter_map(|(id, selected)| {
-                matches!(selected, Selected::Recovered(_)).then_some(id)
-            }));
+            under.base.named(names, accepts, out);
+            // Both directories include every member name, including aliases
+            // of objects assembled from the two layers.
+            out.extend(&under.failures);
         }
+    }
+
+    /// The provider runs for matching records without an address, in provider order.
+    pub(super) fn named_unidentified(
+        &self,
+        names: &[&str],
+        language: Option<&str>,
+    ) -> BTreeSet<usize> {
+        let mut found = BTreeSet::new();
+        if let Some(records) = &self.records {
+            let graph = records.semantics.graph();
+            records.names.visit(graph, names, |&pos| {
+                if matches!(graph.record_state(pos), Some((_, None)))
+                    && language.is_none_or(|language| {
+                        graph.record_member_facts(pos).any(|(_, facts)| {
+                            facts.is_some_and(|facts| {
+                                facts.language().identity_segment() == language
+                            })
+                        })
+                    })
+                    && let Some(record) = graph.record_at(pos)
+                {
+                    for key in record.contributions() {
+                        let symbol = key.reference().symbol();
+                        if let Ok(i) = self
+                            .unidentified
+                            .binary_search_by(|range| self.provider[range.start].0.cmp(symbol))
+                        {
+                            found.insert(i);
+                        }
+                    }
+                }
+            });
+        }
+        found
     }
 
     /// The objects of both layers in address order, none of them assembled yet.

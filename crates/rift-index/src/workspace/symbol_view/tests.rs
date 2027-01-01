@@ -767,7 +767,7 @@ fn a_named_read_checks_only_the_matching_records() {
     let view = index.symbol_view().expect("view");
     let calls = std::cell::Cell::new(0);
     let entries = view
-        .objects_matching_names(&["entry_42"], |_, facts| {
+        .objects_matching_names(&["entry_42"], None, |_, facts| {
             calls.set(calls.get() + 1);
             facts.name() == "entry_42"
         })

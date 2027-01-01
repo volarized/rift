@@ -416,6 +416,7 @@ impl WorkspaceSymbolView {
     pub fn objects_matching_names<'view, F>(
         &'view self,
         names: &[&str],
+        language: Option<&str>,
         select: F,
     ) -> impl Iterator<
         Item = (
@@ -427,12 +428,40 @@ impl WorkspaceSymbolView {
         F: Fn(&SymbolAddress, &PortableSymbolFacts) -> bool + 'view,
     {
         let mut candidates = BTreeSet::new();
-        self.declarations.named(names, &mut candidates);
+        let accepts = |id: &SymbolAddress, graph: &NormalizedGraph, pos| {
+            language.is_none_or(|value| {
+                // A declaration can type a value in another language. Read the
+                // language of each source, including the module's own file.
+                (!id.as_str().contains('#') && id.language().identity_segment() == value)
+                    || graph.record_member_facts(pos).any(|(binding, facts)| {
+                        binding
+                            .and_then(|source| self.source_language(source.unit().key().as_str()))
+                            .or_else(|| facts.map(PortableSymbolFacts::language))
+                            .is_some_and(|source| source.identity_segment() == value)
+                    })
+                    // A recovered object's other layer may supply the language.
+                    || self.declarations.recovered(id).is_some()
+            })
+        };
+        self.declarations.named(names, &accepts, &mut candidates);
         candidates
             .into_iter()
             .filter_map(|id| self.declarations.object(id))
             .filter(move |(identity, object)| object.may_state(|facts| select(identity, facts)))
             .map(|(id, object)| (id, object.read(id).as_ref().map_err(Clone::clone)))
+    }
+
+    fn source_language(&self, path: &str) -> Option<&Language> {
+        self.files
+            .get(path)
+            .map(|file| file.syntax().language())
+            .or_else(|| {
+                let under = self.under.as_ref()?;
+                if under.shadowed.contains(path) {
+                    return None;
+                }
+                under.base.source_language(path)
+            })
     }
 
     /// Whether the captured object inventory covers all sources selected for indexing.
@@ -441,12 +470,17 @@ impl WorkspaceSymbolView {
         self.identity_complete && self.declarations.all_established()
     }
 
-    /// Iterates captured objects with a declaration whose canonical identity is unestablished.
+    /// Declaration facts of unestablished objects in provider order. A symbol
+    /// projection needs neither the references nor the edges of these records.
     ///
     /// # Errors
     /// Returns the original provider failure when captured facts cannot be assembled.
-    pub fn unestablished_objects(&self) -> impl Iterator<Item = Result<ReadableSymbol, RiftError>> {
-        self.unestablished(Vec::new())
+    pub fn unestablished_declarations<'view>(
+        &'view self,
+        names: Option<&[&str]>,
+        language: Option<&str>,
+    ) -> impl Iterator<Item = Result<ReadableSymbol, RiftError>> + use<'view> {
+        self.unestablished(Vec::new(), names, language)
     }
 
     /// The unestablished objects of this view's own files, then the base's. A declaration
@@ -454,16 +488,25 @@ impl WorkspaceSymbolView {
     fn unestablished<'view>(
         &'view self,
         hidden: Vec<&'view BTreeSet<ProjectPath>>,
+        names: Option<&[&str]>,
+        language: Option<&str>,
     ) -> Box<dyn Iterator<Item = Result<ReadableSymbol, RiftError>> + 'view> {
         let below = self.under.as_ref().map(|under| {
             let mut hidden = hidden.clone();
             hidden.push(under.shadowed.as_ref());
-            under.base.unestablished(hidden)
+            under.base.unestablished(hidden, names, language)
         });
-        let own = self
-            .declarations
-            .unidentified
-            .iter()
+        let ranges = &self.declarations.unidentified;
+        let selected: Box<dyn Iterator<Item = _> + 'view> = match names {
+            Some(names) => Box::new(
+                self.declarations
+                    .named_unidentified(names, language)
+                    .into_iter()
+                    .map(|i| &ranges[i]),
+            ),
+            None => Box::new(ranges.iter()),
+        };
+        let own = selected
             .map(|range| &self.declarations.provider[range.clone()])
             .filter(move |rows| {
                 !rows
@@ -471,7 +514,11 @@ impl WorkspaceSymbolView {
                     .any(|(_, (path, _))| hidden.iter().any(|paths| paths.contains(path)))
             })
             .map(|rows| {
-                ReadableSymbol::assembled_by(&self.semantics, rows[0].0.as_str())
+                self.semantics
+                    .record_position(rows[0].0.as_str())
+                    .and_then(|pos| self.semantics.graph().record_at(pos))
+                    .and_then(|record| self.semantics.assembled_declaration_facts(&record))
+                    .and_then(ReadableSymbol::new)
                     .ok_or_else(|| errors::index::workspace_provider().error())
             });
         Box::new(own.chain(below.into_iter().flatten()))
