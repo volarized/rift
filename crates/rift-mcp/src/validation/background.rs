@@ -1071,6 +1071,46 @@ mod tests {
     use super::*;
     use crate::validation::tests::{initial_preparation_context, pinned_workspace};
 
+    /// A worker waiting for file comparisons can take a failure from the same pool.
+    #[tokio::test]
+    async fn a_publication_comparison_can_run_a_background_failure() -> TestResult {
+        let directory = pinned_workspace()?;
+        std::fs::write(directory.path().join("lib.rs"), "pub fn current() {}\n")?;
+        let (context, _invalidations) = stable_context(directory.path())?;
+        let pool = &context.lanes.collection.rayon_pool;
+        assert_eq!(pool.current_num_threads(), 1);
+        let validation = Arc::clone(&context.validation);
+        let published = Arc::clone(&context.published);
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (start, queued) = std::sync::mpsc::channel();
+        let (done, finished) = tokio::sync::oneshot::channel();
+        pool.spawn(move || {
+            let entry = super::super::enter_publication(&validation, &published, |_, _| {
+                let _ = started.send(());
+                Ok(queued.recv().ok().and_then(|()| rayon::yield_now()))
+            });
+            let _ = done.send((entry.answer, entry.state.failure.is_some()));
+        });
+
+        let bound = Duration::from_secs(5);
+        tokio::time::timeout(bound, ready).await??;
+        let failure = CheckFailure::new(Some(0), errors::server::read_cancelled().error());
+        let mut recording = std::pin::pin!(failure.publish(&context));
+        tokio::select! {
+            biased;
+            () = &mut recording => return Err("the only worker is comparing files".into()),
+            () = tokio::task::yield_now() => {}
+        }
+        assert_eq!(context.lanes.validation.operations.available_permits(), 0);
+        start.send(())?;
+        let result = tokio::time::timeout(bound, finished)
+            .await
+            .map_err(|_| "background failure blocked the worker comparing files")??;
+        assert_eq!(result, (Some(rayon::Yield::Executed), true));
+        recording.await;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_read_can_run_the_queued_check_and_return_while_it_waits()
     -> Result<(), Box<dyn std::error::Error>> {

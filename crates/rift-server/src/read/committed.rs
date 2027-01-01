@@ -429,17 +429,29 @@ impl ReadService {
     ///
     /// Returns an error for an unavailable repository, a commit that cannot be indexed within
     /// bounds, and a cancelled build.
-    #[rift_tracing::timed("index.prepare_commit", component = "index")]
     pub fn prepare_commit(&self, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<(), RiftError> {
-        // A waiting writer would hold back the comparisons that arrive, so none waits here.
-        let _comparisons = loop {
-            if let Ok(comparisons) = self.commit_trees.comparisons.try_write() {
-                break comparisons;
-            }
+        while !self.try_prepare_commit(cancelled)? {
             if cancelled() {
                 return errors::server::read_cancelled().fail();
             }
             std::thread::sleep(COMPARISON_PAUSE);
+        }
+        Ok(())
+    }
+
+    /// Prepare the commit as in [`Self::prepare_commit`], or answer false if a
+    /// comparison is using it. A worker must stay free to run that comparison.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::prepare_commit`].
+    #[rift_tracing::timed("index.prepare_commit", component = "index")]
+    pub fn try_prepare_commit(
+        &self,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<bool, RiftError> {
+        let Ok(_comparisons) = self.commit_trees.comparisons.try_write() else {
+            return Ok(false);
         };
         // Before the first phase as well: the build of a save can have begun meanwhile.
         if cancelled() {
@@ -447,7 +459,7 @@ impl ReadService {
         }
         // The comparison that just ended can have read the commit under other rules.
         let Some(rules) = self.commit_trees.expected_rules() else {
-            return Ok(());
+            return Ok(true);
         };
         let head = RevisionId("HEAD".to_owned());
         self.named_commit_index(&head, &rules, cancelled)?;
@@ -456,7 +468,7 @@ impl ReadService {
         if self.is_comparison_waiting() {
             self.named_commit_index(&head, &rules, cancelled)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// How many commits this snapshot reads from the index in memory.

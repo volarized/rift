@@ -18,7 +18,7 @@ use rift_protocol::configuration::{SERVER_WORKSPACES_MAX, ServerConfiguration};
 use rift_tracing::RunningLogDrain;
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
-use tokio::sync::{Mutex as AsyncMutex, OnceCell};
+use tokio::sync::{Mutex as AsyncMutex, OnceCell, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tower_service::Service as _;
@@ -195,6 +195,7 @@ async fn serve_repository(
         limits,
         checkout,
         lanes,
+        identity_checks: WorkspaceIdentity::pool()?,
         stop: stop.clone(),
         worktree_changes: Arc::default(),
         build_gate: AsyncMutex::new(()),
@@ -300,9 +301,25 @@ async fn start_worktree_activity(registry: &RepositoryWorkspaceRegistry, stop: &
 struct WorkspaceIdentity {
     root: same_file::Handle,
     git: Option<(PathBuf, same_file::Handle)>,
+    checking: std::sync::Mutex<Option<watch::Sender<bool>>>,
 }
 
 impl WorkspaceIdentity {
+    /// File identity checks must stay available when index work occupies every
+    /// compute and Tokio blocking thread. One slow root occupies at most one worker.
+    fn pool() -> Result<rayon::ThreadPool, RiftError> {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .thread_name(|index| format!("rift-workspace-identity-{index}"))
+            .build()
+            .map_err(|error| {
+                errors::server::read_task()
+                    .operation("workspace identity thread")
+                    .detail(error.to_string())
+                    .error()
+            })
+    }
+
     fn open(root: &Path) -> std::io::Result<Self> {
         let git = root
             .ancestors()
@@ -313,7 +330,53 @@ impl WorkspaceIdentity {
         Ok(Self {
             root: same_file::Handle::from_path(root)?,
             git,
+            checking: std::sync::Mutex::default(),
         })
+    }
+
+    fn checking(&self) -> std::sync::MutexGuard<'_, Option<watch::Sender<bool>>> {
+        self.checking
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Share a queued or running check, even if its first caller left. Remove
+    /// it before sending the answer so the next request checks the disk again.
+    async fn check(
+        self: &Arc<Self>,
+        pool: &rayon::ThreadPool,
+        compare: impl FnOnce(&Self) -> bool + Send + 'static,
+    ) -> Result<bool, watch::error::RecvError> {
+        let mut answer = {
+            let mut checking = self.checking();
+            if let Some(sender) = checking.as_ref() {
+                sender.subscribe()
+            } else {
+                let (sender, answer) = watch::channel(false);
+                *checking = Some(sender);
+                let identity = Arc::clone(self);
+                pool.spawn(move || {
+                    // Skip queued work if all callers left before it started.
+                    if identity
+                        .checking()
+                        .take_if(|sender| sender.is_closed())
+                        .is_some()
+                    {
+                        return;
+                    }
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        compare(&identity)
+                    }));
+                    let sender = identity.checking().take();
+                    if let (Ok(matches), Some(sender)) = (result, sender) {
+                        let _ = sender.send(matches);
+                    }
+                });
+                answer
+            }
+        };
+        answer.changed().await?;
+        Ok(*answer.borrow())
     }
 
     fn matches(&self, root: &Path) -> bool {
@@ -393,6 +456,7 @@ pub(crate) struct RepositoryWorkspaceRegistry {
     limits: WorkspaceIndexLimits,
     checkout: BuildCheckout,
     lanes: WorkerLanes,
+    identity_checks: rayon::ThreadPool,
     stop: CancellationToken,
     /// Wakes its waiters when a new worktree or a `HEAD` move stored new activity, and when
     /// `[server] workspaces` was raised.
@@ -539,6 +603,12 @@ impl RepositoryWorkspaceRegistry {
     /// a job client and a proxy classify, the limit refusal with the limit and the held
     /// count; every other one is its status and its text.
     async fn refusal_response(&self, refusal: (StatusCode, &'static str)) -> Response {
+        rift_tracing::warn!(
+            component = "mcp",
+            status = refusal.0.as_u16(),
+            refusal = refusal.1,
+            "repository request refused"
+        );
         if refusal == WORKSPACE_CHANGING {
             crate::http::WorkspaceRefusal::Changing.response()
         } else if refusal == WORKSPACE_HELD {
@@ -585,11 +655,12 @@ impl RepositoryWorkspaceRegistry {
         .await
         .is_err()
         {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "workspace service unavailable",
-            )
-                .into_response();
+            return self
+                .refusal_response((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "workspace service unavailable",
+                ))
+                .await;
         }
         match service.call(request).await {
             Ok(response) => response.map(Body::new),
@@ -1194,10 +1265,30 @@ impl RepositoryWorkspaceRegistry {
         Ok(workspace)
     }
 
+    /// A stored workspace can reopen while its previous owner stops.
+    /// Join any check of that identity before taking the build gate.
+    async fn reopening_lease(
+        &self,
+        root: &Path,
+    ) -> Result<Option<WorkspaceLease>, (StatusCode, &'static str)> {
+        let releasing = self.workspaces.lock().await.releasing.get(root).cloned();
+        let Some((identity, lease)) = releasing else {
+            return Ok(None);
+        };
+        let Some(lease) = lease.upgrade() else {
+            return Ok(None);
+        };
+        if !self.same_root(&identity, root).await? {
+            return Err(WORKSPACE_CHANGING);
+        }
+        Ok(Some((lease, identity)))
+    }
+
     async fn build_workspace(
         &self,
         root: PathBuf,
     ) -> Result<RepositoryWorkspace, (StatusCode, &'static str)> {
+        let reopening = self.reopening_lease(&root).await?;
         let timeout = crate::storage::REFUSAL_CLOSE_BOUND;
         // The election claim runs under a read permit taken before the gate: the gate
         // orders the claim and the storage open of the workspaces built at once, never a
@@ -1217,7 +1308,6 @@ impl RepositoryWorkspaceRegistry {
             return Err(Self::stopping());
         }
         let lease_root = root.clone();
-        let releasing = self.workspaces.lock().await.releasing.get(&root).cloned();
         let (lease, root_identity) = self
             .lanes
             .read
@@ -1225,7 +1315,7 @@ impl RepositoryWorkspaceRegistry {
                 permit,
                 "workspace.election",
                 self.stop.clone(),
-                move |_, _| Ok(reopen_workspace(&lease_root, releasing)),
+                move |_, _| Ok(reopening.map_or_else(|| claim_workspace(&lease_root), Ok)),
             )
             .await
             .map_err(|_| Self::stopping())??;
@@ -1305,6 +1395,20 @@ impl RepositoryWorkspaceRegistry {
         })
     }
 
+    async fn same_root(
+        &self,
+        identity: &Arc<WorkspaceIdentity>,
+        root: &Path,
+    ) -> Result<bool, (StatusCode, &'static str)> {
+        let root = root.to_path_buf();
+        tokio::select! {
+            biased;
+            () = self.stop.cancelled() => Err(Self::stopping()),
+            result = identity.check(&self.identity_checks, move |identity| identity.matches(&root)) =>
+                result.map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "workspace identity check failed")),
+        }
+    }
+
     /// Marks one request active on the built workspace `cell` holds for `root`, and
     /// answers what `select` takes of it.
     async fn active_workspace<Selected>(
@@ -1313,16 +1417,8 @@ impl RepositoryWorkspaceRegistry {
         cell: &Arc<OnceCell<RepositoryWorkspace>>,
         select: impl FnOnce(&RepositoryWorkspace) -> Selected,
     ) -> Result<(Selected, RepositoryRequestActivity), (StatusCode, &'static str)> {
-        let identity = Arc::clone(&cell.get().ok_or(WORKSPACE_CHANGING)?.root_identity);
-        let current_root = root.to_path_buf();
-        // These two file identity checks must reach the handler even when publication
-        // and syntax writes occupy every Tokio blocking thread. Take no read permit.
-        let same_root = tokio::select! {
-            biased;
-            () = self.stop.cancelled() => return Err(Self::stopping()),
-            result = crate::blocking::on_pool(&self.lanes.read.rayon_pool, move || identity.matches(&current_root)) =>
-                result.map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "workspace identity check failed"))?,
-        };
+        let identity = &cell.get().ok_or(WORKSPACE_CHANGING)?.root_identity;
+        let same_root = self.same_root(identity, root).await?;
         let mut workspaces = self.workspaces.lock().await;
         if !workspaces
             .get(root)
@@ -2017,32 +2113,13 @@ fn warn_not_stored(error: &RiftError) {
     );
 }
 
-/// A stored workspace can reopen while the previous owner finishes stopping.
-fn reopen_workspace(
-    root: &Path,
-    releasing: Option<ReleasingWorkspace>,
-) -> Result<WorkspaceLease, (StatusCode, &'static str)> {
-    if let Some((identity, lease)) = releasing
-        && let Some(lease) = lease.upgrade()
-    {
-        return if identity.matches(root) {
-            Ok((lease, identity))
-        } else {
-            Err(WORKSPACE_CHANGING)
-        };
-    }
-    claim_workspace(root).map(|(lease, identity)| (Arc::new(lease), identity))
-}
-
 /// Claims storage only after retaining the identities its workspace will serve.
-fn claim_workspace(
-    root: &Path,
-) -> Result<(ElectionGuard, Arc<WorkspaceIdentity>), (StatusCode, &'static str)> {
+fn claim_workspace(root: &Path) -> Result<WorkspaceLease, (StatusCode, &'static str)> {
     let identity = WorkspaceIdentity::open(root)
         .map(Arc::new)
         .map_err(|_| WORKSPACE_CHANGING)?;
     claim(root)
-        .map(|lease| (lease, identity))
+        .map(|lease| (Arc::new(lease), identity))
         .map_err(|_| WORKSPACE_HELD)
 }
 
@@ -2985,7 +3062,12 @@ mod tests {
             }))
             .send()
             .await?;
-        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::OK,
+            "{}",
+            response.text().await?
+        );
         let answer: serde_json::Value = response.json().await?;
         assert_eq!(answer["id"], serde_json::json!(7), "{answer}");
         assert_eq!(
@@ -7400,6 +7482,103 @@ mod tests {
         })
     }
 
+    #[tokio::test]
+    async fn a_stalled_identity_check_is_shared_and_leaves_other_workspaces_free()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = super::WorkspaceIdentity::pool()?;
+        let first = tempfile::tempdir()?;
+        let second = tempfile::tempdir()?;
+        let slow = Arc::new(super::WorkspaceIdentity::open(first.path())?);
+        let other = Arc::new(super::WorkspaceIdentity::open(second.path())?);
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        // Drop the first caller as soon as the worker starts the check.
+        tokio::select! {
+            result = slow.check(&pool, move |_| {
+                let _ = started.send(());
+                let _ = held.recv();
+                false
+            }) => panic!("the check must still be running: {result:?}"),
+            ready = tokio::time::timeout(STEP_MAX, ready) => ready??,
+        }
+
+        let mut joined = std::pin::pin!(slow.check(&pool, |_| true));
+        let root = second.path().to_path_buf();
+        tokio::select! {
+            biased;
+            result = &mut joined => panic!("a second check ran: {result:?}"),
+            answer = tokio::time::timeout(STEP_MAX, other.check(&pool, move |identity| identity.matches(&root))) => {
+                assert!(answer.map_err(|_| "one stalled root blocked another workspace")??);
+            }
+        }
+        drop(release);
+        assert!(!tokio::time::timeout(STEP_MAX, joined).await??);
+        assert!(slow.check(&pool, |_| true).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_queued_identity_check_with_no_callers_skips_the_disk()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
+        let directory = tempfile::tempdir()?;
+        let identity = Arc::new(super::WorkspaceIdentity::open(directory.path())?);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        pool.spawn(move || {
+            let _ = started.send(());
+            let _ = held.recv();
+        });
+        tokio::time::timeout(STEP_MAX, ready).await??;
+        let (read, opened) = tokio::sync::oneshot::channel();
+        tokio::select! {
+            biased;
+            result = identity.check(&pool, move |_| read.send(()).is_ok()) => panic!("worker is busy: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        drop(release);
+        assert!(tokio::time::timeout(STEP_MAX, opened).await?.is_err());
+        assert!(identity.check(&pool, |_| true).await?);
+        Ok(())
+    }
+
+    /// A disconnected client can leave work running until its next cancellation
+    /// check. A new connection can list tools while every worker is still busy.
+    #[tokio::test]
+    async fn a_new_connection_lists_tools_while_cancelled_reads_finish()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = committed_workspace(directory.path())?;
+        let server = repository_server(&root).await?;
+        let registry = server.repository_workspaces.as_ref().ok_or("registry")?;
+        let http = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .build()?;
+        assert_repository_tools_list(&http, &server, &root).await?;
+
+        let mut releases = Vec::new();
+        for _ in 0..registry.lanes.read.rayon_pool.current_num_threads() {
+            let lane = registry.lanes.read.clone();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            releases.push(release);
+            let caller = tokio::spawn(async move {
+                lane.run_while_awaited("held read", move |_| {
+                    let _ = started.send(());
+                    let _ = held.recv();
+                    Ok(())
+                })
+                .await
+            });
+            tokio::time::timeout(STEP_MAX, ready).await??;
+            caller.abort();
+            assert!(caller.await.is_err_and(|error| error.is_cancelled()));
+        }
+        assert_repository_tools_list(&http, &server, &root).await?;
+        drop(releases);
+        stop_server(server).await
+    }
+
     /// The wait to find a retained workspace is part of the index deadline.
     #[tokio::test(start_paused = true)]
     async fn repository_routing_spends_the_index_deadline() -> Result<(), Box<dyn std::error::Error>>
@@ -7421,6 +7600,24 @@ mod tests {
                 "repository admission timed out"
             )
         );
+
+        let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+        let response = registry.refusal_response(refused).await;
+        drop(recorder);
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        let records = drain.queued_records();
+        let mut refusals = records
+            .iter()
+            .filter(|record| record.message() == "repository request refused");
+        let record = refusals.next().ok_or("missing admission refusal")?;
+        assert!(refusals.next().is_none());
+        assert_eq!(record.level(), "warn");
+        let fields: serde_json::Value = serde_json::from_str(record.fields())?;
+        assert_eq!(fields["status"], "503");
+        assert_eq!(fields["refusal"], "repository admission timed out");
         Ok(())
     }
 
@@ -7968,6 +8165,7 @@ mod tests {
             peers: crate::peers::PeerIndexes::new(root),
             authority_root: root.to_path_buf(),
             common_directory: root.to_path_buf(),
+            identity_checks: super::WorkspaceIdentity::pool()?,
             lanes: crate::blocking::WorkerLanes::for_configuration(
                 &server_configuration,
                 Some(root),
