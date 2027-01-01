@@ -564,6 +564,7 @@ fn rust_module_path_facts_restore_exact_source_and_keep_old_facts_unknown() {
     for mutation in 0..4 {
         let mut invalid = captured.clone();
         let symbol = &mut invalid.symbols[0];
+        let item_range = symbol.item_range;
         let Some(rift_syntax::RustModulePath::Literal { path, range }) = &mut symbol.module_path
         else {
             panic!("literal module path");
@@ -571,7 +572,7 @@ fn rust_module_path_facts_restore_exact_source_and_keep_old_facts_unknown() {
         match mutation {
             0 => "other.rs".clone_into(path),
             1 => range.end += 1,
-            2 => *range = symbol.item_range,
+            2 => *range = item_range,
             _ => symbol.kind = "function",
         }
         assert!(SyntaxFacts::from_parts(source, SyntaxLimits::default(), invalid).is_err());
@@ -603,6 +604,7 @@ fn python_overload_import_and_decorator_ranges_restore_without_inventing_old_fac
     for mutation in 0..5 {
         let mut invalid = captured.clone();
         let symbol = &mut invalid.symbols[position];
+        let item_range = symbol.item_range;
         let Some(rift_syntax::PythonOverload::Overload {
             import_statement,
             module,
@@ -616,8 +618,8 @@ fn python_overload_import_and_decorator_ranges_restore_without_inventing_old_fac
         match mutation {
             0 => *module = *binding,
             1 => *imported = Some(*binding),
-            2 => *decorator = symbol.item_range,
-            3 => import_statement.end = symbol.item_range.end,
+            2 => *decorator = item_range,
+            3 => import_statement.end = item_range.end,
             _ => symbol.kind = "class",
         }
         assert!(SyntaxFacts::from_parts(source, SyntaxLimits::default(), invalid).is_err());

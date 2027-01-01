@@ -59,7 +59,11 @@ pub(super) fn declarations(
             .into_iter()
             .chain(symbol.name_range.iter_mut())
             .chain(symbol.body_range.iter_mut())
-            .chain(symbol.documentation_ranges.iter_mut())
+            .chain(
+                std::sync::Arc::make_mut(&mut symbol.attributes)
+                    .documentation_ranges
+                    .iter_mut(),
+            )
         {
             range.start = range.start.checked_add(start)?;
             range.end = range.end.checked_add(start)?;

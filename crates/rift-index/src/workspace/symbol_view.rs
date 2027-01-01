@@ -170,7 +170,7 @@ impl SymbolDeclarations {
         identity: &SymbolAddress,
         offset: usize,
         limit: usize,
-    ) -> (impl Iterator<Item = &(ProjectPath, usize)>, usize) {
+    ) -> (impl Iterator<Item = &super::Binding>, usize) {
         let total = self.bindings(identity).count();
         let page = self.bindings(identity).skip(offset).take(limit);
         (page, total)
@@ -613,7 +613,7 @@ impl WorkspaceSymbolView {
             .filter(move |rows| {
                 !rows
                     .iter()
-                    .any(|(_, (path, _))| hidden.iter().any(|paths| paths.contains(path)))
+                    .any(|(_, (path, _))| hidden.iter().any(|paths| paths.contains(path.as_ref())))
             })
             .map(|rows| {
                 self.semantics

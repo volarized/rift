@@ -809,10 +809,6 @@ fn qualified_symbol(
         ),
         container: (!qualification.is_empty()).then(|| qualification.to_owned()),
         name: declaration.name,
-        kind: declaration.kind,
-        syntax_element_kind: grammar.node_kind_for_id(syntax_element.kind_id()),
-        kinds: declaration.kinds,
-        visibility: declaration.visibility,
         range: ByteRange {
             start,
             end: item_range.end,
@@ -820,13 +816,19 @@ fn qualified_symbol(
         item_range,
         name_range: rules.name_range(visited_syntax_element)?,
         body_range: declaration.body_range,
-        signatures: Arc::from(signatures),
-        documentation: Arc::from(declaration.documentation),
-        documentation_ranges: declaration.documentation_ranges,
-        module_path: rules.module_path(visited, text)?,
-        python_overload: rules.python_overload(visited, text)?.map(Box::new),
-        rust_structural_impl: rules.rust_structural_impl(syntax_element),
-        ecmascript_implicit_export: rules.ecmascript_implicit_export(visited),
+        attributes: std::sync::Arc::new(crate::SyntaxAttributes {
+            kind: declaration.kind,
+            syntax_element_kind: grammar.node_kind_for_id(syntax_element.kind_id()),
+            kinds: declaration.kinds,
+            visibility: declaration.visibility,
+            signatures: Arc::from(signatures),
+            documentation: Arc::from(declaration.documentation),
+            documentation_ranges: declaration.documentation_ranges,
+            module_path: rules.module_path(visited, text)?,
+            python_overload: rules.python_overload(visited, text)?.map(Box::new),
+            rust_structural_impl: rules.rust_structural_impl(syntax_element),
+            ecmascript_implicit_export: rules.ecmascript_implicit_export(visited),
+        }),
     })
 }
 

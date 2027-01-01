@@ -328,14 +328,17 @@ impl EditShift {
             qualified_name,
             declaration_ordinal,
             container,
-            kind,
-            syntax_element_kind,
-            kinds,
-            visibility,
             range,
             item_range,
             name_range,
             body_range,
+            attributes,
+        } = old;
+        let crate::SyntaxAttributes {
+            kind,
+            syntax_element_kind,
+            kinds,
+            visibility,
             signatures,
             documentation,
             documentation_ranges,
@@ -343,7 +346,7 @@ impl EditShift {
             python_overload,
             rust_structural_impl,
             ecmascript_implicit_export,
-        } = old;
+        } = attributes.as_ref();
         *name == new.name
             && *qualified_name == new.qualified_name
             && *declaration_ordinal == new.declaration_ordinal
@@ -1093,14 +1096,17 @@ fn declares_alike(
         qualified_name,
         declaration_ordinal,
         container,
-        kind,
-        syntax_element_kind,
-        kinds,
-        visibility,
         range,
         item_range,
         name_range,
         body_range,
+        attributes,
+    } = old;
+    let crate::SyntaxAttributes {
+        kind,
+        syntax_element_kind,
+        kinds,
+        visibility,
         signatures,
         documentation,
         documentation_ranges,
@@ -1109,7 +1115,7 @@ fn declares_alike(
         python_overload: _,
         rust_structural_impl: _,
         ecmascript_implicit_export,
-    } = old;
+    } = attributes.as_ref();
     let edited_inside = match EcmaScriptSymbolKind::parse(kind) {
         Some(EcmaScriptSymbolKind::Function | EcmaScriptSymbolKind::Method) => true,
         Some(EcmaScriptSymbolKind::Variable) => {

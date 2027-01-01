@@ -15,6 +15,8 @@
 //! terms, signature, documentation - and never the declaration's own source,
 //! which is a range of that file text.
 
+use std::sync::Arc;
+
 use rift_core::constants::SOURCE_ADDRESS_PREFIX;
 use rift_core::{Language, PackageIdentity, ProjectPath, SourceUnitId};
 
@@ -261,9 +263,9 @@ impl DocumentKind {
 ///
 /// The key addresses the document inside its own index and travels through
 /// every ranking input, so fusion compares identities without ever resolving
-/// one.
+/// one. The input, its projection and the fused order share the key bytes.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct DocumentIdentity(String);
+pub struct DocumentIdentity(Arc<str>);
 
 impl serde::Serialize for DocumentIdentity {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -291,7 +293,7 @@ impl DocumentIdentity {
                 .subject("identity")
                 .fail();
         }
-        Ok(Self(value))
+        Ok(Self(value.into()))
     }
 
     /// Places a ranking identity in a defining scope.
@@ -304,7 +306,7 @@ impl DocumentIdentity {
             write!(&mut identity, "{}:{value}", value.len())
                 .expect("String accepts formatted fields");
         }
-        Self(identity)
+        Self(identity.into())
     }
 
     /// The identity one package declaration is addressed by: its source unit and the
@@ -336,7 +338,7 @@ impl DocumentIdentity {
     /// could set a number off, so a part has a kind of its own and equals no path.
     #[must_use]
     pub fn for_file_part(path: &ProjectPath, part: usize) -> Self {
-        Self(format!("{FILE_PART_PREFIX}{}/{part}", path.as_str()))
+        Self(format!("{FILE_PART_PREFIX}{}/{part}", path.as_str()).into())
     }
 
     /// The path of the split file this identity names a part of, or `None` for an identity
@@ -366,7 +368,7 @@ impl DocumentIdentity {
     /// The identity, owned.
     #[must_use]
     pub fn into_inner(self) -> String {
-        self.0
+        self.0.to_string()
     }
 }
 

@@ -153,7 +153,7 @@ impl<T> OccurrenceRows<T> {
     pub(super) fn take_unsealed(&mut self) -> Vec<T> {
         assert!(self.chunks.is_empty(), "local pass has no sealed rows");
         let mut rows = std::mem::take(&mut self.open);
-        shrink_spare(&mut rows);
+        rows.shrink_to_fit();
         rows
     }
 
@@ -167,6 +167,7 @@ impl<T> OccurrenceRows<T> {
         if self.open.is_empty() {
             return None;
         }
+        self.open.shrink_to_fit();
         let rows = Arc::new(std::mem::take(&mut self.open));
         Some(self.append_chunk(rows))
     }
@@ -244,7 +245,7 @@ impl<T> OccurrenceRows<T> {
         self.chunks = chunks;
         self.sealed_len = sealed_len;
         self.open.retain(&keep);
-        shrink_spare(&mut self.open);
+        self.open.shrink_to_fit();
         before
     }
 
@@ -346,12 +347,6 @@ impl OccurrenceRows {
         at(self, path)
             .zip(at(other, path))
             .is_some_and(|(left, right)| Arc::ptr_eq(left, right))
-    }
-}
-
-pub(super) fn shrink_spare<T>(rows: &mut Vec<T>) {
-    if rows.capacity() - rows.len() > rows.len() / 8 {
-        rows.shrink_to_fit();
     }
 }
 
@@ -555,6 +550,17 @@ mod tests {
         assert_eq!(starts, [0, 2]);
         assert_eq!(after.len(), 2);
         assert!(Arc::ptr_eq(&base.chunks[0].rows, &after.chunks[0].rows));
+    }
+
+    #[test]
+    fn sealed_occurrences_keep_only_occupied_slots() {
+        let mut open = Vec::with_capacity(65);
+        open.extend((0..64).map(occurrence));
+        let mut rows = OccurrenceRows::from(open);
+        let held = rows.seal().expect("sealed chunk");
+        assert_eq!(held.len(), 64);
+        assert_eq!(held.capacity(), held.len());
+        assert_eq!(held[63], occurrence(63));
     }
 
     #[test]

@@ -4069,7 +4069,8 @@ struct LeftOutReads {
     rust_manifests: OnceLock<BTreeMap<ProjectPath, Option<usize>>>,
 }
 
-type Binding = (ProjectPath, usize);
+// Both directories and every declaration in a file share one path.
+type Binding = (Arc<ProjectPath>, usize);
 type DeclarationRows<K> = Vec<(K, Binding)>;
 
 #[cfg(test)]
@@ -8151,7 +8152,7 @@ impl WorkspaceIndex {
     /// them.
     fn order_keys<'index>(
         &'index self,
-        bindings: &[(ProjectPath, usize)],
+        bindings: &[Binding],
         definition_ranks: impl FnOnce(&[&rift_core::Contribution]) -> Vec<u8>,
     ) -> Vec<Option<DeclarationOrder<'index>>> {
         let declared = bindings
@@ -8300,7 +8301,7 @@ impl WorkspaceIndex {
             .files
             .own()
             .values()
-            .map(|file| file.syntax().symbols().len())
+            .map(|file| self.semantics.placed_syntax(file).symbols().len())
             .sum();
         declarations.provider.reserve_exact(count);
         declarations.canonical.reserve_exact(count);
@@ -8329,6 +8330,7 @@ impl WorkspaceIndex {
                     .inserted
                     .insert(file.path().clone(), inserted.into_boxed_slice());
             }
+            let path = Arc::new(file.path().clone());
             let mut addresses = Vec::with_capacity(symbols.len());
             for (index, symbol) in symbols.iter().enumerate() {
                 let provider = symbol.provider_address(&segment, file.path().as_str());
@@ -8336,12 +8338,12 @@ impl WorkspaceIndex {
                 let key = self.semantics.declaration_key(&provider)?;
                 declarations
                     .provider
-                    .push((key, (file.path().clone(), index)));
+                    .push((key, (Arc::clone(&path), index)));
                 addresses.push(identity.clone());
                 if let Some(identity) = identity {
                     declarations
                         .canonical
-                        .push((identity, (file.path().clone(), index)));
+                        .push((identity, (Arc::clone(&path), index)));
                 }
             }
             if !addresses.is_empty() {
@@ -8356,10 +8358,9 @@ impl WorkspaceIndex {
         let mut start = 0;
         for rows in declarations.provider.chunk_by(|a, b| a.0 == b.0) {
             let end = start + rows.len();
-            if rows
-                .iter()
-                .any(|(_, (path, position))| declarations.addresses[path][*position].is_none())
-            {
+            if rows.iter().any(|(_, (path, position))| {
+                declarations.addresses[path.as_ref()][*position].is_none()
+            }) {
                 declarations.unidentified.push(start..end);
             }
             start = end;
@@ -21082,6 +21083,48 @@ mod tests {
                 .map(rift_protocol::identity::SymbolAddress::as_str),
             Some("rift://symbol/python/fastapi#serve")
         );
+    }
+
+    #[test]
+    fn declaration_directories_share_the_path_of_each_file() {
+        let directory = tempfile::tempdir().expect("workspace");
+        fs::write(
+            directory.path().join("Cargo.toml"),
+            "[package]\nname='example'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+        )
+        .expect("manifest");
+        fs::write(
+            directory.path().join("lib.rs"),
+            "pub fn one() {} pub fn two() {}",
+        )
+        .expect("file");
+        let index = WorkspaceIndex::build(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+        )
+        .expect("index");
+        let declarations = index.declarations().expect("declarations");
+        let mut providers = declarations
+            .provider
+            .iter()
+            .map(|(_, (path, _))| path)
+            .filter(|path| path.as_str() == "lib.rs");
+        let first = providers.next().expect("first declaration");
+        assert!(Arc::ptr_eq(
+            first,
+            providers.next().expect("second declaration")
+        ));
+        let canonical = declarations
+            .canonical
+            .iter()
+            .map(|(_, (path, _))| path)
+            .filter(|path| path.as_str() == "lib.rs")
+            .collect::<Vec<_>>();
+        assert!(canonical.len() >= 2);
+        assert!(canonical.iter().all(|path| Arc::ptr_eq(first, path)));
+        assert_eq!(size_of::<Binding>(), 2 * size_of::<usize>());
     }
 
     #[test]

@@ -886,7 +886,7 @@ impl WorkspaceIndex {
             let identity = &rows[0].0;
             let shared = below
                 .bindings(identity)
-                .filter(|(path, _)| !shadowed.contains(path))
+                .filter(|(path, _)| !shadowed.contains(path.as_ref()))
                 .cloned()
                 .collect::<Vec<_>>();
             if shared.is_empty() {
@@ -2378,9 +2378,9 @@ impl SymbolDeclarations {
         read: impl FnOnce(&'held Self) -> Box<dyn Iterator<Item = &'held Binding> + 'held>,
     ) -> Box<dyn Iterator<Item = &'held Binding> + 'held> {
         match &self.under {
-            Some(under) => {
-                Box::new(read(&under.base).filter(|(path, _)| !under.shadowed.contains(path)))
-            }
+            Some(under) => Box::new(
+                read(&under.base).filter(|(path, _)| !under.shadowed.contains(path.as_ref())),
+            ),
             None => Box::new(std::iter::empty()),
         }
     }

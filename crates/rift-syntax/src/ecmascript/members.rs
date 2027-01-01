@@ -641,10 +641,14 @@ fn record_aliases(
             item_range: range,
             name_range: Some(alias),
             body_range: None,
-            signatures: Arc::default(),
-            documentation: Arc::default(),
-            documentation_ranges: Vec::new(),
-            ..target.clone()
+            declaration_ordinal: target.declaration_ordinal,
+            container: target.container.clone(),
+            attributes: std::sync::Arc::new(crate::SyntaxAttributes {
+                signatures: Arc::default(),
+                documentation: Arc::default(),
+                documentation_ranges: Vec::new(),
+                ..(*target.attributes).clone()
+            }),
         });
         aliases.push(StaticMemberAlias {
             name: alias,
@@ -902,10 +906,6 @@ fn method(
         qualified_name,
         declaration_ordinal: 0,
         container: Some(container),
-        kind: declaration.kind,
-        syntax_element_kind: Some(EcmaScriptNodeKind::AssignmentExpression.as_str()),
-        kinds: declaration.kinds,
-        visibility: None,
         range: ByteRange {
             start,
             end: item_range.end,
@@ -913,13 +913,19 @@ fn method(
         item_range,
         name_range: Some(extract::byte_range(function.name)?),
         body_range: declaration.body_range,
-        signatures: Arc::from(signatures),
-        documentation: Arc::from(declaration.documentation),
-        documentation_ranges: declaration.documentation_ranges,
-        module_path: None,
-        python_overload: None,
-        rust_structural_impl: false,
-        ecmascript_implicit_export: false,
+        attributes: std::sync::Arc::new(crate::SyntaxAttributes {
+            kind: declaration.kind,
+            syntax_element_kind: Some(EcmaScriptNodeKind::AssignmentExpression.as_str()),
+            kinds: declaration.kinds,
+            visibility: None,
+            signatures: Arc::from(signatures),
+            documentation: Arc::from(declaration.documentation),
+            documentation_ranges: declaration.documentation_ranges,
+            module_path: None,
+            python_overload: None,
+            rust_structural_impl: false,
+            ecmascript_implicit_export: false,
+        }),
     })
 }
 

@@ -117,17 +117,6 @@ pub struct SyntaxSymbol {
     /// The containing symbol's qualified name; `None` for a declaration at
     /// the top level of the file.
     pub container: Option<String>,
-    /// The provider's kind word, such as `function`, carried on the wire
-    /// unchanged.
-    pub kind: &'static str,
-    /// Grammar syntax element kind for the exact declaration range, when one matches.
-    pub syntax_element_kind: Option<&'static str>,
-    /// Portable categories this declaration falls into, in the provider's
-    /// declared order.
-    pub kinds: Vec<SymbolKind>,
-    /// Authored visibility spelling, such as `pub(crate)`; `None` when the
-    /// language states no visibility.
-    pub visibility: Option<String>,
     /// Complete declaration byte range, extended over attached outer
     /// attributes and outer doc comments.
     pub range: ByteRange,
@@ -139,6 +128,39 @@ pub struct SyntaxSymbol {
     /// The implementation part: the grammar's body or value field; `None`
     /// for a declaration without one.
     pub body_range: Option<ByteRange>,
+    /// Fields that declarations of the same kind often have in common.
+    #[serde(flatten)]
+    pub attributes: Arc<SyntaxAttributes>,
+}
+
+impl std::ops::Deref for SyntaxSymbol {
+    type Target = SyntaxAttributes;
+
+    fn deref(&self) -> &Self::Target {
+        &self.attributes
+    }
+}
+
+impl std::ops::DerefMut for SyntaxSymbol {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.attributes)
+    }
+}
+
+/// Declaration details shared within a file when every field agrees.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct SyntaxAttributes {
+    /// The provider's kind word, such as `function`, carried on the wire
+    /// unchanged.
+    pub kind: &'static str,
+    /// Grammar syntax element kind for the exact declaration range, when one matches.
+    pub syntax_element_kind: Option<&'static str>,
+    /// Portable categories this declaration falls into, in the provider's
+    /// declared order.
+    pub kinds: Vec<SymbolKind>,
+    /// Authored visibility spelling, such as `pub(crate)`; `None` when the
+    /// language states no visibility.
+    pub visibility: Option<String>,
     /// Callable forms this declaration renders as: its header before the
     /// implementation, or its whole text when it has none. Empty for a
     /// declaration the grammar does not mark callable.
@@ -157,6 +179,46 @@ pub struct SyntaxSymbol {
     /// Whether an ECMAScript declaration stands in an ambient file, module or namespace body
     /// that exports each declaration implicitly: one with no export list or assignment.
     pub ecmascript_implicit_export: bool,
+}
+
+/// Keep one example of each kind. Compare the entire value before sharing,
+/// including language-specific facts. No table outlives the file walk.
+fn share_attributes(symbols: &mut [SyntaxSymbol]) {
+    let mut examples = HashMap::new();
+    let mut signatures = None;
+    let mut documentation = None;
+    for symbol in symbols {
+        let plain = symbol.signatures.is_empty() && symbol.documentation.is_empty();
+        let key = (symbol.kind, symbol.syntax_element_kind);
+        if plain
+            && let Some(sample) = examples.get(&key)
+            && *sample == symbol.attributes
+        {
+            Arc::clone_from(&mut symbol.attributes, sample);
+            continue;
+        }
+        // Distinct declarations can still share their empty slices. Avoid
+        // copying an earlier publication's attributes to do so.
+        if let Some(attributes) = Arc::get_mut(&mut symbol.attributes) {
+            share_empty(&mut attributes.signatures, &mut signatures);
+            share_empty(&mut attributes.documentation, &mut documentation);
+        }
+        if plain {
+            examples
+                .entry(key)
+                .or_insert_with(|| Arc::clone(&symbol.attributes));
+        }
+    }
+}
+
+fn share_empty<T>(slice: &mut Arc<[T]>, sample: &mut Option<Arc<[T]>>) {
+    if slice.is_empty() {
+        if let Some(held) = sample {
+            Arc::clone_from(slice, held);
+        } else {
+            *sample = Some(Arc::clone(slice));
+        }
+    }
 }
 
 impl SyntaxSymbol {
@@ -1020,6 +1082,7 @@ impl SyntaxDocument {
             }
         }
         let macro_invocations = captured.or_else(|| Self::invocations(&language, &syntax_elements));
+        share_attributes(&mut symbols);
         let (left_out_symbols, left_out_declarations) = leave_out_refused_names(&mut symbols);
         Self {
             path,
@@ -1338,21 +1401,23 @@ impl SyntaxFacts {
             qualified_name: name.to_owned(),
             declaration_ordinal: 0,
             container: None,
-            kind: crate::web_component::MODULE,
-            syntax_element_kind: None,
-            kinds: vec![SymbolKind::Module],
-            visibility: None,
             range,
             item_range: range,
             name_range: None,
             body_range: Some(range),
-            signatures: Arc::from([]),
-            documentation: Arc::from([]),
-            documentation_ranges: Vec::new(),
-            module_path: None,
-            python_overload: None,
-            rust_structural_impl: false,
-            ecmascript_implicit_export: false,
+            attributes: Arc::new(SyntaxAttributes {
+                kind: crate::web_component::MODULE,
+                syntax_element_kind: None,
+                kinds: vec![SymbolKind::Module],
+                visibility: None,
+                signatures: Arc::from([]),
+                documentation: Arc::from([]),
+                documentation_ranges: Vec::new(),
+                module_path: None,
+                python_overload: None,
+                rust_structural_impl: false,
+                ecmascript_implicit_export: false,
+            }),
         };
         Arc::make_mut(&mut self).symbols.insert(0, component);
         self
@@ -1450,21 +1515,23 @@ impl SyntaxFacts {
             qualified_name: qualified.as_str().to_owned(),
             container: None,
             name: name.to_owned(),
-            kind: RustSymbolKind::Module.as_str(),
-            syntax_element_kind: Some(RustGrammarSyntaxKind::SourceFile.as_str()),
-            kinds: vec![SymbolKind::Module],
-            visibility: None,
             range,
             item_range: range,
             name_range: None,
             body_range: Some(range),
-            signatures: Arc::from([]),
-            documentation: Arc::from([]),
-            documentation_ranges: Vec::new(),
-            module_path: None,
-            python_overload: None,
-            rust_structural_impl: false,
-            ecmascript_implicit_export: false,
+            attributes: std::sync::Arc::new(crate::SyntaxAttributes {
+                kind: RustSymbolKind::Module.as_str(),
+                syntax_element_kind: Some(RustGrammarSyntaxKind::SourceFile.as_str()),
+                kinds: vec![SymbolKind::Module],
+                visibility: None,
+                signatures: Arc::from([]),
+                documentation: Arc::from([]),
+                documentation_ranges: Vec::new(),
+                module_path: None,
+                python_overload: None,
+                rust_structural_impl: false,
+                ecmascript_implicit_export: false,
+            }),
         })
     }
 
@@ -1740,7 +1807,12 @@ impl SyntaxFacts {
         self.syntax_limits
     }
 
-    pub(crate) fn restored(parts: crate::SyntaxFactsParts, limits: crate::SyntaxLimits) -> Self {
+    pub(crate) fn restored(
+        mut parts: crate::SyntaxFactsParts,
+        limits: crate::SyntaxLimits,
+    ) -> Self {
+        share_attributes(&mut parts.symbols);
+        share_attributes(&mut parts.left_out_symbols);
         Self {
             origin: parts.origin,
             shipped_language: crate::ShippedLanguage::of(&parts.language),
@@ -1826,21 +1898,23 @@ mod tests {
             qualified_name: qualified_name.to_owned(),
             declaration_ordinal: 0,
             container: None,
-            kind: "mapping_entry",
-            syntax_element_kind: None,
-            kinds: Vec::new(),
-            visibility: None,
             range,
             item_range: range,
             name_range: None,
             body_range: None,
-            signatures: Arc::from([]),
-            documentation: Arc::from([]),
-            documentation_ranges: Vec::new(),
-            module_path: None,
-            python_overload: None,
-            rust_structural_impl: false,
-            ecmascript_implicit_export: false,
+            attributes: std::sync::Arc::new(crate::SyntaxAttributes {
+                kind: "mapping_entry",
+                syntax_element_kind: None,
+                kinds: Vec::new(),
+                visibility: None,
+                signatures: Arc::from([]),
+                documentation: Arc::from([]),
+                documentation_ranges: Vec::new(),
+                module_path: None,
+                python_overload: None,
+                rust_structural_impl: false,
+                ecmascript_implicit_export: false,
+            }),
         }
     }
 
@@ -2290,6 +2364,58 @@ mod tests {
     fn test_an_empty_symbol_list_stays_empty() {
         let document = document(&[]);
         assert!(document.symbols().is_empty());
+    }
+
+    #[test]
+    fn declaration_slices_charge_their_reference_counts_once() {
+        use get_size2::{GetSize, StandardTracker};
+        let item = symbol("key", 0);
+        let strings = item.name.capacity() + item.qualified_name.capacity();
+        let pointers = 2 * size_of::<usize>();
+        // One allocation for the attributes and one for each empty slice.
+        let (bytes, seen) = item.get_heap_size_with_tracker(StandardTracker::new());
+        assert_eq!(
+            bytes,
+            strings + size_of::<super::SyntaxAttributes>() + 3 * pointers
+        );
+        assert_eq!(item.get_heap_size_with_tracker(seen).0, strings);
+    }
+
+    #[test]
+    fn different_declarations_share_empty_slices_in_one_file() {
+        let mut rows = [symbol("one", 0), symbol("two", 1)];
+        rows[1].visibility = Some("public".to_owned());
+        super::share_attributes(&mut rows);
+        assert_ne!(rows[0].visibility, rows[1].visibility);
+        assert!(Arc::ptr_eq(&rows[0].signatures, &rows[1].signatures));
+        assert!(Arc::ptr_eq(&rows[0].documentation, &rows[1].documentation));
+    }
+
+    #[test]
+    fn declarations_share_repeated_attributes_but_keep_their_own_ranges() {
+        let facts = document(&["key"; 1024]).into_facts();
+        let symbols = facts.symbols();
+        let bytes = rift_protocol::retained_vector_material(
+            &facts.symbols,
+            get_size2::StandardTracker::new(),
+        )
+        .0;
+        assert!(
+            bytes < 224 * symbols.len(),
+            "{bytes} bytes for {} declarations",
+            symbols.len()
+        );
+        let mut changed = symbols[0].clone();
+        changed.visibility = Some("public".to_owned());
+        assert_ne!(changed.visibility, symbols[0].visibility);
+        for (ordinal, row) in symbols.iter().enumerate() {
+            assert_eq!(row.declaration_ordinal, ordinal);
+            assert_eq!(
+                row.range.start,
+                u64::try_from(ordinal).expect("ordinal fits")
+            );
+            assert!(row.visibility.is_none());
+        }
     }
 
     #[test]

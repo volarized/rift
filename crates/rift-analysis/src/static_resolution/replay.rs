@@ -39,7 +39,7 @@ use super::javascript::ModuleContext;
 use super::javascript_scopes::Scopes;
 use super::javascript_stages::{EcmaScriptPasses, EcmaScriptStep, valid_steps};
 use super::manifest_files::{HeldManifests, ManifestFiles};
-use super::occurrence_rows::{PRIMARY_ROWS_HEADER, PrimaryRows, hidden_usage_charge, shrink_spare};
+use super::occurrence_rows::{PRIMARY_ROWS_HEADER, PrimaryRows, hidden_usage_charge};
 use super::places::{Places, States};
 use super::python_edges::{PythonPasses, PythonStep};
 use super::rust::{
@@ -1298,7 +1298,7 @@ impl Entry {
             return false;
         }
         if let Some(rows) = Arc::get_mut(rows) {
-            shrink_spare(rows);
+            rows.shrink_to_fit();
         }
         let entry = Arc::make_mut(entry);
         let prior = entry.primary_rows.as_ref().map_or(0, PrimaryWitness::bytes);

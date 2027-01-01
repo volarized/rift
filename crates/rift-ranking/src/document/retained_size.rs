@@ -12,7 +12,15 @@ impl GetSize for DocumentIdentity {
     }
 
     fn get_heap_size_with_tracker<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
-        self.0.get_heap_size_with_tracker(tracker)
+        // A key is nonempty. Zero means this tracker has already counted
+        // the string and its two reference counts.
+        let (bytes, tracker) = self.0.get_heap_size_with_tracker(tracker);
+        let counts = if bytes == 0 {
+            0
+        } else {
+            2 * size_of::<usize>()
+        };
+        (bytes.saturating_add(counts), tracker)
     }
 }
 
