@@ -2169,6 +2169,253 @@ impl super::WorkCapacity for CountedTurns {
     }
 }
 
+fn index_with_pressure(
+    root: &Path,
+    pressure: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> Result<crate::WorkspaceIndex, Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+
+    let cache = WorkspaceContentCache::default().with_workers(
+        Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build()?),
+        u64::MAX,
+        Arc::clone(pressure),
+        |_| Some(Box::new(())),
+        || false,
+        || Some(Box::new(())),
+    );
+    let index = crate::WorkspaceIndex::build_with_languages_cancellable_and_cache(
+        root,
+        crate::WorkspaceIndexLimits::default(),
+        &SourceVisibility::default(),
+        &TextFileInclusion::default(),
+        &rift_core::LanguageFileSelections::default(),
+        &cache,
+        &|| false,
+    )?;
+    Ok(index)
+}
+
+#[test]
+fn a_joined_write_stops_between_files_and_rolls_back() -> TestResult {
+    use std::sync::Arc;
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    // Four equal steps over eight files give the row step two units.
+    let files = Arc::new(crate::FileProgress::over(8));
+    let view = view(tmp.path(), "joined")?.with_files(Arc::clone(&files), crate::WriteStep::Rows);
+    let cancel = || files.read().0 >= 1;
+    let wait = super::BusyWait::new(&cancel);
+    let stage = view
+        .stage((None, None), ("tree", None), 2, &wait)?
+        .ok_or("stage")?;
+    let a = ProjectPath::new("a.rs")?;
+    let b = ProjectPath::new("b.rs")?;
+    let error = stage
+        .write(&[put(&a, "a"), put(&b, "b")], &wait)
+        .expect_err("the first file cancelled the second");
+    assert_eq!(
+        error.slug(),
+        rift_error::errors::index::workspace_cancelled::SLUG
+    );
+    assert_eq!(files.read(), (1, 8));
+    let rows: i64 = view.read("count staged paths", |db| {
+        db.query_row("SELECT count(*) FROM repo_paths", [], |row| row.get(0))
+    })?;
+    assert_eq!(rows, 0);
+    assert!(view.head()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn cancellation_before_publication_leaves_the_checkout_unchanged() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let view = view(tmp.path(), "cancel")?;
+    let cancelled = std::cell::Cell::new(false);
+    let cancel = || cancelled.get();
+    let wait = super::BusyWait::new(&cancel);
+    let stage = view
+        .stage((None, None), ("tree", None), 2, &wait)?
+        .ok_or("stage")?;
+    let a = ProjectPath::new("a.rs")?;
+    let b = ProjectPath::new("b.rs")?;
+    assert!(stage.write(&[put(&a, "a"), put(&b, "b")], &wait)?);
+    let error = stage
+        .publish(&wait, |_, _| {
+            // The last rows are ready but the checkout has not advanced yet.
+            cancelled.set(true);
+            Ok(())
+        })
+        .expect_err("a cancelled generation must not become the head");
+    assert_eq!(
+        error.slug(),
+        rift_error::errors::index::workspace_cancelled::SLUG
+    );
+    assert!(view.head()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn the_joined_write_releases_a_replaced_file_before_deriving_it_again() -> TestResult {
+    use crate::workspace::RETAINED_BEFORE_EDIT;
+    use std::fmt::Write as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct Edit {
+        index: Arc<crate::WorkspaceIndex>,
+        path: ProjectPath,
+        turns: Arc<CountedTurns>,
+    }
+    impl super::PublicationEdits for Edit {
+        fn pending(
+            &self,
+            revision: &crate::WorkspaceRevision,
+        ) -> Option<(Arc<crate::WorkspaceIndex>, BTreeSet<ProjectPath>)> {
+            if revision == self.index.revision() {
+                return None;
+            }
+            // Both files were projected. Only the first fitted in the write.
+            assert_eq!(self.turns.projections.load(Ordering::SeqCst), 2);
+            Some((Arc::clone(&self.index), BTreeSet::from([self.path.clone()])))
+        }
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    init(root);
+    std::fs::write(root.join("a.rs"), "fn first() {}")?;
+    commit_all(root, "first");
+    let mut source = String::new();
+    for at in 0..8_000 {
+        writeln!(source, "fn f{at:04}(){{}}")?;
+    }
+    std::fs::write(root.join("b.rs"), source)?;
+    let pressure = Arc::new(AtomicUsize::new(0));
+    let first = index_with_pressure(root, &pressure)?;
+    let replacement = "fn replacement() {}";
+    std::fs::write(root.join("b.rs"), replacement)?;
+    let edit = Edit {
+        index: Arc::new(index_with_pressure(root, &pressure)?),
+        path: ProjectPath::new("b.rs")?,
+        turns: Arc::new(CountedTurns::default()),
+    };
+    pressure.store(1, Ordering::Release);
+    RETAINED_BEFORE_EDIT.set(None);
+    let capacity: Arc<dyn super::WorkCapacity> = Arc::<CountedTurns>::clone(&edit.turns);
+    let work = super::PublicationWork {
+        capacity: Some(&capacity),
+        edits: Some(&edit),
+        transaction: super::TransactionBounds {
+            units_max: 16,
+            bytes_max: usize::MAX,
+        },
+        ..super::PublicationWork::default()
+    };
+    let written = first.publish_repository_generation_on(
+        "replace",
+        (
+            super::RepositoryLexicalBounds {
+                unit_bytes_max: 65_536,
+            },
+            work,
+        ),
+        true,
+        None,
+        (&SourceVisibility::default(), 1),
+        (&Arc::default(), &|| false),
+    )?;
+    assert_eq!(written.as_ref(), Some(edit.index.revision()));
+    assert_eq!(RETAINED_BEFORE_EDIT.get(), Some(0));
+    assert_eq!(edit.turns.projections.load(Ordering::SeqCst), 3);
+    let store = view(root, "replace")?;
+    let head = store.head()?.ok_or("head")?;
+    assert_eq!(
+        store
+            .file(head.id, &edit.path)?
+            .ok_or("replacement")?
+            .source,
+        replacement
+    );
+    Ok(())
+}
+
+/// A shortage of memory limits projection to one file at a time. Small
+/// completed projections can still share a database transaction.
+#[test]
+fn pressure_keeps_projection_serial_but_commits_small_files_together() -> TestResult {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    init(root);
+    for n in 0..48 {
+        std::fs::write(
+            root.join(format!("unit{n}.rs")),
+            format!("pub fn item{n}() {{}}\n"),
+        )?;
+    }
+    commit_all(root, "add files");
+    let visibility = SourceVisibility::default();
+    let pressure = Arc::new(AtomicUsize::new(0));
+    let index = index_with_pressure(root, &pressure)?;
+    let publish = |policy, transaction| -> Result<_, rift_error::RiftError> {
+        let turns = Arc::new(CountedTurns::default());
+        let capacity: Arc<dyn super::WorkCapacity> = Arc::<CountedTurns>::clone(&turns);
+        let published = index.publish_repository_generation_on(
+            policy,
+            (
+                super::RepositoryLexicalBounds {
+                    unit_bytes_max: 65_536,
+                },
+                super::PublicationWork {
+                    capacity: Some(&capacity),
+                    transaction,
+                    ..super::PublicationWork::default()
+                },
+            ),
+            false,
+            None,
+            (&visibility, 1),
+            (&Arc::default(), &|| false),
+        )?;
+        assert!(published.is_some());
+        Ok(turns)
+    };
+    publish("whole", super::TransactionBounds::default())?;
+    pressure.store(1, Ordering::Release);
+    let bounded = publish(
+        "bounded",
+        super::TransactionBounds {
+            units_max: 16,
+            bytes_max: 1024,
+        },
+    )?;
+    let single = publish("single", ONE_FILE_PER_TRANSACTION)?;
+    assert_eq!(bounded.projections.load(Ordering::SeqCst), 48);
+    assert_eq!(served(root, "whole")?, served(root, "bounded")?);
+    assert_eq!(served(root, "whole")?, served(root, "single")?);
+    let turns = bounded.transactions.load(Ordering::SeqCst);
+    assert!(
+        (3..24).contains(&turns),
+        "48 small files took {turns} write turns"
+    );
+    assert!(single.transactions.load(Ordering::SeqCst) >= 48);
+
+    // With room for all rows, staging and publishing take the same turns.
+    // The 48 data writes reduce to one, even across projection boundaries.
+    let packed = publish("packed", super::TransactionBounds::default())?;
+    assert_eq!(packed.projections.load(Ordering::SeqCst), 48);
+    assert_eq!(served(root, "whole")?, served(root, "packed")?);
+    assert_eq!(
+        packed.transactions.load(Ordering::SeqCst) + 47,
+        single.transactions.load(Ordering::SeqCst),
+    );
+    Ok(())
+}
+
 /// A wide transaction limit must not keep a whole tree of derived rows alive.
 #[test]
 fn the_writer_releases_projection_batches_before_the_last_file() -> TestResult {
@@ -2544,7 +2791,11 @@ fn a_write_splits_at_either_bound_and_keeps_a_large_file_alone() {
         units_max: 4,
         bytes_max: 10,
     };
-    let runs = |costs: &[(usize, usize)]| bounds.runs(costs.to_vec(), |cost| *cost);
+    let runs = |costs: &[(usize, usize)]| {
+        bounds
+            .runs(costs.to_vec(), |cost| *cost)
+            .collect::<Vec<_>>()
+    };
     assert_eq!(runs(&[]), [Vec::new()]);
     assert_eq!(
         runs(&[(2, 1), (2, 1), (1, 1)]),
@@ -2613,9 +2864,9 @@ fn a_staged_batch_waits_for_another_writer_and_answers_the_same() -> TestResult 
                 .execute_batch("COMMIT")
                 .expect("release the write lock");
         }
-        false
     };
-    let wait = super::BusyWait::new(&release);
+    let mut wait = super::BusyWait::new(&|| false);
+    wait.on_pause = Some(&release);
     let stage = disturbed
         .stage((None, None), ("tree", None), 2, &wait)?
         .ok_or("the checkout has no head yet")?;

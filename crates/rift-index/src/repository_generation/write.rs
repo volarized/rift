@@ -100,12 +100,24 @@ impl<'a> Delta<'a> {
         generation: i64,
         base: Option<i64>,
         scope: &[u8],
+        wait: Option<&BusyWait<'_>>,
     ) -> rusqlite::Result<i64> {
         rift_tracing::traced!(
             component = "index",
             operation = "index.repository_payload_write",
-            { self.write_sources(tx) }
+            { self.write_sources(tx, wait) }
         )?;
+        self.write_paths(tx, generation, base, scope, wait)
+    }
+
+    fn write_paths(
+        &self,
+        tx: &Transaction<'_>,
+        generation: i64,
+        base: Option<i64>,
+        scope: &[u8],
+        wait: Option<&BusyWait<'_>>,
+    ) -> rusqlite::Result<i64> {
         let mut change = tx.prepare_cached("INSERT INTO repo_paths(generation,path,source,executable,lexical,semantic) VALUES(?1,?2,?3,?4,?5,?6)")?;
         let mut lexical_context = tx.prepare_cached(
             "INSERT INTO repo_lexical_contexts(generation,path,context) VALUES(?1,?2,?3)",
@@ -128,6 +140,9 @@ impl<'a> Delta<'a> {
         let mut removed = Vec::new();
         let mut documents = 0i64;
         for (path, file) in &self.paths {
+            if let Some(wait) = wait {
+                wait.check()?;
+            }
             let mut former = None;
             if let Some(base) = base
                 && let Some((count, held)) = replaced
@@ -209,7 +224,11 @@ impl<'a> Delta<'a> {
 
     // Source bytes are keyed by the file identity the capture already holds, so worktrees
     // that hold the same file share one copy.
-    fn write_sources(&self, tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    fn write_sources(
+        &self,
+        tx: &Transaction<'_>,
+        wait: Option<&BusyWait<'_>>,
+    ) -> rusqlite::Result<()> {
         const LARGE_PAYLOAD_BYTES: usize = 64 * 1024;
         let mut present = tx.prepare_cached("SELECT 1 FROM repo_payloads WHERE source_key=?1")?;
         let mut put = tx.prepare_cached(
@@ -223,6 +242,9 @@ impl<'a> Delta<'a> {
         }
         // File identity order follows the primary key, keeping nearby writes on the same pages.
         for (file_key, bytes) in sources {
+            if let Some(wait) = wait {
+                wait.check()?;
+            }
             if bytes.len() < LARGE_PAYLOAD_BYTES
                 || !present.exists([super::stored_key(file_key)?])?
             {
@@ -619,7 +641,14 @@ impl RepositoryView {
         wait: &BusyWait<'_>,
         write: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, RiftError> {
-        let mut write = Some(write);
+        // An uncontended writer never calls `pause`. Check after taking the
+        // write turn and again just before commit makes the result visible.
+        let mut write = Some(|tx: &Transaction<'_>| {
+            wait.check()?;
+            let result = write(tx)?;
+            wait.check()?;
+            Ok(result)
+        });
         loop {
             // No busy timeout: it would pass inside the write turn, where the other
             // writers of this process wait behind it.
@@ -720,7 +749,7 @@ impl RepositoryView {
             component = "index",
             operation = "index.repository_delta_write",
             paths = delta.paths.len(),
-            { delta.write(tx, id, base, &self.scope) }
+            { delta.write(tx, id, base, &self.scope, None) }
         )?;
         tx.query_row::<i64, _, _>(
             "UPDATE repo_generations SET documents=max(0,

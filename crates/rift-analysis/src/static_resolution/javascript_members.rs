@@ -719,24 +719,14 @@ impl<'source> Index<'source> {
         constructed: Option<rift_syntax::ByteRange>,
         work: &mut Work,
     ) -> bool {
-        for &(start, target) in &file.assignments.member_writes {
+        for ordinal in file.assignments.writes_to(member) {
             work.charge();
-            let Some((receiver, property)) = super::written_member(target) else {
+            let range = file.facts.assignments()[ordinal];
+            let start = range.start;
+            let target = file.text(range).expect("indexed assignment").trim();
+            let Some((receiver, Some(property))) = super::written_member(target) else {
                 continue;
             };
-            // A computed key names no member: source does not state which one it writes.
-            let Some(property) = property else {
-                continue;
-            };
-            if ![
-                member,
-                EcmaScriptWellKnownName::Constructor.as_str(),
-                EcmaScriptWellKnownName::Prototype.as_str(),
-            ]
-            .contains(&property)
-            {
-                continue;
-            }
             let end = start.saturating_add(target.len() as u64);
             if property == member
                 && (super::rebinds_itself(file.document.source, target, receiver, end)

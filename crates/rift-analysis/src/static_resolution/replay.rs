@@ -99,9 +99,12 @@ struct Reads {
     parts: BTreeSet<String>,
     /// Those of `files` whose syntax tree the step reads beside their facts.
     trees: BTreeSet<String>,
-    targets: BTreeMap<ContributionReference, Observed>,
+    /// In site order until the pieces join, then in provider order, one per reference.
+    targets: Vec<(ContributionReference, Observed)>,
     locations: BTreeMap<(usize, usize), Option<TargetBinding>>,
     location_hits: usize,
+    /// The last Rust module path checked against this step's tables, and its answer.
+    checked_module: Option<(usize, bool)>,
     /// The questions put to the tables, which have their own bound.
     asking: Asking,
     /// Whether the step looks for the identity of a module, for which it reads which
@@ -116,6 +119,19 @@ struct Observed {
     state: Option<TargetBinding>,
     /// See [`GraphRead::follows`].
     follows: bool,
+}
+
+/// Keep the first observation of each reference. Its place must be checked if any
+/// site needed that place. A stable sort preserves the order of sites across pieces.
+fn order_targets<K: Ord>(targets: &mut Vec<(K, Observed)>) {
+    targets.sort_by(|left, right| left.0.cmp(&right.0));
+    targets.dedup_by(|(next, read), (first, held)| {
+        if next != first {
+            return false;
+        }
+        held.follows &= read.follows;
+        true
+    });
 }
 
 thread_local! {
@@ -135,13 +151,22 @@ impl Drop for Recording {
 
 impl Recording {
     fn run<R>(initial: Reads, resolve: impl FnOnce() -> R) -> (R, Reads) {
+        let (result, mut reads) = Self::piece(initial, resolve);
+        order_targets(&mut reads.targets);
+        (result, reads)
+    }
+
+    fn piece<R>(initial: Reads, resolve: impl FnOnce() -> R) -> (R, Reads) {
         let _recording = Self;
         READS.with_borrow_mut(|slot| {
             debug_assert!(slot.is_none());
             *slot = Some(initial);
         });
         let result = resolve();
-        let reads = READS.with_borrow_mut(|slot| slot.take().expect("file lookups are scoped"));
+        let mut reads = READS.with_borrow_mut(|slot| slot.take().expect("file lookups are scoped"));
+        // Other pieces start with their own location cache. Only the observations
+        // belong to the record, so release the cached bindings before the join.
+        reads.locations.clear();
         (result, reads)
     }
 }
@@ -160,17 +185,13 @@ impl Reads {
     /// Adds what the pieces of the step read.
     fn join(&mut self, pieces: Vec<Self>) {
         let mut asked = Vec::with_capacity(pieces.len());
+        self.targets
+            .reserve(pieces.iter().map(|piece| piece.targets.len()).sum());
         for piece in pieces {
             self.files.extend(piece.files);
             self.parts.extend(piece.parts);
             self.trees.extend(piece.trees);
-            for (reference, read) in piece.targets {
-                self.targets
-                    .entry(reference)
-                    .and_modify(|held| held.follows &= read.follows)
-                    .or_insert(read);
-            }
-            self.locations.extend(piece.locations);
+            self.targets.extend(piece.targets);
             self.location_hits = self.location_hits.saturating_add(piece.location_hits);
             self.uncached |= piece.uncached;
             asked.push(piece.asking);
@@ -388,7 +409,7 @@ pub(super) fn each_piece<R: Send>(count: usize, run: impl Fn(usize) -> R + Send 
     let step = held.0.as_ref();
     let pieces = each_position(count, |at| match step {
         Some(step) => {
-            let (result, reads) = Recording::run(step.piece(), || run(at));
+            let (result, reads) = Recording::piece(step.piece(), || run(at));
             (result, Some(reads))
         }
         None => (run(at), None),
@@ -410,6 +431,26 @@ fn reads(update: impl FnOnce(&mut Reads)) {
 
 pub(super) fn record_file(path: &str) {
     reads(|reads| reads.file(path));
+}
+
+/// Consecutive sites in a module ask about the same prefixes. The first lookup records
+/// every dependency in this step. The nonempty paths belong to the immutable module
+/// tables, with distinct allocations for inline modules and placements.
+pub(super) fn module_available(path: &[String], check: impl FnOnce() -> bool) -> bool {
+    let address = path.as_ptr().addr();
+    let previous = READS.with_borrow(|slot| slot.as_ref()?.checked_module);
+    if let Some((held, answer)) = previous
+        && held == address
+    {
+        return answer;
+    }
+    let answer = check();
+    READS.with_borrow_mut(|slot| {
+        if let Some(reads) = slot {
+            reads.checked_module = Some((address, answer));
+        }
+    });
+    answer
 }
 
 /// Records that the step asks what the Python file at `path` states of `name`, in whatever
@@ -507,14 +548,13 @@ pub(super) fn occurrence_target(index: &Index<'_>, target: Target<'_>) -> Option
             let bound = validate(state.clone());
             follows = bound.is_some() && is_rust_module(target);
             if !reads.uncached {
-                reads
-                    .targets
-                    .entry(reference.into_owned())
-                    .and_modify(|read| read.follows &= follows)
-                    .or_insert_with(|| Observed {
+                reads.targets.push((
+                    reference.into_owned(),
+                    Observed {
                         state: state.map(|(identity, binding)| (identity, binding.clone())),
                         follows,
-                    });
+                    },
+                ));
             }
             bound
         });
@@ -5227,6 +5267,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ordered_declarations_take_linear_comparisons_across_pieces() {
+        use std::cmp::Ordering;
+        use std::fmt::Write as _;
+
+        std::thread_local! {
+            static COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+
+        #[derive(Clone, Copy, Eq)]
+        struct Name<'a>(&'a str);
+
+        impl Ord for Name<'_> {
+            fn cmp(&self, other: &Self) -> Ordering {
+                COMPARISONS.set(COMPARISONS.get() + 1);
+                self.0.cmp(other.0)
+            }
+        }
+
+        impl PartialOrd for Name<'_> {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        impl PartialEq for Name<'_> {
+            fn eq(&self, other: &Self) -> bool {
+                self.cmp(other).is_eq()
+            }
+        }
+
+        const COUNT: usize = 12_000;
+        let mut source = String::new();
+        for at in 0..COUNT {
+            writeln!(source, "function item{at:05}() {{}}").expect("write declaration");
+        }
+        let document = crate::static_resolution::tests::syntax("declarations.js", &source);
+        let names = document
+            .symbols()
+            .iter()
+            .filter(|symbol| symbol.name.starts_with("item"))
+            .map(|symbol| Name(&symbol.qualified_name));
+        let mut targets = names
+            .map(|name| {
+                (
+                    name,
+                    Observed {
+                        state: None,
+                        follows: false,
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        // Count the comparisons made by inserting each piece's observations into
+        // one ordered map, on the same keys and in the same order.
+        let mut tree = BTreeMap::new();
+        COMPARISONS.set(0);
+        for (name, read) in &targets {
+            tree.entry(*name).or_insert(read.follows);
+        }
+        let inserted = COMPARISONS.replace(0);
+        order_targets(&mut targets);
+        let compared = COMPARISONS.get();
+        assert_eq!(targets.len(), COUNT);
+        assert!(targets.iter().map(|(key, _)| key).eq(tree.keys()));
+        assert!(
+            compared <= 3 * COUNT && inserted > 3 * COUNT,
+            "{compared} comparisons, {inserted} by insertion"
+        );
+    }
+
+    #[test]
     fn a_step_in_pieces_records_what_it_reads_in_one() {
         let paths = ["a.py", "b.py", "own.py", "c.py"];
         let read = |at: usize| {
@@ -5278,9 +5389,9 @@ mod tests {
         );
         let observe = |name: &str, state: Option<TargetBinding>, follows: bool| {
             reads(|reads| {
-                let held = reads.targets.entry(target(name));
-                held.and_modify(|read| read.follows &= follows)
-                    .or_insert(Observed { state, follows });
+                reads
+                    .targets
+                    .push((target(name), Observed { state, follows }));
             });
         };
         let mut table = lookups::Table::new(TableName::Types);

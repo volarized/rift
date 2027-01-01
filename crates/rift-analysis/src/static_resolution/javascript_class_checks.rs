@@ -722,7 +722,10 @@ impl<'source> File<'source> {
             for (&name, starts) in &self.assignments.name_writes {
                 writes.entry(name.to_owned()).or_default().extend(starts);
             }
-            for &(start, target) in &self.assignments.member_writes {
+            for &(_, ordinal) in &self.assignments.member_writes {
+                let range = self.facts.assignments()[ordinal];
+                let start = range.start;
+                let target = self.text(range).expect("indexed assignment");
                 if let Some((receiver, Some(member))) = super::written_member(target) {
                     // `this.next!.bus` writes the member that `this.next.bus` reads.
                     let is_sign = |letter: char| letter.is_whitespace() || "?!".contains(letter);

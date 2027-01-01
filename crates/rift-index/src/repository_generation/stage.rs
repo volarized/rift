@@ -21,6 +21,8 @@ use super::{GenerationChange, GenerationHead, LOCK_WAIT_MAX, POLL, PublishResult
 /// pause holds neither the write turn nor worker capacity.
 pub(crate) struct BusyWait<'a> {
     cancelled: &'a dyn Fn() -> bool,
+    #[cfg(test)]
+    pub(super) on_pause: Option<&'a dyn Fn()>,
     pub(super) left: Cell<Duration>,
 }
 
@@ -28,8 +30,20 @@ impl<'a> BusyWait<'a> {
     pub(crate) const fn new(cancelled: &'a dyn Fn() -> bool) -> Self {
         Self {
             cancelled,
+            #[cfg(test)]
+            on_pause: None,
             left: Cell::new(LOCK_WAIT_MAX),
         }
+    }
+
+    /// Abort the transaction with the same error as a cancelled wait.
+    /// The view recovers this error after the transaction rolls back.
+    pub(super) fn check(&self) -> rusqlite::Result<()> {
+        if (self.cancelled)() {
+            let error = rift_error::errors::index::workspace_cancelled().error();
+            return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(error)));
+        }
+        Ok(())
     }
 
     /// Gives the next transaction the whole time again, once one went through. A failed
@@ -40,6 +54,10 @@ impl<'a> BusyWait<'a> {
 
     /// Pauses before the next attempt. Answers `false` once the time is used up.
     pub(super) fn pause(&self) -> Result<bool, RiftError> {
+        #[cfg(test)]
+        if let Some(on_pause) = self.on_pause {
+            on_pause();
+        }
         if (self.cancelled)() {
             return rift_error::errors::index::workspace_cancelled().fail();
         }
@@ -276,7 +294,7 @@ impl StagedGeneration {
                 component = "index",
                 operation = "index.repository_delta_write",
                 paths = changes.len(),
-                { delta.write(tx, self.id, base, &self.view.scope) }
+                { delta.write(tx, self.id, base, &self.view.scope, Some(wait)) }
             )?;
             tx.execute(
                 "UPDATE repo_stages SET documents=documents+?2 WHERE generation=?1",

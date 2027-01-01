@@ -2089,6 +2089,8 @@ pub(super) struct RecordObjects {
 pub(super) struct RecordObject {
     /// Whether the record assembles to an object with facts.
     readable: bool,
+    /// Only this record has its address in the graph.
+    unique: bool,
     object: OnceLock<Box<Result<ReadableSymbol, RiftError>>>,
 }
 
@@ -2170,14 +2172,26 @@ impl RecordNames {
 }
 
 impl RecordObjects {
-    pub(super) fn of(semantics: &Arc<WorkspaceSemantics>) -> Self {
+    pub(super) fn of(semantics: &Arc<WorkspaceSemantics>, positions: &[usize]) -> Self {
         let graph = semantics.graph();
-        let rows = (0..graph.record_count())
+        let mut rows = (0..graph.record_count())
             .map(|position| RecordObject {
                 readable: graph.record_assembles_facts(position),
+                unique: false,
                 object: OnceLock::new(),
             })
             .collect::<Vec<_>>();
+        // The directory already sorted the addresses. Mark the singletons in
+        // their existing slots, so each declaration can use its record number
+        // directly, including when many declarations share one record.
+        let groups = SymbolDeclarations::positions_from(
+            positions,
+            |i| SymbolDeclarations::object_identity(graph, i),
+            Bound::Unbounded,
+        );
+        for position in groups.filter_map(|(_, position)| position) {
+            rows[position].unique = true;
+        }
         let names = RecordNames::of(graph, &rows);
         Self {
             semantics: Arc::clone(semantics),
@@ -2185,6 +2199,10 @@ impl RecordObjects {
             rows,
             names,
         }
+    }
+
+    pub(super) fn unique(&self, position: usize) -> bool {
+        self.rows[position].unique
     }
 
     pub(super) fn readable(&self, position: usize) -> bool {

@@ -1315,19 +1315,23 @@ struct AssignmentTargets<'source> {
     /// Start offsets of the writes to each plain name.
     name_writes: BTreeMap<&'source str, Vec<u64>>,
     members: BTreeSet<(&'source str, &'source str)>,
-    /// Every member or subscript target, with its start offset.
-    member_writes: Vec<(u64, &'source str)>,
+    /// Named writes by property and then assignment ordinal. A write to
+    /// the constructor or prototype matters to every property and sorts first.
+    member_writes: Vec<(Option<&'source str>, usize)>,
     unknown: bool,
 }
 
 impl<'source> AssignmentTargets<'source> {
-    fn add(&mut self, target: &'source str, start: u64) {
+    fn add(&mut self, target: &'source str, start: u64, ordinal: usize) {
         let target = target.trim();
         if target.starts_with('(') || target.contains(['[', ']', '\\', '/']) {
             self.unknown = true;
         }
-        if target.contains(['.', '[']) {
-            self.member_writes.push((start, target));
+        if let Some((_, Some(property))) = written_member(target) {
+            use rift_syntax::EcmaScriptWellKnownName::{Constructor, Prototype};
+            let specific = property != Constructor.as_str() && property != Prototype.as_str();
+            self.member_writes
+                .push((specific.then_some(property), ordinal));
         }
         let Some((receiver, path)) = target.split_once('.') else {
             self.names.insert(target);
@@ -1338,20 +1342,50 @@ impl<'source> AssignmentTargets<'source> {
             self.members.insert((receiver.trim(), first));
         }
     }
+
+    /// Merge the writes specific to this member with the ones that can
+    /// replace any member. Preserve the order of the original lookups.
+    fn writes_to(&self, member: &str) -> impl Iterator<Item = usize> + '_ {
+        let rows = &self.member_writes;
+        let (shared, named) = rows.split_at(rows.partition_point(|(key, _)| key.is_none()));
+        let start = named.partition_point(|(key, _)| *key < Some(member));
+        let rest = &named[start..];
+        let count = rest.partition_point(|(key, _)| *key == Some(member));
+        let mut specific = rest[..count].iter().peekable();
+        let mut common = shared.iter().peekable();
+        std::iter::from_fn(move || {
+            match (specific.peek(), common.peek()) {
+                (Some(a), Some(b)) if a.1 < b.1 => specific.next(),
+                (_, Some(_)) => common.next(),
+                _ => specific.next(),
+            }
+            .map(|&(_, ordinal)| ordinal)
+        })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SUBSCRIPT_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The object expression and the property one assignment target writes.
 ///
 /// Syntax capture splits a destructuring pattern into its member and name targets, so a
-/// target is a name, a member expression or a subscript. `None` is a target without a
-/// member. `Some((receiver, None))` writes a computed property whose name source does not
-/// state; a quoted literal key names its property like a dotted one.
+/// target is a name, a member expression or a subscript. A quoted literal
+/// key names its property like a dotted one. Skip keys that cannot be
+/// literals before walking back through nested subscript expressions.
 fn written_member(target: &str) -> Option<(&str, Option<&str>)> {
     let target = target.trim();
     if let Some(inner) = target.strip_suffix(']') {
+        if !inner.trim_end().ends_with(['\'', '"', '`']) {
+            return None;
+        }
         let mut depth = 0_usize;
         let mut open = None;
         for (index, character) in inner.char_indices().rev() {
+            #[cfg(test)]
+            SUBSCRIPT_STEPS.set(SUBSCRIPT_STEPS.get() + 1);
             match character {
                 ']' => depth += 1,
                 '[' if depth == 0 => {
@@ -1871,11 +1905,12 @@ impl<'source> File<'source> {
             work.charge();
             self.type_signatures.insert(signature);
         }
-        for range in self.facts.assignments() {
+        for (ordinal, range) in self.facts.assignments().iter().enumerate() {
             work.charge();
             let target = self.text(*range)?;
-            self.assignments.add(target, range.start);
+            self.assignments.add(target, range.start, ordinal);
         }
+        self.assignments.member_writes.sort_unstable();
         Some(())
     }
 

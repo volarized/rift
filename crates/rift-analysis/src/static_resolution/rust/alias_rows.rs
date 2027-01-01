@@ -371,12 +371,12 @@ impl AliasRows {
     }
 
     fn claims(&self, table: TableName, path: &[String]) -> Option<&(PathKey, Arc<[Claim]>)> {
-        self.tables.get(&table)?.find(|key| key.order(path))
+        self.tables.get(&table)?.find(PathKey::order(path))
     }
 
     fn below(&self, table: TableName, prefix: &[String]) -> bool {
         let rows = self.tables.get(&table);
-        rows.and_then(|rows| rows.first_from(|key| key.order(prefix)))
+        rows.and_then(|rows| rows.first_from(PathKey::order(prefix)))
             .is_some_and(|(key, _)| key.starts_with(prefix))
     }
 }
