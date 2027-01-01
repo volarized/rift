@@ -8075,3 +8075,71 @@ fn dependency_value_reads_share_the_defining_binding_in_both_passes() {
         }
     }
 }
+
+#[test]
+fn macro_module_items_keep_attributes_and_inline_module_paths() {
+    let definition =
+        "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* } }";
+    for (invocation, path, expected) in [
+        (
+            "cfg_rt! { #[cfg(unix)] pub mod inner; }",
+            "src/inner.rs",
+            "crate_root/inner",
+        ),
+        (
+            "cfg_rt! { #[allow(dead_code)] pub mod inner; }",
+            "src/inner.rs",
+            "crate_root/inner",
+        ),
+        (
+            "pub mod outer { pub mod deeper { cfg_rt! { #[allow(dead_code)] pub mod inner; fn other() {} } } }",
+            "src/outer/deeper/inner.rs",
+            "crate_root/outer/deeper/inner",
+        ),
+        (
+            "pub mod outer { cfg_rt! { pub mod inner; } }",
+            "src/outer/inner.rs",
+            "crate_root/outer/inner",
+        ),
+    ] {
+        let root = format!("{definition}\n{invocation}");
+        let found = selected_anchors(
+            &[("Cargo.toml", MANIFEST)],
+            &[("src/lib.rs", &root), (path, "pub struct Inner;")],
+            None,
+            false,
+        );
+        assert_eq!(
+            found[path]["Inner"].as_str(),
+            format!("rift://symbol/rust/{expected}#Inner"),
+            "{root}"
+        );
+    }
+}
+
+#[test]
+fn a_macro_module_keeps_its_file_beside_a_broken_function() {
+    for tail in [
+        "pub struct V; impl V { pub fn h() where (): Copy {} }",
+        "pub fn broken( {}",
+    ] {
+        let root = format!(
+            "macro_rules! items {{ ($($item:item)*) => {{ $( #[cfg(feature = \"rt\")] $item )* }} }}\nitems! {{ pub mod inner; }}\npub fn f() {{ inner::leaf(); }}\n{tail}"
+        );
+        let found = selected_anchors(
+            &[("Cargo.toml", MANIFEST)],
+            &[
+                ("src/lib.rs", &root),
+                ("src/inner.rs", "pub fn leaf() {} pub fn g() { leaf(); }"),
+            ],
+            None,
+            false,
+        );
+        for name in ["leaf", "g"] {
+            assert_eq!(
+                found["src/inner.rs"][name].as_str(),
+                format!("rift://symbol/rust/crate_root/inner#{name}")
+            );
+        }
+    }
+}

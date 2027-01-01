@@ -962,7 +962,6 @@ impl SyntaxDocument {
         facts.scope = rust_macros::capture_scope(
             source.text,
             facts.syntax_elements.as_deref().unwrap_or_default(),
-            has_errors,
         );
         facts.syntax_limits = Some(limits);
         document
@@ -1190,7 +1189,7 @@ impl SyntaxDocument {
         let source = source.text;
         let syntax_elements = facts.syntax_elements.clone().unwrap_or_default();
         if ShippedLanguage::of(&facts.language) == Some(ShippedLanguage::Rust) {
-            facts.scope = rust_macros::capture_scope(source, &syntax_elements, facts.has_errors);
+            facts.scope = rust_macros::capture_scope(source, &syntax_elements);
         }
         if let Some(invocations) = &mut facts.macro_invocations {
             rust_macros::capture(source, &syntax_elements, invocations, None);
@@ -1334,7 +1333,6 @@ impl SyntaxFacts {
         qualified: crate::RustSourceModule,
     ) -> Option<SyntaxSymbol> {
         if ShippedLanguage::of(&self.language) != Some(ShippedLanguage::Rust)
-            || (self.has_errors && qualified == crate::RustSourceModule::ModuleSource)
             || self.left_out_declaration_count() != 0
             || !self.parsed_from(source)
             || !is_portable_name(name)

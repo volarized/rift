@@ -64,6 +64,37 @@ impl<'source> File<'source> {
             .get_or_init(|| MacroScopes::new(self))
     }
 
+    /// The invocation stays in coverage because its expansion may hide more calls.
+    /// Its own name and the body of a method copied verbatim are still authored sites.
+    pub(in crate::static_resolution) fn rust_macro_site(
+        &self,
+        scope: ByteRange,
+        position: u64,
+        invocation: Option<ByteRange>,
+    ) -> bool {
+        if self.language != Some(rift_syntax::ShippedLanguage::Rust)
+            || self
+                .facts
+                .rust_textual_macro_calls()
+                .binary_search_by_key(&scope, |call| call.range)
+                .is_err()
+        {
+            return false;
+        }
+        let errors = self.facts.unread_places();
+        let first = errors.partition_point(|error| error.start < scope.start);
+        if errors
+            .get(first)
+            .is_some_and(|error| error.start < scope.end)
+        {
+            return false;
+        }
+        invocation == Some(scope)
+            || self
+                .callable_at(position, position.saturating_add(1))
+                .is_some_and(|item| scope.encloses(item.item_range))
+    }
+
     pub(super) fn rust_opaque_argument(&self, position: u64) -> bool {
         if self.facts.rust_textual_macro_calls().is_empty() {
             return false;
@@ -311,7 +342,7 @@ impl<'source> Index<'source> {
             }
             count_opaque_arguments(file, call, result);
             let occurrence = file.text(call.name).and_then(|name| {
-                if file.document.facts.has_errors() {
+                if file.blocked_at(call.range.start, Some(call.range)) {
                     return None;
                 }
                 let target = self
@@ -433,7 +464,7 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<Export<'source>> {
         let file = self.glob_module_file(module)?;
-        if file.document.facts.has_errors() || self.file_module_paths(file)?.base != module {
+        if self.file_module_paths(file)?.base != module {
             return None;
         }
         let scopes = file.macro_scopes();
@@ -460,7 +491,7 @@ impl<'source> Namespaces<'source> {
         definition: &StaticRustMacroDefinition,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        if file.conditional(definition.item) {
+        if file.blocked(definition.item.start) || file.conditional(definition.item) {
             return None;
         }
         self.module(file, definition.item.start, work)?;

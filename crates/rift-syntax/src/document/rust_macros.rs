@@ -337,7 +337,6 @@ impl<'source> Context<'source> {
                 }
                 checkpoint = start.saturating_add(1024);
             }
-            let mut retained = true;
             // Whitespace never emits a token or changes the scope stack.
             // Skip the run before looking for a literal or calling the visitor.
             if bytes[start].is_ascii_whitespace() {
@@ -370,65 +369,17 @@ impl<'source> Context<'source> {
                     };
                     self.offset = end;
                 }
-                b'/' if bytes.get(self.offset + 1) == Some(&b'/') => {
-                    retained = false;
-                    self.offset += 2;
-                    while self.offset < bytes.len() && bytes[self.offset] != b'\n' {
-                        self.offset += 1;
-                    }
-                    if self.stack.len() == 1 {
-                        self.boundary = Some(self.offset);
-                    }
-                }
-                b'/' if bytes.get(self.offset + 1) == Some(&b'*') => {
-                    retained = false;
-                    let Some(end) = prefix
-                        .get(self.offset + 2..)
-                        .and_then(|rest| rest.find("*/"))
-                    else {
-                        return false;
-                    };
-                    // Nested comments remain unsupported by this literal context check.
-                    if prefix[self.offset + 2..self.offset + 2 + end].contains("/*") {
+                b'/' if matches!(bytes.get(start + 1), Some(b'/' | b'*')) => {
+                    if !self.skip_comment(prefix) {
                         return false;
                     }
-                    self.offset += end + 4;
-                    if self.stack.len() == 1 {
-                        self.boundary = Some(self.offset);
-                    }
+                    continue;
                 }
                 open @ (b'(' | b'[' | b'{') => {
-                    if open == b'{'
-                        && let Some(groups) = self.groups
-                    {
-                        let at = self.invocation.start + start as u64;
-                        if let Some(&(end, depth)) = groups.0.get(&at)
-                            && end <= self.invocation.end
-                        {
-                            self.peak = self.peak.max(self.stack.len().saturating_add(depth));
-                            if depth_max
-                                .or(self.depth_max)
-                                .is_some_and(|limit| self.peak > limit)
-                            {
-                                return false;
-                            }
-                            self.offset = usize::try_from(end - self.invocation.start)
-                                .expect("a checked group lies inside the source");
-                            continue;
-                        }
-                    }
-                    self.stack.push(open);
-                    self.peak = self.peak.max(self.stack.len());
-                    if depth_max
-                        .or(self.depth_max)
-                        .is_some_and(|limit| self.stack.len() > limit)
-                    {
+                    if !self.open_group(open, depth_max, &mut callback) {
                         return false;
                     }
-                    self.offset += 1;
-                    if self.stack.len() == 1 && open == b'{' {
-                        self.boundary = Some(self.offset);
-                    }
+                    continue;
                 }
                 close @ (b')' | b']' | b'}') => {
                     let expected = match close {
@@ -443,7 +394,15 @@ impl<'source> Context<'source> {
                     if depth_max.is_some() && self.stack.is_empty() {
                         return self.record(start, &mut callback);
                     }
-                    if self.stack.len() == 1 && close == b'}' {
+                    // An outer attribute ends before the item's visibility.
+                    // The item parser checks the attribute itself.
+                    if self.stack.len() == 1
+                        && (close == b'}'
+                            || (close == b']'
+                                && self.boundary.is_some_and(|at| {
+                                    prefix[at..start].trim_start().starts_with("#[")
+                                })))
+                    {
                         self.boundary = Some(self.offset);
                     }
                 }
@@ -463,11 +422,76 @@ impl<'source> Context<'source> {
                 byte if callback.is_some() && !byte.is_ascii() => return false,
                 _ => self.offset += 1,
             }
-            if retained && !self.record(start, &mut callback) {
+            if !self.record(start, &mut callback) {
                 return false;
             }
         }
         true
+    }
+
+    fn skip_comment(&mut self, prefix: &str) -> bool {
+        let bytes = prefix.as_bytes();
+        let start = self.offset + 2;
+        if bytes[self.offset + 1] == b'/' {
+            self.offset = start;
+            while self.offset < bytes.len() && bytes[self.offset] != b'\n' {
+                self.offset += 1;
+            }
+        } else {
+            let Some(end) = prefix[start..].find("*/") else {
+                return false;
+            };
+            // Nested comments remain unsupported by this literal context check.
+            if prefix[start..start + end].contains("/*") {
+                return false;
+            }
+            self.offset = start + end + 2;
+        }
+        if self.stack.len() == 1 {
+            self.boundary = Some(self.offset);
+        }
+        true
+    }
+
+    fn open_group(
+        &mut self,
+        open: u8,
+        depth_max: Option<usize>,
+        callback: &mut Option<&mut dyn FnMut(ByteRange) -> bool>,
+    ) -> bool {
+        let start = self.offset;
+        if open == b'{'
+            && let Some(groups) = self.groups
+        {
+            let at = self.invocation.start + start as u64;
+            if let Some(&(end, depth)) = groups.0.get(&at)
+                && end <= self.invocation.end
+            {
+                self.peak = self.peak.max(self.stack.len().saturating_add(depth));
+                if depth_max
+                    .or(self.depth_max)
+                    .is_some_and(|limit| self.peak > limit)
+                {
+                    return false;
+                }
+                self.offset = usize::try_from(end - self.invocation.start)
+                    .expect("a checked group lies inside the source");
+                return true;
+            }
+        }
+        self.stack.push(open);
+        self.peak = self.peak.max(self.stack.len());
+        if depth_max
+            .or(self.depth_max)
+            .is_some_and(|limit| self.stack.len() > limit)
+        {
+            return false;
+        }
+        self.offset += 1;
+        if self.stack.len() == 1 && open == b'{' {
+            self.boundary = Some(self.offset);
+        }
+        self.record(start, callback)
     }
 
     fn record(
@@ -847,7 +871,6 @@ fn group_end(source: &str, depth_max: usize) -> Option<usize> {
 pub(super) fn capture_scope(
     source: &str,
     syntax_elements: &[SyntaxElement],
-    has_errors: bool,
 ) -> Option<Vec<super::Scope>> {
     syntax_elements.iter().find(|syntax_element| {
         RustGrammarSyntaxKind::SourceFile.matches(syntax_element.kind)
@@ -887,6 +910,17 @@ pub(super) fn capture_scope(
             let parent = &mut rows[row];
             parent.1.push(syntax_element.range);
             parent.2 &= !syntax_element.has_error;
+            // A damaged import cannot establish which names are in scope.
+            // Its error can be inside the use tree. Inspect only direct
+            // imports so damage in a nested module or function stays local.
+            if RustGrammarSyntaxKind::UseDeclaration.matches(syntax_element.kind)
+                || RustGrammarSyntaxKind::ExternCrateDeclaration.matches(syntax_element.kind)
+            {
+                parent.2 &= !syntax_elements[index + 1..]
+                    .iter()
+                    .take_while(|child| syntax_element.range.encloses(child.range))
+                    .any(|child| child.has_error);
+            }
         }
     }
     // The walk records parents before children. Check each body before
@@ -895,9 +929,8 @@ pub(super) fn capture_scope(
     let mut scopes = Vec::with_capacity(rows.len());
     for (index, (range, children, valid)) in rows.into_iter().rev().enumerate() {
         crate::work::check(index).ok()?;
-        let complete = !has_errors
-            && valid
-            && groups.children_valid(source, range, &children, syntax_elements.len());
+        let complete =
+            valid && groups.children_valid(source, range, &children, syntax_elements.len());
         scopes.push((range, complete.then_some(children)));
     }
     scopes.reverse();

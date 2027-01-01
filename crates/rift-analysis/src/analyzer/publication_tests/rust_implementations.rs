@@ -33,6 +33,7 @@ fn higher_ranked_function_pointer_implementations_resolve() {
 #[test]
 fn raw_pointer_implementations_resolve() {
     assert_structural_implementation("<T>", "*const T");
+    assert_structural_implementation("<T>", "*mut T");
 }
 
 #[test]
@@ -1165,6 +1166,35 @@ fn conditional_type_and_document_start_with_the_public_definition() {
             first.unit
         );
     }
+}
+
+#[test]
+fn an_unidentified_impl_method_does_not_make_its_module_a_caller() {
+    let source = "pub trait Tr { fn run(&self); } fn leaf() {} impl Tr for ::other::Item { fn run(&self) { leaf(); std::mem::drop(1); } } pub fn known() { leaf(); }";
+    let analysis = fixture::package_result_with_metadata(
+        ShippedLanguage::Rust,
+        vec![("src/lib.rs", source)],
+        None,
+        Some((
+            "Cargo.toml",
+            "[package]\nname='beacon'\nversion='1.0.0'\nedition='2021'\n",
+        )),
+    )
+    .expect("unplaced implementation");
+    let calls = analysis
+        .publication()
+        .edges
+        .iter()
+        .filter(|edge| edge.kinds.contains(&EdgeKind::Calls))
+        .map(|edge| (edge.from.as_str(), edge.to.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        calls,
+        [(
+            "rift://symbol/rust/beacon#known",
+            "rift://symbol/rust/beacon#leaf"
+        )]
+    );
 }
 
 #[test]

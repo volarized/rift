@@ -17,6 +17,7 @@ use crate::failure::{RiftError, invalid_query};
 use crate::provider::{SOURCE_BYTES_MAX_DEFAULT, SyntaxLimits, SyntaxProvider, SyntaxSource};
 
 mod generics;
+mod item_methods;
 mod keywords;
 pub(crate) mod local_bindings;
 mod outside_body;
@@ -940,6 +941,14 @@ impl RustSyntaxProvider {
         let ((syntax_elements, mut symbols, _), capture) =
             extract::extract_held(walk, capture, held)?;
         let mut facts = capture.finish();
+        let _ = item_methods::capture(
+            source,
+            limits,
+            &rules,
+            &syntax_elements,
+            &mut symbols,
+            &mut facts,
+        );
         local_bindings::prepare(
             source.text,
             &syntax_elements,

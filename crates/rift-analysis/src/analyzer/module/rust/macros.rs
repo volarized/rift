@@ -65,7 +65,6 @@ impl Scope {
         configuration: &super::configuration::Configuration<'_>,
     ) -> Self {
         let standard_crate = configuration.standard_crate()
-            && !file.syntax.has_errors()
             && file.syntax.left_out_declaration_count() == 0
             && !file
                 .syntax
@@ -164,7 +163,7 @@ impl Scope {
         if symbol.kind != RustSymbolKind::MACRO
             || symbol.syntax_element_kind != Some(K::MACRO_DEFINITION)
             || original != Some(file.source)
-            || file.syntax.has_errors()
+            || !valid_definition(file, symbol.item_range)
             || text_range(file.source, symbol.item_range).is_none()
         {
             self.insert(symbol.name.clone(), false);
@@ -381,6 +380,15 @@ fn cfg_attribute(input: &[&str]) -> bool {
     }
     let mut documentation = &body[3..];
     group(&mut documentation, "(", ")").is_some() && documentation.is_empty()
+}
+
+fn valid_definition(file: &SelectedFile<'_>, range: ByteRange) -> bool {
+    !file.syntax.has_errors()
+        || file
+            .syntax
+            .syntax_limits()
+            .and_then(|limits| super::super::errors::invalid_declarations(file, limits))
+            .is_some_and(|invalid| !invalid.contains(&range))
 }
 
 fn transparent_definition(source: &str, symbol: &SyntaxSymbol, scope: &Scope) -> bool {
@@ -1007,6 +1015,64 @@ struct Context<'a, 'configuration> {
 }
 
 impl<'a> Context<'a, '_> {
+    fn inline_children(
+        &self,
+        file: &SelectedFile<'_>,
+        directory: &str,
+        symbol: &SyntaxSymbol,
+        scope: &Scope,
+        tokens: &scope::Tokens<'_>,
+        children: &mut Vec<Child>,
+    ) {
+        let mut pending = vec![(symbol, Vec::<String>::new(), scope.clone())];
+        while let Some((parent, mut prefix, mut local)) = pending.pop() {
+            let Some(name) = super::source_identifier(&parent.name) else {
+                continue;
+            };
+            prefix.push(name);
+            let Some(items) = file.syntax.scope().into_iter().flatten().find_map(|(place,items)| {
+                            matches!(place,rift_syntax::ScopeRange::Inner(body) if Some(*body)==parent.body_range)
+                                .then_some(items.as_ref()).flatten()
+                        }) else {continue;};
+            let subdir = prefix.join("/");
+            let dir = if directory.is_empty() {
+                subdir
+            } else {
+                format!("{directory}/{subdir}")
+            };
+            for &item in items {
+                let symbols = file.syntax.symbols();
+                let start = symbols.partition_point(|s| s.item_range.start < item.start);
+                if let Some(child) = symbols.get(start).filter(|s| s.item_range == item) {
+                    if child.body_range.is_some() && super::module_has_default_path(child) {
+                        pending.push((child, prefix.clone(), local.clone()));
+                        continue;
+                    }
+                    if child.kind == RustSymbolKind::MACRO {
+                        let transparent = transparent_definition(file.source, child, &local);
+                        local.define(
+                            file,
+                            child,
+                            transparent,
+                            self.originals.get(file.path.as_str()).map(|o| o.text),
+                        );
+                        continue;
+                    }
+                }
+                if let Some(names) = tokens.inline_modules(item, &mut local, self.library) {
+                    for (name, at) in names {
+                        if let Some(path) = self.child_path(&name, &dir) {
+                            let mut components = prefix.clone();
+                            components.push(name);
+                            children.push((ModuleFile::named(path), components, at));
+                        }
+                    }
+                } else if tokens.effects(item, &mut local, self.library).is_none() {
+                    local.clear();
+                }
+            }
+        }
+    }
     /// The file at `path`, read as a whole.
     fn read(&self, path: &str) -> Option<&'a SelectedFile<'a>> {
         self.reads.borrow_mut().content(path);
@@ -1149,9 +1215,9 @@ impl Context<'_, '_> {
             .originals
             .get(path.as_str())
             .is_some_and(|original| original.holds(defining))
-            || defining.syntax.has_errors()
             || !defining.syntax.symbols().iter().any(|symbol| {
                 symbol.name == name
+                    && valid_definition(defining, symbol.item_range)
                     && symbol.kind == RustSymbolKind::MACRO
                     && symbol.syntax_element_kind == Some(K::MACRO_DEFINITION)
             })
@@ -1392,6 +1458,12 @@ pub(super) fn children<'a>(
                     children.push((path.clone(), local.clone(), scope.clone()));
                 }
                 nested_children(file, symbol, &scope, &mut nested, &mut children);
+                if let Some(tokens) = tokens.as_ref()
+                    && symbol.body_range.is_some()
+                    && super::module_has_default_path(symbol)
+                {
+                    context.inline_children(file, directory, symbol, &scope, tokens, &mut children);
+                }
                 let child = child.map(|(child, _)| child);
                 context.import_module(file, symbol, child, tokens.as_ref(), &mut scope);
             }
@@ -1937,7 +2009,6 @@ impl Context<'_, '_> {
             .originals
             .get(file.path.as_str())
             .is_some_and(|original| original.holds(file))
-            || file.syntax.has_errors()
             || file.syntax.left_out_declaration_count() != 0
         {
             return false;
@@ -1999,7 +2070,7 @@ impl Context<'_, '_> {
                 .originals
                 .get(path.as_str())
                 .is_some_and(|original| original.holds(defining))
-            || defining.syntax.has_errors()
+            || !valid_definition(defining, range)
         {
             return None;
         }

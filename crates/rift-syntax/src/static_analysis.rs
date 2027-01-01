@@ -1120,6 +1120,8 @@ pub type JvmParameter = (ByteRange, usize);
 /// Collections retained by static syntax capture.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct StaticFactsParts {
+    /// Parser errors and positions of missing tokens in Rust source.
+    pub unread_places: Vec<ByteRange>,
     /// Authored JVM calls and their argument expressions, ordered by start and end.
     pub jvm_arguments: Vec<(ByteRange, Vec<ByteRange>)>,
     /// JVM methods and each parameter's base type and array rank, in source order.
@@ -1388,6 +1390,7 @@ crate::extract::row_lists! {
         spread_values,
         constructed_members,
         valueless_fields,
+        unread_places,
         unsupported_bindings,
         rust_uses,
         rust_value_reads,
@@ -1901,6 +1904,64 @@ impl StaticFacts {
         Ok(facts)
     }
 
+    /// Merge only the sites in methods whose input was copied verbatim. Keep the
+    /// original invocation, all other macro evidence and the original source ranges.
+    pub(crate) fn include_rust_methods(
+        &mut self,
+        source: &str,
+        limits: SyntaxLimits,
+        expanded: Self,
+        methods: &std::collections::BTreeMap<u64, ByteRange>,
+        conditions: Vec<StaticConditionalItem>,
+    ) -> Option<()> {
+        let inside = |range: ByteRange| {
+            methods
+                .range(..=range.start)
+                .next_back()
+                .is_some_and(|(_, method)| method.encloses(range))
+        };
+        let mut merged = self.clone();
+        let parts = &mut merged.0;
+        parts.calls.extend(
+            expanded
+                .0
+                .calls
+                .into_iter()
+                .filter(|call| inside(call.range)),
+        );
+        parts.calls.sort_by_key(|call| call.range.start);
+        parts.bindings.extend(
+            expanded
+                .0
+                .bindings
+                .into_iter()
+                .filter(|binding| inside(binding.name)),
+        );
+        parts.bindings.sort_by_key(|binding| binding.name.start);
+        parts.receiver_arguments.extend(
+            expanded
+                .0
+                .receiver_arguments
+                .into_iter()
+                .filter(|(range, _)| inside(*range)),
+        );
+        parts
+            .receiver_arguments
+            .sort_by_key(|(range, _)| range.start);
+        parts.conditional_items.extend(conditions);
+        parts.conditional_items.extend(
+            expanded
+                .0
+                .conditional_items
+                .into_iter()
+                .filter(|item| inside(item.range)),
+        );
+        parts.conditional_items.sort_by_key(|item| item.range.start);
+        merged.validate(source, limits).ok()?;
+        *self = merged;
+        Some(())
+    }
+
     /// Captured calls, in source order.
     #[must_use]
     pub fn calls(&self) -> &[StaticCall] {
@@ -2045,6 +2106,12 @@ impl StaticFacts {
     #[must_use]
     pub fn valueless_field(&self, name: ByteRange) -> bool {
         self.0.valueless_fields.binary_search(&name).is_ok()
+    }
+
+    /// Parser errors and positions of missing tokens in Rust source.
+    #[must_use]
+    pub fn unread_places(&self) -> &[ByteRange] {
+        &self.0.unread_places
     }
 
     /// Scopes where an unsupported binding can affect lookup.
@@ -2598,6 +2665,7 @@ impl StaticFacts {
             vector_capacity(&self.0.spread_values),
             vector_capacity(&self.0.constructed_members),
             vector_capacity(&self.0.valueless_fields),
+            vector_capacity(&self.0.unread_places),
             vector_capacity(&self.0.unsupported_bindings),
             vector_capacity(&self.0.inherent_impls),
             vector_capacity(&self.0.rust_uses),
@@ -2645,6 +2713,18 @@ impl StaticFacts {
         .into_iter()
         .fold(0, usize::saturating_add)
         .saturating_add(self.retained_nested_bytes())
+    }
+
+    fn valid_heritage(&self, valid: impl Fn(ByteRange) -> bool) -> bool {
+        self.heritage_edges().iter().all(|edge| {
+            valid(edge.from)
+                && valid(edge.target)
+                && matches!(
+                    edge.kind,
+                    rift_protocol::read::EdgeKind::Extends
+                        | rift_protocol::read::EdgeKind::Implements
+                )
+        })
     }
 
     fn fact_counts(&self) -> impl Iterator<Item = usize> {
@@ -2698,6 +2778,7 @@ impl StaticFacts {
             self.spread_values().len(),
             self.constructed_members().len(),
             self.0.valueless_fields.len(),
+            self.unread_places().len(),
             self.unsupported_bindings().len(),
             self.inherent_impls().len(),
             self.rust_uses().len(),
@@ -3152,15 +3233,7 @@ impl StaticFacts {
         {
             return errors::syntax::facts_range_invalid().fail();
         }
-        let edges = self.heritage_edges().iter().all(|edge| {
-            valid(edge.from)
-                && valid(edge.target)
-                && matches!(
-                    edge.kind,
-                    rift_protocol::read::EdgeKind::Extends
-                        | rift_protocol::read::EdgeKind::Implements
-                )
-        });
+        let edges = self.valid_heritage(valid);
         let calls =
             self.jvm_rows_valid(valid, limits) && self.calls().iter().all(|call| call.valid(valid));
         let mut argument_requires = BTreeSet::new();
@@ -3197,7 +3270,12 @@ impl StaticFacts {
                             && member.receiver.end <= name.start
                     })
             });
-        let unsupported = self.unsupported_bindings().iter().copied().all(valid);
+        let unsupported = self.unsupported_bindings().iter().copied().all(valid)
+            && self.unread_places().iter().all(|range| {
+                valid(*range)
+                    || range.start == range.end
+                        && usize::try_from(range.start).is_ok_and(|at| source.is_char_boundary(at))
+            });
         let implementations = self.inherent_impls().iter().all(|row| {
             valid(row.range) && valid(row.type_path) && contains(row.range, row.type_path)
         });

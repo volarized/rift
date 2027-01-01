@@ -8978,3 +8978,24 @@ fn rust_readers_with_a_short_list_meet_every_edit_of_a_glob_import() {
 fn rust_readers_with_a_short_list_meet_every_edit_of_a_returned_type_and_the_root_file() {
     assert_short_lists_miss_no_edit(&RUST_CASES[6..]);
 }
+
+#[test]
+fn a_local_crate_calls_a_method_written_inside_a_macro() {
+    let manifest = ProjectPath::new("Cargo.toml").expect("path");
+    let metadata = [PackageSource::new(
+        &manifest,
+        "[package]\nname='beacon'\nversion='1.0.0'\n",
+    )];
+    for (open, close, suffix) in [("", "", ""), ("pub mod inner {", "}", "/inner")] {
+        let source = "macro_rules! pass { ($($it:item)*) => { $($it)* }; } OPEN pub struct Table; impl Table { pass! { pub fn spec(&self) { leaf() } } pub fn plain(&self) { self.spec(); } } pub fn leaf() {} CLOSE".replace("OPEN",open).replace("CLOSE",close);
+        let file = local_file("src/lib.rs", &source);
+        let view = project_with_metadata(&[&file], &metadata, 1, None);
+        for (from, to) in [("Table/plain", "Table/spec"), ("Table/spec", "leaf")] {
+            assert!(view.static_uses().any(|used| {
+            used.kind == rift_protocol::read::EdgeKind::Calls
+            && view.use_owner(&used).is_some_and(|owner| owner.as_str() == format!("rift://symbol/rust/beacon{suffix}#{from}"))
+            && matches!(used.target, rift_provider::NormalizedTarget::Symbol(target) if target.as_str() == format!("rift://symbol/rust/beacon{suffix}#{to}"))
+        }), "{from} -> {to}");
+        }
+    }
+}

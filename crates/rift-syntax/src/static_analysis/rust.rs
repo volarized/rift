@@ -559,6 +559,7 @@ impl Kinds {
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
         let element = visited.syntax_element();
+        facts.unread_places.push(byte_range(element)?);
         let mut ancestor = visited.parent();
         if ancestor.is_none()
             || (element.is_error()

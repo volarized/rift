@@ -31,13 +31,14 @@ pub(super) fn trait_headers<'source>(
     work: &mut Work,
 ) -> Option<TraitHeaders<'source>> {
     let mut traits = BTreeMap::new();
-    if file.document.facts.has_errors()
-        || !file.document.source.contains(RustStdName::Deref.as_str())
-    {
+    if !file.document.source.contains(RustStdName::Deref.as_str()) {
         return Some(traits);
     }
     for edge in file.facts.heritage_edges() {
         work.charge();
+        if file.blocked(edge.from.start) || file.blocked(edge.target.start) {
+            continue;
+        }
         let name = file.text(edge.target)?.rsplit("::").next()?.trim();
         let mutable = match name {
             text if RustStdName::Deref.matches(text) => false,

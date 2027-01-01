@@ -2380,6 +2380,19 @@ impl<'source> File<'source> {
         )
     }
 
+    // A call in an unplaced method must not fall through to its module.
+    fn unidentified_rust_caller(&self, role: ReferenceRole, range: ByteRange) -> bool {
+        role == ReferenceRole::Call
+            && self.language == Some(ShippedLanguage::Rust)
+            && self.enclosing_callable(range).is_some_and(|caller| {
+                caller
+                    .file
+                    .placement
+                    .logical_identity_for_symbol(caller.symbol)
+                    .is_none()
+            })
+    }
+
     fn enclosing_callable(&self, range: ByteRange) -> Option<Target<'source>> {
         Some(Target {
             file: self.document,
@@ -2509,11 +2522,19 @@ impl<'source> File<'source> {
     }
 
     fn blocked(&self, position: u64) -> bool {
+        self.blocked_at(position, None)
+    }
+
+    /// Only the textual macro lookup can read the name of its own invocation.
+    fn blocked_at(&self, position: u64, invocation: Option<ByteRange>) -> bool {
         if self.unread_ranges.is_empty() {
             return self.unsupported().any(|scope| scope.contains(position));
         }
         self.unread_around(position, position.saturating_add(1))
-            .any(|scope| !self.python_inner_scope(scope, position))
+            .any(|scope| {
+                !self.python_inner_scope(scope, position)
+                    && !self.rust_macro_site(scope, position, invocation)
+            })
     }
 
     /// Indexes the unread ranges, so a lookup in a file with many of them does not read each.
@@ -3907,6 +3928,9 @@ impl<'source> Index<'source> {
         role: ReferenceRole,
         target: external::ExternalTarget,
     ) -> Option<ExternalOccurrence> {
+        if file.unidentified_rust_caller(role, range) {
+            return None;
+        }
         file.text(range)?;
         file.text(callee_range)?;
         let range = SourceRange::new(range.start, range.end).ok()?;
@@ -4033,6 +4057,9 @@ impl<'source> Index<'source> {
         role: ReferenceRole,
         target: Target<'source>,
     ) -> Option<StaticOccurrence> {
+        if file.unidentified_rust_caller(role, range) {
+            return None;
+        }
         file.text(range)?;
         file.text(callee_range)?;
         let range = SourceRange::new(range.start, range.end).ok()?;
