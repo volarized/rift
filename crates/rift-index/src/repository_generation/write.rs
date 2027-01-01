@@ -16,6 +16,11 @@ use crate::repository_lexical::{FormerProjection, KEPT_SOURCE_BYTES_MIN, LargeFi
 const INSERT_COMMIT: &str = "INSERT INTO repo_commits(scope,selection,oid,generation,position)
     VALUES(?1,?2,?3,?4,?5)";
 
+// An inherited version belongs to the first retained commit for the caller,
+// but its projection stays on the original write as the window advances.
+const ORIGIN: &str = "coalesce((SELECT b.generation FROM repo_roots r
+    JOIN repo_root_files b ON b.root=r.id WHERE r.generation=?1 AND b.path=?2),?1)";
+
 /// Whether another connection held the lock `error` names.
 fn busy(error: &rusqlite::Error) -> bool {
     matches!(
@@ -121,7 +126,7 @@ impl<'a> Delta<'a> {
         scope: &[u8],
         wait: Option<&BusyWait<'_>>,
     ) -> rusqlite::Result<i64> {
-        let mut change = tx.prepare_cached("INSERT INTO repo_paths(generation,path,source,executable,lexical,semantic) VALUES(?1,?2,?3,?4,?5,?6)")?;
+        let mut change = tx.prepare_cached("INSERT INTO repo_paths(generation,path,source,executable,lexical,semantic,angular) VALUES(?1,?2,?3,?4,?5,?6,?7)")?;
         let mut lexical_context = tx.prepare_cached(
             "INSERT INTO repo_lexical_contexts(generation,path,context) VALUES(?1,?2,?3)",
         )?;
@@ -204,7 +209,8 @@ impl<'a> Delta<'a> {
                 file.source.as_ref().map(super::stored_key).transpose()?,
                 file.payload.as_ref().is_some_and(|file| file.executable),
                 lexical,
-                semantic
+                semantic,
+                file.payload.as_ref().is_some_and(|file| file.angular)
             ])?;
             if let Some(context) = file
                 .payload
@@ -481,20 +487,21 @@ impl RepositoryView {
                 INSERT_COMMIT,
                 params![self.scope.as_ref(), self.selection, oid, new.id, position],
             )?;
+            self.advance_baseline(tx)?;
             Ok(new)
         });
         delta.settled();
         published
     }
 
-    /// The path and source key of every version `served` serves.
+    /// The path, source key and template interpretation of every version `served` serves.
     ///
     /// # Errors
     /// Returns a database error if the generation cannot be read.
     pub fn served_keys(
         &self,
         served: i64,
-    ) -> Result<std::collections::HashSet<(String, FileKey)>, RiftError> {
+    ) -> Result<std::collections::HashSet<(String, FileKey, bool)>, RiftError> {
         self.read("read served source keys", |db| {
             let tx = db.transaction()?;
             self.require_scope(&tx, served)?;
@@ -503,14 +510,16 @@ impl RepositoryView {
                     VALUES(?1,0) UNION ALL SELECT g.parent,a.depth+1 FROM ancestors a
                     JOIN repo_generations g ON g.id=a.id WHERE g.parent IS NOT NULL
                 ), ranked AS (
-                    SELECT p.path,p.source,
+                    SELECT p.path,p.source,p.angular,
                         row_number() OVER (PARTITION BY p.path ORDER BY a.depth) AS ordinal
                     FROM ancestors a JOIN repo_paths p ON p.generation=a.id
                 )
-                SELECT path,source FROM ranked WHERE ordinal=1 AND source IS NOT NULL",
+                SELECT path,source,angular FROM ranked WHERE ordinal=1 AND source IS NOT NULL",
             )?;
             query
-                .query_map([served], |row| Ok((row.get(0)?, super::read_key(row, 1)?)))?
+                .query_map([served], |row| {
+                    Ok((row.get(0)?, super::read_key(row, 1)?, row.get(2)?))
+                })?
                 .collect()
         })
     }
@@ -526,13 +535,23 @@ impl RepositoryView {
     pub fn unfilled_versions(&self) -> Result<Vec<UnfilledVersion>, RiftError> {
         self.read("read unfilled versions", |db| {
             let mut query = db.prepare(
-                "SELECT c.generation,p.path,p.source,length(s.bytes) FROM repo_commits c
-                 JOIN repo_paths p ON p.generation=c.generation
-                 JOIN repo_payloads s ON s.source_key=p.source
-                 WHERE c.scope=?1 AND c.selection=?2
-                 AND NOT EXISTS(SELECT 1 FROM repo_history_versions v
-                     WHERE v.generation=p.generation AND v.path=p.path)
-                 ORDER BY c.position,p.path",
+                "WITH versions(generation,path,position,origin,source,angular) AS (
+                     SELECT c.generation,p.path,c.position,c.generation,p.source,p.angular FROM repo_commits c
+                     JOIN repo_paths p ON p.generation=c.generation
+                     WHERE c.scope=?1 AND c.selection=?2
+                     AND NOT EXISTS(SELECT 1 FROM repo_roots WHERE generation=c.generation)
+                     UNION ALL
+                     SELECT c.generation,b.path,c.position,b.generation,p.source,p.angular FROM repo_roots r
+                     JOIN repo_commits c ON c.generation=r.generation
+                     JOIN repo_root_files b ON b.root=r.id
+                     JOIN repo_paths p ON p.generation=b.generation AND p.path=b.path
+                     WHERE r.scope=?1 AND r.selection=?2
+                 )
+                 SELECT c.generation,c.path,c.source,length(s.bytes),c.angular FROM versions c
+                 JOIN repo_payloads s ON s.source_key=c.source
+                 WHERE NOT EXISTS(SELECT 1 FROM repo_history_versions v
+                     WHERE v.generation=c.origin AND v.path=c.path)
+                 ORDER BY c.position,c.path",
             )?;
             query
                 .query_map(params![self.scope, self.selection], |row| {
@@ -540,6 +559,7 @@ impl RepositoryView {
                         generation: row.get(0)?,
                         path: row.get(1)?,
                         source: super::read_key(row, 2)?,
+                        angular: row.get(4)?,
                         bytes: usize::try_from(row.get::<_, i64>(3)?).unwrap_or(usize::MAX),
                     })
                 })?
@@ -559,15 +579,20 @@ impl RepositoryView {
         self.read("read history gaps", |db| {
             let tx = db.transaction()?;
             self.require_scope(&tx, generation)?;
-            let mut query = tx.prepare_cached(
-                "SELECT CAST(s.bytes AS TEXT),p.source,p.executable FROM repo_paths p
-                 JOIN repo_payloads s ON s.source_key=p.source WHERE p.generation=?1 AND p.path=?2",
-            )?;
+            let mut query = tx.prepare_cached(&format!(
+                "SELECT CAST(s.bytes AS TEXT),p.source,p.executable,p.angular FROM repo_paths p
+                 JOIN repo_payloads s ON s.source_key=p.source WHERE p.generation={ORIGIN} AND p.path=?2",
+            ))?;
             let mut gaps = Vec::with_capacity(paths.len());
             for path in paths {
-                let Some((source, file_key, executable)) = query
+                let Some((source, file_key, executable, angular)) = query
                     .query_row(params![generation, path], |row| {
-                        Ok((row.get(0)?, super::read_key(row, 1)?, row.get(2)?))
+                        Ok((
+                            row.get(0)?,
+                            super::read_key(row, 1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                        ))
                     })
                     .optional()?
                 else {
@@ -584,6 +609,7 @@ impl RepositoryView {
                     source,
                     source_key: file_key,
                     executable,
+                    angular,
                 });
             }
             Ok(gaps)
@@ -613,14 +639,16 @@ impl RepositoryView {
         let result = self.transaction("fill history rows", wait, |tx| {
             self.require_scope(tx, generation)?;
             let mut writer = crate::repository_lexical::HistoryWriter::new(tx)?;
-            let mut held = tx.prepare_cached(
-                "SELECT 1 FROM repo_paths
-                 WHERE generation=?1 AND path=?2 AND source IS NOT NULL",
-            )?;
+            let mut held = tx.prepare_cached(&format!(
+                "SELECT generation FROM repo_paths
+                 WHERE generation={ORIGIN} AND path=?2 AND source IS NOT NULL",
+            ))?;
             let mut filled = 0;
             for (path, payload) in rows {
-                if held.exists(params![generation, path.as_str()])?
-                    && writer.stage(generation, path.as_str(), payload)?
+                if let Some(origin) = held
+                    .query_row(params![generation, path.as_str()], |row| row.get(0))
+                    .optional()?
+                    && writer.stage(origin, path.as_str(), payload)?
                 {
                     filled += 1;
                 }
@@ -641,7 +669,23 @@ impl RepositoryView {
         self.transaction(
             "retain commit generations",
             &BusyWait::new(&|| false),
-            |tx| self.remove_commits(tx, |oid, _, _| keep.contains(oid)),
+            |tx| {
+                let mut retained = tx.prepare(
+                    "SELECT oid,generation FROM repo_commits WHERE scope=?1 AND selection=?2
+                     ORDER BY position DESC",
+                )?;
+                let mut rows = retained.query(params![self.scope, self.selection])?;
+                while let Some(row) = rows.next()? {
+                    if keep.contains(&row.get::<_, String>(0)?) {
+                        self.restore_links(tx, row.get(1)?, &BusyWait::new(&|| false))?;
+                        self.accept_links(tx)?;
+                        break;
+                    }
+                }
+                let count = self.remove_commits(tx, |oid, _, _| keep.contains(oid))?;
+                self.advance_baseline(tx)?;
+                Ok(count)
+            },
         )
     }
 
@@ -835,11 +879,12 @@ impl RepositoryView {
 /// Keep each complete commit private until one transaction can replace the
 /// retained window. Only this writer can use one of its unpublished parents.
 pub(crate) struct CommitWindow<'a> {
-    view: &'a RepositoryView,
+    pub(super) view: &'a RepositoryView,
     pending: BTreeMap<i64, Option<super::stage::StageClaim>>,
     // The preceding commit's id in the published window, even if we rebuilt it.
     previous: Option<i64>,
     relink: Vec<(i64, i64)>,
+    pub(super) links_at: Option<i64>,
 }
 
 impl<'a> CommitWindow<'a> {
@@ -849,6 +894,7 @@ impl<'a> CommitWindow<'a> {
             pending: BTreeMap::new(),
             previous: None,
             relink: Vec::new(),
+            links_at: None,
         }
     }
 
@@ -899,6 +945,8 @@ impl<'a> CommitWindow<'a> {
         oid: &str,
         parent: Option<i64>,
         changes: &[GenerationChange<'_>],
+        templates: &super::CommitTemplates,
+        size: (usize, usize),
         wait: &BusyWait<'_>,
     ) -> Result<GenerationHead, RiftError> {
         let view = self.view;
@@ -911,6 +959,15 @@ impl<'a> CommitWindow<'a> {
                 view.require_scope(tx, id)?;
             }
             let head = view.add(tx, parent, oid, Some(oid), &delta)?;
+            templates.write(view, tx, head.id, parent, wait)?;
+            tx.execute(
+                "UPDATE repo_generations SET commit_files=?2,commit_bytes=?3 WHERE id=?1",
+                params![
+                    head.id,
+                    i64::try_from(size.0).map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    i64::try_from(size.1).map_err(|_| rusqlite::Error::InvalidQuery)?,
+                ],
+            )?;
             view.mark_stage(tx, head.id)?;
             let claim = (!inherited)
                 .then(|| view.claim_stage(head.id))
@@ -920,6 +977,7 @@ impl<'a> CommitWindow<'a> {
         delta.settled();
         let (head, claim) = result?;
         self.pending.insert(head.id, claim);
+        self.links_at = Some(head.id);
         Ok(head)
     }
 
@@ -930,6 +988,16 @@ impl<'a> CommitWindow<'a> {
     ) -> Result<(), RiftError> {
         let view = self.view;
         view.transaction("publish retained commits", wait, |tx| {
+            let tip = wanted
+                .values()
+                .max_by_key(|(_, position)| position)
+                .map(|(id, _)| *id);
+            if let Some(tip) = tip
+                && self.links_at != Some(tip)
+            {
+                view.restore_links(tx, tip, wait)?;
+            }
+            view.accept_links(tx)?;
             // Leave unchanged entries in place. A moved commit takes its new
             // position in the same transaction that removes its old one.
             view.remove_commits(tx, |oid, id, position| {
@@ -958,7 +1026,7 @@ impl<'a> CommitWindow<'a> {
                     [parent, child],
                 )?;
             }
-            Ok(())
+            view.advance_baseline(tx)
         })
     }
 }

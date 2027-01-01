@@ -2350,6 +2350,20 @@ fn framework_syntax(
         &cache.syntax_memory.for_publication(),
         cancelled,
     )?;
+    let (document, warnings) = apply_framework(context, source, absolute, limits, document)?;
+    // Binding the component to its path can add a module after template parsing.
+    let indexed = with_framework_syntax(file, file.path().clone(), document.into_facts());
+    limits.check_declarations(file.path(), indexed.syntax().symbols().len())?;
+    Ok((indexed, warnings))
+}
+
+fn apply_framework(
+    context: &rift_analysis::FrameworkContext,
+    source: SyntaxSource<'_>,
+    absolute: &Path,
+    limits: WorkspaceIndexLimits,
+    document: SyntaxDocument,
+) -> Result<(SyntaxDocument, Vec<rift_protocol::read::ReadWarning>), RiftError> {
     let (document, warnings, _) = context
         .apply_for_publication(source, limits.syntax(), document)
         .map_err(|error| {
@@ -2358,10 +2372,7 @@ fn framework_syntax(
                 .cause(error)
                 .error()
         })?;
-    // Binding the component to its path can add a module after template parsing.
-    let indexed = with_framework_syntax(file, file.path().clone(), document.into_facts());
-    limits.check_declarations(file.path(), indexed.syntax().symbols().len())?;
-    Ok((indexed, warnings))
+    Ok((document, warnings))
 }
 
 fn framework_warnings(
@@ -7010,6 +7021,10 @@ impl WorkspaceIndex {
                 source,
                 source_key: file_key.clone(),
                 executable,
+                angular: self
+                    .frameworks
+                    .for_path(path)
+                    .is_some_and(|context| context.angular),
                 lexical: None,
                 lexical_context: Some(self.lexical_context(path)),
                 semantic: None,
@@ -7118,9 +7133,13 @@ impl WorkspaceIndex {
         )
     }
 
+    pub(crate) fn framework_context(&self) -> &rift_analysis::FrameworkContext {
+        &self.frameworks
+    }
+
     /// Lexical rows for files of one retained commit, from committed source. Each file is
     /// parsed by the provider that claims its path into the same static facts a checkout
-    /// holds, including its inline templates, then documented by the builder the served
+    /// holds, including inline and external templates, then documented by the builder the served
     /// tree uses. Notebook cells are not derived for committed source.
     ///
     /// # Errors
@@ -7160,8 +7179,7 @@ impl WorkspaceIndex {
         Ok(projections)
     }
 
-    /// A retained version is keyed by its own source. Resolve its inline templates
-    /// from those bytes, independent of the checkout and the other files in a batch.
+    /// A forced search reads one independent file under the configured selections.
     fn with_file_templates(
         &self,
         file: IndexedFile,
@@ -7171,7 +7189,9 @@ impl WorkspaceIndex {
     ) -> Result<IndexedFile, RiftError> {
         let source = rift_analysis::PackageSource::new(file.path(), file.source())
             .with_identity(file.file_key());
-        let context = self.frameworks.resolve_file(source, cancelled)?;
+        let context = self
+            .frameworks
+            .resolve_file(source, false, None, cancelled)?;
         if context.for_path(file.path()).is_none() {
             return Ok(file);
         }
@@ -7185,6 +7205,42 @@ impl WorkspaceIndex {
             cancelled,
         )?;
         Ok(indexed)
+    }
+
+    /// The commit supplies external ownership. The original parse still has
+    /// its syntax elements, so inline templates can use it before they are released.
+    fn with_committed_templates(
+        &self,
+        file: &TextSourceFile,
+        absolute: &Path,
+        document: SyntaxDocument,
+        angular: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<SyntaxDocument, RiftError> {
+        let source = rift_analysis::PackageSource::new(file.path(), file.content())
+            .with_identity(file.file_key());
+        let context = self
+            .frameworks
+            .resolve_file(source, angular, Some(&document), cancelled)?;
+        if context.for_path(file.path()).is_none() {
+            return Ok(document);
+        }
+        // A checkout checks the ordinary file before applying framework syntax,
+        // and checks the resulting declarations again in syntax_outcome.
+        let raw = document
+            .shared_facts()
+            .at_component_path(file.path(), file.content());
+        self.limits
+            .check_declarations(file.path(), raw.symbols().len())?;
+        drop(raw);
+        apply_framework(
+            &context,
+            file.syntax_source(),
+            absolute,
+            self.limits,
+            document,
+        )
+        .map(|(interpreted, _)| interpreted)
     }
 
     /// The static facts of one committed file, parsed the way a checkout read parses it.
@@ -7213,20 +7269,24 @@ impl WorkspaceIndex {
             .and_then(|class| match class {
                 Some(ClassifiedPath::Source(provider)) => {
                     let stopped = || cancelled() || self.content_cache.under_pressure();
-                    let read = syntax_read(
+                    syntax_read_with(
                         &text,
                         &absolute,
                         provider,
                         self.limits,
-                        &self.content_cache,
+                        (&self.content_cache, false),
                         &stopped,
-                        false,
-                    )?;
-                    let IndexRead::Included(raw) = read else {
-                        return Ok(Some(read));
-                    };
-                    let file = self.with_file_templates(raw, &absolute, provider, cancelled);
-                    syntax_outcome(&text, file, self.limits).map(Some)
+                        |document| {
+                            self.with_committed_templates(
+                                &text,
+                                &absolute,
+                                document,
+                                file.angular,
+                                cancelled,
+                            )
+                        },
+                    )
+                    .map(Some)
                 }
                 Some(ClassifiedPath::Text) | None => Ok(None),
             });
@@ -7269,6 +7329,7 @@ pub(crate) struct CommittedFile<'a> {
     pub(crate) source: &'a str,
     pub(crate) file_key: FileKey,
     pub(crate) executable: bool,
+    pub(crate) angular: bool,
 }
 
 /// Leaves out each document wider than `unit_bytes_max`, then encodes the rest per path.
@@ -12543,8 +12604,32 @@ fn syntax_read(
     cancelled: &(dyn Fn() -> bool + Sync),
     edited: bool,
 ) -> Result<IndexRead<IndexedFile>, RiftError> {
+    syntax_read_with(
+        file,
+        context_path,
+        provider,
+        limits,
+        (cache, edited),
+        cancelled,
+        Ok,
+    )
+}
+
+fn syntax_read_with(
+    file: &TextSourceFile,
+    context_path: &Path,
+    provider: &dyn SyntaxProvider,
+    limits: WorkspaceIndexLimits,
+    (cache, edited): (&WorkspaceContentCache, bool),
+    cancelled: &(dyn Fn() -> bool + Sync),
+    interpret: impl FnOnce(SyntaxDocument) -> Result<SyntaxDocument, RiftError>,
+) -> Result<IndexRead<IndexedFile>, RiftError> {
     if let Some(warning) = parser_offset_warning(file.path(), file.content().len()) {
         return Ok(IndexRead::held_unparsed(warning));
+    }
+    #[cfg(test)]
+    if provider.language() == &rift_syntax::ShippedLanguage::Html.language() {
+        cache.html_parses.fetch_add(1, Ordering::Relaxed);
     }
     // A Git object cannot be edited. A working file can share its blob
     // identity but has a read record and can use the tree on the next save.
@@ -12576,7 +12661,9 @@ fn syntax_read(
     };
     syntax_outcome(
         file,
-        syntax.map(|syntax| indexed_file(file, syntax)),
+        syntax
+            .and_then(interpret)
+            .map(|syntax| indexed_file(file, syntax)),
         limits,
     )
 }
@@ -19604,6 +19691,7 @@ mod tests {
         ] {
             let path = project(name);
             let file = super::CommittedFile {
+                angular: false,
                 path: &path,
                 source,
                 file_key: rift_core::FileKey::released("fixture".into(), "1".into(), name.into()),
@@ -19626,6 +19714,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("workspace");
         let path = project("view.ts");
         let committed = super::CommittedFile {
+            angular: false,
             path: &path,
             source: INLINE_COMPONENT,
             file_key: rift_core::FileKey::released(
@@ -19798,6 +19887,7 @@ mod tests {
         let path = project("lib.ts");
         let mut index = indexed(directory.path(), &TextFileInclusion::default());
         let committed = super::CommittedFile {
+            angular: false,
             path: &path,
             source: &text,
             file_key: rift_core::FileKey::released(

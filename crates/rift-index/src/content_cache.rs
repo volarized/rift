@@ -132,6 +132,8 @@ pub struct WorkspaceContentCache {
     /// Edited files that were parsed with a tree at hand.
     #[cfg(test)]
     pub(crate) edits_through_a_tree: Arc<AtomicU64>,
+    #[cfg(test)]
+    pub(crate) html_parses: Arc<AtomicU64>,
     build_path_requests: Arc<Mutex<BuildPathRequests>>,
     entry_count: Arc<AtomicU64>,
     _entry_count_reading: Option<Arc<rift_tracing::ObservationGuard>>,
@@ -170,6 +172,8 @@ impl Default for WorkspaceContentCache {
             held_size: HeldSizeReading::default(),
             #[cfg(test)]
             edits_through_a_tree: Arc::default(),
+            #[cfg(test)]
+            html_parses: Arc::default(),
             build_path_requests: Arc::default(),
             entry_count,
             _entry_count_reading: entry_count_reading,

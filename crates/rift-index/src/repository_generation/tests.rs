@@ -41,6 +41,7 @@ fn put_key<'a>(path: &'a ProjectPath, text: &'a str, key: FileKey) -> Generation
             source: text,
             source_key: key,
             executable: false,
+            angular: false,
             lexical: Some(LexicalRows::Encoded(b"[]")),
             lexical_context: Some("[true,false,false,null]".to_owned()),
             semantic: Some((context(), b"shared semantic facts")),
@@ -1825,6 +1826,7 @@ fn semantic_lookup_shares_committed_candidates_only_within_the_same_project_and_
             source: "source",
             source_key: file_key.clone(),
             executable: false,
+            angular: false,
             lexical: None,
             lexical_context: None,
             semantic: Some((context(), bytes)),
@@ -1955,6 +1957,7 @@ fn matching_checkout_inherits_staged_rows_and_tombstones_and_reports_a_compacted
             source: "text",
             source_key: fixture_file_key_1.clone(),
             executable: true,
+            angular: false,
             lexical: Some(LexicalRows::Encoded(b"[]")),
             lexical_context: None,
             semantic: None,
@@ -2983,8 +2986,10 @@ fn a_save_runs_between_batches_of_an_abandoned_import() -> TestResult {
         })
         .collect::<Vec<_>>();
     let mut import = super::CommitWindow::new(&view);
-    let root = import.prepare("root", None, &files, &wait)?;
-    let child = import.prepare("child", Some(root.id), &[], &wait)?;
+    let templates = super::CommitTemplates::default();
+    let size = (files.len(), files.len() * "shared".len());
+    let root = import.prepare("root", None, &files, &templates, size, &wait)?;
+    let child = import.prepare("child", Some(root.id), &[], &templates, size, &wait)?;
     drop(import);
 
     let mut checkout = view

@@ -1,9 +1,11 @@
 //! Immutable file generations shared by the checkouts of a Git repository.
 
+mod baseline;
 mod pinned;
 mod read;
 mod schema;
 mod stage;
+mod templates;
 mod write;
 
 use std::collections::BTreeMap;
@@ -24,6 +26,7 @@ pub(crate) use schema::{
     compact, compact_checkouts, initialize, prune_checkouts, release_unreferenced, retire,
 };
 pub(crate) use stage::{BusyWait, StagedGeneration};
+pub(crate) use templates::CommitTemplates;
 pub(crate) use write::CommitWindow;
 
 /// Drive the same write on a caller that owns its thread. These futures
@@ -284,6 +287,8 @@ pub struct GenerationFile<'a> {
     pub source_key: FileKey,
     /// Executable state at capture.
     pub executable: bool,
+    /// Whether this file is an Angular template in the tree that holds it.
+    pub angular: bool,
     /// Lexical facts under this view's policy.
     pub lexical: Option<LexicalRows<'a>>,
     /// File classification and framework inputs for these lexical facts.
@@ -300,6 +305,7 @@ impl<'a> GenerationFile<'a> {
             source,
             source_key,
             executable,
+            angular: false,
             lexical: None,
             lexical_context: None,
             semantic: None,
@@ -316,6 +322,8 @@ pub struct HistoryGap {
     pub source: String,
     /// The key the commit recorded for `source`.
     pub source_key: FileKey,
+    /// Whether this version is an Angular template.
+    pub angular: bool,
     /// Executable state in the commit.
     pub executable: bool,
 }
@@ -329,6 +337,8 @@ pub struct UnfilledVersion {
     pub path: String,
     /// The key the commit recorded for the version's text.
     pub source: FileKey,
+    /// Whether this version is an Angular template.
+    pub angular: bool,
     /// Byte length of the version's text.
     pub bytes: usize,
 }

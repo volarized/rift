@@ -427,7 +427,9 @@ pub(crate) fn release_unreferenced(tx: &Transaction<'_>) -> rusqlite::Result<()>
 pub(crate) fn release_history(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
         "DELETE FROM repo_history_versions WHERE generation NOT IN
-            (SELECT generation FROM repo_commits);
+            (SELECT generation FROM repo_commits)
+            AND NOT EXISTS(SELECT 1 FROM repo_root_files b
+                WHERE b.generation=repo_history_versions.generation AND b.path=repo_history_versions.path);
         DELETE FROM repo_history_fts WHERE rowid IN (
             SELECT id FROM repo_history_documents d WHERE NOT EXISTS
                 (SELECT 1 FROM repo_history_versions v WHERE v.id=d.version));
