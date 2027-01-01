@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use super::{calls, resolution, source_of, target, target_path_ends_with};
 
 #[test]
-fn a_lexical_alias_chain_resolves_only_within_the_lookup_depth() {
+fn a_lexical_alias_chain_reaches_the_same_target_past_sixteen_links() {
     let mut source = String::from("function leaf() {}\nconst alias0 = leaf;\n");
     for index in 1..20 {
         writeln!(source, "const alias{index} = alias{};", index - 1)
@@ -13,20 +13,12 @@ fn a_lexical_alias_chain_resolves_only_within_the_lookup_depth() {
     }
     source.push_str("export function run() { alias3(); alias19(); }\n");
     let result = resolution("javascript", &[("main.mjs", &source)], &[]);
-    let found = calls(&result, "main.mjs")
-        .map(|call| (source_of(call, &source), call))
+    let mut found = calls(&result, "main.mjs")
+        .map(|call| (source_of(call, &source), target(call)))
         .collect::<Vec<_>>();
-    assert!(
-        found
-            .iter()
-            .any(|(site, call)| *site == "alias3()" && target_path_ends_with(call, &["leaf"])),
-        "{found:?}"
-    );
-    // Twenty aliases exceed the sixteen nested lookups one alias call may follow.
-    assert!(
-        !found.iter().any(|(site, _)| *site == "alias19()"),
-        "{found:?}"
-    );
+    found.sort_unstable();
+    let leaf = "rift://symbol/javascript/main#leaf";
+    assert_eq!(found, [("alias19()", leaf), ("alias3()", leaf)]);
 }
 
 #[test]

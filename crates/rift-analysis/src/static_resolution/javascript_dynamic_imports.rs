@@ -51,26 +51,28 @@ impl<'source> Index<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<(ByteRange, Option<&'source str>)> {
-        work.javascript_lookup(|work| {
+        let mut destructured = None;
+        work.javascript_chain(file, range, |work, range, next| {
             if let Some(value) = file.javascript_values().get(&range) {
-                return match value.kind {
-                    StaticValueKind::DynamicImport => Some((
-                        value.value,
-                        value.alternative.and_then(|key| file.text(key)),
-                    )),
-                    StaticValueKind::Parenthesized => {
-                        self.javascript_dynamic_value(file, value.value, work)
+                match value.kind {
+                    StaticValueKind::DynamicImport => {
+                        let key = value.alternative.and_then(|key| file.text(key));
+                        if key.is_some() && destructured.is_some() {
+                            return None;
+                        }
+                        return Some((value.value, key.or(destructured)));
                     }
                     StaticValueKind::DestructuredValue => {
-                        let (module, None) =
-                            self.javascript_dynamic_value(file, value.value, work)?
-                        else {
+                        if destructured.is_some() {
                             return None;
-                        };
-                        Some((module, Some(file.text(value.alternative?)?)))
+                        }
+                        destructured = Some(file.text(value.alternative?)?);
                     }
-                    _ => None,
-                };
+                    StaticValueKind::Parenthesized => {}
+                    _ => return None,
+                }
+                *next = Some(value.value);
+                return None;
             }
             let binding = js_binding(
                 file,
@@ -86,10 +88,12 @@ impl<'source> Index<'source> {
                 return None;
             }
             if let Some(value) = file.javascript_values().get(&binding.name) {
-                return self.javascript_dynamic_value(file, value.range, work);
+                *next = Some(value.range);
+                return None;
             }
             let initializer = Self::javascript_alias_initializer(file.target_at(binding.name)?)?;
-            self.javascript_dynamic_value(file, initializer, work)
+            *next = Some(initializer);
+            None
         })
     }
 }

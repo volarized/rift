@@ -276,7 +276,7 @@ impl<'source> Index<'source> {
     ) -> Option<Target<'source>> {
         let &(function, index) = file.callbacks.positions.get(&binding.name)?;
         let context = file.callbacks.contexts.get(&function).copied();
-        work.javascript_lookup(|work| {
+        work.javascript_lookup(file, binding.name, |work| {
             let (owner, written) = match context {
                 Some(StaticFunctionContext::Initializer(name)) => {
                     self.javascript_function_type(file, name, work)?
@@ -357,7 +357,7 @@ impl<'source> Index<'source> {
             return Some(instance.class);
         }
         let call = file.callbacks.calls.get(&call).copied()?;
-        work.javascript_lookup(|work| {
+        work.javascript_lookup(file, binding.name, |work| {
             let callee = self.javascript_call(file, call, work)?;
             let declared = self.files.of(callee)?;
             let Some(entries) = declared.callbacks.returns.get(&callee.symbol.name_range?) else {
@@ -493,7 +493,7 @@ impl<'source> Index<'source> {
         else {
             return false;
         };
-        work.javascript_lookup(|work| {
+        work.javascript_lookup(file, call.range, |work| {
             let callee = self.javascript_call(file, call, work)?;
             let declared = self.files.of(callee)?;
             let entries = declared
@@ -628,7 +628,7 @@ impl<'source> Index<'source> {
     ) -> Option<(&'index File<'source>, ByteRange)> {
         if file.callbacks.is_call(receiver) {
             let call = file.callbacks.calls.get(&receiver).copied()?;
-            return work.javascript_lookup(|work| {
+            return work.javascript_lookup(file, receiver, |work| {
                 let callee = self.javascript_call(file, call, work)?;
                 let declared = self.files.of(callee)?;
                 let element = declared
@@ -744,7 +744,7 @@ impl<'source> Index<'source> {
                 result.record(self.javascript_call_object_selector(file, key, receiver, work));
                 continue;
             }
-            let target = work.javascript_lookup(|work| {
+            let target = work.javascript_lookup(file, receiver, |work| {
                 self.javascript_named_member(
                     file,
                     file.text(receiver)?,
@@ -780,7 +780,7 @@ impl<'source> Index<'source> {
         ) {
             return None;
         }
-        let target = work.javascript_lookup(|work| {
+        let target = work.javascript_lookup(file, call.range, |work| {
             let (callee, declared, objects) =
                 self.javascript_call_returned_objects(file, call, work)?;
             let [StaticReturn::Object(object)] = objects.values.as_slice() else {
@@ -879,7 +879,7 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         let call = file.callbacks.calls.get(&call).copied()?;
-        work.javascript_lookup(|work| {
+        work.javascript_lookup(file, call.range, |work| {
             let (_, declared, objects) = self.javascript_call_returned_objects(file, call, work)?;
             let mut first = None;
             let mut pair_target: Option<Target<'source>> = None;
@@ -929,7 +929,7 @@ impl<'source> Index<'source> {
         if let Some(value) = self.javascript_map_value(file, call, work) {
             return Some(value);
         }
-        work.javascript_lookup(|work| {
+        work.javascript_lookup(file, range, |work| {
             let callee = self.javascript_call(file, call, work)?;
             if call.callee == rift_syntax::StaticCallee::Constructor {
                 return (callee.symbol.kind == EcmaScriptSymbolKind::Class.as_str()

@@ -6,13 +6,12 @@
 //! Source can chain these without an end: `const a2 = a1.next(); const a3 = a2.next();`. Every
 //! answer is kept until the pass ends, so a link asks for the answer of the one before it.
 //!
-//! The stack holds a bounded part of a chain and not all of it. The question that does not
-//! fit ends the ones that wait for it, is answered on its own, and they are asked again. None
-//! of them keeps an answer from the attempt that ended.
+//! Each unanswered child goes on a work list. Its caller runs again once
+//! that child has answered. No partial answer survives a suspended attempt.
 //!
 //! Source can also write a circle (`class A extends A.B {}`), whose answer would depend on
 //! where it is entered. A question that meets one, itself or through another one, is answered
-//! from its site within fixed bounds each time. Which questions these are follows from the
+//! from its site until an active question repeats. Which questions these are follows from the
 //! source alone, and so no answer depends on the sites before it.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,17 +22,7 @@ use rift_syntax::{ByteRange, StaticCall};
 use super::kept_target::KeptTarget;
 use super::{File, Index, Target, Work};
 
-/// How many questions and lookups run inside one another before the next question is answered
-/// on its own. It bounds the stack and not the chain.
-const LEVELS_MAX: usize = 48;
-
-/// How many names and calls a question that meets a circle follows into each other. The
-/// sixteen levels of `Work::javascript_lookup` each hold at most a call, its callee and a
-/// type, so this ends only chains that have no such level.
-const NESTED_MAX: usize = 48;
-
-/// How many names and calls a question that meets a circle reads in all. The most a written
-/// source needs is one for each write of a member in its file.
+/// Read bound for one iterative type walk, including any cyclic lookup it enters.
 const READ_MAX: usize = 1 << 16;
 
 /// What a question asks for the declaration of.
@@ -46,10 +35,6 @@ pub(super) enum Site {
 /// A question by the address of the path of its file, its range, and the role of a name. The
 /// sources stay in place while the index that reads them lives.
 type Question = (usize, ByteRange, Option<u8>);
-
-/// A nested question of a circle, and how deep it lies. The last two decide where the reads
-/// below it end, so an answer holds only there.
-type CircleRead = (Question, usize, u8);
 
 /// Why the questions that are being answered have to end.
 #[derive(Debug)]
@@ -73,8 +58,6 @@ pub(super) struct Reads {
     answers: BTreeMap<Question, Answer>,
     /// The questions that are being answered or wait for one that is.
     open: BTreeSet<Question>,
-    /// How many questions and lookups run around the innermost question.
-    levels: usize,
     stopped: Option<Stop>,
     circle: CircleReads,
     /// How many questions were read and not taken from the answers.
@@ -84,19 +67,24 @@ pub(super) struct Reads {
 /// What the outermost question that meets a circle has read below it.
 #[derive(Debug, Default)]
 struct CircleReads {
-    nested: usize,
     read: usize,
-    answers: BTreeMap<CircleRead, Option<KeptTarget>>,
+    active: BTreeSet<Question>,
+    answers: BTreeMap<Question, Option<KeptTarget>>,
 }
 
 impl Work {
     /// An iterative type walk shares the read limit of a cyclic lookup. Stop
     /// immediately when the resolver discards this attempt or awaits another site.
     pub(super) fn javascript_walk_step(&mut self, start: usize) -> bool {
-        if self.javascript_reads.stopped.is_some()
-            || self.javascript_reads.circle.read >= READ_MAX
+        if self.javascript_reads.stopped.is_some() {
+            return false;
+        }
+        if self.javascript_reads.circle.read >= READ_MAX
             || self.used.saturating_sub(start) >= READ_MAX
         {
+            // The caller must refuse the unfinished publication, even if a different
+            // branch can still supply an answer to the current question.
+            let _ = self.scratch.refuse::<()>();
             return false;
         }
         self.charge();
@@ -113,7 +101,7 @@ impl<'source> Index<'source> {
         site: Site,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        if work.javascript_reads.circle.nested > 0 {
+        if !work.javascript_reads.circle.active.is_empty() {
             return self.answer_in_circle(file, site, work);
         }
         let reads = &mut work.javascript_reads;
@@ -136,11 +124,8 @@ impl<'source> Index<'source> {
             reads.stopped = Some(Stop::Circle);
             return None;
         }
-        if reads.levels + usize::from(work.javascript_depth) >= LEVELS_MAX {
-            reads.stopped = Some(Stop::Awaits(file.document.path.clone(), site));
-            return None;
-        }
-        self.read_answer(file, site, work)
+        reads.stopped = Some(Stop::Awaits(file.document.path.clone(), site));
+        None
     }
 
     /// Answers `site`, and before it each question that an attempt stopped for.
@@ -152,6 +137,7 @@ impl<'source> Index<'source> {
     ) -> Option<Target<'source>> {
         let mut waiting = vec![(file, site)];
         while let Some(&(asker, asked)) = waiting.last() {
+            work.scratch.take(0)?;
             let found = self.read_answer(asker, asked, work);
             let reads = &mut work.javascript_reads;
             let next = match reads.stopped.take() {
@@ -190,18 +176,16 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         let question = question(file, site);
-        // The lookups around the question count for the stack and not for the question.
-        let depth = std::mem::take(&mut work.javascript_depth);
         let reads = &mut work.javascript_reads;
-        let levels = reads.levels;
-        reads.levels += usize::from(depth) + 1;
+        work.scratch.take(
+            3 * size_of::<(Question, Answer)>()
+                + size_of::<Site>()
+                + file.document.path.as_str().len(),
+        )?;
         reads.read += 1;
-        let read = reads.read;
         reads.open.insert(question);
         let found = self.read_site(file, site, work);
-        work.javascript_depth = depth;
         let reads = &mut work.javascript_reads;
-        reads.levels = levels;
         reads.open.remove(&question);
         // A target without a place among its symbols cannot be kept.
         let kept = found.map(Target::kept);
@@ -216,11 +200,9 @@ impl<'source> Index<'source> {
             }
             None => {}
         }
-        // An answer that follows from no other one is as fast to read again as to find.
-        if !reads.open.is_empty() || reads.read > read {
-            let answer = Answer::Known(kept.flatten());
-            reads.answers.insert(question, answer);
-        }
+        reads
+            .answers
+            .insert(question, Answer::Known(kept.flatten()));
         found
     }
 
@@ -244,46 +226,70 @@ impl<'source> Index<'source> {
         site: Site,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        work.javascript_reads.circle.nested = 1;
-        work.javascript_reads.read += 1;
-        let found = self.read_site(file, site, work);
-        let circle = std::mem::take(&mut work.javascript_reads.circle);
-        // A write of a member that was not read would count as no write of it, so a question
-        // that used up its reads has no answer.
-        found.filter(|_| circle.read < READ_MAX)
+        let mut pending = vec![(file, site)];
+        let mut scratch = crate::resolution_budget::Scratch::new();
+        let result = loop {
+            let &(holder, asked) = pending.last()?;
+            if scratch.take(0).is_none() {
+                break None;
+            }
+            let key = question(holder, asked);
+            work.javascript_reads.circle.active.insert(key);
+            work.javascript_reads.circle.read += 1;
+            work.javascript_reads.read += 1;
+            let found = self.read_site(holder, asked, work);
+            let reads = &mut work.javascript_reads;
+            if let Some(Stop::Awaits(path, child)) = reads.stopped.take() {
+                let Some(next) = self.files.names(path.as_str()) else {
+                    break scratch.refuse();
+                };
+                if scratch
+                    .take(
+                        4 * size_of::<(Question, Answer)>()
+                            + size_of::<Site>()
+                            + path.as_str().len(),
+                    )
+                    .is_none()
+                {
+                    break None;
+                }
+                pending.push((next, child));
+                continue;
+            }
+            reads.circle.active.remove(&key);
+            pending.pop();
+            if pending.is_empty() {
+                break found;
+            }
+            let answer = match found {
+                None => None,
+                Some(target) => match target.kept() {
+                    Some(kept) => Some(kept),
+                    None => break scratch.refuse(),
+                },
+            };
+            reads.circle.answers.insert(key, answer);
+        };
+        work.javascript_reads.circle = CircleReads::default();
+        result
     }
 
-    /// Answers a question below one that meets a circle. Each runs once at its depth, and one
-    /// past the bounds has no answer.
+    /// A back edge closes this branch. Other branches can still establish a target.
     fn answer_in_circle(
         &self,
         file: &File<'source>,
         site: Site,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        let circle = &mut work.javascript_reads.circle;
-        let nested = circle.nested;
-        let read = (question(file, site), nested, work.javascript_depth);
-        if let Some(known) = circle.answers.get(&read) {
-            return self.kept_target(known.as_ref()?);
+        let reads = &mut work.javascript_reads;
+        let key = question(file, site);
+        if let Some(answer) = reads.circle.answers.get(&key) {
+            return self.kept_target(answer.as_ref()?);
         }
-        if nested >= NESTED_MAX || circle.read >= READ_MAX {
-            return None;
+        if !reads.circle.active.contains(&key) && reads.stopped.is_none() {
+            reads.stopped = Some(Stop::Awaits(file.document.path.clone(), site));
         }
-        circle.nested += 1;
-        circle.read += 1;
-        work.javascript_reads.read += 1;
-        let found = self.read_site(file, site, work);
-        let circle = &mut work.javascript_reads.circle;
-        circle.nested = nested;
-        let answer = match found {
-            Some(target) => target.kept().map(Some),
-            None => Some(None),
-        };
-        if let Some(answer) = answer {
-            circle.answers.insert(read, answer);
-        }
-        found
+        None
     }
 }
 
@@ -298,6 +304,20 @@ fn question(file: &File<'_>, site: Site) -> Question {
 #[cfg(test)]
 mod tests {
     use super::{READ_MAX, Stop, Work};
+
+    #[test]
+    fn unfinished_alias_walk_refuses_the_publication() {
+        let budget = crate::ResolutionBudget::new(1024, || false);
+        let result = budget.checked(|| {
+            let mut work = Work::new();
+            work.javascript_reads.circle.read = READ_MAX;
+            assert!(!work.javascript_walk_step(0));
+        });
+        assert_eq!(
+            result.expect_err("unfinished walk").slug(),
+            rift_error::errors::core::server_memory_limit::SLUG
+        );
+    }
 
     #[test]
     fn alias_walk_obeys_the_question_limit_and_stops_with_its_lookup() {

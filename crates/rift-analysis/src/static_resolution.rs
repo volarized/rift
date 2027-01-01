@@ -889,7 +889,8 @@ struct Work {
     /// Whether a function without a return annotation gives no class.
     python_written: bool,
     python_reads: python_edges::lookups::Reads,
-    javascript_depth: u8,
+    /// Active type and value questions, by lookup site, source path and expression.
+    javascript_active: BTreeSet<(&'static str, u32, usize, ByteRange)>,
     javascript_reads: javascript_lookups::Reads,
     rust_owners: rust::ReceiverOwners,
     jvm: jvm::Guard,
@@ -908,24 +909,73 @@ impl Work {
             python_called: None,
             python_written: false,
             python_reads: python_edges::lookups::Reads::default(),
-            javascript_depth: 0,
+            javascript_active: BTreeSet::new(),
             javascript_reads: javascript_lookups::Reads::default(),
             rust_owners: rust::ReceiverOwners::default(),
             jvm: jvm::Guard::default(),
         }
     }
 
-    /// Runs one lookup of a value or a type below a question of
-    /// [`Index::javascript_answer`], refusing past a fixed nesting depth. Each question starts
-    /// again from none, so the depth bounds what one question follows without another one.
-    fn javascript_lookup<T>(&mut self, lookup: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
-        const DEPTH_MAX: u8 = 16;
-        if self.javascript_depth >= DEPTH_MAX {
+    /// Follows a chain of expression ranges without nesting calls. Active
+    /// sites stay indexed until the entire chain has answered.
+    #[track_caller]
+    fn javascript_chain<T>(
+        &mut self,
+        file: &File<'_>,
+        mut range: ByteRange,
+        mut read: impl FnMut(&mut Self, ByteRange, &mut Option<ByteRange>) -> Option<T>,
+    ) -> Option<T> {
+        let caller = std::panic::Location::caller();
+        let mut keys = Vec::new();
+        let mut scratch = crate::resolution_budget::Scratch::new();
+        let found = loop {
+            let key = (
+                caller.file(),
+                caller.line(),
+                file.document.path.as_str().as_ptr() as usize,
+                range,
+            );
+            if scratch.take(5 * std::mem::size_of_val(&key)).is_none()
+                || !self.javascript_active.insert(key)
+            {
+                break None;
+            }
+            keys.push(key);
+            let mut next = None;
+            let answer = read(self, range, &mut next);
+            let Some(at) = next else {
+                break answer;
+            };
+            range = at;
+        };
+        for key in keys {
+            self.javascript_active.remove(&key);
+        }
+        found
+    }
+
+    /// Re-entering the same operation on the same expression is a cycle.
+    /// The caller distinguishes, for example, reading a type from reading a value.
+    #[track_caller]
+    fn javascript_lookup<T>(
+        &mut self,
+        file: &File<'_>,
+        range: ByteRange,
+        lookup: impl FnOnce(&mut Self) -> Option<T>,
+    ) -> Option<T> {
+        let caller = std::panic::Location::caller();
+        let key = (
+            caller.file(),
+            caller.line(),
+            file.document.path.as_str().as_ptr() as usize,
+            range,
+        );
+        self.scratch.take(0)?;
+        if !self.javascript_active.insert(key) {
             return None;
         }
-        self.javascript_depth += 1;
         let result = lookup(self);
-        self.javascript_depth -= 1;
+        self.javascript_active.remove(&key);
         result
     }
 
