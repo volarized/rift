@@ -13,6 +13,10 @@ use super::{
 };
 use crate::static_resolution::{Binding, File, Index, StaticResolution, Target, Work};
 
+/// Most glob imports of a file that a name read as a value is looked up in. Every such name
+/// of the file is looked up in each of them.
+const GLOBS_READ_MAX: usize = 64;
+
 impl<'source> Index<'source> {
     pub(in crate::static_resolution) fn rust_value_reads(
         &self,
@@ -127,7 +131,7 @@ impl<'source> Index<'source> {
             let occurrence = target.and_then(|target| {
                 let range = value_terminal_range(position, text, parts.last()?)?;
                 let mut occurrence =
-                    self.occurrence(file, range, range, ReferenceRole::Read, target)?;
+                    self.occurrence(file, range, read.range, ReferenceRole::Read, target)?;
                 if read.pattern
                     && let Some(parent) = file.enclosing_callable(range)
                 {
@@ -152,6 +156,12 @@ impl<'source> Index<'source> {
         plain_let: bool,
         work: &mut Work,
     ) -> ControlFlow<(), Option<Target<'source>>> {
+        let bare = bare.map(|binding| {
+            let outside = self
+                .rust()
+                .declared_outside(file, &binding, read.range.start, work);
+            if outside { Binding::Missing } else { binding }
+        });
         match bare.as_ref() {
             Some(Binding::Found(binding)) if binding.kind == StaticBindingKind::Local => {
                 // Declarations inside initializers sometimes have the same stored name
@@ -182,7 +192,10 @@ impl<'source> Index<'source> {
             }
             _ => {
                 let missing = matches!(bare, Some(Binding::Missing));
-                let target = self.rust().value_read_target(file, read, parts, bare, work);
+                let mut target = self.rust().value_read_target(file, read, parts, bare, work);
+                if missing && target.is_none() {
+                    target = self.rust().glob_value_read(file, read, parts, work);
+                }
                 // A bare pattern or plain let name that names no visible constant binds,
                 // so it and the uses of that binding are not reads.
                 if target.is_none() && read.pattern && (missing || plain_let) {
@@ -260,6 +273,92 @@ impl<'source> Namespaces<'source> {
                     || RustSymbolKind::Variant.matches(target.symbol.kind))
                     && target.symbol.body_range.is_none())
         })
+    }
+
+    /// Whether `binding` is an item of a module around the one `position` is in, which an
+    /// inner module does not see without an import.
+    fn declared_outside(
+        &self,
+        file: &File<'source>,
+        binding: &Binding<'source>,
+        position: u64,
+        work: &mut Work,
+    ) -> bool {
+        let Binding::Found(binding) = binding else {
+            return false;
+        };
+        binding.kind == StaticBindingKind::Local
+            && self
+                .module_scope(file, position, work)
+                .is_some_and(|scope| binding.scope != scope && binding.scope.encloses(scope))
+    }
+
+    /// The value a glob import gives the bare name of `read`, which no item of its module
+    /// declares.
+    fn glob_value_read(
+        &self,
+        file: &File<'source>,
+        read: StaticRustValueRead,
+        parts: &[&str],
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let [name] = parts else {
+            return None;
+        };
+        let position = read.range.start;
+        let scope = self.module(file, position, work)?;
+        let relevant = self
+            .imports
+            .globs(file.document.path.as_str())?
+            .iter()
+            .filter(|&&at| {
+                let import = &file.facts.rust_uses()[at];
+                import.scope.contains(position)
+                    && !file.conditional(import.range)
+                    && self.module(file, import.range.start, &mut Work::new()) == Some(scope)
+            })
+            .count();
+        if relevant > GLOBS_READ_MAX {
+            work.rust_owners.end_walk(file, "glob imports");
+            return None;
+        }
+        let position = read.range.start;
+        let module = self.module(file, position, work)?;
+        let mut item = module.to_vec();
+        item.push((*name).to_owned());
+        if [Namespace::ConstantOrStatic, Namespace::Value]
+            .into_iter()
+            .any(|namespace| self.claimed(namespace, &item))
+        {
+            return None;
+        }
+        let namespaces = [
+            Namespace::ConstantOrStatic,
+            Namespace::Value,
+            Namespace::Type,
+        ];
+        let target = namespaces
+            .into_iter()
+            .find_map(|namespace| self.glob_target(file, position, name, namespace, None, work))?
+            .target()?;
+        let unit = target.symbol.body_range.is_none();
+        let accepted = match target.symbol.kind {
+            kind if RustSymbolKind::Constant.matches(kind) => true,
+            kind if RustSymbolKind::Static.matches(kind) => !read.plain_let,
+            kind if RustSymbolKind::Function.matches(kind) => !read.pattern,
+            kind if RustSymbolKind::Variant.matches(kind) => {
+                (read.pattern || value_constructor(target)) && (unit || !read.plain_let)
+            }
+            // The fields of a tuple struct have their own visibility: see
+            // [`Self::value_read_target`].
+            kind if RustSymbolKind::Struct.matches(kind) => {
+                unit || (!read.plain_let
+                    && value_constructor(target)
+                    && module.starts_with(self.module_of(target, work)?))
+            }
+            _ => false,
+        };
+        accepted.then_some(target)
     }
 
     fn value_read_target(

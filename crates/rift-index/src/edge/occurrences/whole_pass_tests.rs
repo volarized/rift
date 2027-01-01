@@ -752,3 +752,36 @@ fn an_edit_keeps_the_owner_of_an_address_two_owners_share() {
         assert_targets(&over);
     }
 }
+
+#[test]
+fn shared_external_calls_have_one_record_per_placement() {
+    let (index, _root) = indexed(&[
+        RUST[0],
+        (
+            "src/lib.rs",
+            "#[path = \"../tests/support.rs\"] mod helpers;",
+        ),
+        ("tests/one.rs", "mod support;"),
+        ("tests/two.rs", "mod support;"),
+        (
+            "tests/support.rs",
+            "pub fn run() { let _ = Vec::<u8>::new(); }",
+        ),
+    ]);
+    let records = index.occurrence_records(&context()).expect("records");
+    let mut owners = records
+        .iter()
+        .filter(|row| row.kinds.contains(&EdgeKind::Calls))
+        .filter_map(|row| Some(row.owner.as_ref()?.candidate.owner.as_str()))
+        .collect::<Vec<_>>();
+    owners.sort_unstable();
+    assert_eq!(
+        owners,
+        [
+            "rift://symbol/rust/one/support#run",
+            "rift://symbol/rust/sample/helpers#run",
+            "rift://symbol/rust/support#run",
+            "rift://symbol/rust/two/support#run",
+        ]
+    );
+}

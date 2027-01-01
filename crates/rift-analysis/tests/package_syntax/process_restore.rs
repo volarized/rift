@@ -27,7 +27,7 @@ impl CapturedModulePath {
         match value {
             RustModulePath::Absent => Self::Absent,
             RustModulePath::Literal { path, range } => Self::Literal {
-                path: path.as_str().to_owned(),
+                path: path.clone(),
                 range: captured_range(*range),
             },
             RustModulePath::Conditional { attributes } => Self::Conditional {
@@ -41,7 +41,7 @@ impl CapturedModulePath {
         match self {
             Self::Absent => RustModulePath::Absent,
             Self::Literal { path, range } => RustModulePath::Literal {
-                path: rift_core::ProjectPath::new(path).expect("recorded module path"),
+                path,
                 range: restored_range(range),
             },
             Self::Conditional { attributes } => RustModulePath::Conditional {

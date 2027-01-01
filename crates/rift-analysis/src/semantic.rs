@@ -230,7 +230,13 @@ fn internal_use<'a>(
     }
 }
 
-fn external_use(row: &crate::static_resolution::ExternalOccurrence) -> StaticUse<'_> {
+fn external_use<'a>(
+    row: &'a crate::static_resolution::ExternalOccurrence,
+    resolved_modules: &'a std::collections::BTreeMap<
+        rift_core::SourceUnitId,
+        rift_protocol::identity::SymbolAddress,
+    >,
+) -> StaticUse<'a> {
     use rift_protocol::read::EdgeDerivation;
     StaticUse {
         source: &row.binding,
@@ -244,7 +250,10 @@ fn external_use(row: &crate::static_resolution::ExternalOccurrence) -> StaticUse
             EdgeDerivation::Syntax
         },
         owner: row.edge_from.as_ref(),
-        owner_module: None,
+        owner_module: match row.edge_from {
+            Some(_) => None,
+            None => resolved_modules.get(row.binding.unit()),
+        },
         target: rift_provider::NormalizedTarget::Symbol(row.target.clone()),
         target_owner: Some(&row.target_owner),
         target_source: row.target_binding.as_ref(),
@@ -479,23 +488,10 @@ type StaticInputs<'call, 'source> = (
 
 impl StaticResolution {
     fn retained_size<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
-        let (external, tracker) = self.external.retained_size(tracker, |occurrence, tracker| {
-            let (contribution, tracker) =
-                get_size2::GetSize::get_heap_size_with_tracker(&occurrence.target_binding, tracker);
-            let (revision, tracker) = get_size2::GetSize::get_heap_size_with_tracker(
-                &occurrence.target_revision,
-                tracker,
-            );
-            (
-                occurrence
-                    .target
-                    .as_str()
-                    .len()
-                    .saturating_add(contribution)
-                    .saturating_add(revision),
-                tracker,
-            )
-        });
+        let (external, tracker) = self.external.retained_size(
+            tracker,
+            crate::static_resolution::ExternalOccurrence::retained_heap,
+        );
         let (rows, tracker) = self
             .occurrences
             .retained_size(tracker, StaticOccurrence::retained_heap);
@@ -1489,7 +1485,7 @@ impl WorkspaceSemantics {
                 .external
                 .range(run.rows.clone())
                 .iter()
-                .map(external_use)
+                .map(move |row| external_use(row, resolved_modules))
         });
         internal
             .into_iter()
@@ -1575,7 +1571,11 @@ impl WorkspaceSemantics {
                             .iter()
                             .filter(|row| row.edge_kind.is_none() || row.edge_from.is_some())
                             .map(move |row| internal_use(row, rows.mode, resolved_modules));
-                        internal.chain(rows.external.iter().map(external_use))
+                        internal.chain(
+                            rows.external
+                                .iter()
+                                .map(move |row| external_use(row, resolved_modules)),
+                        )
                     })
                     .filter(|row| self.answers(row.source.unit()));
                 UseUnits::of(uses, self.graph.edges().iter())
@@ -1658,7 +1658,10 @@ impl WorkspaceSemantics {
                         .iter()
                         .filter(|row| row.edge_kind.is_none() || row.edge_from.is_some())
                         .map(move |row| internal_use(row, rows.mode, resolved_modules));
-                    let external = rows.external.iter().map(external_use);
+                    let external = rows
+                        .external
+                        .iter()
+                        .map(move |row| external_use(row, resolved_modules));
                     internal
                         .chain(external)
                         .filter(move |row| kinds.is_none_or(|kinds| kinds.contains(&row.kind)))

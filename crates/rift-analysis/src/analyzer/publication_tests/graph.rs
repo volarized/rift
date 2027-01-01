@@ -1560,23 +1560,51 @@ pub fn retained() {}
 }
 
 #[test]
-fn package_rust_module_alias_keeps_refusal_for_competing_routes() {
+fn package_rust_module_alias_places_its_source_at_each_established_path() {
     const CONFLICTS: &str = r#"
 mod shared;
 #[path = "shared/mod.rs"]
 mod fallback;
-pub fn retained() {}
+pub fn retained() { shared::leaf(); fallback::leaf(); }
 "#;
-    for (source, flags) in [
-        (CONFLICTS.to_owned(), ["unix"].as_slice()),
+    for (source, flags, expected) in [
+        (
+            CONFLICTS.to_owned(),
+            ["unix"].as_slice(),
+            [
+                "beacon#retained",
+                "beacon/fallback#leaf",
+                "beacon/shared#leaf",
+            ]
+            .as_slice(),
+        ),
         (
             CONFLICTS.replace("mod fallback;", "#[cfg(custom_target)]\nmod fallback;"),
             [].as_slice(),
+            ["beacon#retained", "beacon/shared#leaf"].as_slice(),
         ),
     ] {
         let publication = package_with_rust_alias_routes(&source, flags);
-        assert!(publication.declarations.is_empty());
-        assert!(publication.edges.is_empty());
+        let named = |address: &str| {
+            let (_, below) = address.rsplit_once("beacon").expect("package address");
+            format!("beacon{below}")
+        };
+        let functions = publication
+            .declarations
+            .iter()
+            .filter(|row| row.source.starts_with("pub fn"))
+            .map(|row| named(row.symbol.as_str()))
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(functions.into_iter().collect::<Vec<_>>(), expected);
+        let calls = publication
+            .edges
+            .iter()
+            .filter(|edge| edge.kinds == [EdgeKind::Calls])
+            .map(|edge| (named(edge.from.as_str()), named(edge.to.as_str())))
+            .collect::<std::collections::BTreeSet<_>>();
+        let leaves = expected.iter().filter(|name| name.ends_with("#leaf"));
+        let reached = leaves.map(|leaf| ("beacon#retained".to_owned(), (*leaf).to_owned()));
+        assert_eq!(calls, reached.collect(), "{source}");
     }
 }
 

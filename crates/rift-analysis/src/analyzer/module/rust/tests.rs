@@ -838,14 +838,15 @@ fn restored_module_facts_without_path_state_remain_unresolved() {
 }
 
 #[test]
-fn cyclic_default_module_assignment_refuses_competing_namespaces() {
+fn a_library_root_that_declares_itself_keeps_its_own_items() {
+    // rustc refuses `mod lib;` as a circular module and reads the other items.
     let found = selected_anchors(
         &[("Cargo.toml", MANIFEST)],
         &[("src/lib.rs", "mod lib; pub struct Root;")],
         None,
         false,
     );
-    assert!(found.is_empty());
+    assert!(found["src/lib.rs"].contains_key("Root"));
 }
 
 #[test]
@@ -1857,10 +1858,9 @@ fn cold_serde_original_sources_keep_required_library_anchors() {
 }
 
 #[test]
-fn conditional_documentation_keeps_complete_selected_library_scope() {
+fn attributes_without_effect_on_a_module_keep_complete_selected_library_scope() {
     let definition =
         "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* } }";
-    let source = "#[macro_use] mod macros; #[cfg_attr(docsrs, doc(cfg(feature = \"rt\")))] pub mod task; compile_error!(\"unsupported target\"); cfg_rt! { pub mod runtime; }";
     let owner = crate_owner();
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency {
@@ -1874,25 +1874,41 @@ fn conditional_documentation_keeps_complete_selected_library_scope() {
         SourceKind::Authored,
     )
     .expect("owner origin");
-    let found = selected_anchors_for_context(
-        &[("Cargo.toml", MANIFEST)],
-        &[
-            ("src/lib.rs", source),
-            ("src/macros.rs", definition),
-            ("src/runtime.rs", "pub struct Runtime;"),
-        ],
-        None,
-        false,
-        &owner,
-        &origin,
-        true,
-    );
-    let identity = SymbolAddress::parse(found["src/runtime.rs"]["Runtime"].as_str())
-        .expect("captured module identity");
-    assert_eq!(
-        identity.qualified_path(),
-        ["crate_root", "runtime", "Runtime"]
-    );
+    for attribute in [
+        "cfg_attr(docsrs, doc(cfg(feature = \"rt\")))",
+        "allow(dead_code)",
+        "expect(dead_code, reason = \"kept\")",
+        "doc = \"Tasks.\"",
+        "cfg_attr(not(feature = \"rt\"), allow(dead_code), deny(unused))",
+        "cfg_attr(not(feature = \"rt\"), allow(dead_code), doc = \"Tasks.\")",
+        "cfg_attr(unix, cfg_attr(not(feature = \"rt\"), allow(dead_code)))",
+    ] {
+        let source = format!(
+            "#[macro_use] #[allow(unused_macros)] mod macros; #[{attribute}] pub mod task; \
+             compile_error!(\"unsupported target\"); cfg_rt! {{ pub mod runtime; }}"
+        );
+        let found = selected_anchors_for_context(
+            &[("Cargo.toml", MANIFEST)],
+            &[
+                ("src/lib.rs", &source),
+                ("src/macros.rs", definition),
+                ("src/runtime.rs", "pub struct Runtime;"),
+            ],
+            None,
+            false,
+            &owner,
+            &origin,
+            true,
+        );
+        let runtime = found.get("src/runtime.rs").expect(attribute);
+        let identity =
+            SymbolAddress::parse(runtime["Runtime"].as_str()).expect("captured module identity");
+        assert_eq!(
+            identity.qualified_path(),
+            ["crate_root", "runtime", "Runtime"],
+            "{attribute}"
+        );
+    }
 }
 
 #[test]
@@ -1918,6 +1934,7 @@ fn conditional_documentation_refuses_mixed_unknown_path_and_macro_import_effects
         "cfg_attr(docsrs, doc(hidden), macro_use)",
         "cfg_attr(docsrs, doc(hidden), macro_use())",
         "cfg_attr(docsrs, unknown(), doc(hidden))",
+        "cfg_attr(docsrs, cfg_attr(unix, macro_use))",
     ] {
         let source = format!(
             "#[macro_use] mod macros; #[{attribute}] pub mod task; compile_error!(\"unsupported target\"); cfg_rt! {{ pub mod runtime; }}"
@@ -2349,8 +2366,11 @@ fn literal_module_paths_refuse_missing_unknown_and_conflicting_sources() {
         None,
         false,
     );
-    assert!(
-        conflict.is_empty(),
+    let identity = SymbolAddress::parse(conflict["src/to.rs"]["refused"].as_str())
+        .expect("the established route owns the source");
+    assert_eq!(
+        identity.qualified_path(),
+        ["crate_root", "first", "refused"],
         "an unknown route cannot establish a second logical owner"
     );
     let ambiguous = selected_anchors(
@@ -3678,13 +3698,21 @@ fn build_scripts_and_files_no_target_reaches_sit_outside_namespaces() {
 }
 
 fn prepared_project(manifest: &str, selected: &[(&str, &str)]) -> super::super::PreparedModule {
+    prepared_workspace(&[("Cargo.toml", manifest)], selected)
+}
+
+/// The placement of the Rust files of a project with several manifests.
+fn prepared_workspace(
+    manifests: &[(&str, &str)],
+    selected: &[(&str, &str)],
+) -> super::super::PreparedModule {
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Project { package: None }),
         SourceKind::Authored,
     )
     .expect("selected project origin");
     prepared_for_context(
-        &[("Cargo.toml", manifest)],
+        manifests,
         selected,
         None,
         false,
@@ -4056,7 +4084,6 @@ fn a_module_two_library_routes_and_a_binary_reach_has_every_address() {
         senders,
         [
             "rift://symbol/rust/app/common#Sender",
-            "rift://symbol/rust/engine/first#Sender",
             "rift://symbol/rust/engine/second#Sender",
         ]
     );
@@ -4071,13 +4098,189 @@ fn a_module_two_library_routes_and_a_binary_reach_has_every_address() {
     );
     assert_addresses(
         &prepared,
-        &[("src/common/child.rs", "Leaf", "engine/first/child#Leaf")],
+        &[
+            ("src/common/mod.rs", "Sender", "engine/first#Sender"),
+            ("src/common/child.rs", "Leaf", "engine/first/child#Leaf"),
+        ],
     );
 }
 
 #[test]
-fn files_that_include_each_other_through_path_attributes_refuse_the_inventory() {
-    // rustc refuses the cycle as circular modules.
+fn a_file_a_plain_and_a_written_module_name_has_an_address_at_both_paths() {
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n",
+        &[
+            (
+                "src/lib.rs",
+                "pub mod deep;\npub mod one;\n#[path = \"one.rs\"]\npub mod two;\n",
+            ),
+            ("src/deep.rs", "pub fn go() {}\n"),
+            ("src/one.rs", "pub mod below;\npub struct Kept;\n"),
+            ("src/one/below.rs", "pub struct Leaf;\n"),
+            ("src/below.rs", "pub struct Beside;\n"),
+        ],
+    );
+    assert_addresses(
+        &prepared,
+        &[
+            ("src/deep.rs", "go", "app/deep#go"),
+            ("src/one.rs", "Kept", "app/one#Kept"),
+            ("src/one/below.rs", "Leaf", "app/one/below#Leaf"),
+        ],
+    );
+    assert_projected(&prepared, "src/one.rs", "Kept", &["app/two#Kept"]);
+    assert_addresses(
+        &prepared,
+        &[("src/below.rs", "Beside", "app/two/below#Beside")],
+    );
+}
+
+#[test]
+fn a_file_two_libraries_name_has_an_address_in_each() {
+    let prepared = prepared_workspace(
+        &[
+            ("Cargo.toml", "[workspace]\nmembers=['left','left/right']\n"),
+            (
+                "left/Cargo.toml",
+                "[package]\nname='left'\nversion='0.1.0'\n[lib]\npath='lib.rs'\n",
+            ),
+            (
+                "left/right/Cargo.toml",
+                "[package]\nname='right'\nversion='0.1.0'\n",
+            ),
+        ],
+        &[
+            (
+                "left/lib.rs",
+                "#[path = \"right/src/shared.rs\"]\nmod taken;\npub struct Left;\n",
+            ),
+            ("left/right/src/lib.rs", "mod shared;\npub struct Right;\n"),
+            ("left/right/src/shared.rs", "pub struct Kept;\n"),
+        ],
+    );
+    let own = |path: &str, name: &str| {
+        let address = prepared.anchors[path][name].as_str().to_owned();
+        (address, projected_addresses(&prepared, path, name))
+    };
+    assert_eq!(own("left/lib.rs", "Left").0, "rift://symbol/rust/left#Left");
+    assert_eq!(
+        own("left/right/src/lib.rs", "Right").0,
+        "rift://symbol/rust/right#Right"
+    );
+    let (kept, mut both) = own("left/right/src/shared.rs", "Kept");
+    both.push(kept);
+    both.sort();
+    assert_eq!(
+        both,
+        [
+            "rift://symbol/rust/left/taken#Kept",
+            "rift://symbol/rust/right/shared#Kept",
+        ]
+    );
+}
+
+#[test]
+fn a_path_attribute_that_leaves_its_folder_places_the_file_it_names() {
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n",
+        &[
+            (
+                "src/bin/other.rs",
+                "#[path = \"../tool.rs\"]\nmod tool;\nfn main() { tool::one(); }\n",
+            ),
+            ("src/tool.rs", "pub fn one() -> i32 { 1 }\n"),
+            (
+                "tests/checks.rs",
+                "#[cfg_attr(all(), path = \"./../support/help.rs\")]\nmod help;\n",
+            ),
+            ("support/help.rs", "pub fn two() {}\n"),
+            (
+                "tests/outside.rs",
+                "#[path = \"../../help.rs\"]\nmod help;\nfn kept() {}\n",
+            ),
+        ],
+    );
+    assert_addresses(
+        &prepared,
+        &[
+            ("src/tool.rs", "one", "other/tool#one"),
+            ("support/help.rs", "two", "checks/help#two"),
+            ("tests/outside.rs", "kept", "outside#kept"),
+        ],
+    );
+}
+
+#[test]
+fn a_file_a_path_attribute_names_has_its_modules_beside_it() {
+    // rustc reads a file a `#[path]` attribute names like a `mod.rs`. The library names
+    // the same file without one, and has its modules in the folder named after it.
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n[lib]\nname='engine'\n",
+        &[
+            (
+                "src/lib.rs",
+                "mod shared;\n#[path = \"sub/odd.rs\"]\nmod renamed;\n",
+            ),
+            (
+                "src/main.rs",
+                "#[path = \"shared.rs\"]\nmod taken;\nfn main() {}\n",
+            ),
+            ("src/shared.rs", "pub mod leaf;\n"),
+            ("src/shared/leaf.rs", "pub struct Below;\n"),
+            ("src/leaf.rs", "pub struct Beside;\n"),
+            (
+                "src/sub/odd.rs",
+                "pub mod child;\npub mod inner { pub mod deep; }\n",
+            ),
+            ("src/sub/child.rs", "pub struct Child;\n"),
+            ("src/sub/odd/child.rs", "pub struct Unused;\n"),
+            ("src/sub/inner/deep.rs", "pub struct Deep;\n"),
+        ],
+    );
+    assert_addresses(
+        &prepared,
+        &[
+            ("src/shared/leaf.rs", "Below", "engine/shared/leaf#Below"),
+            ("src/leaf.rs", "Beside", "app/taken/leaf#Beside"),
+            ("src/sub/child.rs", "Child", "engine/renamed/child#Child"),
+            (
+                "src/sub/inner/deep.rs",
+                "Deep",
+                "engine/renamed/inner/deep#Deep",
+            ),
+        ],
+    );
+    assert!(!prepared.anchors.contains_key("src/sub/odd/child.rs"));
+}
+
+#[test]
+fn a_file_placed_under_an_open_condition_first_supplies_no_edges() {
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n",
+        &[
+            (
+                "src/lib.rs",
+                "#[cfg(custom)]\nmod maybe;\n#[path = \"maybe.rs\"]\nmod sure;\n",
+            ),
+            ("src/maybe.rs", "pub struct Kept;\n"),
+        ],
+    );
+    assert_addresses(&prepared, &[("src/maybe.rs", "Kept", "app/maybe#Kept")]);
+    assert_projected(&prepared, "src/maybe.rs", "Kept", &["app/sure#Kept"]);
+    let admitted = super::module_admission(
+        &std::collections::BTreeMap::from([(
+            "src/maybe.rs".to_owned(),
+            vec![("src/lib.rs".to_owned(), super::Declaring::Known(Some(true)))],
+        )]),
+        &std::collections::BTreeSet::from(["src/maybe.rs".to_owned()]),
+        1,
+    );
+    assert_eq!(admitted["src/maybe.rs"], None);
+}
+
+#[test]
+fn files_that_include_each_other_through_path_attributes_have_their_first_addresses() {
+    // rustc refuses the second `mod a;` as a circular module and reads the other items.
     let prepared = prepared_project(
         "[package]\nname='app'\nversion='0.1.0'\n[lib]\nname='engine'\n",
         &[
@@ -4093,8 +4296,45 @@ fn files_that_include_each_other_through_path_attributes_refuse_the_inventory() 
             ),
         ],
     );
-    assert!(prepared.anchors.is_empty());
+    assert_addresses(
+        &prepared,
+        &[
+            ("src/a.rs", "A", "engine/a#A"),
+            ("src/b.rs", "B", "engine/a/b#B"),
+        ],
+    );
+    assert!(!prepared.anchors.contains_key("src/main.rs"));
     assert!(prepared.shared_rust_modules.is_empty());
+}
+
+#[test]
+fn a_library_with_circular_modules_leaves_the_other_members_their_addresses() {
+    let prepared = prepared_workspace(
+        &[
+            ("Cargo.toml", "[workspace]\nmembers=['left','right']\n"),
+            (
+                "left/Cargo.toml",
+                "[package]\nname='left'\nversion='0.1.0'\n",
+            ),
+            (
+                "right/Cargo.toml",
+                "[package]\nname='right'\nversion='0.1.0'\n",
+            ),
+        ],
+        &[
+            ("left/src/lib.rs", "mod lib;\npub mod kept;\n"),
+            ("left/src/kept.rs", "pub struct Kept;\n"),
+            ("right/src/lib.rs", "pub mod other;\n"),
+            ("right/src/other.rs", "pub struct Other;\n"),
+        ],
+    );
+    assert_addresses(
+        &prepared,
+        &[
+            ("left/src/kept.rs", "Kept", "left/kept#Kept"),
+            ("right/src/other.rs", "Other", "right/other#Other"),
+        ],
+    );
 }
 
 #[test]
@@ -4257,6 +4497,12 @@ fn path_diamond_with(
     prepared_project(manifest, &selected)
 }
 
+fn diamond_leaves(prepared: &super::super::PreparedModule, path: &str) -> Vec<String> {
+    let mut leaves = projected_addresses(prepared, path, "Leaf");
+    leaves.push(prepared.anchors[path]["Leaf"].as_str().to_owned());
+    leaves
+}
+
 #[test]
 fn a_library_and_its_binary_each_walk_a_diamond_within_their_own_budget() {
     // Three levels give the leaf eight module paths per crate. The binary named after the
@@ -4269,7 +4515,7 @@ fn a_library_and_its_binary_each_walk_a_diamond_within_their_own_budget() {
             "#[path = \"l0.rs\"]\nmod first;\n#[path = \"r0.rs\"]\nmod second;\nfn main() {}\n",
         )],
     );
-    let leaves = projected_addresses(&prepared, "src/l3.rs", "Leaf");
+    let leaves = diamond_leaves(&prepared, "src/l3.rs");
     for expected in [
         "rift://symbol/rust/app/left/left/left/left#Leaf",
         "rift://symbol/rust/app/right/right/right/left#Leaf",
@@ -4293,7 +4539,7 @@ fn declarations_of_another_target_leave_the_budget_of_a_walk_alone() {
             "#[path = \"l8.rs\"]\nmod first;\n#[path = \"l8.rs\"]\nmod second;\nfn main() {}\n",
         )],
     );
-    let leaves = projected_addresses(&prepared, "src/l8.rs", "Leaf");
+    let leaves = diamond_leaves(&prepared, "src/l8.rs");
     assert_eq!(leaves.len(), 258, "{}", leaves.len());
     assert!(
         leaves
@@ -4365,7 +4611,7 @@ fn a_module_one_target_declares_sixty_five_times_has_every_address() {
 #[test]
 fn a_diamond_of_path_includes_doubles_the_module_paths_of_each_level() {
     let shallow = path_diamond(1);
-    let mut leaves = projected_addresses(&shallow, "src/l1.rs", "Leaf");
+    let mut leaves = diamond_leaves(&shallow, "src/l1.rs");
     leaves.sort();
     assert_eq!(
         leaves,
@@ -4836,8 +5082,18 @@ fn non_library_targets_remain_exempt_when_the_library_walk_is_not_closed() {
 
 #[test]
 fn unresolved_library_modules_keep_unassigned_files_inside_coverage() {
+    let prepared = prepared_package(&[
+        ("src/lib.rs", "#[path = \"../x.rs\"] mod x;"),
+        ("src/x.rs", "pub struct Hidden;"),
+        ("x.rs", "pub struct Hidden;"),
+    ]);
+    assert_eq!(
+        prepared.outside_modules.into_iter().collect::<Vec<_>>(),
+        ["src/x.rs"]
+    );
+    assert!(prepared.anchors["x.rs"].contains_key("Hidden"));
     for source in [
-        "#[path = \"../x.rs\"] mod x;",
+        "#[path = \"../../x.rs\"] mod x;",
         "#[unknown] mod x;",
         "include!(\"x.rs\");",
         "mod inline { include!(\"x.rs\"); }",
@@ -7619,4 +7875,14 @@ fn a_request_places_the_modules_only_to_find_the_missing_file_of_a_type() {
     let (all, steps) = requested_sources(&files, RequestedSources::ModulesAndTypes);
     assert_eq!(all, ["src/held.rs", "src/lib.rs"]);
     assert_eq!(steps, 0);
+}
+
+#[test]
+fn a_request_names_the_modules_beside_a_file_a_path_attribute_names() {
+    let files = [
+        ("src/lib.rs", "#[path = \"held.rs\"]\npub mod renamed;\n"),
+        ("src/held.rs", "pub mod shape;\n"),
+    ];
+    let (modules, _) = requested_sources(&files, RequestedSources::Modules);
+    assert_eq!(modules, ["src/held.rs", "src/lib.rs", "src/shape.rs"]);
 }

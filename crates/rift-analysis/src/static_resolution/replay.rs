@@ -1945,6 +1945,7 @@ fn base_of<'index>(index: &'index Index<'_>) -> Option<&'index StaticReplay> {
 pub(super) struct SharedUses {
     /// The very rows of the publication, not a copy.
     pub(super) rows: PrimaryRows,
+    pub(super) external: Arc<Vec<ExternalOccurrence>>,
     pub(super) used: usize,
 }
 
@@ -1967,6 +1968,9 @@ pub(crate) struct StaticReplay {
     rust_tables: RustTables,
     /// Set once the late passes ran, when several crates compile a source.
     rust_shared_uses: OnceLock<SharedUses>,
+    /// Room left after the file passes. An overlay can leave the record holding
+    /// the entire allocation even when the publication retains only a few rows.
+    shared_room: usize,
     sources: BTreeMap<ProjectPath, Option<Arc<Source>>>,
     declarations: BTreeMap<ProjectPath, Arc<Declarations>>,
     scopes: BTreeMap<ProjectPath, Arc<Scopes>>,
@@ -3824,6 +3828,7 @@ impl<'index, 'source> Replay<'index, 'source> {
             self.stamp_units();
         }
         self.current.bytes = self.charged();
+        self.current.shared_room = self.retained_bytes_max.saturating_sub(self.current.bytes);
         let (retained_edge_only_rows, retained_edge_only_bytes, omitted_packed_primary_bytes) =
             self.count_retained_primary();
         let files = self.index.files.0.values();
@@ -4439,7 +4444,20 @@ impl StaticReplay {
 
     /// Holds the uses of the sources several crates compile for the next publication.
     pub(super) fn hold_shared_uses(&self, uses: SharedUses) {
-        let _ = self.rust_shared_uses.set(uses);
+        let slots = uses
+            .rows
+            .capacity()
+            .saturating_mul(size_of::<StaticOccurrence>())
+            .saturating_add(
+                uses.external
+                    .capacity()
+                    .saturating_mul(size_of::<ExternalOccurrence>()),
+            );
+        if slots <= self.shared_room
+            && uses.retained_size(get_size2::StandardTracker::new()).0 <= self.shared_room
+        {
+            let _ = self.rust_shared_uses.set(uses);
+        }
     }
 
     fn retain_scopes(
@@ -5373,10 +5391,17 @@ mod tests {
     #[test]
     fn shared_uses_count_where_no_publication_counts_them() {
         const ROWS: usize = 4;
-        let replay = StaticReplay::default();
+        let replay = StaticReplay {
+            shared_room: RETAINED_BYTES_MAX,
+            ..StaticReplay::default()
+        };
         let (empty, _) = replay.retained_size(get_size2::StandardTracker::new());
         let rows = Arc::new(Vec::with_capacity(ROWS));
-        replay.hold_shared_uses(SharedUses { rows, used: 0 });
+        replay.hold_shared_uses(SharedUses {
+            rows,
+            external: Arc::default(),
+            used: 0,
+        });
         let (held, tracker) = replay.retained_size(get_size2::StandardTracker::new());
         assert!(held >= empty + ROWS * size_of::<StaticOccurrence>());
         // Rows that are counted already are not counted again.

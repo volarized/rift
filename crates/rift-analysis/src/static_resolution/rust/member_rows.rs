@@ -217,6 +217,9 @@ impl<'rows> Belonging<'rows> {
     /// The type a member comes to; `None` for one that stays where it is stated. Only a
     /// method comes to the type behind an associated type.
     fn member_owner(self, by: &Contributor) -> Option<&'rows PathKey> {
+        if by.member_placement().is_some() {
+            return None;
+        }
         match self.implemented(by)? {
             Implemented::Type(owner) => Some(owner),
             Implemented::Member(_) | Implemented::Unknown => None,
@@ -267,6 +270,8 @@ impl<'rows> Belonging<'rows> {
 #[derive(Clone, Copy)]
 pub(super) enum MemberBy<'rows> {
     Stated(&'rows Contributor),
+    // A method's place is the ordinal of its impl, not a file placement.
+    Method(&'rows Contributor),
     Placed(&'rows PlacedMember),
 }
 
@@ -368,7 +373,7 @@ impl<'rows> MemberRows<'rows> {
             }
         }
         let placed = self.placed(path).iter().map(MemberBy::Placed);
-        let stated = methods.into_iter().map(MemberBy::Stated);
+        let stated = methods.into_iter().map(MemberBy::Method);
         stated.chain(placed).collect()
     }
 
@@ -439,6 +444,7 @@ impl<'source> Namespaces<'source> {
     pub(super) fn bind_member(&self, by: MemberBy<'_>) -> Option<Target<'source>> {
         match by {
             MemberBy::Stated(by) => self.bind(TableName::Members, by),
+            MemberBy::Method(by) => self.bind(TableName::Methods, by),
             MemberBy::Placed(member) => {
                 let path = member.path.as_str();
                 let file = self.sources().source(path, Some(member.placement))?;
@@ -451,7 +457,8 @@ impl<'source> Namespaces<'source> {
     pub(super) fn bind_method(&self, by: MemberBy<'_>) -> Option<Method<'source>> {
         let target = self.bind_member(by)?;
         let place = match by {
-            MemberBy::Stated(by) => by.implementation(),
+            MemberBy::Method(by) => by.implementation(),
+            MemberBy::Stated(_) => return None,
             MemberBy::Placed(member) => member.implementation,
         };
         let implementations = target.file.facts.static_facts()?.inherent_impls();

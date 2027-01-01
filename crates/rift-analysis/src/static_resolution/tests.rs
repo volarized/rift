@@ -822,7 +822,11 @@ mod python_receivers;
 mod python_scopes;
 mod replay_artifacts;
 mod replay_retention;
+mod rust_iterated;
+mod rust_module_paths;
+mod rust_operators;
 mod rust_passes_ahead;
+mod rust_read_values;
 mod rust_source_shapes;
 mod static_lookup_shapes;
 mod typescript_paths;
@@ -4923,6 +4927,7 @@ fn rust_writes_value_path_terminal_reads_without_competing_call_facts() {
             ("Flag", "Flag"),
             ("Plain", "Choice/Plain"),
             ("Wrapped", "Choice/Wrapped"),
+            ("MAX", "MAX"),
         ],
     );
     assert_eq!(
@@ -4933,7 +4938,7 @@ fn rust_writes_value_path_terminal_reads_without_competing_call_facts() {
     );
     assert_eq!(
         result.omitted.get(&rift_protocol::read::EdgeKind::Reads),
-        Some(&1)
+        None
     );
 }
 

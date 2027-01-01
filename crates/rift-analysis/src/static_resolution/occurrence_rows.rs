@@ -58,6 +58,20 @@ impl StaticOccurrence {
     }
 }
 
+impl super::ExternalOccurrence {
+    pub(crate) fn retained_heap<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        let (source, tracker) = self.binding.get_heap_size_with_tracker(tracker);
+        let (identity, tracker) = self.source_identity.get_heap_size_with_tracker(tracker);
+        let (target, tracker) = self.target.get_heap_size_with_tracker(tracker);
+        let (owner, tracker) = self.target_owner.get_heap_size_with_tracker(tracker);
+        let (binding, tracker) = self.target_binding.get_heap_size_with_tracker(tracker);
+        let (revision, tracker) = self.target_revision.get_heap_size_with_tracker(tracker);
+        let (from, tracker) = self.edge_from.get_heap_size_with_tracker(tracker);
+        let bytes = [source, identity, target, owner, binding, revision, from];
+        (bytes.into_iter().fold(0, usize::saturating_add), tracker)
+    }
+}
+
 pub(super) fn hidden_usage_charge(rows: &Vec<StaticOccurrence>) -> (usize, usize) {
     let hidden = rows.iter().filter(|row| !row.is_usage()).count();
     if hidden == 0 {
@@ -234,17 +248,23 @@ impl<T> OccurrenceRows<T> {
         before
     }
 
-    /// Changes every row. A chunk another publication shares is copied first.
-    pub(super) fn change(&mut self, mut change: impl FnMut(&mut T))
+    /// Changes selected rows. A chunk without any stays shared with its publication.
+    pub(super) fn change(&mut self, selected: impl Fn(&T) -> bool, mut change: impl FnMut(&mut T))
     where
         T: Clone,
     {
         for chunk in &mut self.chunks {
-            Arc::make_mut(&mut chunk.rows)
-                .iter_mut()
-                .for_each(&mut change);
+            if let Some(first) = chunk.rows.iter().position(&selected) {
+                let rows = &mut Arc::make_mut(&mut chunk.rows)[first..];
+                rows.iter_mut()
+                    .filter(|row| selected(row))
+                    .for_each(&mut change);
+            }
         }
-        self.open.iter_mut().for_each(change);
+        self.open
+            .iter_mut()
+            .filter(|row| selected(row))
+            .for_each(change);
     }
 
     /// Reuse every complete chunk that still names the same declarations.
@@ -611,7 +631,13 @@ mod tests {
         assert!(Arc::ptr_eq(&rows.chunks[0].rows, &first));
         assert!(Arc::ptr_eq(&rows.chunks[2].rows, &last));
 
-        rows.change(|row| row.role = ReferenceRole::Write);
+        rows.change(
+            |row| row.binding.range().start() == 3,
+            |row| row.role = ReferenceRole::Write,
+        );
+        assert!(Arc::ptr_eq(&rows.chunks[0].rows, &first));
+        assert_eq!(rows[3].role, ReferenceRole::Write);
+        rows.change(|_| true, |row| row.role = ReferenceRole::Write);
         assert!(rows.iter().all(|row| row.role == ReferenceRole::Write));
         assert!(first.iter().all(|row| row.role == ReferenceRole::Read));
         let start = |row: &StaticOccurrence| row.binding.range().start();

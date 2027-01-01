@@ -70,9 +70,9 @@ pub use python::{
     PythonSyntaxProvider,
 };
 pub use rust::{
-    RustAttribute, RustGrammarSyntaxKind, RustKeyword, RustMacroName, RustQuery, RustQueryCapture,
-    RustSourceModule, RustStandardDerive, RustStandardMacro, RustStdName, RustSymbolKind,
-    RustSyntaxProvider, RustToolNamespace,
+    RustAttribute, RustGrammarSyntaxKind, RustIteratorMethod, RustKeyword, RustMacroName,
+    RustOperator, RustQuery, RustQueryCapture, RustSourceModule, RustStandardDerive,
+    RustStandardMacro, RustStdName, RustSymbolKind, RustSyntaxProvider, RustToolNamespace,
 };
 pub use spelling::{
     RustRename, RustWords, leading_name, name_places, names_in, placed_names, plain_name,
@@ -88,8 +88,8 @@ pub use static_analysis::{
     StaticMemberCallback, StaticMemberCopy, StaticParameter, StaticPythonInitializer,
     StaticPythonInitializerField, StaticReexport, StaticReference, StaticReturn,
     StaticRustFieldSite, StaticRustGenericReference, StaticRustMacroBarrier, StaticRustMacroCall,
-    StaticRustMacroDefinition, StaticRustUse, StaticRustValueRead, StaticTypeUnionBranch,
-    StaticValue, StaticValueKind,
+    StaticRustMacroDefinition, StaticRustOperand, StaticRustOperator, StaticRustUse,
+    StaticRustValueRead, StaticTypeUnionBranch, StaticValue, StaticValueKind,
 };
 pub use toml::TomlSyntaxProvider;
 pub use typescript::{TypeScriptDialect, TypeScriptSyntaxProvider};

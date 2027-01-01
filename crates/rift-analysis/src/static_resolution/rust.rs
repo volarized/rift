@@ -8,6 +8,7 @@ mod field_sites;
 mod file_headers;
 mod file_steps;
 mod imports;
+mod iterated;
 mod late;
 mod local_crates;
 mod macro_calls;
@@ -16,13 +17,17 @@ mod member_changes;
 mod member_rows;
 mod members;
 mod module_selection;
+mod operators;
 mod receiver_owners;
 mod receivers;
+mod reference_owners;
 mod references;
 mod returns;
 pub(super) mod sorted_map;
 mod stated_rows;
+mod trait_scope;
 mod value_reads;
+mod value_types;
 
 use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
@@ -61,7 +66,9 @@ pub(super) use members::FileTypes;
 pub(super) use module_selection::ModuleSelection;
 use module_selection::Reselected;
 use returns::Opening;
-use stated_rows::{FileModulePaths, PathKey, Placed, Restated, STATED, Sources, Stated};
+use stated_rows::{
+    FileModulePaths, InlineModule, PathKey, Placed, Restated, STATED, Sources, Stated,
+};
 pub(super) use stated_rows::{StatedRows, always_listed};
 
 /// Whether an item that a replaced prelude attribute adds to a block can take the path
@@ -152,6 +159,11 @@ pub(super) struct Namespaces<'source> {
     bounds: BTreeMap<(&'source str, ByteRange), Vec<ByteRange>>,
     local_deref: Table<deref::WrapperKey<'source>, Option<deref::Implementation<'source>>>,
     referents: Table<DeclarationKey<'source>, (Target<'source>, Target<'source>)>,
+    /// The implementation owners `&T` and `&mut T` of each nominal type `T`, one for each
+    /// path their methods lie at.
+    reference_owners: Table<DeclarationKey<'source>, Vec<Target<'source>>>,
+    /// The traits that declare a method with the name of a [`rift_syntax::RustIteratorMethod`].
+    iterator_traits: Table<String, Vec<Target<'source>>>,
     /// The crate root of each crate name and each target crate key: `None` when library
     /// roots of several packages share the name.
     crate_roots: BTreeMap<String, Option<&'source str>>,
@@ -200,6 +212,8 @@ impl Default for Namespaces<'_> {
             bounds: BTreeMap::new(),
             local_deref: Table::new(TableName::LocalDeref),
             referents: Table::new(TableName::Referents),
+            reference_owners: Table::new(TableName::ReferenceOwners),
+            iterator_traits: Table::new(TableName::IteratorTraits),
             crate_roots: BTreeMap::new(),
             single_roots: Table::new(TableName::CrateRoots),
             crate_keys: Table::new(TableName::CrateKeys),
@@ -238,6 +252,7 @@ fn touched(changed: &[ProjectPath], reselected: &Reselected) -> BTreeSet<Project
     changed
         .iter()
         .chain(reselected.keys.keys())
+        .chain(&reselected.projected)
         .chain(&reselected.admission)
         .cloned()
         .collect()
@@ -301,6 +316,9 @@ enum Namespace {
     Value,
     ConstantOrStatic,
 }
+
+/// The most bindings one path is followed through.
+const MODULE_BINDINGS_MAX: usize = 32;
 
 #[derive(Clone, Copy)]
 enum GlobTarget<'source> {
@@ -375,6 +393,8 @@ impl<'source> Namespaces<'source> {
         let table: &dyn super::replay::lookups::Answering = match name {
             TableName::LocalDeref => &self.local_deref,
             TableName::Referents => &self.referents,
+            TableName::ReferenceOwners => &self.reference_owners,
+            TableName::IteratorTraits => &self.iterator_traits,
             TableName::Imports => &*self.imports,
             TableName::CrateRoots => &self.single_roots,
             TableName::CrateKeys => &self.crate_keys,
@@ -687,7 +707,11 @@ impl<'source> Namespaces<'source> {
                         let previous = modules
                             .as_ref()
                             .map(|modules| (modules.stated, modules.changed.as_slice()));
-                        namespaces.place_shared(files, shared);
+                        namespaces.place_shared(
+                            files,
+                            shared,
+                            modules.as_ref().map(|prior| prior.selection.as_ref()),
+                        );
                         namespaces.state_rows(files, admitted_binding, work, previous);
                     }
                 );
@@ -768,7 +792,7 @@ impl<'source> Namespaces<'source> {
         let prepared = rift_tracing::traced!(
             component = "analysis",
             operation = "analysis.static_rust_imports",
-            { Imports::prepare(self, tables, steps, work) }
+            { Imports::prepare(self, tables, (opening, steps), work) }
         )?;
         self.item_stage = Stage::FINISHED;
         self.imports = prepared.imports;
@@ -920,7 +944,13 @@ impl<'source> Namespaces<'source> {
                 .placed
                 .get(path.as_str())
                 .map_or(&[][..], Vec::as_slice);
-            Restated::of(file, placed, (keys, selected), admitted)
+            Restated::of(
+                file,
+                placed,
+                (keys, selected),
+                &self.module_selection,
+                admitted,
+            )
         };
         let sources = Sources {
             files,
@@ -1074,13 +1104,23 @@ impl<'source> Namespaces<'source> {
         if let Some(context) = self.callable_context(declared, callable) {
             return self.context_return(callable, context);
         }
-        let path = callable.file.path.as_str();
-        if let Some(module) = callable.file.placement.module()
-            && self.shared_files.contains_key(&(path, module))
-        {
+        if let Some(module) = self.shared_module(callable) {
             return self.shared_return(callable, module);
         }
         self.own_return(callable)
+    }
+
+    /// The module of another placement of its file that `target` is declared at.
+    fn shared_module(&self, target: Target<'source>) -> Option<&'source SymbolAddress> {
+        let module = target.file.placement.module()?;
+        let place = (target.file.path.as_str(), module);
+        self.shared_files.contains_key(&place).then_some(module)
+    }
+
+    /// Whether what `target` writes is read in the own crate of its file, for a value that
+    /// names it in the crate `declared`.
+    fn is_read_in_own_crate(&self, declared: ReadCrate<'source>, target: Target<'source>) -> bool {
+        self.callable_context(declared, target).is_none() && self.shared_module(target).is_none()
     }
 
     /// Reads the bounds of the type parameters, the calls and the types that reference
@@ -1149,6 +1189,9 @@ impl<'source> Namespaces<'source> {
         files: &BTreeMap<&'source str, File<'source>>,
         work: &mut Work,
     ) -> Option<()> {
+        let mut owners = reference_owners::OwnersByPath::new();
+        let mut iterator_implementations = BTreeSet::new();
+        let mut iterator_traits: BTreeMap<String, Vec<Target<'source>>> = BTreeMap::new();
         for (&path, file) in files
             .iter()
             .filter(|(_, file)| file.language == Some(ShippedLanguage::Rust))
@@ -1160,6 +1203,25 @@ impl<'source> Namespaces<'source> {
                 for implementation in file.facts.inherent_impls() {
                     self.index_local_deref(file, implementation, &traits, work);
                 }
+            }
+            if let Some(rows) = self.types.rows(path) {
+                for place in &rows.iterator_traits {
+                    if let Some(bound) = place.bind(self.sources()) {
+                        let declared = bound.owner;
+                        iterator_implementations.insert(declaration_key(
+                            declared.file.path.as_str(),
+                            declared.symbol,
+                        ));
+                    }
+                }
+            }
+            for &(method, ordinal) in &headers.iterator_methods {
+                let declaring = Target {
+                    file: file.document,
+                    symbol: &file.document.facts.symbols()[ordinal],
+                };
+                let traits = iterator_traits.entry(method.as_str().to_owned());
+                traits.or_default().push(declaring);
             }
             for reference in &headers.reference_owners {
                 let owner = Target {
@@ -1176,9 +1238,25 @@ impl<'source> Namespaces<'source> {
                 {
                     self.referents
                         .insert(declaration_key(path, owner.symbol), (owner, referent));
+                    if let Some(place) = self.key_path(owner) {
+                        let referent =
+                            declaration_key(referent.file.path.as_str(), referent.symbol);
+                        let held = owners.entry(referent).or_default();
+                        held.entry(place).or_insert(owner);
+                    }
                 }
             }
         }
+        for traits in iterator_traits.values_mut() {
+            traits.retain(|declared| {
+                iterator_implementations.contains(&declaration_key(
+                    declared.file.path.as_str(),
+                    declared.symbol,
+                ))
+            });
+        }
+        self.iterator_traits.set_rows(iterator_traits);
+        self.set_reference_owners(owners);
         Some(())
     }
 
@@ -1339,6 +1417,7 @@ impl<'source> Namespaces<'source> {
         &mut self,
         files: &BTreeMap<&'source str, File<'source>>,
         shared: &'source [StaticSource<'source>],
+        previous: Option<&ModuleSelection>,
     ) {
         for document in shared {
             let Some((&path, _)) = files.get_key_value(document.path.as_str()) else {
@@ -1346,9 +1425,30 @@ impl<'source> Namespaces<'source> {
             };
             self.placed.entry(path).or_default().push(document);
             if let Some(module) = document.placement.module() {
+                let base = document.placement.module_path();
+                let key = self.module_selection.projected_key(document.path, base);
+                if let (Some(held), Some(changed)) = (previous, &mut self.reselected)
+                    && held.projected_key(document.path, base) != key
+                {
+                    changed.projected.insert(document.path.clone());
+                }
+                let placed = |path: &[String]| {
+                    stated_rows::keyed(path, key).unwrap_or_else(|| path.to_vec())
+                };
+                let symbols = document.facts.symbols().iter();
+                let modules = symbols.filter(|symbol| RustSymbolKind::Module.matches(symbol.kind));
+                let inline = modules.filter_map(|symbol| {
+                    let body = symbol.body_range?;
+                    let file = document;
+                    let path = Target { file, symbol }.admitted_path()?;
+                    Some(InlineModule {
+                        path: placed(&path),
+                        body,
+                    })
+                });
                 let paths = FileModulePaths {
-                    base: document.placement.module_path().to_vec(),
-                    inline: Vec::new(),
+                    base: placed(base),
+                    inline: inline.collect(),
                 };
                 self.shared_files.insert((path, module), paths);
             }
@@ -1416,7 +1516,26 @@ impl<'source> Namespaces<'source> {
     ) -> Option<(Target<'source>, ReadCrate<'source>)> {
         let path = self.import_path(file, range, work)?;
         self.lookup_in_crate(file, range.start, &path, Namespace::Value, work)
+            .or_else(|| {
+                self.lookup_in_crate(file, range.start, &path, Namespace::ConstantOrStatic, work)
+            })
             .or_else(|| self.lookup_in_crate(file, range.start, &path, Namespace::Type, work))
+    }
+
+    /// A use that imports a constant or static also imports the type of the same name.
+    pub(super) fn type_beside_import(
+        &self,
+        file: &File<'source>,
+        range: ByteRange,
+        target: Target<'source>,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let kind = target.symbol.kind;
+        if !RustSymbolKind::Constant.matches(kind) && !RustSymbolKind::Static.matches(kind) {
+            return None;
+        }
+        let path = self.import_path(file, range, work)?;
+        self.lookup(file, range.start, &path, Namespace::Type, work)
     }
 
     fn import_path(
@@ -1635,7 +1754,37 @@ impl<'source> Namespaces<'source> {
                 Some(binding)
             }
             Binding::Found(_) | Binding::Missing => None,
-            Binding::Blocked => return None,
+            Binding::Blocked => {
+                // A type and a value can be imported under the same module name.
+                // A local binding still blocks the module lookup.
+                let scope = inline_scope
+                    .or_else(|| crate::analyzer::module::rust_file_scope(file.document.source))?;
+                let mut path = module.to_vec();
+                path.push(name.to_owned());
+                if self.imports.at(&path)?.as_slice().len() < 2
+                    || !matches!(
+                        file.binding_where(
+                            name,
+                            position,
+                            |binding| {
+                                is_value_binding(binding.kind)
+                                    && !(binding.scope == scope
+                                        && matches!(
+                                            binding.kind,
+                                            StaticBindingKind::RustUse { .. }
+                                        ))
+                            },
+                            work
+                        ),
+                        Binding::Missing
+                    )
+                {
+                    return None;
+                }
+                return self
+                    .lookup_in_crate(file, position, &path, Namespace::Value, work)
+                    .filter(|(target, _)| callable_value(target));
+            }
         };
         if let Some(binding) = binding {
             if let Some(imported) = self.glob_target(
@@ -1760,7 +1909,14 @@ impl<'source> Namespaces<'source> {
             .lookup_in_crate(file, position, receiver, Namespace::Type, work)
             .map(ended)
         {
-            let site = owner_site(file, call.callee_range, &parts);
+            let is_alias = RustSymbolKind::TypeAlias.matches(owner.symbol.kind);
+            // The arguments written after an alias are not those of the type behind it.
+            let site = if is_alias {
+                ArgumentSite::Unknown
+            } else {
+                owner_site(file, call.callee_range, &parts)
+            };
+            let (owner, declared) = self.behind_alias((owner, declared), |_| None, work)?;
             return self
                 .inherent_method(file, position, (owner, member), site, work)
                 .map(|method| (method, declared));
@@ -1783,7 +1939,7 @@ impl<'source> Namespaces<'source> {
             return None;
         };
         let argument = references::call_arguments(file.facts.receiver_arguments(), call.range)?;
-        let argument = reference_operand(file, *argument)?;
+        let argument = reference_operand(file, *argument);
         let references::ReceiverOwner::Target(owner, _) =
             self.receiver_owner(file, argument, work)?
         else {
@@ -1969,37 +2125,7 @@ impl<'source> Namespaces<'source> {
         }
         let mut path = self.key_path(owner)?;
         path.push(member.to_owned());
-        let candidates = self.methods_at(&path);
-        if candidates.is_empty() {
-            return None;
-        }
-        let mut inherent = Vec::new();
-        let mut implemented = Vec::new();
-        for method in candidates {
-            work.charge();
-            if !self.available(method.target) {
-                return None;
-            }
-            if self.implemented_traits(&method)?.next().is_none() {
-                inherent.push(method);
-            } else {
-                implemented.push(method);
-            }
-        }
-        // Inherent methods take precedence.
-        let target = match (inherent.as_slice(), implemented.as_slice()) {
-            ([method], _) | ([], [method]) => method.target,
-            ([], methods) => receivers::enclosing_method(file, position, methods)?.target,
-            (methods, _) if methods.len() > 1 => {
-                self.method_for_arguments((file, position, site), methods, work)?
-                    .target
-            }
-            _ => return None,
-        };
-        (target.symbol.visibility.as_deref() == Some(RustKeyword::Pub.as_str())
-            || self.declaration_visible(file, position, target, work)
-            || target.symbol.visibility.is_none())
-        .then_some(target)
+        self.visible_method((file, position, site), self.methods_at(&path), work)
     }
 
     fn declaration_visible(
@@ -2018,6 +2144,91 @@ impl<'source> Namespaces<'source> {
         namespace_visible(source, declared, target.symbol.visibility.as_deref())
     }
 
+    /// The one export whose target occupies the requested namespace.
+    fn export_in_namespace_path<'row>(
+        &self,
+        exports: &'row imports::Exports,
+        namespace: Namespace,
+    ) -> Option<&'row imports::Export> {
+        if let Some(export) = exports.one() {
+            return Some(export);
+        }
+        let mut selected = None;
+        for export in exports.as_slice() {
+            if self.claimed(namespace, &export.target) {
+                if selected.is_some() {
+                    return None;
+                }
+                selected = Some(export.as_ref());
+            }
+        }
+        selected
+    }
+
+    fn export_in_namespace<'row>(
+        &self,
+        file: &File<'source>,
+        exports: &'row imports::Exports,
+        namespace: Namespace,
+        work: &mut Work,
+    ) -> Option<&'row imports::Export> {
+        if let Some(export) = self.export_in_namespace_path(exports, namespace) {
+            return Some(export);
+        }
+        let mut selected = None;
+        for export in exports.as_slice() {
+            let mut path = export.target.as_slice();
+            let mut seen = BTreeSet::new();
+            for _ in 0..MODULE_BINDINGS_MAX {
+                work.charge();
+                if self.claimed(namespace, path) {
+                    if selected.is_some() {
+                        return None;
+                    }
+                    selected = Some(export.as_ref());
+                    break;
+                }
+                if !seen.insert(path.to_vec()) {
+                    break;
+                }
+                let Some(next) = self.imports.at(path).and_then(|exports| exports.one()) else {
+                    break;
+                };
+                path = &next.target;
+            }
+            if seen.len() >= MODULE_BINDINGS_MAX {
+                work.rust_owners.end_walk(file, "exports");
+                return None;
+            }
+        }
+        selected
+    }
+
+    /// Field privacy in the crate that declares the receiver's type.
+    fn declaration_visible_in_crate(
+        &self,
+        file: &File<'source>,
+        position: u64,
+        target: Target<'source>,
+        declared: ReadCrate<'source>,
+        work: &mut Work,
+    ) -> bool {
+        let Some(source) = self.module(file, position, work) else {
+            return false;
+        };
+        let namespace = match self.callable_context(declared, target) {
+            Some(context) => self
+                .context_modules(target.file.path.as_str())
+                .get(context)
+                .and_then(|scope| self.module_in(scope, target.symbol.item_range.start, work))
+                .map(|(path, _)| path),
+            None => self.module_of(target, work),
+        };
+        namespace.is_some_and(|namespace| {
+            namespace_visible(source, namespace, target.symbol.visibility.as_deref())
+        })
+    }
+
     fn lookup(
         &self,
         file: &File<'source>,
@@ -2031,13 +2242,11 @@ impl<'source> Namespaces<'source> {
     }
 
     /// The one declaration a namespace has at `path`.
-    fn declared(&self, namespace: Namespace, path: &[String]) -> Option<Target<'source>> {
+    fn declared(&self, namespace: Namespace, path: &[String]) -> Stated<'source> {
         match namespace {
-            Namespace::Type => self.item(TableName::Types, path).target(),
-            Namespace::Value => self.item(TableName::Values, path).target(),
-            Namespace::ConstantOrStatic => {
-                self.stated(TableName::ConstantsAndStatics, path).target()
-            }
+            Namespace::Type => self.item(TableName::Types, path),
+            Namespace::Value => self.item(TableName::Values, path),
+            Namespace::ConstantOrStatic => self.stated(TableName::ConstantsAndStatics, path),
         }
     }
 
@@ -2067,8 +2276,33 @@ impl<'source> Namespaces<'source> {
         let mut path = std::borrow::Cow::Borrowed(path);
         let mut followed = BTreeSet::new();
         let mut binding_module = None;
-        while let Some(exports) = self.imports.at(path.as_ref()) {
-            let export = exports.one()?;
+        // How many names of the path a binding of a module above the item gives.
+        let mut given = None;
+        let target = loop {
+            let Some(exports) = self.imports.at(path.as_ref()) else {
+                match self.declared(namespace, &path) {
+                    Stated::Declared(target) => break target,
+                    Stated::Ambiguous => return None,
+                    Stated::Missing => {}
+                }
+                let source = match binding_module {
+                    Some(module) => module,
+                    None => self.module(file, position, work)?,
+                };
+                let (target, names) = self.through_module_binding(source, &path, work)?;
+                // Bindings that name each other can lengthen the path without end.
+                if followed.len() >= MODULE_BINDINGS_MAX {
+                    work.rust_owners.end_walk(file, "exported modules");
+                    return None;
+                }
+                if !followed.insert(path.to_vec()) {
+                    return None;
+                }
+                given = Some(names);
+                path = std::borrow::Cow::Owned(target);
+                continue;
+            };
+            let export = self.export_in_namespace(file, exports, namespace, work)?;
             if !namespace_visible(
                 self.module(file, position, work)?,
                 &export.module,
@@ -2076,36 +2310,90 @@ impl<'source> Namespaces<'source> {
             ) {
                 return None;
             }
-            if self.claimed(namespace, path.as_ref()) {
-                break;
+            // Placed aliases point at the final declaration. Only a declaration
+            // written here can end the walk before all exports have been checked.
+            let table = match namespace {
+                Namespace::Type => TableName::Types,
+                Namespace::Value => TableName::Values,
+                Namespace::ConstantOrStatic => TableName::ConstantsAndStatics,
+            };
+            if self.states(table, &path) {
+                break self.declared(namespace, &path).target()?;
+            }
+            if followed.len() >= MODULE_BINDINGS_MAX {
+                work.rust_owners.end_walk(file, "exports");
+                return None;
             }
             if !followed.insert(path.to_vec()) {
                 return None;
             }
-            binding_module = Some(&export.module);
+            binding_module = Some(export.module.as_slice());
+            given = None;
             path = std::borrow::Cow::Owned(export.target.clone());
+        };
+        if !self.available(target) {
+            return None;
         }
-        let target = self
-            .declared(namespace, path.as_ref())
-            .filter(|target| self.available(*target))?;
         // Through a binding, the item needs to be visible where the last binding names it;
         // the modules on its own path need not be visible from the source, but each must be
         // admitted.
-        match binding_module {
-            Some(module) => {
-                let declared = declaration_namespace(&path, target)?;
-                let ended = match path.first() {
-                    Some(key) if written.first() != Some(key) => self.keyed_crate(target, key),
-                    _ => ReadCrate::reader(file),
-                };
-                ((1..=declared.len()).all(|length| !self.module_unavailable(&declared[..length]))
-                    && namespace_visible(module, declared, target.symbol.visibility.as_deref()))
-                .then_some((target, ended))
-            }
-            None => self
+        if binding_module.is_none() && given.is_none() {
+            return self
                 .accessible(file, position, &path, target, work)
-                .then_some((target, ReadCrate::reader(file))),
+                .then_some((target, ReadCrate::reader(file)));
         }
+        let module = match binding_module {
+            Some(module) => module,
+            None => self.module(file, position, work)?,
+        };
+        let declared = declaration_namespace(&path, target)?;
+        let ended = match path.first() {
+            Some(key) if written.first() != Some(key) => self.keyed_crate(target, key),
+            _ => ReadCrate::reader(file),
+        };
+        // The modules a path names below a bound module need to be visible as well.
+        let named = given.unwrap_or(declared.len());
+        ((1..=declared.len()).all(|length| !self.module_unavailable(&declared[..length]))
+            && self.modules_visible(module, declared, named)
+            && namespace_visible(module, declared, target.symbol.visibility.as_deref()))
+        .then_some((target, ended))
+    }
+
+    /// `path` with the binding of its outermost bound module followed, read from the module
+    /// `source`, and how many names of the answer that binding gives. The modules around
+    /// `source` are declared, so none of them is a binding.
+    fn through_module_binding(
+        &self,
+        source: &[String],
+        path: &[String],
+        work: &mut Work,
+    ) -> Option<(Vec<String>, usize)> {
+        let around = source
+            .iter()
+            .zip(path)
+            .take_while(|(module, name)| module == name)
+            .count();
+        for length in around.max(1).saturating_add(1)..path.len() {
+            work.charge();
+            let (module, below) = path.split_at(length);
+            let Some(exports) = self.imports.at(module) else {
+                continue;
+            };
+            if self.states(TableName::Types, module) {
+                continue;
+            }
+            let export = self.export_in_namespace_path(exports, Namespace::Type)?;
+            if !self.module_path_visible(source, &export.module)
+                || !namespace_visible(source, &export.module, export.visibility.as_deref())
+            {
+                return None;
+            }
+            let mut target = export.target.clone();
+            let given = target.len();
+            target.extend_from_slice(below);
+            return Some((target, given));
+        }
+        None
     }
 
     /// The traits written on the header of the implementation `method` belongs to; none for
@@ -2173,11 +2461,20 @@ impl<'source> Namespaces<'source> {
     }
 
     fn module_path_visible(&self, source: &[String], target_namespace: &[String]) -> bool {
-        for length in 1..=target_namespace.len() {
+        (1..=target_namespace.len())
+            .all(|length| !self.module_unavailable(&target_namespace[..length]))
+            && self.modules_visible(source, target_namespace, 0)
+    }
+
+    /// Whether `source` sees each module on `target_namespace` past its first `given` names.
+    fn modules_visible(
+        &self,
+        source: &[String],
+        target_namespace: &[String],
+        given: usize,
+    ) -> bool {
+        for length in given.saturating_add(1)..=target_namespace.len() {
             let module = &target_namespace[..length];
-            if self.module_unavailable(module) {
-                return false;
-            }
             let visible = match self.stated(TableName::Modules, module) {
                 Stated::Missing => true,
                 Stated::Ambiguous => false,
@@ -2376,28 +2673,60 @@ impl<'source> Namespaces<'source> {
             }
             let parts = file.use_parts(imported.range, work)?;
             let parts = parts.iter().map(String::as_str).collect::<Vec<_>>();
-            let Some(mut path) = self.absolute_path(file, imported.range.start, &parts, work)
-            else {
+            let Some(path) = self.absolute_path(file, imported.range.start, &parts, work) else {
                 continue;
             };
-            path.push(name.to_owned());
-            let Some((target, ended)) =
-                self.lookup_in_crate(file, position, &path, namespace, work)
-            else {
-                continue;
-            };
-            let target = match selected {
-                Some((previous, selected))
-                    if previous == scope
-                        && selected
-                            .target()
-                            .is_none_or(|previous| !same_declaration(previous, target)) =>
+            // A child importing its parent also sees the parent's module-level
+            // globs. A declaration there shadows them. Only walk up the chain
+            // of ancestors, never sideways into a sibling's private imports.
+            let mut open = vec![path];
+            let mut visited = BTreeSet::new();
+            while let Some(mut path) = open.pop() {
+                work.charge();
+                path.push(name.to_owned());
+                if let Some((target, ended)) =
+                    self.lookup_in_crate(file, position, &path, namespace, work)
                 {
-                    GlobTarget::Ambiguous
+                    let target = match selected {
+                        Some((previous, selected))
+                            if previous == scope
+                                && selected
+                                    .target()
+                                    .is_none_or(|previous| !same_declaration(previous, target)) =>
+                        {
+                            GlobTarget::Ambiguous
+                        }
+                        _ => GlobTarget::Resolved(target, ended),
+                    };
+                    selected = Some((scope, target));
+                    continue;
                 }
-                _ => GlobTarget::Resolved(target, ended),
-            };
-            selected = Some((scope, target));
+                let parent = &path[..path.len() - 1];
+                if parent.len() >= module.len()
+                    || !module.starts_with(parent)
+                    || self.claimed(namespace, &path)
+                    || self.imports.at(&path).is_some()
+                    || !visited.insert(parent.len())
+                {
+                    continue;
+                }
+                if visited.len() > MODULE_BINDINGS_MAX {
+                    work.rust_owners.end_walk(file, "glob imports");
+                    return None;
+                }
+                for &at in imports {
+                    work.charge();
+                    let glob = &file.facts.rust_uses()[at];
+                    let start = glob.range.start;
+                    if self.module(file, start, work) == Some(parent)
+                        && glob.scope.resolve(file.document.source)
+                            == self.module_scope(file, start, work)
+                        && let Some(imported) = self.import_path(file, glob.range, work)
+                    {
+                        open.push(imported);
+                    }
+                }
+            }
         }
         selected.map(|(_, target)| target)
     }
@@ -2413,7 +2742,16 @@ impl<'source> Namespaces<'source> {
 
     /// A declaration's qualified path under its file's own crate key.
     fn key_path(&self, target: Target<'source>) -> Option<Vec<String>> {
-        keyed_path(&self.crate_keys, target)
+        let path = keyed_path(&self.crate_keys, target)?;
+        if let Some(module) = self.shared_module(target) {
+            let scope = self
+                .shared_files
+                .get(&(target.file.path.as_str(), module))?;
+            if let Some(keyed) = stated_rows::keyed(&path, scope.base.first()) {
+                return Some(keyed);
+            }
+        }
+        Some(path)
     }
 
     fn module(&self, file: &File<'source>, position: u64, work: &mut Work) -> Option<&[String]> {
@@ -2427,10 +2765,14 @@ impl<'source> Namespaces<'source> {
         self.module_in(scope, position, work).map(|(path, _)| path)
     }
 
-    /// The module that declares `target`, in the own crate of its file.
+    /// The module that declares `target`, at the other placement of its file it is declared
+    /// at or in the own crate of the file.
     fn module_of(&self, target: Target<'source>, work: &mut Work) -> Option<&[String]> {
         record_declaration(target);
-        let scope = self.own_modules(target.file.path.as_str())?;
+        let path = target.file.path.as_str();
+        let shared = self.shared_module(target);
+        let scope = shared.and_then(|module| self.shared_files.get(&(path, module)));
+        let scope = scope.or_else(|| self.own_modules(path))?;
         let position = target.symbol.item_range.start;
         self.module_in(scope, position, work).map(|(path, _)| path)
     }
@@ -2798,37 +3140,66 @@ fn trait_name(written: &str) -> Option<&str> {
     Some(path.rsplit("::").next()?.trim())
 }
 
-/// The operand of `&value`, `&mut value` or a parenthesized value, else the range itself.
-fn reference_operand(file: &File<'_>, mut range: ByteRange) -> Option<ByteRange> {
-    // Each step removes at least one byte of the bounded argument text.
-    loop {
-        let text = file.text(range)?;
-        let (start, end) = if let Some(rest) = text.strip_prefix('&') {
-            let rest = rest.trim_start();
-            let rest = rest
-                .strip_prefix(RustKeyword::Mut.as_str())
-                .filter(|after| after.starts_with(char::is_whitespace))
-                .unwrap_or(rest)
-                .trim_start();
-            (text.len() - rest.len(), text.len())
-        } else if let Some(inner) = text
-            .strip_prefix('(')
-            .and_then(|text| text.strip_suffix(')'))
-        {
-            let leading = inner.len() - inner.trim_start().len();
-            let trailing = inner.len() - inner.trim_end().len();
-            (1 + leading, text.len() - 1 - trailing)
-        } else {
-            return Some(range);
-        };
-        if start >= end {
-            return None;
+/// What is written around a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Around {
+    /// `&value` or `&mut value`.
+    Reference(receivers::Reference),
+    /// `(value)`.
+    Parentheses,
+    /// `value?`.
+    Try,
+}
+
+/// The value inside the outermost reference, parentheses or `?` written at `range`; `None`
+/// for a value with none of these around it.
+fn inner_value(file: &File<'_>, range: ByteRange) -> Option<(Around, ByteRange)> {
+    let text = file.text(range)?;
+    let (around, inner) = if let Some(rest) = text.strip_prefix('&') {
+        let rest = rest.trim_start();
+        let unique = rest
+            .strip_prefix(RustKeyword::Mut.as_str())
+            .filter(|after| after.starts_with(char::is_whitespace));
+        match unique {
+            Some(value) => (Around::Reference(receivers::Reference::Unique), value),
+            None => (Around::Reference(receivers::Reference::Shared), rest),
         }
-        range = ByteRange {
-            start: range.start.checked_add(u64::try_from(start).ok()?)?,
-            end: range.start.checked_add(u64::try_from(end).ok()?)?,
-        };
+    } else if is_parenthesized(text) {
+        (Around::Parentheses, text.get(1..text.len() - 1)?)
+    } else {
+        (Around::Try, text.strip_suffix('?')?)
+    };
+    let inner = inner.trim();
+    (!inner.is_empty()).then_some(())?;
+    Some((around, receivers::subrange(file, range, inner)?))
+}
+
+/// Whether the parenthesis that opens `text` closes at its end, unlike in `(a).b(c)`.
+fn is_parenthesized(text: &str) -> bool {
+    if !text.starts_with('(') {
+        return false;
     }
+    let mut depth = 0_usize;
+    for (index, byte) in text.bytes().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 {
+            return index + 1 == text.len();
+        }
+    }
+    false
+}
+
+/// The operand of `&value`, `&mut value` or a parenthesized value, else the range itself.
+fn reference_operand(file: &File<'_>, mut range: ByteRange) -> ByteRange {
+    // Each step removes at least one byte of the bounded argument text.
+    while let Some((Around::Reference(_) | Around::Parentheses, inner)) = inner_value(file, range) {
+        range = inner;
+    }
+    range
 }
 
 /// How a method takes its receiver.

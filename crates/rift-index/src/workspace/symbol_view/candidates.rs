@@ -542,9 +542,9 @@ type Group<'graph> = ((SymbolBinding, CandidateGroup), Vec<RankedMember<'graph>>
 
 /// Groups the members `request`'s binding selects. A record's members are one candidate,
 /// the membership its providers established, except where the language makes declarations
-/// at one address independent: Java overloads and TypeScript declarations outside a
-/// declaration merge. Grouping weighs every member, so a selected candidate keeps the
-/// identity an unselected read gives it.
+/// at one address independent: Java overloads, Rust fields and methods, and TypeScript
+/// declarations outside a declaration merge. Grouping weighs every member, so a selected
+/// candidate keeps the identity an unselected read gives it.
 fn candidate_groups<'graph>(
     owner: &SymbolAddress,
     ranked: &[RankedMember<'graph>],
@@ -565,6 +565,7 @@ fn candidate_groups<'graph>(
                     .is_some_and(ShippedLanguage::is_typescript)
             })
         });
+    let rust = ShippedLanguage::of(&owner.language()) == Some(ShippedLanguage::Rust);
     let java = ShippedLanguage::of(&owner.language()) == Some(ShippedLanguage::Java);
     let merge_dialect = |member: &Contribution| {
         member
@@ -610,7 +611,7 @@ fn candidate_groups<'graph>(
             // These declarations share an established TypeScript identity. Type aliases
             // and ordinary values remain independent of that declaration group.
             CandidateGroup::Merged(dialect)
-        } else if java || typescript {
+        } else if java || typescript || (rust && kind == "field_declaration") {
             CandidateGroup::Declaration(DeclarationKey::described(member, members))
         } else {
             CandidateGroup::Record

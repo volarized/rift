@@ -21,8 +21,8 @@ mod keywords;
 pub(crate) mod local_bindings;
 mod outside_body;
 pub use keywords::{
-    RustAttribute, RustKeyword, RustMacroName, RustStandardDerive, RustStandardMacro, RustStdName,
-    RustToolNamespace,
+    RustAttribute, RustIteratorMethod, RustKeyword, RustMacroName, RustOperator,
+    RustStandardDerive, RustStandardMacro, RustStdName, RustToolNamespace,
 };
 pub(crate) use outside_body::is_same_outside_body;
 
@@ -406,6 +406,8 @@ grammar_kinds! {
     CompoundAssignmentExpr => "compound_assignment_expr",
     /// Grammar node `const_block`.
     ConstBlock => "const_block",
+    /// Grammar node `unsafe_block`.
+    UnsafeBlock => "unsafe_block",
     /// Grammar node `crate`.
     Crate => "crate",
     /// Grammar node `expression_statement`.
@@ -532,6 +534,8 @@ grammar_kinds! {
     RangeExpression => "range_expression",
     /// Grammar node `break_expression`.
     BreakExpression => "break_expression",
+    /// Grammar node `continue_expression`.
+    ContinueExpression => "continue_expression",
     /// Grammar node `yield_expression`.
     YieldExpression => "yield_expression",
     /// Grammar node `let_chain`.
@@ -558,6 +562,14 @@ grammar_kinds! {
     StringLiteral => "string_literal",
     /// Grammar node `raw_string_literal`.
     RawStringLiteral => "raw_string_literal",
+    /// Grammar node `integer_literal`.
+    IntegerLiteral => "integer_literal",
+    /// Grammar node `float_literal`.
+    FloatLiteral => "float_literal",
+    /// Grammar node `char_literal`.
+    CharLiteral => "char_literal",
+    /// Grammar node `boolean_literal`.
+    BooleanLiteral => "boolean_literal",
     /// Grammar node `string_content`.
     StringContent => "string_content",
     /// Grammar node `metavariable`.
@@ -2019,15 +2031,20 @@ mod tests {
 
     #[test]
     fn test_module_path_literal_keeps_original_content_across_blank_lines() {
-        for attribute in ["#[path = \"mapped.rs\"]", "#[path = r#\"mapped.rs\"#]"] {
+        for (attribute, written) in [
+            ("#[path = \"mapped.rs\"]", "mapped.rs"),
+            ("#[path = r#\"mapped.rs\"#]", "mapped.rs"),
+            ("#[path = \"../mapped.rs\"]", "../mapped.rs"),
+            ("#[path = \"./mapped.rs\"]", "./mapped.rs"),
+        ] {
             let text = format!("{attribute}\n\n// ordinary comment\npub mod child;");
             let document = analyze(&text);
             let symbol = &document.symbols()[0];
             let Some(crate::RustModulePath::Literal { path, range }) = &symbol.module_path else {
                 panic!("actual module path literal must be captured");
             };
-            assert_eq!(path.as_str(), "mapped.rs");
-            assert_eq!(text_at(&text, *range), "mapped.rs");
+            assert_eq!(path, written);
+            assert_eq!(text_at(&text, *range), written);
             assert!(range.end <= symbol.item_range.start);
             assert!(range.end <= symbol.range.start);
             assert_eq!(text_at(&text, symbol.item_range), "pub mod child;");
@@ -2036,10 +2053,29 @@ mod tests {
     }
 
     #[test]
+    fn test_module_path_source_file_applies_each_dot_segment() {
+        for (folder, written, expected) in [
+            ("src/bin", "../tool.rs", Some("src/tool.rs")),
+            ("src/bin", "./tool.rs", Some("src/bin/tool.rs")),
+            ("src/bin/", "a/../../tool.rs", Some("src/tool.rs")),
+            ("", "tool.rs", Some("tool.rs")),
+            ("src", "../../tool.rs", None),
+        ] {
+            let file = crate::RustModulePath::source_file(folder, written);
+            assert_eq!(
+                file.as_ref().map(rift_core::ProjectPath::as_str),
+                expected,
+                "{folder} {written}"
+            );
+        }
+    }
+
+    #[test]
     fn test_module_path_unsupported_or_conflicting_attributes_stay_unknown() {
         for attribute in [
-            "#[path = \"../shared.rs\"]",
             "#[path = \"\"]",
+            "#[path = \"..\"]",
+            "#[path = \"below//shared.rs\"]",
             "#[path = \"/shared.rs\"]",
             "#[path = \"mapped\\u{2e}rs\"]",
             "#[path = \"one.rs\"]\n#[path = \"two.rs\"]",
@@ -2111,6 +2147,47 @@ mod tests {
             let document = analyze(&format!("#[{attribute}] mod child;"));
             assert_eq!(
                 document.symbols()[0].module_path,
+                Some(crate::RustModulePath::Unknown),
+                "{attribute}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_module_path_conditional_lints_do_not_create_a_path() {
+        for attribute in [
+            "cfg_attr(test, allow(dead_code))",
+            "cfg_attr(not(test), expect(dead_code, reason = \"kept\"))",
+            "cfg_attr(all(unix, feature = \"on\"), warn(unused), deny(path_statements),)",
+            "cfg_attr(test, allow(dead_code), doc = \"The path of a child.\")",
+            "cfg_attr(test, cfg_attr(unix, allow(dead_code)), deny(unused))",
+            "cfg_attr(test, cfg_attr(unix, cfg_attr(docsrs, doc = r\"Child.\")))",
+        ] {
+            for text in [
+                format!("#[{attribute}]\nmod child;"),
+                format!("mod inline {{ #![{attribute}] mod child; }}"),
+            ] {
+                assert_eq!(
+                    analyze(&text).symbols()[0].module_path,
+                    Some(crate::RustModulePath::Absent),
+                    "{text}"
+                );
+            }
+        }
+        for attribute in [
+            "cfg_attr(test, allow(dead_code), macro_use)",
+            "cfg_attr(test, cfg_attr(unix, macro_use))",
+            "cfg_attr(test, cfg_attr(unix, allow(dead_code)), custom)",
+            "cfg_attr(test, cfg_attr[unix, allow(dead_code)])",
+            "cfg_attr(test, cfg_attr(unix))",
+            "cfg_attr(test, doc = concat!(\"a\", \"b\"))",
+            "cfg_attr(test, allow(dead_code), custom)",
+            "cfg_attr(test, custom::allow(dead_code))",
+            "cfg_attr(test, allow[dead_code])",
+            "cfg_attr(allow(dead_code))",
+        ] {
+            assert_eq!(
+                analyze(&format!("#[{attribute}]\nmod child;")).symbols()[0].module_path,
                 Some(crate::RustModulePath::Unknown),
                 "{attribute}"
             );

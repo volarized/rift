@@ -442,7 +442,7 @@ fn workspace<'a>(
 
 pub(super) enum SelectedModulePath {
     Default,
-    Literal(ProjectPath),
+    Literal(String),
 }
 
 impl Configuration<'_> {
@@ -484,18 +484,14 @@ impl Configuration<'_> {
         &self,
         input: &[&str],
         depth: usize,
-        path: &mut Option<ProjectPath>,
+        path: &mut Option<String>,
     ) -> Option<()> {
         let depth = depth.checked_sub(1)?;
         match input {
             [RustAttribute::PATH, "=", literal] if path.is_none() => {
                 let content = literal.strip_prefix('"')?.strip_suffix('"')?;
-                if content.contains('\\')
-                    || content.len() > rift_core::constants::PROJECT_PATH_BYTES_MAX
-                {
-                    return None;
-                }
-                *path = Some(ProjectPath::new(content).ok()?);
+                rift_syntax::RustModulePath::is_source_path(content).then_some(())?;
+                *path = Some(content.to_owned());
             }
             [RustAttribute::CFG_ATTR, "(", body @ .., ")"] => {
                 let parts = split(body)?;

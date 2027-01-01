@@ -19,6 +19,7 @@ use super::super::replay::changed_rows::ChangedRows;
 use super::super::replay::lookups::written_out;
 use super::super::replay::lookups::{Answering, Key, record_row};
 use super::file_steps::FileSteps;
+use super::returns::Opening;
 use super::sorted_map::SortedMap;
 use super::stated_rows::{PathKey, address, always_listed};
 use super::{
@@ -76,7 +77,7 @@ impl Exports {
         }
     }
 
-    fn as_slice(&self) -> &[Arc<Export>] {
+    pub(super) fn as_slice(&self) -> &[Arc<Export>] {
         match self {
             Self::One(export) => std::slice::from_ref(export),
             Self::Several(exports) => exports,
@@ -112,9 +113,9 @@ impl Row for Export {
 
 impl Row for Exports {
     fn cells(&self, cells: &mut Vec<Cell>) {
-        match self.one() {
-            Some(export) => export.cells(cells),
-            None => cells.push(Cell::Nothing),
+        cells.push(Cell::Count(self.as_slice().len()));
+        for export in self.as_slice() {
+            export.cells(cells);
         }
     }
 }
@@ -139,14 +140,15 @@ fn read_forms() -> BTreeSet<Form> {
 
 impl Imports {
     /// The imports of the files of `namespaces`: those of the earlier publication, where
-    /// there are some, but for the files an edit concerns. `steps` tells whether the next
-    /// publication gets them, and whether a file pass asked for the tables.
+    /// there are some, but for the files an edit concerns. `opening` opens a file as each
+    /// other crate reads it. `steps` tells whether the next publication gets the imports,
+    /// and whether a file pass asked for the tables.
     ///
     /// An edit in a function body leaves the `use` items of the file as they are.
-    pub(super) fn prepare(
-        namespaces: &Namespaces<'_>,
+    pub(super) fn prepare<'source>(
+        namespaces: &Namespaces<'source>,
         tables: &PriorTables<'_>,
-        steps: (bool, bool),
+        (opening, steps): (&Opening<'_, 'source>, (bool, bool)),
         work: &mut Work,
     ) -> Option<PreparedImports> {
         let listed = read_forms();
@@ -173,7 +175,7 @@ impl Imports {
                 }
                 let results = imports.steps.run(&due, steps, |path| {
                     let file = namespaces.source_files.0.get(path)?;
-                    FileImports::of(namespaces, file)
+                    FileImports::of_every_crate(namespaces, file, opening)
                 });
                 for (path, (rows, questions)) in due.iter().zip(results) {
                     imports.set(path, Some(rows?), &mut reached);
@@ -346,7 +348,30 @@ impl Answering for Imports {
 }
 
 impl FileImports {
-    /// What the `use` items of `file` give in its own crate.
+    /// What the `use` items of `file` give in each crate that compiles it, at each module
+    /// path the file has.
+    fn of_every_crate<'source>(
+        namespaces: &Namespaces<'source>,
+        file: &File<'source>,
+        opening: &Opening<'_, 'source>,
+    ) -> Option<Self> {
+        let mut rows = Self::of(namespaces, file)?;
+        if file.facts.rust_uses().is_empty() {
+            return Some(rows);
+        }
+        let mut work = Work::new();
+        let mut exports = rows.exports.into_vec();
+        for other in opening.others(namespaces, file, &mut work) {
+            let given = Self::of(namespaces, &other)?;
+            exports.extend(given.exports);
+            rows.used = rows.used.saturating_add(given.used);
+        }
+        rows.exports = exports.into();
+        rows.used = rows.used.saturating_add(work.used);
+        Some(rows)
+    }
+
+    /// What the `use` items of `file` give in the crate it is read in.
     fn of<'source>(namespaces: &Namespaces<'source>, file: &File<'source>) -> Option<Self> {
         let work = &mut Work::new();
         let mut exports = Vec::new();
@@ -367,7 +392,7 @@ impl FileImports {
             else {
                 continue;
             };
-            let namespace = namespaces.own_modules(file.document.path.as_str())?;
+            let namespace = namespaces.file_module_paths(file)?;
             let scope = namespace
                 .inline
                 .iter()

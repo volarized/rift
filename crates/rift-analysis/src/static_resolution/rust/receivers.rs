@@ -13,8 +13,8 @@ use rift_syntax::{ByteRange, RustKeyword, RustStdName, RustSymbolKind, StaticBin
 
 use super::references::split_top_level;
 use super::{
-    Method, Namespace, Namespaces, SelfKind, TableName, is_type_binding, is_value_binding,
-    path_segments, receiver_form, self_kind, structural_owner,
+    Around, Method, Namespace, Namespaces, SelfKind, TableName, inner_value, is_type_binding,
+    is_value_binding, path_segments, receiver_form, reference_operand, self_kind, structural_owner,
 };
 use crate::static_resolution::external::{RUST_RUNTIME_CRATES, rust_prelude};
 use crate::static_resolution::{Binding, File, Target, Work};
@@ -86,13 +86,26 @@ const COMPARED_MAX: usize = 1 << 12;
 
 /// What a word of a written type names, where no selected source declares it.
 #[derive(Debug, PartialEq, Eq)]
-enum UndeclaredType {
+pub(super) enum UndeclaredType {
     /// A type, by the path its import spells.
     Path(Vec<String>),
     /// A type one of several glob imports gives, by the path it has in each.
     Globs(BTreeSet<Vec<String>>),
     /// A primitive type, a keyword, or a mark.
     Word(String),
+}
+
+impl UndeclaredType {
+    /// Whether it is a type of the language or of the standard library.
+    pub(super) fn is_standard(&self) -> bool {
+        match self {
+            Self::Path(path) => path
+                .first()
+                .is_some_and(|root| RustStdName::Std.matches(root)),
+            Self::Globs(_) => false,
+            Self::Word(word) => standard::is_primitive(word),
+        }
+    }
 }
 
 /// How the generic arguments an implementation header writes fit the ones of a site.
@@ -105,6 +118,9 @@ pub(super) struct Fit {
     by_text: bool,
     /// Every type is known by its path, and the paths are equal.
     by_path: bool,
+    /// Two types are written differently, and what one of them names is not read. They can
+    /// still be one type.
+    is_unread: bool,
 }
 
 impl Fit {
@@ -116,6 +132,7 @@ impl Fit {
         Self {
             by_text: fits,
             by_path: fits,
+            is_unread: false,
         }
     }
 
@@ -123,6 +140,7 @@ impl Fit {
         Self {
             by_text: self.by_text && other.by_text,
             by_path: self.by_path && other.by_path,
+            is_unread: self.is_unread || other.is_unread,
         }
     }
 
@@ -130,6 +148,7 @@ impl Fit {
         Self {
             by_text: self.by_text || other.by_text,
             by_path: self.by_path || other.by_path,
+            is_unread: self.is_unread || other.is_unread,
         }
     }
 
@@ -141,7 +160,7 @@ impl Fit {
         }
     }
 
-    const fn is_none(self) -> bool {
+    pub(super) const fn is_none(self) -> bool {
         !self.by_text && !self.by_path
     }
 
@@ -207,17 +226,72 @@ impl<'source> Namespaces<'source> {
         methods: &[Method<'source>],
         work: &mut Work,
     ) -> Option<Method<'source>> {
-        let written = site.arguments(file, position, work)?;
-        let arguments = argument_ranges(file, written)?;
+        let path = site.owner_path(file, position, work)?;
+        // A path call names the last segment of its owner alone, which is no alias.
+        let plain = match site {
+            ArgumentSite::Owner(_) => Some((file, path)),
+            _ => self.argument_type((file, path), work),
+        };
+        let arguments = match plain {
+            Some((file, path)) => {
+                let written = arguments_after(file, path, work)?;
+                let arguments = argument_ranges(file, written)?.into_iter();
+                arguments.map(|argument| (file, argument)).collect()
+            }
+            None => self.arguments_behind((file, path), work)?,
+        };
         let mut fits = Vec::new();
         for method in methods {
             work.charge();
             let declared = self.source_files.naming(method.target)?;
             let header = arguments_after(declared, method.implementation.type_path, work)?;
-            let fit = self.header_fit((file, &arguments), (declared, header), work)?;
+            let fit = self.header_fit(&arguments, (declared, header), work)?;
             fits.push((fit, *method));
         }
         fitting_method(&fits)
+    }
+
+    /// How the arguments of the type a call at `site` is written with fit the ones of the
+    /// implementation `method` is in. `None` where that is not known.
+    pub(super) fn method_arguments_fit(
+        &self,
+        (file, position, site): CallPlace<'_, 'source>,
+        method: Method<'source>,
+        work: &mut Work,
+    ) -> Option<Fit> {
+        let declared = self.source_files.naming(method.target)?;
+        let implementation = method.implementation;
+        let Some(header) = arguments_after(declared, implementation.type_path, work) else {
+            return Some(Fit::FULL);
+        };
+        let Some(path) = site.owner_path(file, position, work) else {
+            return Some(Fit::FULL);
+        };
+        let plain = self.argument_type((file, path), work);
+        let arguments = match plain {
+            Some((file, path)) => {
+                let Some(written) = arguments_after(file, path, work) else {
+                    return Some(Fit::FULL);
+                };
+                let arguments = argument_ranges(file, written)?.into_iter();
+                arguments.map(|argument| (file, argument)).collect()
+            }
+            None => self.arguments_behind((file, path), work)?,
+        };
+        // What a type takes for an argument left out is not read.
+        if arguments.len() < argument_ranges(declared, header)?.len() {
+            return None;
+        }
+        let fit = self.header_fit(&arguments, (declared, header), work)?;
+        // Nor is a value compared with the constant parameter that takes it.
+        let generics = declared.text(ByteRange {
+            start: implementation.range.start,
+            end: implementation.type_path.start,
+        })?;
+        let mut words = generics.split(|c: char| !c.is_alphanumeric() && c != '_');
+        let has_constant = words.any(|word| RustKeyword::Const.matches(word));
+        let is_unknown = fit.is_none() && (fit.is_unread || has_constant);
+        (!is_unknown).then_some(fit)
     }
 
     /// How the generic arguments a call writes after the trait path at `site` fit the ones
@@ -236,8 +310,9 @@ impl<'source> Namespaces<'source> {
         let Some(header) = arguments_after(declared.0, declared.1, work) else {
             return Some(Fit::NONE);
         };
-        let arguments = argument_ranges(site.0, written)?;
-        self.header_fit((site.0, &arguments), (declared.0, header), work)
+        let arguments = argument_ranges(site.0, written)?.into_iter();
+        let arguments = arguments.map(|argument| (site.0, argument));
+        self.header_fit(&arguments.collect::<Vec<_>>(), (declared.0, header), work)
     }
 
     /// Whether the self type written at `site` is known to have the generic arguments of the
@@ -263,12 +338,12 @@ impl<'source> Namespaces<'source> {
                 .is_some_and(|fit| fit.by_path)
     }
 
-    /// How the written generic `arguments` at `site` fit the ones an implementation writes
+    /// How the written generic `arguments` of a site fit the ones an implementation writes
     /// in `header` at `declared`, each impl parameter bound to one written type. A
     /// different number of arguments does not fit.
     fn header_fit(
         &self,
-        (site, arguments): (&File<'source>, &[ByteRange]),
+        arguments: &[Place<'_, 'source>],
         (declared, header): (&File<'source>, ByteRange),
         work: &mut Work,
     ) -> Option<Fit> {
@@ -280,7 +355,7 @@ impl<'source> Namespaces<'source> {
         let mut fit = Fit::FULL;
         for (&argument, &parameter) in arguments.iter().zip(&parameters) {
             fit = fit.joined(self.same_argument(
-                (site, argument),
+                argument,
                 (declared, parameter),
                 &mut comparison,
                 work,
@@ -406,7 +481,8 @@ impl<'source> Namespaces<'source> {
                         (None, None) => {
                             self.undeclared_fit((site.0, *argument), (declared.0, *parameter), work)
                         }
-                        _ => Some(Fit::NONE),
+                        (Some(_), None) => Some(self.differing((declared.0, *parameter), work)),
+                        (None, Some(_)) => Some(self.differing((site.0, *argument), work)),
                     })?;
                 }
                 _ => return Some(Fit::NONE),
@@ -436,13 +512,29 @@ impl<'source> Namespaces<'source> {
             _ => left_text == right_text,
         };
         let left = self.undeclared_type(site.0, site.1, work);
-        let by_path = left.is_some() && left == self.undeclared_type(declared.0, declared.1, work);
-        Some(Fit { by_text, by_path })
+        let right = self.undeclared_type(declared.0, declared.1, work);
+        let by_path = left.is_some() && left == right;
+        let is_read = is_one_type(left.as_ref()) && is_one_type(right.as_ref());
+        Some(Fit {
+            by_text,
+            by_path,
+            is_unread: !by_text && !by_path && !is_read,
+        })
+    }
+
+    /// The fit of a type of the selected sources with the word at `other`, which none of
+    /// them declares.
+    fn differing(&self, other: Place<'_, 'source>, work: &mut Work) -> Fit {
+        let named = self.undeclared_type(other.0, other.1, work);
+        Fit {
+            is_unread: !is_one_type(named.as_ref()),
+            ..Fit::NONE
+        }
     }
 
     /// What the word written at `range` in a type names, where no selected source declares
     /// it; `None` when that is not known.
-    fn undeclared_type(
+    pub(super) fn undeclared_type(
         &self,
         file: &File<'source>,
         range: ByteRange,
@@ -491,7 +583,7 @@ impl<'source> Namespaces<'source> {
     }
 
     /// What `name` is where only a glob import can give it.
-    fn glob_type(
+    pub(super) fn glob_type(
         &self,
         file: &File<'source>,
         position: u64,
@@ -610,7 +702,7 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         if !structural_owner(owner) {
-            return self.inherent_method(file, position, (owner, member), site, work);
+            return self.nominal_method(file, (receiver, site), position, (owner, member), work);
         }
         let bases = self.written_bases(file, owner, work)?;
         let mut candidates = Vec::new();
@@ -631,13 +723,15 @@ impl<'source> Namespaces<'source> {
         if self.referent(owner).is_none() && candidates.is_empty() {
             return self.inherent_method(file, position, (owner, member), site, work);
         }
-        let before = receiver.and_then(|receiver| receiver_references(file, receiver, work));
-        let mut references = match before {
-            Some(references) => references,
+        let mut references = Vec::new();
+        let declared = receiver
+            .and_then(|receiver| declared_references(file, receiver, &mut references, work));
+        match declared {
+            Some(declared) => references.extend(declared),
             // The value has the type of the owner itself.
-            None if candidates.is_empty() => Vec::new(),
+            None if candidates.is_empty() && references.is_empty() => {}
             None => return None,
-        };
+        }
         let written = &bases.first()?.references;
         references.extend(written.iter().copied());
         self.package_candidates((owner, member), written, &mut candidates)?;
@@ -900,17 +994,36 @@ impl<'source> Namespaces<'source> {
     }
 }
 
+/// Whether it is known which type `named` is. One of several glob imports gives any of them.
+const fn is_one_type(named: Option<&UndeclaredType>) -> bool {
+    matches!(
+        named,
+        Some(UndeclaredType::Path(_) | UndeclaredType::Word(_))
+    )
+}
+
 /// The references in front of the owner in the type of a written receiver: the form of its
-/// `self` parameter, or what its declaration writes before the type's name.
-fn receiver_references(
+/// `self` parameter, or what its declaration writes before the type's name. Adds to `borrowed`
+/// those written with the receiver and with each value it comes from, the outermost first.
+fn declared_references(
     file: &File<'_>,
     mut receiver: ByteRange,
+    borrowed: &mut Vec<Reference>,
     work: &mut Work,
 ) -> Option<Vec<Reference>> {
     // Each initializer precedes the binding it initializes, so the walk moves backwards.
     let mut visited = BTreeSet::new();
     while visited.insert(receiver) {
         work.charge();
+        if let Some((around, inner)) = inner_value(file, receiver) {
+            match around {
+                Around::Reference(reference) => borrowed.push(reference),
+                Around::Parentheses => {}
+                Around::Try => return None,
+            }
+            receiver = inner;
+            continue;
+        }
         let name = file.text(receiver)?.trim();
         let Binding::Found(binding) = file.binding(name, receiver.start, is_value_binding, work)
         else {
@@ -1082,19 +1195,18 @@ pub(super) enum ArgumentSite {
     Unknown,
 }
 
+/// The file and the position of a call, and the type it is written with.
+pub(super) type CallPlace<'index, 'source> = (&'index File<'source>, u64, ArgumentSite);
+
 impl ArgumentSite {
-    /// The written generic arguments at this site, without the angle brackets.
-    pub(super) fn arguments(
-        self,
-        file: &File<'_>,
-        position: u64,
-        work: &mut Work,
-    ) -> Option<ByteRange> {
+    /// The written type path at this site, in front of its generic arguments.
+    fn owner_path(self, file: &File<'_>, position: u64, work: &mut Work) -> Option<ByteRange> {
         match self {
             Self::Receiver(receiver) => {
+                let receiver = reference_operand(file, receiver);
                 let name = file.text(receiver)?.trim();
                 if RustKeyword::SelfValue.matches(name) {
-                    return Self::Enclosing.arguments(file, receiver.start, work);
+                    return Self::Enclosing.owner_path(file, receiver.start, work);
                 }
                 let Binding::Found(binding) =
                     file.binding(name, receiver.start, is_value_binding, work)
@@ -1105,15 +1217,12 @@ impl ArgumentSite {
                     return None;
                 };
                 if RustKeyword::SelfType.matches(file.text(type_path)?) {
-                    return Self::Enclosing.arguments(file, type_path.start, work);
+                    return Self::Enclosing.owner_path(file, type_path.start, work);
                 }
-                arguments_after(file, type_path, work)
+                Some(type_path)
             }
-            Self::Enclosing => {
-                let implementation = super::enclosing_inherent_impl(file, position)?;
-                arguments_after(file, implementation.type_path, work)
-            }
-            Self::Owner(path) => arguments_after(file, path, work),
+            Self::Enclosing => Some(super::enclosing_inherent_impl(file, position)?.type_path),
+            Self::Owner(path) => Some(path),
             Self::Unknown => None,
         }
     }
@@ -1149,7 +1258,7 @@ pub(super) fn arguments_after(
     })
 }
 
-fn argument_ranges(file: &File<'_>, range: ByteRange) -> Option<Vec<ByteRange>> {
+pub(super) fn argument_ranges(file: &File<'_>, range: ByteRange) -> Option<Vec<ByteRange>> {
     let text = file.text(range)?;
     split_top_level(text)?
         .into_iter()
@@ -1171,7 +1280,7 @@ enum ArgumentPart {
     Group(char, Vec<ByteRange>),
 }
 
-fn subrange(file: &File<'_>, range: ByteRange, text: &str) -> Option<ByteRange> {
+pub(super) fn subrange(file: &File<'_>, range: ByteRange, text: &str) -> Option<ByteRange> {
     let offset = file
         .text(range)?
         .as_bytes()

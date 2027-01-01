@@ -3,6 +3,7 @@ mod imports;
 mod macro_scopes;
 mod macros;
 mod references;
+mod values;
 
 pub(crate) use macros::holds_binding_macro;
 pub(super) use macros::{MacroRows, Macros};
@@ -51,6 +52,7 @@ pub(super) struct Kinds {
     foreign_item: u16,
     function_type: u16,
     struct_expression: u16,
+    mutable_specifier: u16,
     field_initializers: [u16; 2],
     struct_pattern: u16,
     use_declaration: u16,
@@ -111,6 +113,24 @@ pub(super) struct Kinds {
     left: u16,
     right: u16,
     body: u16,
+    values: ValueKinds,
+}
+
+/// The kinds an expression is followed through to the values it can have.
+struct ValueKinds {
+    parenthesized: u16,
+    borrow: u16,
+    tried: u16,
+    unsafe_block: u16,
+    if_expression: u16,
+    match_expression: u16,
+    match_arm: u16,
+    jumps: [u16; 3],
+    label: u16,
+    alternative: u16,
+    operations: [u16; 3],
+    literals: [u16; 6],
+    operator: u16,
 }
 
 pub(super) fn kinds() -> &'static Kinds {
@@ -184,6 +204,16 @@ const BINDING_PATTERNS: [K; 9] = [
     K::CapturedPattern,
 ];
 
+/// The three kinds whose pattern binds for one branch or one turn, then the two expressions a
+/// `let` condition stands in.
+const CONDITIONAL: [K; 5] = [
+    K::LetCondition,
+    K::MatchArm,
+    K::ForExpression,
+    K::IfExpression,
+    K::WhileExpression,
+];
+
 fn resolve_kinds() -> Kinds {
     let id = K::id;
     let field = |name| field(&crate::rust::rust_grammar(), name);
@@ -213,6 +243,7 @@ fn resolve_kinds() -> Kinds {
         foreign_item: id(K::ForeignModItem),
         function_type: id(K::FunctionType),
         struct_expression: id(K::StructExpression),
+        mutable_specifier: id(K::MutableSpecifier),
         field_initializers: [id(K::FieldInitializer), id(K::ShorthandFieldInitializer)],
         struct_pattern: id(K::StructPattern),
         use_declaration: id(K::UseDeclaration),
@@ -232,14 +263,7 @@ fn resolve_kinds() -> Kinds {
         parameter: id(K::Parameter),
         closure_parameters: id(K::ClosureParameters),
         parameters: id(K::Parameters),
-        conditional: [
-            K::LetCondition,
-            K::MatchArm,
-            K::ForExpression,
-            K::IfExpression,
-            K::WhileExpression,
-        ]
-        .map(K::id),
+        conditional: CONDITIONAL.map(K::id),
         attribute: id(K::AttributeItem),
         inner_attribute: id(K::InnerAttributeItem),
         impl_item: id(K::ImplItem),
@@ -284,6 +308,45 @@ fn resolve_kinds() -> Kinds {
         left: field("left"),
         right: field("right"),
         body: field("body"),
+        values: resolve_value_kinds(),
+    }
+}
+
+fn resolve_value_kinds() -> ValueKinds {
+    let id = K::id;
+    let field = |name| field(&crate::rust::rust_grammar(), name);
+    ValueKinds {
+        parenthesized: id(K::ParenthesizedExpression),
+        borrow: id(K::ReferenceExpression),
+        tried: id(K::TryExpression),
+        unsafe_block: id(K::UnsafeBlock),
+        if_expression: id(K::IfExpression),
+        match_expression: id(K::MatchExpression),
+        match_arm: id(K::MatchArm),
+        jumps: [
+            K::ReturnExpression,
+            K::BreakExpression,
+            K::ContinueExpression,
+        ]
+        .map(K::id),
+        label: id(K::Label),
+        alternative: field("alternative"),
+        operations: [
+            K::UnaryExpression,
+            K::BinaryExpression,
+            K::CompoundAssignmentExpr,
+        ]
+        .map(K::id),
+        literals: [
+            K::IntegerLiteral,
+            K::FloatLiteral,
+            K::CharLiteral,
+            K::BooleanLiteral,
+            K::StringLiteral,
+            K::RawStringLiteral,
+        ]
+        .map(K::id),
+        operator: field("operator"),
     }
 }
 
@@ -360,6 +423,9 @@ impl Kinds {
             self.record_function_field(syntax_element, facts)?;
         } else if self.assignment.contains(&id) {
             self.record_mutation(syntax_element, facts)?;
+            self.record_operation(syntax_element, source, facts)?;
+        } else if self.values.operations[..2].contains(&id) {
+            self.record_operation(syntax_element, source, facts)?;
         } else if id == self.edge_macro {
             facts.unsupported_bindings.push(byte_range(syntax_element)?);
             self.record_macro_binding(visited, source, macros, facts)?;
@@ -373,15 +439,7 @@ impl Kinds {
         } else if id == self.impl_item {
             self.record_impl(syntax_element, facts)?;
         } else if id == self.type_item {
-            if let Some(name) = syntax_element.child_by_field_id(self.name)
-                && let Some(value) = syntax_element.child_by_field_id(self.value_type)
-                && !name.is_missing()
-                && !value.is_missing()
-            {
-                facts
-                    .declared_types
-                    .push((byte_range(name)?, byte_range(value)?));
-            }
+            self.record_declared_type(syntax_element, facts)?;
         } else if id == self.type_parameter || id == self.where_predicate {
             self.record_bounds(visited, facts)?;
         } else if id == self.attribute || id == self.inner_attribute {
@@ -396,6 +454,24 @@ impl Kinds {
             self.record_pattern(syntax_element, scope, facts)?;
         } else if id == self.parameters || id == self.closure_parameters {
             self.record_patterns(visited, facts)?;
+        }
+        Ok(())
+    }
+
+    /// Records the name and the written type of a `type` item.
+    fn record_declared_type(
+        &self,
+        syntax_element: Node<'_>,
+        facts: &mut StaticFactsParts,
+    ) -> Result<(), RiftError> {
+        if let Some(name) = syntax_element.child_by_field_id(self.name)
+            && let Some(value) = syntax_element.child_by_field_id(self.value_type)
+            && !name.is_missing()
+            && !value.is_missing()
+        {
+            facts
+                .declared_types
+                .push((byte_range(name)?, byte_range(value)?));
         }
         Ok(())
     }
@@ -478,6 +554,7 @@ impl Kinds {
     /// Takes the type of every binding away whose own text holds an unread place or whose
     /// initializer starts in one: the parser read something else there.
     pub(super) fn close_unread(mut unread: Vec<ByteRange>, facts: &mut StaticFactsParts) {
+        facts.rust_branch_values.sort_unstable();
         if unread.is_empty() {
             return;
         }
@@ -638,7 +715,7 @@ impl Kinds {
         } else if callee.kind_id() == self.scoped_identifier {
             StaticCallee::Qualified
         } else {
-            self.member(callee)?
+            self.member(callee, facts)?
         };
         facts.calls.push(call(syntax_element, callee, shape)?);
         if let Some(arguments) = syntax_element.child_by_field_id(self.arguments) {
@@ -677,34 +754,36 @@ impl Kinds {
         Ok(())
     }
 
-    fn member(&self, syntax_element: Node<'_>) -> Result<StaticCallee, RiftError> {
+    fn member(
+        &self,
+        syntax_element: Node<'_>,
+        facts: &mut StaticFactsParts,
+    ) -> Result<StaticCallee, RiftError> {
         if syntax_element.kind_id() != self.field_expression {
             return Ok(StaticCallee::Unsupported);
         }
-        let receiver = syntax_element
-            .child_by_field_id(self.value)
-            .and_then(|syntax_element| {
-                (!syntax_element.is_missing()
-                    && [
-                        self.identifier,
-                        self.self_value,
-                        self.field_expression,
-                        self.call,
-                        self.struct_expression,
-                    ]
-                    .contains(&syntax_element.kind_id()))
-                .then_some(syntax_element)
-            });
         let member = syntax_element
             .child_by_field_id(self.member)
             .and_then(|syntax_element| identifier(syntax_element, self.field_identifier));
-        match receiver.zip(member) {
-            Some((receiver, member)) => Ok(StaticCallee::Member {
-                receiver: byte_range(receiver)?,
+        let receiver = syntax_element.child_by_field_id(self.value);
+        let (Some(receiver), Some(member)) = (receiver, member) else {
+            return Ok(StaticCallee::Unsupported);
+        };
+        let read = [
+            self.identifier,
+            self.self_value,
+            self.field_expression,
+            self.call,
+            self.struct_expression,
+        ];
+        let receiver = self.record_read_value(receiver, &read, facts)?;
+        Ok(match receiver {
+            Some(receiver) => StaticCallee::Member {
+                receiver,
                 member: byte_range(member)?,
-            }),
-            None => Ok(StaticCallee::Unsupported),
-        }
+            },
+            None => StaticCallee::Unsupported,
+        })
     }
 
     fn record_value(
@@ -733,31 +812,18 @@ impl Kinds {
             .child_by_field_id(self.value_type)
             .or_else(|| self.struct_value(syntax_element))
             .and_then(|value_type| self.named_type(value_type));
-        let closure = syntax_element
-            .child_by_field_id(self.value)
-            .is_some_and(|value| value.kind_id() == self.functions[2]);
-        let initializer = syntax_element
-            .child_by_field_id(self.value)
-            .filter(|value| {
-                [
-                    self.call,
-                    self.identifier,
-                    self.scoped_identifier,
-                    self.self_value,
-                    self.type_identifier,
-                    self.field_expression,
-                ]
-                .contains(&value.kind_id())
-            });
-        let kind = match (value_type, closure, initializer) {
-            (Some(value_type), _, _) => StaticBindingKind::RustReceiver {
+        let value = syntax_element.child_by_field_id(self.value);
+        let kind = match (value_type, value) {
+            (Some(value_type), _) => StaticBindingKind::RustReceiver {
                 type_path: byte_range(value_type)?,
             },
-            (_, true, _) => StaticBindingKind::Local,
-            (_, _, Some(initializer)) => StaticBindingKind::RustValue {
-                initializer: byte_range(initializer)?,
-            },
-            _ => StaticBindingKind::Shadow,
+            (None, Some(value)) if value.kind_id() == self.functions[2] => StaticBindingKind::Local,
+            (None, Some(value)) => self
+                .record_initializer(value, facts)?
+                .map_or(StaticBindingKind::Shadow, |initializer| {
+                    StaticBindingKind::RustValue { initializer }
+                }),
+            (None, None) => StaticBindingKind::Shadow,
         };
         let available_from = if is_let {
             byte_range(syntax_element)?.end

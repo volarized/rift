@@ -9,7 +9,8 @@ use rift_core::ProjectPath;
 use rift_syntax::{
     ByteRange, DocumentPlacement, JavaScriptSyntaxProvider, PlacedAlias, ShippedLanguage,
     StaticBindingKind, StaticCommonJsExport, StaticFacts, StaticFactsParts, StaticFunctionContext,
-    SyntaxDocument, SyntaxExportKind, SyntaxFacts, SyntaxFactsParts, SyntaxLimits, SyntaxSource,
+    StaticRustOperand, SyntaxDocument, SyntaxExportKind, SyntaxFacts, SyntaxFactsParts,
+    SyntaxLimits, SyntaxSource,
 };
 
 fn parsed(shipped: ShippedLanguage, text: &str) -> SyntaxDocument {
@@ -270,7 +271,9 @@ fn run<T: Clone>(value: T, items: Vec<i32>) -> T {
     while let Some(next) = None::<i32> { drop(next); }
     for item in items { drop(item); }
     match x { m!() => {}, _ => {} }
+    let chosen = if x > 1 { &items } else { return value };
     let copy: T = value.clone();
+    let less = &x < -x && point == 1;
     copy
 }
 type Pointer = fn(input: u8) -> u8;
@@ -292,6 +295,41 @@ type Pointer = fn(input: u8) -> u8;
     assert!(facts.closure_calls().iter().any(|(call, arguments)| {
         spelled(text, *call) == "apply(|item: i32| item, 2)" && arguments.len() == 2
     }));
+    let chosen = facts
+        .bindings()
+        .iter()
+        .find_map(|binding| match binding.kind {
+            StaticBindingKind::RustValue { initializer }
+                if spelled(text, binding.name) == "chosen" =>
+            {
+                Some(initializer)
+            }
+            _ => None,
+        });
+    let branches = facts
+        .rust_branch_values(chosen.expect("a value read from its branches"))
+        .expect("the branches with a value");
+    assert_eq!(
+        branches
+            .iter()
+            .map(|branch| spelled(text, *branch))
+            .collect::<Vec<_>>(),
+        ["&items"]
+    );
+    let operators = facts.rust_operators().iter();
+    let operators = operators.map(|operator| {
+        let [token, left] = [operator.token, operator.left].map(|range| spelled(text, range));
+        (token, left, operator.right)
+    });
+    assert_eq!(
+        operators.collect::<Vec<_>>(),
+        [
+            (">", "x", StaticRustOperand::Literal),
+            ("<", "&x", StaticRustOperand::Unread),
+            ("-", "x", StaticRustOperand::Absent),
+            ("==", "point", StaticRustOperand::Literal),
+        ]
+    );
     assert!(facts.rust_field_sites().iter().any(|site| {
         spelled(text, site.field) == "x"
             && site

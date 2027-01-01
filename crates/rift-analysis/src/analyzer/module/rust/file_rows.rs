@@ -104,6 +104,19 @@ pub(super) struct ModuleRows {
     closed: OnceLock<bool>,
 }
 
+/// The child modules of a file whose conditions hold.
+pub(super) struct Established<'rows> {
+    items: BTreeSet<(&'rows str, &'rows [String])>,
+    /// Files a branch of a conditional item chain names.
+    branches: BTreeSet<&'rows str>,
+}
+
+impl Established<'_> {
+    pub(super) fn contains(&self, path: &str, local: &[String]) -> bool {
+        self.items.contains(&(path, local)) || self.branches.contains(path)
+    }
+}
+
 impl ModuleRows {
     /// Whether `file`, which these rows are of, leaves no module source hidden.
     pub(super) fn closed(&self, file: &SelectedFile<'_>, limits: SyntaxLimits) -> bool {
@@ -112,15 +125,31 @@ impl ModuleRows {
         })
     }
 
+    /// The files and module names the configuration places a child module at.
+    pub(super) fn established(&self) -> Established<'_> {
+        let items = self.ordinary.iter().zip(&self.admission);
+        Established {
+            items: items
+                .filter(|(_, admitted)| **admitted == Some(true))
+                .map(|((child, local, _), _)| (child.path.as_str(), local.as_slice()))
+                .collect(),
+            branches: self
+                .conditioned
+                .iter()
+                .filter(|(_, admitted)| *admitted == Some(true))
+                .map(|(path, _)| path.as_str())
+                .collect(),
+        }
+    }
+
     fn heap_bytes(&self) -> usize {
         let ordinary = self
             .ordinary
             .iter()
-            .map(|(path, local, _)| path.len() + strings(local));
-        let children = self
-            .children
-            .iter()
-            .map(|(path, local, _)| path.len() + strings(local) + size_of::<macros::Child>());
+            .map(|(child, local, _)| child.path.len() + strings(local));
+        let children = self.children.iter().map(|(child, local, _)| {
+            child.path.len() + strings(local) + size_of::<macros::Child>()
+        });
         let conditioned = self.conditioned.iter().map(|(path, _)| path.len());
         let exports = self
             .exports
@@ -388,7 +417,7 @@ impl HeldRows {
                     let children = files
                         .children
                         .iter()
-                        .map(|(path, local, _)| path.len() + strings(local));
+                        .map(|(child, local, _)| child.path.len() + strings(local));
                     let children = children.fold(files.reads.heap_bytes(), usize::saturating_add);
                     (children, tracker)
                 });

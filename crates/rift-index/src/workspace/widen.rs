@@ -143,7 +143,7 @@ fn module_declarations(file: &rift_analysis::IndexedFile) -> BTreeSet<(String, S
         .filter(|symbol| RustSymbolKind::Module.matches(symbol.kind) && symbol.body_range.is_none())
         .map(|symbol| {
             let path = match &symbol.module_path {
-                Some(rift_syntax::RustModulePath::Literal { path, .. }) => path.as_str().to_owned(),
+                Some(rift_syntax::RustModulePath::Literal { path, .. }) => path.clone(),
                 Some(rift_syntax::RustModulePath::Conditional { attributes }) => attributes
                     .iter()
                     .filter_map(|range| {

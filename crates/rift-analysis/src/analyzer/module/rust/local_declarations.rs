@@ -96,7 +96,11 @@ impl<'input, 'walk, 'held> LocalDeclarations<'input, 'walk, 'held> {
     #[rift_tracing::timed("analysis.rust_list_declarations", component = "analysis")]
     pub(super) fn new(
         selected: &'input [SelectedFile<'input>],
-        (anchors, assigned): (&'input Anchors, &BTreeMap<String, Vec<String>>),
+        (anchors, assigned, shared): (
+            &'input Anchors,
+            &super::AssignedModules,
+            &'input BTreeMap<String, Vec<super::SharedRustModule>>,
+        ),
         admission: &'walk Modules<'walk, 'walk>,
         rows: &'walk mut FileRows<'held>,
         work_max: usize,
@@ -111,6 +115,19 @@ impl<'input, 'walk, 'held> LocalDeclarations<'input, 'walk, 'held> {
         };
         for file in selected {
             let path = file.path.as_str();
+            for placement in shared.get(path).into_iter().flatten() {
+                let key = path_key(placement.module().path().module());
+                declarations
+                    .modules
+                    .entry(key)
+                    .or_default()
+                    .push(declarations.files.len());
+                declarations.files.push(DeclaringFile {
+                    file,
+                    anchors: placement.anchors(),
+                    rows: None,
+                });
+            }
             let Some(anchors) = anchors.get(path) else {
                 continue;
             };

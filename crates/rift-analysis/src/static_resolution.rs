@@ -581,8 +581,8 @@ fn resolve_late<'source>(
     mut resolution: StaticResolution,
 ) -> StaticResolution {
     append_deferred_ecmascript(&mut resolution);
-    external::admit_declared(namespace, &mut resolution.external);
     resolve_rust_late(index, shared, namespace, &mut work, &mut resolution);
+    external::admit_declared(namespace, &mut resolution.external);
     resolution.python_comprehension_start =
         resolution.append_python_rows(PythonStage::Comprehensions);
     resolution.javascript_callback_pattern_start = append_late_occurrences(
@@ -3516,6 +3516,12 @@ impl<'source> Index<'source> {
                 let mut written = None;
                 let occurrence = target.and_then(|target| {
                     if file.language == Some(ShippedLanguage::Rust) {
+                        if let Some(also) =
+                            self.rust().type_beside_import(file, range, target, work)
+                            && let Some(row) = self.rust_import_occurrence(file, range, also, work)
+                        {
+                            result.record(Some(row));
+                        }
                         return self.rust_import_occurrence(file, range, target, work);
                     }
                     let mut occurrence =

@@ -5441,6 +5441,42 @@ mod tests {
         assert!(!invalidated.contains(&path("src/a.rs")));
     }
 
+    /// A file a `#[path]` names has its modules beside it, as a crate root has. A `mod` line
+    /// added there places a file the base holds, and one taken away leaves it without a place.
+    #[test]
+    fn a_module_line_in_a_file_a_path_attribute_names_resolves_as_a_whole_build() {
+        const LIB: &str = "#[path = \"impl/named.rs\"]\npub mod m;\npub mod user;\n";
+        const WITH: &str = "pub mod inner;\npub fn outer() -> u8 {\n    1\n}\n";
+        const WITHOUT: &str = "pub fn outer() -> u8 {\n    1\n}\n";
+        const INNER: &str = "pub fn value() -> u8 {\n    super::outer()\n}\n";
+        const CALLER: &str = "pub fn user() -> u8 {\n    crate::m::inner::value()\n}\n";
+        let files = |named| {
+            [
+                ("alpha/Cargo.toml", MANIFEST_A),
+                ("alpha/src/lib.rs", LIB),
+                ("alpha/src/impl/named.rs", named),
+                ("alpha/src/impl/inner.rs", INNER),
+                ("alpha/src/user.rs", CALLER),
+            ]
+        };
+        for (edit, main, tree) in [("added", WITHOUT, WITH), ("removed", WITH, WITHOUT)] {
+            let (index, whole, _roots) = worktree_layers(&files(main), &files(tree));
+            assert_edges_equal_a_whole_build(&index, &whole, &["alpha/src/impl/named.rs"]);
+
+            let base = index.base().expect("an overlay has a base").index();
+            let value =
+                |index: &WorkspaceIndex| symbol_of(index, "alpha/src/impl/inner.rs", "value");
+            assert_ne!(
+                value(base),
+                value(&whole),
+                "{edit}: the line places the file"
+            );
+            assert_eq!(value(&index), value(&whole), "{edit}");
+            let invalidated = index.invalidated().expect("an overlay invalidates");
+            assert!(invalidated.contains(&path("alpha/src/user.rs")), "{edit}");
+        }
+    }
+
     #[test]
     fn a_build_script_added_or_deleted_resolves_itself_alone() {
         let script = ("build.rs", "fn main() {}\n");

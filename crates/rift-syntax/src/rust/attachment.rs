@@ -183,7 +183,9 @@ pub(super) fn module_path(
                     | RustAttribute::Deprecated
                     | RustAttribute::NoImplicitPrelude,
                 ) => {}
-                Some(RustAttribute::CfgAttr) if documentation_cfg_attribute(attribute, text) => {}
+                Some(RustAttribute::CfgAttr)
+                    if documentation_cfg_attribute(attribute, text)
+                        || plain_cfg_attribute(attribute, text) => {}
                 _ => return Ok(crate::RustModulePath::Unknown),
             }
         }
@@ -226,7 +228,8 @@ pub(super) fn module_path(
             ) => {}
             Some(RustAttribute::CfgAttr)
                 if documentation_cfg_attribute(attribute, text)
-                    || test_deprecation_attribute(attribute, text) => {}
+                    || test_deprecation_attribute(attribute, text)
+                    || plain_cfg_attribute(attribute, text) => {}
             Some(RustAttribute::CfgAttr)
                 if visited
                     .syntax_element()
@@ -326,6 +329,84 @@ fn test_deprecation_attribute(attribute: Node<'_>, text: &str) -> bool {
             value.kind_id() == K::StringLiteral.id() || value.kind_id() == K::RawStringLiteral.id()
         })
         && token(deprecation, 4) == Some(K::CloseParen.as_str())
+}
+
+/// Whether a `cfg_attr` adds lints and written documentation alone, which leave the module as
+/// it is under any condition. A `cfg_attr` it adds is one more condition around such ones.
+fn plain_cfg_attribute(attribute: Node<'_>, text: &str) -> bool {
+    let Some(arguments) = bounded_cfg_arguments(attribute) else {
+        return false;
+    };
+    // Each step takes the arguments of one `cfg_attr` written in the bounded attribute.
+    let mut pending = vec![arguments];
+    while let Some(arguments) = pending.pop() {
+        if !adds_plain_attributes(arguments, text, &mut pending) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the `arguments` of a `cfg_attr` are a condition and attributes that each set
+/// lints, state documentation or are a `cfg_attr`, whose arguments are added to `nested`.
+fn adds_plain_attributes<'tree>(
+    arguments: Node<'tree>,
+    text: &str,
+    nested: &mut Vec<Node<'tree>>,
+) -> bool {
+    let mut cursor = arguments.walk();
+    let tokens = arguments.children(&mut cursor).collect::<Vec<_>>();
+    let [open, tokens @ .., _] = tokens.as_slice() else {
+        return false;
+    };
+    let mut parts = tokens.split(|token| token.kind_id() == K::Comma.id());
+    let conditioned = parts.next().is_some_and(|condition| !condition.is_empty());
+    let mut added = parts.collect::<Vec<_>>();
+    // The list may end with a comma.
+    if added.len() > 1 && added.last().is_some_and(|last| last.is_empty()) {
+        added.pop();
+    }
+    open.kind_id() == K::OpenParen.id()
+        && conditioned
+        && !added.is_empty()
+        && added.iter().all(|attribute| {
+            let [name, value @ ..] = *attribute else {
+                return false;
+            };
+            match text.get(name.byte_range()).and_then(RustAttribute::parse) {
+                Some(
+                    RustAttribute::Allow
+                    | RustAttribute::Expect
+                    | RustAttribute::Warn
+                    | RustAttribute::Deny
+                    | RustAttribute::Forbid,
+                ) => parenthesized(value).is_some(),
+                Some(RustAttribute::Doc) => is_written_string(value),
+                Some(RustAttribute::CfgAttr) => {
+                    nested.extend(parenthesized(value));
+                    parenthesized(value).is_some()
+                }
+                _ => false,
+            }
+        })
+}
+
+/// The one list in parentheses that `tokens` are.
+fn parenthesized<'tree>(tokens: &[Node<'tree>]) -> Option<Node<'tree>> {
+    let [list] = tokens else {
+        return None;
+    };
+    let open = list.child(0)?;
+    (list.kind_id() == K::TokenTree.id() && open.kind_id() == K::OpenParen.id()).then_some(*list)
+}
+
+/// Whether `tokens` are `=` and a string literal.
+fn is_written_string(tokens: &[Node<'_>]) -> bool {
+    let [equals, value] = tokens else {
+        return false;
+    };
+    equals.kind_id() == K::Equals.id()
+        && (value.kind_id() == K::StringLiteral.id() || value.kind_id() == K::RawStringLiteral.id())
 }
 
 fn documentation_cfg_attribute(attribute: Node<'_>, text: &str) -> bool {
@@ -434,14 +515,11 @@ fn literal_path(attribute: Node<'_>, text: &str) -> Result<crate::RustModulePath
     let Some(path) = text.get(content.byte_range()) else {
         return Ok(crate::RustModulePath::Unknown);
     };
-    if path.is_empty() || path.len() > rift_core::constants::PROJECT_PATH_BYTES_MAX {
+    if !crate::RustModulePath::is_source_path(path) {
         return Ok(crate::RustModulePath::Unknown);
     }
-    let Ok(path) = rift_core::ProjectPath::new(path) else {
-        return Ok(crate::RustModulePath::Unknown);
-    };
     Ok(crate::RustModulePath::Literal {
-        path,
+        path: path.to_owned(),
         range: extract::byte_range(content)?,
     })
 }

@@ -50,6 +50,8 @@ pub(in crate::static_resolution) type Rekeyed = BTreeMap<ProjectPath, Option<Vec
 #[derive(Debug, Default)]
 pub(in crate::static_resolution) struct Reselected {
     pub(in crate::static_resolution) keys: Rekeyed,
+    /// Files whose other placements changed crate keys.
+    pub(super) projected: BTreeSet<ProjectPath>,
     /// The files that are left out now and were not, or the reverse.
     pub(in crate::static_resolution) admission: BTreeSet<ProjectPath>,
 }
@@ -164,7 +166,12 @@ impl NamedFile {
         let folders = module_folders(file, &inline)?;
         match &symbol.module_path {
             Some(RustModulePath::Literal { path, .. }) => {
-                let [first, second] = folders.map(|folder| format!("{folder}{}", path.as_str()));
+                let file = |folder: &str| {
+                    let file = RustModulePath::source_file(folder, path)?;
+                    Some(file.as_str().to_owned())
+                };
+                let [first, second] = &folders;
+                let (first, second) = (file(first)?, file(second)?);
                 Some(if inline.is_empty() {
                     Self::Written(first)
                 } else {
@@ -357,6 +364,42 @@ impl ModuleSelection {
     /// Whether the file at `path` contributes no resolved facts.
     pub(super) fn leaves_out(&self, path: &str) -> bool {
         self.left_out.contains(path)
+    }
+
+    /// The crate key of the module that declares this placement. Below a shared
+    /// file, its nearest declaring ancestor with a physical placement supplies it.
+    pub(super) fn projected_key(&self, path: &ProjectPath, module: &[String]) -> Option<&String> {
+        let name = module.first()?;
+        for length in (2..=module.len()).rev() {
+            let Some(at) = self.modules.get(&module[..length]) else {
+                continue;
+            };
+            if at.declarers.is_empty() {
+                continue;
+            }
+            let mut selected = None;
+            for parent in &at.declarers {
+                if length == module.len()
+                    && !self.files.get(parent)?.items.iter().any(|item| {
+                        item.active
+                            && item.module == module
+                            && item.file.among(&[path]) == Some(path.as_str())
+                    })
+                {
+                    continue;
+                }
+                let [key] = self.keys.get(parent)?.as_slice() else {
+                    return None;
+                };
+                if !key.strip_prefix(name)?.starts_with('@')
+                    || selected.replace(key).is_some_and(|earlier| earlier != key)
+                {
+                    return None;
+                }
+            }
+            return selected;
+        }
+        None
     }
 
     pub(super) fn keys(&self) -> impl Iterator<Item = (&ProjectPath, &Vec<String>)> {

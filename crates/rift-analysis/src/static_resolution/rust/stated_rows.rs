@@ -154,7 +154,7 @@ pub(super) struct Contributor {
     ordinal: u32,
     /// For a method, the place of its implementation among those of the file; for a type
     /// without a name of its own, the place of its row among those of the file; for a
-    /// module item, the placement that states it ([`other_placement`]); else zero.
+    /// module item or a field, the placement that states it ([`other_placement`]); else zero.
     place: u32,
 }
 
@@ -177,14 +177,30 @@ impl Contributor {
     pub(super) const fn implementation(&self) -> usize {
         self.place as usize
     }
+
+    /// A projected associated type already has the path of its implementation.
+    pub(super) fn member_placement(&self) -> Option<usize> {
+        other_placement(TableName::Members, self.place)
+    }
+
+    /// For a field, the other placement of its file that states it; `None` for the own one.
+    pub(super) fn field_placement(&self) -> Option<usize> {
+        other_placement(TableName::Fields, self.place)
+    }
 }
 
 /// The placement of the file, by its position among the other ones, that states the row
-/// of a module item; `None` for its own placement and for every other row.
+/// of a module item, associated type or field; `None` for its own placement and for every other row.
 fn other_placement(table: TableName, place: u32) -> Option<usize> {
     let of_items = matches!(
         table,
-        TableName::Bases | TableName::ConstantsAndStatics | TableName::Types | TableName::Values
+        TableName::Bases
+            | TableName::ConstantsAndStatics
+            | TableName::Fields
+            | TableName::Members
+            | TableName::Modules
+            | TableName::Types
+            | TableName::Values
     );
     (place as usize).checked_sub(1).filter(|_| of_items)
 }
@@ -304,8 +320,9 @@ struct Emission {
     conditional: bool,
 }
 
-/// What a file that several crates compile states about its module items at its other
-/// placements. It states these also when no crate selects it as a module file.
+/// What a file that several crates compile states about its module items and the fields of
+/// its types at its other placements. It states these also when no crate selects it as a
+/// module file.
 #[derive(Debug)]
 struct PlacedRows {
     statements: Box<[Statement]>,
@@ -326,7 +343,7 @@ impl PlacedRows {
     fn of<'source>(
         physical: &File<'source>,
         placed: &[&'source StaticSource<'source>],
-        own_key: Option<&String>,
+        selection: &super::ModuleSelection,
         admitted: &impl Fn(Target<'source>) -> bool,
     ) -> Option<Self> {
         let first = placed.first()?;
@@ -342,31 +359,23 @@ impl PlacedRows {
                 });
             };
             let base = file.placement.module_path();
+            let key = selection.projected_key(file.path, base);
             if !base.is_empty() {
-                state(TableName::Bases, base, 0);
+                let placed = keyed(base, key);
+                state(TableName::Bases, placed.as_deref().unwrap_or(base), 0);
             }
             for (ordinal, symbol) in (0_u32..).zip(file.facts.symbols()) {
                 used += 1;
-                if symbol.container.is_some() || physical.conditional(symbol.item_range) {
+                let tables = Self::tables(physical, symbol);
+                if tables.is_empty() || physical.conditional(symbol.item_range) {
                     continue;
                 }
-                let table = if RustSymbolKind::Constant.matches(symbol.kind)
-                    || RustSymbolKind::Static.matches(symbol.kind)
-                {
-                    TableName::ConstantsAndStatics
-                } else if RustSymbolKind::Module.matches(symbol.kind) {
-                    continue;
-                } else if symbol.kinds.contains(&SymbolKind::Type) {
-                    TableName::Types
-                } else if RustSymbolKind::Function.matches(symbol.kind) {
-                    TableName::Values
-                } else {
-                    continue;
-                };
                 let target = Target { file, symbol };
                 if let Some(path) = target.admitted_path().filter(|_| admitted(target)) {
-                    let keyed = keyed(&path, own_key);
-                    state(table, keyed.as_deref().unwrap_or(&path), ordinal);
+                    let keyed = keyed(&path, key);
+                    for table in tables {
+                        state(*table, keyed.as_deref().unwrap_or(&path), ordinal);
+                    }
                 }
             }
         }
@@ -386,6 +395,29 @@ impl PlacedRows {
                 .map(|file| Arc::new(file.placement.clone()))
                 .collect(),
         })
+    }
+
+    /// The tables with a row for a declaration of `file` at another placement.
+    fn tables(file: &File<'_>, symbol: &SyntaxSymbol) -> &'static [TableName] {
+        match symbol.kind {
+            kind if RustSymbolKind::Field.matches(kind) => &[TableName::Fields],
+            kind if RustSymbolKind::Variant.matches(kind) => &[TableName::Values],
+            kind if RustSymbolKind::TypeAlias.matches(kind)
+                && inherent_member(file, symbol).is_some() =>
+            {
+                &[TableName::Members]
+            }
+            _ if symbol.is_rust_module_source() || !file.is_module_item(symbol) => &[],
+            kind if RustSymbolKind::Constant.matches(kind)
+                || RustSymbolKind::Static.matches(kind) =>
+            {
+                &[TableName::ConstantsAndStatics]
+            }
+            kind if RustSymbolKind::Module.matches(kind) => &[TableName::Types, TableName::Modules],
+            _ if symbol.kinds.contains(&SymbolKind::Type) => &[TableName::Types],
+            kind if RustSymbolKind::Function.matches(kind) => &[TableName::Values],
+            _ => &[],
+        }
     }
 
     fn bytes(&self, path: &ProjectPath) -> usize {
@@ -414,12 +446,12 @@ impl Restated {
         file: &File<'source>,
         placed: &[&'source StaticSource<'source>],
         (keys, selected): (Option<&[String]>, bool),
+        selection: &super::ModuleSelection,
         admitted: &impl Fn(Target<'source>) -> bool,
     ) -> Self {
-        let own_key = keys.and_then(<[String]>::first);
         Self {
             own: selected.then(|| FileRows::of(file, keys, admitted)),
-            placed: PlacedRows::of(file, placed, own_key, admitted),
+            placed: PlacedRows::of(file, placed, selection, admitted),
         }
     }
 }
@@ -453,7 +485,7 @@ fn stated_bytes(statements: &[Statement]) -> usize {
 
 /// The path of a declaration under the own crate key of its file, where that differs from
 /// the crate name: as `keyed_path` gives it.
-fn keyed(path: &[String], own_key: Option<&String>) -> Option<Vec<String>> {
+pub(super) fn keyed(path: &[String], own_key: Option<&String>) -> Option<Vec<String>> {
     let name = path.first()?;
     let key = own_key?;
     key.strip_prefix(name.as_str())?
@@ -1028,8 +1060,9 @@ impl StatedRows {
 
     /// The keys of `table` the file at `path` states at its own placement.
     pub(super) fn keys_of(&self, table: TableName, path: &str) -> impl Iterator<Item = &PathKey> {
-        let rows = self.files.get(path).into_iter();
-        let statements = rows.flat_map(|rows| rows.statements.iter());
+        let own = self.files.get(path).map(|rows| &rows.statements);
+        let placed = self.placed.get(path).map(|rows| &rows.statements);
+        let statements = own.into_iter().chain(placed).flat_map(|rows| rows.iter());
         let stated = statements.filter(move |row| row.table == table);
         stated.map(|row| &row.key)
     }
@@ -1458,7 +1491,7 @@ impl<'source> Namespaces<'source> {
     /// Whether `table` has a row at `path`.
     pub(super) fn states(&self, table: TableName, path: &[String]) -> bool {
         let found = self.stated.row(table, path);
-        record_presence(table.into(), path, found.map(address));
+        record_presence(stated_form(table), path, found.map(address));
         found.is_some()
     }
 

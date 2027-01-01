@@ -267,3 +267,223 @@ fn a_second_library_of_one_crate_name_comes_and_goes() {
         Some((&manifest, PLAIN)),
     );
 }
+
+#[test]
+fn an_import_through_a_reexport_reaches_the_constant_and_the_written_module() {
+    let lib = source_file("src/lib.rs", "mod api; mod reader;");
+    let api = source_file("src/api.rs", "mod values; pub(crate) use values::LIMIT;");
+    let values = source_file("src/api/values.rs", "pub(crate) const LIMIT: usize = 1;");
+    let reader = source_file("src/reader.rs", "use crate::api::LIMIT;");
+    let view = build(&[&lib, &api, &values, &reader], false, 1, (None, None));
+    for suffix in ["/app/api", "/app/api/values#LIMIT"] {
+        assert!(
+            view.static_occurrences().any(|row| {
+                row.role == rift_core::ReferenceRole::Import
+                    && row.binding.unit().key().as_str() == "src/reader.rs"
+                    && matches!(&row.target, rift_provider::NormalizedTarget::Symbol(id)
+                    if id.as_str().ends_with(suffix))
+            }),
+            "missing import of {suffix}"
+        );
+    }
+}
+
+#[test]
+fn a_reexport_names_the_copy_of_a_shared_module_in_its_own_test() {
+    let lib = source_file("src/lib.rs", "pub fn run() {}");
+    let one = source_file("tests/one.rs", "mod common; pub(crate) use common::LIMIT;");
+    let two = source_file("tests/two.rs", "mod common; pub(crate) use common::LIMIT;");
+    let common = source_file("tests/common/mod.rs", "pub(crate) const LIMIT: usize = 1;");
+    let view = build(&[&lib, &one, &two, &common], false, 1, (None, None));
+    for name in ["one", "two"] {
+        let export = format!("rift://symbol/rust/{name}#LIMIT");
+        let target = format!("rift://symbol/rust/{name}/common#LIMIT");
+        assert!(
+            super::graph_aliases(&view)
+                .any(|(from, to)| { from.as_str() == export && to.as_str() == target }),
+            "missing re-export of {target}"
+        );
+    }
+}
+
+#[test]
+fn each_test_keeps_imports_and_standard_library_calls_in_its_shared_module() {
+    let lib = source_file("src/lib.rs", "pub fn run() {}");
+    let one = source_file("tests/one.rs", "mod common;");
+    let two = source_file("tests/two.rs", "mod common;");
+    let common = source_file(
+        "tests/common/mod.rs",
+        "use std::fmt; pub fn run() { let _ = Vec::<u8>::new(); }",
+    );
+    let view = build(&[&lib, &one, &two, &common], false, 1, (None, None));
+    for name in ["one", "two"] {
+        for (owner, target) in [("", "/std/fmt"), ("#run", "/alloc/vec#Vec/new")] {
+            let from = format!("rift://symbol/rust/{name}/common{owner}");
+            assert!(
+                view.static_uses().any(|row| {
+                    row.owner.is_some_and(|id| id.as_str() == from)
+                        && matches!(row.target, rift_provider::NormalizedTarget::Symbol(id)
+                        if id.as_str().ends_with(target))
+                }),
+                "missing edge from {from} to {target}"
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_modules_resolve_an_associated_type_from_another_impl() {
+    let lib = source_file("src/lib.rs", "pub fn run() {}");
+    let one = source_file("tests/one.rs", "mod common;");
+    let two = source_file("tests/two.rs", "mod common;");
+    let common = source_file(
+        "tests/common/mod.rs",
+        "struct Item(u8);
+         impl std::ops::Deref for Item {
+             type Target = u8;
+             fn deref(&self) -> &Self::Target { &self.0 }
+         }
+         impl std::ops::DerefMut for Item {
+             fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 }
+         }",
+    );
+    let view = build(&[&lib, &one, &two, &common], false, 1, (None, None));
+    for name in ["one", "two"] {
+        let item = format!("rift://symbol/rust/{name}/common#Item");
+        let from = format!("{item}/deref_mut");
+        let to = format!("{item}/Target");
+        assert!(
+            view.static_uses().any(|row| {
+                row.owner.is_some_and(|id| id.as_str() == from)
+                    && matches!(row.target, rift_provider::NormalizedTarget::Symbol(id)
+                    if id.as_str() == to)
+            }),
+            "missing type of {from}"
+        );
+    }
+}
+
+#[test]
+fn shared_external_calls_have_one_owner_per_placement() {
+    let lib = source_file(
+        "src/lib.rs",
+        "#[path = \"../tests/support.rs\"] mod helpers;",
+    );
+    let one = source_file("tests/one.rs", "mod support;");
+    let two = source_file("tests/two.rs", "mod support;");
+    let common = source_file(
+        "tests/support.rs",
+        "pub fn run() { let _ = Vec::<u8>::new(); }",
+    );
+    let view = build(&[&lib, &one, &two, &common], false, 1, (None, None));
+    let mut places = view
+        .static_uses()
+        .filter(|row| {
+            row.callee.is_some()
+                && matches!(&row.target, rift_provider::NormalizedTarget::Symbol(id)
+            if id.as_str().ends_with("/alloc/vec#Vec/new"))
+        })
+        .map(|row| {
+            row.owner
+                .or(row.owner_module)
+                .map(|id| id.as_str().split('#').next().expect("module"))
+        })
+        .collect::<Vec<_>>();
+    places.sort();
+    assert_eq!(
+        places,
+        [
+            Some("rift://symbol/rust/app/helpers"),
+            Some("rift://symbol/rust/one/support"),
+            Some("rift://symbol/rust/support"),
+            Some("rift://symbol/rust/two/support"),
+        ]
+    );
+}
+
+#[test]
+fn shared_impl_headers_belong_to_the_type_named_by_the_alias() {
+    let lib = source_file("src/lib.rs", "");
+    let root = "struct S<T>(T); struct Marker; mod common;";
+    let one = source_file("tests/one.rs", root);
+    let two = source_file("tests/two.rs", root);
+    let common = source_file(
+        "tests/common/mod.rs",
+        "use crate::S as Alias; impl Alias<crate::Marker> {}",
+    );
+    let view = build(&[&lib, &one, &two, &common], false, 1, (None, None));
+    for name in ["one", "two"] {
+        let root = format!("rift://symbol/rust/{name}");
+        assert!(
+            view.static_uses().any(|row| {
+                row.owner
+                    .is_some_and(|id| id.as_str() == format!("{root}#S"))
+                    && matches!(row.target, rift_provider::NormalizedTarget::Symbol(id)
+                    if id.as_str() == format!("{root}#Marker"))
+            }),
+            "missing use of Marker on {root}#S"
+        );
+    }
+}
+
+#[test]
+fn shared_extern_aliases_import_the_crate_and_resolve_calls() {
+    let lib = source_file("src/lib.rs", "");
+    let one = source_file("tests/one.rs", "mod common;");
+    let two = source_file("tests/two.rs", "mod common;");
+    let common = source_file(
+        "tests/common/mod.rs",
+        "extern crate std as platform; pub fn run() { platform::thread::yield_now(); }",
+    );
+    let view = build(&[&lib, &one, &two, &common], false, 1, (None, None));
+    for name in ["one", "two"] {
+        for (owner, target) in [("", "/std"), ("#run", "/std/thread#yield_now")] {
+            let from = format!("rift://symbol/rust/{name}/common{owner}");
+            assert!(
+                view.static_uses().any(|row| {
+                    row.owner.is_some_and(|id| id.as_str() == from)
+                        && matches!(row.target, rift_provider::NormalizedTarget::Symbol(id)
+                        if id.as_str().ends_with(target))
+                }),
+                "missing edge from {from} to {target}"
+            );
+        }
+    }
+}
+
+#[test]
+fn one_import_names_a_type_and_a_constant() {
+    let text = "mod m { pub type Limit = u8; pub const Limit: Limit = 1; } use m::Limit;";
+    let lib = source_file("src/lib.rs", text);
+    let view = build(&[&lib], false, 1, (None, None));
+    let targets = view
+        .static_uses()
+        .filter(|row| row.kind == rift_protocol::read::EdgeKind::Imports)
+        .filter_map(|row| row.target_source)
+        .map(rift_core::DeclarationBinding::range)
+        .filter_map(|range| {
+            text.get(usize::try_from(range.start()).ok()?..usize::try_from(range.end()).ok()?)
+        })
+        .collect::<Vec<_>>();
+    for item in ["pub type Limit = u8;", "pub const Limit: Limit = 1;"] {
+        assert!(targets.contains(&item), "expected {item} among {targets:?}");
+    }
+}
+
+#[test]
+fn shared_rows_respect_the_space_left_for_replay() {
+    let [lib, first, second] = super::two_test_crates();
+    let common = source_file(
+        "tests/common/mod.rs",
+        "pub fn run() { std::thread::yield_now(); }",
+    );
+    let files = [&lib, &first, &second, &common];
+    let full = build(&files, false, 1, (None, None));
+    let tight = build(&files, false, 1, (None, Some(0)));
+    assert_equal(&tight, &full, "no room for shared rows");
+    let held = [&full, &tight].map(|view| {
+        let replay = view.static_replay().expect("a record");
+        replay.takes_shared_uses_from(replay)
+    });
+    assert_eq!(held, [true, false]);
+}

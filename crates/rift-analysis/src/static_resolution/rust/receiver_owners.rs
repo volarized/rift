@@ -6,6 +6,7 @@
 //! takes work in proportion to its length.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rift_syntax::ByteRange;
@@ -13,7 +14,7 @@ use rift_syntax::ByteRange;
 use super::Namespaces;
 use super::members::TypePlace;
 use super::references::ReceiverOwner;
-use crate::static_resolution::{File, Work};
+use crate::static_resolution::{File, Target, Work};
 
 /// How many owners are read inside one another before the next one is read on its own. It
 /// bounds the stack and not the chain: the reads that wait for that owner run again once it
@@ -29,17 +30,36 @@ type Receiver = (usize, Option<usize>, ByteRange);
 /// Each receiver with its owner, or with none when it has no known one.
 type Answers = BTreeMap<Receiver, Option<KeptOwner>>;
 
+/// Whether a trait method can be called, by the place, its scope and the declaration of the
+/// method, or `None` where that is not known.
+type TraitScopes = BTreeMap<(Receiver, ByteRange, usize), Option<bool>>;
+
 /// What one pass has read. The pieces of a pass share the answers: what each reads is
 /// recorded for the whole pass, so a piece can take the answer of another one.
 #[derive(Debug, Default)]
 pub(in crate::static_resolution) struct ReceiverOwners {
     answers: Arc<Mutex<Answers>>,
+    trait_scopes: Arc<Mutex<TraitScopes>>,
+    import_scopes: Arc<Mutex<BTreeMap<Receiver, Vec<ByteRange>>>>,
     /// How many reads run inside one another.
     nested: usize,
     /// The receiver that every read up to the outermost waits for.
     awaited: Option<ByteRange>,
+    references: NestedReferences,
     /// How many owners were read and not taken from `answers`.
     pub(in crate::static_resolution) read: usize,
+    /// Whether the pass has told of a walk that ended at its limit.
+    is_cut: Arc<AtomicBool>,
+}
+
+/// The reads of references in front of values that run inside one another. In
+/// `let a2 = a1.read(); let a3 = a2.read();` those of `a3` follow from the method `a2` takes,
+/// and that one can follow from the references of `a2`.
+#[derive(Debug, Default)]
+struct NestedReferences {
+    nested: usize,
+    /// Whether one of them ended at [`NESTED_MAX`].
+    is_cut: bool,
 }
 
 /// A [`ReceiverOwner`] without a borrow of the sources, which `Work` does not hold.
@@ -54,6 +74,9 @@ impl ReceiverOwners {
     pub(in crate::static_resolution) fn piece(&self) -> Self {
         Self {
             answers: Arc::clone(&self.answers),
+            trait_scopes: Arc::clone(&self.trait_scopes),
+            import_scopes: Arc::clone(&self.import_scopes),
+            is_cut: Arc::clone(&self.is_cut),
             ..Self::default()
         }
     }
@@ -61,6 +84,112 @@ impl ReceiverOwners {
     /// Whether the read that runs has to end, since it waits for another owner.
     pub(super) const fn waits(&self) -> bool {
         self.awaited.is_some()
+    }
+
+    /// Starts to read the references of one more value. False past [`NESTED_MAX`] reads
+    /// inside one another, which the outermost one learns from [`Self::leave_references`].
+    pub(super) const fn enter_references(&mut self) -> bool {
+        let is_within = self.references.nested < NESTED_MAX;
+        if is_within {
+            self.references.nested += 1;
+        } else {
+            self.references.is_cut = true;
+        }
+        is_within
+    }
+
+    /// Ends the read that [`Self::enter_references`] started. True for the outermost one
+    /// where a read inside it ended at the limit.
+    pub(super) fn leave_references(&mut self) -> bool {
+        self.references.nested -= 1;
+        self.references.nested == 0 && std::mem::take(&mut self.references.is_cut)
+    }
+
+    /// Tells the operator, once for a pass, that a walk over `followed` ended at its limit in
+    /// `file`, so what it was for has no edge.
+    pub(super) fn end_walk(&self, file: &File<'_>, followed: &'static str) {
+        if !self.is_cut.swap(true, Ordering::Relaxed) {
+            rift_tracing::warn!(
+                component = "analysis",
+                operation = "analysis.static_rust_values",
+                path = %file.document.path,
+                followed,
+                "Left a Rust value without an edge past the steps of one walk"
+            );
+        }
+    }
+
+    pub(super) fn import_scope(
+        &self,
+        file: &File<'_>,
+        scope: ByteRange,
+        position: u64,
+    ) -> ByteRange {
+        let mut scopes = self
+            .import_scopes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let cuts = scopes.entry(receiver(file, scope)).or_insert_with(|| {
+            let mut cuts = vec![scope.start, scope.end];
+            for import in file.facts.rust_uses() {
+                if let Some(imported) = import.scope.resolve(file.document.source)
+                    && scope.encloses(imported)
+                {
+                    cuts.push(imported.start);
+                    cuts.push(imported.end);
+                }
+            }
+            cuts.sort_unstable();
+            cuts.dedup();
+            cuts.windows(2)
+                .map(|pair| ByteRange {
+                    start: pair[0],
+                    end: pair[1],
+                })
+                .collect()
+        });
+        let at = cuts.partition_point(|cut| cut.end <= position);
+        cuts.get(at).copied().unwrap_or(scope)
+    }
+
+    /// What [`Self::keep_trait_scope`] kept, or `None` when it kept nothing.
+    #[allow(clippy::option_option)]
+    pub(super) fn trait_scope(
+        &self,
+        file: &File<'_>,
+        scope: ByteRange,
+        inner: ByteRange,
+        target: Target<'_>,
+    ) -> Option<Option<bool>> {
+        let key = (
+            receiver(file, scope),
+            inner,
+            std::ptr::from_ref(target.symbol).addr(),
+        );
+        self.trait_scopes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .copied()
+    }
+
+    pub(super) fn keep_trait_scope(
+        &self,
+        file: &File<'_>,
+        scope: ByteRange,
+        inner: ByteRange,
+        target: Target<'_>,
+        answer: Option<bool>,
+    ) {
+        let key = (
+            receiver(file, scope),
+            inner,
+            std::ptr::from_ref(target.symbol).addr(),
+        );
+        self.trait_scopes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, answer);
     }
 
     fn answers(&self) -> MutexGuard<'_, Answers> {
@@ -153,7 +282,10 @@ impl<'source> Namespaces<'source> {
     ) -> Option<ReceiverOwner<'source>> {
         work.rust_owners.read += 1;
         work.rust_owners.nested += 1;
+        // An owner is kept for every later read, so it does not depend on the one around it.
+        let around = std::mem::take(&mut work.rust_owners.references);
         let owner = self.read_receiver_owner(file, range, work);
+        work.rust_owners.references = around;
         work.rust_owners.nested -= 1;
         owner
     }

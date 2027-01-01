@@ -752,7 +752,20 @@ fn place_namespace(
     }
 
     place_scoped_anchors(analyzed, &mut namespace, input.limits());
+    place_shared_rust_modules(analyzed);
     Ok(namespace)
+}
+
+/// Each module needs its own caller as well as its declarations. Keep
+/// the physical unit unassigned and resolve all of its owners together.
+fn place_shared_rust_modules(analyzed: &mut [AnalyzedFile]) {
+    for held in analyzed {
+        if !held.shared_rust_placements.is_empty() && held.placement.module().is_some() {
+            let unit = held.placement.physical_source();
+            held.shared_rust_placements
+                .push(std::mem::replace(&mut held.placement, unit));
+        }
+    }
 }
 
 /// Optional physical anchors reuse captured source, but each new declaration retains a
