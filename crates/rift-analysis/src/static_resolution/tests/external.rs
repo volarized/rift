@@ -1020,6 +1020,38 @@ fn installed_exports_follow_the_site_loader_even_for_shared_imports() {
 }
 
 #[test]
+fn alternate_registry_calls_are_counted_beside_public_calls() {
+    let source = "pub fn run() { kit::open(); bolt::open(); good::open(); }";
+    let manifest = "[package]\nname='fixture'\nversion='1.0.0'\n[dependencies]\nkit={version='1',registry-index='https://example.test'}\nbolt='1'\ngood='1'\n[patch.crates-io]\nbolt={git='https://example.test/bolt'}\n";
+    let result = resolution(
+        "rust",
+        &[("src/lib.rs", source)],
+        &[("Cargo.toml", manifest)],
+    );
+    assert_eq!(
+        targets(&result, ReferenceRole::Call),
+        BTreeSet::from(["rift://symbol/rust/good#open"])
+    );
+    assert_eq!(result.omitted.get(&EdgeKind::Calls), Some(&2));
+
+    let source = "import kit\nimport plain\n";
+    for index in [
+        "[[tool.uv.index]]\nname='private'\nurl='https://example.test/simple'\ndefault=true",
+        "[[tool.poetry.source]]\nname='private'\npriority='primary'\nurl='https://example.test/simple'",
+    ] {
+        let project = format!(
+            "[project]\nname='app'\nversion='1.0.0'\ndependencies=['kit','plain']\n{index}\n"
+        );
+        let result = resolution(
+            "python",
+            &[("app.py", source)],
+            &[("pyproject.toml", &project)],
+        );
+        assert_eq!(result.omitted.get(&EdgeKind::Imports), Some(&2));
+    }
+}
+
+#[test]
 fn the_alias_folder_selects_the_export_and_the_registry_names_it() {
     let source = "import { run } from 'local'; run();";
     let app = ("package.json", r#"{"dependencies":{"local":"npm:real@1"}}"#);
@@ -1382,4 +1414,85 @@ fn rust_runtime_reads_require_the_terminal() {
         BTreeSet::from(["rift://symbol/rust/std/f64/consts#PI"])
     );
     assert_eq!(result.omitted.get(&EdgeKind::Reads), Some(&3));
+}
+
+#[test]
+fn poetry_groups_and_python_sources_are_local_to_the_project() {
+    let result = resolution(
+        "python",
+        &[
+            ("one/app.py", "import kit\n"),
+            ("two/app.py", "import kit\n"),
+        ],
+        &[
+            (
+                "one/pyproject.toml",
+                "[tool.poetry.group.dev.dependencies]\nkit={version='1',source='PyPI'}\n",
+            ),
+            (
+                "two/pyproject.toml",
+                "[project]\ndependencies=['kit']\n[tool.uv.sources]\nkit={index='private'}\n",
+            ),
+        ],
+    );
+    assert_eq!(
+        targets(&result, ReferenceRole::Import),
+        BTreeSet::from(["rift://symbol/python/kit"])
+    );
+    assert_eq!(result.omitted.get(&EdgeKind::Imports), Some(&1));
+}
+
+#[test]
+fn uv_resolves_pins_and_the_first_eligible_index() {
+    for (flags, public) in [("", false), ("explicit=true", true), ("default=true", true)] {
+        let project = format!(
+            "[project]\ndependencies=['kit','plain','blocked']\n[tool.uv.sources]\nkit={{index='public'}}\nblocked={{index='private'}}\n[[tool.uv.index]]\nname='private'\nurl='https://example.test/simple'\n{flags}\n[[tool.uv.index]]\nname='public'\nurl='https://pypi.org/simple/'"
+        );
+        let result = resolution(
+            "python",
+            &[("app.py", "import kit\nimport plain\nimport blocked\n")],
+            &[("pyproject.toml", &project)],
+        );
+        let mut expected = BTreeSet::from(["rift://symbol/python/kit"]);
+        if public {
+            expected.insert("rift://symbol/python/plain");
+        }
+        assert_eq!(targets(&result, ReferenceRole::Import), expected);
+        assert_eq!(
+            result.omitted.get(&EdgeKind::Imports),
+            Some(&(if public { 1 } else { 2 }))
+        );
+    }
+}
+
+#[test]
+fn npm_workspace_members_follow_the_root_scope_only_inside_its_globs() {
+    let source = "import {open} from '@acme/kit'; export function run() { open(); }";
+    for (glob, public) in [("packages/*", false), ("other/*", true)] {
+        let root = format!(r#"{{"workspaces":["{glob}"]}}"#);
+        let result = resolution(
+            "typescript",
+            &[("packages/a/app.ts", source)],
+            &[
+                ("package.json", &root),
+                (".npmrc", "@acme:registry=https://example.test/"),
+                (
+                    "packages/a/package.json",
+                    r#"{"name":"a","dependencies":{"@acme/kit":"1.0.0"}}"#,
+                ),
+            ],
+        );
+        assert_eq!(
+            targets(&result, ReferenceRole::Call).len(),
+            usize::from(public)
+        );
+        assert_eq!(
+            result
+                .omitted
+                .get(&EdgeKind::Calls)
+                .copied()
+                .unwrap_or_default(),
+            u64::from(!public)
+        );
+    }
 }

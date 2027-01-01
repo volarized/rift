@@ -48,6 +48,23 @@ pub(crate) const BUNFIG: &str = "bunfig.toml";
 pub(crate) const REGISTRY_SETTING_FILES: [&str; 2] = [NPMRC, BUNFIG];
 const PUBLIC_REGISTRY: &str = "npmjs.org";
 
+/// The registry decisions of one captured project npmrc.
+pub struct NpmRegistries(RegistryConfig);
+
+impl NpmRegistries {
+    /// Reads only registry settings. Other fields, including tokens, are ignored.
+    #[must_use]
+    pub fn from_project(text: &str) -> Self {
+        Self(RegistryConfig::stated(NPMRC, text.as_bytes()))
+    }
+
+    /// Whether this name still selects the public registry.
+    #[must_use]
+    pub fn public(&self, name: &str) -> bool {
+        matches!(self.0.registry(name), Some("" | PUBLIC_REGISTRY))
+    }
+}
+
 /// Observed project settings only. User configuration, environment variables, and
 /// command-line flags are not inputs to static resolution.
 #[derive(Debug, Default, PartialEq)]

@@ -73,7 +73,14 @@ impl ManifestFiles {
         let reads_owners = |(path, _): &&(ProjectPath, FileKey)| {
             matches!(
                 path.as_str().rsplit('/').next(),
-                Some("package.json" | "pyproject.toml" | "METADATA" | "PKG-INFO")
+                Some(
+                    "package.json"
+                        | "pnpm-workspace.yaml"
+                        | ".npmrc"
+                        | "pyproject.toml"
+                        | "METADATA"
+                        | "PKG-INFO"
+                )
             )
         };
         self.namespace == other.namespace
@@ -168,5 +175,23 @@ mod tests {
             let edited = captured(files, Some(&first)).expect("identities");
             assert!(!Arc::ptr_eq(&first, &edited), "{files:?}");
         }
+    }
+
+    #[test]
+    fn registry_changes_invalidate_members_but_source_edits_reuse_owners() {
+        let root = ("package.json", r#"{"workspaces":["packages/*"]}"#);
+        let sources = |text, registry| {
+            captured(
+                &[root, ("packages/a/main.ts", text), (".npmrc", registry)],
+                None,
+            )
+            .expect("capture")
+        };
+        let first = sources("let a;", "@kit:registry=https://example.test");
+        assert!(first.same_owners(&sources("let b;", "@kit:registry=https://example.test")));
+        assert!(!first.same_owners(&sources(
+            "let a;",
+            "@kit:registry=https://registry.npmjs.org"
+        )));
     }
 }

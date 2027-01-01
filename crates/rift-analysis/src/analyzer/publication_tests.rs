@@ -1265,3 +1265,25 @@ fn dense_windows_maps_fit_the_budget_only_when_the_full_map_is_charged() {
     assert!(records.charge_retained(Some(1)).is_err());
     assert_eq!(records.retained_source_bytes, bytes);
 }
+
+#[test]
+fn rust_syntax_warning_names_the_broken_file_and_its_unread_places() {
+    let source = "pub fn f() { let made = ; leaf(); }";
+    let publication = fixture::analyzed(
+        ShippedLanguage::Rust,
+        vec![
+            ("src/lib.rs", "mod broken; pub fn leaf() {}"),
+            ("src/broken.rs", source),
+        ],
+    );
+    let warning = publication.warnings.iter().find(|warning| matches!(
+        warning, PackageAnalysisWarning::SyntaxError { path, places }
+        if path.0 == "src/broken.rs" && !places.is_empty()
+            && places.iter().all(|range| range.start <= range.end && range.end <= source.len() as u64)
+    )).expect("a syntax warning for the broken file");
+    let encoded = serde_json::to_value(warning).expect("warning");
+    assert_eq!(
+        serde_json::from_value::<PackageAnalysisWarning>(encoded).expect("restored"),
+        *warning
+    );
+}

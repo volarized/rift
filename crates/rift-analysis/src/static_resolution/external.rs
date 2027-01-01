@@ -30,7 +30,7 @@ use crate::ModulePlacementInput;
 use crate::analyzer::module::typescript::{
     ModuleReader, PACKAGE_MANIFEST, PackageFileField, PackageRoutes,
 };
-use crate::analyzer::module::{CargoManifest, CargoManifests, RustConfigurations};
+use crate::analyzer::module::{CargoManifests, RustConfigurations};
 use crate::input::DependencyUse;
 
 mod names;
@@ -130,11 +130,12 @@ const NPM_SECTIONS: [&str; 4] = [
     "optionalDependencies",
 ];
 /// Dependency entry keys that select a source other than the default registry.
-const CARGO_FOREIGN_KEYS: [&str; 3] = ["path", "git", "registry"];
+const CARGO_FOREIGN_KEYS: [&str; 4] = ["path", "git", "registry", "registry-index"];
 /// Poetry dependency keys that select a source other than the default registry.
-const POETRY_FOREIGN_KEYS: [&str; 5] = ["path", "git", "url", "file", "source"];
+const POETRY_FOREIGN_KEYS: [&str; 4] = ["path", "git", "url", "file"];
 /// Version specifiers that select a source other than the default registry.
-const NPM_FOREIGN_PREFIXES: [&str; 9] = [
+const NPM_FOREIGN_PREFIXES: [&str; 10] = [
+    "jsr:",
     "workspace:",
     "file:",
     "link:",
@@ -476,14 +477,89 @@ impl NpmPackages {
     }
 }
 
-/// Manifest directory, then library name to registry package.
+/// Registry package and its library root. A name claimed by different
+/// libraries in one manifest has no unique owner.
+type CargoLibrary = (String, String);
+type CargoBindings = BTreeMap<String, Option<CargoLibrary>>;
+
+/// Manifest directory, then the crate name visible in Rust source.
 #[derive(Default)]
-struct CargoPackages(BTreeMap<String, BTreeMap<String, String>>);
+struct CargoPackages(BTreeMap<String, CargoBindings>);
 
 impl CargoPackages {
+    fn read(namespace: &ModulePlacementInput<'_>, work: &mut Work) -> Self {
+        let mut admitted = BTreeMap::new();
+        for dependency in namespace.dependencies() {
+            work.charge();
+            if let SymbolNamespace::Package { name, .. } = &dependency.publication().namespace
+                && let Some(library) = &dependency.publication().library
+                && let Some(binding) = dependency.crate_binding()
+            {
+                admitted.insert(
+                    (dependency.manifest_path(), dependency.name(), name.as_str()),
+                    (binding, library.clone()),
+                );
+            }
+        }
+        let mut workspace = Vec::new();
+        let mut selected = Vec::new();
+        let mut patches = Vec::new();
+        let manifests = namespace.cargo_manifests();
+        let sources = namespace.files().len()
+            + namespace.context_sources().len()
+            + namespace.shared_sources();
+        work.used = work.used.saturating_add(sources);
+        for manifest in manifests.iter() {
+            let Some(table) = manifest.table() else {
+                continue;
+            };
+            let directory = manifest.directory();
+            let (direct, pending) = cargo_dependencies(table, &mut workspace, directory, work);
+            if table.contains_key("workspace") || table.contains_key("patch") {
+                patches.push((directory.to_owned(), patched_crates(table)));
+            }
+            selected.push((manifest, direct, pending));
+        }
+        let mut packages = Self::default();
+        for (manifest, mut direct, pending) in selected {
+            let directory = manifest.directory();
+            for name in pending {
+                work.charge();
+                if let Some(package) =
+                    nearest(&workspace, directory).and_then(|rows| rows.get(&name))
+                {
+                    direct.insert(name, package.clone());
+                }
+            }
+            let overrides = nearest(&patches, directory);
+            let bindings = packages.0.entry(directory.to_owned()).or_default();
+            for (name, package) in direct {
+                work.charge();
+                if overrides.is_some_and(|set| set.contains(&package)) {
+                    continue;
+                }
+                let selector = (manifest.path(), name.as_str(), package.as_str());
+                let (binding, library) = admitted
+                    .get(&selector)
+                    .cloned()
+                    .unwrap_or_else(|| (name.replace('-', "_"), package.replace('-', "_")));
+                let library = (package, library);
+                bindings
+                    .entry(binding)
+                    .and_modify(|held| {
+                        if held.as_ref() != Some(&library) {
+                            *held = None;
+                        }
+                    })
+                    .or_insert(Some(library));
+            }
+        }
+        packages
+    }
+
     /// The package a file in `directory` reaches as `name`: only the manifest in the
     /// nearest directory at or above it counts.
-    fn package(&self, directory: &str, name: &str) -> Option<&String> {
+    fn package(&self, directory: &str, name: &str) -> Option<&Option<CargoLibrary>> {
         let mut nearest = directory;
         // Each turn removes one path segment.
         loop {
@@ -591,6 +667,22 @@ impl PackageOwners {
             missing_installs: missing_installs(namespace),
             ..NpmPackages::default()
         };
+        let workspace = super::javascript_workspaces::WorkspaceRules::captured(namespace);
+        let registries = namespace
+            .files()
+            .iter()
+            .chain(namespace.context_sources())
+            .filter_map(|source| {
+                let path = source.path().as_str();
+                let (directory, file) = path.rsplit_once('/').unwrap_or(("", path));
+                (file == ".npmrc").then(|| {
+                    (
+                        directory,
+                        rift_dependency::NpmRegistries::from_project(source.text()),
+                    )
+                })
+            })
+            .collect::<BTreeMap<_, _>>();
         let mut work = Work::new();
         for source in namespace.files().iter().chain(namespace.context_sources()) {
             let path = source.path().as_str();
@@ -602,16 +694,37 @@ impl PackageOwners {
                         continue;
                     };
                     npm.describe(directory, source.text(), &manifest, &mut work)?;
-                    npm.dependencies.insert(
-                        directory.to_owned(),
-                        npm_dependencies(&manifest, &mut work)?,
-                    );
+                    let mut dependencies = npm_dependencies(&manifest, &mut work)?;
+                    let project = if workspace.as_ref().is_some_and(|root| root.holds(directory)) {
+                        ""
+                    } else {
+                        directory
+                    };
+                    if let Some(settings) = registries.get(project) {
+                        for package in dependencies.values_mut() {
+                            if package
+                                .as_deref()
+                                .is_some_and(|name| !settings.public(name))
+                            {
+                                *package = None;
+                            }
+                        }
+                    }
+                    npm.dependencies.insert(directory.to_owned(), dependencies);
                 }
                 "pyproject.toml" => {
                     let Ok(manifest) = toml::from_str::<toml::Table>(source.text()) else {
                         continue;
                     };
-                    pypi_dependencies(&manifest, &mut owners, &mut work);
+                    let mut project = Self::default();
+                    pypi_dependencies(&manifest, &mut project, &mut work);
+                    // The marker makes a new nearer project invalidate earlier lookups.
+                    owners.pypi.insert(project_key(directory, ""));
+                    let key = |name: String| project_key(directory, &name);
+                    owners.pypi.extend(project.pypi.into_iter().map(key));
+                    owners
+                        .pypi_foreign
+                        .extend(project.pypi_foreign.into_iter().map(key));
                 }
                 "METADATA" | "PKG-INFO" => {
                     for line in source.text().lines() {
@@ -683,9 +796,7 @@ impl Publications<'_> {
         }
         let mut answer = Witness::Missing;
         for dependency in &self.entries {
-            let mut path = vec![dependency.name().to_owned()];
-            path.extend_from_slice(tail);
-            let Some((written, declaration, _)) = dependency.target(&path, language, usage, spent)
+            let Some((written, declaration, _)) = dependency.export(tail, language, usage, spent)
             else {
                 continue;
             };
@@ -783,7 +894,7 @@ impl<'source> Owners<'source> {
             cancellation: namespace.package_cancellation,
             owner: namespace.namespace().clone(),
             dependencies,
-            cargo: CargoPackages::default(),
+            cargo: CargoPackages::read(namespace, work),
             packages,
             installed: Table::new(TableName::PythonInstalledRoots),
             pypi: Table::new(TableName::PythonDistributions),
@@ -819,40 +930,6 @@ impl<'source> Owners<'source> {
         for name in &owners.packages.pypi_foreign {
             owners.pypi_foreign.insert(name.clone(), ());
         }
-        let mut workspace = Vec::new();
-        let mut inherited = Vec::new();
-        let manifests = namespace.cargo_manifests();
-        work.used = work.used.saturating_add(namespace.shared_sources());
-        for source in namespace.files().iter().chain(namespace.context_sources()) {
-            work.charge();
-            let path = source.path().as_str();
-            let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
-            if name != "Cargo.toml" {
-                continue;
-            }
-            let Some(manifest) = manifests.at(directory).and_then(CargoManifest::table) else {
-                continue;
-            };
-            let (direct, pending) = cargo_dependencies(manifest, &mut workspace, directory, work);
-            inherited.push((directory.to_owned(), pending));
-            owners.cargo.0.insert(directory.to_owned(), direct);
-        }
-        for (directory, pending) in inherited {
-            for name in pending {
-                work.charge();
-                let Some(package) =
-                    nearest(&workspace, &directory).and_then(|rows| rows.get(&name))
-                else {
-                    continue;
-                };
-                let package = package.clone();
-                owners
-                    .cargo
-                    .0
-                    .get_mut(&directory)?
-                    .insert(name.replace('-', "_"), package);
-            }
-        }
         Some(owners)
     }
 
@@ -874,8 +951,9 @@ impl<'source> Owners<'source> {
         record_answer(TableName::CargoPackages, || {
             Key::Pair(directory.to_owned(), head.clone())
         });
-        if let Some(package) = self.cargo.package(directory, head) {
-            let mut spelled = vec![package.replace('-', "_")];
+        if let Some(binding) = self.cargo.package(directory, head) {
+            let (package, library) = binding.as_ref()?;
+            let mut spelled = vec![library.clone()];
             spelled.extend(tail.iter().cloned());
             return Some((registry_package("cargo", package)?, spelled));
         }
@@ -889,7 +967,7 @@ impl<'source> Owners<'source> {
     }
 
     /// Owner of a Python module path whose root no selected source declares.
-    fn python(&self, importer: &str, path: &[String]) -> Option<SymbolNamespace> {
+    fn python(&self, file: &str, path: &[String]) -> Option<SymbolNamespace> {
         let root = path.first()?;
         if names::PYTHON_STANDARD_MODULES
             .binary_search(&root.as_str())
@@ -897,9 +975,9 @@ impl<'source> Owners<'source> {
         {
             return Some(StandardLibrary::Python.symbol_namespace());
         }
-        let mut directory = importer;
-        loop {
-            directory = directory.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let distribution = normalized_distribution(root);
+        let mut directory = file.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let selected = loop {
             if let Some(environment) = self.installed.get(directory) {
                 let module = path.join("/");
                 let mut prefix = module.as_str();
@@ -908,19 +986,22 @@ impl<'source> Owners<'source> {
                         break owner.as_ref()?;
                     }
                     let Some((parent, _)) = prefix.rsplit_once('/') else {
-                        break environment.unknown.get(&normalized_distribution(root))?;
+                        break environment.unknown.get(&distribution)?;
                     };
                     prefix = parent;
                 };
                 return registry_package("pypi", name);
             }
-            if directory.is_empty() {
-                break;
+            if self.pypi.contains_key(project_key(directory, "").as_str()) {
+                break project_key(directory, &distribution);
             }
-        }
-        let distribution = normalized_distribution(root);
-        if !self.pypi.contains_key(distribution.as_str())
-            || self.pypi_foreign.contains_key(distribution.as_str())
+            if directory.is_empty() {
+                break distribution.clone();
+            }
+            directory = directory.rsplit_once('/').map_or("", |(parent, _)| parent);
+        };
+        if !self.pypi.contains_key(selected.as_str())
+            || self.pypi_foreign.contains_key(selected.as_str())
         {
             return None;
         }
@@ -1114,9 +1195,35 @@ fn cargo_package(name: &str, entry: &toml::Value) -> Option<String> {
     }
 }
 
+pub(crate) fn patched_crates(manifest: &toml::Table) -> BTreeSet<String> {
+    manifest
+        .get("patch")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flatten()
+        .filter(|(registry, _)| {
+            matches!(
+                registry.as_str(),
+                "crates-io"
+                    | "https://github.com/rust-lang/crates.io-index"
+                    | "sparse+https://index.crates.io/"
+            )
+        })
+        .filter_map(|(_, rows)| rows.as_table())
+        .flatten()
+        .map(|(name, entry)| {
+            entry
+                .get("package")
+                .and_then(toml::Value::as_str)
+                .unwrap_or(name)
+                .to_owned()
+        })
+        .collect()
+}
+
 type CargoRows = (BTreeMap<String, String>, Vec<String>);
 
-/// Direct registry dependencies by library name, and the names inherited from a workspace.
+/// Direct registry dependencies by manifest key, and the names inherited from a workspace.
 fn cargo_dependencies(
     manifest: &toml::Table,
     workspace: &mut Vec<(String, BTreeMap<String, String>)>,
@@ -1145,7 +1252,7 @@ fn cargo_dependencies(
                 if inherits {
                     inherited.push(name.clone());
                 } else if let Some(package) = cargo_package(name, entry) {
-                    direct.insert(name.replace('-', "_"), package);
+                    direct.insert(name.clone(), package);
                 }
             }
         }
@@ -1164,6 +1271,8 @@ fn cargo_dependencies(
         }
         workspace.push((directory.to_owned(), rows));
     }
+    let patched = patched_crates(manifest);
+    direct.retain(|_, package| !patched.contains(package));
     (direct, inherited)
 }
 
@@ -1254,7 +1363,74 @@ pub fn python_distributions(text: &str) -> BTreeSet<String> {
     owners.pypi
 }
 
+fn project_key(directory: &str, name: &str) -> String {
+    format!("{directory}/{name}")
+}
+
 fn pypi_dependencies(manifest: &toml::Table, owners: &mut PackageOwners, work: &mut Work) {
+    project_requirements(manifest, owners, work);
+    let tools = manifest.get("tool");
+    let indexes = tools
+        .and_then(|tool| tool.get("uv"))
+        .and_then(toml::Value::as_table)
+        .map(rift_dependency::UvIndexes::from_table)
+        .unwrap_or_default();
+    work.used = work.used.saturating_add(indexes.source_count());
+    let foreign_uv = |name: &str| !indexes.public(name);
+    let poetry = tools.and_then(|tool| tool.get("poetry"));
+    let primary = poetry
+        .and_then(|poetry| poetry.get("source"))
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|entry| {
+            let name = entry.get("name").and_then(toml::Value::as_str);
+            let priority = entry.get("priority").and_then(toml::Value::as_str);
+            !name.is_some_and(|name| name.eq_ignore_ascii_case("pypi"))
+                && priority.is_none_or(|priority| priority.eq_ignore_ascii_case("primary"))
+        });
+    owners.pypi_foreign.extend(
+        owners
+            .pypi
+            .iter()
+            .filter(|name| primary || foreign_uv(name))
+            .cloned(),
+    );
+    let groups = poetry
+        .and_then(|poetry| poetry.get("group"))
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(toml::Table::values);
+    let dependencies = poetry
+        .into_iter()
+        .chain(groups)
+        .filter_map(|group| group.get("dependencies").and_then(toml::Value::as_table));
+    for (name, selector) in dependencies.flatten() {
+        work.charge();
+        // One dependency can list several constraints, each with its own source.
+        let constraints = selector
+            .as_array()
+            .map_or(std::slice::from_ref(selector), Vec::as_slice);
+        let foreign = constraints.iter().any(|constraint| {
+            let source = constraint.get("source").and_then(toml::Value::as_str);
+            source.map_or(
+                primary || foreign_uv(&normalized_distribution(name)),
+                |name| !name.eq_ignore_ascii_case("pypi"),
+            ) || POETRY_FOREIGN_KEYS
+                .iter()
+                .any(|key| constraint.get(*key).is_some())
+        });
+        if foreign {
+            owners.pypi_foreign.insert(normalized_distribution(name));
+        } else if rift_protocol::language::ShippedLanguage::from_identity_segment(name)
+            != Some(rift_protocol::language::ShippedLanguage::Python)
+        {
+            owners.pypi.insert(normalized_distribution(name));
+        }
+    }
+}
+
+fn project_requirements(manifest: &toml::Table, owners: &mut PackageOwners, work: &mut Work) {
     let project = manifest.get("project").and_then(toml::Value::as_table);
     let direct = project
         .and_then(|project| project.get("dependencies"))
@@ -1275,41 +1451,6 @@ fn pypi_dependencies(manifest: &toml::Table, owners: &mut PackageOwners, work: &
             if let Some(name) = requirement.as_str().and_then(requirement_name) {
                 owners.pypi.insert(name);
             }
-        }
-    }
-    let tools = manifest.get("tool");
-    let sources = tools
-        .and_then(|tool| tool.get("uv"))
-        .and_then(|uv| uv.get("sources"))
-        .and_then(toml::Value::as_table);
-    for name in sources.into_iter().flat_map(toml::Table::keys) {
-        work.charge();
-        owners.pypi_foreign.insert(normalized_distribution(name));
-    }
-    let poetry = tools
-        .and_then(|tool| tool.get("poetry"))
-        .and_then(|poetry| poetry.get("dependencies"))
-        .and_then(toml::Value::as_table);
-    for (name, selector) in poetry.into_iter().flatten() {
-        work.charge();
-        // One dependency can list several constraints, each with its own source.
-        let constraints = selector
-            .as_array()
-            .map_or(std::slice::from_ref(selector), Vec::as_slice);
-        let foreign = constraints
-            .iter()
-            .filter_map(toml::Value::as_table)
-            .any(|table| {
-                POETRY_FOREIGN_KEYS
-                    .iter()
-                    .any(|key| table.contains_key(*key))
-            });
-        if foreign {
-            owners.pypi_foreign.insert(normalized_distribution(name));
-        } else if rift_protocol::language::ShippedLanguage::from_identity_segment(name)
-            != Some(rift_protocol::language::ShippedLanguage::Python)
-        {
-            owners.pypi.insert(normalized_distribution(name));
         }
     }
 }

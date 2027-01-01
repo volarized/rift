@@ -5,6 +5,10 @@ use super::{PackageAnalysisWarning, ProjectPath, SourceAddress, TextRange};
 #[derive(Deserialize)]
 #[serde(tag = "code", deny_unknown_fields, rename_all = "snake_case")]
 pub(super) enum WarningInput {
+    SyntaxError {
+        path: ProjectPath,
+        places: Vec<TextRange>,
+    },
     IdentityUnresolved {
         #[serde(default, deserialize_with = "present")]
         unit: (bool, Option<SourceAddress>),
@@ -48,6 +52,12 @@ impl TryFrom<WarningInput> for PackageAnalysisWarning {
 
     fn try_from(value: WarningInput) -> Result<Self, Self::Error> {
         let warning = match value {
+            WarningInput::SyntaxError { path, places } => {
+                if places.is_empty() || places.iter().any(|range| range.end < range.start) {
+                    return Err("syntax_error requires the unread places of the file");
+                }
+                Self::SyntaxError { path, places }
+            }
             WarningInput::IdentityUnresolved {
                 unit,
                 range,

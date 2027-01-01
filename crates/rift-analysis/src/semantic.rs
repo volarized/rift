@@ -2145,6 +2145,8 @@ impl WorkspaceSemantics {
     /// Assembles one captured record, including records with no source declaration.
     #[must_use]
     pub fn assembled_record(&self, record: &rift_core::SymbolRecord) -> Option<AssembledSymbol> {
+        #[cfg(test)]
+        RECORD_SCANS.set(RECORD_SCANS.get() + 1);
         SymbolAssembler::assemble(
             &self.graph,
             record,
@@ -2494,4 +2496,9 @@ mod tests {
         );
         assert!(!unit_error.to_string().is_empty());
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static RECORD_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

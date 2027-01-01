@@ -90,6 +90,8 @@ pub fn encode_package_publication(publication: &PackagePublication) -> Result<St
     let file = PackageRecordFile {
         header: PackageRecordHeader {
             analyzer_revision: publication.analyzer_revision.clone(),
+            target: publication.target.clone(),
+            library: publication.library.clone(),
             namespace: publication.namespace.clone(),
             revision: publication.revision.clone(),
 
@@ -954,6 +956,8 @@ impl Restored {
     fn publication(mut self, header: PackageRecordHeader) -> Result<PackagePublication, RiftError> {
         let PackageRecordHeader {
             analyzer_revision,
+            target,
+            library,
             namespace: owner,
             revision,
 
@@ -998,6 +1002,8 @@ impl Restored {
             .sort_by(|left, right| (left.kind, &left.identity).cmp(&(right.kind, &right.identity)));
         Ok(PackagePublication {
             analyzer_revision,
+            target,
+            library,
             namespace: owner,
             revision,
 

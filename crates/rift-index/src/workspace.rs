@@ -3822,7 +3822,10 @@ impl IndexContents {
     /// Keeps one lockfile search leaves out by its file key alone: the index serves nothing
     /// from it, and the capture and the dependency context still see it move.
     pub(crate) fn hold_lockfile(&mut self, text_file: &TextSourceFile) {
-        if text_file.path().as_str().rsplit('/').next() == Some("package-lock.json") {
+        if matches!(
+            text_file.path().as_str().rsplit('/').next(),
+            Some("package-lock.json" | ".npmrc")
+        ) {
             self.framework_sources
                 .insert(text_file.path().clone(), Arc::new(text_file.clone()));
         }
@@ -3832,6 +3835,10 @@ impl IndexContents {
 
     /// Holds one cataloged file no provider claims.
     pub(crate) fn hold_text_file(&mut self, text_file: TextSourceFile) {
+        if text_file.path().as_str().rsplit('/').next() == Some(".npmrc") {
+            self.hold_lockfile(&text_file);
+            return;
+        }
         self.text_files
             .insert(text_file.path().clone(), Arc::new(text_file));
     }

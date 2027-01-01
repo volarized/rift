@@ -58,6 +58,12 @@ pub const PACKAGE_IDENTIFIER_TERMS_CEILING: u32 = 65_536;
 pub struct PackagePublication {
     /// The origin and serial of the analyzer build that produced the publication.
     pub analyzer_revision: DerivationRevision,
+    /// The target triple selected for conditional Rust items. Absent without a selected target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// The Cargo library name used in Rust paths, when the package declares a library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<String>,
     /// Defining package, runtime, or compiler namespace. It names no version: every symbol FQDN
     /// and source unit of the publication carries this namespace across releases.
     pub namespace: SymbolNamespace,
@@ -255,6 +261,13 @@ pub struct PackageDocument {
 )]
 #[schemars(!try_from, transform = crate::schema::pair_identity_unresolved_source)]
 pub enum PackageAnalysisWarning {
+    /// The parser could not read parts of the file. Calls there may be missing.
+    SyntaxError {
+        /// File relative to the package root.
+        path: ProjectPath,
+        /// Byte ranges of errors and positions of missing tokens.
+        places: Vec<TextRange>,
+    },
     /// A retained object has no established identity, so its source binding cannot enter
     /// the exact declaration directory.
     IdentityUnresolved {

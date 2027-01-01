@@ -256,6 +256,15 @@ fn test_rust_target_conditions_follow_the_selected_target() {
         };
         let analysis = PackageAnalyzer::analyze(input, 1).expect("analysis");
         let publication = analysis.publication();
+        assert_eq!(
+            publication.target.as_deref(),
+            target
+                .unwrap_or(Some(RustTarget::PACKAGE))
+                .map(RustTarget::triple)
+        );
+        let mut other = publication.clone();
+        other.target = Some("different".to_owned());
+        assert_ne!(&other, publication);
         for method in methods {
             assert!(
                 publication

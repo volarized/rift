@@ -1132,6 +1132,11 @@ pub fn module_context_paths(path: &str) -> Vec<String> {
     loop {
         paths.push(rust::manifest_path(directory));
         paths.push(typescript::manifest_path(directory));
+        paths.push(if directory.is_empty() {
+            ".npmrc".to_owned()
+        } else {
+            format!("{directory}/.npmrc")
+        });
         if is_python {
             paths.extend(python::context_paths(directory));
         }
@@ -1193,6 +1198,6 @@ pub(crate) use rust::configuration::{
 };
 pub(crate) use rust::file_scope as rust_file_scope;
 pub(crate) use rust::{
-    CargoManifest, CargoManifests, CargoTarget, CargoTargets, ManifestChanges, cargo_targets,
+    CargoManifests, CargoTarget, CargoTargets, ManifestChanges, cargo_targets,
     chain_modules as rust_chain_modules,
 };

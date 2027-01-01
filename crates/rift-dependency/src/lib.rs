@@ -33,7 +33,8 @@ pub use context::{
 };
 pub use jvm::{JvmBuildFile, JvmBuildSystem};
 pub use node::{
-    PNPM_WORKSPACE_FILE_NAME, PnpmWorkspace, node_workspace_globs, pnpm_workspace, workspace_globs,
+    NpmRegistries, PNPM_WORKSPACE_FILE_NAME, PnpmWorkspace, node_workspace_globs, pnpm_workspace,
+    workspace_globs,
 };
 pub use npm::NpmResolver;
 pub use reading::InputReading;
@@ -49,7 +50,7 @@ pub use stdlib::{
     refuse_project_toolchain, rust_toolchain_channel, standard_library_answer,
 };
 pub use uv::{
-    PROJECT_ENVIRONMENT_DIRECTORY, PROJECT_ENVIRONMENT_MARKER, SitePackages, UvResolver,
+    PROJECT_ENVIRONMENT_DIRECTORY, PROJECT_ENVIRONMENT_MARKER, SitePackages, UvIndexes, UvResolver,
     dist_info_name as wheel_dist_info_name, normalized_name as normalized_python_distribution_name,
     wheel_record_paths,
 };
