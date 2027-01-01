@@ -470,7 +470,7 @@ impl RiftMcp {
             )
             .await
             .joined_with(
-                &super::joined::EngineTargets::of_edges(&acquired.edge_facts),
+                &super::joined::EngineTargets::of_edges(&acquired.edge_facts, &acquired.installed),
                 records.iter(),
                 &owners,
                 reads.dependency_context(),

@@ -1584,7 +1584,95 @@ fn constrain_provider_expiry<'view>(
     Ok(true)
 }
 
+#[derive(Default)]
+struct Projection {
+    acquired: Vec<AcquiredAdjacency>,
+    retrieved: Vec<AcquiredRetrieval>,
+    warnings: Vec<ReadWarning>,
+    missing_names: bool,
+}
 impl AcquiredGraph {
+    fn project(
+        self,
+        query: &GraphQuery,
+        dataset: &mut rift_search::sparql::GraphDatasetBuilder,
+        projection: &mut Projection,
+        cancellation: &QueryCancellation,
+        deadline: RequestDeadline,
+        snapshots: &rift_history_store::StoreSnapshots,
+    ) -> Result<bool, RiftError> {
+        let Self {
+            limits: _,
+            reads,
+            selected,
+            local_semantics,
+            acquired,
+            exact,
+            mut retrieved,
+            configuration: _,
+            mut warnings,
+        } = self;
+        record_acquired_gaps(&acquired, &mut warnings);
+        let mut acquired = acquired.settle_claims(&reads)?;
+        if query.reads_names() {
+            let kinds = acquired.project_endpoint_names(&reads, dataset, cancellation)?;
+            if !kinds.is_empty() {
+                projection.missing_names = true;
+                warnings.push(ReadWarning::EdgeCoverageMissing {
+                        kinds: kinds.into_iter().collect(),
+                        detail: "Some endpoints without captured declarations have no established name. Joins on their names may omit rows.".to_owned(),
+                    });
+            }
+        }
+        let input = reads.local_search_view_input()?;
+
+        if let Some(selected) = &selected {
+            if let Err(error) =
+                acquired.project(dataset, selected, &input, query.edge_reification())
+            {
+                if lacks_coverage(&error) {
+                    return Ok(false);
+                }
+                return Err(error);
+            }
+            project_local_endpoints(
+                &input,
+                &reads,
+                &acquired,
+                selected,
+                dataset,
+                cancellation,
+                deadline.at().into_std(),
+            )?;
+        } else {
+            let inventory_read = project_inventory(
+                InventoryProjection {
+                    query,
+                    input: &input,
+                    reads: &reads,
+                    acquired: &acquired,
+                    local_semantics,
+                    exact: exact.as_ref(),
+                },
+                dataset,
+                cancellation,
+                deadline,
+                snapshots,
+            )?;
+            if inventory_read {
+                extend_warnings(&mut warnings, input.warnings()?);
+            }
+        }
+        project_retrievals(query, &mut retrieved, dataset, &mut warnings)?;
+        if query.names_local_graph() {
+            dataset.publish_local_graph();
+        }
+        extend_warnings(&mut projection.warnings, warnings);
+        projection.acquired.push(acquired);
+        projection.retrieved.extend(retrieved);
+        Ok(true)
+    }
+
     fn evaluate(
         graphs: Vec<(GraphQuery, Self)>,
         (deadline, snapshots): (RequestDeadline, Arc<rift_history_store::StoreSnapshots>),
@@ -1600,73 +1688,25 @@ impl AcquiredGraph {
         let reads = Arc::clone(&first.reads);
         let input = reads.local_search_view_input()?;
         let mut dataset = local_graph(&query, first.limits, &reads, cancellation)?;
-        let mut all_acquired = Vec::new();
-        let mut all_retrieved = Vec::new();
-        let mut all_warnings = Vec::new();
+        let mut projection = Projection::default();
         for (query, graph) in graphs {
-            let query = &query;
-            let Self {
-                limits: _,
-                reads,
-                selected,
-                local_semantics,
-                acquired,
-                exact,
-                mut retrieved,
-                configuration: _,
-                mut warnings,
-            } = graph;
-            record_acquired_gaps(&acquired, &mut warnings);
-            let acquired = acquired.settle_claims(&reads)?;
-            let input = reads.local_search_view_input()?;
-
-            if let Some(selected) = &selected {
-                if let Err(error) =
-                    acquired.project(&mut dataset, selected, &input, query.edge_reification())
-                {
-                    if lacks_coverage(&error) {
-                        return Ok(
-                            query_unavailable(SymbolUnavailableReason::NoResultsFound).into()
-                        );
-                    }
-                    return Err(error);
-                }
-                project_local_endpoints(
-                    &input,
-                    &reads,
-                    &acquired,
-                    selected,
-                    &mut dataset,
-                    cancellation,
-                    deadline.at().into_std(),
-                )?;
-            } else {
-                let inventory_read = project_inventory(
-                    InventoryProjection {
-                        query,
-                        input: &input,
-                        reads: &reads,
-                        acquired: &acquired,
-                        local_semantics,
-                        exact: exact.as_ref(),
-                    },
-                    &mut dataset,
-                    cancellation,
-                    deadline,
-                    &snapshots,
-                )?;
-                if inventory_read {
-                    extend_warnings(&mut warnings, input.warnings()?);
-                }
+            if !graph.project(
+                &query,
+                &mut dataset,
+                &mut projection,
+                cancellation,
+                deadline,
+                &snapshots,
+            )? {
+                return Ok(query_unavailable(SymbolUnavailableReason::NoResultsFound).into());
             }
-            project_retrievals(query, &mut retrieved, &mut dataset, &mut warnings)?;
-            if query.names_local_graph() {
-                dataset.publish_local_graph();
-            }
-            extend_warnings(&mut all_warnings, warnings);
-            all_acquired.push(acquired);
-            all_retrieved.extend(retrieved);
         }
+        let Projection {
+            acquired: all_acquired,
+            retrieved: all_retrieved,
+            warnings: all_warnings,
+            missing_names,
+        } = projection;
         drop(snapshots);
         let dataset = dataset.build_cancellable(cancellation)?;
         let answer = match evaluate_local_graph(&dataset, &query, cancellation)? {
@@ -1674,10 +1714,13 @@ impl AcquiredGraph {
             Err(reason) => return Ok(query_unavailable(reason).into()),
         };
         drop(dataset);
-        let no_rows =
-            matches!(&answer, QueryAnswer::Bindings { bindings, .. } if bindings.is_empty());
-        if no_rows && all_acquired.iter().any(AcquiredAdjacency::left_out_steps) {
-            return Ok(query_unavailable(SymbolUnavailableReason::NoResultsFound).into());
+        if let Some(refusal) = missing_answer(
+            &answer,
+            missing_names,
+            all_acquired.iter().any(AcquiredAdjacency::left_out_steps),
+            &all_warnings,
+        ) {
+            return Ok(refusal.into());
         }
         let views = views.get().ok_or_else(retention_failure)?;
         let targets = Arc::new(retained::select(sources, &answer, cancellation)?);
@@ -1695,6 +1738,28 @@ impl AcquiredGraph {
         retained::publish(&output, &targets, None);
         Ok(output)
     }
+}
+
+fn missing_answer(
+    answer: &QueryAnswer,
+    missing_names: bool,
+    missing_steps: bool,
+    warnings: &[ReadWarning],
+) -> Option<QueryReadResult> {
+    let empty = match answer {
+        QueryAnswer::Bindings { bindings, .. } => {
+            bindings.is_empty() && (missing_names || missing_steps)
+        }
+        QueryAnswer::Graph { triples } => triples.is_empty() && missing_names,
+        QueryAnswer::Boolean { .. } => false,
+    };
+    empty.then(|| {
+        QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
+            reason: SymbolUnavailableReason::NoResultsFound,
+            view: None,
+            warnings: warnings.to_vec(),
+        })
+    })
 }
 
 fn record_acquired_gaps(acquired: &AcquiredAdjacency, warnings: &mut Vec<ReadWarning>) {
@@ -2145,6 +2210,31 @@ mod tests {
     use super::*;
     use rift_protocol::{identity::SymbolNamespace, query::QueryLanguage, read::PAGE_LIMIT_MAX};
     use serde_json::{Value, json};
+
+    #[test]
+    fn an_empty_name_join_preserves_its_missing_relations() {
+        let warnings = [ReadWarning::EdgeCoverageMissing {
+            kinds: vec![rift_protocol::read::EdgeKind::Calls],
+            detail: "missing endpoint name".into(),
+        }];
+        for answer in [
+            QueryAnswer::Graph { triples: vec![] },
+            QueryAnswer::Bindings {
+                variables: vec!["name".into()],
+                bindings: vec![],
+            },
+        ] {
+            assert!(missing_answer(&answer, false, false, &warnings).is_none());
+            let Some(QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
+                warnings: held,
+                ..
+            })) = missing_answer(&answer, true, false, &warnings)
+            else {
+                panic!("missing refusal")
+            };
+            assert_eq!(held, warnings);
+        }
+    }
 
     #[test]
     fn hits_of_one_symbol_or_past_a_page_are_not_few_separate_hits()
@@ -3247,7 +3337,7 @@ mod tests {
         let mixed = server
             .graph_query(QueryParams {
             context: rift_protocol::identity::SymbolNamespace::Local,
-                query: "SELECT DISTINCT ?name { ?start :calls/:references ?end; :name 'caller' . ?end :name ?name }"
+                query: "SELECT DISTINCT ?name { ?start :calls/:references ?end; :name 'caller' . ?end :name ?name } ORDER BY ?name"
                     .to_owned(),
                 language: QueryLanguage::Sparql,
             ..Default::default()
@@ -3258,8 +3348,9 @@ mod tests {
         assert!(
             matches!(&mixed, QueryReadResult::Results(result)
                 if matches!(&result.answer, QueryAnswer::Bindings { bindings, .. }
-                    if bindings.len() == 1
-                        && matches!(&bindings[0]["name"], rift_protocol::query::RdfTerm::Literal { value, .. } if value == "other"))),
+                    if bindings.len() == 2
+                        && bindings.iter().zip(["int", "other"]).all(|(row, expected)|
+                            matches!(&row["name"], rift_protocol::query::RdfTerm::Literal { value, .. } if value == expected)))),
             "{mixed:?}"
         );
         Ok(())

@@ -46,8 +46,12 @@ impl ReadService {
             let owner = record.owner.as_ref();
             owner.is_some_and(|owner| symbols.contains(&owner.candidate.owner))
         };
+        // An external target has no local declaration to seed this read. Include
+        // its incoming uses, keeping the engine's declaration seeds local.
+        let mut incoming = symbols.clone();
+        incoming.extend(self.index().external_named(names));
         for uses in self
-            .adjacent_uses(&symbols, TraversalDirection::In)?
+            .adjacent_uses(&incoming, TraversalDirection::In)?
             .values()
         {
             let reaching = uses.records().iter().filter(|record| !leaves(record));

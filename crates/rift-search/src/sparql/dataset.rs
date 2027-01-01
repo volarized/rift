@@ -208,6 +208,18 @@ pub enum SymbolNode<'a> {
     Unestablished(&'a rift_core::ContributionReference),
 }
 
+impl SymbolNode<'_> {
+    /// The stable blank node used for a symbol without an established address.
+    #[must_use]
+    pub fn blank(reference: &rift_core::ContributionReference) -> BlankNode {
+        structural_blank_node(&[
+            "symbol",
+            reference.provider().as_str(),
+            reference.symbol().as_str(),
+        ])
+    }
+}
+
 /// One fact a graph dataset holds. Every resource a fact names is typed with its class, so a
 /// query reaches it through `rdf:type` whichever fact introduced it.
 #[derive(Clone, Copy, Debug)]
@@ -220,6 +232,13 @@ pub enum GraphFact<'a> {
         kind: &'a str,
         /// The symbol's language.
         language: &'a Language,
+    },
+    /// The name established by a library address without a declaration.
+    SymbolName {
+        /// The dependency or standard library symbol.
+        symbol: &'a LogicalSymbolAddress,
+        /// The name the address establishes.
+        name: &'a str,
     },
     /// The portable presentation of a captured logical symbol.
     SymbolDetails {
@@ -676,6 +695,7 @@ impl GraphDatasetBuilder {
         id: &LogicalSymbolAddress,
         revision: &RevisionIri,
         location: SyntaxLocation<'_>,
+        index: u64,
         source: Option<&str>,
     ) -> Result<(), RiftError> {
         let mut out = TripleWriter::default();
@@ -683,7 +703,7 @@ impl GraphDatasetBuilder {
             symbol: id,
             span: location,
             revision,
-            index: 0,
+            index,
         })?;
         out.location(&syntax_element, location.unit, location.range)?;
         if let Some(source) = source {
@@ -750,6 +770,10 @@ impl GraphFact<'_> {
                 out.literal(&symbol, Property::Kind, kind);
                 out.literal(&symbol, Property::Language, &language.identity_segment());
             }
+            Self::SymbolName { symbol, name } => {
+                let subject = out.symbol(symbol)?;
+                out.literal(&subject, Property::Name, name);
+            }
             Self::SymbolDetails {
                 address,
                 name,
@@ -760,14 +784,7 @@ impl GraphFact<'_> {
                 let subject: NamedOrBlankNode = match address {
                     SymbolNode::Established(symbol) => out.symbol(symbol)?.into(),
                     SymbolNode::Unestablished(reference) => out
-                        .typed(
-                            structural_blank_node(&[
-                                "symbol",
-                                reference.provider().as_str(),
-                                reference.symbol().as_str(),
-                            ]),
-                            VocabularyClass::Symbol,
-                        )
+                        .typed(SymbolNode::blank(reference), VocabularyClass::Symbol)
                         .into(),
                 };
                 out.literal(&subject, Property::Name, name);

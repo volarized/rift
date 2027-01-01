@@ -5840,6 +5840,30 @@ mod tests {
         assert_eq!(Some(invalidated), first.invalidated());
     }
 
+    #[test]
+    fn external_names_follow_only_visible_uses() {
+        let main_root = tempfile::tempdir().expect("main");
+        let root = tempfile::tempdir().expect("worktree");
+        let main = Arc::new(indexed(
+            main_root.path(),
+            &[("app.py", "def size(): return len([])\n")],
+        ));
+        let named = |index: &crate::WorkspaceIndex, name: &str| {
+            index
+                .external_named(&BTreeSet::from([name.to_owned()]))
+                .len()
+        };
+        assert_eq!(named(&main, "len"), 1);
+        let delta = indexed(root.path(), &[("app.py", "def size(): return abs(1)\n")]);
+        let edited = delta
+            .over(WorkspaceBase::new(None, Arc::clone(&main)), BTreeSet::new())
+            .resolve_edges()
+            .expect("resolve");
+        assert_eq!(named(&edited, "len"), 0);
+        assert_eq!(named(&edited, "abs"), 1);
+        assert_eq!(named(&main, "abs"), 0);
+    }
+
     /// A read by symbol asks each layer for a directory of its uses. That of a prepared base
     /// serves the overlays over it, so the first read of one builds the overlay's alone, and
     /// the read of a worktree without a prepared base builds both.

@@ -505,7 +505,7 @@ fn a_contribution_at_the_same_bytes_in_two_revisions_has_two_graph_addresses() {
     };
     for selected in [revision(TREE), revision(COMMIT)] {
         graph
-            .insert_contribution_excerpt(&symbol, &selected, span, None)
+            .insert_contribution_excerpt(&symbol, &selected, span, 0, None)
             .expect("contribution fits the dataset");
     }
     let dataset = graph.build();

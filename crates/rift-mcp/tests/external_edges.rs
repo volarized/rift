@@ -177,6 +177,33 @@ async fn test_python_edges_name_distributions_and_builtins() -> TestResult {
     let greet = "rift://symbol/python/greeting/core#greet";
     let base = "rift://symbol/python/greeting/core#Base";
     let join = "rift://symbol/python/os/path#join";
+    for from in ["<rift://symbol/python/app#encode>", "?caller"] {
+        let joined = answer(
+            &client,
+            &format!("SELECT DISTINCT ?name {{ {from} :calls ?target . ?target :name ?name }}"),
+        )
+        .await?;
+        let names = workspace_client::query::rows(&joined)?
+            .iter()
+            .map(|row| workspace_client::query::literal(row, "name"))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        assert_eq!(names, BTreeSet::from(["greet", "join", "len"]));
+    }
+    for name in ["greet", "len"] {
+        let callers = answer(
+            &client,
+            &format!(
+                "SELECT DISTINCT ?caller {{ ?caller :calls ?target . ?target :name '{name}' }}"
+            ),
+        )
+        .await?;
+        let matched = workspace_client::query::rows(&callers)?;
+        assert_eq!(matched.len(), 1, "{callers}");
+        assert_eq!(
+            workspace_client::query::iri(&matched[0], "caller")?,
+            "rift://symbol/python/app#encode"
+        );
+    }
     let cases: [(&str, &str, &[&str]); 4] = [
         ("app#Child", "extends", &[base]),
         (
@@ -289,13 +316,20 @@ async fn assert_named_callees(
     assert_eq!(row["line"], line, "{edges}");
     let from_run = format!("<{run}> :calls ?symbol");
     let to_library = format!("?symbol :calls <{library}>");
-    for (walk, expected) in [(from_run, "helper"), (to_library, "run")] {
+    let library_name = library.rsplit('#').next().ok_or("library member")?;
+    for (walk, expected) in [
+        (from_run, vec!["helper", library_name]),
+        (to_library, vec!["run"]),
+    ] {
         let query = format!("SELECT ?name {{ {walk} . ?symbol :name ?name }}");
-        let named = answer(&client, &query).await?;
-        let rows = workspace_client::query::rows(&named)?;
-        assert_eq!(rows.len(), 1, "{query}: {named}");
-        let name = workspace_client::query::literal(&rows[0], "name")?;
-        assert_eq!(name, expected, "{query}: {named}");
+        let response = answer(&client, &query).await?;
+        let rows = workspace_client::query::rows(&response)?;
+        assert_eq!(rows.len(), expected.len(), "{query}: {response}");
+        let names = rows
+            .iter()
+            .map(|row| workspace_client::query::literal(row, "name"))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        assert_eq!(names, expected.into_iter().collect(), "{query}: {response}");
     }
     client.cancel().await?;
     task.await?;

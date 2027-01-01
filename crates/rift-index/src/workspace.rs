@@ -7652,6 +7652,27 @@ impl WorkspaceIndex {
         units
     }
 
+    /// External names from the use directories of the visible layers. An edit
+    /// that removes the last use of a name hides that name from the base.
+    #[must_use]
+    pub fn external_named(
+        &self,
+        names: &BTreeSet<String>,
+    ) -> BTreeSet<rift_protocol::identity::SymbolAddress> {
+        let mut targets = BTreeSet::new();
+        let mut layer = self;
+        loop {
+            let directory = layer.stated_uses().use_units();
+            for name in names {
+                targets.extend(directory.external_named(name).cloned());
+            }
+            let Some(base) = layer.base() else { break };
+            layer = base.index();
+        }
+        targets.retain(|address| self.external_target_owner(address).is_some());
+        targets
+    }
+
     /// The package or runtime that owns `target`, which a use names outside the project.
     #[must_use]
     pub fn external_target_owner(

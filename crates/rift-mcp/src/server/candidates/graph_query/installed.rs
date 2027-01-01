@@ -39,6 +39,7 @@ pub(in crate::server) struct InstalledTarget {
     pub(super) target_source: SourceUnitSpan,
     pub(in crate::server) source: Arc<String>,
     sources: Arc<Sources>,
+    pub(super) aliases: Arc<BTreeSet<SymbolAddress>>,
     declarations: Vec<InstalledDeclaration>,
     pub(in crate::server) records: Option<Arc<InstalledRecords>>,
 }
@@ -217,6 +218,8 @@ struct CapturedAnalysis {
     file: AnalyzedFile,
     revision: Revision,
     declarations: Vec<InstalledDeclaration>,
+    /// Unambiguous public re-exports, indexed by the declaration they name.
+    aliases: BTreeMap<SymbolAddress, Arc<BTreeSet<SymbolAddress>>>,
     /// The symbols `declarations` declare.
     symbols: Vec<InstalledSymbol>,
 }
@@ -247,13 +250,51 @@ impl CapturedAnalysis {
             .find(|file| file.file().path() == path)
             .ok_or_else(coverage_failure)?;
         let unit = file.placement().unit().to_string();
-        let declarations: Vec<_> = publication
+        let named: BTreeSet<_> = publication
             .declarations
             .iter()
             .filter(|item| item.unit.as_str() == unit)
+            .map(|item| &item.symbol)
+            .collect();
+        // Keep publication order across the units of every symbol of this file.
+        let declarations = publication
+            .declarations
+            .iter()
+            .filter(|item| named.contains(&item.symbol))
             .map(InstalledDeclaration::of)
             .collect();
-        let named: BTreeSet<_> = declarations.iter().map(|item| &item.symbol).collect();
+        let mut bindings = BTreeMap::<SymbolAddress, Option<SymbolAddress>>::new();
+        for edge in &publication.edges {
+            if edge.kinds.contains(&rift_protocol::read::EdgeKind::Aliases)
+                && edge.provider == rift_protocol::read::EdgeProvider::Static
+                && edge.producer.is_none()
+                && edge
+                    .target_revision
+                    .as_ref()
+                    .is_none_or(|revision| revision == &publication.revision)
+            {
+                bindings
+                    .entry(edge.from.clone())
+                    .and_modify(|held| {
+                        if held.as_ref() != Some(&edge.to) {
+                            *held = None;
+                        }
+                    })
+                    .or_insert_with(|| Some(edge.to.clone()));
+            }
+        }
+        let mut aliases = BTreeMap::<SymbolAddress, BTreeSet<SymbolAddress>>::new();
+        for (alias, target) in bindings {
+            if let Some(target) = target
+                && named.contains(&target)
+            {
+                aliases.entry(target).or_default().insert(alias);
+            }
+        }
+        let aliases = aliases
+            .into_iter()
+            .map(|(target, names)| (target, Arc::new(names)))
+            .collect();
         let symbols = publication.objects.into_iter();
         let symbols = symbols
             .filter_map(InstalledSymbol::of)
@@ -264,6 +305,7 @@ impl CapturedAnalysis {
             sources: Arc::new(sources),
             file,
             revision: publication.revision,
+            aliases,
             declarations,
             symbols,
         })
@@ -277,6 +319,16 @@ impl CapturedAnalysis {
                 .as_ref()
                 .map_or(0, |records| records.retained_bytes()),
             self.file.retained_bytes(),
+            rift_protocol::btree_material_bytes::<SymbolAddress, Arc<BTreeSet<SymbolAddress>>>(
+                self.aliases.len(),
+            ),
+            self.aliases.values().fold(0usize, |bytes, names| {
+                bytes
+                    .saturating_add(rift_protocol::btree_material_bytes::<SymbolAddress, ()>(
+                        names.len(),
+                    ))
+                    .saturating_add(rift_protocol::retained_bytes(names.iter()))
+            }),
             self.sources.retained_bytes(),
         ];
         let declarations = self.declarations.iter();
@@ -479,10 +531,10 @@ impl InstalledTarget {
             .find(|symbol| symbol.id == selected.symbol)
             .ok_or_else(coverage_failure)?
             .clone();
-        let declarations = captured
+        let mut declarations: Vec<_> = captured
             .declarations
             .iter()
-            .filter(|item| item.symbol == selected.symbol && item.unit == selected.unit)
+            .filter(|item| item.symbol == selected.symbol)
             .cloned()
             .collect();
         // The publication's unit is shared by every release. A source
@@ -507,10 +559,26 @@ impl InstalledTarget {
         )?
         .without_range();
         target_source.unit.clone_from(&unit);
+        for declaration in &mut declarations {
+            declaration.unit = rift_protocol::source_bytes::selected_source_address(
+                &SourceUnitSpan {
+                    unit: declaration.unit.clone(),
+                    range: declaration.range.clone(),
+                },
+                &captured.revision,
+                origin.as_ref(),
+            )?
+            .without_range();
+        }
         Ok(Self {
             callee,
             symbol,
             revision: captured.revision.clone(),
+            aliases: captured
+                .aliases
+                .get(&selected.symbol)
+                .cloned()
+                .unwrap_or_default(),
             unit,
             target_source,
             source,
@@ -580,9 +648,7 @@ impl InstalledTarget {
     }
 
     pub(super) fn same_capture(&self, other: &Self) -> bool {
-        self.unit == other.unit
-            && self.revision == other.revision
-            && self.sources.same_capture(&other.sources)
+        self.revision == other.revision && self.sources.same_capture(&other.sources)
     }
 
     /// Whether a file this capture and the `later` one of the same installed package both hold
@@ -610,6 +676,23 @@ impl InstalledTarget {
         self.sources.verify(&self.callee, roots, tree)
     }
 
+    pub(super) fn unit_text(&self, unit: &SourceAddress) -> Result<&str, RiftError> {
+        if *unit == self.unit {
+            return Ok(&self.source);
+        }
+        let rift_protocol::identity::SourceTarget::Path(path) = unit.target() else {
+            return Err(coverage_failure());
+        };
+        if !self.declarations.iter().any(|item| item.unit == *unit) {
+            return Err(coverage_failure());
+        }
+        self.sources
+            .files
+            .get(&rift_core::ProjectPath::new(path.as_str())?)
+            .map(|text| text.as_str())
+            .ok_or_else(coverage_failure)
+    }
+
     pub(super) fn project(
         &self,
         dataset: &mut GraphDatasetBuilder,
@@ -625,21 +708,25 @@ impl InstalledTarget {
             revision: &revision,
         })?;
         if let Some(include_source) = include_syntax_element {
-            for declaration in &self.declarations {
+            for (index, declaration) in (0_u64..).zip(&self.declarations) {
                 let range = &declaration.range;
                 let start = usize::try_from(range.start).map_err(|_| coverage_failure())?;
                 let end = usize::try_from(range.end).map_err(|_| coverage_failure())?;
                 let source = if include_source {
-                    Some(self.source.get(start..end).ok_or_else(coverage_failure)?)
+                    Some(
+                        self.unit_text(&declaration.unit)?
+                            .get(start..end)
+                            .ok_or_else(coverage_failure)?,
+                    )
                 } else {
                     None
                 };
                 let location = SyntaxLocation {
-                    unit: &self.unit,
+                    unit: &declaration.unit,
                     range,
                 };
                 let Some(kind) = declaration.kind.as_deref() else {
-                    dataset.insert_contribution_excerpt(id, &revision, location, source)?;
+                    dataset.insert_contribution_excerpt(id, &revision, location, index, source)?;
                     continue;
                 };
                 dataset.insert(GraphFact::SyntaxElement(SyntaxFact {
@@ -647,7 +734,7 @@ impl InstalledTarget {
                         symbol: id,
                         span: location,
                         revision: &revision,
-                        index: 0,
+                        index,
                     },
                     kind,
                     language: &self.symbol.language,
