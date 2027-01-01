@@ -32,7 +32,9 @@ pub use context::{
     InstallFolder, InstallLocation, resolve_context,
 };
 pub use jvm::{JvmBuildFile, JvmBuildSystem};
-pub use node::node_workspace_globs;
+pub use node::{
+    PNPM_WORKSPACE_FILE_NAME, PnpmWorkspace, node_workspace_globs, pnpm_workspace, workspace_globs,
+};
 pub use npm::NpmResolver;
 pub use reading::InputReading;
 pub use resolver::{

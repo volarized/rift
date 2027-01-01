@@ -6398,6 +6398,63 @@ fn checked_private_import_keeps_the_runtime_same_manifest_closure() {
     }
 }
 
+/// Node takes a file before the folder of its name, and a data file names no module.
+#[test]
+fn a_required_file_stands_before_the_folder_of_its_name() {
+    const MANIFEST: &str = r##"{"name":"beacon","version":"1.0.0","type":"module","exports":"./index.js","imports":{"#bridge/start":"./bundled/start.cjs"}}"##;
+    const START: &str = "const { step } = require('./leaf'); function start() { return step(); } exports.start = start;";
+    const LEAF: &str = "function step() { return 2; } exports.step = step;";
+    for (files, held) in [
+        (
+            &["bundled/leaf.js", "bundled/leaf/index.js"][..],
+            Some("bundled/leaf.js"),
+        ),
+        (
+            &["bundled/leaf/index.js"][..],
+            Some("bundled/leaf/index.js"),
+        ),
+        (&["bundled/leaf.json", "bundled/leaf/index.js"][..], None),
+    ] {
+        let mut sources = vec![
+            ("index.js", RUNTIME_PRIVATE_ROOT),
+            ("bundled/package.json", RUNTIME_PRIVATE_MANIFEST),
+            ("bundled/start.cjs", START),
+        ];
+        sources.extend(files.iter().map(|&path| {
+            let json = path.ends_with(rift_syntax::EcmaScriptExtension::Json.as_str());
+            (path, if json { "{}" } else { LEAF })
+        }));
+        let result = fixture::package_result_with_metadata(
+            ShippedLanguage::TypeScript,
+            sources,
+            None,
+            Some(("package.json", MANIFEST)),
+        )
+        .expect("checked package");
+        let graph = result.publication();
+        let steps = graph
+            .declarations
+            .iter()
+            .filter(|row| declaration_ends_with(row.symbol.as_str(), "step"));
+        let mut functions = Vec::new();
+        let mut locals = Vec::new();
+        for step in steps {
+            let unit = graph
+                .units
+                .iter()
+                .find(|unit| unit.unit == step.unit)
+                .expect("step source");
+            if step.source.starts_with("function step(") {
+                functions.push(unit.path.0.as_str());
+            } else {
+                locals.push(unit.path.0.as_str());
+            }
+        }
+        assert_eq!(functions, held.into_iter().collect::<Vec<_>>(), "{files:?}");
+        assert_eq!(locals, ["bundled/start.cjs"], "{files:?}");
+    }
+}
+
 fn assert_checked_runtime_call(
     graph: &PackagePublication,
     source: &rift_protocol::index::PackageSymbol,
@@ -9485,6 +9542,7 @@ fn ecmascript_class_members_keep_distinct_static_and_instance_scopes() {
             assert_ecmascript_class_member_scopes(
                 analysis.publication(),
                 source_path,
+                language,
                 static_declarations,
             );
         }
@@ -9494,6 +9552,7 @@ fn ecmascript_class_members_keep_distinct_static_and_instance_scopes() {
 fn assert_ecmascript_class_member_scopes(
     found: &PackagePublication,
     source_path: &str,
+    language: ShippedLanguage,
     static_declarations: usize,
 ) {
     found.validate_facts().expect("valid class publication");
@@ -9560,10 +9619,25 @@ fn assert_ecmascript_class_member_scopes(
                 && edge.kinds == [EdgeKind::Calls]
         }));
     }
-    assert!(found.edges.iter().all(|edge| {
-        !declaration_ends_with(edge.from.as_str(), "replaceAlias")
-            || ![static_method, instance_method].contains(&&edge.to)
-    }));
+    let replaced = found
+        .edges
+        .iter()
+        .filter(|edge| {
+            declaration_ends_with(edge.from.as_str(), "replaceAlias")
+                && [static_method, instance_method].contains(&&edge.to)
+        })
+        .collect::<Vec<_>>();
+    if language == ShippedLanguage::TypeScript {
+        // TypeScript keeps the static type of the initializer after reassignment.
+        assert!(
+            replaced
+                .iter()
+                .any(|edge| &edge.to == static_method && edge.kinds == [EdgeKind::Calls])
+        );
+        assert!(replaced.iter().all(|edge| &edge.to == static_method));
+    } else {
+        assert!(replaced.is_empty());
+    }
     assert!(rows("[unknown()]", true).len() + rows("[unknown()]", false).len() <= 1);
 }
 

@@ -51,8 +51,8 @@ enum Edit {
     /// Declarations of a Rust file, names of a Python file.
     Declarations(DeclarationEdit),
     /// A function body of an ECMAScript file, of which no other file reads anything but the
-    /// syntax tree and places.
-    Body,
+    /// syntax tree, places, and the results of the functions with these qualified names.
+    Body(BTreeSet<Box<str>>),
     /// Names of an ECMAScript module.
     Names(ModuleEdit),
 }
@@ -75,17 +75,17 @@ pub(super) struct EditedFile {
 
 impl EditedFile {
     /// Whether every step that read the file as a whole runs again.
-    const fn reaches_whole(&self) -> bool {
-        match self.edit {
+    fn reaches_whole(&self) -> bool {
+        match &self.edit {
             Edit::Places => !self.language.is_ecmascript(),
             Edit::Declarations(_) | Edit::Names(_) => true,
-            Edit::Body => false,
+            Edit::Body(results) => !results.is_empty(),
         }
     }
 
     /// Whether every step that read the syntax tree of the file runs again.
     const fn reaches_tree(&self) -> bool {
-        matches!(self.edit, Edit::Body | Edit::Names(_))
+        matches!(self.edit, Edit::Body(_) | Edit::Names(_))
     }
 
     /// Whether a step with these `questions` read something of the file at `path` that is
@@ -100,7 +100,17 @@ impl EditedFile {
     ) -> bool {
         let mut questions = questions.iter().map(Arc::as_ref);
         match &self.edit {
-            Edit::Places | Edit::Body => false,
+            Edit::Places => false,
+            Edit::Body(results) => {
+                !results.is_empty()
+                    && questions.any(|question| match question {
+                        Question::Result(file, name) => {
+                            file.as_ref() == path && results.contains(name)
+                        }
+                        Question::Unlisted(_) => true,
+                        _ => false,
+                    })
+            }
             Edit::Declarations(edit) => questions.any(|question| match question {
                 Question::Declaration(file, name, ordinal) => {
                     file.as_ref() == path && edit.touches(name, *ordinal)
@@ -111,7 +121,7 @@ impl EditedFile {
             }),
             Edit::Names(edit) => questions.any(|question| match question {
                 Question::Export(file, name) => file.as_ref() == path && edit.reaches_export(name),
-                Question::Declaration(file, name, _) => {
+                Question::Declaration(file, name, _) | Question::Result(file, name) => {
                     file.as_ref() == path && edit.reaches_declaration(name)
                 }
                 Question::Module(file, held) => file.as_ref() == path && held.as_ref() != module,
@@ -182,7 +192,7 @@ impl<'source> Stars<'source> {
         };
         let mut gone = Vec::new();
         for module in edit.stars_gone() {
-            let found = exports.imported(file, module, &mut Work::new())?;
+            let found = exports.imported_module(file, module, &mut Work::new())?;
             let module = std::iter::once(module);
             let names = exports.star_names(file, module, &mut Work::new());
             gone.push(GoneStar {
@@ -382,11 +392,11 @@ impl Source {
             &self.package_binding_admission,
             &file.package_binding_admission,
         );
-        if let Some(shift) = facts.ecmascript_body_edit(&old, now, source)
-            && admissions_outside(&facts, before, shift.old_inside())?
-                == admissions_outside(now, admitted, shift.new_inside())?
+        if let Some(edit) = facts.ecmascript_body_edit(&old, now, source)
+            && admissions_outside(&facts, before, edit.shift.old_inside())?
+                == admissions_outside(now, admitted, edit.shift.new_inside())?
         {
-            return Some(edited(Edit::Body));
+            return Some(edited(Edit::Body(edit.results)));
         }
         if !compares_names {
             return None;

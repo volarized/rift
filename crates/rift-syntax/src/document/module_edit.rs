@@ -102,7 +102,7 @@ enum Writes {
 #[derive(Default)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "four independent things the code of one statement does"
+    reason = "five independent things the code of one statement does"
 )]
 struct Piece<'source> {
     declares: BTreeSet<&'source str>,
@@ -112,6 +112,8 @@ struct Piece<'source> {
     /// Its code names `exports`, or `module`.
     names_exports: bool,
     names_module: bool,
+    /// It has an `async` function, whose calls give a `Promise` that no text names.
+    is_async: bool,
     /// What the headers of its classes name.
     bases: BTreeSet<&'source str>,
     writes: Writes,
@@ -250,6 +252,8 @@ impl<'source> Piece<'source> {
                 self.document(text);
             } else if leaf.is_named() && words(text).eq([text]) {
                 self.members.insert(text);
+            } else if !leaf.is_named() {
+                self.is_async |= EcmaScriptKeyword::Async.matches(text);
             }
         });
         (!has_escape).then_some(())
@@ -684,6 +688,14 @@ impl<'module, 'source> Graph<'module, 'source> {
                 declared.entry(*name).or_default().push(at);
             }
         }
+        // Whether `Promise` is the global one decides what a call of an `async` function
+        // gives. Only a file that declares the name in one of the versions can change that.
+        let promise = EcmaScriptWellKnownName::Promise.as_str();
+        if declared.contains_key(promise) {
+            let is_async = |at: &usize| pieces[*at].is_async;
+            let asynchronous = (0..pieces.len()).filter(is_async);
+            mentioned.entry(promise).or_default().extend(asynchronous);
+        }
         Self {
             pieces,
             mentioned,
@@ -1049,6 +1061,39 @@ mod tests {
                 assert!(!found.reaches_export("Apart"), "{path}, {edit:?}");
             }
         }
+    }
+
+    /// A call of an `async` function gives the `Promise` of the file, when it has one.
+    #[test]
+    fn a_promise_that_comes_or_goes_reaches_the_async_functions() {
+        const SOURCE: &str = "export class Store {}
+            export async function make() { return new Store(); }
+            export const made = async () => new Store();
+            export async function set(held) { return held; }
+            export function apart() { return new Store(); }
+";
+        const NAMES: [&str; 5] = ["Store", "make", "made", "set", "apart"];
+        let path = "src/shared.ts";
+        for declared in [
+            "interface Promise<T> {}
+",
+            "import { Promise } from './own';
+",
+        ] {
+            let with = format!("{SOURCE}{declared}");
+            for (before, after) in [(SOURCE, with.as_str()), (with.as_str(), SOURCE)] {
+                let found = facts(path, before).module_edit(before, &facts(path, after), after);
+                let found = found.expect("a known edit");
+                let reached = NAMES.into_iter().filter(|name| found.reaches_export(name));
+                let reached = reached.collect::<Vec<_>>();
+                assert_eq!(reached, ["make", "made", "set"], "{before} to {after}");
+            }
+        }
+        // Without one, an `async` statement that writes a member reaches no other.
+        let write = [("return held", "held.size = 1; return held")];
+        let found = edited(path, SOURCE, &write).expect("a known edit");
+        assert!(found.reaches_export("set"));
+        assert!(!found.reaches_export("make"));
     }
 
     /// A name written anywhere counts for the members of that name too.

@@ -1283,10 +1283,14 @@ mod tests {
             "Box.prototype.grow = function grow(step) {\n  return this.size + step;\n};\n",
             "let limit = 1\n",
             "class Shape extends Box {\n  static count = 0;\n  read() { this.kept = new Box(1); return function inner() {}; }\n}\n",
+            // What this establishes holds up to the end of the file.
+            "if (!(limit instanceof Box)) throw limit;\n",
             "exports.area = area;\n",
             "exports.limit = 10;\n",
             "exports.read = function (value) { return value; };\n",
             "(function () {\n  if (limit) return;\n  limit = 2;\n})();\n",
+            // Without a line end after it nothing follows this one.
+            "if (!(limit instanceof Box)) throw limit;\n",
         ];
         // Each with whether it can decide the rows of another statement.
         let pieces = [

@@ -3,6 +3,7 @@
 use super::javascript::{
     ImportKind, ModuleMode, PackageModes, javascript_or_typescript, js_binding,
 };
+use super::javascript_workspaces::{PackageEntry, PackagePlace};
 use super::replay::{record_export, record_file};
 use super::{File, Target, Work};
 use crate::analyzer::module::typescript::{
@@ -239,42 +240,27 @@ impl<'source> Exports<'_, 'source> {
                 work,
             );
         }
-        let from_path = from.document.path.as_str();
-        let path = relative_path(from_path, module, work)?;
-        // TypeScript applies Node ESM file lookup to JavaScript only under node16 or
-        // nodenext. Bundler and node10 projects keep extension and folder probing.
-        if (ShippedLanguage::of(from.document.facts.language())
-            == Some(ShippedLanguage::JavaScript))
-            && loader == Loader::Module
-        {
-            return javascript_esm_extension(&path)
-                .then(|| self.files.get(&path))
-                .flatten();
-        }
-        if is_declaration_file(from_path)
-            || (loader == Loader::Module
-                && ShippedLanguage::of(from.document.facts.language())
-                    .is_some_and(ShippedLanguage::is_typescript))
-        {
-            return declared_file(self.files, self.modes, &path, Spelling::Relative, loader)
-                .or_else(|| {
-                    (loader == Loader::Module && module_extension(&path))
-                        .then(|| self.files.get(&path))
-                        .flatten()
-                });
-        }
-        let commonjs = self
-            .modes
-            .folder(path.strip_suffix('/').unwrap_or(&path))
-            .is_some_and(|folder| {
-                (folder.observes_explicit_main
-                    || (folder.observed_entry.is_some()
-                        && (path.ends_with('/') || folder.earlier_file == Some(false))))
-                    && !from.facts.has_javascript_module_syntax()
-                    && self.modes.mode(from_path, work) == ModuleMode::CommonJs
-            });
+        let path = relative_path(from.document.path.as_str(), module, work)?;
+        path_file(self.files, self.modes, from, &path, loader, work)
+    }
 
-        module_file_with_runtime_observations(self.files, self.modes, &path, false, commonjs)
+    /// The module an ES import or export names: by the manifests of the project, by a path, or
+    /// as a private import.
+    pub(super) fn imported_module(
+        &self,
+        from: &File<'source>,
+        module: &str,
+        work: &mut Work,
+    ) -> Option<&File<'source>> {
+        package_module_file(
+            self.files,
+            self.modes,
+            from,
+            module,
+            ImportKind::Static,
+            work,
+        )
+        .or_else(|| self.imported(from, module, work))
     }
 
     /// The file a specifier names for one export: in a declaration file the declaration file
@@ -290,7 +276,7 @@ impl<'source> Exports<'_, 'source> {
         let imported = if mode == ModuleMode::CommonJs {
             self.imported_with_loader(from, module, Loader::CommonJs, work)
         } else {
-            self.imported(from, module, work)
+            self.imported_module(from, module, work)
         };
         let typescript = ShippedLanguage::of(from.document.facts.language())
             .is_some_and(ShippedLanguage::is_typescript);
@@ -358,21 +344,11 @@ impl<'source> Exports<'_, 'source> {
         role: rift_core::ReferenceRole,
         work: &mut Work,
     ) -> Option<ResolvedExport<'source>> {
-        let workspace = (mode == ModuleMode::Esm)
-            .then(|| {
-                workspace_import_file(
-                    self.files,
-                    self.modes,
-                    from,
-                    module,
-                    ImportKind::Static,
-                    work,
-                )
-            })
-            .flatten();
-        let imported = if let Some(workspace) = workspace {
-            workspace
-        } else if mode == ModuleMode::CommonJs && self.modes.exact_import(module) {
+        let imported = if mode == ModuleMode::CommonJs
+            && self
+                .modes
+                .exact_import(from.document.path.as_str(), module, work)
+        {
             package_import_file(
                 self.files,
                 self.modes,
@@ -577,7 +553,7 @@ impl<'source> Exports<'_, 'source> {
                     let imported = if star.conditional {
                         Some(self.forwarded_file(file, work)?)
                     } else {
-                        self.imported(file, star.module, work)
+                        self.imported_module(file, star.module, work)
                     };
                     let imported = imported.filter(|imported| match name {
                         ExportSlot::Named(name) => {
@@ -602,7 +578,7 @@ impl<'source> Exports<'_, 'source> {
                     None
                 }
                 Export::Module { module } => {
-                    let imported = self.imported(file, module, work)?;
+                    let imported = self.imported_module(file, module, work)?;
                     if let Some(member) = member {
                         let (name, tail) = split_name(member);
                         pending.push((imported, ExportSlot::Named(name), tail));
@@ -657,7 +633,10 @@ impl<'source> Exports<'_, 'source> {
             return self.required_member(file, binding, member, work);
         }
         match binding.kind {
-            StaticBindingKind::Local | StaticBindingKind::JavaScriptClassValue { .. } => {
+            StaticBindingKind::Local
+            | StaticBindingKind::JavaScriptClassValue { .. }
+            | StaticBindingKind::JavaScriptInstance { .. }
+            | StaticBindingKind::JavaScriptConstInstance { .. } => {
                 Some(Export::Declaration(binding.name))
             }
             StaticBindingKind::JavaScriptImport { module, export } => Some(Export::Reexport {
@@ -977,7 +956,7 @@ impl<'source> Exports<'_, 'source> {
             }
             if binding.kind == SyntaxExportKind::All {
                 if let Some(imported) =
-                    self.imported(file, literal_contents(file.text(binding.source?)?)?, work)
+                    self.imported_module(file, literal_contents(file.text(binding.source?)?)?, work)
                 {
                     pending.push(imported);
                 }
@@ -1094,7 +1073,7 @@ impl<'source> Exports<'_, 'source> {
     ) -> Option<(Names<'source>, BTreeSet<&'source str>)> {
         let mut pending = Vec::new();
         for module in modules {
-            pending.push(self.imported(from, module, work)?);
+            pending.push(self.imported_module(from, module, work)?);
         }
         let from = from.document.path.as_str();
         let mut names = Names::default();
@@ -1214,34 +1193,142 @@ pub(super) fn package_import_file<'index, 'source>(
     {
         return None;
     }
-    let path = modes.import_alias(
-        current,
-        specifier,
-        typescript,
-        kind == ImportKind::Require,
-        work,
-    )?;
+    let reader = kind.reader(modes, current, typescript)?;
+    let path = modes.import_alias(current, specifier, reader, work)?;
     let path = path.as_str();
-    if typescript
-        && let Some(typed) = declared_file(
-            files,
-            modes,
-            path,
-            Spelling::PackageTarget,
-            kind.loader(modes, current),
-        )
-    {
-        typed.document.placement.logical_identity(".")?;
-        return Some(typed);
+    let loader = kind.loader(modes, current);
+    let imported = typescript
+        .then(|| declared_file(files, modes, path, Spelling::PackageTarget, loader))
+        .flatten()
+        .or_else(|| {
+            files.get(path).filter(|file| {
+                ShippedLanguage::of(file.document.facts.language())
+                    == Some(ShippedLanguage::JavaScript)
+            })
+        })?;
+    if typescript && !stands_after_mapped_paths(files, modes, current, specifier, imported) {
+        return None;
     }
-    files.get(path).filter(|file| {
-        ShippedLanguage::of(file.document.facts.language()) == Some(ShippedLanguage::JavaScript)
-            && file.document.placement.logical_identity(".").is_some()
+    imported.document.placement.logical_identity(".")?;
+    Some(imported)
+}
+
+/// Whether TypeScript takes the file of a package or a private import and none that the
+/// options `paths` and `baseUrl` name for the specifier, which it tries before. A path in
+/// `paths` for this very specifier can name a build output, which is no captured file.
+fn stands_after_mapped_paths<'source>(
+    files: &dyn ExportFiles<'source>,
+    modes: &PackageModes<'source>,
+    from: &str,
+    specifier: &str,
+    imported: &File<'source>,
+) -> bool {
+    let mapped = modes.mapped(from, specifier);
+    let mut found = mapped.paths.iter().filter_map(|path| {
+        declared_file(files, modes, path, Spelling::Relative, Loader::CommonJs)
+            .or_else(|| files.get(path))
+    });
+    found.next().map_or(!mapped.is_exact, |first| {
+        first.document.path == imported.document.path
     })
 }
 
-/// Resolves an explicit workspace dependency to its captured ES module entry.
-pub(super) fn workspace_import_file<'index, 'source>(
+/// The file `from` loads for a path without a manifest's `exports`.
+fn path_file<'index, 'source>(
+    files: &'index dyn ExportFiles<'source>,
+    modes: &PackageModes<'source>,
+    from: &File<'source>,
+    path: &str,
+    loader: Loader,
+    work: &mut Work,
+) -> Option<&'index File<'source>> {
+    let from_path = from.document.path.as_str();
+    // TypeScript applies Node ESM file lookup to JavaScript only under node16 or
+    // nodenext. Bundler and node10 projects keep extension and folder probing.
+    if (ShippedLanguage::of(from.document.facts.language()) == Some(ShippedLanguage::JavaScript))
+        && loader == Loader::Module
+    {
+        return javascript_esm_extension(path)
+            .then(|| files.get(path))
+            .flatten();
+    }
+    if is_declaration_file(from_path)
+        || (loader == Loader::Module
+            && ShippedLanguage::of(from.document.facts.language())
+                .is_some_and(ShippedLanguage::is_typescript))
+    {
+        return declared_file(files, modes, path, Spelling::Relative, loader).or_else(|| {
+            (loader == Loader::Module && module_extension(path))
+                .then(|| files.get(path))
+                .flatten()
+        });
+    }
+    let commonjs = modes
+        .folder(path.strip_suffix('/').unwrap_or(path))
+        .is_some_and(|folder| {
+            (folder.observes_explicit_main
+                || (folder.observed_entry.is_some()
+                    && (path.ends_with('/') || folder.earlier_file == Some(false))))
+                && !from.facts.has_javascript_module_syntax()
+                && modes.mode(from_path, work) == ModuleMode::CommonJs
+        });
+
+    if ShippedLanguage::of(from.document.facts.language())
+        .is_some_and(ShippedLanguage::is_typescript)
+        && let Some(typed) = typed_module(files, modes, from, path)
+    {
+        return Some(typed);
+    }
+    module_file_with_runtime_observations(files, modes, path, false, commonjs)
+}
+
+/// The source or declaration file TypeScript takes for a path written in `from` before the
+/// JavaScript file of that name: beside the file, or as the index of a folder whose manifest
+/// names no entry.
+pub(super) fn typed_module<'index, 'source>(
+    files: &'index dyn ExportFiles<'source>,
+    modes: &PackageModes<'source>,
+    from: &File<'source>,
+    path: &str,
+) -> Option<&'index File<'source>> {
+    let folder = path.strip_suffix('/').unwrap_or(path);
+    if folder == path {
+        if let Some(exact) = typed_file(files, path) {
+            return Some(exact);
+        }
+        let (stem, sources, declarations) =
+            declared_extensions(path, Spelling::Relative).unwrap_or((path, SOURCES, DECLARATIONS));
+        let beside = first_declared(files, &[stem.to_owned()], sources, declarations);
+        let has_file =
+            |extensions| !matches!(one_file(files, stem, extensions), Candidate::Missing);
+        if beside.is_some() || has_file(sources) {
+            return beside;
+        }
+        // Any other file of the name stands before a folder of it, except where TypeScript
+        // looks for types alone first.
+        if (files.get(path).is_some() || has_file(MODULES))
+            && !modes.takes_typed_folders_first(from.document.path.as_str())
+        {
+            return None;
+        }
+    }
+    let names_entry = modes.folder(folder).is_some_and(|manifest| {
+        !manifest.known || manifest.types.is_some() || manifest.main.is_some()
+    });
+    if names_entry {
+        return None;
+    }
+    first_declared(
+        files,
+        &[folder_path(folder, "index")?],
+        SOURCES,
+        DECLARATIONS,
+    )
+}
+
+/// The ES module a package specifier names, by the manifests of the project: the package of
+/// `from` itself, or a workspace package it depends on.
+pub(super) fn package_module_file<'index, 'source>(
     files: &'index dyn ExportFiles<'source>,
     modes: &PackageModes<'source>,
     from: &File<'source>,
@@ -1249,21 +1336,145 @@ pub(super) fn workspace_import_file<'index, 'source>(
     kind: ImportKind,
     work: &mut Work,
 ) -> Option<&'index File<'source>> {
+    if specifier.starts_with(['.', '/', '#']) {
+        return None;
+    }
     let current = from.document.path.as_str();
-    let path = modes.workspace_entry(current, specifier, work)?.as_str();
+    let typescript = ShippedLanguage::of(from.document.facts.language())
+        .is_some_and(ShippedLanguage::is_typescript);
+    let reader = kind.reader(modes, current, typescript)?;
+    let place = modes.package_place(current, specifier, reader, work)?;
     let dynamic_esm = kind.is_esm_dynamic(modes, current);
     if is_declaration_file(current)
-        || is_declaration_file(path)
         || (!dynamic_esm && super::javascript::typescript_commonjs(current))
-        || super::javascript::typescript_commonjs(path)
         || (!dynamic_esm && modes.mode(current, work) == ModuleMode::CommonJs)
+    {
+        return None;
+    }
+    let imported = placed_file(files, modes, from, kind, &place, work)?;
+    if let PackagePlace::Exported {
+        unread: Some(unread),
+        ..
+    } = &place
+        && placed_file(files, modes, from, kind, unread, work)
+            .is_some_and(|other| other.document.path != imported.document.path)
+    {
+        return None;
+    }
+    if typescript && !stands_after_mapped_paths(files, modes, current, specifier, imported) {
+        return None;
+    }
+    let path = imported.document.path.as_str();
+    if (!typescript && is_declaration_file(path))
+        || super::javascript::typescript_commonjs(path)
         || modes.mode(path, work) != ModuleMode::Esm
     {
         return None;
     }
-    let imported = files.get(path)?;
     imported.document.placement.logical_identity(".")?;
     Some(imported)
+}
+
+/// The file `from` loads at the place of a package.
+fn placed_file<'index, 'source>(
+    files: &'index dyn ExportFiles<'source>,
+    modes: &PackageModes<'source>,
+    from: &File<'source>,
+    kind: ImportKind,
+    place: &PackagePlace<'_>,
+    work: &mut Work,
+) -> Option<&'index File<'source>> {
+    let current = from.document.path.as_str();
+    let typescript = ShippedLanguage::of(from.document.facts.language())
+        .is_some_and(ShippedLanguage::is_typescript);
+    match place {
+        PackagePlace::Exported { path, .. } => {
+            let path = path.as_str();
+            // A target names its file exactly, and TypeScript loads the types beside a runtime
+            // file before the file itself.
+            typescript
+                .then(|| declared_file(files, modes, path, Spelling::PackageTarget, Loader::Module))
+                .flatten()
+                .or_else(|| files.get(path))
+        }
+        PackagePlace::Folder { directory, entry } if typescript => {
+            let loader = if entry.is_module {
+                kind.loader(modes, current)
+            } else {
+                Loader::CommonJs
+            };
+            declared_entry(files, directory, entry, loader)
+        }
+        PackagePlace::Folder { directory, entry } => runtime_entry(files, directory, entry),
+        PackagePlace::Below {
+            has_types_versions: true,
+            ..
+        } if typescript => None,
+        PackagePlace::Below { path, .. } => {
+            path_file(files, modes, from, path, kind.loader(modes, current), work)
+        }
+    }
+}
+
+/// The file TypeScript loads for a package without `exports`, in the order of its
+/// `loadNodeModuleFromDirectoryWorker`: the file the manifest names, then the index, and
+/// JavaScript after both. A named file that is not there can be a build output, so nothing
+/// behind it is taken.
+fn declared_entry<'index, 'source>(
+    files: &'index dyn ExportFiles<'source>,
+    directory: &str,
+    entry: &PackageEntry,
+    loader: Loader,
+) -> Option<&'index File<'source>> {
+    if entry.has_types_versions {
+        return None;
+    }
+    let named = match entry.types.as_ref().or(entry.main.as_ref()) {
+        Some(written) => Some(folder_path(directory, written)?).filter(|path| path != directory),
+        None => None,
+    };
+    if let Some(named) = &named
+        && let Some(file) = package_file_candidates(named, false, loader)
+            .iter()
+            .find_map(|candidate| typed_file(files, candidate))
+    {
+        return Some(file);
+    }
+    let runtime = runtime_entry(files, directory, entry);
+    if named.is_some() && (entry.types.is_some() || runtime.is_none()) {
+        return None;
+    }
+    let index = folder_path(directory, "index")?;
+    [SOURCES, DECLARATIONS]
+        .into_iter()
+        .flatten()
+        .find_map(|extension| typed_file(files, &format!("{index}{}", extension.as_str())))
+        .or(runtime)
+}
+
+/// The source Node loads for a package without `exports`: the file `main` names, or the index
+/// of the package without one.
+fn runtime_entry<'index, 'source>(
+    files: &'index dyn ExportFiles<'source>,
+    directory: &str,
+    entry: &PackageEntry,
+) -> Option<&'index File<'source>> {
+    let source = |path: &str| {
+        files
+            .get(path)
+            .filter(|file| javascript_or_typescript(file.document.facts.language()))
+    };
+    let js = EcmaScriptExtension::Js.as_str();
+    let main = match &entry.main {
+        Some(main) => Some(folder_path(directory, main)?).filter(|path| path != directory),
+        None => None,
+    };
+    match main {
+        Some(main) => source(&main)
+            .or_else(|| source(&format!("{main}{js}")))
+            .or_else(|| source(&format!("{main}/index{js}"))),
+        None => source(&format!("{}{js}", folder_path(directory, "index")?)),
+    }
 }
 
 /// Whether the file declares types alone.
@@ -1532,8 +1743,8 @@ pub(super) fn module_file_with_runtime_observations<'index, 'source>(
     }
     let direct = one_file(files, stem, MODULES);
     let candidate = match direct {
-        // Node and TypeScript load the file before the folder of that name. Only with
-        // `moduleResolution: node10` TypeScript takes `x/index.ts` before `x.js`.
+        // Node and TypeScript load the file before the folder of that name. Where TypeScript
+        // takes `x/index.ts` before `x.js`, `typed_module` has found it already.
         Candidate::File(_) => direct,
         Candidate::Open => return None,
         // `./x.js` never names a folder by its manifest.
@@ -1921,6 +2132,26 @@ impl<'source> File<'source> {
             let Some(member) = self.members.get(&range).copied().flatten() else {
                 continue;
             };
+            let mut member = *member;
+            while let Some(value) = self
+                .javascript_values()
+                .get(&member.receiver)
+                .filter(|value| {
+                    matches!(
+                        value.kind,
+                        rift_syntax::StaticValueKind::Parenthesized
+                            | rift_syntax::StaticValueKind::NonNull
+                    )
+                })
+            {
+                work.charge();
+                member.receiver = value.value;
+            }
+            if let Some(key) = member.member.and_then(|key| self.text(key)) {
+                let receiver = self.text(member.receiver)?;
+                self.assignments.members.insert((receiver, key));
+            }
+            let member = &member;
             self.index_javascript_object_write(member, work);
             self.index_exported_object_write(member, &mut declared, work);
             let Some((receiver, slot)) = self.javascript_export_slot(member) else {

@@ -103,6 +103,7 @@ text_enum! {
         Namespace => "namespace",
         Never => "never",
         In => "in",
+        Of => "of",
         Out => "out",
         Extends => "extends",
         Import => "import",
@@ -120,6 +121,61 @@ text_enum! {
         Private => "private",
         Protected => "protected",
         As => "as",
+        Catch => "catch",
+        Instanceof => "instanceof",
+    }
+}
+
+text_enum! {
+    /// TypeScript types that stand for themselves and name no declaration.
+    EcmaScriptPredefinedType, ecmascript_predefined_types_round_trip {
+        Any => "any",
+        Unknown => "unknown",
+        Never => "never",
+        Object => "object",
+        String => "string",
+        Number => "number",
+        Bigint => "bigint",
+        Boolean => "boolean",
+        Symbol => "symbol",
+        Void => "void",
+        Undefined => "undefined",
+        Null => "null",
+        True => "true",
+        False => "false",
+    }
+}
+
+text_enum! {
+    /// Values of the compiler options `module` and `moduleResolution`, in lower case.
+    EcmaScriptModuleOption, ecmascript_module_options_round_trip {
+        Node16 => "node16",
+        Node18 => "node18",
+        Node20 => "node20",
+        NodeNext => "nodenext",
+        Node => "node",
+        Node10 => "node10",
+        Classic => "classic",
+        Bundler => "bundler",
+        Preserve => "preserve",
+        Es6 => "es6",
+        Es2015 => "es2015",
+        Es2020 => "es2020",
+        Es2022 => "es2022",
+        EsNext => "esnext",
+    }
+}
+
+text_enum! {
+    /// The members that every value has from `Object`.
+    EcmaScriptObjectMember, ecmascript_object_members_round_trip {
+        ToString => "toString",
+        ToLocaleString => "toLocaleString",
+        ValueOf => "valueOf",
+        HasOwnProperty => "hasOwnProperty",
+        IsPrototypeOf => "isPrototypeOf",
+        PropertyIsEnumerable => "propertyIsEnumerable",
+        Constructor => "constructor",
     }
 }
 
@@ -127,10 +183,6 @@ text_enum! {
     /// Well-known ECMAScript names and exact standard constructs recognized by resolution.
     EcmaScriptWellKnownName, ecmascript_well_known_names_round_trip {
         Commonjs => "commonjs",
-        Node16 => "node16",
-        Node18 => "node18",
-        Node20 => "node20",
-        NodeNext => "nodenext",
         Undefined => "undefined",
         Module => "module",
         Exports => "exports",
@@ -139,6 +191,8 @@ text_enum! {
         FunctionType => "Function",
         ArrayType => "Array",
         Promise => "Promise",
+        Then => "then",
+        MapType => "Map",
         Error => "Error",
         ReadonlyArray => "ReadonlyArray",
         Partial => "Partial",
@@ -176,9 +230,12 @@ text_enum! {
     EcmaScriptNodeKind, ecmascript_node_kinds_round_trip {
         Await => "await",
         AwaitExpression => "await_expression",
+        BreakStatement => "break_statement",
         CallSignature => "call_signature",
         ConstructSignature => "construct_signature",
         ConstructorType => "constructor_type",
+        ContinueStatement => "continue_statement",
+        DoStatement => "do_statement",
         ForStatement => "for_statement",
         Get => "get",
         ImportAlias => "import_alias",
@@ -263,6 +320,7 @@ text_enum! {
         NamespaceExport => "namespace_export",
         Decorator => "decorator",
         HtmlComment => "html_comment",
+        JsxOpeningElement => "jsx_opening_element",
         JsxElement => "jsx_element",
         JsxSelfClosingElement => "jsx_self_closing_element",
         Arguments => "arguments",
@@ -317,12 +375,14 @@ text_enum! {
         TemplateString => "template_string",
         TemplateInterpolation => "template_substitution",
         TernaryExpression => "ternary_expression",
+        ThrowStatement => "throw_statement",
         TypeAliasDeclaration => "type_alias_declaration",
         TypeIdentifier => "type_identifier",
         TypeParameter => "type_parameter",
         TypeParameters => "type_parameters",
         UnaryExpression => "unary_expression",
         VariableDeclarator => "variable_declarator",
+        WhileStatement => "while_statement",
     }
 }
 
@@ -377,6 +437,7 @@ text_enum! {
         VoidZero => "void 0",
         Zero => "0",
         Star => "*",
+        Dot => ".",
         Spread => "...",
         Arrow => "=>",
         ArraySuffix => "[]",
@@ -384,5 +445,8 @@ text_enum! {
         BlockCommentClose => "*/",
         Equals => "=",
         QuestionMark => "?",
+        Coalesce => "??",
+        Or => "||",
+        Not => "!",
     }
 }

@@ -93,6 +93,9 @@ pub(in crate::static_resolution) enum Question {
     /// What the ECMAScript module at a path exports under a name, or that it exports nothing
     /// under it.
     Export(Arc<str>, Box<str>),
+    /// What the function with a qualified name in the ECMAScript file at a path returns
+    /// besides literals: instances of which classes, or any other value.
+    Result(Arc<str>, Box<str>),
     /// The identity of the ECMAScript module at a path, with the one it had.
     Module(Arc<str>, Option<SymbolAddress>),
     /// A declaration of the file at a path, by its qualified name and its ordinal there. Of
@@ -187,6 +190,7 @@ impl Questions {
             Question::File(path)
             | Question::Part(path)
             | Question::Export(path, _)
+            | Question::Result(path, _)
             | Question::Module(path, _)
             | Question::Declaration(path, ..)
             | Question::Bindings(path) => Arc::new(Question::Any(Arc::clone(path))),
@@ -484,6 +488,7 @@ impl Question {
             | Self::Part(_)
             | Self::Tree(_)
             | Self::Export(..)
+            | Self::Result(..)
             | Self::Module(..)
             | Self::Declaration(..)
             | Self::Bindings(_)
@@ -521,9 +526,9 @@ impl Question {
                 let name = name.as_ref().map_or(0, |name| name.as_str().len());
                 path.len().saturating_add(name)
             }
-            Self::Export(path, name) | Self::Declaration(path, name, _) => {
-                path.len().saturating_add(name.len())
-            }
+            Self::Export(path, name)
+            | Self::Result(path, name)
+            | Self::Declaration(path, name, _) => path.len().saturating_add(name.len()),
             Self::Unit(unit) => unit.key().as_str().len(),
             // The reference stands in the set of its kind as well.
             Self::Unplaced(reference) => {

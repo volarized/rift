@@ -22,7 +22,7 @@ mod retained_size;
 mod syntax_element_places;
 mod written_names;
 
-pub use edit_shift::{DeclarationEdit, EditShift, Mapped};
+pub use edit_shift::{DeclarationEdit, EcmaScriptBodyEdit, EditShift, Mapped};
 pub use module_edit::ModuleEdit;
 pub use python_edit::PythonBodyEdit;
 pub use syntax_element_places::{SyntaxHolder, SyntaxPlace};

@@ -12,9 +12,10 @@ use rift_core::ReferenceRole;
 use rift_provider::NormalizedTarget;
 use rift_syntax::{
     ByteRange, StaticBinding, StaticCall, StaticCallee, StaticFacts, StaticFunctionContext,
-    StaticMemberCallback,
+    StaticMemberCallback, StaticReturn,
 };
 
+use super::replay::record_result;
 use super::{File, Index, StaticOccurrence, StaticResolution, Target, Work};
 
 /// One entry of a declared return type: the member of an inline object type, or none for
@@ -39,19 +40,18 @@ pub(super) struct Callbacks<'source> {
     return_types: BTreeMap<ByteRange, ByteRange>,
     /// Declaration name to its written function type; absent when it writes several.
     function_types: BTreeMap<ByteRange, Option<ByteRange>>,
-    calls: BTreeMap<ByteRange, &'source StaticCall>,
+    pub(super) calls: BTreeMap<ByteRange, &'source StaticCall>,
     /// Name bound from a call to its key and the call; no key when the name takes the
     /// whole result.
     destructured: BTreeMap<ByteRange, (Option<ByteRange>, ByteRange)>,
     /// Owning declaration name to its declared return entries; absent when two functions
     /// share the owner, as overloads do.
-    returns: BTreeMap<ByteRange, Option<Vec<DeclaredReturn>>>,
+    pub(super) returns: BTreeMap<ByteRange, Option<Vec<DeclaredReturn>>>,
     /// Owning declaration name to the element type of the array its function returns;
     /// absent when two functions share the owner.
     element_returns: BTreeMap<ByteRange, Option<ByteRange>>,
-    /// Owning declaration name to what each `return` of its function returns: the object
-    /// literal, or none for any other value.
-    returned_objects: BTreeMap<ByteRange, Vec<Option<ByteRange>>>,
+    /// Owning declaration name to what each `return` of its function gives.
+    returned_values: BTreeMap<ByteRange, Vec<StaticReturn>>,
     plain_return_objects: BTreeSet<ByteRange>,
 }
 
@@ -86,6 +86,11 @@ impl<'source> Callbacks<'source> {
         self.calls.contains_key(&range)
     }
 
+    /// Whether the variable `name` takes the result of a call, or a key of it.
+    pub(super) fn takes_call_result(&self, name: ByteRange) -> bool {
+        self.destructured.contains_key(&name)
+    }
+
     /// A receiver participates directly in a written named member call.
     pub(super) fn has_named_member_call(
         &self,
@@ -107,6 +112,11 @@ impl<'source> Callbacks<'source> {
     /// Whether the declaration `name` is written with one function type.
     pub(super) fn has_function_type(&self, name: ByteRange) -> bool {
         self.function_types.get(&name).is_some_and(Option::is_some)
+    }
+
+    /// What each `return` of the function named at `owner` gives.
+    pub(super) fn returned_values(&self, owner: ByteRange) -> &[StaticReturn] {
+        self.returned_values.get(&owner).map_or(&[], Vec::as_slice)
     }
 
     pub(super) fn member_type_shape(&self, name: ByteRange) -> Option<ByteRange> {
@@ -202,9 +212,9 @@ impl<'source> Callbacks<'source> {
     /// Indexes what each function returns: the object literals of its `return`s and the
     /// element type of a written array return type.
     fn index_returns(&mut self, facts: &'source StaticFacts, work: &mut Work) {
-        for &(owner, object) in facts.returned_objects() {
+        for &(owner, value) in facts.returned_values() {
             work.charge();
-            self.returned_objects.entry(owner).or_default().push(object);
+            self.returned_values.entry(owner).or_default().push(value);
         }
         for &object in facts.plain_return_objects() {
             work.charge();
@@ -287,10 +297,12 @@ impl<'source> Index<'source> {
     /// The class or interface a name bound from a call is declared as.
     ///
     /// A name that takes the whole result takes the named return type the resolved callee
-    /// declares. A destructured name reads its key in that declared return type: the
+    /// declares, or the class that every `return` of a callee without a written type
+    /// constructs. A destructured name reads its key in that type: the
     /// member of an inline object type, or the member a named return type declares. A
     /// callee without a declared return type, an overloaded callee, a key the type does
-    /// not declare and a name assigned again leave the name untyped.
+    /// not declare and a JavaScript name assigned again leave the name untyped. A TypeScript
+    /// name keeps the type of its initializer.
     pub(super) fn javascript_destructured_name<'index>(
         &'index self,
         file: &'index File<'source>,
@@ -298,23 +310,31 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         let &(key, call) = file.callbacks.destructured.get(&binding.name)?;
-        if file.javascript_binding_reassigned(binding) {
+        if super::javascript::javascript_source(file.document.path.as_str())
+            && file.javascript_binding_reassigned(binding)
+        {
             return None;
         }
         let key = match key {
             Some(key) => Some(file.text(key)?),
             None => None,
         };
+        // A name of a pattern has its key behind it, and a type of the pattern after both.
+        if key.is_none() && !file.takes_type_of(binding.name, call) {
+            return None;
+        }
         let call = file.callbacks.calls.get(&call).copied()?;
         work.javascript_lookup(|work| {
             let callee = self.javascript_call(file, call, work)?;
             let declared = self.files.of(callee)?;
-            let entries = declared
-                .callbacks
-                .returns
-                .get(&callee.symbol.name_range?)?
-                .as_ref()?;
-            for &(member, annotation) in entries {
+            let Some(entries) = declared.callbacks.returns.get(&callee.symbol.name_range?) else {
+                let owner = self.javascript_call_result(file, call.range, work)?;
+                return match key {
+                    Some(key) => self.javascript_member_type(owner, key, work),
+                    None => Some(owner),
+                };
+            };
+            for &(member, annotation) in entries.as_ref()? {
                 work.charge();
                 match (member, key) {
                     (Some(member), Some(key)) if declared.text(member) == Some(key) => {
@@ -326,25 +346,83 @@ impl<'source> Index<'source> {
                     }
                     (None, Some(key)) => {
                         let owner = self.javascript_declared_type(declared, annotation, work)?;
-                        let member = self.javascript_class_member(
-                            owner,
-                            key,
-                            super::javascript::MemberMode::Instance,
-                            ReferenceRole::Read,
-                            work,
-                        )?;
-                        let holder = self.files.of(member)?;
-                        let written = holder
-                            .declared_types
-                            .get(&member.symbol.name_range?)
-                            .copied()
-                            .flatten()?;
-                        return self.javascript_declared_type(holder, written, work);
+                        return self.javascript_member_type(owner, key, work);
                     }
                 }
             }
             None
         })
+    }
+
+    /// The type written for the member `key` of the class or interface `owner`.
+    fn javascript_member_type(
+        &self,
+        owner: Target<'source>,
+        key: &str,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let (holder, written) = self.javascript_member_written_type(owner, key, work)?;
+        self.javascript_declared_type(holder, written, work)
+    }
+
+    /// The type written for the member `key` of `owner`, with the file that writes it.
+    pub(super) fn javascript_member_written_type(
+        &self,
+        owner: Target<'source>,
+        key: &str,
+        work: &mut Work,
+    ) -> Option<(&File<'source>, ByteRange)> {
+        let member = self.javascript_class_member(
+            owner,
+            key,
+            super::javascript::MemberMode::Instance,
+            ReferenceRole::Read,
+            work,
+        )?;
+        let holder = self.files.of(member)?;
+        let written = holder
+            .declared_types
+            .get(&member.symbol.name_range?)
+            .copied()
+            .flatten()?;
+        Some((holder, written))
+    }
+
+    /// The class that a call of `callee` gives an instance of, when the function states no
+    /// result type: every one of its `return`s that gives a value constructs that class. A
+    /// function declared several times, as with overloads, gives none.
+    pub(super) fn javascript_constructed_result(
+        &self,
+        callee: Target<'source>,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let declared = self.files.of(callee)?;
+        let owner = callee.symbol.name_range?;
+        record_result(
+            declared.document.path.as_str(),
+            &callee.symbol.qualified_name,
+        );
+        if declared.named(&callee.symbol.qualified_name).len() != 1 {
+            return None;
+        }
+        let mut class: Option<Target<'source>> = None;
+        for &value in declared.callbacks.returned_values(owner) {
+            work.charge();
+            let constructor = match value {
+                // A member that is read there is one of the class.
+                StaticReturn::Nothing => continue,
+                StaticReturn::Instance(constructor) => constructor,
+                StaticReturn::Object(_) | StaticReturn::Other => return None,
+            };
+            let found = self
+                .javascript_target(declared, constructor, ReferenceRole::Call, work)
+                .filter(|found| EcmaScriptSymbolKind::Class.matches(found.symbol.kind))?;
+            if class.is_some_and(|class| !std::ptr::eq(class.symbol, found.symbol)) {
+                return None;
+            }
+            class = Some(found);
+        }
+        class
     }
 
     /// Whether the binding holds a call result the resolved callee declares callable.
@@ -479,6 +557,31 @@ impl<'source> Index<'source> {
     /// with an array type, a field declared with one, or a call whose callee declares an
     /// array return type.
     pub(super) fn javascript_element_type<'index>(
+        &'index self,
+        file: &'index File<'source>,
+        receiver: ByteRange,
+        work: &mut Work,
+    ) -> Option<(&'index File<'source>, ByteRange)> {
+        let (owner, element) = self.javascript_written_element_type(file, receiver, work)?;
+        if let Some(value) = owner.javascript_values().get(&element)
+            && value.kind == rift_syntax::StaticValueKind::ArrayElement
+            && let Some(container) = value.alternative
+            && super::javascript::js_binding(
+                owner,
+                &self.javascript,
+                owner.text(container)?,
+                container.start,
+                ReferenceRole::Type,
+                work,
+            )
+            .is_some()
+        {
+            return None;
+        }
+        Some((owner, element))
+    }
+
+    fn javascript_written_element_type<'index>(
         &'index self,
         file: &'index File<'source>,
         receiver: ByteRange,
@@ -621,7 +724,7 @@ impl<'source> Index<'source> {
         let target = work.javascript_lookup(|work| {
             let (callee, declared, objects) =
                 self.javascript_call_returned_objects(file, call, work)?;
-            let [Some(object)] = objects else {
+            let [StaticReturn::Object(object)] = objects else {
                 return None;
             };
             if ShippedLanguage::of(declared.document.facts.language())
@@ -664,7 +767,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         call: &StaticCall,
         work: &mut Work,
-    ) -> Option<(Target<'source>, &File<'source>, &[Option<ByteRange>])> {
+    ) -> Option<(Target<'source>, &File<'source>, &[StaticReturn])> {
         let callee = self.javascript_call(file, call, work)?;
         let declared = self.files.of(callee)?;
         let owner = callee.symbol.name_range?;
@@ -673,8 +776,12 @@ impl<'source> Index<'source> {
         {
             return None;
         }
-        let objects = declared.callbacks.returned_objects.get(&owner)?;
-        Some((callee, declared, objects))
+        // A call of an async function gives a promise, which has no member of the literal.
+        if declared.javascript_gives_promise(callee)? {
+            return None;
+        }
+        let values = declared.callbacks.returned_values.get(&owner)?;
+        Some((callee, declared, values))
     }
 
     /// The member `member` of the value a name bound to a call holds, read from the object
@@ -724,7 +831,7 @@ impl<'source> Index<'source> {
                 && (ShippedLanguage::of(declared.document.facts.language())
                     == Some(ShippedLanguage::JavaScript));
             for object in objects {
-                let object = (*object)?;
+                let object = object.object()?;
                 let target = Self::javascript_literal_member(declared, object, member, work)?;
                 if first.is_none() && resolve_pair {
                     resolve_pair = target.symbol.syntax_element_kind
@@ -747,9 +854,9 @@ impl<'source> Index<'source> {
     }
 
     /// The class or interface the result of the call at `range` is declared as: the named
-    /// return type the resolved callee declares, or the class a `new` constructs. A callee
-    /// without a declared return type, an overloaded callee and a return type written as a
-    /// type parameter type nothing.
+    /// return type the resolved callee declares, or the class a `new` constructs, there or in
+    /// every `return` of a callee without a written type. An overloaded callee and a return
+    /// type written as a type parameter type nothing.
     pub(super) fn javascript_call_result<'index>(
         &'index self,
         file: &'index File<'source>,
@@ -757,20 +864,24 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         let call = file.callbacks.calls.get(&range).copied()?;
+        if let Some(value) = self.javascript_map_value(file, call, work) {
+            return Some(value);
+        }
         work.javascript_lookup(|work| {
             let callee = self.javascript_call(file, call, work)?;
             if call.callee == rift_syntax::StaticCallee::Constructor {
-                // `new C()` is an instance of the class it constructs.
-                return (callee.symbol.kind == EcmaScriptSymbolKind::Class.as_str())
-                    .then_some(callee);
+                return (callee.symbol.kind == EcmaScriptSymbolKind::Class.as_str()
+                    || super::javascript::javascript_constructor_function(callee))
+                .then_some(callee);
             }
             let declared = self.files.of(callee)?;
-            let entries = declared
-                .callbacks
-                .returns
-                .get(&callee.symbol.name_range?)?
-                .as_ref()?;
-            let [(None, annotation)] = entries.as_slice() else {
+            let Some(entries) = declared.callbacks.returns.get(&callee.symbol.name_range?) else {
+                if declared.javascript_gives_promise(callee)? {
+                    return None;
+                }
+                return self.javascript_constructed_result(callee, work);
+            };
+            let [(None, annotation)] = entries.as_ref()?.as_slice() else {
                 return None;
             };
             if self.javascript_type_parameter(declared, *annotation, work) {

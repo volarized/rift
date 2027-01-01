@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_syntax::StaticBindingKind;
 
-use super::super::{Loader, PackageImports};
+use super::super::{Loader, ModuleReader, PackageRoutes};
 use super::{
     ModulePlacementInput, NestedManifest, PackageFiles, PackageMetadata, ProjectPath, SelectedFile,
     declaration_targets, is_declaration_file, is_foreign, is_script, selected_source_is_valid,
@@ -25,7 +25,7 @@ pub(super) fn reached_modules(
     scopes: &PackageScopes<'_>,
 ) -> BTreeSet<ProjectPath> {
     let Some(imports) = (!foreign.is_empty())
-        .then(|| PackageImports::captured(input))
+        .then(|| PackageRoutes::captured(input))
         .flatten()
         .filter(|imports| !imports.exact.is_empty())
     else {
@@ -72,7 +72,7 @@ fn declaration_modules(
     files: &PackageFiles<'_>,
     selected: &[SelectedFile<'_>],
     foreign: &BTreeSet<String>,
-    imports: &PackageImports,
+    imports: &PackageRoutes,
     scopes: &PackageScopes<'_>,
 ) -> BTreeSet<ProjectPath> {
     let declarations = selected
@@ -95,7 +95,8 @@ fn declaration_modules(
         if !imports.exact.contains_key(name) {
             return None;
         }
-        let target = imports.destination(name, true, false, || {})?;
+        let reader = ModuleReader::TypeScript(Loader::Module);
+        let target = imports.destination(name, reader, &[], || {})?;
         if is_declaration_file(target.as_str()) {
             Some(target)
         } else {

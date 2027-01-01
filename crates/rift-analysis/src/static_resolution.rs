@@ -6,6 +6,7 @@ mod external;
 pub use external::standard_library_of;
 mod javascript;
 mod javascript_callbacks;
+mod javascript_class_checks;
 mod javascript_edges;
 pub(crate) use javascript_edges::commonjs_literal_require;
 mod javascript_exports;
@@ -17,6 +18,7 @@ mod javascript_parameters;
 mod javascript_reexports;
 mod javascript_scopes;
 mod javascript_stages;
+mod javascript_values;
 mod javascript_workspaces;
 mod kept_target;
 mod manifest_files;
@@ -889,7 +891,9 @@ impl Work {
         }
     }
 
-    /// Runs one nested callback parameter lookup, refusing past a fixed nesting depth.
+    /// Runs one lookup of a value or a type below a question of
+    /// [`Index::javascript_answer`], refusing past a fixed nesting depth. Each question starts
+    /// again from none, so the depth bounds what one question follows without another one.
     fn javascript_lookup<T>(&mut self, lookup: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
         const DEPTH_MAX: u8 = 16;
         if self.javascript_depth >= DEPTH_MAX {
@@ -1241,7 +1245,7 @@ struct FileTables<'source> {
     python_evaluated_outside: BTreeMap<(ByteRange, u64), u64>,
     /// The Python lambdas, comprehensions and generator expressions around a position.
     python_expressions: EnclosingDefinitions<ByteRange>,
-    /// The Python loop statements around a position.
+    /// The Python, JavaScript and TypeScript loop statements around a position.
     python_loops: EnclosingDefinitions<ByteRange>,
     /// The star imports of a Python file, the last one first.
     python_stars: Vec<&'source StaticBinding>,
@@ -1269,6 +1273,10 @@ struct FileTables<'source> {
     type_signatures: BTreeSet<(ByteRange, bool)>,
     callbacks: javascript_callbacks::Callbacks<'source>,
     members: BTreeMap<ByteRange, Option<&'source rift_syntax::StaticMember>>,
+    values: OnceLock<BTreeMap<ByteRange, &'source rift_syntax::StaticValue>>,
+    javascript_checks: OnceLock<javascript_class_checks::ClassChecks<'source>>,
+    /// The symbols by the name of their container, listed when a check compares two types.
+    javascript_members: OnceLock<BTreeMap<&'source str, Vec<&'source SyntaxSymbol>>>,
     export_writes: BTreeMap<javascript_exports::ExportSlot<'source>, Option<u64>>,
     commonjs_class_initializations:
         BTreeMap<&'source str, &'source rift_syntax::SyntaxExportBinding>,
@@ -1451,6 +1459,9 @@ impl<'source> FileTables<'source> {
             type_signatures: BTreeSet::new(),
             callbacks: javascript_callbacks::Callbacks::default(),
             members: BTreeMap::new(),
+            values: OnceLock::new(),
+            javascript_checks: OnceLock::new(),
+            javascript_members: OnceLock::new(),
             export_writes: BTreeMap::new(),
             commonjs_class_initializations: BTreeMap::new(),
             module_value: javascript_exports::ModuleValues::default(),
@@ -1466,6 +1477,17 @@ impl<'source> FileTables<'source> {
 }
 
 impl<'source> File<'source> {
+    /// Index value ranges only when a lookup reads this file's values.
+    fn javascript_values(&self) -> &BTreeMap<ByteRange, &'source rift_syntax::StaticValue> {
+        self.values.get_or_init(|| {
+            self.facts
+                .values()
+                .iter()
+                .map(|row| (row.range, row))
+                .collect()
+        })
+    }
+
     fn new(
         document: &'source StaticSource<'source>,
         facts: &'source StaticFacts,

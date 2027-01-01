@@ -10,13 +10,14 @@ use tree_sitter::Node;
 use super::{
     StaticAssignedCall, StaticAssignedObject, StaticBinding, StaticBindingKind, StaticBodyMember,
     StaticCallee, StaticDeclaredReturn, StaticFactsParts, StaticFunctionContext, StaticMember,
-    StaticMemberCopy, StaticParameter, StaticReexport, StaticReference, binding, call, enclosing,
-    field, identifier, kind,
+    StaticMemberCopy, StaticParameter, StaticReexport, StaticReference, StaticReturn, binding,
+    call, enclosing, field, identifier, kind,
 };
 use crate::extract::{Visited, byte_range};
 use crate::{ByteRange, SyntaxLimits};
-use crate::{EcmaScriptKeyword, EcmaScriptNodeKind};
+use crate::{EcmaScriptKeyword, EcmaScriptNodeKind, EcmaScriptToken};
 
+mod class_checks;
 mod documentation;
 mod member_callbacks;
 
@@ -84,6 +85,8 @@ pub(super) struct Kinds {
     default_patterns: [u16; 2],
     pattern: Option<u16>,
     call: u16,
+    /// Opening tags only; the TypeScript grammar without JSX has none.
+    jsx_openings: Vec<u16>,
     member: u16,
     subscript: u16,
     parenthesized: u16,
@@ -95,9 +98,12 @@ pub(super) struct Kinds {
     /// The `var` keyword a loop head binds with.
     var_keyword: u16,
     for_in: u16,
+    /// Every loop statement.
+    loops: [u16; 4],
     loop_kind: u16,
     assignment: [u16; 2],
     update: u16,
+    binary: u16,
     function: [u16; 2],
     named_expression: [u16; 3],
     class: u16,
@@ -389,6 +395,36 @@ fn excluded_value_kinds(grammar: &tree_sitter::Language) -> Vec<u16> {
     .collect()
 }
 
+/// The `var` keyword, which the grammar holds without a name of its own.
+fn var_keyword_kind(grammar: &tree_sitter::Language) -> u16 {
+    let id = grammar.id_for_node_kind(EcmaScriptKeyword::Var.as_str(), false);
+    assert_ne!(id, 0, "shipped grammar must define keyword: kind=var");
+    id
+}
+
+fn jsx_opening_kinds(grammar: &tree_sitter::Language) -> Vec<u16> {
+    [
+        EcmaScriptNodeKind::JsxOpeningElement,
+        EcmaScriptNodeKind::JsxSelfClosingElement,
+    ]
+    .into_iter()
+    .filter_map(|kind| {
+        let id = grammar.id_for_node_kind(kind.as_str(), true);
+        (id != 0).then_some(id)
+    })
+    .collect()
+}
+
+fn loop_kinds(grammar: &tree_sitter::Language) -> [u16; 4] {
+    let id = |name: EcmaScriptNodeKind| kind(grammar, name.as_str());
+    [
+        id(EcmaScriptNodeKind::ForStatement),
+        id(EcmaScriptNodeKind::ForInStatement),
+        id(EcmaScriptNodeKind::WhileStatement),
+        id(EcmaScriptNodeKind::DoStatement),
+    ]
+}
+
 impl Kinds {
     fn resolve_edge(grammar: &tree_sitter::Language) -> Self {
         use EcmaScriptNodeKind as Kind;
@@ -435,6 +471,7 @@ impl Kinds {
             ],
             pattern: typescript.then(|| field("pattern")),
             call: id(Kind::CallExpression),
+            jsx_openings: jsx_opening_kinds(grammar),
             member: id(Kind::MemberExpression),
             subscript: id(Kind::SubscriptExpression),
             parenthesized: id(Kind::ParenthesizedExpression),
@@ -442,18 +479,16 @@ impl Kinds {
             string_literal: [id(Kind::String), id(Kind::StringFragment)],
             variable: id(Kind::VariableDeclarator),
             var: id(Kind::VariableDeclaration),
-            var_keyword: {
-                let id = grammar.id_for_node_kind(EcmaScriptKeyword::Var.as_str(), false);
-                assert_ne!(id, 0, "shipped grammar must define keyword: kind=var");
-                id
-            },
+            var_keyword: var_keyword_kind(grammar),
             for_in: id(Kind::ForInStatement),
+            loops: loop_kinds(grammar),
             loop_kind: field("kind"),
             assignment: [
                 id(Kind::AssignmentExpression),
                 id(Kind::AugmentedAssignmentExpression),
             ],
             update: id(Kind::UpdateExpression),
+            binary: id(Kind::BinaryExpression),
             function,
             named_expression,
             class: id(Kind::ClassDeclaration),
@@ -508,7 +543,7 @@ impl Kinds {
         self.record_object_member(visited, facts)?;
         self.record_body_member(visited, facts)?;
         self.record_type_union_branch(syntax_element, facts)?;
-        self.record_returned_object(visited, facts)?;
+        self.record_returned_value(visited, facts)?;
         self.record_spread_value(syntax_element, facts)?;
         self.record_constructed_member(visited, facts)?;
         self.record_module_statement(visited, source, facts)?;
@@ -517,12 +552,20 @@ impl Kinds {
         self.record_skippable(visited, facts)?;
         self.record_reference(visited, source, facts)?;
         self.record_member(syntax_element, source, facts)?;
+        self.record_value(syntax_element, source, facts)?;
+        self.record_promise(syntax_element, source, facts)?;
+        self.record_pattern_values(syntax_element, source, facts)?;
+        self.record_element_value(syntax_element, source, facts)?;
         self.record_declared_type(syntax_element, source, facts)?;
         self.record_member_type_shape(syntax_element, source, facts)?;
         self.record_type_signature(syntax_element, facts)?;
         self.record_return_type(syntax_element, source, facts)?;
         self.record_function(visited, source, facts)?;
-        if id == self.call {
+        self.record_loop(syntax_element, facts)?;
+        self.record_class_check(visited, facts)?;
+        if self.jsx_openings.contains(&id) {
+            self.record_jsx(syntax_element, source, facts)?;
+        } else if id == self.call {
             self.record_call(visited, source, facts)?;
         } else if id == self.new {
             if let Some(callee) = syntax_element.child_by_field_id(self.constructor) {
@@ -673,9 +716,9 @@ impl Kinds {
     }
 
     /// Records what a `return` returns, or what an arrow function's expression body is:
-    /// the object literal, or none for any other value. Keyed by the name of the
-    /// declaration the function belongs to.
-    fn record_returned_object(
+    /// an object literal, an instance of a written class, or any other value. Keyed by the name
+    /// of the declaration the function belongs to.
+    fn record_returned_value(
         &self,
         visited: Visited<'_, '_>,
         facts: &mut StaticFactsParts,
@@ -734,10 +777,10 @@ impl Kinds {
         let owner = byte_range(owner)?;
         let value = self.written_return_value(value);
         let literal = value.filter(|node| node.kind_id() == self.object_literal[0]);
-        let object = literal.map(byte_range).transpose()?;
-        facts.returned_objects.push((owner, object));
+        let returned = self.returned_value(value, function_element)?;
+        facts.returned_values.push((owner, returned));
         if self.type_shapes.is_none()
-            && let Some((literal, range)) = literal.zip(object)
+            && let Some((literal, range)) = literal.zip(returned.object())
             && self.plain_return_object(literal)
         {
             facts.plain_return_objects.push(range);
@@ -761,6 +804,50 @@ impl Kinds {
             }
         }
         Ok(())
+    }
+
+    fn returned_value(
+        &self,
+        value: Option<Node<'_>>,
+        function: Node<'_>,
+    ) -> Result<StaticReturn, RiftError> {
+        let Some(value) = value else {
+            return Ok(StaticReturn::Nothing);
+        };
+        if EcmaScriptKeyword::Null.matches(value.kind())
+            || EcmaScriptWellKnownName::Undefined.matches(value.kind())
+        {
+            return Ok(StaticReturn::Nothing);
+        }
+        if value.kind_id() == self.object_literal[0] {
+            return Ok(StaticReturn::Object(byte_range(value)?));
+        }
+        let class = Some(value)
+            .filter(|value| value.kind_id() == self.new && !self.states_its_result(function))
+            .and_then(|value| value.child_by_field_id(self.constructor))
+            .filter(|constructor| self.receiver(*constructor));
+        class.map_or(Ok(StaticReturn::Other), |class| {
+            Ok(StaticReturn::Instance(byte_range(class)?))
+        })
+    }
+
+    /// Whether something else than its `return` values decides what a call of the function
+    /// gives: a written result type, a generator, or an accessor, whose value is
+    /// read and not called.
+    fn states_its_result(&self, function: Node<'_>) -> bool {
+        let is_annotated = self
+            .type_shapes
+            .as_ref()
+            .is_some_and(|shapes| function.child_by_field_id(shapes.return_type).is_some());
+        let mut cursor = function.walk();
+        is_annotated
+            || function.children(&mut cursor).any(|child| {
+                [
+                    EcmaScriptKeyword::Get.as_str(),
+                    EcmaScriptToken::Star.as_str(),
+                ]
+                .contains(&child.kind())
+            })
     }
 
     fn written_return_value<'tree>(&self, mut value: Option<Node<'tree>>) -> Option<Node<'tree>> {
@@ -1204,6 +1291,278 @@ impl Kinds {
                     | EcmaScriptWellKnownName::Filename
             )
         )
+    }
+
+    fn record_element_value(
+        &self,
+        element: Node<'_>,
+        source: &str,
+        facts: &mut StaticFactsParts,
+    ) -> Result<(), RiftError> {
+        use super::{StaticValue, StaticValueKind as Form};
+        let mut selected = None;
+        if element.kind_id() == self.for_in {
+            let mut cursor = element.walk();
+            if element
+                .children(&mut cursor)
+                .any(|child| EcmaScriptKeyword::Of.matches(child.kind()))
+            {
+                selected = element
+                    .child_by_field_id(self.left)
+                    .filter(|left| left.kind_id() == self.identifier)
+                    .zip(element.child_by_field_id(self.right))
+                    .map(|(name, value)| (name, value, Form::ForOf));
+            }
+        } else if element.kind_id() == self.subscript {
+            let numeric = element
+                .child_by_field_id(self.index)
+                .and_then(|index| text(index, source))
+                .is_some_and(|text| {
+                    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+                });
+            if numeric {
+                selected = element
+                    .child_by_field_id(self.object)
+                    .map(|value| (element, value, Form::Index));
+            }
+        } else if self.generic == Some(element.kind_id()) {
+            let name = element.child_by_field_id(self.name);
+            if name.and_then(|name| text(name, source))
+                == Some(EcmaScriptWellKnownName::MapType.as_str())
+                && let Some(shapes) = &self.type_shapes
+            {
+                let mut cursor = element.walk();
+                let args = element
+                    .named_children(&mut cursor)
+                    .find(|child| child.kind_id() == shapes.array[2]);
+                if let Some(args) = args.filter(|args| args.named_child_count() == 2) {
+                    selected = name
+                        .zip(args.named_child(1))
+                        .map(|(name, value)| (name, value, Form::MapValue));
+                }
+            }
+        }
+        if let Some((name, value, kind)) = selected {
+            facts.values.push(StaticValue {
+                range: byte_range(name)?,
+                value: byte_range(value)?,
+                alternative: None,
+                kind,
+            });
+        }
+        if self.generic == Some(element.kind_id())
+            && let Some(name) = element.child_by_field_id(self.name)
+            && matches!(
+                text(name, source).and_then(EcmaScriptWellKnownName::parse),
+                Some(EcmaScriptWellKnownName::ArrayType | EcmaScriptWellKnownName::ReadonlyArray)
+            )
+            && let Some(value) = self.element_type(element, source)
+        {
+            facts.values.push(StaticValue {
+                range: byte_range(value)?,
+                value: byte_range(value)?,
+                alternative: Some(byte_range(name)?),
+                kind: Form::ArrayElement,
+            });
+        }
+        Ok(())
+    }
+
+    fn record_pattern_values(
+        &self,
+        element: Node<'_>,
+        source: &str,
+        facts: &mut StaticFactsParts,
+    ) -> Result<(), RiftError> {
+        use super::{StaticValue, StaticValueKind as Form};
+        if element.kind_id() != self.variable
+            && !self.parameter_wrappers.contains(&element.kind_id())
+        {
+            return Ok(());
+        }
+        let pattern = element.child_by_field_id(self.name).or_else(|| {
+            self.pattern
+                .and_then(|field| element.child_by_field_id(field))
+        });
+        let Some(pattern) = pattern.filter(|pattern| pattern.kind_id() == self.patterns[0]) else {
+            return Ok(());
+        };
+        let annotation = self
+            .type_field
+            .and_then(|field| element.child_by_field_id(field))
+            .and_then(|annotation| annotation.named_child(0));
+        let value = annotation.or_else(|| element.child_by_field_id(self.value));
+        let Some(value) = value.filter(|value| !value.has_error() && value.kind_id() != self.call)
+        else {
+            return Ok(());
+        };
+        let inline = self
+            .type_shapes
+            .as_ref()
+            .is_some_and(|shapes| value.kind_id() == shapes.signature_holders[1]);
+        let mut types = BTreeMap::new();
+        if inline {
+            let mut cursor = value.walk();
+            for member in value.named_children(&mut cursor) {
+                let written = self
+                    .type_field
+                    .and_then(|field| member.child_by_field_id(field))
+                    .and_then(|annotation| annotation.named_child(0));
+                if let Some((key, written)) = member.child_by_field_id(self.name).zip(written) {
+                    types.insert(text(key, source), written);
+                }
+            }
+        }
+        let mut cursor = pattern.walk();
+        for entry in pattern.named_children(&mut cursor) {
+            let (name, key) = if entry.kind_id() == self.shorthand_pattern {
+                (Some(entry), Some(entry))
+            } else if entry.kind_id() == self.pair_pattern {
+                (
+                    entry.child_by_field_id(self.value),
+                    entry.child_by_field_name("key"),
+                )
+            } else {
+                (None, None)
+            };
+            let Some((name, key)) = name
+                .filter(|name| [self.identifier, self.shorthand_pattern].contains(&name.kind_id()))
+                .zip(key.filter(|key| {
+                    [self.property_identifier, self.shorthand_pattern].contains(&key.kind_id())
+                }))
+            else {
+                continue;
+            };
+            let (value, kind) = if inline {
+                let Some(written) = types.get(&text(key, source)) else {
+                    continue;
+                };
+                (*written, Form::DestructuredInline)
+            } else if annotation.is_some() {
+                (value, Form::DestructuredType)
+            } else {
+                (value, Form::DestructuredValue)
+            };
+            facts.values.push(StaticValue {
+                range: byte_range(name)?,
+                value: byte_range(value)?,
+                alternative: Some(byte_range(key)?),
+                kind,
+            });
+        }
+        Ok(())
+    }
+
+    fn record_promise(
+        &self,
+        element: Node<'_>,
+        source: &str,
+        facts: &mut StaticFactsParts,
+    ) -> Result<(), RiftError> {
+        use super::{StaticValue, StaticValueKind};
+        if self.generic == Some(element.kind_id()) {
+            let name = element.child_by_field_id(self.name);
+            if name.and_then(|name| text(name, source))
+                == Some(EcmaScriptWellKnownName::Promise.as_str())
+                && let Some(shapes) = &self.type_shapes
+            {
+                let mut cursor = element.walk();
+                let arguments = element
+                    .named_children(&mut cursor)
+                    .find(|child| child.kind_id() == shapes.array[2]);
+                if let Some(arguments) = arguments.filter(|args| args.named_child_count() == 1)
+                    && let Some(value) = arguments.named_child(0)
+                    && let Some(name) = name
+                {
+                    facts.values.push(StaticValue {
+                        range: byte_range(name)?,
+                        value: byte_range(value)?,
+                        alternative: None,
+                        kind: StaticValueKind::Promise,
+                    });
+                }
+            }
+        }
+        if self.function_scopes.contains(&element.kind_id()) {
+            let mut cursor = element.walk();
+            if element
+                .children(&mut cursor)
+                .any(|child| EcmaScriptKeyword::Async.matches(child.kind()))
+                && let Some(owner) = self.function_owner(element)?
+            {
+                facts.values.push(StaticValue {
+                    range: owner,
+                    value: owner,
+                    alternative: None,
+                    kind: StaticValueKind::Async,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn record_value(
+        &self,
+        element: Node<'_>,
+        source: &str,
+        facts: &mut StaticFactsParts,
+    ) -> Result<(), RiftError> {
+        use super::{StaticValue, StaticValueKind as Form};
+        if element.has_error() {
+            return Ok(());
+        }
+        let kind = match EcmaScriptNodeKind::parse(element.kind()) {
+            Some(EcmaScriptNodeKind::ParenthesizedExpression) => Form::Parenthesized,
+            Some(EcmaScriptNodeKind::NonNullExpression) => Form::NonNull,
+            Some(EcmaScriptNodeKind::AwaitExpression) => Form::Await,
+            Some(EcmaScriptNodeKind::AsExpression | EcmaScriptNodeKind::TypeAssertion) => {
+                Form::Assertion
+            }
+            Some(EcmaScriptNodeKind::SatisfiesExpression) => Form::Satisfies,
+            Some(EcmaScriptNodeKind::TernaryExpression) => Form::Conditional,
+            Some(EcmaScriptNodeKind::BinaryExpression) => {
+                match element
+                    .child_by_field_name("operator")
+                    .and_then(|operator| text(operator, source))
+                    .and_then(EcmaScriptToken::parse)
+                {
+                    Some(EcmaScriptToken::Coalesce) => Form::Coalesce,
+                    Some(EcmaScriptToken::Or) => Form::Or,
+                    _ => return Ok(()),
+                }
+            }
+            _ => return Ok(()),
+        };
+        let (value, alternative) = match kind {
+            Form::Assertion => {
+                let written = if EcmaScriptNodeKind::TypeAssertion.matches(element.kind()) {
+                    element
+                        .named_child(0)
+                        .and_then(|arguments| arguments.named_child(0))
+                } else {
+                    element.named_child(1)
+                };
+                (written, None)
+            }
+            Form::Conditional => (
+                element.child_by_field_name("consequence"),
+                element.child_by_field_name("alternative"),
+            ),
+            Form::Coalesce | Form::Or => (
+                element.child_by_field_id(self.left),
+                element.child_by_field_id(self.right),
+            ),
+            _ => (element.named_child(0), None),
+        };
+        if let Some(value) = value {
+            facts.values.push(StaticValue {
+                range: byte_range(element)?,
+                value: byte_range(value)?,
+                alternative: alternative.map(byte_range).transpose()?,
+                kind,
+            });
+        }
+        Ok(())
     }
 
     fn record_member(
@@ -1841,6 +2200,41 @@ impl Kinds {
         Ok(())
     }
 
+    /// Records the component an opening tag names as a read and a call, like `Item({})`.
+    /// A name in lower case or with a hyphen is an element of the page, not a value.
+    fn record_jsx(
+        &self,
+        opening: Node<'_>,
+        source: &str,
+        facts: &mut StaticFactsParts,
+    ) -> Result<(), RiftError> {
+        let Some(name) = opening.child_by_field_id(self.name) else {
+            return Ok(());
+        };
+        if opening.has_error() || name.is_missing() || !self.receiver(name) {
+            return Ok(());
+        }
+        if name.kind_id() == self.identifier
+            && text(name, source).is_some_and(|name| {
+                name.starts_with(|c: char| c.is_ascii_lowercase()) || name.contains('-')
+            })
+        {
+            return Ok(());
+        }
+        let shape = if name.kind_id() == self.identifier {
+            // The walk records the read of a member name, and leaves out a name in a tag.
+            facts.references.push(StaticReference {
+                target: byte_range(name)?,
+                role: rift_core::ReferenceRole::Read,
+            });
+            StaticCallee::Direct
+        } else {
+            self.member(name)?
+        };
+        facts.calls.push(call(opening, name, shape)?);
+        Ok(())
+    }
+
     fn record_call(
         &self,
         visited: Visited<'_, '_>,
@@ -1945,9 +2339,7 @@ impl Kinds {
         // or the constructed class names their members.
         let receiver = syntax_element
             .child_by_field_id(self.object)
-            .filter(|receiver| {
-                self.receiver(*receiver) || [self.call, self.new].contains(&receiver.kind_id())
-            });
+            .filter(|receiver| !receiver.is_missing());
         let member = syntax_element
             .child_by_field_id(self.property)
             .filter(|member| {

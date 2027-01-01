@@ -20,6 +20,7 @@ use crate::ModulePlacementInput;
 
 pub(crate) mod cache;
 pub(crate) mod commonjs;
+mod compiler_options;
 mod entry;
 mod internal_modules;
 mod observations;
@@ -27,6 +28,7 @@ mod resolution;
 mod scoped_assignment_properties;
 mod scoped_returns;
 
+pub(crate) use compiler_options::{MappedPaths, ModuleReader, PackageLookup, PackageOptions};
 use entry::Entry;
 pub(super) use entry::build_paths;
 pub(crate) use entry::{
@@ -1470,20 +1472,6 @@ fn export_subpath_is_valid(path: &str) -> bool {
             .all(|segment| !matches!(segment, "" | "." | ".." | "node_modules"))
 }
 
-/// The captured package's unconditional export of its root.
-pub(crate) fn direct_root_export(manifest: &str) -> Option<ProjectPath> {
-    #[derive(Deserialize)]
-    struct RootExport {
-        exports: Exports,
-    }
-
-    let metadata = serde_json::from_str::<RootExport>(manifest).ok()?;
-    let path = metadata.exports.direct_root()?.strip_prefix("./")?;
-    export_subpath_is_valid(path)
-        .then(|| ProjectPath::new(path).ok())
-        .flatten()
-}
-
 fn entry_path(metadata: &PackageMetadata, language: ShippedLanguage) -> Option<ProjectPath> {
     let target = entry_target(metadata, language)?;
     let path = ProjectPath::new(target.strip_prefix("./").unwrap_or(target)).ok()?;
@@ -1829,42 +1817,132 @@ enum CapturedPackageImports {
     Unresolved(de::IgnoredAny),
 }
 
-type ImportTargets = [[Option<String>; 2]; 2];
+/// The path a target gives each [`Loader`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+struct LoadedPaths {
+    module: Option<String>,
+    common_js: Option<String>,
+}
+
+impl LoadedPaths {
+    fn selected(
+        target: &ExportTarget,
+        types: bool,
+        conditions: impl Fn(Loader) -> &'static [PackageCondition<'static>],
+    ) -> Self {
+        let path = |loader| {
+            let selected = target.selected_target(types, conditions(loader));
+            selected.map(str::to_owned)
+        };
+        Self {
+            module: path(Loader::Module),
+            common_js: path(Loader::CommonJs),
+        }
+    }
+
+    fn of(&self, loader: Loader) -> Option<&str> {
+        match loader {
+            Loader::Module => self.module.as_deref(),
+            Loader::CommonJs => self.common_js.as_deref(),
+        }
+    }
+}
+
+/// What one key of a manifest gives each [`ModuleReader`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+struct RouteTargets {
+    node: LoadedPaths,
+    typescript: LoadedPaths,
+    bundler: LoadedPaths,
+    /// The conditions the target writes.
+    conditions: BTreeSet<String>,
+}
+
+impl RouteTargets {
+    fn retained_size<T: get_size2::GetSizeTracker>(&self, mut tracker: T) -> (usize, T) {
+        use get_size2::GetSize as _;
+        let mut bytes = rift_protocol::btree_material_bytes::<String, ()>(self.conditions.len());
+        for paths in [&self.node, &self.typescript, &self.bundler] {
+            for path in [&paths.module, &paths.common_js] {
+                let (path, next) = path.get_heap_size_with_tracker(tracker);
+                bytes = bytes.saturating_add(path);
+                tracker = next;
+            }
+        }
+        for name in &self.conditions {
+            let (name, next) = name.get_heap_size_with_tracker(tracker);
+            bytes = bytes.saturating_add(name);
+            tracker = next;
+        }
+        (bytes, tracker)
+    }
+
+    fn of(target: &ExportTarget) -> Self {
+        let follows_node = |language| move |loader| consumer_conditions(language, loader);
+        Self {
+            node: LoadedPaths::selected(target, false, follows_node(ShippedLanguage::JavaScript)),
+            typescript: LoadedPaths::selected(
+                target,
+                true,
+                follows_node(ShippedLanguage::TypeScript),
+            ),
+            bundler: LoadedPaths::selected(target, true, bundler_conditions),
+            conditions: target.condition_names(),
+        }
+    }
+
+    /// The path this gives `reader`, whose configuration adds the conditions `added`. A target
+    /// that writes one of these gives none.
+    fn path(&self, reader: ModuleReader, added: &[String]) -> Option<&str> {
+        if added.iter().any(|name| self.conditions.contains(name)) {
+            return None;
+        }
+        match reader {
+            ModuleReader::Node(loader) => self.node.of(loader),
+            ModuleReader::TypeScript(loader) => self.typescript.of(loader),
+            ModuleReader::Bundler(loader) => self.bundler.of(loader),
+            ModuleReader::Unstated(loader) => {
+                let path = self.bundler.of(loader)?;
+                (self.typescript.of(loader) == Some(path)).then_some(path)
+            }
+            ModuleReader::Folders => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-struct PackageImportPattern {
+struct RoutePattern {
     prefix: String,
     suffix: String,
-    targets: ImportTargets,
+    targets: RouteTargets,
 }
 
-/// The captured package's own import aliases. No alias leaves this package.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub(crate) struct PackageImports {
-    exact: BTreeMap<String, ImportTargets>,
-    patterns: Vec<PackageImportPattern>,
+/// The `imports` or the `exports` of a package manifest by their keys. No route leaves the
+/// package.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct PackageRoutes {
+    exact: BTreeMap<String, RouteTargets>,
+    patterns: Vec<RoutePattern>,
 }
 
-impl PackageImports {
+impl PackageRoutes {
     pub(crate) fn retained_size<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
         use get_size2::GetSize as _;
         let (exact, tracker) =
-            rift_protocol::retained_map_material(&self.exact, tracker, |targets, tracker| {
-                targets.get_heap_size_with_tracker(tracker)
-            });
+            rift_protocol::retained_map_material(&self.exact, tracker, RouteTargets::retained_size);
         self.patterns.iter().fold(
             (
                 exact.saturating_add(
                     self.patterns
                         .capacity()
-                        .saturating_mul(std::mem::size_of::<PackageImportPattern>()),
+                        .saturating_mul(std::mem::size_of::<RoutePattern>()),
                 ),
                 tracker,
             ),
             |(bytes, tracker), pattern| {
                 let (prefix, tracker) = pattern.prefix.get_heap_size_with_tracker(tracker);
                 let (suffix, tracker) = pattern.suffix.get_heap_size_with_tracker(tracker);
-                let (target, tracker) = pattern.targets.get_heap_size_with_tracker(tracker);
+                let (target, tracker) = pattern.targets.retained_size(tracker);
                 (
                     bytes
                         .saturating_add(prefix)
@@ -1876,60 +1954,81 @@ impl PackageImports {
         )
     }
 
+    /// The private imports of the root manifest.
     pub(crate) fn captured(input: &ModulePlacementInput<'_>) -> Option<Self> {
-        let imports = match input.namespace() {
-            SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. } => {
-                captured_metadata(input)?.imports
+        if input.namespace().is_local() {
+            Self::stated_imports(root_manifest(input)?)
+        } else {
+            Self::imports(captured_metadata(input)?.imports?)
+        }
+    }
+
+    /// The private imports the text of a manifest states.
+    pub(crate) fn stated_imports(manifest: &str) -> Option<Self> {
+        let manifest = serde_json::from_str::<ImportingManifest>(manifest).ok()?;
+        Self::imports(manifest.imports?)
+    }
+
+    /// The exports the text of a manifest states. Exports that cannot be read name no file.
+    pub(crate) fn stated_exports(manifest: &str) -> Self {
+        #[derive(Deserialize)]
+        struct ExportingManifest {
+            exports: Exports,
+        }
+
+        match serde_json::from_str::<ExportingManifest>(manifest).map(|manifest| manifest.exports) {
+            Ok(Exports::Direct(path)) => Self::of(
+                vec![(PACKAGE_ROOT_KEY.to_owned(), ExportTarget::Direct(path))],
+                PACKAGE_ROOT_KEY,
+            ),
+            Ok(Exports::Subpaths(routes)) => Self::of(routes.0, PACKAGE_ROOT_KEY),
+            Err(_) => Self::default(),
+        }
+    }
+
+    fn imports(imports: CapturedPackageImports) -> Option<Self> {
+        match imports {
+            CapturedPackageImports::Routes(routes) => {
+                Some(Self::of(routes.0, PRIVATE_IMPORT_PREFIX))
             }
-            SymbolNamespace::Local
-            | SymbolNamespace::NamedLocal { .. }
-            | SymbolNamespace::ProfileLocal { .. }
-            | SymbolNamespace::NamedProfileLocal { .. } => {
-                let manifest = root_manifest(input)?;
-                serde_json::from_str::<ImportingManifest>(manifest)
-                    .ok()?
-                    .imports
-            }
-        };
-        let CapturedPackageImports::Routes(routes) = imports? else {
-            return None;
-        };
-        let mut exact = BTreeMap::new();
-        let mut patterns = Vec::new();
-        for (key, target) in routes.0 {
-            let Some(name) = key.strip_prefix('#') else {
+            CapturedPackageImports::Unresolved(_) => None,
+        }
+    }
+
+    /// The routes whose keys start with `prefix`: `#` before a private import, and `.` before
+    /// the subpath of an export or alone for the package itself.
+    fn of(routes: Vec<(String, ExportTarget)>, prefix: &str) -> Self {
+        let mut read = Self::default();
+        for (key, target) in routes {
+            let Some(name) = key.strip_prefix(prefix) else {
                 continue;
             };
-            let targets =
-                [ShippedLanguage::JavaScript, ShippedLanguage::TypeScript].map(|language| {
-                    [Loader::Module, Loader::CommonJs].map(|loader| {
-                        target
-                            .selected_target(
-                                language == ShippedLanguage::TypeScript,
-                                consumer_conditions(language, loader),
-                            )
-                            .map(str::to_owned)
-                    })
-                });
-            if let Some((prefix, suffix)) = name.split_once('*') {
-                if !suffix.contains('*') && export_subpath_is_valid(&format!("{prefix}x{suffix}")) {
-                    patterns.push(PackageImportPattern {
-                        prefix: format!("#{prefix}"),
+            let targets = RouteTargets::of(&target);
+            let is_root = prefix == PACKAGE_ROOT_KEY && name.is_empty();
+            let name = if prefix == PACKAGE_ROOT_KEY {
+                name.strip_prefix('/').unwrap_or_default()
+            } else {
+                name
+            };
+            if let Some((before, suffix)) = name.split_once('*') {
+                if !suffix.contains('*') && export_subpath_is_valid(&format!("{before}x{suffix}")) {
+                    read.patterns.push(RoutePattern {
+                        prefix: key[..key.len() - suffix.len() - "*".len()].to_owned(),
                         suffix: suffix.to_owned(),
                         targets,
                     });
                 }
-            } else if export_subpath_is_valid(name) {
-                exact.insert(key, targets);
+            } else if is_root || export_subpath_is_valid(name) {
+                read.exact.insert(key, targets);
             }
         }
-        patterns.sort_by_key(|pattern| {
+        read.patterns.sort_by_key(|pattern| {
             std::cmp::Reverse((
                 pattern.prefix.len(),
                 pattern.prefix.len() + pattern.suffix.len(),
             ))
         });
-        Some(Self { exact, patterns })
+        read
     }
 
     /// Whether the manifest spells this complete import specifier.
@@ -1937,33 +2036,68 @@ impl PackageImports {
         self.exact.contains_key(specifier)
     }
 
+    /// Whether the package itself is one file for every consumer that reads `exports`.
+    pub(crate) fn has_unconditional_entry(&self) -> bool {
+        let entry = self.exact.get(PACKAGE_ROOT_KEY);
+        entry.is_some_and(|targets| targets.conditions.is_empty())
+    }
+
+    /// The file of a private import, in the folder of the manifest. `added` are the
+    /// conditions the configuration of the reader adds.
     pub(crate) fn destination(
         &self,
         specifier: &str,
-        typescript: bool,
-        require: bool,
+        reader: ModuleReader,
+        added: &[String],
+        charge: impl FnMut(),
+    ) -> Option<ProjectPath> {
+        export_subpath_is_valid(specifier.strip_prefix(PRIVATE_IMPORT_PREFIX)?)
+            .then(|| self.route(specifier, reader, added, charge))?
+    }
+
+    /// The file an export gives `reader`, in the folder of the manifest. An empty `subpath`
+    /// names the package itself.
+    pub(crate) fn exported(
+        &self,
+        subpath: &str,
+        reader: ModuleReader,
+        added: &[String],
+        charge: impl FnMut(),
+    ) -> Option<ProjectPath> {
+        if subpath.is_empty() {
+            return self.route(PACKAGE_ROOT_KEY, reader, added, charge);
+        }
+        export_subpath_is_valid(subpath).then(|| {
+            self.route(
+                &format!("{PACKAGE_ROOT_KEY}/{subpath}"),
+                reader,
+                added,
+                charge,
+            )
+        })?
+    }
+
+    fn route(
+        &self,
+        key: &str,
+        reader: ModuleReader,
+        added: &[String],
         mut charge: impl FnMut(),
     ) -> Option<ProjectPath> {
         charge();
-        if !export_subpath_is_valid(specifier.strip_prefix('#')?) {
-            return None;
-        }
-        let chosen = |targets: &ImportTargets| {
-            targets[usize::from(typescript)][usize::from(require)].clone()
-        };
-        let path = if let Some(targets) = self.exact.get(specifier) {
-            chosen(targets)?
+        let path = if let Some(targets) = self.exact.get(key) {
+            targets.path(reader, added)?.to_owned()
         } else {
             let mut selected = None;
             for pattern in &self.patterns {
                 charge();
-                if let Some(matched) = specifier
+                if let Some(matched) = key
                     .strip_prefix(&pattern.prefix)
                     .and_then(|suffix| suffix.strip_suffix(&pattern.suffix))
                     .filter(|matched| !matched.is_empty())
                 {
-                    let target = chosen(&pattern.targets)?;
-                    selected = expanded_pattern(&target, matched, EXPANDED_TARGET_BYTES_MAX);
+                    let target = pattern.targets.path(reader, added)?;
+                    selected = expanded_pattern(target, matched, EXPANDED_TARGET_BYTES_MAX);
                     break;
                 }
             }
@@ -1975,6 +2109,11 @@ impl PackageImports {
             .flatten()
     }
 }
+
+/// The character every private import starts with.
+const PRIVATE_IMPORT_PREFIX: &str = "#";
+/// The key of the package itself in `exports`, which starts the key of each subpath too.
+const PACKAGE_ROOT_KEY: &str = ".";
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -2178,7 +2317,9 @@ impl<'a> PackageCondition<'a> {
 }
 
 /// How a static consumer loads a module. Node matches exactly one of `import` and `require`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, Deserialize,
+)]
 pub(crate) enum Loader {
     Module,
     CommonJs,
@@ -2197,6 +2338,17 @@ fn consumer_conditions(
         (ShippedLanguage::TypeScript, Loader::CommonJs) => &[Standard(Node), Standard(Require)],
         (_, Loader::Module) => &[Standard(Node), Standard(Import), Standard(ModuleSync)],
         (_, Loader::CommonJs) => &[Standard(Node), Standard(Require), Standard(ModuleSync)],
+    }
+}
+
+/// The conditions TypeScript matches beside `types` and `default` where it looks for packages
+/// as a bundler does.
+fn bundler_conditions(loader: Loader) -> &'static [PackageCondition<'static>] {
+    use EcmaScriptPackageCondition::{Import, Require};
+    use PackageCondition::Standard;
+    match loader {
+        Loader::Module => &[Standard(Import)],
+        Loader::CommonJs => &[Standard(Require)],
     }
 }
 
@@ -2409,6 +2561,25 @@ impl ExportTarget {
         false
     }
 
+    /// Every condition written in the target.
+    fn condition_names(&self) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        let mut pending = vec![self];
+        while let Some(target) = pending.pop() {
+            match target {
+                Self::Direct(_) | Self::Unresolved(_) => {}
+                Self::Alternatives(targets) => pending.extend(targets),
+                Self::Conditions(conditions) => {
+                    for (name, target) in &conditions.0 {
+                        names.insert(name.clone());
+                        pending.push(target);
+                    }
+                }
+            }
+        }
+        names
+    }
+
     fn selected_target(&self, types: bool, selected: &[PackageCondition<'_>]) -> Option<&str> {
         match self.select(types, selected, false) {
             SelectedTarget::Path { path, .. } => Some(path),
@@ -2614,15 +2785,7 @@ fn declaration_anchors_in(
     let syntax = file.syntax;
     let source = file.source;
     let module = module.map(|name| SymbolPath::module_specifier(name, Vec::new()));
-    let mut paths = BTreeMap::<String, SymbolPath>::new();
-    if let Some(module) = &module {
-        // An export assignment whose name a module-scope declaration takes is declared
-        // under `exports`, the module's own object.
-        paths.insert(
-            EXPORTS_NAME.to_owned(),
-            module.clone().child(EXPORTS_NAME.to_owned()),
-        );
-    }
+    let mut paths = module_scope_paths(input, syntax, module.as_ref());
     let mut anchors = BTreeMap::new();
     let conflicts = assignment_name_conflicts(syntax, source);
     let assignments = syntax
@@ -2711,6 +2874,33 @@ fn declaration_anchors_in(
         anchors.insert(".".to_owned(), identity);
     }
     anchors
+}
+
+/// The paths a module has before its declarations are read, by the qualified name that a
+/// declaration below them states as its container.
+fn module_scope_paths(
+    input: &ModulePlacementInput<'_>,
+    syntax: &SyntaxFacts,
+    module: Option<&SymbolPath>,
+) -> BTreeMap<String, SymbolPath> {
+    let mut paths = BTreeMap::<String, SymbolPath>::new();
+    if let Some(module) = module {
+        // An export assignment whose name a module-scope declaration takes is declared
+        // under `exports`, the module's own object.
+        paths.insert(
+            EXPORTS_NAME.to_owned(),
+            module.clone().child(EXPORTS_NAME.to_owned()),
+        );
+        // In a project's own files, what `declare global` adds stands below the module that
+        // writes it. Several modules can add to one interface, each at its own address.
+        if input.namespace().is_local()
+            && ShippedLanguage::of(syntax.language()).is_some_and(ShippedLanguage::is_typescript)
+        {
+            let global = rift_syntax::EcmaScriptWellKnownName::Global.as_str();
+            paths.insert(global.to_owned(), module.clone().child(global.to_owned()));
+        }
+    }
+    paths
 }
 
 fn assignment_name_conflicts<'source>(

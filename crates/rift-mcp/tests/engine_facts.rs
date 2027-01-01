@@ -370,9 +370,9 @@ async fn python_embedded_engine_adds_facts_to_the_static_answer() -> TestResult 
     Ok(())
 }
 
-/// The recorded TypeScript server types an inferred return value, an object literal
-/// member, a loop variable and an array callback parameter: four calls of `area`, and the
-/// inferred types of five bindings, join the static answer.
+/// The recorded TypeScript server types an object literal member, a loop variable and
+/// an array callback parameter. Static resolution also follows the inferred return
+/// value in `total`. The engine adds the inferred types of five bindings.
 #[cfg(unix)]
 #[tokio::test]
 async fn typescript_recorded_server_adds_facts_to_the_static_answer() -> TestResult {
@@ -390,9 +390,9 @@ async fn typescript_recorded_server_adds_facts_to_the_static_answer() -> TestRes
     assert_eq!(
         counts,
         [
-            ("calls", 6, 13),
+            ("calls", 7, 13),
             // The static answer reads the `for...of` binding `shape` in `each` too.
-            ("references", 19, 23),
+            ("references", 20, 23),
             ("hasType", 2, 7),
             ("extends", 0, 0),
             ("implements", 2, 2),
@@ -400,7 +400,6 @@ async fn typescript_recorded_server_adds_facts_to_the_static_answer() -> TestRes
     );
     assert_more(&counts, &["calls", "references", "hasType"]);
     for (from, to) in [
-        ("main#total", "shapes#Square/area"),
         ("main#each", "shapes#Square/area"),
         ("main#lookup", "shapes#Circle/area"),
         ("main#mapped", "shapes#Circle/area"),
@@ -412,6 +411,14 @@ async fn typescript_recorded_server_adds_facts_to_the_static_answer() -> TestRes
             "a reference from another file is resolved in its opened document"
         );
     }
+    assert_eq!(
+        engine.providers("calls", "main#total", "shapes#Square/area"),
+        ["lsp", "static"]
+    );
+    assert_eq!(
+        engine.providers("references", "main#total", "shapes#Square/area"),
+        ["lsp"]
+    );
     for (from, to) in [
         ("main#fallback", "shapes#Square"),
         ("main#total/shape", "shapes#Square"),
@@ -560,8 +567,11 @@ async fn live_typescript_language_server_adds_facts_to_the_static_answer() -> Te
     server_task.await?;
     let counts = assert_engine_rule(&static_facts, &engine, "lsp");
     assert_more(&counts, &["calls", "references", "hasType"]);
+    assert_eq!(
+        engine.providers("calls", "main#total", "shapes#Square/area"),
+        ["lsp", "static"]
+    );
     for (from, to) in [
-        ("main#total", "shapes#Square/area"),
         ("main#lookup", "shapes#Circle/area"),
         ("main#mapped", "shapes#Circle/area"),
     ] {

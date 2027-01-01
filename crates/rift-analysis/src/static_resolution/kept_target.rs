@@ -23,11 +23,18 @@ impl Target<'_> {
 
 impl<'source> Index<'source> {
     pub(super) fn kept_target(&self, kept: &KeptTarget) -> Option<Target<'source>> {
-        let file = self.files.names(kept.path.as_str())?.document;
+        let file = self.files.place(kept.path.as_str())?.document;
         let target = Target {
             file,
             symbol: file.facts.symbols().get(kept.place)?,
         };
-        self.files.declaring(target).map(|_| target)
+        if rift_protocol::language::ShippedLanguage::of(file.facts.language())
+            .is_some_and(rift_protocol::language::ShippedLanguage::is_ecmascript)
+        {
+            self.files.of(target)?;
+        } else {
+            self.files.declaring(target)?;
+        }
+        Some(target)
     }
 }

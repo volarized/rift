@@ -666,7 +666,7 @@ impl<'source> Forwarding<'_, '_, 'source> {
         } = *self;
         if let Some(module) = self.module(binding) {
             if binding.kind == SyntaxExportKind::All {
-                let imported = resolver.imported(file, module, work)?;
+                let imported = resolver.imported_module(file, module, work)?;
                 let names = resolver.names(imported, None, work)?;
                 let default = commonjs.then_some(DEFAULT_NAME);
                 return Some(names.written.iter().copied().chain(default).collect());
@@ -706,10 +706,10 @@ impl<'source> Forwarding<'_, '_, 'source> {
         };
         let (imported, local) = match binding.kind {
             SyntaxExportKind::Namespace => {
-                let imported = resolver.imported(file, module, work)?;
+                let imported = resolver.imported_module(file, module, work)?;
                 return Some(ResolvedExport::Module(imported.document));
             }
-            SyntaxExportKind::All => (resolver.imported(file, module, work)?, name),
+            SyntaxExportKind::All => (resolver.imported_module(file, module, work)?, name),
             SyntaxExportKind::Named | SyntaxExportKind::Default => {
                 let local = file.text(binding.local?)?;
                 (

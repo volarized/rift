@@ -8,9 +8,9 @@ use std::path::Path;
 use rift_core::ReferenceRole;
 use rift_syntax::{ByteRange, StaticBindingKind};
 
-use super::super::super::{Loader, ModuleType, binding_name, observations};
+use super::super::super::{Loader, ModuleReader, ModuleType, binding_name, observations};
 use super::{
-    NestedManifest, PackageFiles, PackageImports, PackageMetadata, PackageScopes, ProjectPath,
+    NestedManifest, PackageFiles, PackageMetadata, PackageRoutes, PackageScopes, ProjectPath,
     SelectedFile, is_foreign, nearest_scope, selected_source_is_valid,
 };
 use crate::{EnclosingDefinitions, static_resolution::commonjs_literal_require};
@@ -19,7 +19,7 @@ pub(super) fn modules(
     files: &PackageFiles<'_>,
     selected: &[SelectedFile<'_>],
     foreign: &BTreeSet<String>,
-    imports: &PackageImports,
+    imports: &PackageRoutes,
     scopes: &PackageScopes<'_>,
     metadata: &PackageMetadata,
 ) -> BTreeSet<ProjectPath> {
@@ -37,12 +37,7 @@ pub(super) fn modules(
                         .into_iter()
                         .filter(|specifier| imports.exact.contains_key(specifier.as_str()))
                         .filter_map(|specifier| {
-                            imports.destination(
-                                &specifier,
-                                false,
-                                loader == Loader::CommonJs,
-                                || {},
-                            )
+                            imports.destination(&specifier, ModuleReader::Node(loader), &[], || {})
                         }),
                 );
             }

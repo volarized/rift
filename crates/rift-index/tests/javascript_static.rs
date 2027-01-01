@@ -1205,15 +1205,13 @@ export type Shadow<Direct> = Direct;
                     .owner
                     .as_str()
                     .ends_with("direct#Direct"))
-            || (occurrence_owner(&edge).as_str().ends_with("runtime#use")
-                && edge.kinds[0] == EdgeKind::Calls
-                && edge
-                    .target
-                    .candidate
-                    .owner
-                    .as_str()
-                    .ends_with("ambient#run"))
     }));
+    assert!(has_edge(
+        &index,
+        EdgeKind::Calls,
+        "runtime#use",
+        "ambient#run"
+    ));
 }
 
 #[test]
@@ -1766,13 +1764,16 @@ export class Base {
     status.dirty()
     return ctx.parsedType
   }
-  refuse(input: string, other: Context) {
+  refuse(input: string) {
     const loose = this.loose(input)
     const unknown = missing(input)
     const picked = pick(input)
+    return [loose.parsedType, unknown.parsedType, picked.parsedType]
+  }
+  replace(input: string, other: Context) {
     let moved = this.context(input)
     moved = other
-    return [loose.parsedType, unknown.parsedType, picked.parsedType, moved.parsedType]
+    return moved.parsedType
   }
 }
 export function free() { const ctx = make('a'); return ctx.data }
@@ -1791,8 +1792,14 @@ export function free() { const ctx = make('a'); return ctx.data }
         "#Context/parsedType"
     ));
     assert!(has_edge(&index, EdgeKind::Reads, "#free", "#Context/data"));
-    // No declared return type, an unresolved callee, an overloaded callee and a name
-    // assigned again.
+    // A name assigned again keeps the type of its initializer.
+    assert!(has_edge(
+        &index,
+        EdgeKind::Reads,
+        "#Base/replace",
+        "#Context/parsedType"
+    ));
+    // No declared return type, an unresolved callee and an overloaded callee.
     assert!(!owned_occurrences(&index).into_iter().any(|edge| {
         edge.kinds[0] == EdgeKind::Reads
             && occurrence_owner(&edge).as_str().ends_with("#Base/refuse")
@@ -2163,10 +2170,13 @@ export function reassigned(storage: StateStorage | undefined, other: StateStorag
   storage = other
   return storage.getItem('d')
 }
-export function refuse(either: StateStorage | Other, list: StateStorage[] | null) {
+export function rebuilt(either: StateStorage | Other) {
   let built = new Other()
   built = either as Other
-  return [either.getItem('x'), list.getItem('y'), built.getItem('z')]
+  return built.getItem('z')
+}
+export function refuse(either: StateStorage | Other, list: StateStorage[] | null) {
+  return [either.getItem('x'), list.getItem('y')]
 }
 ";
     let (_directory, index) = workspace_with_manifest(&[("main.ts", source)], module_manifest());
@@ -2176,6 +2186,8 @@ export function refuse(either: StateStorage | Other, list: StateStorage[] | null
         ("main#result", "main#StateStorage/getItem"),
         ("main#later", "main#StateStorage/getItem"),
         ("main#reassigned", "main#StateStorage/getItem"),
+        // A binding typed only by its initializer keeps that type when it is assigned again.
+        ("main#rebuilt", "main#Other/getItem"),
     ] {
         assert!(
             has_edge(&index, EdgeKind::Calls, from, to),
@@ -2188,8 +2200,7 @@ export function refuse(either: StateStorage | Other, list: StateStorage[] | null
         "main#union",
         "main#Holder/value"
     ));
-    // Two named types and an array in a union type nothing, and a binding typed only by
-    // its initializer loses that type when it is assigned again.
+    // Two named types and an array in a union type nothing.
     assert!(!owned_occurrences(&index).into_iter().any(|edge| {
         edge.kinds[0] == EdgeKind::Calls
             && occurrence_owner(&edge).as_str().ends_with("main#refuse")
@@ -2275,7 +2286,8 @@ export function generic<T>(value: T): T { return value }
 export function use() {
   return [create().read(), create().value, create().chain().read(), maybe().read()]
 }
-export function refuse() { return [loose().read(), generic(new Item()).read(), missing().read()] }
+export function inferred() { return loose().read() }
+export function refuse() { return [generic(new Item()).read(), missing().read()] }
 ";
     let (_directory, index) = workspace_with_manifest(&[("main.ts", source)], module_manifest());
     for to in ["main#Item/read", "main#Item/chain"] {
@@ -2287,8 +2299,14 @@ export function refuse() { return [loose().read(), generic(new Item()).read(), m
         "main#use",
         "main#Item/value"
     ));
-    // No declared return type, a return type written as a type parameter and an
-    // unresolved callee.
+    // Without a written return type, the class that every `return` constructs.
+    assert!(has_edge(
+        &index,
+        EdgeKind::Calls,
+        "main#inferred",
+        "main#Item/read"
+    ));
+    // A return type written as a type parameter and an unresolved callee.
     assert!(!owned_occurrences(&index).into_iter().any(|edge| {
         edge.kinds[0] == EdgeKind::Calls
             && occurrence_owner(&edge).as_str().ends_with("main#refuse")
@@ -4464,7 +4482,7 @@ fn test_commonjs_module_values_declare_their_function_or_class() {
 }
 
 #[test]
-fn declaration_file_calls_follow_only_the_runtime_module() {
+fn declaration_file_calls_follow_the_typescript_module() {
     const MAIN: &str =
         "import { label } from './label';\nexport function run() { return label(); }\n";
     const DECLARATION: &str = "export declare function label(): string;\n";
@@ -4484,18 +4502,21 @@ fn declaration_file_calls_follow_only_the_runtime_module() {
         found.sort_by(|left, right| left.1.cmp(&right.1).then(left.0.cmp(&right.0)));
         found
     };
-    // A declaration file alone establishes no runtime binding for the call.
-    assert!(targets(&[("main.ts", MAIN), ("label.d.ts", DECLARATION)]).is_empty());
-    let runtime = "rift://symbol/javascript/label#label".to_owned();
+    let declaration = "rift://symbol/typescript/label#label".to_owned();
+    let expected = [
+        (EdgeKind::Calls, declaration.clone()),
+        (EdgeKind::Imports, declaration),
+    ];
+    assert_eq!(
+        targets(&[("main.ts", MAIN), ("label.d.ts", DECLARATION)]),
+        expected
+    );
     assert_eq!(
         targets(&[
             ("main.ts", MAIN),
             ("label.d.ts", DECLARATION),
             ("label.js", "export function label() { return 'x'; }\n"),
         ]),
-        [
-            (EdgeKind::Calls, runtime.clone()),
-            (EdgeKind::Imports, runtime),
-        ]
+        expected
     );
 }

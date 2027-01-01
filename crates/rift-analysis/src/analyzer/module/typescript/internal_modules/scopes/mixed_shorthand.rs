@@ -88,9 +88,9 @@ impl<'source> FileScopes<'source> {
         let evidence = MixedLiteralEvidence {
             owners: LiteralOwners::new(file, facts, anchors),
             returned: facts
-                .returned_objects()
+                .returned_values()
                 .iter()
-                .filter_map(|&(_, body)| body)
+                .filter_map(|&(_, value)| value.object())
                 .collect(),
             value_accesses,
         };

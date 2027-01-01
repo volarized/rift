@@ -71,6 +71,7 @@ fn answer<'table>(
         | Question::Part(_)
         | Question::Tree(_)
         | Question::Export(..)
+        | Question::Result(..)
         | Question::Module(..)
         | Question::Declaration(..)
         | Question::Bindings(_)

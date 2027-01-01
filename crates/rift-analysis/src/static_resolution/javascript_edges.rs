@@ -493,7 +493,7 @@ impl<'source> Index<'source> {
             } = binding.kind
                 && self.builtin_require(file, require.start, work)
             {
-                let imported = self.javascript_namespace_import(file, binding.name, module, work);
+                let imported = self.javascript_require_import(file, binding.name, module, work);
                 let site = (binding.name, module);
                 self.record_module_import(file, site, imported, work, result);
             }
@@ -718,18 +718,29 @@ impl<'source> Index<'source> {
                 )
             })?
         };
-        let [left, right] = pair;
-        let (typed, namespace) = match (
-            left.symbol.syntax_element_kind,
-            right.symbol.syntax_element_kind,
-        ) {
-            (_, Some(left_kind)) if EcmaScriptNodeKind::InternalModule.matches(left_kind) => {
-                (left, right)
-            }
-            (Some(left_kind), _) if EcmaScriptNodeKind::InternalModule.matches(left_kind) => {
-                (right, left)
-            }
-            _ => return None,
+        let (typed, _) = self.typescript_type_and_namespace(pair)?;
+        let mut occurrence = self.occurrence(file, range, range, ReferenceRole::Type, typed)?;
+        occurrence.edge_from = self
+            .javascript_assignment_reference_from(file, range, ReferenceRole::Type, work)
+            .or_else(|| self.javascript_module_from(file, range, work));
+        Some(occurrence)
+    }
+
+    /// The type and the namespace of a pair that shares one identity.
+    fn typescript_type_and_namespace(
+        &self,
+        [left, right]: [Target<'source>; 2],
+    ) -> Option<(Target<'source>, Target<'source>)> {
+        let is_namespace = |target: Target<'_>| {
+            let kind = target.symbol.syntax_element_kind;
+            kind.is_some_and(|kind| EcmaScriptNodeKind::InternalModule.matches(kind))
+        };
+        let (typed, namespace) = if is_namespace(right) {
+            (left, right)
+        } else if is_namespace(left) {
+            (right, left)
+        } else {
+            return None;
         };
         if !matches!(
             typed
@@ -749,11 +760,33 @@ impl<'source> Index<'source> {
         {
             return None;
         }
-        let mut occurrence = self.occurrence(file, range, range, ReferenceRole::Type, typed)?;
-        occurrence.edge_from = self
-            .javascript_assignment_reference_from(file, range, ReferenceRole::Type, work)
-            .or_else(|| self.javascript_module_from(file, range, work));
-        Some(occurrence)
+        Some((typed, namespace))
+    }
+
+    /// The namespace that the module `specifier` exports under `name` beside a type of that
+    /// name, for a qualified type such as `Sheet.Options`.
+    pub(super) fn typescript_imported_namespace(
+        &self,
+        file: &File<'source>,
+        specifier: &str,
+        name: &str,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        if !ShippedLanguage::of(file.document.facts.language())
+            .is_some_and(ShippedLanguage::is_typescript)
+        {
+            return None;
+        }
+        let exports = javascript_exports::Exports {
+            files: &self.files,
+            modes: &self.javascript,
+            names: None,
+        };
+        let pair = exports
+            .imported_module(file, specifier, work)?
+            .typescript_direct_namespace_export_pair(name)?;
+        let (_, namespace) = self.typescript_type_and_namespace(pair)?;
+        Some(namespace)
     }
 
     /// Selects the alias contribution for a direct TypeScript reference to an established
@@ -1162,6 +1195,28 @@ impl<'source> Index<'source> {
         Some(occurrence)
     }
 
+    fn javascript_require_import(
+        &self,
+        file: &File<'source>,
+        range: ByteRange,
+        module: ByteRange,
+        work: &mut Work,
+    ) -> Option<StaticOccurrence> {
+        let path = super::javascript_exports::relative_path(
+            file.document.path.as_str(),
+            file.text(module)?,
+            work,
+        )?;
+        let imported = super::javascript_exports::module_file_with_runtime_observations(
+            &self.files,
+            &self.javascript,
+            &path,
+            false,
+            true,
+        )?;
+        self.javascript_import_module_occurrence(file, range, imported, work)
+    }
+
     fn javascript_namespace_import(
         &self,
         file: &File<'source>,
@@ -1186,7 +1241,7 @@ impl<'source> Index<'source> {
             file.text(module)?,
             work,
         )?;
-        let imported = self.edge_javascript_module(&path)?;
+        let imported = self.edge_javascript_module(file, &path)?;
         self.javascript_import_module_occurrence(file, range, imported, work)
     }
 
@@ -1252,15 +1307,18 @@ impl<'source> Index<'source> {
             file.text(module)?,
             work,
         )?;
-        let written = match self.edge_javascript_module(&path) {
-            Some(written) if written.document.path == terminal.file.path => return None,
-            Some(written) => written,
-            None if file
-                .document
-                .path
-                .as_str()
-                .ends_with(EcmaScriptExtension::Dts.as_str()) =>
-            {
+        let declaration = EcmaScriptExtension::Dts.as_str();
+        let from_declaration = file.document.path.as_str().ends_with(declaration);
+        let written = match self.edge_javascript_module(file, &path) {
+            Some(written) => {
+                let declaration_import =
+                    from_declaration && written.document.path.as_str().ends_with(declaration);
+                if written.document.path == terminal.file.path && !declaration_import {
+                    return None;
+                }
+                written
+            }
+            None if from_declaration => {
                 super::javascript_exports::module_file(&self.files, &self.javascript, &path, true)?
             }
             None => return None,
@@ -1619,7 +1677,7 @@ impl<'source> Index<'source> {
             );
         }
         if kind != ImportKind::Require
-            && let Some(imported) = javascript_exports::workspace_import_file(
+            && let Some(imported) = javascript_exports::package_module_file(
                 &self.files,
                 &self.javascript,
                 file,
@@ -1670,13 +1728,21 @@ impl<'source> Index<'source> {
             {
                 return None;
             }
-            javascript_exports::module_file_with_runtime_observations(
-                &self.files,
-                &self.javascript,
-                &path,
-                false,
-                kind == ImportKind::Require,
-            )
+            ShippedLanguage::of(file.document.facts.language())
+                .is_some_and(ShippedLanguage::is_typescript)
+                .then(|| {
+                    javascript_exports::typed_module(&self.files, &self.javascript, file, &path)
+                })
+                .flatten()
+                .or_else(|| {
+                    javascript_exports::module_file_with_runtime_observations(
+                        &self.files,
+                        &self.javascript,
+                        &path,
+                        false,
+                        kind == ImportKind::Require,
+                    )
+                })
         }?;
         imported.document.placement.logical_identity(".")?;
         Some(imported)

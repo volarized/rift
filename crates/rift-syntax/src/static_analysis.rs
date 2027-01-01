@@ -201,6 +201,58 @@ pub struct StaticMember {
     pub member: Option<ByteRange>,
 }
 
+/// A value expression whose class follows another written range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StaticValue {
+    /// Complete expression.
+    pub range: ByteRange,
+    /// Value inside the expression.
+    pub value: ByteRange,
+    /// Other branch of a value selection.
+    pub alternative: Option<ByteRange>,
+    /// Syntactic form of the expression.
+    pub kind: StaticValueKind,
+}
+
+/// Forms that preserve or select a value's class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum StaticValueKind {
+    /// Parentheses preserve the inner value.
+    Parenthesized,
+    /// A non-null assertion preserves the inner value.
+    NonNull,
+    /// Awaiting selects the fulfilled value.
+    Await,
+    /// A written Promise type argument.
+    Promise,
+    /// An async function's declaration name.
+    Async,
+    /// A written type assertion selects the stated type.
+    Assertion,
+    /// A satisfies expression preserves its value.
+    Satisfies,
+    /// A conditional requires equal branch classes.
+    Conditional,
+    /// Nullish coalescing requires equal non-null classes.
+    Coalesce,
+    /// Logical or requires equal non-null classes.
+    Or,
+    /// A property selected from an initializer.
+    DestructuredValue,
+    /// A property selected from a named parameter type.
+    DestructuredType,
+    /// A property type written in an inline parameter type.
+    DestructuredInline,
+    /// A loop binding takes an iterable's element.
+    ForOf,
+    /// A numeric subscript takes an array element.
+    Index,
+    /// A written array type and its element.
+    ArrayElement,
+    /// A written Map type's value argument.
+    MapValue,
+}
+
 /// Authored names of two callable members assigned the same function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticMemberAlias {
@@ -788,6 +840,46 @@ pub enum StaticFunctionContext {
     Returned(ByteRange),
 }
 
+/// What one `return` of an ECMAScript function gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum StaticReturn {
+    /// No value that has members: `return;`, `return null` or `return undefined`.
+    Nothing,
+    /// This object literal.
+    Object(ByteRange),
+    /// An instance of the class written here, from a function that states no result type.
+    Instance(ByteRange),
+    /// Any other value.
+    Other,
+}
+
+impl StaticReturn {
+    /// The object literal that is returned.
+    #[must_use]
+    pub const fn object(self) -> Option<ByteRange> {
+        match self {
+            Self::Object(object) => Some(object),
+            Self::Nothing | Self::Instance(_) | Self::Other => None,
+        }
+    }
+
+    /// The class of the instance that is returned, as written.
+    pub(crate) const fn instance(self) -> Option<ByteRange> {
+        match self {
+            Self::Instance(class) => Some(class),
+            Self::Nothing | Self::Object(_) | Self::Other => None,
+        }
+    }
+
+    /// The part of the source that the value names.
+    pub(crate) const fn range(self) -> Option<ByteRange> {
+        match self {
+            Self::Object(range) | Self::Instance(range) => Some(range),
+            Self::Nothing | Self::Other => None,
+        }
+    }
+}
+
 /// An unannotated function parameter in an object literal assigned to a typed member.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticMemberCallback {
@@ -881,6 +973,8 @@ pub struct StaticFactsParts {
     pub javascript_documented_types: Vec<ByteRange>,
     /// Receiver and property spans for member expressions.
     pub members: Vec<StaticMember>,
+    /// Value expressions collected during the syntax walk.
+    pub values: Vec<StaticValue>,
     /// Callable member aliases established from assignment chains.
     pub member_aliases: Vec<StaticMemberAlias>,
     /// Declaration names and their explicit named type annotations.
@@ -947,9 +1041,9 @@ pub struct StaticFactsParts {
     pub body_members: Vec<StaticBodyMember>,
     /// Object branches of unions in wrapped aliases and callable return types.
     pub typescript_union_branches: Vec<StaticTypeUnionBranch>,
-    /// What each `return` of a function returns, by the name of the declaration the
-    /// function belongs to: the object literal it returns, or none for any other value.
-    pub returned_objects: Vec<(ByteRange, Option<ByteRange>)>,
+    /// What each `return` of a function gives, by the name of the declaration the function
+    /// belongs to.
+    pub returned_values: Vec<(ByteRange, StaticReturn)>,
     /// Returned JavaScript objects with only written bare named properties.
     pub plain_return_objects: Vec<ByteRange>,
     /// Named function and literal body for each written object branch of a conditional return.
@@ -1009,7 +1103,8 @@ pub struct StaticFactsParts {
     /// Rust path calls and the range of their first argument, which selects the
     /// implementation of a `Trait::method(value, ..)` call.
     pub receiver_arguments: Vec<(ByteRange, ByteRange)>,
-    /// Python loop statements, whose bodies run again after their later statements.
+    /// Python, JavaScript and TypeScript loop statements, whose bodies run again after their
+    /// later statements.
     pub loops: Vec<ByteRange>,
     /// Python lambda, comprehension and generator expression scopes, whose bodies can run
     /// after later statements of the enclosing scope.
@@ -1036,7 +1131,7 @@ pub struct StaticFactsParts {
     pub python_keyword_arguments: Vec<(ByteRange, ByteRange)>,
     /// Python names checked for a non-`None` value and the bodies the checks admit.
     pub non_none_guards: Vec<(ByteRange, ByteRange)>,
-    /// Python `isinstance` checks of a plain name.
+    /// Python `isinstance` checks of a plain name, and `instanceof` checks of a name or member.
     pub class_checks: Vec<PythonClassCheck>,
     /// The values Python functions without a return annotation return, by the function name.
     pub python_returns: Vec<PythonReturn>,
@@ -1057,6 +1152,7 @@ crate::extract::row_lists! {
         references,
         javascript_documented_types,
         members,
+        values,
         member_aliases,
         declared_types,
         type_signatures,
@@ -1088,7 +1184,7 @@ crate::extract::row_lists! {
         object_members,
         body_members,
         typescript_union_branches,
-        returned_objects,
+        returned_values,
         plain_return_objects,
         returned_branch_objects,
         spread_values,
@@ -1172,10 +1268,11 @@ pub struct PythonDeletion {
     pub block: ByteRange,
 }
 
-/// A Python `isinstance` check and a part of the source that runs only when it found the class.
+/// A Python `isinstance` or ECMAScript `instanceof` check and a part of the source that runs
+/// only when it found the class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PythonClassCheck {
-    /// The checked name.
+    /// The checked name, or the checked member in an ECMAScript file.
     pub name: ByteRange,
     /// The class it is checked for.
     pub annotation: ByteRange,
@@ -1430,6 +1527,12 @@ impl StaticFacts {
         self.0.references.extend(references);
     }
 
+    /// Value expressions with their original inner ranges.
+    #[must_use]
+    pub fn values(&self) -> &[StaticValue] {
+        &self.0.values
+    }
+
     /// Captured member expressions with their original receiver and property spans.
     #[must_use]
     pub fn members(&self) -> &[StaticMember] {
@@ -1654,10 +1757,10 @@ impl StaticFacts {
         &self.0.typescript_union_branches
     }
 
-    /// What each `return` of a function returns: the object literal, or none.
+    /// What each `return` of a function gives, by the name of the function's declaration.
     #[must_use]
-    pub fn returned_objects(&self) -> &[(ByteRange, Option<ByteRange>)] {
-        &self.0.returned_objects
+    pub fn returned_values(&self) -> &[(ByteRange, StaticReturn)] {
+        &self.0.returned_values
     }
 
     /// Returned JavaScript literals whose properties are all directly named.
@@ -1991,7 +2094,7 @@ impl StaticFacts {
         &self.0.conditional_items
     }
 
-    /// Python loop statements.
+    /// Python, JavaScript and TypeScript loop statements.
     #[must_use]
     pub fn loops(&self) -> &[ByteRange] {
         &self.0.loops
@@ -2069,7 +2172,8 @@ impl StaticFacts {
         &self.0.non_none_guards
     }
 
-    /// Python `isinstance` checks of a plain name, one row for each part that relies on it.
+    /// Python `isinstance` checks of a plain name, and `instanceof` checks of a name or member,
+    /// one row for each part that relies on it.
     #[must_use]
     pub fn class_checks(&self) -> &[PythonClassCheck] {
         &self.0.class_checks
@@ -2148,6 +2252,7 @@ impl StaticFacts {
             vector_capacity(&self.0.type_imports),
             self.retained_reference_bytes(),
             vector_capacity(&self.0.members),
+            vector_capacity(&self.0.values),
             vector_capacity(&self.0.member_aliases),
             vector_capacity(&self.0.declared_types),
             vector_capacity(&self.0.type_signatures),
@@ -2179,7 +2284,7 @@ impl StaticFacts {
             vector_capacity(&self.0.object_members),
             vector_capacity(&self.0.body_members),
             vector_capacity(&self.0.typescript_union_branches),
-            vector_capacity(&self.0.returned_objects),
+            vector_capacity(&self.0.returned_values),
             vector_capacity(&self.0.plain_return_objects),
             vector_capacity(&self.0.returned_branch_objects),
             vector_capacity(&self.0.spread_values),
@@ -2238,6 +2343,7 @@ impl StaticFacts {
             self.references().len(),
             self.0.javascript_documented_types.len(),
             self.members().len(),
+            self.values().len(),
             self.member_aliases().len(),
             self.declared_types().len(),
             self.type_signatures().len(),
@@ -2269,7 +2375,7 @@ impl StaticFacts {
             self.object_members().len(),
             self.body_members().len(),
             self.typescript_union_branches().len(),
-            self.returned_objects().len(),
+            self.returned_values().len(),
             self.plain_return_objects().len(),
             self.returned_branch_objects().len(),
             self.spread_values().len(),
@@ -2479,6 +2585,13 @@ impl StaticFacts {
             })
     }
 
+    /// Whether the value expressions hold source ranges.
+    fn value_rows_valid(&self, valid: impl Fn(ByteRange) -> bool + Copy) -> bool {
+        self.values()
+            .iter()
+            .all(|row| valid(row.range) && valid(row.value) && row.alternative.is_none_or(valid))
+    }
+
     /// Whether assignment targets, array element types and object literal members hold
     /// source ranges.
     fn written_values_valid(&self, valid: impl Fn(ByteRange) -> bool + Copy) -> bool {
@@ -2547,9 +2660,9 @@ impl StaticFacts {
                     && contains(row.union, row.branch)
             })
             && self
-                .returned_objects()
+                .returned_values()
                 .iter()
-                .all(|(owner, object)| valid(*owner) && object.is_none_or(valid))
+                .all(|(owner, value)| valid(*owner) && value.range().is_none_or(valid))
             && self.plain_return_objects().iter().copied().all(valid)
             && self
                 .returned_branch_objects()
@@ -2638,14 +2751,17 @@ impl StaticFacts {
             && self.type_signatures().iter().all(|(name, _)| valid(*name))
             && self.typed_values_valid(valid);
         let assignments = self.written_values_valid(valid);
-        let members = self.members().iter().all(|member| {
-            valid(member.range)
-                && valid(member.receiver)
-                && member.range.encloses(member.receiver)
-                && member.member.is_none_or(|name| {
-                    valid(name) && member.range.encloses(name) && member.receiver.end <= name.start
-                })
-        });
+        let members = self.value_rows_valid(valid)
+            && self.members().iter().all(|member| {
+                valid(member.range)
+                    && valid(member.receiver)
+                    && member.range.encloses(member.receiver)
+                    && member.member.is_none_or(|name| {
+                        valid(name)
+                            && member.range.encloses(name)
+                            && member.receiver.end <= name.start
+                    })
+            });
         let unsupported = self.unsupported_bindings().iter().copied().all(valid);
         let implementations = self.inherent_impls().iter().all(|row| {
             valid(row.range) && valid(row.type_path) && contains(row.range, row.type_path)
@@ -3841,5 +3957,46 @@ mod javascript_dynamic_import_tests {
                 "{extension}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod jsx_reference_tests {
+    use super::{ByteRange, ReferenceRole, StaticFacts};
+    use crate::{JavaScriptSyntaxProvider, SyntaxLimits, SyntaxProvider, SyntaxSource};
+
+    #[test]
+    fn jsx_component_names_are_read_once_and_restore_with_their_facts() {
+        let source = "function Item() { return null; } const ns = { Item };\n\
+            function render() { return <Item><ns.Item/><div/></Item>; }";
+        let path = rift_core::ProjectPath::new("main.jsx").expect("path");
+        let limits = SyntaxLimits::default();
+        let captured = JavaScriptSyntaxProvider::default()
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text: source,
+                    identity: None,
+                },
+                limits,
+            )
+            .expect("JSX source");
+        let facts = captured.facts().static_facts().expect("static facts");
+        let reads = |text: &str| {
+            let start = source.find(&format!("<{text}")).expect("opening tag") + 1;
+            let offset = |place: usize| u64::try_from(place).expect("offset");
+            let target = ByteRange {
+                start: offset(start),
+                end: offset(start + text.len()),
+            };
+            let named = facts.references().iter().filter(|reference| {
+                reference.role == ReferenceRole::Read && reference.target == target
+            });
+            named.count()
+        };
+        assert_eq!(["Item", "ns.Item", "div"].map(reads), [1, 1, 0]);
+        let restored = StaticFacts::from_parts(source, limits, facts.0.clone())
+            .expect("restored JSX references");
+        assert_eq!(&restored, facts);
     }
 }

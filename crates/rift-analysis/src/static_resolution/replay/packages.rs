@@ -19,6 +19,7 @@ use super::answers::each_part;
 use super::askers::{AskerId, Askers, Question};
 use super::lookups::TableGroup;
 use super::reads;
+use crate::analyzer::module::typescript::ModuleReader;
 
 /// One thing a step reads of the package manifests or the compiler options. The first name
 /// of a question about a file is the directory of the file, since every file there gets the
@@ -27,21 +28,27 @@ use super::reads;
 pub(in crate::static_resolution) enum PackageQuestion {
     /// The module format the nearest manifest states.
     Format(Box<str>),
-    /// How TypeScript loads the modules a file names, statically and by an import call.
+    /// How TypeScript loads the modules a file names, statically and by an import call, and
+    /// how it looks for a package.
     Loaders(Box<str>),
     /// What the manifest in a directory names for the directory itself.
     Folder(Box<str>),
-    /// The entry of a workspace package the nearest manifest depends on.
-    WorkspaceEntry(Box<str>, Box<str>),
-    /// The file a specifier selects in the root `imports`.
+    /// Where a specifier leads that names the package itself or a workspace package.
+    PackagePlace {
+        directory: Box<str>,
+        specifier: Box<str>,
+        reader: ModuleReader,
+    },
+    /// The file a specifier selects in the `imports` of the nearest manifest.
     ImportAlias {
         directory: Box<str>,
         specifier: Box<str>,
-        typescript: bool,
-        require: bool,
+        reader: ModuleReader,
     },
-    /// Whether the root `imports` spell a specifier in full.
-    ExactImport(Box<str>),
+    /// The paths the compiler options have for a specifier before any package.
+    Mapped(Box<str>, Box<str>),
+    /// Whether the `imports` of the nearest manifest spell a specifier in full.
+    ExactImport(Box<str>, Box<str>),
     /// Whether the root `imports` spell a specifier in full and a nested package holds the
     /// directory.
     NestedImport(Box<str>, Box<str>),
@@ -54,14 +61,17 @@ pub(in crate::static_resolution) enum PackageQuestion {
 impl PackageQuestion {
     pub(super) fn heap_bytes(&self) -> usize {
         match self {
-            Self::Format(name)
-            | Self::Loaders(name)
-            | Self::Folder(name)
-            | Self::ExactImport(name) => name.len(),
-            Self::WorkspaceEntry(directory, name)
+            Self::Format(name) | Self::Loaders(name) | Self::Folder(name) => name.len(),
+            Self::Mapped(directory, name)
+            | Self::ExactImport(directory, name)
             | Self::NestedImport(directory, name)
             | Self::Dependency(directory, name)
             | Self::EntryLanguage(directory, name)
+            | Self::PackagePlace {
+                directory,
+                specifier: name,
+                ..
+            }
             | Self::ImportAlias {
                 directory,
                 specifier: name,
@@ -134,24 +144,32 @@ impl JavaScriptContext {
             PackageQuestion::Folder(directory) => {
                 modules.folder(directory) == now.modules.folder(directory)
             }
-            PackageQuestion::WorkspaceEntry(directory, package) => {
-                modules.workspace_entry(directory, package, work)
-                    == now.modules.workspace_entry(directory, package, work)
+            PackageQuestion::PackagePlace {
+                directory,
+                specifier,
+                reader,
+            } => {
+                modules.package_place(directory, specifier, *reader, work)
+                    == now
+                        .modules
+                        .package_place(directory, specifier, *reader, work)
             }
             PackageQuestion::ImportAlias {
                 directory,
                 specifier,
-                typescript,
-                require,
+                reader,
             } => {
-                let consumer = (*typescript, *require);
-                modules.import_alias(directory, specifier, consumer, work)
+                modules.import_alias(directory, specifier, *reader, work)
                     == now
                         .modules
-                        .import_alias(directory, specifier, consumer, work)
+                        .import_alias(directory, specifier, *reader, work)
             }
-            PackageQuestion::ExactImport(specifier) => {
-                modules.exact_import(specifier) == now.modules.exact_import(specifier)
+            PackageQuestion::Mapped(directory, specifier) => {
+                modules.mapped(directory, specifier) == now.modules.mapped(directory, specifier)
+            }
+            PackageQuestion::ExactImport(directory, specifier) => {
+                modules.exact_import(directory, specifier, work)
+                    == now.modules.exact_import(directory, specifier, work)
             }
             PackageQuestion::NestedImport(directory, specifier) => {
                 modules.exact_nested_import(directory, specifier, work)

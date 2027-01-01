@@ -45,16 +45,16 @@ fn an_expanded_pattern_ends_at_its_bound() {
 fn an_import_pattern_names_a_path_up_to_the_path_bound() {
     use rift_core::constants::PROJECT_PATH_BYTES_MAX;
     let named = |target: &str, capture: &str| {
-        let target = Some(target.to_owned());
-        let imports = super::PackageImports {
+        let imports = super::PackageRoutes {
             exact: BTreeMap::new(),
-            patterns: vec![super::PackageImportPattern {
+            patterns: vec![super::RoutePattern {
                 prefix: "#".to_owned(),
                 suffix: String::new(),
-                targets: [[target.clone(), target.clone()], [target.clone(), target]],
+                targets: super::RouteTargets::of(&super::ExportTarget::Direct(target.to_owned())),
             }],
         };
-        imports.destination(&format!("#{capture}"), true, false, || {})
+        let reader = super::ModuleReader::TypeScript(super::Loader::Module);
+        imports.destination(&format!("#{capture}"), reader, &[], || {})
     };
     // Twice the capture, a slash and the extension.
     let capture = "a".repeat((PROJECT_PATH_BYTES_MAX - "/.ts".len()) / 2);
@@ -62,6 +62,85 @@ fn an_import_pattern_names_a_path_up_to_the_path_bound() {
     assert_eq!(path.as_str(), format!("{capture}/{capture}.ts"));
     assert_eq!(path.as_str().len(), PROJECT_PATH_BYTES_MAX);
     assert_eq!(named("./*/*.tsx", &capture), None);
+}
+
+#[test]
+fn a_manifest_states_one_file_for_each_reader() {
+    use super::{Loader, ModuleReader, PackageRoutes};
+    let routes = PackageRoutes::stated_exports(
+        r#"{"exports":{
+            ".":{"types":"./types.d.ts","import":"./main.mjs","require":"./main.cjs"},
+            "./node":{"node":"./node.js","default":"./other.js"},
+            "./part/*":"./src/part/*.js",
+            "./part/own/*":"./src/own/*.js",
+            "./part/hidden/*":null,
+            "./out":"../out.js"}}"#,
+    );
+    let file = |subpath: &str, reader| {
+        let path = routes.exported(subpath, reader, &[], || {})?;
+        Some(path.as_str().to_owned())
+    };
+    let node = ModuleReader::Node(Loader::Module);
+    for (subpath, reader, expected) in [
+        ("", node, Some("main.mjs")),
+        ("", ModuleReader::Node(Loader::CommonJs), Some("main.cjs")),
+        (
+            "",
+            ModuleReader::TypeScript(Loader::Module),
+            Some("types.d.ts"),
+        ),
+        (
+            "",
+            ModuleReader::Bundler(Loader::Module),
+            Some("types.d.ts"),
+        ),
+        (
+            "",
+            ModuleReader::Unstated(Loader::Module),
+            Some("types.d.ts"),
+        ),
+        ("", ModuleReader::Folders, None),
+        ("node", node, Some("node.js")),
+        (
+            "node",
+            ModuleReader::TypeScript(Loader::Module),
+            Some("node.js"),
+        ),
+        (
+            "node",
+            ModuleReader::Bundler(Loader::Module),
+            Some("other.js"),
+        ),
+        // These options leave open whether `node` holds.
+        ("node", ModuleReader::Unstated(Loader::Module), None),
+        ("part/one", node, Some("src/part/one.js")),
+        // The longest key decides, also when it gives nothing.
+        ("part/own/one", node, Some("src/own/one.js")),
+        ("part/hidden/one", node, None),
+        ("part", node, None),
+        ("part/../one", node, None),
+        ("out", node, None),
+        ("missing", node, None),
+    ] {
+        assert_eq!(
+            file(subpath, reader).as_deref(),
+            expected,
+            "{subpath} {reader:?}"
+        );
+    }
+    let root = PackageRoutes::stated_exports(r#"{"exports":"./index.js"}"#);
+    let path = |subpath: &str| root.exported(subpath, node, &[], || {});
+    assert_eq!(path("").expect("the entry").as_str(), "index.js");
+    assert_eq!(path("index.js"), None);
+    assert_eq!(PackageRoutes::stated_exports("{"), PackageRoutes::default());
+
+    // A target that writes a condition the configuration adds is left open.
+    let adding = |subpath| {
+        let reader = ModuleReader::Bundler(Loader::Module);
+        routes.exported(subpath, reader, &["node".to_owned()], || {})
+    };
+    assert_eq!(adding("node"), None);
+    assert!(adding("part/one").is_some());
 }
 
 #[test]
@@ -1251,6 +1330,32 @@ fn package_ambient_requires_metadata_and_local_declarations_keep_their_owner() {
             assert!(found.anchors.is_empty(), "{owner:?}");
         }
         assert!(found.mappings.is_empty());
+    }
+}
+
+/// What a project's own module adds to the global scope stands below that module.
+#[test]
+fn names_a_local_module_adds_to_the_global_scope_have_addresses() {
+    use rift_protocol::identity::SymbolNamespace;
+    let source = "export {};\ndeclare global { interface Window { held: string } }\n";
+    for owner in [
+        SymbolNamespace::Local,
+        SymbolNamespace::NamedLocal {
+            name: "node".to_owned(),
+        },
+    ] {
+        let (found, _) = ambient_prepared(&owner, None, source);
+        let anchors = &found.anchors["buffer.d.ts"];
+        for (name, address) in [
+            ("global.Window", "#global/Window"),
+            ("global.Window.held", "#global/Window/held"),
+        ] {
+            let found = anchors.get(name).map(SymbolAddress::as_str);
+            assert!(
+                found.is_some_and(|found| found.ends_with(address)),
+                "{owner:?}: {found:?}"
+            );
+        }
     }
 }
 

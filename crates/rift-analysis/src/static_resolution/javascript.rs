@@ -14,16 +14,18 @@ use rift_syntax::{
 };
 use rift_syntax::{EcmaScriptExtension, EcmaScriptKeyword, EcmaScriptNodeKind};
 
+use super::javascript_lookups::Site;
 use super::javascript_scopes::Scopes;
-use super::javascript_workspaces::WorkspacePackages;
+use super::javascript_workspaces::{PackageManifests, PackagePlace, WorkspacePackages};
 use super::manifest_files::ManifestFiles;
 use super::replay::packages::{PackageQuestion, record_package};
 use super::replay::{record_file, record_module_form};
 use super::{Binding, File, Index, StaticOccurrence, StaticReplay, StaticResolution, Target, Work};
 use crate::ModulePlacementInput;
 use crate::analyzer::module::typescript::{
-    Loader, Manifest, ModuleType, PackageFileField, PackageFileFields, PackageFiles,
-    PackageImports, ResolutionModes, manifest_directory, nested_runtime_candidates,
+    Loader, Manifest, MappedPaths, ModuleReader, ModuleType, PackageFileField, PackageFileFields,
+    PackageFiles, PackageLookup, PackageOptions, PackageRoutes, ResolutionModes, folder_path,
+    manifest_directory, nested_runtime_candidates,
 };
 
 /// A member site awaiting proof of its receiver's call-result assignment.
@@ -63,6 +65,30 @@ impl ImportKind {
             Self::Require => Loader::CommonJs,
             Self::Dynamic => modes.dynamic_import_mode(from),
         }
+    }
+
+    /// Who loads a package named in `from`, a TypeScript file or a JavaScript one. `None`
+    /// where the options look for no package in the project.
+    pub(super) fn reader(
+        self,
+        modes: &PackageModes<'_>,
+        from: &str,
+        typescript: bool,
+    ) -> Option<ModuleReader> {
+        let written = match self {
+            Self::Static | Self::Dynamic => Loader::Module,
+            Self::Require => Loader::CommonJs,
+        };
+        if !typescript {
+            return Some(ModuleReader::Node(written));
+        }
+        Some(match modes.package_lookup(from) {
+            PackageLookup::Node => ModuleReader::TypeScript(self.loader(modes, from)),
+            PackageLookup::Bundler => ModuleReader::Bundler(written),
+            PackageLookup::Folders => ModuleReader::Folders,
+            PackageLookup::Nowhere => return None,
+            PackageLookup::Unstated => ModuleReader::Unstated(written),
+        })
     }
 }
 
@@ -111,7 +137,8 @@ pub(super) struct ModuleContext {
     typescript: ResolutionModes,
     /// What the manifest of each folder names for a specifier of the folder.
     folders: BTreeMap<String, Folder>,
-    imports: Option<PackageImports>,
+    /// The private imports each manifest states for the files of its own scope.
+    imports: BTreeMap<String, PackageRoutes>,
     workspace: WorkspacePackages,
     owner: String,
 }
@@ -126,21 +153,25 @@ impl ModuleContext {
         let mut work = Work::new();
         let mut modes = BTreeMap::new();
         let mut folders = BTreeMap::new();
-        let workspace_matcher = WorkspacePackages::matcher(namespace);
-        let mut workspace = WorkspacePackages::default();
+        let mut packages = PackageManifests::new(namespace);
+        let is_local = namespace.namespace().is_local();
+        let mut imports = BTreeMap::new();
         let sources = || namespace.files().iter().chain(namespace.context_sources());
         for source in sources() {
             let Some(directory) = manifest_directory(source.path().as_str()) else {
                 continue;
             };
-            let manifest = (source.text().len() <= namespace.syntax().source_bytes_max())
-                .then(|| serde_json::from_str(source.text()).ok())
-                .flatten();
-            if let Some(manifest) = &manifest
-                && let Some(matcher) = &workspace_matcher
-                && (directory.is_empty() || matcher.matched(directory, true).is_whitelist())
-            {
-                workspace.record(directory, source.text(), manifest, &mut work);
+            let manifest: Option<Manifest> = (source.text().len()
+                <= namespace.syntax().source_bytes_max())
+            .then(|| serde_json::from_str(source.text()).ok())
+            .flatten();
+            if let Some(manifest) = manifest.as_ref().filter(|_| is_local) {
+                packages.record(directory, source.text(), manifest, &mut work);
+                if manifest.get("imports").is_some()
+                    && let Some(routes) = PackageRoutes::stated_imports(source.text())
+                {
+                    imports.entry(directory.to_owned()).or_insert(routes);
+                }
             }
             modes
                 .entry(directory.to_owned())
@@ -149,12 +180,15 @@ impl ModuleContext {
                 .entry(directory.to_owned())
                 .or_insert_with(|| folder(manifest.as_ref()));
         }
+        if !is_local && let Some(routes) = PackageRoutes::captured(namespace) {
+            imports.insert(String::new(), routes);
+        }
         let context = Self {
             modes,
             typescript: ResolutionModes::captured(sources().copied()),
             folders,
-            imports: PackageImports::captured(namespace),
-            workspace,
+            imports,
+            workspace: packages.linked(),
             owner: namespace.namespace().local_scope().unwrap_or_default(),
         };
         (context, work.used)
@@ -214,8 +248,47 @@ impl ModuleContext {
         })
     }
 
-    pub(super) fn loaders(&self, directory: &str) -> (Loader, Loader) {
-        self.typescript.loaders(directory)
+    /// How TypeScript loads what the files of `directory` name: an import call, a static
+    /// import, and a package.
+    pub(super) fn loaders(&self, directory: &str) -> (Loader, Loader, PackageLookup) {
+        let (dynamic, stated) = self.typescript.loaders(directory);
+        let lookup = self.typescript.package_lookup(&format!("{directory}/"));
+        (dynamic, stated, lookup)
+    }
+
+    fn package_options(&self, directory: &str) -> Option<&PackageOptions> {
+        self.typescript.package_options(&format!("{directory}/"))
+    }
+
+    /// Who reads the private imports of the root manifest from `directory`. Where a
+    /// configuration that is not there can ask for the lookup of Node, they are read so.
+    fn root_reader(&self, directory: &str, reader: ModuleReader) -> ModuleReader {
+        match reader {
+            ModuleReader::Unstated(loader) | ModuleReader::Bundler(loader)
+                if self
+                    .package_options(directory)
+                    .is_some_and(|options| options.can_ask_for_node) =>
+            {
+                ModuleReader::TypeScript(loader)
+            }
+            stated => stated,
+        }
+    }
+
+    /// The conditions the configuration of `directory` adds for `reader`.
+    fn added_conditions(&self, directory: &str, reader: ModuleReader) -> &[String] {
+        if !reader.language().is_typescript() {
+            return &[];
+        }
+        self.package_options(directory)
+            .map_or(&[], |options| &options.conditions)
+    }
+
+    /// The paths the configuration of `directory` has for a specifier before any package.
+    pub(super) fn mapped(&self, directory: &str, specifier: &str) -> MappedPaths {
+        self.package_options(directory)
+            .map(|options| options.mapped(specifier))
+            .unwrap_or_default()
     }
 
     pub(super) fn folder(&self, directory: &str) -> Option<&Folder> {
@@ -227,40 +300,55 @@ impl ModuleContext {
         directories(directory).take_while(|directory| !directory.is_empty())
     }
 
-    pub(super) fn workspace_entry(
-        &self,
-        directory: &str,
-        package: &str,
-        work: &mut Work,
-    ) -> Option<&rift_core::ProjectPath> {
-        let entry = self.workspace.entry(package)?;
-        let owner = Self::nested(directory)
-            .find(|directory| {
-                work.charge();
-                self.folders.contains_key(*directory)
-            })
-            .unwrap_or("");
-        self.workspace.depends_on(owner, package).then_some(entry)
+    /// The folder of the nearest manifest, which is the package scope of `directory`.
+    fn scope(&self, directory: &str, work: &mut Work) -> Option<&str> {
+        directories(directory).find_map(|directory| {
+            work.charge();
+            let (scope, _) = self.folders.get_key_value(directory)?;
+            Some(scope.as_str())
+        })
     }
 
-    /// `consumer` tells whether TypeScript reads the specifier and whether a `require` does.
+    /// Where a package specifier leads from the files of `directory`.
+    pub(super) fn package_place(
+        &self,
+        directory: &str,
+        specifier: &str,
+        reader: ModuleReader,
+        work: &mut Work,
+    ) -> Option<PackagePlace<'_>> {
+        let owner = self.scope(directory, work)?;
+        let added = self.added_conditions(directory, reader);
+        self.workspace.place(owner, specifier, reader, added, work)
+    }
+
+    /// The file a private import names by the manifest of its package scope.
     pub(super) fn import_alias(
         &self,
         directory: &str,
         specifier: &str,
-        (typescript, require): (bool, bool),
+        reader: ModuleReader,
         work: &mut Work,
     ) -> Option<rift_core::ProjectPath> {
-        let imports = self.imports.as_ref()?;
-        if Self::nested(directory).any(|directory| self.folders.contains_key(directory)) {
-            return None;
+        let scope = self.scope(directory, work)?;
+        let imports = self.imports.get(scope)?;
+        let reader = if scope.is_empty() {
+            self.root_reader(directory, reader)
+        } else {
+            reader
+        };
+        let added = self.added_conditions(directory, reader);
+        let path = imports.destination(specifier, reader, added, || work.charge())?;
+        if scope.is_empty() {
+            return Some(path);
         }
-        imports.destination(specifier, typescript, require, || work.charge())
+        rift_core::ProjectPath::new(folder_path(scope, path.as_str())?).ok()
     }
 
-    pub(super) fn exact_import(&self, specifier: &str) -> bool {
-        self.imports
-            .as_ref()
+    /// Whether the package scope of `directory` spells a private import in full.
+    pub(super) fn exact_import(&self, directory: &str, specifier: &str, work: &mut Work) -> bool {
+        self.scope(directory, work)
+            .and_then(|scope| self.imports.get(scope))
             .is_some_and(|imports| imports.has_exact(specifier))
     }
 
@@ -270,7 +358,9 @@ impl ModuleContext {
         specifier: &str,
         work: &mut Work,
     ) -> bool {
-        self.exact_import(specifier)
+        self.imports
+            .get("")
+            .is_some_and(|imports| imports.has_exact(specifier))
             && Self::nested(directory)
                 .find_map(|directory| {
                     work.charge();
@@ -328,10 +418,8 @@ impl ModuleContext {
                 (main.saturating_add(types).saturating_add(entry), tracker)
             });
         let (typescript, tracker) = self.typescript.retained_size(tracker);
-        let (imports, tracker) = match &self.imports {
-            Some(imports) => imports.retained_size(tracker),
-            None => (0, tracker),
-        };
+        let (imports, tracker) =
+            retained_map_material(&self.imports, tracker, PackageRoutes::retained_size);
         let (workspace, tracker) = self.workspace.retained_size(tracker);
         let bytes = modes
             .saturating_add(typescript)
@@ -417,6 +505,27 @@ impl<'source> PackageModes<'source> {
         self.context.typescript.dynamic_import_mode(from)
     }
 
+    /// How TypeScript looks for a package that `from` names.
+    fn package_lookup(&self, from: &str) -> PackageLookup {
+        Self::record_loaders(from);
+        self.context.typescript.package_lookup(from)
+    }
+
+    /// Whether a relative path of `from` names a folder with types before a JavaScript file.
+    /// TypeScript looks for types in the file and the folder before any JavaScript with
+    /// node10 alone. Where the options do not say, the default of version 6 holds, which
+    /// takes a file of any kind first.
+    pub(super) fn takes_typed_folders_first(&self, from: &str) -> bool {
+        self.package_lookup(from) == PackageLookup::Folders
+    }
+
+    /// The paths TypeScript tries for a specifier of `from` before any package.
+    pub(super) fn mapped(&self, from: &str, specifier: &str) -> MappedPaths {
+        let directory = directory_of(from);
+        record_package(|| PackageQuestion::Mapped(directory.into(), specifier.into()));
+        self.context.mapped(directory, specifier)
+    }
+
     fn record_loaders(from: &str) {
         record_package(|| PackageQuestion::Loaders(directory_of(from).into()));
     }
@@ -427,48 +536,54 @@ impl<'source> PackageModes<'source> {
         self.context.folder(directory)
     }
 
-    pub(super) fn workspace_entry(
+    /// Where a package specifier leads by the manifests of the project itself.
+    pub(super) fn package_place(
         &self,
         from: &str,
-        package: &str,
+        specifier: &str,
+        reader: ModuleReader,
         work: &mut Work,
-    ) -> Option<&rift_core::ProjectPath> {
+    ) -> Option<PackagePlace<'_>> {
         // No package has such a name.
-        if package.starts_with(['.', '/', '#']) {
+        if specifier.starts_with(['.', '/', '#']) {
             return None;
         }
         let directory = directory_of(from);
-        record_package(|| PackageQuestion::WorkspaceEntry(directory.into(), package.into()));
-        self.context.workspace_entry(directory, package, work)
+        record_package(|| PackageQuestion::PackagePlace {
+            directory: directory.into(),
+            specifier: specifier.into(),
+            reader,
+        });
+        self.context
+            .package_place(directory, specifier, reader, work)
     }
 
-    /// The root imports map applies only to sources within the root manifest's own scope.
+    /// The imports map of a manifest applies only to the files of its own scope.
     pub(super) fn import_alias(
         &self,
         from: &str,
         specifier: &str,
-        typescript: bool,
-        require: bool,
+        reader: ModuleReader,
         work: &mut Work,
     ) -> Option<rift_core::ProjectPath> {
         let directory = directory_of(from);
         record_package(|| PackageQuestion::ImportAlias {
             directory: directory.into(),
             specifier: specifier.into(),
-            typescript,
-            require,
+            reader,
         });
         self.context
-            .import_alias(directory, specifier, (typescript, require), work)
+            .import_alias(directory, specifier, reader, work)
     }
 
-    pub(super) fn exact_import(&self, specifier: &str) -> bool {
+    pub(super) fn exact_import(&self, from: &str, specifier: &str, work: &mut Work) -> bool {
         // Every key of the map starts so.
         if !specifier.starts_with('#') {
             return false;
         }
-        record_package(|| PackageQuestion::ExactImport(specifier.into()));
-        self.context.exact_import(specifier)
+        let directory = directory_of(from);
+        record_package(|| PackageQuestion::ExactImport(directory.into(), specifier.into()));
+        self.context.exact_import(directory, specifier, work)
     }
 
     /// Whether the exact root import points inside a checked nested package scope.
@@ -551,7 +666,7 @@ pub(super) fn typescript_commonjs(path: &str) -> bool {
 
 /// Whether `new` can construct the target: in JavaScript every function written with the
 /// `function` keyword is a constructor; an arrow function, a method and a generator are not.
-fn javascript_constructor_function(target: Target<'_>) -> bool {
+pub(super) fn javascript_constructor_function(target: Target<'_>) -> bool {
     javascript_source(target.file.path.as_str())
         && EcmaScriptSymbolKind::Function.matches(target.symbol.kind)
         && matches!(
@@ -639,12 +754,10 @@ impl<'source> Index<'source> {
         role: rift_core::ReferenceRole,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        self.javascript_nested(file, (range, Some(role)), work, |work| {
-            self.read_javascript_target(file, range, role, work)
-        })
+        self.javascript_answer(file, Site::Name(range, role), work)
     }
 
-    fn read_javascript_target(
+    pub(super) fn read_javascript_target(
         &self,
         file: &File<'source>,
         range: rift_syntax::ByteRange,
@@ -654,9 +767,14 @@ impl<'source> Index<'source> {
         if let Some(member) = file.members.get(&range) {
             let member = (*member)?;
             let name = file.text(member.member?)?;
-            if role != rift_core::ReferenceRole::Type && file.callbacks.is_call(member.receiver) {
-                let owner = self.javascript_call_result(file, member.receiver, work)?;
-                return self.javascript_class_member(owner, name, MemberMode::Instance, role, work);
+            if role != ReferenceRole::Type {
+                if let Some(target) = self.javascript_checked_member(file, member, role, work) {
+                    return Some(target);
+                }
+                let chain = file.javascript_member_chain(range, work)?;
+                if !chain.plain || file.javascript_holds_value(chain.root) {
+                    return self.javascript_chained_member(file, &chain, role, work);
+                }
             }
             if !file.members.contains_key(&member.receiver) {
                 return self.javascript_named_member(
@@ -684,6 +802,44 @@ impl<'source> Index<'source> {
         self.javascript_binding_target(file, binding, role, work)
     }
 
+    /// The member at the end of a chain that starts with a value, or that is not written as
+    /// names with dots between them. The names behind a class are looked up together, so a
+    /// field on the way keeps the rules for its writes.
+    fn javascript_chained_member(
+        &self,
+        file: &File<'source>,
+        chain: &MemberChain<'source>,
+        role: ReferenceRole,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        // A quoted key with a dot is one member, which a joined name cannot state.
+        if chain.names.len() > 1 && chain.names.iter().any(|name| name.contains('.')) {
+            return None;
+        }
+        let names = chain.names.join(".");
+        let member = chain.names.first().copied();
+        if file.javascript_holds_value(chain.root) {
+            let owner = self.javascript_value_class(file, chain.root, member, work)?;
+            return self.javascript_class_member(owner, &names, MemberMode::Instance, role, work);
+        }
+        let root = file.text(chain.root)?.trim();
+        let position = chain.root.start;
+        if EcmaScriptKeyword::This.matches(root) || EcmaScriptKeyword::Super.matches(root) {
+            return self.javascript_receiver_member(file, position, root, &names, role, work);
+        }
+        let (&first, rest) = chain.names.split_first()?;
+        if !rest.is_empty()
+            && let Some(owner) = self.javascript_value_class(file, chain.root, member, work)
+        {
+            return self.javascript_class_member(owner, &names, MemberMode::Instance, role, work);
+        }
+        let owner = self.javascript_named_member(file, root, first, position, role, work)?;
+        if rest.is_empty() {
+            return Some(owner);
+        }
+        self.javascript_object_member(owner, &rest.join("."), role, work)
+    }
+
     fn javascript_named_member(
         &self,
         file: &File<'source>,
@@ -698,7 +854,8 @@ impl<'source> Index<'source> {
         }
         // A receiver with a declared type keeps it when the binding is assigned again: the
         // call is refused only for a callee named by the binding itself. So does a
-        // TypeScript binding typed by the spread its initializer ends in.
+        // TypeScript binding typed by its initializer: by the spread that ends it, a class it
+        // constructs, a call or another name.
         let binding = js_binding_for_use(
             file,
             &self.javascript,
@@ -726,8 +883,14 @@ impl<'source> Index<'source> {
                         .copied()
                         .flatten()
                         .is_some()
-                        || (file.spread_values.contains_key(&binding.name)
-                            && !javascript_source(file.document.path.as_str()))
+                        || (!javascript_source(file.document.path.as_str())
+                            && (file.spread_values.contains_key(&binding.name)
+                                || file.callbacks.takes_call_result(binding.name)
+                                || matches!(
+                                    binding.kind,
+                                    StaticBindingKind::JavaScriptInstance { .. }
+                                )
+                                || self.javascript_copied_name(file, binding, work).is_some()))
                 })
         });
         match binding {
@@ -742,12 +905,10 @@ impl<'source> Index<'source> {
         call: &StaticCall,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        self.javascript_nested(file, (call.range, None), work, |work| {
-            self.read_javascript_call(file, call, work)
-        })
+        self.javascript_answer(file, Site::Call(*call), work)
     }
 
-    fn read_javascript_call(
+    pub(super) fn read_javascript_call(
         &self,
         file: &File<'source>,
         call: &StaticCall,
@@ -761,34 +922,12 @@ impl<'source> Index<'source> {
         {
             return self.javascript_super_constructor(file, call.range.start, work);
         }
-        let target = match call.callee {
-            StaticCallee::Member { receiver, member } if file.callbacks.is_call(receiver) => {
-                let owner = self.javascript_call_result(file, receiver, work)?;
-                self.javascript_class_member(
-                    owner,
-                    file.text(member)?,
-                    MemberMode::Instance,
-                    rift_core::ReferenceRole::Call,
-                    work,
-                )?
-            }
-            StaticCallee::Member { receiver, member } if !file.text(receiver)?.contains('.') => {
-                self.javascript_named_member(
-                    file,
-                    file.text(receiver)?,
-                    file.text(member)?,
-                    call.range.start,
-                    rift_core::ReferenceRole::Call,
-                    work,
-                )?
-            }
-            _ => self.javascript_target(
-                file,
-                call.callee_range,
-                rift_core::ReferenceRole::Call,
-                work,
-            )?,
-        };
+        let target = self.javascript_target(
+            file,
+            call.callee_range,
+            rift_core::ReferenceRole::Call,
+            work,
+        )?;
         if call.callee == StaticCallee::Constructor {
             return (EcmaScriptSymbolKind::Class.matches(target.symbol.kind)
                 || target
@@ -899,13 +1038,24 @@ impl<'source> Index<'source> {
             ReferenceRole::Call,
             work,
         )?;
-        if binding.kind != StaticBindingKind::Local || file.javascript_binding_reassigned(binding) {
+        if file.javascript_binding_reassigned(binding) {
             return None;
         }
-        file.target_at(binding.name)
+        match binding.kind {
+            StaticBindingKind::Local => file.target_at(binding.name),
+            StaticBindingKind::JavaScriptImport { .. } => {
+                let target =
+                    self.javascript_binding_target(file, binding, ReferenceRole::Call, work)?;
+                (target.symbol.syntax_element_kind
+                    == Some(EcmaScriptNodeKind::FunctionDeclaration.as_str())
+                    && target.symbol.body_range.is_some())
+                .then_some(target)
+            }
+            _ => None,
+        }
     }
 
-    fn javascript_alias_initializer(target: Target<'source>) -> Option<ByteRange> {
+    pub(super) fn javascript_alias_initializer(target: Target<'source>) -> Option<ByteRange> {
         (EcmaScriptSymbolKind::Variable.matches(target.symbol.kind)
             && target.symbol.syntax_element_kind
                 == Some(EcmaScriptNodeKind::VariableDeclarator.as_str()))
@@ -1364,6 +1514,11 @@ impl<'source> Index<'source> {
         role: rift_core::ReferenceRole,
         work: &mut Work,
     ) -> Option<Target<'source>> {
+        if role != ReferenceRole::Type
+            && let Some(written) = file.asserted_literal_member(binding.name, member, work)
+        {
+            return Some(written);
+        }
         if role != rift_core::ReferenceRole::Type
             && let Some(&Some(annotation)) = file.declared_types.get(&binding.name)
         {
@@ -1396,7 +1551,7 @@ impl<'source> Index<'source> {
         {
             return Some(target);
         }
-        match binding.kind {
+        let written = match binding.kind {
             StaticBindingKind::JavaScriptEdgeNamespace { module } => self.javascript_export(
                 file,
                 file.text(module)?,
@@ -1441,6 +1596,9 @@ impl<'source> Index<'source> {
                         .or_else(|| {
                             self.javascript_returned_member(file, binding, member, role, work)
                         })
+                        .or_else(|| {
+                            self.javascript_copied_member(file, binding, member, role, work)
+                        })
                 }),
             StaticBindingKind::JavaScriptRequire {
                 module,
@@ -1456,7 +1614,92 @@ impl<'source> Index<'source> {
                     })
             }
             _ => None,
+        };
+        // The class of the value answers where nothing written for the variable does.
+        written.or_else(|| self.javascript_value_member(file, binding, member, role, work))
+    }
+
+    /// The member of the class of the value that `binding` holds.
+    fn javascript_value_member(
+        &self,
+        file: &File<'source>,
+        binding: &StaticBinding,
+        member: &str,
+        role: ReferenceRole,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let holds_value = matches!(
+            binding.kind,
+            StaticBindingKind::Local | StaticBindingKind::Shadow
+        );
+        if role == ReferenceRole::Type || !holds_value {
+            return None;
         }
+        let owner = self.javascript_value_class(file, binding.name, Some(member), work)?;
+        self.javascript_class_member(owner, member, MemberMode::Instance, role, work)
+    }
+
+    /// The member of the value that the variable `binding` takes from another name, as in
+    /// `const next = first`, read where the first name of the chain gives its value.
+    fn javascript_copied_member(
+        &self,
+        file: &File<'source>,
+        binding: &StaticBinding,
+        member: &'source str,
+        role: rift_core::ReferenceRole,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let first = member.split('.').next()?.trim();
+        let mut binding = binding;
+        let mut origin = None;
+        // A name met twice copies itself, which gives no value.
+        let mut visited = BTreeSet::new();
+        while let Some((name, source)) = self.javascript_copied_name(file, binding, work) {
+            if !visited.insert(binding.name) || file.javascript_member_written(binding, first) {
+                return None;
+            }
+            origin = Some(name);
+            let Some(source) = source else {
+                break;
+            };
+            binding = source;
+        }
+        let origin = origin?;
+        self.javascript_named_member(file, file.text(origin)?, member, origin.start, role, work)
+    }
+
+    /// The name a variable is initialized with, and its binding, or none for `this`. A
+    /// JavaScript variable that is written again holds no known value; a TypeScript one keeps
+    /// the type of its initializer.
+    fn javascript_copied_name(
+        &self,
+        file: &File<'source>,
+        binding: &StaticBinding,
+        work: &mut Work,
+    ) -> Option<(ByteRange, Option<&'source StaticBinding>)> {
+        if binding.kind != StaticBindingKind::Local
+            || javascript_source(file.document.path.as_str())
+                && file.javascript_binding_reassigned(binding)
+        {
+            return None;
+        }
+        let value = Self::javascript_alias_initializer(file.target_at(binding.name)?)?;
+        if !file.takes_type_of(binding.name, value) {
+            return None;
+        }
+        let name = file.text(value)?;
+        if EcmaScriptKeyword::This.matches(name) {
+            return Some((value, None));
+        }
+        let source = js_binding(
+            file,
+            &self.javascript,
+            name,
+            value.start,
+            ReferenceRole::Read,
+            work,
+        )?;
+        Some((value, Some(source)))
     }
 
     /// The declared type of the name an object literal initializer spreads last, when that
@@ -1650,7 +1893,17 @@ impl<'source> Index<'source> {
             modes: &self.javascript,
             names: None,
         };
-        match resolver.resolve(file, file.text(module)?, name, ModuleMode::Esm, role, work)? {
+        let specifier = file.text(module)?;
+        let Some(export) = resolver.resolve(file, specifier, name, ModuleMode::Esm, role, work)
+        else {
+            // A class and a namespace of one name are no single export. A qualified type reads
+            // the namespace.
+            let namespace = (role == rift_core::ReferenceRole::Type)
+                .then(|| self.typescript_imported_namespace(file, specifier, name, work))
+                .flatten()?;
+            return self.javascript_object_member(namespace, member, role, work);
+        };
+        match export {
             super::javascript_exports::ResolvedExport::Module(imported) => {
                 let imported = self.files.place(imported.path.as_str())?;
                 self.javascript_export_value(
@@ -1718,8 +1971,18 @@ impl<'source> Index<'source> {
         self.javascript_export_value(export, role, work)
     }
 
-    pub(super) fn edge_javascript_module(&self, path: &str) -> Option<&File<'source>> {
-        super::javascript_exports::module_file(&self.files, &self.javascript, path, false)
+    /// The module `from` names by a written path.
+    pub(super) fn edge_javascript_module(
+        &self,
+        from: &File<'source>,
+        path: &str,
+    ) -> Option<&File<'source>> {
+        use super::javascript_exports::{module_file, typed_module};
+        ShippedLanguage::of(from.document.facts.language())
+            .is_some_and(ShippedLanguage::is_typescript)
+            .then(|| typed_module(&self.files, &self.javascript, from, path))
+            .flatten()
+            .or_else(|| module_file(&self.files, &self.javascript, path, false))
     }
 
     fn javascript_export(
@@ -1891,12 +2154,79 @@ impl File<'_> {
 }
 
 impl File<'_> {
+    /// Whether an assignment gives the member `member` of the object `binding` holds another
+    /// value. A write through another variable of the same name counts too.
+    pub(super) fn javascript_member_written(&self, binding: &StaticBinding, member: &str) -> bool {
+        self.text(binding.name)
+            .is_none_or(|name| self.assignments.members.contains(&(name, member)))
+    }
+
     /// Whether an assignment inside the scope of `binding` writes its name again. A
     /// write to an inner binding of the same name counts too: the check only refuses.
     pub(super) fn javascript_binding_reassigned(&self, binding: &StaticBinding) -> bool {
         self.text(binding.name)
             .and_then(|name| self.assignments.name_writes.get(name))
             .is_some_and(|writes| writes.iter().any(|&start| binding.scope.contains(start)))
+    }
+}
+
+/// The members read one after the other from one start, as in `start.first?.second`.
+pub(super) struct MemberChain<'source> {
+    pub(super) root: ByteRange,
+    pub(super) names: Vec<&'source str>,
+    /// Whether the chain is written as names with dots between them and nothing else.
+    plain: bool,
+}
+
+impl<'source> File<'source> {
+    /// Whether the expression at `range` gives a value of its own: a call, or a form that
+    /// selects a value.
+    pub(super) fn javascript_holds_value(&self, range: ByteRange) -> bool {
+        self.callbacks.is_call(range) || self.javascript_values().contains_key(&range)
+    }
+
+    /// The chain of the member expression at `range`; `None` when a key is computed.
+    /// Parentheses and non-null assertions on the way keep the value they hold.
+    pub(super) fn javascript_member_chain(
+        &self,
+        range: ByteRange,
+        work: &mut Work,
+    ) -> Option<MemberChain<'source>> {
+        use rift_syntax::{EcmaScriptToken, StaticValueKind};
+        let mut names = Vec::new();
+        let mut plain = true;
+        let mut root = range;
+        // Each step descends within the admitted syntax depth.
+        loop {
+            work.charge();
+            if let Some(value) = self.javascript_values().get(&root) {
+                if !matches!(
+                    value.kind,
+                    StaticValueKind::Parenthesized | StaticValueKind::NonNull
+                ) {
+                    break;
+                }
+                plain = false;
+                root = value.value;
+                continue;
+            }
+            let Some(member) = self.members.get(&root) else {
+                break;
+            };
+            let member = (*member)?;
+            let name = member.member?;
+            let between = ByteRange {
+                start: member.receiver.end,
+                end: name.start,
+            };
+            plain &= self
+                .text(between)
+                .is_some_and(|text| EcmaScriptToken::Dot.matches(text.trim()));
+            names.push(self.text(name)?);
+            root = member.receiver;
+        }
+        names.reverse();
+        Some(MemberChain { root, names, plain })
     }
 }
 

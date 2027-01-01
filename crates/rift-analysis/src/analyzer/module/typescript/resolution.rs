@@ -1,12 +1,13 @@
 //! TypeScript file lookup modes from captured compiler and package settings.
 
+use super::compiler_options::{CompilerOptions, PackageLookup, PackageOptions};
 use super::internal_modules::NestedManifest;
 use super::{
     EXPANDED_TARGET_BYTES_MAX, Exports, Loader, ModuleType, PACKAGE_MANIFEST, consumer_conditions,
     expanded_pattern, export_subpath_is_valid, folder_path, manifest_directory,
 };
 use crate::PackageSource;
-use rift_syntax::{EcmaScriptExtension, EcmaScriptWellKnownName, ShippedLanguage};
+use rift_syntax::{EcmaScriptExtension, ShippedLanguage};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,38 +16,8 @@ const NODE_MODULES: &str = "node_modules";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ResolutionModes {
-    configs: BTreeMap<String, Loader>,
+    configs: BTreeMap<String, PackageOptions>,
     packages: BTreeMap<String, Loader>,
-}
-
-#[derive(Clone, Copy, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CompilerOptions {
-    module_resolution: Option<CompilerModuleMode>,
-    module: Option<CompilerModuleMode>,
-}
-
-/// Compiler option values that select Node ESM file lookups.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(from = "String")]
-enum CompilerModuleMode {
-    Node16,
-    Node18,
-    Node20,
-    NodeNext,
-    Other,
-}
-
-impl From<String> for CompilerModuleMode {
-    fn from(value: String) -> Self {
-        match EcmaScriptWellKnownName::parse(&value.to_ascii_lowercase()) {
-            Some(EcmaScriptWellKnownName::Node16) => Self::Node16,
-            Some(EcmaScriptWellKnownName::Node18) => Self::Node18,
-            Some(EcmaScriptWellKnownName::Node20) => Self::Node20,
-            Some(EcmaScriptWellKnownName::NodeNext) => Self::NodeNext,
-            _ => Self::Other,
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -76,10 +47,10 @@ impl Config {
             return None;
         }
         let result = if let Some(options) = memo.get(path) {
-            *options
+            options.clone()
         } else {
             let options = Self::read_options(path, sources, visiting, memo);
-            memo.insert(path.to_owned(), options);
+            memo.insert(path.to_owned(), options.clone());
             options
         };
         visiting.remove(path);
@@ -104,47 +75,17 @@ impl Config {
         };
         let directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
         for base in inherited {
-            if let Some(base) = config_path(directory, &base, sources)
-                && let Some(inherited) = Self::read(&base, sources, visiting, memo)
-            {
+            let inherited = config_path(directory, &base, sources)
+                .and_then(|base| Self::read(&base, sources, visiting, memo));
+            if let Some(inherited) = inherited {
                 options.merge(inherited);
+            } else {
+                options.has_unread_base = true;
+                options.can_ask_for_node = true;
             }
         }
-        options.merge(config.compiler_options);
+        options.merge(config.compiler_options.written_in(directory));
         Some(options)
-    }
-}
-
-impl CompilerOptions {
-    /// Whether file lookups follow Node ESM rules. An explicit `moduleResolution` decides.
-    /// Otherwise `module` node16, node18 and node20 imply Node16 resolution and nodenext
-    /// implies `NodeNext` (utilities.ts, `moduleResolution` computeValue). `moduleResolution`
-    /// takes no node18 or node20 value.
-    fn node_resolution(self) -> bool {
-        match self.module_resolution {
-            Some(kind) => matches!(
-                kind,
-                CompilerModuleMode::Node16 | CompilerModuleMode::NodeNext
-            ),
-            None => matches!(
-                self.module,
-                Some(
-                    CompilerModuleMode::Node16
-                        | CompilerModuleMode::Node18
-                        | CompilerModuleMode::Node20
-                        | CompilerModuleMode::NodeNext
-                )
-            ),
-        }
-    }
-
-    fn merge(&mut self, other: Self) {
-        if other.module_resolution.is_some() {
-            self.module_resolution = other.module_resolution;
-        }
-        if other.module.is_some() {
-            self.module = other.module;
-        }
     }
 }
 
@@ -338,11 +279,13 @@ impl ResolutionModes {
                     .split('/')
                     .any(|segment| segment == NODE_MODULES)
             {
-                let node = Config::read(path, &configs, &mut BTreeSet::new(), &mut BTreeMap::new())
-                    .is_some_and(CompilerOptions::node_resolution);
+                let options =
+                    Config::read(path, &configs, &mut BTreeSet::new(), &mut BTreeMap::new())
+                        .map(CompilerOptions::packages)
+                        .unwrap_or_default();
                 modes
                     .configs
-                    .insert(directory.trim_end_matches('/').to_owned(), loader(node));
+                    .insert(directory.trim_end_matches('/').to_owned(), options);
             }
         }
         modes
@@ -350,7 +293,17 @@ impl ResolutionModes {
 
     /// Node module modes preserve import calls even in a `CommonJS` source file.
     pub(crate) fn dynamic_import_mode(&self, from: &str) -> Loader {
+        loader(self.package_lookup(from) == PackageLookup::Node)
+    }
+
+    /// The options of the nearest configuration above the file `from`.
+    pub(crate) fn package_options(&self, from: &str) -> Option<&PackageOptions> {
         nearest(&self.configs, from)
+    }
+
+    pub(crate) fn package_lookup(&self, from: &str) -> PackageLookup {
+        self.package_options(from)
+            .map_or(PackageLookup::Unstated, |options| options.lookup)
     }
 
     /// The loader of an import call and that of a static import in the files of `directory`.
@@ -358,14 +311,21 @@ impl ResolutionModes {
     /// the options select Node module modes.
     pub(crate) fn loaders(&self, directory: &str) -> (Loader, Loader) {
         let within = format!("{directory}/");
-        match nearest(&self.configs, &within) {
-            Loader::Module => (Loader::Module, nearest(&self.packages, &within)),
+        match self.dynamic_import_mode(&within) {
+            Loader::Module => (Loader::Module, self.package_loader(&within)),
             Loader::CommonJs => (Loader::CommonJs, Loader::CommonJs),
         }
     }
 
+    /// The module format the nearest manifest states.
+    fn package_loader(&self, from: &str) -> Loader {
+        nearest(&self.packages, from)
+            .copied()
+            .unwrap_or(Loader::CommonJs)
+    }
+
     pub(crate) fn mode(&self, from: &str) -> Loader {
-        if nearest(&self.configs, from) != Loader::Module {
+        if self.dynamic_import_mode(from) != Loader::Module {
             return Loader::CommonJs;
         }
         if [
@@ -388,18 +348,20 @@ impl ResolutionModes {
         {
             return Loader::CommonJs;
         }
-        nearest(&self.packages, from)
+        self.package_loader(from)
     }
 
     pub(crate) fn retained_size<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
-        [&self.configs, &self.packages].into_iter().fold(
-            (0usize, tracker),
-            |(total, tracker), map| {
-                let (bytes, tracker) =
-                    rift_protocol::retained_map_material(map, tracker, |_, tracker| (0, tracker));
-                (total.saturating_add(bytes), tracker)
-            },
-        )
+        let (configs, tracker) = rift_protocol::retained_map_material(
+            &self.configs,
+            tracker,
+            PackageOptions::retained_size,
+        );
+        let (packages, tracker) =
+            rift_protocol::retained_map_material(&self.packages, tracker, |_, tracker| {
+                (0, tracker)
+            });
+        (configs.saturating_add(packages), tracker)
     }
 }
 
@@ -411,37 +373,111 @@ fn loader(module: bool) -> Loader {
     }
 }
 
-fn nearest(modes: &BTreeMap<String, Loader>, path: &str) -> Loader {
+/// What the nearest folder above `path` states.
+fn nearest<'folders, T>(folders: &'folders BTreeMap<String, T>, path: &str) -> Option<&'folders T> {
     path.rmatch_indices('/')
-        .find_map(|(end, _)| modes.get(&path[..end]))
-        .or_else(|| modes.get(""))
-        .copied()
-        .unwrap_or(Loader::CommonJs)
+        .find_map(|(end, _)| folders.get(&path[..end]))
+        .or_else(|| folders.get(""))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::compiler_options::{CompilerOptions, ModuleOption, PackageLookup};
     use super::{Loader, ResolutionModes};
     use crate::PackageSource;
     use rift_core::ProjectPath;
+    use rift_syntax::EcmaScriptModuleOption;
     use std::collections::{BTreeMap, BTreeSet};
+
+    fn written(option: EcmaScriptModuleOption) -> ModuleOption {
+        ModuleOption(Some(option))
+    }
 
     #[test]
     fn compiler_options_1738_decode_modes_case_insensitively() {
-        use super::{CompilerModuleMode, CompilerOptions};
+        use EcmaScriptModuleOption::{Bundler, Node16, Node18, Node20, NodeNext};
         for (value, expected) in [
-            ("Node16", CompilerModuleMode::Node16),
-            ("NODE18", CompilerModuleMode::Node18),
-            ("node20", CompilerModuleMode::Node20),
-            ("nOdEnExT", CompilerModuleMode::NodeNext),
-            ("bundler", CompilerModuleMode::Other),
-            ("unknown", CompilerModuleMode::Other),
+            ("Node16", written(Node16)),
+            ("NODE18", written(Node18)),
+            ("node20", written(Node20)),
+            ("nOdEnExT", written(NodeNext)),
+            ("bundler", written(Bundler)),
+            ("unknown", ModuleOption(None)),
         ] {
             let text = format!(r#"{{"moduleResolution":"{value}","module":"{value}"}}"#);
             let options: CompilerOptions = serde_json::from_str(&text).expect("options");
             assert_eq!(options.module_resolution, Some(expected));
             assert_eq!(options.module, Some(expected));
         }
+    }
+
+    /// The options of a `tsconfig.json` in the folder `app`, which can extend `base.json`.
+    fn packages(text: &str) -> super::PackageOptions {
+        let paths =
+            ["base.json", "app/tsconfig.json"].map(|path| ProjectPath::new(path).expect("path"));
+        let base = r#"{"compilerOptions":{"moduleResolution":"node10","baseUrl":"src",
+            "customConditions":["source"],"paths":{"tool":["./tool.ts"]}}}"#;
+        let sources = paths.iter().zip([base, text]);
+        let modes =
+            ResolutionModes::captured(sources.map(|(path, text)| PackageSource::new(path, text)));
+        modes
+            .package_options("app/main.ts")
+            .expect("options")
+            .clone()
+    }
+
+    #[test]
+    fn the_module_options_say_how_a_package_is_looked_up() {
+        for (options, expected) in [
+            (r#"{"moduleResolution":"Bundler"}"#, PackageLookup::Bundler),
+            (r#"{"moduleResolution":"node"}"#, PackageLookup::Folders),
+            (r#"{"moduleResolution":"node10"}"#, PackageLookup::Folders),
+            (r#"{"moduleResolution":"classic"}"#, PackageLookup::Nowhere),
+            (r#"{"moduleResolution":"nodenext"}"#, PackageLookup::Node),
+            (r#"{"module":"preserve"}"#, PackageLookup::Bundler),
+            (r#"{"module":"ESNext"}"#, PackageLookup::Bundler),
+            (r#"{"module":"commonjs"}"#, PackageLookup::Unstated),
+            (r#"{"strict":true}"#, PackageLookup::Unstated),
+            (
+                r#"{"module":7,"moduleResolution":"bundler"}"#,
+                PackageLookup::Bundler,
+            ),
+        ] {
+            let text = format!(r#"{{"compilerOptions":{options}}}"#);
+            assert_eq!(packages(&text).lookup, expected, "{options}");
+        }
+        // An option that a configuration outside the captured files can write is not known.
+        let extending = r#"{"extends":"@tools/config","compilerOptions":{"module":"esnext"}}"#;
+        assert_eq!(packages(extending).lookup, PackageLookup::Unstated);
+    }
+
+    #[test]
+    fn inherited_paths_stay_with_the_folder_that_writes_them() {
+        let inherited = packages(r#"{"extends":"../base.json"}"#);
+        assert_eq!(inherited.lookup, PackageLookup::Folders);
+        assert_eq!(inherited.conditions, ["source"]);
+        let tool = inherited.mapped("tool");
+        assert_eq!(
+            (tool.paths, tool.is_exact),
+            (vec!["src/tool.ts".to_owned()], true)
+        );
+        // Every other name is tried below `baseUrl`.
+        let other = inherited.mapped("other/part");
+        assert_eq!(other.paths, ["src/other/part"]);
+        assert!(!other.is_exact);
+
+        let own = packages(
+            r#"{"extends":"../base.json","compilerOptions":{"baseUrl":".",
+                "paths":{"@app/*":["lib/*","gen/*"],"@app/deep/*":["deep/*"]}}}"#,
+        );
+        assert_eq!(own.mapped("tool").paths, ["app/tool"]);
+        // The longest key stands first and the others behind it, as tried paths.
+        assert_eq!(own.mapped("@app/deep/x").paths[0], "app/deep/x");
+        assert_eq!(own.mapped("@app/x").paths[..2], ["app/lib/x", "app/gen/x"]);
+
+        let without_base = packages(r#"{"compilerOptions":{"paths":{"tool":["./tool.ts"]}}}"#);
+        assert_eq!(without_base.mapped("tool").paths, ["app/tool.ts"]);
+        assert_eq!(without_base.mapped("other").paths, Vec::<String>::new());
     }
 
     #[test]
@@ -518,10 +554,13 @@ mod tests {
             &mut BTreeMap::new(),
         )
         .expect("cycle options");
-        assert_eq!(options.module, Some(super::CompilerModuleMode::NodeNext));
+        assert_eq!(
+            options.module,
+            Some(written(EcmaScriptModuleOption::NodeNext))
+        );
         assert_eq!(
             options.module_resolution,
-            Some(super::CompilerModuleMode::Node16)
+            Some(written(EcmaScriptModuleOption::Node16))
         );
     }
 
@@ -549,10 +588,13 @@ mod tests {
         let options =
             super::Config::read("tsconfig.json", &sources, &mut BTreeSet::new(), &mut memo)
                 .expect("diamond options");
-        assert_eq!(options.module, Some(super::CompilerModuleMode::NodeNext));
+        assert_eq!(
+            options.module,
+            Some(written(EcmaScriptModuleOption::NodeNext))
+        );
         assert_eq!(
             options.module_resolution,
-            Some(super::CompilerModuleMode::Node16)
+            Some(written(EcmaScriptModuleOption::Node16))
         );
         assert_eq!(memo.len(), 4);
     }

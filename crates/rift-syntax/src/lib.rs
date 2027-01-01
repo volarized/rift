@@ -39,15 +39,16 @@ pub use contribution::{
 };
 pub use css::CssSyntaxProvider;
 pub use document::{
-    ByteRange, DeclarationEdit, EditShift, MacroInvocation, Mapped, ModuleEdit, PythonBodyEdit,
-    PythonOverload, RustModulePath, Scope, ScopeRange, SyntaxDocument, SyntaxElement,
-    SyntaxExportBinding, SyntaxExportKind, SyntaxFacts, SyntaxHolder, SyntaxMatch, SyntaxOrigin,
-    SyntaxPlace, SyntaxSymbol,
+    ByteRange, DeclarationEdit, EcmaScriptBodyEdit, EditShift, MacroInvocation, Mapped, ModuleEdit,
+    PythonBodyEdit, PythonOverload, RustModulePath, Scope, ScopeRange, SyntaxDocument,
+    SyntaxElement, SyntaxExportBinding, SyntaxExportKind, SyntaxFacts, SyntaxHolder, SyntaxMatch,
+    SyntaxOrigin, SyntaxPlace, SyntaxSymbol,
 };
 pub use ecmascript::{
     CheckedInlineTypeImport, CheckedKeyofBound, CheckedPropertySelector, EcmaScriptDirective,
-    EcmaScriptDocTag, EcmaScriptExtension, EcmaScriptKeyword, EcmaScriptNodeKind,
-    EcmaScriptPackageCondition, EcmaScriptSymbolKind, EcmaScriptSyntheticKind, EcmaScriptToken,
+    EcmaScriptDocTag, EcmaScriptExtension, EcmaScriptKeyword, EcmaScriptModuleOption,
+    EcmaScriptNodeKind, EcmaScriptObjectMember, EcmaScriptPackageCondition,
+    EcmaScriptPredefinedType, EcmaScriptSymbolKind, EcmaScriptSyntheticKind, EcmaScriptToken,
     EcmaScriptWellKnownName, syntax_cache_path_mode,
 };
 pub use held_tree::HeldTree;
@@ -85,9 +86,10 @@ pub use static_analysis::{
     StaticConditionalItem, StaticDeclaredReturn, StaticFacts, StaticFactsParts,
     StaticFunctionContext, StaticInherentImpl, StaticMember, StaticMemberAlias,
     StaticMemberCallback, StaticMemberCopy, StaticParameter, StaticPythonInitializer,
-    StaticPythonInitializerField, StaticReexport, StaticReference, StaticRustFieldSite,
-    StaticRustGenericReference, StaticRustMacroBarrier, StaticRustMacroCall,
+    StaticPythonInitializerField, StaticReexport, StaticReference, StaticReturn,
+    StaticRustFieldSite, StaticRustGenericReference, StaticRustMacroBarrier, StaticRustMacroCall,
     StaticRustMacroDefinition, StaticRustUse, StaticRustValueRead, StaticTypeUnionBranch,
+    StaticValue, StaticValueKind,
 };
 pub use toml::TomlSyntaxProvider;
 pub use typescript::{TypeScriptDialect, TypeScriptSyntaxProvider};

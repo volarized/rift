@@ -152,6 +152,7 @@ unmoved!(
     rift_core::ProjectPath,
     rift_core::ReferenceRole,
     RustPreludeMacros,
+    crate::StaticValueKind,
     crate::PythonPosition,
     crate::PythonResult,
     crate::SyntaxExportKind,
@@ -223,6 +224,7 @@ moved_rows! {
     StaticDeclaredReturn { owner, function, member, annotation }
     StaticInherentImpl { range, type_path }
     StaticMember { range, receiver, member }
+    StaticValue { range, value, alternative, kind }
     StaticMemberAlias { name, target }
     StaticMemberCallback { parameter, property, callback, asserted, intersection }
     StaticMemberCopy { assignment, target, value }
@@ -309,6 +311,16 @@ impl Moved for ScopeRange {
             Self::File => Some(Self::File),
             Self::Inner(range) => range.moved(place).map(Self::Inner),
         }
+    }
+}
+
+impl Moved for crate::StaticReturn {
+    fn moved(self, place: Place) -> Option<Self> {
+        Some(match self {
+            Self::Object(object) => Self::Object(object.moved(place)?),
+            Self::Instance(class) => Self::Instance(class.moved(place)?),
+            Self::Nothing | Self::Other => self,
+        })
     }
 }
 
