@@ -746,13 +746,24 @@ impl RiftProxy {
                 (name.to_owned(), backend)
             })
             .collect();
+        // A proxy can start in a linked worktree. Its server takes the
+        // process limits from the same main worktree for every route.
+        let mut primary = server.clone();
+        let repository = repositories.of(&root);
+        if let Some(repository) = &repository
+            && (repository.worktree != rift_protocol::context::Worktree::Main
+                || !repository.relative.as_os_str().is_empty())
+            && let Some(serving) = crate::repository::repository_serving(&root)
+        {
+            primary.limits = serving.server.limits;
+        }
         let mut proxy = Self::for_owner(
             &root,
             SymbolNamespace::Local,
             identity,
             output,
-            Arc::new(server.clone()),
-            repositories.of(&root),
+            Arc::new(primary),
+            repository,
         );
         proxy.accepted_root = registrations.primary_root().map(Arc::from);
         if let Some(primary) = registrations.primary_root() {
@@ -5846,6 +5857,38 @@ mod tests {
         )
     }
 
+    fn upstream_candidates(root: &str) -> CallToolResponse {
+        let response = crate::server::candidates::SearchCandidateResponse {
+            root: root.to_owned(),
+            namespace: rift_protocol::identity::SymbolNamespace::Local,
+            view: rift_protocol::symbol_read::CapturedView {
+                id: rift_protocol::symbol_read::CapturedViewId::parse("claims.primary")
+                    .expect("a captured fixture view"),
+                expires_at: "2099-01-01T00:00:00Z".to_owned(),
+            },
+            revision: None,
+            inputs: rift_server::SearchCandidateInputs::default(),
+            ranking: rift_protocol::configuration::RankingConfiguration::default(),
+            global: None,
+        };
+        crate::server::candidates::candidate_part(
+            &response.view,
+            0,
+            &serde_json::to_vec(&response).expect("typed candidate response"),
+            crate::transport::ANSWER_BYTES_MAX,
+            &response.root,
+        )
+        .expect("candidate part")
+        .0
+        .with_meta(Some(
+            serde_json::from_value(json!({
+                crate::server::candidates::RETRIEVAL_PUBLICATION_KEY: {"state":"unread"}
+            }))
+            .expect("candidate publication"),
+        ))
+        .into()
+    }
+
     impl rmcp::ServerHandler for StructuredUpstream {
         fn get_info(&self) -> rmcp::model::ServerConfig {
             rmcp::model::ServerConfig::new(
@@ -5936,32 +5979,7 @@ mod tests {
             _context: RequestContext<RoleServer>,
         ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> {
             std::future::ready(match request.name.as_ref() {
-                "search_candidates" => {
-                    let response = crate::server::candidates::SearchCandidateResponse {
-                        root: self.root.clone(),
-                        namespace: rift_protocol::identity::SymbolNamespace::Local,
-                        view: rift_protocol::symbol_read::CapturedView {
-                            id: rift_protocol::symbol_read::CapturedViewId::parse("claims.primary")
-                                .expect("a captured fixture view"),
-                            expires_at: "2099-01-01T00:00:00Z".to_owned(),
-                        },
-                        revision: None,
-                        inputs: rift_server::SearchCandidateInputs::default(),
-                        ranking: rift_protocol::configuration::RankingConfiguration::default(),
-
-                        global: None,
-                    };
-                    Ok(CallToolResult::structured(
-                        serde_json::to_value(response).expect("typed candidate response"),
-                    )
-                    .with_meta(Some(
-                        serde_json::from_value(json!({
-                            crate::server::candidates::RETRIEVAL_PUBLICATION_KEY: {"state":"unread"}
-                        }))
-                        .expect("candidate publication"),
-                    ))
-                    .into())
-                }
+                "search_candidates" => Ok(upstream_candidates(&self.root)),
                 "search_retrieval"
                     if request
                         .arguments
@@ -7510,33 +7528,21 @@ mod tests {
                 profile_proxy(primary.path())?
             };
             let upstream = connect_selected_upstream(&proxy, key).await?;
-            let mut arguments = json!({"query":"beacon", "scope":scope});
-            let request = CallToolRequestParams::new("search")
-                .with_arguments(serde_json::from_value(arguments.clone())?);
-            let CallToolResponse::Complete(answer) = proxy
-                .captured_search(&request)
-                .await?
-                .ok_or("initial search")??
+            let mut params: rift_protocol::read::SearchParams =
+                serde_json::from_value(json!({"query":"beacon", "scope":scope}))?;
+            let (rift_protocol::search_read::SearchReadResult::Results(answer), _) = proxy
+                .captured_search(&params)
+                .await
+                .map_err(|error| format!("{error:?}"))?
             else {
                 return Err("complete search".into());
             };
-            arguments["view"] =
-                answer.structured_content.ok_or("typed result")?["view"]["id"].clone();
+            params.view = Some(answer.view.ok_or("initial view")?.id);
             proxy.backends = Arc::new(std::collections::BTreeMap::new());
-            let request = CallToolRequestParams::new("search")
-                .with_arguments(serde_json::from_value(arguments)?);
-            let CallToolResponse::Complete(answer) = proxy
-                .captured_search(&request)
-                .await?
-                .ok_or("held search")??
-            else {
-                return Err("complete held search".into());
-            };
-            let result: rift_protocol::search_read::SearchReadResult = serde_json::from_value(
-                answer
-                    .structured_content
-                    .ok_or("typed unavailable result")?,
-            )?;
+            let (result, _) = proxy
+                .captured_search(&params)
+                .await
+                .map_err(|error| format!("{error:?}"))?;
             let rift_protocol::search_read::SearchReadResult::Unavailable(
                 rift_protocol::search_read::SearchUnavailable::Unavailable { reason, .. },
             ) = result

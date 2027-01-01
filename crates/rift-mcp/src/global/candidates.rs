@@ -11,7 +11,8 @@ use rift_ranking::{
 use rift_server::SearchCandidateInputs;
 use serde::{Deserialize, Serialize};
 
-pub(crate) const CANDIDATE_BYTES_MAX: usize = 16 * 1024 * 1024;
+/// Limit on one message between projects. Retained searches use `RetainedViewLimits`.
+pub(crate) const CANDIDATE_BYTES_MAX: usize = crate::transport::INBOUND_FRAME_BYTES_MAX;
 
 /// Encodes `hits`, the hits of `searched`, in at most `limit` bytes.
 ///
@@ -122,7 +123,8 @@ pub(crate) fn package_candidate_pool(
 }
 
 /// Combines every captured input order, then selects the requested page.
-pub(crate) fn merge_candidate_pools(
+#[cfg(test)]
+fn merge_candidate_pools(
     params: &SearchParams,
     pools: &[SearchCandidatePool],
     weights: RankingWeights,

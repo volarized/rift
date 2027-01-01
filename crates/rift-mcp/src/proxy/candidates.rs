@@ -1,3 +1,4 @@
+use super::query::ProducerFailure;
 use rift_error::{RiftError, errors};
 use rift_protocol::context::PublicationAgreement;
 use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
@@ -5,18 +6,20 @@ use rift_protocol::read::{SearchParams, SearchScope};
 use rift_protocol::search_read::{SearchReadResult, SearchUnavailable};
 use rift_protocol::symbol_read::{CapturedView, CapturedViewId, SymbolUnavailableReason};
 use rift_server::RetainedViewLimits;
-use rmcp::handler::server::tool::IntoCallToolResult as _;
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResult, ClientRequest, ServerResult,
 };
+use std::io::{BufReader, Cursor, Read};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
+use tokio::sync::mpsc;
 
 use crate::global::candidates::{
-    CANDIDATE_BYTES_MAX, SearchCandidatePool, bounded_hits, captured_publication,
+    CANDIDATE_BYTES_MAX, SavedCandidateBackend, SearchCandidatePool, bounded_hits,
+    captured_publication,
 };
 use crate::server::candidates::{
-    SearchCandidateRequest, SearchCandidateResponse, SearchCandidateResult,
+    SearchCandidatePart, SearchCandidateRequest, SearchCandidateResponse, SearchCandidateResult,
 };
 
 use super::RiftProxy;
@@ -26,19 +29,51 @@ mod read;
 pub(in crate::proxy) use read::dispatch_symbols_request;
 pub(in crate::proxy) use read::{candidate_route, restore_owner};
 
-#[derive(Debug)]
-pub(super) enum CandidateAnswer {
-    Captured(CapturedCandidates),
-    Response(CallToolResult),
-    /// The reason the selected project cannot answer the retrieval.
-    Unavailable(SymbolUnavailableReason),
+struct ProjectCandidates {
+    pools: Vec<SearchCandidatePool>,
+    ranking: rift_protocol::configuration::RankingConfiguration,
 }
 
+/// The proxy ranks once. The saved owners still route reads of individual hits.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct CapturedCandidates {
-    pub(super) pools: Vec<SearchCandidatePool>,
-    pub(super) ranking: rift_protocol::configuration::RankingConfiguration,
+struct CapturedCandidates<Ranking = rift_protocol::read::SearchResult> {
+    pools: Vec<SavedCandidateBackend>,
+    ranking: Ranking,
+    publication: PublicationAgreement,
+}
+
+impl ProjectCandidates {
+    fn rank(self, params: &SearchParams) -> Result<CapturedCandidates, RiftError> {
+        let weights = rift_ranking::RankingWeights::new(
+            self.ranking.identifier_weight,
+            self.ranking.lexical_weight,
+            self.ranking.history_weight,
+        )?;
+        let ranking = crate::global::candidates::merge_candidate_rows(
+            &normalized_params(params),
+            rift_server::SearchRows::Every,
+            &self.pools,
+            weights,
+            &|| Ok(()),
+        )?;
+        let publication = captured_publication(&self.pools)?;
+        let pools = self
+            .pools
+            .into_iter()
+            .map(|pool| SavedCandidateBackend {
+                namespace: pool.namespace,
+                backend: pool.backend,
+                root: pool.root,
+                view: pool.view,
+            })
+            .collect();
+        Ok(CapturedCandidates {
+            pools,
+            ranking,
+            publication,
+        })
+    }
 }
 
 /// Captured combined searches in least-recent-use order, oldest first.
@@ -58,23 +93,11 @@ struct SavedCandidateBytes {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SavedCandidateSearch {
+struct SavedCandidateSearch<C = CapturedCandidates> {
     params: SearchParams,
     view: CapturedView,
-    captured: CapturedCandidates,
+    captured: C,
     revision: Option<rift_protocol::revision::Revision>,
-}
-use crate::global::candidates::SavedCandidateBackend;
-
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(
-    tag = "operation",
-    content = "response",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
-enum SavedCandidateRead {
-    Search(Box<SavedCandidateSearch>),
 }
 
 impl Default for CandidateViews {
@@ -108,10 +131,10 @@ impl CandidateViews {
         let saved = SavedCandidateSearch {
             params: normalized_params(params),
             view: view.clone(),
-            captured: captured.clone(),
+            captured,
             revision,
         };
-        let bytes = combined_hits(&SavedCandidateRead::Search(Box::new(saved)))?;
+        let bytes = combined_hits(&saved, limits)?;
         self.retain(&view, expires, bytes, limits, now)?;
         Ok(view)
     }
@@ -261,14 +284,14 @@ impl CandidateViews {
         let decoded = serde_json::from_slice(&row.bytes);
         rows.push(row);
         drop(rows);
-        let SavedCandidateRead::Search(saved) =
+        let saved: SavedCandidateSearch =
             decoded.map_err(|source| errors::mcp::forward_failed().source(source).error())?;
         if saved.view.id != *id || saved.params != normalized_params(params) {
             return Ok(Err(
                 rift_protocol::symbol_read::SymbolUnavailableReason::ViewContext,
             ));
         }
-        Ok(Ok(Some(*saved)))
+        Ok(Ok(Some(saved)))
     }
 }
 
@@ -291,21 +314,10 @@ fn retained_row_bytes(
 }
 
 fn saved_backends(bytes: &[u8]) -> Result<Vec<SavedCandidateBackend>, RiftError> {
-    let saved: SavedCandidateRead = serde_json::from_slice(bytes)
-        .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
-    Ok(match saved {
-        SavedCandidateRead::Search(saved) => saved
-            .captured
-            .pools
-            .into_iter()
-            .map(|pool| SavedCandidateBackend {
-                namespace: pool.namespace,
-                backend: pool.backend,
-                root: pool.root,
-                view: pool.view,
-            })
-            .collect(),
-    })
+    // A view lookup reads owners only. Do not allocate the hits of every retained search.
+    let saved: SavedCandidateSearch<CapturedCandidates<serde::de::IgnoredAny>> =
+        serde_json::from_slice(bytes).map_err(encoding_failure)?;
+    Ok(saved.captured.pools)
 }
 
 pub(crate) fn normalized_params(params: &SearchParams) -> SearchParams {
@@ -400,118 +412,65 @@ impl RiftProxy {
         }
     }
 
+    /// The merged page stays in the proxy, so only project messages cross a frame boundary.
     pub(super) async fn captured_search(
         &self,
-        request: &CallToolRequestParams,
-    ) -> Result<Option<Result<rmcp::model::CallToolResponse, rmcp::ErrorData>>, RiftError> {
-        if request.name != "search" {
-            return Ok(None);
-        }
-        let arguments = request.arguments.clone().unwrap_or_default();
-        super::encode_bounded(&arguments, CANDIDATE_BYTES_MAX)
-            .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
-        let params: SearchParams = serde_json::from_value(arguments.into()).map_err(|source| {
-            errors::mcp::parameter_invalid()
-                .tool("search")
-                .field("arguments")
-                .accepted(source.to_string())
-                .error()
-        })?;
-        if params.pattern.is_some()
-            || params.traversal.is_some()
-            || params.change.is_some()
-            || params.revision.is_some()
-            || params.target == rift_protocol::read::SearchParamsTarget::Commit
-        {
-            if params.view.is_some() {
-                return Err(invalid("view", "captured search selector is unavailable"));
-            }
-            return Ok(None);
-        }
-        let previous = match self.candidate_views.selected(&params, SystemTime::now())? {
-            Ok(previous) => previous,
-            Err(reason) => return Ok(Some(unavailable_search(reason))),
-        };
-        let pools = previous
-            .as_ref()
-            .map_or(&[][..], |saved| saved.captured.pools.as_slice());
-        if previous.is_some() && !self.candidate_context_matches(&params, pools)? {
-            return Ok(Some(unavailable_search(
-                SymbolUnavailableReason::ViewContext,
-            )));
-        }
-        let captured = match self.captured_candidates(&params, pools).await? {
-            Err(error) => return Ok(Some(Err(error))),
-            Ok(CandidateAnswer::Response(result)) => return Ok(Some(Ok(result.into()))),
-            Ok(CandidateAnswer::Unavailable(reason)) => {
-                return Ok(Some(unavailable_search(reason)));
-            }
-            Ok(CandidateAnswer::Captured(captured)) => captured,
-        };
-        let revision = match &previous {
-            Some(saved) => saved.revision.clone(),
-            None => self.query_routes.combined_revision(
-                captured
-                    .pools
-                    .iter()
-                    .filter(|pool| pool.backend != "global")
-                    .map(|pool| pool.revision.as_ref()),
-            )?,
-        };
-        let view = match previous {
-            Some(saved) => {
-                if combined_hits(&saved.captured)? != combined_hits(&captured)? {
-                    return Err(invalid("view", "captured backend context does not match"));
+        params: &SearchParams,
+    ) -> Result<(SearchReadResult, PublicationAgreement), ProducerFailure> {
+        let limit = rift_server::SearchRows::Page.limit(params)?;
+        let (captured, view, revision) =
+            match self.candidate_views.selected(params, SystemTime::now())? {
+                Err(reason) => return Ok(unavailable_search(reason)),
+                Ok(Some(saved)) => {
+                    if !self.candidate_context_matches(params, &saved.captured.pools)? {
+                        return Ok(unavailable_search(SymbolUnavailableReason::ViewContext));
+                    }
+                    (saved.captured, saved.view, saved.revision)
                 }
-                saved.view
-            }
-            None => self.candidate_views.save(
-                &params,
-                &captured,
-                revision.clone(),
-                self.retention_limits().await?,
-                SystemTime::now(),
-            )?,
-        };
-        let policy = &captured.ranking;
-        let weights = rift_ranking::RankingWeights::new(
-            policy.identifier_weight,
-            policy.lexical_weight,
-            policy.history_weight,
-        )?;
-        let mut merged =
-            crate::global::candidates::merge_candidate_pools(&params, &captured.pools, weights)?;
+                Ok(None) => {
+                    let limits = self.retention_limits().await?;
+                    let projects = match self.captured_candidates(params, limits).await? {
+                        Err(reason) => return Ok(unavailable_search(reason)),
+                        Ok(projects) => projects,
+                    };
+                    let revision = self.query_routes.combined_revision(
+                        projects
+                            .pools
+                            .iter()
+                            .filter(|pool| pool.backend != "global")
+                            .map(|pool| pool.revision.as_ref()),
+                    )?;
+                    let captured = projects.rank(params)?;
+                    let view = self.candidate_views.save(
+                        params,
+                        &captured,
+                        revision.clone(),
+                        limits,
+                        SystemTime::now(),
+                    )?;
+                    (captured, view, revision)
+                }
+            };
+        let mut merged = captured.ranking;
+        (merged.results, merged.pagination) =
+            crate::global::page_window(merged.results, params.page, limit);
         merged.view = Some(view);
         merged.revision = revision;
-        let answer = SearchReadResult::Results(Box::new(merged));
-        let publication = captured_publication(&captured.pools)?;
-        Ok(Some(retrieval_response(answer, &publication)))
+        Ok((
+            SearchReadResult::Results(Box::new(merged)),
+            captured.publication,
+        ))
     }
 
     fn candidate_context_matches(
         &self,
         params: &SearchParams,
-        previous: &[SearchCandidatePool],
+        previous: &[SavedCandidateBackend],
     ) -> Result<bool, RiftError> {
         if let Some(key) = super::identity::scope_key(&params.scope)
             && !self.backends.contains_key(&key)
         {
             return Ok(false);
-        }
-        for pool in previous.iter().filter(|pool| pool.backend != "global") {
-            let selected = self
-                .candidate_views
-                .backend(&pool.view.id, SystemTime::now())?;
-            let Ok(Some(selected)) = selected else {
-                return Ok(false);
-            };
-            if selected.backend != pool.backend
-                || selected.root != pool.root
-                || selected.view != pool.view
-                || selected.namespace != pool.namespace
-            {
-                return Ok(false);
-            }
         }
         let accepted = self.candidate_backends(params)?;
         let projects = previous.iter().filter(|pool| pool.backend != "global");
@@ -519,15 +478,18 @@ impl RiftProxy {
             return Ok(false);
         }
         for (name, backend) in accepted {
-            let root = backend
-                .call_root()
-                .ok_or_else(|| invalid("root", "accepted project root is unavailable"))?;
-            let root = root
-                .to_str()
-                .ok_or_else(|| invalid("root", "project root is not UTF-8"))?;
-            if !projects
-                .clone()
-                .any(|pool| pool.backend == name && pool.root == root)
+            if let Some(project) = &backend.project {
+                project.accept_root()?;
+            }
+            let Some(root) = backend.call_root() else {
+                return Ok(false);
+            };
+            let Some(owner) = projects.clone().find(|pool| pool.backend == name) else {
+                return Ok(false);
+            };
+            if std::path::Path::new(&owner.root) != root.as_ref()
+                || !matches!(self.candidate_views.backend(&owner.view.id, SystemTime::now())?,
+                    Ok(Some(accepted)) if &accepted == owner)
             {
                 return Ok(false);
             }
@@ -536,11 +498,12 @@ impl RiftProxy {
     }
 
     /// Acquires each accepted project once and retains its immutable candidate context.
-    pub(super) async fn captured_candidates(
+    async fn captured_candidates(
         &self,
         params: &SearchParams,
-        previous: &[SearchCandidatePool],
-    ) -> Result<Result<CandidateAnswer, rmcp::ErrorData>, RiftError> {
+        limits: RetainedViewLimits,
+    ) -> Result<Result<ProjectCandidates, SymbolUnavailableReason>, ProducerFailure> {
+        let mut remaining = limits.bytes_max();
         let mut pools = Vec::new();
         let mut ranking = None;
         for (name, backend) in self.candidate_backends(params)? {
@@ -550,23 +513,17 @@ impl RiftProxy {
             let root = root
                 .to_str()
                 .ok_or_else(|| invalid("root", "project root is not UTF-8"))?;
-            let request = dispatch_candidate_request(params, name, root, previous)?;
-            let named = request.view.is_some();
-            let result = backend.candidate_response(request).await?;
-            let response = match result {
-                Err(error) => return Ok(Err(error)),
-                Ok(result) if result.is_error == Some(true) => {
-                    return Ok(Ok(CandidateAnswer::Response(result)));
-                }
-                Ok(result) => match decode_response(&result)? {
-                    SearchCandidateResult::Captured(response) => *response,
-                    SearchCandidateResult::Unavailable(answer) => {
-                        if let Some(reason) = view_refusal(&answer, named) {
-                            return Ok(Ok(CandidateAnswer::Unavailable(reason)));
-                        }
-                        return Err(invalid("view", "captured search selector is unavailable"));
-                    }
-                },
+            let request = dispatch_candidate_request(params, name);
+            let response = match backend
+                .producer_answer(Box::pin(backend.candidate_response(
+                    request,
+                    &mut remaining,
+                    limits,
+                )))
+                .await??
+            {
+                Ok(response) => response,
+                Err(reason) => return Ok(Err(reason)),
             };
             validate_project_response(root, &response)?;
             if ranking.is_none() {
@@ -576,7 +533,7 @@ impl RiftProxy {
                     pools.push(global);
                 }
             } else if response.global.is_some() {
-                return Err(invalid("scope", "named project returned global candidates"));
+                return Err(invalid("scope", "named project returned global candidates").into());
             }
             pools.push(SearchCandidatePool {
                 backend: name.to_owned(),
@@ -587,52 +544,206 @@ impl RiftProxy {
                 publication: None,
                 inputs: response.inputs,
             });
-            combined_hits(&pools)?;
         }
         let ranking = ranking.ok_or_else(|| invalid("scope", "primary project is unavailable"))?;
-        Ok(Ok(CandidateAnswer::Captured(CapturedCandidates {
-            pools,
-            ranking,
-        })))
+        Ok(Ok(ProjectCandidates { pools, ranking }))
     }
 
     async fn candidate_response(
         &self,
-        request: SearchCandidateRequest,
-    ) -> Result<Result<CallToolResult, rmcp::ErrorData>, RiftError> {
-        super::encode_bounded(&request, CANDIDATE_BYTES_MAX)
-            .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
-        let value = serde_json::to_value(request)
-            .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
-        let arguments = value
-            .as_object()
-            .cloned()
-            .ok_or_else(|| invalid("arguments", "candidate request is not an object"))?;
+        mut request: SearchCandidateRequest,
+        remaining: &mut usize,
+        limits: RetainedViewLimits,
+    ) -> Result<Result<SearchCandidateResponse, SymbolUnavailableReason>, ProducerFailure> {
+        let first = match self.candidate_part(&request).await? {
+            Ok(part) => part,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let mut transfer = Transfer::new(self, &first.view)?;
+        let total = first.total;
+        *remaining = remaining.checked_sub(total).ok_or_else(|| {
+            errors::mcp::search_hits_too_large()
+                .limit(limits.bytes_max())
+                .searched(COMBINED)
+                .error()
+        })?;
+        let view = first.view.clone();
+        let bytes = first.decode(&request, total)?;
+        request.view = Some(view.clone());
+        request.offset = bytes.len();
+        let response: SearchCandidateResponse = if request.offset == total {
+            serde_json::from_slice(&bytes).map_err(encoding_failure)?
+        } else {
+            // The decoder consumes each range as it arrives. A slow reader can queue
+            // only one more range, and dropping the request closes the stream.
+            let (send, receive) = mpsc::channel(1);
+            let decode = tokio::task::spawn_blocking(move || {
+                let reader = PartReader {
+                    current: Cursor::new(bytes),
+                    receive,
+                };
+                serde_json::from_reader(BufReader::new(reader)).map_err(encoding_failure)
+            });
+            let rest = async move {
+                while request.offset < total {
+                    let part = match self.candidate_part(&request).await? {
+                        Ok(part) => part,
+                        Err(reason) => return Ok(Some(reason)),
+                    };
+                    let bytes = part.decode(&request, total)?;
+                    request.offset += bytes.len();
+                    if send.send(bytes).await.is_err() {
+                        break;
+                    }
+                }
+                Ok::<_, ProducerFailure>(None)
+            };
+            let (received, decoded) = tokio::join!(rest, decode);
+            if let Some(reason) = received? {
+                return Ok(Err(reason));
+            }
+            decoded.map_err(super::query::worker_failure)??
+        };
+        if response.view != view {
+            return Err(invalid("view", "candidate response names another view").into());
+        }
+        transfer.release = None;
+        Ok(Ok(response))
+    }
+
+    async fn candidate_part(
+        &self,
+        request: &SearchCandidateRequest,
+    ) -> Result<Result<SearchCandidatePart, SymbolUnavailableReason>, ProducerFailure> {
+        let expected = request.view.as_ref();
+        let value = serde_json::to_value(request).map_err(encoding_failure)?;
+        let serde_json::Value::Object(arguments) = value else {
+            return Err(invalid("arguments", "candidate request is not an object").into());
+        };
         let request = ClientRequest::CallToolRequest(CallToolRequest::new(
             CallToolRequestParams::new("search_candidates").with_arguments(arguments),
         ));
-        self.forward_registered(request, |result| match result {
-            ServerResult::CallToolResult(result) => Some(result),
-            _ => None,
-        })
-        .await
+        super::encode_bounded(&request, CANDIDATE_BYTES_MAX).map_err(encoding_failure)?;
+        let result = self
+            .forward_registered(request, |result| match result {
+                ServerResult::CallToolResult(result) => Some(result),
+                _ => None,
+            })
+            .await?
+            .map_err(|error| ProducerFailure::Forwarded(Box::new(Err(error))))?;
+        super::encode_bounded(&result, CANDIDATE_BYTES_MAX).map_err(encoding_failure)?;
+        if result.is_error == Some(true) {
+            return Err(ProducerFailure::Forwarded(Box::new(Ok(result.into()))));
+        }
+        match decode_response(result)? {
+            SearchCandidateResult::Captured(part) => Ok(Ok(part)),
+            SearchCandidateResult::Unavailable(answer) => {
+                let SearchUnavailable::Unavailable { view, .. } = &answer;
+                if view.as_ref().is_some_and(|view| Some(view) != expected) {
+                    return Err(invalid("view", "candidate refusal names another view").into());
+                }
+                let reason = view_refusal(&answer, expected.is_some())
+                    .ok_or_else(|| invalid("view", "captured search selector is unavailable"))?;
+                Ok(Err(reason))
+            }
+        }
     }
 }
 
-/// Dispatches a search to one project's candidate producer, pinning its retained view.
-fn dispatch_candidate_request(
-    params: &SearchParams,
-    name: &str,
-    root: &str,
-    previous: &[SearchCandidatePool],
-) -> Result<SearchCandidateRequest, RiftError> {
-    let view = previous
-        .iter()
-        .find(|pool| pool.backend == name && pool.root == root)
-        .map(|pool| pool.view.clone());
-    if !previous.is_empty() && view.is_none() {
-        return Err(invalid("view", "captured backend mapping does not match"));
+/// A dropped search may have no request in flight for the server to cancel.
+/// Return its view on the same connection and worktree. If the connection
+/// has gone away the original server deadline still frees the bytes.
+struct Transfer {
+    backend: RiftProxy,
+    release: Option<ClientRequest>,
+}
+
+impl Transfer {
+    fn new(backend: &RiftProxy, view: &CapturedView) -> Result<Self, RiftError> {
+        let mut arguments = serde_json::Map::new();
+        arguments.insert(
+            "release".into(),
+            serde_json::to_value(view).map_err(encoding_failure)?,
+        );
+        let release = backend.routed(ClientRequest::CallToolRequest(CallToolRequest::new(
+            CallToolRequestParams::new("search_candidates").with_arguments(arguments),
+        )))?;
+        super::encode_bounded(&release, CANDIDATE_BYTES_MAX).map_err(encoding_failure)?;
+        Ok(Self {
+            backend: backend.clone(),
+            release: Some(release),
+        })
     }
+}
+
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        let Some(request) = self.release.take() else {
+            return;
+        };
+        let backend = self.backend.clone();
+        tokio::spawn(async move {
+            let peer = backend
+                .upstream
+                .lock()
+                .await
+                .connected
+                .as_ref()
+                .map(|upstream| upstream.running.peer().clone());
+            if let Some(peer) = peer {
+                let _ = backend
+                    .answered(&peer, request, super::FORWARD_ANSWER_GRACE)
+                    .await;
+            }
+        });
+    }
+}
+
+struct PartReader {
+    current: Cursor<Vec<u8>>,
+    receive: mpsc::Receiver<Vec<u8>>,
+}
+
+impl Read for PartReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.current.read(buf)?;
+        if count != 0 || buf.is_empty() {
+            return Ok(count);
+        }
+        let Some(next) = self.receive.blocking_recv() else {
+            return Ok(0);
+        };
+        self.current = Cursor::new(next);
+        self.current.read(buf)
+    }
+}
+
+impl SearchCandidatePart {
+    fn decode(self, request: &SearchCandidateRequest, total: usize) -> Result<Vec<u8>, RiftError> {
+        if request.view.as_ref().is_some_and(|view| view != &self.view) {
+            return Err(invalid("view", "candidate part names another view"));
+        }
+        let bytes = data_encoding::BASE64
+            .decode(self.data.as_bytes())
+            .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
+        if self.offset != request.offset
+            || self.total != total
+            || bytes.is_empty()
+            || self
+                .offset
+                .checked_add(bytes.len())
+                .is_none_or(|end| end > total)
+        {
+            return Err(invalid(
+                "offset",
+                "candidate part does not match the requested range",
+            ));
+        }
+        Ok(bytes)
+    }
+}
+
+fn dispatch_candidate_request(params: &SearchParams, name: &str) -> SearchCandidateRequest {
     let mut selected = params.clone();
     selected.view = None;
     selected.page = 1;
@@ -640,31 +751,36 @@ fn dispatch_candidate_request(
         selected.packages.clear();
         selected.scope = SearchScope::Local;
     }
-    Ok(SearchCandidateRequest {
+    SearchCandidateRequest {
+        offset: 0,
         params: selected,
-        view,
-    })
+        view: None,
+    }
 }
 
-/// Encodes the hits of every project a combined search selects under their byte bound.
-///
-/// # Errors
-/// As [`bounded_hits`].
-fn combined_hits(hits: &impl serde::Serialize) -> Result<Vec<u8>, RiftError> {
-    bounded_hits(hits, CANDIDATE_BYTES_MAX, "all searched projects together")
+const COMBINED: &str = "all searched projects together";
+
+fn combined_hits(
+    hits: &impl serde::Serialize,
+    limits: RetainedViewLimits,
+) -> Result<Vec<u8>, RiftError> {
+    bounded_hits(hits, limits.bytes_max(), COMBINED)
 }
 
-/// Reads the answer of one project to its part of a combined search. The project refuses
-/// hits that do not fit the message, so the answer read here is bounded.
-fn decode_response(result: &CallToolResult) -> Result<SearchCandidateResult, RiftError> {
-    let value = result.structured_content.clone().ok_or_else(|| {
+fn encoding_failure(source: serde_json::Error) -> RiftError {
+    errors::mcp::forward_failed().source(source).error()
+}
+
+fn decode_response(
+    result: CallToolResult,
+) -> Result<SearchCandidateResult<SearchCandidatePart>, RiftError> {
+    let value = result.structured_content.ok_or_else(|| {
         invalid(
             "structuredContent",
             "candidate response has no structured result",
         )
     })?;
-    serde_json::from_value(value)
-        .map_err(|source| errors::mcp::forward_failed().source(source).error())
+    serde_json::from_value(value).map_err(encoding_failure)
 }
 
 /// The reason a project refused the view a continued search named, as the combined
@@ -780,27 +896,14 @@ fn invalid(field: &str, detail: &str) -> RiftError {
         .error()
 }
 
-fn retrieval_response(
-    answer: SearchReadResult,
-    publication: &PublicationAgreement,
-) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
-    let mut response = crate::output::Json(answer).into_call_tool_result()?;
-    if let rmcp::model::CallToolResponse::Complete(result) = &mut response {
-        crate::server::candidates::set_retrieval_publication(result, publication);
-    }
-    Ok(response)
-}
-
-fn unavailable_search(
-    reason: SymbolUnavailableReason,
-) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
-    retrieval_response(
+fn unavailable_search(reason: SymbolUnavailableReason) -> (SearchReadResult, PublicationAgreement) {
+    (
         SearchReadResult::Unavailable(SearchUnavailable::Unavailable {
             reason,
             view: None,
             warnings: Vec::new(),
         }),
-        &PublicationAgreement::Unread,
+        PublicationAgreement::Unread,
     )
 }
 
@@ -823,8 +926,8 @@ mod tests {
             .expect("search")
     }
 
-    fn pool(backend: &str, root: &str, key: &str, expiry: &str) -> SearchCandidatePool {
-        SearchCandidatePool {
+    fn pool(backend: &str, root: &str, key: &str, expiry: &str) -> SavedCandidateBackend {
+        SavedCandidateBackend {
             backend: backend.to_owned(),
             namespace: Some(SymbolNamespace::Local),
             root: root.to_owned(),
@@ -832,9 +935,6 @@ mod tests {
                 id: CapturedViewId::parse(key).expect("captured key"),
                 expires_at: expiry.to_owned(),
             },
-            revision: None,
-            publication: None,
-            inputs: rift_server::SearchCandidateInputs::default(),
         }
     }
 
@@ -849,7 +949,50 @@ mod tests {
                 ),
                 pool("api", "/fixture/api", "claims.api", "2030-01-01T00:10:00Z"),
             ],
-            ranking: rift_protocol::configuration::RankingConfiguration::default(),
+            ranking: serde_json::from_value(
+                json!({"results":[],"pagination":{"page":1,"pages":0,"max_results":2,"total":0}}),
+            )
+            .expect("empty ranked search"),
+            publication: PublicationAgreement::Unread,
+        }
+    }
+
+    #[test]
+    fn candidate_parts_require_the_exact_view_and_contiguous_ranges() {
+        let view = captured().pools[0].view.clone();
+        let request = SearchCandidateRequest {
+            params: params(),
+            offset: 2,
+            view: Some(view.clone()),
+        };
+        let part = || SearchCandidatePart {
+            view: view.clone(),
+            offset: 2,
+            total: 4,
+            data: data_encoding::BASE64.encode(b"ab"),
+        };
+        assert_eq!(part().decode(&request, 4).expect("next range"), b"ab");
+        let mut changed = part();
+        changed.view.expires_at = "2030-01-01T00:16:00Z".into();
+        assert!(changed.decode(&request, 4).is_err());
+        for offset in [0, 1, 3, usize::MAX] {
+            assert!(
+                SearchCandidatePart { offset, ..part() }
+                    .decode(&request, 4)
+                    .is_err()
+            );
+        }
+        assert!(part().decode(&request, 5).is_err());
+        for data in [
+            String::new(),
+            "invalid!".to_owned(),
+            data_encoding::BASE64.encode(b"abc"),
+        ] {
+            assert!(
+                SearchCandidatePart { data, ..part() }
+                    .decode(&request, 4)
+                    .is_err()
+            );
         }
     }
 
@@ -890,7 +1033,7 @@ mod tests {
             }}, "path": "lib.rs", "line": 1, "range": {"start": 0, "end": 10}
         }))
         .expect("actual modeled physical binding");
-        let mut inputs = pool.inputs.clone();
+        let mut inputs = rift_server::SearchCandidateInputs::default();
         inputs.precise.push(rift_server::SearchCandidateInput {
             kind: rift_ranking::RankingInputKind::Identifier,
             order: vec![rift_server::SearchCandidateItem {
@@ -907,7 +1050,7 @@ mod tests {
             view: pool.view.clone(),
             revision: None,
             inputs,
-            ranking: captured.ranking,
+            ranking: rift_protocol::configuration::RankingConfiguration::default(),
 
             global: None,
         };
@@ -1127,14 +1270,26 @@ mod tests {
         );
         assert_eq!(store.rows.lock().expect("rows").len(), limits.views_max());
         let mut oversized = numbered(limits.views_max() + 1);
-        // Fits on the wire, but exceeds this smaller server memory limit.
+        // A budget the size of the encoded answer leaves no space for its key and slot.
         oversized.pools[0].root = "x".repeat(CANDIDATE_BYTES_MAX - 8192);
+        let encoded = combined_hits(
+            &SavedCandidateSearch {
+                params: params(),
+                view: captured_view(&oversized).expect("view").0,
+                captured: &oversized,
+                revision: None,
+            },
+            limits,
+        )
+        .expect("fits on the wire");
+        let answer_bytes = encoded.len();
+        drop(encoded);
         let refused = store
             .save(
                 &params(),
                 &oversized,
                 None,
-                RetainedViewLimits::new(limits.views_max(), CANDIDATE_BYTES_MAX - 8192),
+                RetainedViewLimits::new(limits.views_max(), answer_bytes),
                 now,
             )
             .expect_err("oversized search");
@@ -1205,7 +1360,13 @@ mod tests {
         captured.pools[1].root = "\u{0001}".repeat(CANDIDATE_BYTES_MAX / 4);
         let store = CandidateViews::default();
         let refused = store
-            .save(&params(), &captured, None, limits(), SystemTime::UNIX_EPOCH)
+            .save(
+                &params(),
+                &captured,
+                None,
+                RetainedViewLimits::new(2, CANDIDATE_BYTES_MAX),
+                SystemTime::UNIX_EPOCH,
+            )
             .expect_err("the escaped search passes the bound");
         assert_eq!(refused.slug(), errors::mcp::search_hits_too_large::SLUG);
         assert!(store.rows.lock().expect("rows").is_empty());
@@ -1217,7 +1378,8 @@ mod tests {
     fn hits_past_the_bound_of_a_combined_search_are_refused_by_name() {
         let hits = "\u{0001}".repeat(CANDIDATE_BYTES_MAX / 6 + 1);
         assert!(hits.len() < CANDIDATE_BYTES_MAX);
-        let refused = combined_hits(&hits).expect_err("the combined bound");
+        let refused = combined_hits(&hits, RetainedViewLimits::new(2, CANDIDATE_BYTES_MAX))
+            .expect_err("the combined bound");
         assert_eq!(refused.slug(), errors::mcp::search_hits_too_large::SLUG);
         assert!(
             refused

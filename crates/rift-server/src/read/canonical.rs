@@ -1,7 +1,7 @@
 use rift_protocol::language::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
 use rift_error::{RiftError, errors};
@@ -77,6 +77,7 @@ impl RetainedViewLimits {
 #[derive(Debug)]
 pub struct LocalSymbolViewInput {
     material: LocalSymbolMaterial,
+    transfer: Weak<()>,
     query: Option<HeldQuery>,
     expires: Option<SystemTime>,
 }
@@ -178,6 +179,12 @@ impl LocalSymbolViewInput {
         check_graph_projection(cancellation, deadline)
     }
 
+    /// Keep this view in its existing slot while the caller owns the transfer.
+    /// Expiry still applies. Dropping the last owner permits eviction again.
+    pub fn hold_during_transfer(&mut self, transfer: &Arc<()>) {
+        self.transfer = Arc::downgrade(transfer);
+    }
+
     /// Attaches the encoded answer, which the view retains for its later pages.
     ///
     /// The view expires no later than `expires` when supplied.
@@ -202,6 +209,7 @@ impl LocalSymbolViewInput {
     /// Refuses a different root, owner or captured file identity.
     pub fn with_sources(self, sources: &rift_index::WorkspaceIndex) -> Result<Self, RiftError> {
         Ok(Self {
+            transfer: self.transfer,
             query: self.query,
             expires: self.expires,
             ..local_view_input(
@@ -238,6 +246,7 @@ impl LocalSymbolViewInput {
         let metadata = serde_json::to_vec(&metadata)
             .map_err(|error| material_error("capture read metadata", &error))?;
         Ok(Self {
+            transfer: self.transfer,
             query: self.query,
             expires: self.expires,
             ..local_view_input(Arc::clone(&self.material.index), metadata)
@@ -648,6 +657,7 @@ struct HeldQuery {
 /// answer. The publication the answer was read from is not part of it.
 #[derive(Debug)]
 struct HeldView {
+    transfer: Weak<()>,
     root: PathBuf,
     namespace: SymbolNamespace,
     view: CapturedView,
@@ -745,7 +755,7 @@ impl State {
         let Some(key) = self
             .views
             .iter()
-            .filter(|(key, _)| Some(key.as_str()) != kept)
+            .filter(|(key, held)| Some(key.as_str()) != kept && held.transfer.strong_count() == 0)
             .min_by_key(|(_, held)| held.used)
             .map(|(key, _)| key.clone())
         else {
@@ -919,6 +929,7 @@ impl LocalSymbolViews {
             namespace: input.namespace().clone(),
             view: view.clone(),
             expires,
+            transfer: input.transfer,
             query: input.query,
             used: state.next_use(),
         };
@@ -931,7 +942,13 @@ impl LocalSymbolViews {
             refuse_view(&state, limits, alone);
             return Ok(None);
         }
-        let released = Self::admit(&mut state, &id, held, limits);
+        let (released, fits) = Self::admit(&mut state, &id, held, limits);
+        if !fits {
+            // A transfer can still occupy a slot or the remaining bytes.
+            state.remove(&id);
+            refuse_view(&state, limits, alone);
+            return Ok(None);
+        }
         if released > 0 {
             rift_tracing::debug!(
                 component = "server",
@@ -985,10 +1002,19 @@ impl LocalSymbolViews {
 
     /// Inserts `held` under `id`, releasing least recently used views past either bound.
     ///
-    /// The new view fits alone. Discard old expiry keys too if necessary.
-    fn admit(state: &mut State, id: &str, held: HeldView, limits: RetainedViewLimits) -> usize {
+    /// The new view fits alone. Discard old expiry keys too if necessary. Returns the released
+    /// count and whether the view fits beside the views that a transfer still holds.
+    fn admit(
+        state: &mut State,
+        id: &str,
+        held: HeldView,
+        limits: RetainedViewLimits,
+    ) -> (usize, bool) {
         let mut released = 0;
-        while state.views.len() >= limits.views_max && state.release_least_recent(None) {
+        while state.views.len() >= limits.views_max {
+            if !state.release_least_recent(None) {
+                return (released, false);
+            }
             released += 1;
         }
         state.insert(id.to_owned(), held);
@@ -998,11 +1024,10 @@ impl LocalSymbolViews {
             } else if let Some(key) = state.expired.pop_first() {
                 state.held_bytes = state.held_bytes.saturating_sub(key.capacity());
             } else {
-                debug_assert!(state.retained_bytes() <= limits.bytes_max);
-                break;
+                return (released, false);
             }
         }
-        released
+        (released, true)
     }
 
     fn next_key(&self, state: &mut State) -> Result<String, RiftError> {
@@ -1176,6 +1201,7 @@ fn local_view_input(
 ) -> LocalSymbolViewInput {
     LocalSymbolViewInput {
         material: LocalSymbolMaterial { index, metadata },
+        transfer: Weak::new(),
         query: None,
         expires: None,
     }

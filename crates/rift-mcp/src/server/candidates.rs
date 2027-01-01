@@ -12,16 +12,18 @@ use rift_error::{RiftError, errors};
 use rift_protocol::context::PublicationAgreement;
 use rift_protocol::read::SearchParams;
 use rift_protocol::symbol_read::CapturedView;
-use rift_server::{SearchCandidateInputs, SearchCandidateMatches, SearchRows};
+use rift_server::{RetainedViewLimits, SearchCandidateInputs, SearchCandidateMatches, SearchRows};
 use rmcp::handler::server::tool::IntoCallToolResult as _;
 use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, MetaObject};
 
-use crate::failure::{McpErrorExt as _, WireFailure as _};
+use crate::failure::McpErrorExt as _;
 use serde::{Deserialize, Serialize};
 
 use super::{RiftMcp, ToolFailure, wire};
 
-const BYTES_MAX: usize = crate::global::candidates::CANDIDATE_BYTES_MAX;
+use crate::global::candidates::{CANDIDATE_BYTES_MAX, bounded_hits};
+use crate::transport::ANSWER_BYTES_MAX;
+
 /// Publication agreement carried by an internal retrieval producer, including empty pages.
 pub(crate) const RETRIEVAL_PUBLICATION_KEY: &str = "rift/retrieval-publication";
 
@@ -66,6 +68,7 @@ const REFUSED_SYMBOLS_NAMED_MAX: usize = 3;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SearchCandidateRequest {
+    pub(crate) offset: usize,
     pub(crate) params: SearchParams,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) view: Option<CapturedView>,
@@ -89,9 +92,77 @@ pub(crate) struct SearchCandidateResponse {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(untagged)]
-pub(crate) enum SearchCandidateResult {
-    Captured(Box<SearchCandidateResponse>),
+pub(crate) enum SearchCandidateResult<T = Box<SearchCandidateResponse>> {
+    Captured(T),
     Unavailable(rift_protocol::search_read::SearchUnavailable),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum CandidateCall {
+    Read(Box<SearchCandidateRequest>),
+    Release { release: CapturedView },
+}
+
+/// A byte range of one encoded response. The orders in `SearchCandidateInputs` refer
+/// to the same table of hits across every range.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SearchCandidatePart {
+    pub(crate) view: CapturedView,
+    pub(crate) offset: usize,
+    pub(crate) total: usize,
+    pub(crate) data: String,
+}
+
+fn structured_result(answer: &impl Serialize) -> Result<CallToolResult, RiftError> {
+    let mut result = CallToolResult::success(Vec::new());
+    result.structured_content = Some(serde_json::to_value(answer).map_err(|source| {
+        errors::mcp::answer_structure_failed()
+            .source(source)
+            .error()
+    })?);
+    Ok(result)
+}
+
+/// Encodes only the requested range. Base64 can split even one large hit and adds
+/// four JSON string bytes per three input bytes, without escaping.
+pub(crate) fn candidate_part(
+    view: &CapturedView,
+    offset: usize,
+    bytes: &[u8],
+    limit: usize,
+    root: &str,
+) -> Result<(CallToolResult, bool), RiftError> {
+    let remaining = bytes
+        .get(offset..)
+        .filter(|bytes| !bytes.is_empty())
+        .ok_or_else(|| {
+            errors::server::read_invalid()
+                .field("offset")
+                .violation("the offset is outside the captured search")
+                .error()
+        })?;
+    let searched = format!("the project at `{root}`");
+    let mut part = SearchCandidatePart {
+        view: view.clone(),
+        offset,
+        total: bytes.len(),
+        data: String::new(),
+    };
+    let header = bounded_hits(&structured_result(&part)?, limit, &searched)?.len();
+    let count = remaining.len().min((limit - header) / 4 * 3);
+    if count == 0 {
+        return errors::mcp::search_hits_too_large()
+            .limit(limit)
+            .searched(searched)
+            .fail();
+    }
+    part.data = data_encoding::BASE64.encode(&remaining[..count]);
+    let result = structured_result(&part)?;
+    drop(part);
+    bounded_hits(&result, limit, &searched)?;
+    Ok((result, count == remaining.len()))
 }
 
 /// Captured candidate answers in least-recent-use order, oldest first.
@@ -105,9 +176,28 @@ pub(crate) struct CandidateResponses {
 
 #[derive(Debug)]
 struct SavedCandidateBytes {
+    transfer: Option<CandidateTransfer>,
+    _timer: Option<tokio_util::task::AbortOnDropHandle<()>>,
     id: String,
     expires: SystemTime,
+    context: Vec<u8>,
     bytes: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct CandidateTransfer {
+    _lease: Arc<()>,
+    deadline: tokio::time::Instant,
+}
+
+impl SavedCandidateBytes {
+    fn expired(&self, now: SystemTime) -> bool {
+        self.expires <= now
+            || self
+                .transfer
+                .as_ref()
+                .is_some_and(|transfer| transfer.deadline <= tokio::time::Instant::now())
+    }
 }
 
 impl Default for CandidateResponses {
@@ -121,9 +211,11 @@ impl Default for CandidateResponses {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct SavedResponse<Params = SearchParams, Response = SearchCandidateResponse> {
-    params: Params,
-    response: Response,
+struct SavedContext {
+    params: SearchParams,
+    view: CapturedView,
+    root: String,
+    namespace: rift_protocol::identity::SymbolNamespace,
 }
 
 #[cfg(test)]
@@ -257,7 +349,7 @@ impl RiftMcp {
         let selected = match params.view.as_ref() {
             Some(view) => {
                 let read = self.candidate_responses.read_used(view.as_str(), |row| {
-                    serde_json::from_slice::<SavedResponse>(&row.bytes)
+                    serde_json::from_slice::<SavedContext>(&row.context)
                         .map(|saved| (saved, row.expires))
                 });
                 let Some(read) = read else {
@@ -268,32 +360,21 @@ impl RiftMcp {
                 if expires <= SystemTime::now() {
                     return Ok(Some(unavailable(
                         SymbolUnavailableReason::ViewExpired,
-                        Some(saved.response.view),
+                        Some(saved.view),
                     )));
                 }
-                if crate::proxy::normalized_params(&saved.params) != normalized {
+                if saved.params != normalized {
                     return Ok(Some(unavailable(
                         SymbolUnavailableReason::ViewContext,
-                        Some(saved.response.view),
+                        Some(saved.view),
                     )));
                 }
-                Some(saved.response.view)
+                Some(saved.view)
             }
             None => None,
         };
-        let arguments = serde_json::to_value(SearchCandidateRequest {
-            params: normalized,
-            view: selected,
-        })
-        .map_err(transport_failure)?
-        .as_object()
-        .cloned()
-        .ok_or_else(|| super::candidates::unavailable("candidate request is not an object"))?;
         let captured = self
-            .search_candidates_over(
-                CallToolRequestParams::new("search_candidates").with_arguments(arguments),
-                compared,
-            )
+            .search_candidates_over(&normalized, selected.as_ref(), compared)
             .await?;
         let captured = match captured {
             SearchCandidateResult::Captured(answer) => *answer,
@@ -397,56 +478,14 @@ impl RiftMcp {
             .map_err(read_failure)
     }
 
-    /// Answers the `search_candidates` call of a proxy that combines several projects.
-    ///
-    /// The answer holds the hits twice, as text and as a structure. One that does not fit the
-    /// message the proxy reads is refused here by the name of the project: the proxy would
-    /// take its own refusal for a lost connection and search again.
+    /// Only the first request can capture a project. Every later range reads that view.
     pub(super) async fn search_candidates_call(
         &self,
         request: CallToolRequestParams,
         operation: &rift_tracing::Span,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
-        let result = self.search_candidates_request(request).await;
-        match result {
-            Ok(mut answer) => {
-                use rift_protocol::search_read::SearchUnavailable;
-                let searched = match &mut answer {
-                    SearchCandidateResult::Captured(response) => {
-                        crate::output::record_warnings(&mut response.inputs.warnings);
-                        if let Some(pool) = &mut response.global {
-                            crate::output::record_warnings(&mut pool.inputs.warnings);
-                        }
-                        format!("the project at `{}`", response.root)
-                    }
-                    SearchCandidateResult::Unavailable(SearchUnavailable::Unavailable {
-                        warnings,
-                        ..
-                    }) => {
-                        crate::output::record_warnings(warnings);
-                        "the project".to_owned()
-                    }
-                };
-                let value = serde_json::to_value(answer).map_err(|source| {
-                    let error = errors::mcp::forward_failed().source(source).error();
-                    operation.record("error.type", error.slug().as_str());
-                    error.mcp().tool_error(wire::ErrorPhase::Read)
-                })?;
-                let result = CallToolResult::structured(value);
-                let bounded = crate::global::candidates::bounded_hits(
-                    &result,
-                    crate::transport::ANSWER_BYTES_MAX,
-                    &searched,
-                );
-                if let Err(error) = bounded {
-                    operation.record("error.type", error.slug().as_str());
-                    return error
-                        .mcp()
-                        .tool_failure(wire::ErrorPhase::Read)
-                        .into_call_tool_result();
-                }
-                Ok(result.into())
-            }
+        match self.search_candidates_part(request).await {
+            Ok(result) => Ok(result.into()),
             Err(failure) => {
                 if let ToolFailure::Registered(error, _) = &failure {
                     operation.record("error.type", error.registered().slug().as_str());
@@ -456,57 +495,113 @@ impl RiftMcp {
         }
     }
 
+    async fn search_candidates_part(
+        &self,
+        request: CallToolRequestParams,
+    ) -> Result<CallToolResult, ToolFailure> {
+        let SearchCandidateRequest {
+            params,
+            view,
+            offset,
+        } = match candidate_request(request)? {
+            CandidateCall::Read(request) => *request,
+            CandidateCall::Release { release } => {
+                self.candidate_responses.finish(&release);
+                return Ok(CallToolResult::success(Vec::new()));
+            }
+        };
+        let view = match view {
+            Some(view) => view,
+            None if offset != 0 => {
+                return Err(unavailable("a later part requires the captured view"));
+            }
+            None => {
+                Box::pin(self.capture_candidates(&params, None, true))
+                    .await?
+                    .view
+            }
+        };
+        let result = self.saved_candidates(&params, &view, SystemTime::now(), |bytes, root| {
+            candidate_part(&view, offset, bytes, ANSWER_BYTES_MAX, root).map_err(read_failure)
+        })?;
+        match result {
+            Ok((part, last)) => {
+                if last || crate::blocking::request_cancelled() {
+                    self.candidate_responses.finish(&view);
+                }
+                Ok(part)
+            }
+            Err(reason) => {
+                let answer = rift_protocol::search_read::SearchUnavailable::Unavailable {
+                    reason,
+                    view: Some(view),
+                    warnings: Vec::new(),
+                };
+                let result = structured_result(&answer).map_err(read_failure)?;
+                bounded_hits(&result, ANSWER_BYTES_MAX, "the project").map_err(read_failure)?;
+                Ok(result)
+            }
+        }
+    }
+
+    #[cfg(test)]
     async fn search_candidates_request(
         &self,
         request: CallToolRequestParams,
     ) -> Result<SearchCandidateResult, ToolFailure> {
-        Box::pin(self.search_candidates_over(request, None)).await
+        let requested: SearchCandidateRequest = candidate_request(request)?;
+        Box::pin(self.search_candidates_over(&requested.params, requested.view.as_ref(), None))
+            .await
     }
 
-    /// [`Self::search_candidates_request`] over the publication `compared`; see
-    /// [`RiftMcp::current_search_inputs`].
-    ///
-    /// A search that can ask the global index compares the tree itself before it asks.
+    /// Reads the publication `compared` when the caller already compared the tree.
     async fn search_candidates_over(
         &self,
-        request: CallToolRequestParams,
+        params: &SearchParams,
+        view: Option<&CapturedView>,
         compared: Option<&super::ResolvedWorkspace>,
     ) -> Result<SearchCandidateResult, ToolFailure> {
-        let arguments = request.arguments.unwrap_or_default();
-        crate::proxy::encode_bounded(&arguments, BYTES_MAX).map_err(transport_failure)?;
-        let requested: SearchCandidateRequest =
-            serde_json::from_value(arguments.into()).map_err(|error| {
-                errors::mcp::parameter_invalid()
-                    .tool("search_candidates")
-                    .field("arguments")
-                    .accepted(error.to_string())
-                    .mcp()
-                    .tool_failure(wire::ErrorPhase::Read)
-            })?;
+        if let Some(view) = view {
+            return self.held_candidates(params, view, SystemTime::now());
+        }
+        let response = self.capture_candidates(params, compared, false).await?;
+        Ok(SearchCandidateResult::Captured(response))
+    }
+
+    /// The proxy must be able to read every part. A local query can use the
+    /// captured hits directly even if a later page would find them released.
+    async fn capture_candidates(
+        &self,
+        params: &SearchParams,
+        compared: Option<&super::ResolvedWorkspace>,
+        require_retention: bool,
+    ) -> Result<Box<SearchCandidateResponse>, ToolFailure> {
         let views = self
             .local_views
             .get()
             .ok_or_else(|| unavailable("retained read material is unavailable"))?;
-        if let Some(view) = &requested.view {
-            return self.held_candidates(views, &requested.params, view, SystemTime::now());
-        }
-        validate_candidate_query(&requested.params)?;
-        let compared = compared.filter(|_| requested.params.scope.is_project());
-        let (resolved, ranking, references, deadline) = self
-            .current_search_inputs(&requested.params, compared)
-            .await?;
-        let params = requested.params.clone();
-        let captured = self.captured_candidates(&resolved, params, ranking.answer, references);
-        let (mut inputs, material) = Box::pin(captured).await?;
+        validate_candidate_query(params)?;
+        let compared = compared.filter(|_| params.scope.is_project());
+        let (resolved, ranking, references, deadline) =
+            self.current_search_inputs(params, compared).await?;
+        let captured =
+            self.captured_candidates(&resolved, params.clone(), ranking.answer, references);
+        let (mut inputs, mut material) = Box::pin(captured).await?;
         inputs.warnings.extend(ranking.warnings);
-        if requested.params.scope == rift_protocol::read::SearchScope::Global {
+        if params.scope == rift_protocol::read::SearchScope::Global {
             inputs.precise.clear();
             inputs.broad.clear();
         }
-        let (global, global_warnings) = self
-            .package_candidate_pool(&resolved, &requested.params, deadline)
+        let (mut global, global_warnings) = self
+            .package_candidate_pool(&resolved, params, deadline)
             .await?;
         inputs.warnings.extend(global_warnings);
+        if require_retention {
+            crate::output::record_warnings(&mut inputs.warnings);
+            if let Some(pool) = &mut global {
+                crate::output::record_warnings(&mut pool.inputs.warnings);
+            }
+        }
         let configuration = resolved.published.configuration.search_configuration();
         let root = material
             .root()
@@ -525,6 +620,14 @@ impl RiftMcp {
             self.lanes.memory.limit(),
         );
         refuse_late_search().map_err(read_failure)?;
+        let transfer = require_retention.then(|| {
+            let lease = Arc::new(());
+            material.hold_during_transfer(&lease);
+            CandidateTransfer {
+                _lease: lease,
+                deadline: deadline.at(),
+            }
+        });
         views
             .capture_with(material, limits, |view| {
                 let answer = SearchCandidateResponse {
@@ -537,13 +640,18 @@ impl RiftMcp {
 
                     global,
                 };
-                self.save_candidates(&requested.params, &answer, limits.views_max())?;
+                if !self.save_candidates(params, &answer, limits, transfer)? && require_retention {
+                    return errors::mcp::search_hits_too_large()
+                        .limit(limits.bytes_max())
+                        .searched(format!("the project at `{}`", answer.root))
+                        .fail();
+                }
                 response = Some(answer);
                 Ok(true)
             })
             .map_err(read_failure)?;
         response
-            .map(|response| SearchCandidateResult::Captured(Box::new(response)))
+            .map(Box::new)
             .ok_or_else(|| read_failure(errors::core::server_memory_limit().error()))
     }
 
@@ -599,84 +707,79 @@ impl RiftMcp {
         Ok((pool, warnings))
     }
 
-    /// Saves the hits of `response` for a later read of its view, where they fit the byte
-    /// bound of the saved rows.
-    ///
-    /// `response` holds every hit either way. Hits past the bound are not saved at all, so
-    /// a later read of the view answers `view_expired`.
+    /// Store the selection separately so a range read need not decode all the hits.
     fn save_candidates(
         &self,
         params: &SearchParams,
         response: &SearchCandidateResponse,
-        views_max: usize,
-    ) -> Result<(), RiftError> {
+        limits: RetainedViewLimits,
+        transfer: Option<CandidateTransfer>,
+    ) -> Result<bool, RiftError> {
         let id = response.view.id.as_str().to_owned();
         let expires = crate::proxy::captured_expiry(&response.view)?;
-        match crate::proxy::encode_bounded(&SavedResponse { params, response }, BYTES_MAX) {
-            Ok(encoded) => self
+        let context = SavedContext {
+            params: crate::proxy::normalized_params(params),
+            view: response.view.clone(),
+            root: response.root.clone(),
+            namespace: response.namespace.clone(),
+        };
+        let encoded =
+            crate::proxy::encode_bounded(&context, limits.bytes_max()).and_then(|context| {
+                let remaining = limits.bytes_max().saturating_sub(context.capacity());
+                crate::proxy::encode_bounded(response, remaining).map(|bytes| (context, bytes))
+            });
+        match encoded {
+            Ok((context, bytes)) => self
                 .candidate_responses
-                .save_bytes(id, expires, encoded, views_max),
-            // The bounded buffer refuses a write, which reads as an input or output failure.
+                .save_bytes(id, expires, context, bytes, limits, transfer),
             Err(source) if source.is_io() => {
-                self.candidate_responses.leave_out(id);
-                Ok(())
+                self.candidate_responses.leave_out(id, limits);
+                Ok(false)
             }
             Err(source) => errors::mcp::answer_structure_failed().source(source).fail(),
         }
     }
 
-    /// Answers the candidates `view` retained as of `now`, or the typed reason a `search`
-    /// page naming that view answers: `view_expired` once the view expired, else
-    /// `view_context`.
     fn held_candidates(
         &self,
-        views: &rift_server::LocalSymbolViews,
         params: &SearchParams,
         view: &CapturedView,
         now: SystemTime,
     ) -> Result<SearchCandidateResult, ToolFailure> {
-        use rift_protocol::symbol_read::SymbolUnavailableReason;
-        let refused = |reason| {
-            SearchCandidateResult::Unavailable(
+        let saved = self.saved_candidates(params, view, now, decode_candidates)?;
+        Ok(match saved {
+            Ok(response) => SearchCandidateResult::Captured(response),
+            Err(reason) => SearchCandidateResult::Unavailable(
                 rift_protocol::search_read::SearchUnavailable::Unavailable {
                     reason,
                     view: Some(view.clone()),
                     warnings: Vec::new(),
                 },
-            )
-        };
-        let response = match self.saved_candidates(params, view, now)? {
-            Ok(response) => response,
-            Err(reason) => return Ok(refused(reason)),
-        };
-        let accepted = views.captured_view_at(
-            &view.id,
-            std::path::Path::new(&response.root),
-            &response.namespace,
-            now,
-        );
-        match accepted {
-            Ok(accepted) if &accepted == view => {
-                Ok(SearchCandidateResult::Captured(Box::new(response)))
-            }
-            Ok(_) => Ok(refused(SymbolUnavailableReason::ViewContext)),
-            Err(reason) => Ok(refused(reason)),
-        }
+            ),
+        })
     }
 
-    fn saved_candidates(
+    fn saved_candidates<T>(
         &self,
         params: &SearchParams,
         view: &CapturedView,
         now: SystemTime,
-    ) -> Result<
-        Result<SearchCandidateResponse, rift_protocol::symbol_read::SymbolUnavailableReason>,
-        ToolFailure,
-    > {
+        read: impl FnOnce(&[u8], &str) -> Result<T, ToolFailure>,
+    ) -> Result<Result<T, rift_protocol::symbol_read::SymbolUnavailableReason>, ToolFailure> {
         use rift_protocol::symbol_read::SymbolUnavailableReason;
-        let held = self.candidate_responses.read_used(view.id.as_str(), |row| {
-            serde_json::from_slice::<SavedResponse>(&row.bytes).map(|saved| (saved, row.expires))
-        });
+        let held = self.candidate_responses.read_used_at(
+            view.id.as_str(),
+            now,
+            |row| -> Result<_, ToolFailure> {
+                let saved = serde_json::from_slice::<SavedContext>(&row.context)
+                    .map_err(transport_failure)?;
+                if saved.params != crate::proxy::normalized_params(params) || &saved.view != view {
+                    return Ok(Err(SymbolUnavailableReason::ViewContext));
+                }
+                let value = read(&row.bytes, &saved.root)?;
+                Ok(Ok((saved, value)))
+            },
+        );
         let Some(held) = held else {
             let expired = crate::proxy::captured_expiry(view).map_err(read_failure)? <= now;
             return Ok(Err(if expired {
@@ -685,17 +788,51 @@ impl RiftMcp {
                 self.candidate_responses.missing_reason(view.id.as_str())
             }));
         };
-        let (saved, expires) = held.map_err(transport_failure)?;
-        if expires <= now {
-            return Ok(Err(SymbolUnavailableReason::ViewExpired));
-        }
-        if crate::proxy::normalized_params(&saved.params) != crate::proxy::normalized_params(params)
-            || &saved.response.view != view
-        {
-            return Ok(Err(SymbolUnavailableReason::ViewContext));
-        }
-        Ok(Ok(saved.response))
+        let (saved, value) = match held? {
+            Ok(found) => found,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        // capture_with holds the view lock while saving. Release the row lock before
+        // asking the view store to check the selection.
+        let views = self
+            .local_views
+            .get()
+            .ok_or_else(|| unavailable("retained read material is unavailable"))?;
+        Ok(
+            match views.captured_view_at(
+                &view.id,
+                std::path::Path::new(&saved.root),
+                &saved.namespace,
+                now,
+            ) {
+                Ok(accepted) if &accepted == view => Ok(value),
+                Ok(_) => Err(SymbolUnavailableReason::ViewContext),
+                Err(reason) => Err(reason),
+            },
+        )
     }
+}
+
+fn decode_candidates(
+    bytes: &[u8],
+    _root: &str,
+) -> Result<Box<SearchCandidateResponse>, ToolFailure> {
+    serde_json::from_slice(bytes).map_err(transport_failure)
+}
+
+fn candidate_request<T: serde::de::DeserializeOwned>(
+    request: CallToolRequestParams,
+) -> Result<T, ToolFailure> {
+    let arguments = request.arguments.unwrap_or_default();
+    crate::proxy::encode_bounded(&arguments, CANDIDATE_BYTES_MAX).map_err(transport_failure)?;
+    serde_json::from_value(arguments.into()).map_err(|error| {
+        errors::mcp::parameter_invalid()
+            .tool("search_candidates")
+            .field("arguments")
+            .accepted(error.to_string())
+            .mcp()
+            .tool_failure(wire::ErrorPhase::Read)
+    })
 }
 
 impl RiftMcp {
@@ -987,11 +1124,8 @@ mod captured_search_startup_tests {
         };
         assert!(!page.results.is_empty());
 
-        let request = serde_json::json!({"params": params});
-        let request = CallToolRequestParams::new("search_candidates")
-            .with_arguments(serde_json::from_value(request)?);
         let spent = RequestDeadline::starting(Duration::ZERO);
-        let keep = Box::pin(server.search_candidates_over(request, Some(&compared)));
+        let keep = Box::pin(server.search_candidates_over(&params, None, Some(&compared)));
         let kept = LIST_DEADLINE.scope(spent, keep).await.map(drop);
         params.view = Some(page.view.ok_or("a captured search names its view")?.id);
         let merge = Box::pin(server.captured_query(&params, rows, Some(&compared)));
@@ -1056,8 +1190,9 @@ mod captured_search_startup_tests {
     async fn documented_server(
         directory: &std::path::Path,
         files: usize,
+        configuration: &str,
     ) -> Result<RiftMcp, Box<dyn std::error::Error + Send + Sync>> {
-        super::super::hermetic_workspace(directory, "")?;
+        super::super::hermetic_workspace(directory, configuration)?;
         std::fs::write(
             directory.join("Cargo.toml"),
             "[package]\nname='captured_fixture'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
@@ -1083,34 +1218,210 @@ mod captured_search_startup_tests {
         Ok(server)
     }
 
-    /// A proxy reads the hits of one project as one message. Hits that do not fit it are
-    /// refused before they are sent, and the refusal names the project.
+    type TransferResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    async fn transfer_call(
+        server: &RiftMcp,
+        args: serde_json::Value,
+    ) -> TransferResult<rmcp::model::CallToolResult> {
+        let call = CallToolRequestParams::new("search_candidates")
+            .with_arguments(serde_json::from_value(args)?);
+        let rmcp::model::CallToolResponse::Complete(result) = server
+            .search_candidates_call(call, &rift_tracing::Span::current())
+            .await?
+        else {
+            return Err("expected a complete tool response".into());
+        };
+        Ok(result)
+    }
+
+    fn transfer_start() -> serde_json::Value {
+        serde_json::json!({"params":{"query":"beacon","scope":"local","target":"symbol"},"offset":0})
+    }
+
+    async fn start_transfer(server: &RiftMcp) -> TransferResult<super::SearchCandidatePart> {
+        let result = transfer_call(server, transfer_start()).await?;
+        assert_ne!(result.is_error, Some(true), "{:?}", result.content);
+        let part: super::SearchCandidatePart =
+            serde_json::from_value(result.structured_content.ok_or("first part")?)?;
+        assert!(data_encoding::BASE64.decode(part.data.as_bytes())?.len() < part.total);
+        Ok(part)
+    }
+
     #[tokio::test]
-    async fn hits_past_one_message_are_refused_before_they_are_sent()
+    async fn ranked_transfer_keeps_its_place_until_the_last_part() -> TransferResult {
+        let directory = tempfile::tempdir()?;
+        let server =
+            documented_server(directory.path(), 7, "[search.query]\nretained_views = 1\n").await?;
+        let first = start_transfer(&server).await?;
+        let other = transfer_call(&server, transfer_start()).await?;
+        assert_eq!(
+            other.is_error,
+            Some(true),
+            "the only place belongs to the transfer"
+        );
+        let (_, identity) = crate::output::completed_failure(&other).ok_or("slot refusal")?;
+        assert_eq!(
+            identity,
+            rift_error::errors::core::server_memory_limit::SLUG.as_str()
+        );
+        let mut next = transfer_start();
+        let offset = data_encoding::BASE64.decode(first.data.as_bytes())?.len();
+        next["offset"] = serde_json::json!(offset);
+        next["view"] = serde_json::to_value(&first.view)?;
+        let result = transfer_call(&server, next).await?;
+        let last: super::SearchCandidatePart =
+            serde_json::from_value(result.structured_content.ok_or("last part")?)?;
+        assert_eq!(last.view, first.view);
+        assert_eq!(last.offset, offset);
+        assert_eq!(
+            offset + data_encoding::BASE64.decode(last.data.as_bytes())?.len(),
+            first.total
+        );
+        assert_ne!(start_transfer(&server).await?.view, first.view);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ranked_transfer_cancellation_releases_the_response() -> TransferResult {
+        let directory = tempfile::tempdir()?;
+        let server = documented_server(directory.path(), 7, "").await?;
+        let first = start_transfer(&server).await?;
+        let result = transfer_call(&server, serde_json::json!({"release":first.view})).await?;
+        assert!(
+            server
+                .candidate_responses
+                .bytes
+                .lock()
+                .expect("rows")
+                .is_empty()
+        );
+        assert_ne!(result.is_error, Some(true));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ranked_transfer_deadline_releases_bytes_while_idle() -> TransferResult {
+        use std::time::Duration;
+        let directory = tempfile::tempdir()?;
+        let server = documented_server(directory.path(), 7, "").await?;
+        let wait = Duration::from_secs(60);
+        let deadline = super::super::RequestDeadline::starting(wait);
+        let first = super::super::LIST_DEADLINE
+            .scope(deadline, start_transfer(&server))
+            .await?;
+        assert!(
+            server
+                .candidate_responses
+                .read_used(first.view.id.as_str(), |_| ())
+                .is_some()
+        );
+        tokio::time::pause();
+        tokio::time::advance(wait + Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            server
+                .candidate_responses
+                .bytes
+                .lock()
+                .expect("rows")
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ranked_transfer_expiry_releases_bytes_without_another_request() -> TransferResult {
+        use std::time::{Duration, SystemTime};
+        let store = std::sync::Arc::new(super::CandidateResponses::default());
+        let wait = Duration::from_secs(10);
+        assert!(store.save_bytes(
+            "claims.one".to_owned(),
+            SystemTime::now() + wait,
+            Vec::new(),
+            vec![1; 1024],
+            rift_server::RetainedViewLimits::new(1, 1 << 20),
+            None
+        )?);
+        assert_eq!(store.bytes.lock().expect("rows").len(), 1);
+        tokio::time::advance(wait + Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(store.bytes.lock().expect("rows").is_empty());
+        Ok(())
+    }
+
+    /// The project can answer a proxy even when its hits need several messages.
+    #[tokio::test]
+    async fn ranked_search_sends_hits_larger_than_one_frame()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        use rift_error::errors;
         use rmcp::model::CallToolResponse;
 
         let directory = tempfile::tempdir()?;
-        let server = documented_server(directory.path(), 4).await?;
-        let arguments = serde_json::json!({
-            "params": {"query": "beacon", "scope": "local", "target": "symbol"}
-        });
-        let request = CallToolRequestParams::new("search_candidates")
-            .with_arguments(serde_json::from_value(arguments)?);
-        let answer = server
-            .search_candidates_call(request, &rift_tracing::Span::current())
-            .await?;
-        let CallToolResponse::Complete(refused) = answer else {
-            return Err("the search must complete".into());
+        let server = documented_server(directory.path(), 9, "").await?;
+        let mut request = SearchCandidateRequest {
+            offset: 0,
+            params: serde_json::from_value(
+                serde_json::json!({"query":"beacon","scope":"local","target":"symbol"}),
+            )?,
+            view: None,
         };
-        let (error, identity) =
-            crate::output::completed_failure(&refused).ok_or("the hits must be refused")?;
-        assert_eq!(identity, errors::mcp::search_hits_too_large::SLUG.as_str());
-        assert_eq!(error.retry, super::wire::RetryDirective::Never);
-        let root = directory.path().canonicalize()?;
-        let root = root.to_str().ok_or("the root is UTF-8")?;
-        assert!(error.message.contains(root), "{}", error.message);
+        let mut parts = 0;
+        loop {
+            let expected = request.view.as_ref().and_then(|view| {
+                server
+                    .candidate_responses
+                    .read_used(view.id.as_str(), |row| row.bytes[request.offset..].to_vec())
+            });
+            let arguments = serde_json::to_value(&request)?;
+            let call = CallToolRequestParams::new("search_candidates")
+                .with_arguments(serde_json::from_value(arguments)?);
+            let answer = server
+                .search_candidates_call(call, &rift_tracing::Span::current())
+                .await?;
+            let CallToolResponse::Complete(result) = answer else {
+                return Err("the search must complete".into());
+            };
+            assert_ne!(result.is_error, Some(true), "{:?}", result.content);
+            assert!(result.content.is_empty(), "the part travels once");
+            let mut frame = serde_json::json!({"jsonrpc":"2.0","id":1,"result":result});
+            crate::output::result_metadata(&mut frame["result"])?;
+            crate::proxy::encode_bounded(&frame, crate::transport::INBOUND_FRAME_BYTES_MAX)?;
+            let part: super::SearchCandidatePart =
+                serde_json::from_value(result.structured_content.ok_or("part")?)?;
+            assert_eq!(request.offset, part.offset);
+            assert!(part.total > crate::transport::INBOUND_FRAME_BYTES_MAX);
+            if let Some(view) = &request.view {
+                assert_eq!(&part.view, view);
+            } else {
+                request.view = Some(part.view.clone());
+                std::fs::write(directory.path().join("lib.rs"), "pub fn replacement() {}")?;
+            }
+            let bytes = data_encoding::BASE64.decode(part.data.as_bytes())?;
+            assert!(!bytes.is_empty());
+            request.offset += bytes.len();
+            if let Some(expected) = expected {
+                assert_eq!(request.offset + expected.len() - bytes.len(), part.total);
+                assert_eq!(&expected[..bytes.len()], bytes);
+            } else {
+                assert!(
+                    server
+                        .candidate_responses
+                        .read_used(part.view.id.as_str(), |row| {
+                            row.bytes.len() == part.total && row.bytes[..request.offset] == bytes
+                        })
+                        .ok_or("retained response")?
+                );
+            }
+            parts += 1;
+            if request.offset == part.total {
+                break;
+            }
+        }
+        assert!(parts > 1);
+        assert_eq!(
+            server.candidate_responses.bytes.lock().expect("rows").len(),
+            0
+        );
         Ok(())
     }
 
@@ -1128,8 +1439,34 @@ mod captured_search_startup_tests {
         const HITS: usize = FILES * 4;
 
         let directory = tempfile::tempdir()?;
-        let server = documented_server(directory.path(), FILES).await?;
+        let mut server = documented_server(directory.path(), FILES, "").await?;
+        server.lanes.memory =
+            std::sync::Arc::new(crate::memory::MemoryBudget::new(16 << 20).with_usage(|| 0));
 
+        let arguments = serde_json::json!({
+            "offset": 0, "params": {"query":"beacon","scope":"local","target":"symbol"}
+        });
+        let call = CallToolRequestParams::new("search_candidates")
+            .with_arguments(serde_json::from_value(arguments)?);
+        let rmcp::model::CallToolResponse::Complete(refused) = server
+            .search_candidates_call(call, &rift_tracing::Span::current())
+            .await?
+        else {
+            return Err("the search must complete".into());
+        };
+        let (error, identity) =
+            crate::output::completed_failure(&refused).ok_or("project budget refusal")?;
+        assert_eq!(
+            identity,
+            rift_error::errors::mcp::search_hits_too_large::SLUG.as_str()
+        );
+        assert_eq!(error.retry, super::wire::RetryDirective::Never);
+        let root = directory.path().canonicalize()?;
+        assert!(
+            error.message.contains(root.to_str().ok_or("project root")?),
+            "{}",
+            error.message
+        );
         let mut params: SearchParams = serde_json::from_value(serde_json::json!({
             "query": "beacon", "scope": "local", "target": "symbol"
         }))?;
@@ -1142,7 +1479,7 @@ mod captured_search_startup_tests {
         };
         assert_eq!(page.results.len(), HITS);
         assert!(
-            crate::proxy::encode_bounded(&page.results, super::BYTES_MAX).is_err(),
+            crate::proxy::encode_bounded(&page.results, super::CANDIDATE_BYTES_MAX).is_err(),
             "the hits of the fixture pass the bound"
         );
         params.view = Some(page.view.ok_or("a captured search names its view")?.id);
@@ -1213,6 +1550,7 @@ mod captured_search_startup_tests {
             "paths": {"include": ["missing.rs"]}
         }))?;
         let request = serde_json::to_value(SearchCandidateRequest {
+            offset: 0,
             params: params.clone(),
             view: None,
         })?
@@ -1253,7 +1591,7 @@ mod captured_search_startup_tests {
         assert_eq!(selected, captured.view);
         let now = std::time::SystemTime::now();
         let continued = server
-            .saved_candidates(&params, &selected, now)
+            .saved_candidates(&params, &selected, now, super::decode_candidates)
             .map_err(|failure| format!("{failure:?}"))?
             .map_err(|reason| format!("{reason:?}"))?;
         assert_eq!(continued.view, selected);
@@ -1261,7 +1599,7 @@ mod captured_search_startup_tests {
         changed.query = Some("beacon".to_owned());
         assert_eq!(
             server
-                .saved_candidates(&changed, &selected, now)
+                .saved_candidates(&changed, &selected, now, super::decode_candidates)
                 .map_err(|failure| format!("{failure:?}"))?
                 .err(),
             Some(rift_protocol::symbol_read::SymbolUnavailableReason::ViewContext)
@@ -1294,6 +1632,7 @@ mod captured_search_startup_tests {
         let params: SearchParams =
             serde_json::from_value(serde_json::json!({"query":"beacon","scope":"local"}))?;
         let arguments = serde_json::to_value(SearchCandidateRequest {
+            offset: 0,
             params: params.clone(),
             view: None,
         })?
@@ -1315,6 +1654,7 @@ mod captured_search_startup_tests {
         std::os::unix::fs::symlink(&second, &link)?;
         assert_ne!(link.canonicalize()?, original_root);
         let arguments = serde_json::to_value(SearchCandidateRequest {
+            offset: 0,
             params,
             view: Some(captured.view.clone()),
         })?
@@ -1348,62 +1688,128 @@ mod captured_search_startup_tests {
 }
 
 impl CandidateResponses {
-    /// Saves one captured answer, releasing least recently used rows past either bound.
-    ///
-    /// Refuses only a duplicate view. An answer whose own bytes exceed `BYTES_MAX` is left
-    /// out and releases no other; its later continuation answers `view_expired`, as that of
-    /// a released row does. Each release scans the rows once, at most `views_max` of them.
+    /// Admit a capture under both bounds. Only rows outside a transfer can
+    /// make room for a new answer.
     fn save_bytes(
-        &self,
+        self: &Arc<Self>,
         id: String,
         expires: SystemTime,
+        context: Vec<u8>,
         encoded: Vec<u8>,
-        views_max: usize,
-    ) -> Result<(), RiftError> {
+        limits: RetainedViewLimits,
+        transfer: Option<CandidateTransfer>,
+    ) -> Result<bool, RiftError> {
         let mut saved = self
             .bytes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        saved.retain(|row| row.expires > SystemTime::now());
+        let now = SystemTime::now();
+        saved.retain(|row| !row.expired(now));
         if saved.iter().any(|row| row.id == id) {
-            refuse_candidates(&saved, &encoded, views_max);
+            refuse_candidates(&saved, &encoded, limits);
             return errors::server::read_unavailable()
                 .operation("search_candidates")
                 .detail("captured candidates repeat a retained view")
                 .fail();
         }
-        let incoming = id.capacity().saturating_add(encoded.capacity());
+        let incoming = id
+            .capacity()
+            .saturating_add(context.capacity())
+            .saturating_add(encoded.capacity());
+        if saved.len() == saved.capacity()
+            && saved.len() < limits.views_max()
+            && retained_candidate_bytes(&saved, saved.len() + 1, incoming)
+                .is_some_and(|bytes| bytes <= limits.bytes_max())
+        {
+            saved.reserve_exact(1);
+        }
         if retained_candidate_bytes(&saved[..0], saved.capacity(), incoming)
-            .is_none_or(|bytes| bytes > BYTES_MAX)
+            .is_none_or(|bytes| bytes > limits.bytes_max())
         {
             drop(saved);
-            self.leave_out(id);
-            return Ok(());
+            self.leave_out(id, limits);
+            return Ok(false);
         }
         let mut released = Vec::new();
         while !saved.is_empty()
-            && (saved.len() >= views_max
+            && (saved.len() >= limits.views_max()
+                || saved.len() == saved.capacity()
                 || retained_candidate_bytes(&saved, saved.capacity(), incoming)
-                    .is_none_or(|bytes| bytes > BYTES_MAX))
+                    .is_none_or(|bytes| bytes > limits.bytes_max()))
         {
-            released.push(saved.remove(0).id);
+            let Some(index) = saved.iter().position(|row| row.transfer.is_none()) else {
+                drop(saved);
+                self.release(released);
+                self.leave_out(id, limits);
+                return Ok(false);
+            };
+            released.push(saved.remove(index).id);
         }
+        let timer = self.expiry_timer(&id, expires, transfer.as_ref());
         saved.push(SavedCandidateBytes {
+            transfer,
+            _timer: timer,
             id,
             expires,
+            context,
             bytes: encoded,
         });
         drop(saved);
         self.release(released);
-        Ok(())
+        Ok(true)
+    }
+
+    /// Keep a timer only while the row lives. The timer never owns the store.
+    fn expiry_timer(
+        self: &Arc<Self>,
+        id: &str,
+        expires: SystemTime,
+        transfer: Option<&CandidateTransfer>,
+    ) -> Option<tokio_util::task::AbortOnDropHandle<()>> {
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        let expiry = tokio::time::Instant::now()
+            + expires
+                .duration_since(SystemTime::now())
+                .unwrap_or_default();
+        let end = transfer.map_or(expiry, |transfer| expiry.min(transfer.deadline));
+        let store = Arc::downgrade(self);
+        let id = id.to_owned();
+        Some(tokio_util::task::AbortOnDropHandle::new(runtime.spawn(
+            async move {
+                tokio::time::sleep_until(end).await;
+                if let Some(store) = store.upgrade() {
+                    store.remove_if(&id, |_| true);
+                }
+            },
+        )))
+    }
+
+    fn finish(&self, view: &CapturedView) {
+        self.remove_if(view.id.as_str(), |row| {
+            row.transfer.is_some()
+                && serde_json::from_slice::<SavedContext>(&row.context)
+                    .is_ok_and(|context| context.view == *view)
+        });
+    }
+
+    fn remove_if(&self, id: &str, remove: impl FnOnce(&SavedCandidateBytes) -> bool) {
+        let mut rows = self
+            .bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(index) = rows.iter().position(|row| row.id == id)
+            && remove(&rows[index])
+        {
+            self.release(vec![rows.remove(index).id]);
+        }
     }
 
     /// Names the view `id` released, whose rows alone pass the byte bound.
-    fn leave_out(&self, id: String) {
+    fn leave_out(&self, id: String, limits: RetainedViewLimits) {
         rift_tracing::debug!(
             component = "mcp",
             operation = "search_candidates",
-            bytes_max = BYTES_MAX,
+            bytes_max = limits.bytes_max(),
             "captured candidates past the byte bound are answered without being retained"
         );
         self.release(vec![id]);
@@ -1428,12 +1834,25 @@ impl CandidateResponses {
     ///
     /// `read` runs while the rows are locked and must not call this store.
     fn read_used<T>(&self, id: &str, read: impl FnOnce(&SavedCandidateBytes) -> T) -> Option<T> {
+        self.read_used_at(id, SystemTime::now(), read)
+    }
+
+    fn read_used_at<T>(
+        &self,
+        id: &str,
+        now: SystemTime,
+        read: impl FnOnce(&SavedCandidateBytes) -> T,
+    ) -> Option<T> {
         let mut saved = self
             .bytes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let position = saved.iter().position(|row| row.id == id)?;
         let row = saved.remove(position);
+        if row.expired(now) {
+            self.release(vec![row.id]);
+            return None;
+        }
         let answer = read(&row);
         saved.push(row);
         Some(answer)
@@ -1468,12 +1887,13 @@ fn retained_candidate_bytes(
             .and_then(|bytes| bytes.checked_add(incoming)),
         |sum, row| {
             sum.and_then(|bytes| bytes.checked_add(row.id.capacity()))
+                .and_then(|bytes| bytes.checked_add(row.context.capacity()))
                 .and_then(|bytes| bytes.checked_add(row.bytes.capacity()))
         },
     )
 }
 
-fn refuse_candidates(saved: &[SavedCandidateBytes], encoded: &[u8], views_max: usize) {
+fn refuse_candidates(saved: &[SavedCandidateBytes], encoded: &[u8], limits: RetainedViewLimits) {
     let stored_bytes = saved
         .iter()
         .try_fold(0usize, |sum, row| sum.checked_add(row.bytes.len()));
@@ -1481,8 +1901,8 @@ fn refuse_candidates(saved: &[SavedCandidateBytes], encoded: &[u8], views_max: u
         component = "mcp",
         operation = "search_candidates",
         rows = saved.len(),
-        views_max,
-        bytes_max = BYTES_MAX,
+        views_max = limits.views_max(),
+        bytes_max = limits.bytes_max(),
         ?stored_bytes,
         incoming_bytes = encoded.len(),
         "captured candidates repeat a retained view"
@@ -1491,7 +1911,10 @@ fn refuse_candidates(saved: &[SavedCandidateBytes], encoded: &[u8], views_max: u
 
 #[cfg(test)]
 mod tests {
-    use super::{BYTES_MAX, CandidateResponses, RiftMcp, SLOTS_DEFAULT, SearchCandidateResult};
+    use super::{
+        CANDIDATE_BYTES_MAX, CandidateResponses, RetainedViewLimits, RiftMcp, SLOTS_DEFAULT,
+        SearchCandidateResult,
+    };
     use rmcp::model::CallToolRequestParams;
     use std::time::{Duration, SystemTime};
 
@@ -1574,7 +1997,7 @@ mod tests {
         Ok(
             CallToolRequestParams::new("search_candidates").with_arguments(serde_json::from_value(
                 serde_json::json!({
-                    "params": {"query": "beacon", "scope": "local", "target": "symbol"}
+                    "offset": 0, "params": {"query": "beacon", "scope": "local", "target": "symbol"}
                 }),
             )?),
         )
@@ -1631,7 +2054,7 @@ mod tests {
         for page in [1, 2] {
             let request = CallToolRequestParams::new("search_candidates").with_arguments(
                 serde_json::from_value(serde_json::json!({
-                    "params": {
+                    "offset": 0, "params": {
                         "query": "beacon", "scope": "local", "target": "symbol",
                         "include": {"source": true}, "max_results": 1, "page": page
                     }
@@ -1757,7 +2180,7 @@ mod tests {
         assert!(publication.preparation.is_some());
         assembled.server.published.write().await.current = publication;
         let params = serde_json::json!({
-            "params": {"query": "beacon", "scope": "local", "target": "symbol"},
+            "offset": 0, "params": {"query": "beacon", "scope": "local", "target": "symbol"},
             "view": original.view
         });
         let request = CallToolRequestParams::new("search_candidates")
@@ -1799,7 +2222,6 @@ mod tests {
         else {
             return Err("ready publication must capture candidates".into());
         };
-        let views = assembled.server.local_views.get().ok_or("local views")?;
         let params: super::SearchParams = serde_json::from_value(serde_json::json!({
             "query": "beacon", "scope": "local", "target": "symbol"
         }))?;
@@ -1812,15 +2234,27 @@ mod tests {
         let now = SystemTime::now();
         let held = assembled
             .server
-            .held_candidates(views, &params, &captured.view, now)
+            .held_candidates(&params, &captured.view, now)
             .map_err(|failure| format!("{failure:?}"))?;
         assert!(matches!(held, SearchCandidateResult::Captured(_)));
+        let mut changed = params.clone();
+        changed.query = Some("other".to_owned());
+        assert_eq!(
+            reason(
+                assembled
+                    .server
+                    .held_candidates(&changed, &captured.view, now)
+                    .map_err(|failure| format!("{failure:?}"))?
+            )?
+            .0,
+            SymbolUnavailableReason::ViewContext
+        );
         let later = now + Duration::from_mins(16);
         assert_eq!(
             reason(
                 assembled
                     .server
-                    .held_candidates(views, &params, &captured.view, later)
+                    .held_candidates(&params, &captured.view, later)
                     .map_err(|failure| format!("{failure:?}"))?
             )?,
             (
@@ -1828,21 +2262,18 @@ mod tests {
                 Some(captured.view.clone())
             )
         );
-        let mut changed = params.clone();
-        changed.query = Some("other".to_owned());
-        assert_eq!(
-            reason(
-                assembled
-                    .server
-                    .held_candidates(views, &changed, &captured.view, now)
-                    .map_err(|failure| format!("{failure:?}"))?
-            )?
-            .0,
-            SymbolUnavailableReason::ViewContext
+        assert!(
+            assembled
+                .server
+                .candidate_responses
+                .bytes
+                .lock()
+                .expect("rows")
+                .is_empty()
         );
         let mut unknown = captured.view.clone();
         unknown.id = rift_protocol::symbol_read::CapturedViewId::parse("unknown.view")?;
-        let arguments = serde_json::json!({"params": params, "view": unknown});
+        let arguments = serde_json::json!({"offset":0, "params": params, "view": unknown});
         let answer = assembled
             .server
             .search_candidates_request(
@@ -1860,7 +2291,7 @@ mod tests {
             reason(
                 assembled
                     .server
-                    .held_candidates(views, &params, &expired, now)
+                    .held_candidates(&params, &expired, now)
                     .map_err(|failure| format!("{failure:?}"))?
             )?
             .0,
@@ -1872,7 +2303,8 @@ mod tests {
     #[test]
     fn aggregate_capacity_releases_the_least_recently_used_candidate() -> TestResult {
         use rift_protocol::symbol_read::SymbolUnavailableReason;
-        let responses = CandidateResponses::default();
+        let responses = std::sync::Arc::new(CandidateResponses::default());
+        let limits = RetainedViewLimits::new(SLOTS_DEFAULT, CANDIDATE_BYTES_MAX);
         let id = String::from("first");
         let table_bytes = responses
             .bytes
@@ -1880,11 +2312,18 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .capacity()
             * std::mem::size_of::<super::SavedCandidateBytes>();
-        let mut bytes = Vec::with_capacity(BYTES_MAX - table_bytes - id.capacity());
+        let mut bytes = Vec::with_capacity(CANDIDATE_BYTES_MAX - table_bytes - id.capacity());
         bytes.push(7);
         let expires = SystemTime::now() + Duration::from_secs(60);
-        responses.save_bytes(id, expires, bytes, SLOTS_DEFAULT)?;
-        responses.save_bytes(String::from("next"), expires, vec![8], SLOTS_DEFAULT)?;
+        responses.save_bytes(id, expires, Vec::new(), bytes, limits, None)?;
+        responses.save_bytes(
+            String::from("next"),
+            expires,
+            Vec::new(),
+            vec![8],
+            limits,
+            None,
+        )?;
         let saved = responses
             .bytes
             .lock()
@@ -1917,11 +2356,26 @@ mod tests {
     #[test]
     fn oversized_candidates_are_left_out_beside_the_retained_ones() -> TestResult {
         use rift_protocol::symbol_read::SymbolUnavailableReason;
-        let responses = CandidateResponses::default();
+        let responses = std::sync::Arc::new(CandidateResponses::default());
+        let limits = RetainedViewLimits::new(SLOTS_DEFAULT, CANDIDATE_BYTES_MAX);
         let expires = SystemTime::now() + Duration::from_secs(60);
-        responses.save_bytes(String::from("first"), expires, vec![7], SLOTS_DEFAULT)?;
-        let oversized = Vec::with_capacity(BYTES_MAX);
-        responses.save_bytes(String::from("oversized"), expires, oversized, SLOTS_DEFAULT)?;
+        responses.save_bytes(
+            String::from("first"),
+            expires,
+            Vec::new(),
+            vec![7],
+            limits,
+            None,
+        )?;
+        let oversized = Vec::with_capacity(CANDIDATE_BYTES_MAX);
+        responses.save_bytes(
+            String::from("oversized"),
+            expires,
+            Vec::new(),
+            oversized,
+            limits,
+            None,
+        )?;
         let saved = responses
             .bytes
             .lock()
@@ -1940,32 +2394,49 @@ mod tests {
 
     #[test]
     fn candidate_encoding_retains_message_bound() {
-        let exact = "x".repeat(BYTES_MAX - 2);
-        let accepted = crate::proxy::encode_bounded(&exact, BYTES_MAX);
+        let exact = "x".repeat(CANDIDATE_BYTES_MAX - 2);
+        let accepted = crate::proxy::encode_bounded(&exact, CANDIDATE_BYTES_MAX);
         assert!(accepted.is_ok());
         if let Ok(encoded) = accepted {
-            assert_eq!(encoded.len(), BYTES_MAX);
+            assert_eq!(encoded.len(), CANDIDATE_BYTES_MAX);
         }
-        let over = "x".repeat(BYTES_MAX - 1);
-        assert!(crate::proxy::encode_bounded(&over, BYTES_MAX).is_err());
+        let over = "x".repeat(CANDIDATE_BYTES_MAX - 1);
+        assert!(crate::proxy::encode_bounded(&over, CANDIDATE_BYTES_MAX).is_err());
     }
 
     #[test]
     fn duplicate_slots_and_expiry_release_the_least_recently_used_candidate() -> TestResult {
-        let responses = CandidateResponses::default();
+        let responses = std::sync::Arc::new(CandidateResponses::default());
+        let limits = RetainedViewLimits::new(SLOTS_DEFAULT, CANDIDATE_BYTES_MAX);
         let expires = SystemTime::now() + Duration::from_secs(60);
         responses.save_bytes(
             String::from("expired"),
             SystemTime::UNIX_EPOCH,
+            Vec::new(),
             vec![0],
-            SLOTS_DEFAULT,
+            limits,
+            None,
         )?;
         for serial in 0..SLOTS_DEFAULT {
-            responses.save_bytes(format!("view-{serial}"), expires, vec![1], SLOTS_DEFAULT)?;
+            responses.save_bytes(
+                format!("view-{serial}"),
+                expires,
+                Vec::new(),
+                vec![1],
+                limits,
+                None,
+            )?;
         }
         assert!(
             responses
-                .save_bytes(String::from("view-0"), expires, vec![2], SLOTS_DEFAULT)
+                .save_bytes(
+                    String::from("view-0"),
+                    expires,
+                    Vec::new(),
+                    vec![2],
+                    limits,
+                    None
+                )
                 .is_err(),
             "a retained view is never saved twice"
         );
@@ -1974,7 +2445,14 @@ mod tests {
             Some(vec![1]),
             "reading the oldest row makes it the most recently used"
         );
-        responses.save_bytes(String::from("overflow"), expires, vec![3], SLOTS_DEFAULT)?;
+        responses.save_bytes(
+            String::from("overflow"),
+            expires,
+            Vec::new(),
+            vec![3],
+            limits,
+            None,
+        )?;
         let saved = responses
             .bytes
             .lock()
@@ -1988,7 +2466,14 @@ mod tests {
         assert!(saved.iter().any(|row| row.id == "view-0"));
         assert_eq!(saved.last().map(|row| row.id.as_str()), Some("overflow"));
         drop(saved);
-        responses.save_bytes(String::from("narrow"), expires, vec![4], 2)?;
+        responses.save_bytes(
+            String::from("narrow"),
+            expires,
+            Vec::new(),
+            vec![4],
+            RetainedViewLimits::new(2, limits.bytes_max()),
+            None,
+        )?;
         let saved = responses
             .bytes
             .lock()

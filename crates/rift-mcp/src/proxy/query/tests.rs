@@ -38,8 +38,20 @@ struct RecordingUpstream {
     symbol: Option<String>,
     /// Answers the revision a call asks for, with a symbol named after it.
     pinned: bool,
-    /// Refuses its candidates as a project does whose hits do not fit one message.
+    /// Refuses candidates that do not fit the project budget.
     oversized: bool,
+    source_bytes: usize,
+    parts: Option<Parts>,
+    part_wait: Option<std::time::Duration>,
+    inspect_workers: Option<Arc<tokio::sync::Semaphore>>,
+    available: Arc<Mutex<Vec<usize>>>,
+    cancel_after_first: Option<tokio_util::sync::CancellationToken>,
+}
+
+#[derive(Clone, Copy)]
+struct Parts {
+    limit: usize,
+    replace_view: bool,
 }
 
 impl RecordingUpstream {
@@ -63,20 +75,7 @@ impl RecordingUpstream {
 }
 
 impl RecordingUpstream {
-    fn candidate_response(
-        &self,
-        retrieval: &Value,
-        publication: rift_protocol::context::PublicationAgreement,
-        call: usize,
-    ) -> CallToolResponse {
-        let view = rift_protocol::symbol_read::CapturedView {
-            id: rift_protocol::symbol_read::CapturedViewId::parse(&format!(
-                "project.{}",
-                crate::http::mint_token().expect("view token")
-            ))
-            .expect("view"),
-            expires_at: "2099-01-01T00:00:00Z".into(),
-        };
+    fn candidate_inputs(&self, retrieval: &Value) -> rift_server::SearchCandidateInputs {
         let mut inputs = rift_server::SearchCandidateInputs::default();
         if !self.empty {
             inputs.precise.push(rift_server::SearchCandidateInput {
@@ -92,6 +91,51 @@ impl RecordingUpstream {
                 }],
             });
         }
+        if self.parts.is_some() {
+            let first = inputs.precise[0].order[0].clone();
+            let mut second = first.clone();
+            let hit = Arc::make_mut(&mut second.hit);
+            let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &mut hit.hit else {
+                unreachable!("symbol fixture");
+            };
+            symbol.fqdn = Some(
+                rift_protocol::identity::SymbolAddress::parse("rift://symbol/rust/app#later")
+                    .expect("second symbol"),
+            );
+            second.ranked = rift_ranking::RankedIdentity::new(
+                rift_ranking::DocumentIdentity::new("later").expect("identity"),
+                rift_ranking::FieldSet::of(rift_ranking::SearchableField::FileContent),
+            );
+            inputs.precise.push(rift_server::SearchCandidateInput {
+                kind: rift_ranking::RankingInputKind::Lexical,
+                order: vec![second, first],
+            });
+            inputs.broad = inputs.precise.clone();
+        }
+        inputs
+    }
+
+    fn candidate_response(
+        &self,
+        retrieval: &Value,
+        request: &CallToolRequestParams,
+        publication: rift_protocol::context::PublicationAgreement,
+        call: usize,
+    ) -> CallToolResponse {
+        let request: crate::server::candidates::SearchCandidateRequest =
+            serde_json::from_value(Value::Object(request.arguments.clone().expect("arguments")))
+                .expect("candidate request");
+        let view = request
+            .view
+            .unwrap_or_else(|| rift_protocol::symbol_read::CapturedView {
+                id: rift_protocol::symbol_read::CapturedViewId::parse(&format!(
+                    "project.{}",
+                    crate::http::mint_token().expect("view token")
+                ))
+                .expect("view"),
+                expires_at: "2099-01-01T00:00:00Z".into(),
+            });
+        let inputs = self.candidate_inputs(retrieval);
         let global = if let rift_protocol::context::PublicationAgreement::Read(evidence) =
             publication
         {
@@ -144,13 +188,62 @@ impl RecordingUpstream {
 
             global,
         };
-        let result =
-            CallToolResult::structured(serde_json::to_value(response).expect("candidate response"));
-        result.into()
+        let mut view = response.view.clone();
+        if self.parts.is_some_and(|parts| parts.replace_view) && request.offset != 0 {
+            view.id = rift_protocol::symbol_read::CapturedViewId::parse("changed.view")
+                .expect("other view");
+        }
+        crate::server::candidates::candidate_part(
+            &view,
+            request.offset,
+            &serde_json::to_vec(&response).expect("candidate response"),
+            self.parts
+                .map_or(crate::transport::ANSWER_BYTES_MAX, |parts| parts.limit),
+            &self.root,
+        )
+        .expect("bounded part")
+        .0
+        .into()
     }
 }
 
 impl RecordingUpstream {
+    fn retrieval(&self, request: &CallToolRequestParams) -> Value {
+        let mut retrieval = json!({
+            "results": [{"hit":{"target":"symbol", "symbol":{
+                "fqdn":"rift://symbol/rust/app/beacon", "language":"rust", "name":"beacon", "kind":"function"
+            }}, "path":"lib.rs", "source":"fn beacon() {}", "range":{"start":0,"end":14}, "line":1}],
+            "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 10}
+        });
+        if self.empty {
+            retrieval["results"] = json!([]);
+            retrieval["pagination"]["pages"] = json!(0);
+            retrieval["pagination"]["total"] = json!(0);
+        }
+        if let Some(symbol) = &self.symbol {
+            retrieval["results"][0]["hit"]["symbol"]["fqdn"] = json!(symbol);
+        }
+        if self.source_bytes > 0 {
+            retrieval["results"][0]["source"] = Value::String("x".repeat(self.source_bytes));
+        }
+        if let Some(revision) = &self.revision {
+            retrieval["revision"] = json!(revision);
+        }
+        if self.pinned
+            && let Some(revision) = request
+                .arguments
+                .as_ref()
+                .and_then(|arguments| arguments.get("revision"))
+                .and_then(Value::as_str)
+        {
+            let commit = revision.rsplit('/').next().unwrap_or_default();
+            retrieval["revision"] = json!(revision);
+            retrieval["results"][0]["hit"]["symbol"]["fqdn"] =
+                json!(format!("rift://symbol/rust/app#beacon_{commit}"));
+        }
+        retrieval
+    }
+
     fn refused_candidates(&self) -> Result<CallToolResponse, ErrorData> {
         rift_error::errors::mcp::search_hits_too_large()
             .limit(1_usize)
@@ -193,36 +286,26 @@ impl rmcp::ServerHandler for RecordingUpstream {
                 .expect("publication"),
             )
         };
-        let mut retrieval = json!({
-            "results": [{"hit":{"target":"symbol", "symbol":{
-                "fqdn":"rift://symbol/rust/app/beacon", "language":"rust", "name":"beacon", "kind":"function"
-            }}, "path":"lib.rs", "source":"fn beacon() {}", "range":{"start":0,"end":14}, "line":1}],
-            "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 10}
-        });
-        if self.empty {
-            retrieval["results"] = json!([]);
-            retrieval["pagination"]["pages"] = json!(0);
-            retrieval["pagination"]["total"] = json!(0);
-        }
-        if let Some(symbol) = &self.symbol {
-            retrieval["results"][0]["hit"]["symbol"]["fqdn"] = json!(symbol);
-        }
-        if let Some(revision) = &self.revision {
-            retrieval["revision"] = json!(revision);
-        }
-        if self.pinned
-            && let Some(revision) = request
-                .arguments
-                .as_ref()
-                .and_then(|arguments| arguments.get("revision"))
-                .and_then(Value::as_str)
+        let retrieval = self.retrieval(&request);
+        let wait = self.part_wait;
+        if call == 1
+            && let Some(workers) = &self.inspect_workers
         {
-            let commit = revision.rsplit('/').next().unwrap_or_default();
-            retrieval["revision"] = json!(revision);
-            retrieval["results"][0]["hit"]["symbol"]["fqdn"] =
-                json!(format!("rift://symbol/rust/app#beacon_{commit}"));
+            self.available
+                .lock()
+                .expect("workers")
+                .push(workers.available_permits());
         }
-        std::future::ready(match request.name.as_ref() {
+        let cancel = self.cancel_after_first.clone();
+        let response = match request.name.as_ref() {
+            "search_candidates"
+                if request
+                    .arguments
+                    .as_ref()
+                    .is_some_and(|args| args.contains_key("release")) =>
+            {
+                Ok(CallToolResult::success(Vec::new()).into())
+            }
             "search_retrieval" => {
                 self.hold_query_workers(call);
                 let mut result = CallToolResult::structured(retrieval);
@@ -230,7 +313,9 @@ impl rmcp::ServerHandler for RecordingUpstream {
                 Ok(result.into())
             }
             "search_candidates" if self.oversized => self.refused_candidates(),
-            "search_candidates" => Ok(self.candidate_response(&retrieval, publication, call)),
+            "search_candidates" => {
+                Ok(self.candidate_response(&retrieval, &request, publication, call))
+            }
             "change" => {
                 let side = |name: &str| {
                     let value = request
@@ -265,7 +350,19 @@ impl rmcp::ServerHandler for RecordingUpstream {
                 format!("unknown tool {other}"),
                 None,
             )),
-        })
+        };
+        async move {
+            if let Some(wait) = wait {
+                tokio::time::advance(wait).await;
+            }
+            if call == 1
+                && let Some(cancel) = cancel
+            {
+                cancel.cancel();
+                std::future::pending::<()>().await;
+            }
+            response
+        }
     }
 }
 
@@ -284,7 +381,7 @@ fn proxy_with_api(root: &Path, registered_root: &Path) -> TestResult<RiftProxy> 
         root,
         identity,
         OutputPolicy::All,
-        &ServerConfiguration::default(),
+        &crate::validation::ConfigurationState::accept(root).server_configuration(),
         registrations,
     ))
 }
@@ -1665,10 +1762,393 @@ async fn combined_graph_retrieval_requires_matching_publications_including_empty
     Ok(())
 }
 
-/// A project refuses hits that do not fit one message. The combined search answers that
-/// refusal as it is, and has asked each project once.
+fn transfer_upstream(proxy: &RiftProxy) -> TestResult<RecordingUpstream> {
+    Ok(RecordingUpstream {
+        root: proxy
+            .call_root()
+            .ok_or("root")?
+            .to_string_lossy()
+            .into_owned(),
+        parts: Some(Parts {
+            limit: 640,
+            replace_view: false,
+        }),
+        ..named_upstream("main")
+    })
+}
+
 #[tokio::test]
-async fn a_project_whose_hits_do_not_fit_one_message_is_asked_once() -> TestResult {
+async fn ranked_transfer_leaves_query_workers_free_between_parts() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api(primary.path(), registered.path())?;
+    let mut producer = transfer_upstream(&proxy)?;
+    producer.inspect_workers = Some(Arc::clone(&proxy.query_routes.blocking));
+    let (observed, _connection) = connect_upstream(&proxy, producer).await?;
+    let params = serde_json::from_value(json!({"query":"beacon","scope":"local"}))?;
+    ranked_page(&proxy, &params).await?;
+    assert!(observed.received().len() > 1);
+    assert_eq!(
+        *observed.available.lock().expect("workers"),
+        [super::QUERY_WORKERS]
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn ranked_transfer_parts_share_one_forward_deadline() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api(primary.path(), registered.path())?;
+    let mut producer = transfer_upstream(&proxy)?;
+    producer.part_wait = Some(super::super::forward_budget(&proxy.server, "search") * 2 / 3);
+    let (observed, _connection) = connect_upstream(&proxy, producer).await?;
+    let params = serde_json::from_value(json!({"query":"beacon","scope":"local"}))?;
+    let answer = proxy.captured_search(&params).await;
+    assert!(observed.received().len() >= 2);
+    let Err(super::ProducerFailure::Internal(error)) = answer else {
+        return Err("the second part outlived the project deadline".into());
+    };
+    assert_eq!(
+        error.slug(),
+        rift_error::errors::mcp::forward_unanswered::SLUG
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn ranked_transfer_cancelling_a_pending_part_returns_the_view() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api(primary.path(), registered.path())?;
+    let mut producer = transfer_upstream(&proxy)?;
+    let token = tokio_util::sync::CancellationToken::new();
+    producer.cancel_after_first = Some(token.clone());
+    let (observed, _connection) = connect_upstream(&proxy, producer).await?;
+    let params = serde_json::from_value(json!({"query":"beacon","scope":"local"}))?;
+    assert!(
+        crate::blocking::answering(token, proxy.captured_search(&params))
+            .await
+            .is_err()
+    );
+    for _ in 0..100 {
+        if observed.received().len() >= 3 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let calls = observed.received();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2].1["release"], calls[1].1["view"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ranked_transfer_shares_server_memory_and_uses_the_selected_view_count() -> TestResult {
+    use rift_server::RetainedViewLimits;
+
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    with_second_worktree(primary.path())?;
+    let selected = primary.path().join("agent-a").canonicalize()?;
+    std::fs::write(
+        primary.path().join("rift.toml"),
+        "[search.query]\nretained_views = 2\n[server.limits]\nmemory = '2gb'\n",
+    )?;
+    std::fs::write(
+        selected.join("rift.toml"),
+        "[search.query]\nretained_views = 1\n[server.limits]\nmemory = '512mb'\n",
+    )?;
+    let proxy = proxy_with_api(primary.path(), registered.path())?;
+    let route = super::super::CallRoute {
+        forwarded_by: Some(Arc::clone(&proxy.root)),
+        route: super::super::WorktreeRoute::for_root(&selected)?,
+        projects: Vec::new(),
+        checkouts: crate::context::ListedCheckouts::default(),
+    };
+    assert_eq!(
+        proxy.retention_limits().await?,
+        RetainedViewLimits::new(2, 2 << 30)
+    );
+    let routed = super::super::CALL_ROUTE
+        .scope(route, proxy.retention_limits())
+        .await?;
+    assert_eq!(routed, RetainedViewLimits::new(1, 2 << 30));
+    let linked = proxy_with_api(&selected, registered.path())?;
+    assert_eq!(linked.retention_limits().await?, routed);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ranked_transfer_charges_both_projects_to_the_server_memory_limit() -> TestResult {
+    use rift_protocol::configuration::ByteSize;
+
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let mut proxy = proxy_with_api(primary.path(), registered.path())?;
+    let mut connections = Vec::new();
+    for (name, backend) in [("main", &proxy), ("api", &proxy.backends["api"])] {
+        let producer = RecordingUpstream {
+            root: backend
+                .call_root()
+                .ok_or("root")?
+                .to_string_lossy()
+                .into_owned(),
+            source_bytes: 600 << 10,
+            ..named_upstream(name)
+        };
+        connections.push(connect_upstream(backend, producer).await?);
+    }
+    let params = serde_json::from_value(json!({"query":"beacon","scope":"all"}))?;
+    Arc::make_mut(&mut proxy.server).limits.memory = ByteSize::from_bytes(1 << 20);
+    let Err(super::ProducerFailure::Internal(error)) = proxy.captured_search(&params).await else {
+        return Err("the combined hits exceed the server budget".into());
+    };
+    assert_eq!(
+        error.slug(),
+        rift_error::errors::mcp::search_hits_too_large::SLUG
+    );
+    assert!(
+        error.to_string().contains("all searched projects together"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("1048576"), "{error}");
+    Arc::make_mut(&mut proxy.server).limits.memory = ByteSize::from_bytes(2 << 20);
+    let page = ranked_page(&proxy, &params).await?;
+    assert_eq!(page.pagination.total, 2);
+    assert_eq!(page.results.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ranked_transfer_pages_the_original_scores_after_a_real_producer_changes() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let root = primary.path().canonicalize()?;
+    crate::server::hermetic_workspace(&root, "[search.query]\nretained_views = 1\n")?;
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='beacons'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+    )?;
+    let source = root.join("lib.rs");
+    std::fs::write(
+        &source,
+        "pub fn beacon_first() {}\npub fn beacon_second() {}\n",
+    )?;
+    let proxy = proxy_with_api(&root, registered.path())?;
+    let server =
+        crate::server::RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default())
+            .await?;
+    let (client_half, server_half) = tokio::io::duplex(64 * 1024);
+    let (running, upstream) = tokio::join!(
+        Box::pin(().serve(client_half)),
+        Box::pin(server.serve(server_half))
+    );
+    let _connection = upstream?;
+    proxy.upstream.lock().await.connected = Some(Upstream {
+        running: running?,
+        generation: 0,
+    });
+    let mut params: rift_protocol::read::SearchParams = serde_json::from_value(json!({
+        "query":"beacon","scope":"local","target":"symbol","max_results":2,"include":{"score":true}
+    }))?;
+    let original = ranked_page(&proxy, &params).await?;
+    assert_eq!(original.results.len(), 2);
+    assert!(original.results.iter().all(|hit| hit.score.is_some()));
+    params.max_results = Some(1);
+    let first = ranked_page(&proxy, &params).await?;
+    assert_eq!(first.results, original.results[..1]);
+    std::fs::write(&source, "pub fn beacon_replacement() {}\n")?;
+    let mut other = proxy.clone();
+    other.candidate_views = Arc::default();
+    let changed = ranked_page(&other, &params).await?;
+    assert_ne!(first.results, changed.results);
+    assert_eq!(changed.pagination.total, 1);
+    params.view = Some(first.view.as_ref().ok_or("first view")?.id.clone());
+    params.page = 2;
+    let second = ranked_page(&proxy, &params).await?;
+    assert_eq!(second.results, original.results[1..]);
+    assert_eq!(second.view, first.view);
+    Ok(())
+}
+
+async fn large_ranked_search(query: bool) -> TestResult {
+    const SOURCE_BYTES: usize = 6 << 20;
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api_profile(primary.path(), registered.path())?;
+    let mut connections = Vec::new();
+    for (name, backend) in [
+        ("main", &proxy),
+        ("api", &proxy.backends["api"]),
+        ("docs", &proxy.backends["api:docs"]),
+    ] {
+        let recording = RecordingUpstream {
+            root: backend
+                .call_root()
+                .ok_or("project root")?
+                .to_string_lossy()
+                .into_owned(),
+            source_bytes: SOURCE_BYTES,
+            ..named_upstream(name)
+        };
+        connections.push(connect_upstream(backend, recording).await?);
+    }
+    assert!(connections.len() * SOURCE_BYTES > crate::transport::INBOUND_FRAME_BYTES_MAX);
+    if query {
+        let statement = "SELECT ?symbol { SERVICE :search { ?hit :query 'beacon'; :scope 'all'; :target 'symbol'; :symbol ?symbol } }";
+        let request = CallToolRequestParams::new("search").with_arguments(serde_json::from_value(
+            json!({"query":statement,"max_results":1}),
+        )?);
+        assert_eq!(binding_count(proxy.query_forward(&request).await??)?, 1);
+        return Ok(());
+    }
+    let mut params = serde_json::from_value(
+        json!({"query":"beacon","scope":"all","max_results":1,"include":{"source":true,"score":true}}),
+    )?;
+    let first = ranked_page(&proxy, &params).await?;
+    assert_eq!(first.pagination.total, u64::try_from(connections.len())?);
+    assert_eq!(first.results.len(), 1);
+    assert_eq!(
+        first.results[0].source.as_ref().ok_or("source")?.len(),
+        SOURCE_BYTES
+    );
+    params.view = Some(first.view.ok_or("first view")?.id);
+    params.page = 2;
+    let second = ranked_page(&proxy, &params).await?;
+    assert_eq!(second.results.len(), 1);
+    assert_ne!(second.results[0].hit, first.results[0].hit);
+    assert_eq!(
+        second.view.ok_or("same view")?.id,
+        params.view.ok_or("view")?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn ranked_search_pages_hits_larger_than_one_frame_across_projects() -> TestResult {
+    large_ranked_search(false).await
+}
+
+#[tokio::test]
+async fn ranked_search_query_pages_hits_larger_than_one_frame_across_projects() -> TestResult {
+    large_ranked_search(true).await
+}
+
+async fn ranked_page(
+    proxy: &RiftProxy,
+    params: &rift_protocol::read::SearchParams,
+) -> TestResult<Box<rift_protocol::read::SearchResult>> {
+    let (rift_protocol::search_read::SearchReadResult::Results(page), _) = proxy
+        .captured_search(params)
+        .await
+        .map_err(|error| format!("{error:?}"))?
+    else {
+        return Err("expected ranked hits".into());
+    };
+    Ok(page)
+}
+
+#[tokio::test]
+async fn ranked_search_in_parts_keeps_the_same_hits_order_and_scores_on_later_pages() -> TestResult
+{
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let mut answers = Vec::new();
+    for limit in [crate::transport::ANSWER_BYTES_MAX, 640] {
+        let proxy = proxy_with_api(primary.path(), registered.path())?;
+        let mut connections = Vec::new();
+        for (name, backend) in [("main", &proxy), ("api", &proxy.backends["api"])] {
+            let recording = RecordingUpstream {
+                root: backend
+                    .call_root()
+                    .ok_or("project root")?
+                    .to_string_lossy()
+                    .into_owned(),
+                parts: Some(Parts {
+                    limit,
+                    replace_view: false,
+                }),
+                ..named_upstream(name)
+            };
+            connections.push(connect_upstream(backend, recording).await?);
+        }
+        let mut params: rift_protocol::read::SearchParams = serde_json::from_value(json!({
+            "query":"beacon","scope":"all","max_results":2,"include":{"score":true}
+        }))?;
+        let first = ranked_page(&proxy, &params).await?;
+        assert_eq!(first.pagination.total, 4);
+        params.view = Some(first.view.ok_or("first view")?.id);
+        params.page = 2;
+        let before: Vec<_> = connections
+            .iter()
+            .map(|(producer, _)| producer.received())
+            .collect();
+        let second = ranked_page(&proxy, &params).await?;
+        for ((producer, _), calls) in connections.iter().zip(before) {
+            assert_eq!(
+                producer.received(),
+                calls,
+                "the held ranking answers page two"
+            );
+        }
+        let hits: Vec<_> = first.results.into_iter().chain(second.results).collect();
+        assert_eq!(hits.len(), 4);
+        assert!(hits.iter().all(|hit| hit.score.is_some()));
+        assert_ne!(hits[0].score, hits[3].score);
+        answers.push(hits);
+        for (upstream, _) in connections {
+            let calls = upstream.received();
+            assert_eq!(calls.len() == 1, limit > 640);
+            assert!(calls[0].1.get("view").is_none());
+            if calls.len() == 1 {
+                continue;
+            }
+            let view = &calls[1].1["view"];
+            assert!(view["id"].is_string());
+            assert!(
+                calls
+                    .iter()
+                    .skip(1)
+                    .all(|(_, arguments)| &arguments["view"] == view)
+            );
+        }
+    }
+    assert_eq!(answers[0], answers[1]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ranked_search_rejects_a_part_from_another_view() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api(primary.path(), registered.path())?;
+    let recording = RecordingUpstream {
+        root: primary
+            .path()
+            .canonicalize()?
+            .to_string_lossy()
+            .into_owned(),
+        parts: Some(Parts {
+            limit: 640,
+            replace_view: true,
+        }),
+        ..named_upstream("main")
+    };
+    let (upstream, _connection) = connect_upstream(&proxy, recording).await?;
+    let params = serde_json::from_value(json!({"query":"beacon","scope":"local"}))?;
+    let Err(super::ProducerFailure::Internal(error)) = proxy.captured_search(&params).await else {
+        return Err("a different view must fail".into());
+    };
+    assert_eq!(error.slug(), rift_error::errors::server::read_invalid::SLUG);
+    assert!(error.to_string().contains("another view"), "{error}");
+    assert_eq!(upstream.received().len(), 2);
+    Ok(())
+}
+
+/// The combined search forwards the project refusal and does not retry.
+#[tokio::test]
+async fn a_project_whose_hits_exceed_its_budget_is_asked_once() -> TestResult {
     let primary = tempfile::tempdir()?;
     let registered = tempfile::tempdir()?;
     let proxy = proxy_with_api(primary.path(), registered.path())?;
