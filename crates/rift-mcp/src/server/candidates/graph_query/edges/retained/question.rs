@@ -382,6 +382,7 @@ mod tests {
         retained_targets::workspace(&root, false)?;
         let server =
             RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+        server.start_fixture_python().await?;
         retained_targets::edges(&server, "rift://symbol/python/app#hello", "out").await?;
         let published = server
             .published_workspace(

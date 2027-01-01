@@ -2705,3 +2705,9 @@ fn docs_capture_without_rust_src_reports_the_install_command() -> TestResult {
     );
     Ok(())
 }
+
+#[cfg(test)]
+use rift_server::serve_python_engine;
+#[cfg(test)]
+#[path = "../../rift-server/tests/internal_python_engine.rs"]
+mod internal_python_engine;

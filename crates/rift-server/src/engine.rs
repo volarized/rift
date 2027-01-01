@@ -98,6 +98,7 @@ fn finish_immediately(_session: &mut EngineSession) -> SessionFuture<'_, ()> {
 /// the graceful path that also asks each engine to exit first.
 #[derive(Debug)]
 pub struct EnginePool {
+    admission: Arc<Admission>,
     engines: BTreeMap<LspProcessKey, Arc<EngineSlot>>,
     served: BTreeMap<String, LspProcessKey>,
 }
@@ -183,6 +184,7 @@ impl EnginePool {
                 );
             }
         }
+        let admission = prior.map_or_else(Arc::default, |prior| Arc::clone(&prior.admission));
         let engines = definitions
             .into_iter()
             .map(|(key, configuration)| {
@@ -195,6 +197,8 @@ impl EnginePool {
                 let slot = reusable.unwrap_or_else(|| {
                     let (reported_state, _state_receiver) = watch::channel(LspState::Stopped);
                     Arc::new(EngineSlot {
+                        admission: Arc::clone(&admission),
+                        python_inputs: Arc::default(),
                         key: key.clone(),
                         configuration,
                         workspace_root: workspace_root.to_path_buf(),
@@ -208,9 +212,18 @@ impl EnginePool {
             })
             .collect();
         Self {
+            admission,
             engines,
             served: bindings,
         }
+    }
+
+    /// Connects this pool and its replacements to the server's shared memory budget.
+    pub fn set_python_budget(
+        &self,
+        reserve: impl Fn(u64) -> Result<PythonMemoryGuard, RiftError> + Send + Sync + 'static,
+    ) {
+        let _installed = self.admission.0.set(Box::new(reserve));
     }
 
     /// The slot serving `language`, absent when no engine claims its
@@ -363,9 +376,43 @@ impl EnginePool {
 /// its whole exchange, and a stop holds it across the engine's shutdown.
 const ENGINE_SLOT_LOCK: &str = "engine.slot";
 
+/// Admission for one internal process. The returned guard tests the shared
+/// budget while the process runs and releases the reservation on drop.
+pub type PythonMemoryGuard = Box<dyn Fn() -> bool + Send + Sync>;
+
+type AdmitPython = dyn Fn(u64) -> Result<PythonMemoryGuard, RiftError> + Send + Sync;
+#[derive(Default)]
+struct Admission(std::sync::OnceLock<Box<AdmitPython>>);
+
+impl std::fmt::Debug for Admission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Admission")
+    }
+}
+
+impl Admission {
+    fn reserve(&self) -> Result<PythonMemoryGuard, RiftError> {
+        const START_BYTES: u64 = 64 << 20;
+        rift_tracing::forget_memory_sample();
+        if let Some(reserve) = self.0.get() {
+            return reserve(START_BYTES);
+        }
+        // A standalone pool has no MCP operation budget.
+        let limit = rift_protocol::configuration::SERVER_MEMORY_DEFAULT;
+        if rift_tracing::server_memory_bytes().saturating_add(START_BYTES) > limit {
+            return rift_error::errors::core::server_memory_limit().fail();
+        }
+        Ok(Box::new(move || {
+            rift_tracing::server_memory_bytes() <= limit
+        }))
+    }
+}
+
 /// One accepted LSP process definition and the session state behind it.
 #[derive(Debug)]
 pub struct EngineSlot {
+    admission: Arc<Admission>,
+    pub(crate) python_inputs: Arc<crate::embedded::SlotInputs>,
     key: LspProcessKey,
     configuration: LspConfiguration,
     workspace_root: PathBuf,
@@ -788,6 +835,16 @@ enum AttemptEnd<T> {
     /// The walk's wait was spent with this retry in flight; carries the condition the
     /// retry was sent for.
     Spent(Transient<T>),
+}
+
+/// The operation and the final check of its cached imports share one deadline.
+async fn validated_operation<T>(
+    session: &mut EngineSession,
+    operation: &mut impl for<'a> FnMut(&'a mut EngineSession) -> SessionFuture<'a, Result<T, RiftError>>,
+) -> Result<T, RiftError> {
+    let answer = operation(session).await?;
+    session.refresh_internal_inputs(true).await?;
+    Ok(answer)
 }
 
 /// Runs one attempt, abandoning a walk's retry still in flight once the walk's deadline
@@ -1403,31 +1460,20 @@ impl EngineSlot {
         let mut session_generation = 0_u64;
         let mut reported = Box::pin(close_left_open(&mut *guarded.state)).await;
         loop {
-            let state = &mut *guarded.state;
-            let owed = self.take_owed();
-            let session = match state.session.take() {
-                Some(running) if !running.is_ended() && !owed.overflowed => {
-                    let running = state.session.insert(running);
-                    guarded.sending_owed_changes = true;
-                    let sent = owed.send(running).await;
-                    guarded.sending_owed_changes = false;
-                    if let Err(error) = sent {
-                        reported = Some(error);
-                        continue;
-                    }
-                    running
-                }
-                dead => {
-                    // A replacement opens nothing on its own, so `begin` runs on it
-                    // again, even when the session it replaces was still live.
-                    exchange_started = false;
-                    Box::pin(self.start_replacement(state, dead, reported.take(), deadline)).await?
-                }
+            // Keep the replacement and reaping futures out of the caller's session type.
+            let exchange: SessionFuture<'_, _> = Box::pin(self.exchange_session(
+                &mut guarded,
+                &mut exchange_started,
+                &mut reported,
+                deadline,
+            ));
+            let Some(session) = exchange.await? else {
+                continue;
             };
             session.set_deadline(Some(deadline));
             if !exchange_started {
                 if let Err(error) = begin(session).await {
-                    if !session.is_ended() {
+                    if !session.is_ended() || self.embedded_wait_failure(&error) {
                         return error.fail();
                     }
                     reported = Some(error);
@@ -1437,7 +1483,8 @@ impl EngineSlot {
                 session_generation = session_generation.saturating_add(1);
             }
             self.report_readiness(session.readiness());
-            let attempted = Box::pin(attempt_within(&mut retrying, operation(session))).await;
+            let operation = validated_operation(session, &mut operation);
+            let attempted = Box::pin(attempt_within(&mut retrying, operation)).await;
             let ended = session.is_ended();
             if ended {
                 self.report_state(LspState::Failed);
@@ -1448,6 +1495,11 @@ impl EngineSlot {
             let absorbed = match attempted {
                 // A spent retry ends at the walk's deadline, so no wait fits after it and
                 // the loop ends below on the condition the retry was sent for.
+                // A dropped input check can leave a change notification unsent.
+                // Let the guard discard the child before another operation can run.
+                AttemptEnd::Spent(retried) if !session.is_intact() => {
+                    return self.exhausted(retried, attempt);
+                }
                 AttemptEnd::Spent(retried) => retried,
                 AttemptEnd::Completed(Ok(answer)) => {
                     match decide(session, session_generation, answer, final_attempt) {
@@ -1458,6 +1510,11 @@ impl EngineSlot {
                         }
                         Answer::Retry(absorbed) => absorbed,
                     }
+                }
+                AttemptEnd::Completed(Err(error))
+                    if ended && self.embedded_wait_failure(&error) =>
+                {
+                    return Err(error);
                 }
                 AttemptEnd::Completed(Err(error)) if ended => {
                     exchange_started = false;
@@ -1493,6 +1550,50 @@ impl EngineSlot {
             guarded.finished = true;
             return self.exhausted(absorbed, attempt);
         }
+    }
+
+    fn embedded_wait_failure(&self, error: &RiftError) -> bool {
+        self.configuration.embedded.is_some()
+            && matches!(
+                error.slug(),
+                rift_error::errors::lsp::engine_timed_out::SLUG
+                    | rift_error::errors::lsp::engine_analyzing::SLUG
+            )
+    }
+
+    async fn exchange_session<'state>(
+        &self,
+        guarded: &'state mut RequestSessionGuard<'_>,
+        exchange_started: &mut bool,
+        reported: &mut Option<RiftError>,
+        deadline: Instant,
+    ) -> Result<Option<&'state mut EngineSession>, RiftError> {
+        let state = &mut *guarded.state;
+        let owed = self.take_owed();
+        let session = match state.session.take() {
+            Some(running) if !running.is_ended() && !owed.overflowed => {
+                let running = state.session.insert(running);
+                guarded.sending_owed_changes = true;
+                let sent = owed.send(running).await;
+                if sent.is_ok() && !*exchange_started {
+                    running.set_deadline(Some(deadline));
+                    running.refresh_internal_inputs(false).await?;
+                }
+                guarded.sending_owed_changes = false;
+                if let Err(error) = sent {
+                    *reported = Some(error);
+                    return Ok(None);
+                }
+                running
+            }
+            dead => {
+                // A replacement opens nothing on its own, so `begin` runs on it
+                // again, even when the session it replaces was still live.
+                *exchange_started = false;
+                Box::pin(self.start_replacement(state, dead, reported.take(), deadline)).await?
+            }
+        };
+        Ok(Some(session))
     }
 
     /// What one absorbed condition surfaces once attempt bound is spent.
@@ -1689,6 +1790,8 @@ impl EngineSlot {
         ) {
             (Some(engine), _) => {
                 let launch = self.embedded_launch(engine);
+                let admission = Arc::clone(&self.admission);
+                let inputs = Arc::clone(&self.python_inputs);
                 tokio::spawn(async move {
                     rift_tracing::traced!(
                         parent: &parent,
@@ -1697,7 +1800,10 @@ impl EngineSlot {
                         engine = engine_name,
                         program = program_name,
                         async move {
-                            Box::pin(crate::embedded::started_session(launch, &root)).await
+                            let guard = tokio::task::spawn_blocking(move || admission.reserve())
+                                .await
+                                .map_err(|_| rift_error::errors::core::server_memory_limit().error())??;
+                            Box::pin(crate::embedded::started_session(launch, &root, &inputs, guard)).await
                         }
                     )
                     .await

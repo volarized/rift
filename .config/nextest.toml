@@ -112,6 +112,13 @@ failure-output = "immediate-final"
 filter = 'package(=rift-mcp) & test(=server::candidates::parts::tests::staged_parts_read_all_rows_once_and_keep_working_edits)'
 threads-required = "num-test-threads"
 
+# These Windows tests start copies of the test executable to run the Python engine.
+# Keep concurrent starts from spending the ten seconds allowed for an edge read.
+[[profile.ci.overrides]]
+platform = { host = "cfg(windows)", target = "cfg(windows)" }
+filter = 'package(=rift-mcp) & (test(/^server::candidates::graph_query::edges::retained::/) | test(/::(graph_query_acquires_complete_local_semantics_for_general_algebra|graph_query_combines_package_and_local_incoming_calls|graph_query_keeps_each_local_usage_and_its_exact_source|an_edge_walk_at_a_commit_reads_the_edges_of_that_commit)$/))'
+threads-required = "num-test-threads"
+
 # The wide syntax cases compare process CPU time. On native Windows,
 # run them early and one at a time so they can overlap the rest of the suite.
 [[profile.ci.overrides]]

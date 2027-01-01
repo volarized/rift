@@ -39,3 +39,9 @@ mod serving_port;
 mod typescript_install;
 mod workspace_client;
 mod worktree_overlay;
+
+#[cfg(test)]
+use rift_server::serve_python_engine;
+#[cfg(test)]
+#[path = "../../rift-server/tests/internal_python_engine.rs"]
+mod internal_python_engine;

@@ -52,21 +52,70 @@ const BYTECODE_FOLDER: &str = "__pycache__";
 /// The extensions of the files that are Python modules.
 const MODULE_EXTENSIONS: [&str; 2] = ["py", "pyi"];
 
-/// The files and folders ty looked at, each as it stood the last time.
-#[derive(Debug)]
-pub(super) struct SeenFiles {
-    root: SystemPathBuf,
-    records: Mutex<HashMap<SystemPathBuf, Seen>>,
-    revision: AtomicU64,
+/// The identity available before the engine reads this input. Project
+/// directories change only when their importable entries change.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) enum Snapshot {
+    Missing,
+    File(rift_core::FileStat),
+    Modules(rift_core::FileStat, BTreeSet<OsString>),
+}
+
+impl Snapshot {
+    pub(super) fn read(root: &SystemPath, path: &SystemPath) -> Self {
+        let mut current = Self::Missing;
+        current
+            .refresh(root, path, &|| Ok(()))
+            .expect("uncancelled observation");
+        current
+    }
+
+    /// The folder stamp decides whether another listing is necessary. Only
+    /// changed module names affect imports.
+    pub(super) fn same_input(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Modules(_, names), Self::Modules(_, other)) => names == other,
+            _ => self == other,
+        }
+    }
+
+    pub(super) fn refresh(
+        &mut self,
+        root: &SystemPath,
+        path: &SystemPath,
+        check: &dyn Fn() -> std::result::Result<(), rift_error::RiftError>,
+    ) -> std::result::Result<bool, rift_error::RiftError> {
+        check()?;
+        let now = match std::fs::metadata(path.as_std_path()) {
+            Err(_) => Self::Missing,
+            Ok(stat)
+                if stat.is_dir()
+                    && path.starts_with(root)
+                    && path
+                        .components()
+                        .all(|part| part.as_str() != PACKAGES_FOLDER) =>
+            {
+                let stamp = rift_core::FileStat::of(&stat);
+                if stamp.modified.is_some()
+                    && matches!(self, Self::Modules(held, _) if *held == stamp)
+                {
+                    return Ok(false);
+                }
+                Self::Modules(stamp, modules_in(path, check)?)
+            }
+            Ok(stat) => Self::File(rift_core::FileStat::of(&stat)),
+        };
+        let changed = !self.same_input(&now);
+        *self = now;
+        Ok(changed)
+    }
 }
 
 #[derive(Debug)]
-struct Seen {
-    /// `None` where nothing stood.
-    stands: Option<(FileType, FileRevision)>,
-    /// What a folder of the project held for ty. Any program can put another file there,
-    /// which tells ty nothing.
-    modules: Option<BTreeSet<OsString>>,
+pub(super) struct SeenFiles {
+    root: SystemPathBuf,
+    records: Mutex<HashMap<SystemPathBuf, Option<(FileType, FileRevision)>>>,
+    observed: Mutex<Vec<(String, Snapshot)>>,
 }
 
 impl SeenFiles {
@@ -74,54 +123,55 @@ impl SeenFiles {
         Self {
             root: root.to_path_buf(),
             records: Mutex::default(),
-            revision: AtomicU64::new(next_revision()),
+            observed: Mutex::default(),
         }
     }
 
-    /// The number of the state ty has met, never zero. It changes once a file or folder stands
-    /// otherwise than the time before, and no other tree and no later database has the same one.
-    pub(super) fn revision(&self) -> u64 {
-        self.revision.load(Ordering::Relaxed)
+    pub(super) fn take_observed(&self) -> Vec<(String, Snapshot)> {
+        std::mem::take(&mut *super::lock_recovered(&self.observed))
     }
 
     fn note(&self, path: SystemPathBuf, metadata: Option<&Metadata>) {
         let stands = metadata.map(|metadata| (metadata.file_type(), metadata.revision()));
         let mut records = super::lock_recovered(&self.records);
-        let earlier = records.get(&path);
-        if earlier.is_some_and(|earlier| earlier.stands == stands) {
+        if records.get(&path) == Some(&stands) {
             return;
         }
-        let is_folder = stands.is_some_and(|(kind, _)| kind.is_directory());
-        let is_own = path.starts_with(&self.root)
-            && path
-                .components()
-                .all(|part| part.as_str() != PACKAGES_FOLDER);
-        let modules = (is_folder && is_own).then(|| modules_in(&path));
-        let has_changed =
-            earlier.is_some_and(|earlier| modules.is_none() || earlier.modules != modules);
-        records.insert(path, Seen { stands, modules });
-        drop(records);
-        if has_changed {
-            self.revision.store(next_revision(), Ordering::Relaxed);
-        }
+        let snapshot = if stands.is_some() {
+            Snapshot::read(&self.root, &path)
+        } else {
+            Snapshot::Missing
+        };
+        super::lock_recovered(&self.observed).push((path.as_str().to_owned(), snapshot));
+        records.insert(path, stands);
     }
 }
 
 /// The names of the modules in `folder` and of the folders that can be packages.
-fn modules_in(folder: &SystemPath) -> BTreeSet<OsString> {
-    let entries = std::fs::read_dir(folder.as_std_path());
-    let entries = entries.into_iter().flatten().flatten();
-    let modules = entries.filter(|entry| {
+fn modules_in(
+    folder: &SystemPath,
+    check: &dyn Fn() -> std::result::Result<(), rift_error::RiftError>,
+) -> std::result::Result<BTreeSet<OsString>, rift_error::RiftError> {
+    let mut modules = BTreeSet::new();
+    for entry in std::fs::read_dir(folder.as_std_path())
+        .into_iter()
+        .flatten()
+    {
+        check()?;
+        let Ok(entry) = entry else { continue };
         let name = PathBuf::from(entry.file_name());
-        if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+        let importable = if entry.file_type().is_ok_and(|kind| kind.is_file()) {
             let extension = name.extension().and_then(OsStr::to_str);
-            return extension.is_some_and(|extension| MODULE_EXTENSIONS.contains(&extension));
+            extension.is_some_and(|extension| MODULE_EXTENSIONS.contains(&extension))
+        } else {
+            let name = name.to_str().unwrap_or_default();
+            !name.starts_with('.') && name != BYTECODE_FOLDER
+        };
+        if importable {
+            modules.insert(name.into_os_string());
         }
-        // Python imports nothing from a folder with such a name.
-        let name = name.to_str().unwrap_or_default();
-        !name.starts_with('.') && name != BYTECODE_FOLDER
-    });
-    modules.map(|entry| entry.file_name()).collect()
+    }
+    Ok(modules)
 }
 
 /// A number no state of a tree has had in this process.
@@ -255,6 +305,7 @@ impl System for HermeticSystem {
         &'a self,
         path: &SystemPath,
     ) -> Result<Box<dyn Iterator<Item = Result<DirectoryEntry>> + 'a>> {
+        let _metadata = self.path_metadata(path);
         self.os.read_directory(path)
     }
 
@@ -336,10 +387,15 @@ mod tests {
         let hermetic = HermeticSystem::new(&root);
         let seen = hermetic.seen();
         // Each step has a time of its own, however coarse the clock of the file system is.
+        let inputs = super::super::Inputs::default();
         let note = |step: u64| {
             let metadata = Metadata::new(FileRevision::from(step), None, FileType::Directory);
             seen.note(root.clone(), Some(&metadata));
-            seen.revision()
+            let records = serde_json::to_value(seen.take_observed()).expect("observed");
+            inputs
+                .update(&root, Some(vec![records]))
+                .expect("validation");
+            inputs.revision(&root)
         };
         let first = note(0);
         std::fs::write(root.join("notes.txt"), "").expect("another file");
@@ -349,6 +405,22 @@ mod tests {
         assert_ne!(second, first);
         std::fs::create_dir(root.join("package")).expect("a package");
         assert_ne!(note(3), second);
+    }
+
+    #[test]
+    fn unchanged_python_directory_reuses_its_module_listing() {
+        let (_directory, root) = fixture();
+        std::fs::write(root.join("module.py"), "").expect("module");
+        let mut snapshot = Snapshot::read(&root, &root);
+        let checks = std::cell::Cell::new(0);
+        let changed = snapshot
+            .refresh(&root, &root, &|| {
+                checks.set(checks.get() + 1);
+                Ok(())
+            })
+            .expect("refresh");
+        assert!(!changed);
+        assert_eq!(checks.get(), 1, "only the directory stamp");
     }
 
     #[test]
