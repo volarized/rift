@@ -693,6 +693,37 @@ impl PublishedWorkspace {
         })
     }
 
+    /// A checkout can report a creation long after discovery read the entry.
+    /// A rename, a removal or a gap can stand for other paths too.
+    fn already_observed(&self, roots: &WatchRoots, event: &Event) -> bool {
+        let [path] = event.paths.as_slice() else {
+            return false;
+        };
+        let single_entry = match event.kind {
+            // Other also covers mounts, which can replace a whole tree.
+            EventKind::Create(CreateKind::Other) => event.info() == Some("is: symlink"),
+            EventKind::Create(_)
+            | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_) | ModifyKind::Any) => {
+                true
+            }
+            _ => false,
+        };
+        if self.preparation.is_some() || event.need_rescan() || !single_entry {
+            return false;
+        }
+        let Some(path) = roots
+            .placed(path)
+            .and_then(|placed| roots.project_path(&placed))
+        else {
+            return false;
+        };
+        self.reads.workspace_index().holds_watch_entry(
+            &path,
+            &self.visible_keys,
+            &self.visible_refused,
+        )
+    }
+
     /// Whether this publication already holds what every one of `paths` holds on disk,
     /// read under its own policy, which reads a path it excludes as absent.
     ///
@@ -2534,7 +2565,14 @@ impl IndexValidation {
     ) -> Result<Option<u64>, RiftError> {
         let (writer, mut publication, impact) = loop {
             let before = self.current_publication();
-            let impact = classify();
+            let mut impact = classify();
+            if impact != WatchImpact::None
+                && before
+                    .as_ref()
+                    .is_some_and(|current| current.already_observed(roots, event))
+            {
+                impact = WatchImpact::None;
+            }
             let writer = self.locked_writer();
             let publication = self.locked_pending();
             let current = self.current_publication();
@@ -10428,6 +10466,244 @@ pub(crate) mod tests {
         assert_eq!(next.epoch, fixture.after.epoch + 2);
         assert!(next.work.names_files_alone());
         assert_eq!(next.work.paths().collect::<Vec<_>>(), vec![&path]);
+        Ok(())
+    }
+
+    fn can_reuse_watch_entries(current: &PublishedWorkspace) -> TestResult<bool> {
+        let rules = &current.configuration;
+        let (_, proof) = rift_index::capture_changes_with_languages(
+            current.reads.workspace_index().root(),
+            current.reads.workspace_limits(),
+            &rules.source_visibility(),
+            (&rules.text_inclusion(), &rules.language_file_selections()),
+            current.reads.workspace_index(),
+            &super::LastCapture::default(),
+        )?;
+        Ok(proof.reuses_unchanged_paths())
+    }
+
+    /// Registration delivers the folder after installing its watch. There is no
+    /// separate event for a write between the scan and registration.
+    #[tokio::test]
+    async fn a_folder_report_after_registration_finds_the_edit() -> TestResult {
+        for (file, contents, symbol) in [
+            ("lib.rs", "pub fn edited() {}", "edited"),
+            ("new.rs", "pub fn added() {}", "added"),
+            (".gitignore", "other.rs\n", "hidden"),
+        ] {
+            let directory = pinned_workspace()?;
+            let root = directory.path().canonicalize()?;
+            let folder = root.join("src");
+            let nested = folder.join("sub");
+            fs::create_dir_all(&nested)?;
+            let created = event_at(EventKind::Create(CreateKind::Folder), &folder);
+            fs::write(nested.join("lib.rs"), "pub fn before() {}")?;
+            fs::write(nested.join("hidden.rs"), "pub fn hidden() {}")?;
+            fs::write(nested.join(".gitignore"), "hidden.rs\n")?;
+            rift_index::advance_capture_clock(
+                &root,
+                &[
+                    folder,
+                    nested.clone(),
+                    nested.join("lib.rs"),
+                    nested.join(".gitignore"),
+                ],
+            );
+            let (validation, mut wake) = IndexValidation::new(100);
+            let state = installed_state(&root, &validation)?;
+            let before = state.read().await.snapshot().0;
+            assert_eq!(declarations_named(&before, "before")?, 1);
+            assert_eq!(declarations_named(&before, symbol)?, 0);
+
+            fs::write(nested.join(file), contents)?;
+            let roots = super::WatchRoots::resolve(&root)?;
+            super::report_watch_outcome(&roots, &validation, Ok(created));
+            assert!(wake.try_recv().is_ok(), "the folder must cover {file}");
+            assert_eq!(
+                rebuilt_through(&root, &state, &validation, None).await?,
+                RebuildOutcome::Published
+            );
+            let after = state.read().await.snapshot().0;
+            assert_eq!(declarations_named(&after, symbol)?, 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_decomposed_folder_report_checks_the_classified_path() -> TestResult {
+        let directory = pinned_workspace()?;
+        let root = directory.path().canonicalize()?;
+        let folder = root.join("caf\u{e9}");
+        fs::create_dir(&folder)?;
+        let file = folder.join("lib.rs");
+        fs::write(&file, "pub fn before() {}")?;
+        rift_index::advance_capture_clock(&root, &[folder, file.clone()]);
+        let (validation, _wake) = IndexValidation::new(100);
+        let state = installed_state(&root, &validation)?;
+        let current = state.read().await.snapshot().0;
+        let roots = super::WatchRoots::resolve(&root)?;
+        let created = event_at(
+            EventKind::Create(CreateKind::Folder),
+            &root.join("cafe\u{301}"),
+        );
+        if can_reuse_watch_entries(&current)? {
+            assert_eq!(validation.observe_event(&roots, &created)?, None);
+            fs::write(file, "pub fn edited() {}")?;
+        }
+        assert_eq!(validation.observe_event(&roots, &created)?, Some(1));
+        assert!(validation.take_pending().work.covers_whole_workspace());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_late_link_to_a_directory_leaves_the_search_write_alone() -> TestResult {
+        let directory = pinned_workspace()?;
+        let root = directory.path().canonicalize()?;
+        fs::create_dir(root.join("src"))?;
+        fs::write(root.join("lib.rs"), "pub fn example() {}")?;
+        let link = root.join("src/alias");
+        std::os::unix::fs::symlink("..", &link)?;
+        rift_index::advance_capture_clock(
+            &root,
+            &[root.join("src"), link.clone(), root.join("lib.rs")],
+        );
+        let (validation, _wake) = IndexValidation::new(100);
+        let state = installed_state(&root, &validation)?;
+        let current = state.read().await.snapshot().0;
+        let roots = super::WatchRoots::resolve(&root)?;
+        let event = event_at(EventKind::Create(CreateKind::Other), &link).set_info("is: symlink");
+        if can_reuse_watch_entries(&current)? {
+            assert_eq!(validation.observe_event(&roots, &event)?, None);
+            let write = EventKind::Modify(ModifyKind::Metadata(notify::event::MetadataKind::Any));
+            assert_eq!(
+                validation.observe_event(&roots, &event_at(write, &link))?,
+                None
+            );
+            fs::remove_file(&link)?;
+            fs::create_dir(&link)?;
+            fs::write(link.join("new.rs"), "pub fn new() {}")?;
+        }
+        assert_eq!(validation.observe_event(&roots, &event)?, Some(1));
+        assert!(validation.take_pending().work.covers_whole_workspace());
+        Ok(())
+    }
+
+    fn report_checkout_events(roots: &super::WatchRoots, validation: &IndexValidation) -> Duration {
+        let root = &roots.canonical;
+        let changed = EventKind::Modify(ModifyKind::Data(DataChange::Any));
+        let reports = [
+            event_at(EventKind::Create(CreateKind::Folder), &root.join("src")),
+            event_at(
+                EventKind::Create(CreateKind::File),
+                &root.join("src/other.rs"),
+            ),
+            event_at(changed, &root.join("src/other.rs")),
+            event_at(changed, &root.join(".gitignore")),
+        ];
+        let started = std::time::Instant::now();
+        for _ in 0..1000 {
+            for event in &reports {
+                super::report_watch_outcome(roots, validation, Ok(event.clone()));
+            }
+        }
+        started.elapsed()
+    }
+
+    /// A late folder creation used to reject every attempt to hand the edit to search.
+    #[tokio::test]
+    async fn repeated_checkout_events_leave_the_search_write_and_the_edit_free() -> TestResult {
+        let directory = pinned_workspace()?;
+        let root = directory.path().canonicalize()?;
+        fs::create_dir(root.join("src"))?;
+        fs::write(root.join("src/other.rs"), "pub fn other() {}")?;
+        fs::write(root.join("lib.rs"), "pub fn before() {}")?;
+        fs::write(root.join(".gitignore"), "target/\n")?;
+        rift_index::advance_capture_clock(
+            &root,
+            &[
+                root.join("src"),
+                root.join("src/other.rs"),
+                root.join("lib.rs"),
+                root.join(".gitignore"),
+            ],
+        );
+        let (validation, mut wake) = IndexValidation::new(100);
+        let _stop = validation.cancellation.clone().drop_guard();
+        let state = installed_state(&root, &validation)?;
+        let current = state.read().await.snapshot().0;
+        let roots = super::WatchRoots::resolve(&root)?;
+        let folder = EventKind::Create(CreateKind::Folder);
+        let created = event_at(folder, &root.join("src"));
+        if !can_reuse_watch_entries(&current)? {
+            assert_eq!(validation.observe_event(&roots, &created)?, Some(1));
+            assert!(validation.take_pending().work.covers_whole_workspace());
+            return Ok(());
+        }
+        let store = StoreDouble::new();
+        let lane = LexicalLane::spawn_over(
+            Arc::clone(&store),
+            super::lexical_double::UNBOUNDED,
+            WorkerLanes::isolated(1).collection,
+            validation.cancellation.clone(),
+            Arc::from(super::lexical_double::PRODUCT_VERSION),
+        );
+        lane.request(LexicalWrite::Whole, Arc::clone(&current));
+        store.calls_within_bound(2).await?;
+        let changed = EventKind::Modify(ModifyKind::Data(DataChange::Any));
+        let elapsed = report_checkout_events(&roots, &validation);
+        let idle_epoch = validation.observed_epoch();
+        validation
+            .edit_during_comparison
+            .set(|v| {
+                let current = v.current_publication().expect("publication");
+                let root = current.reads.workspace_index().root();
+                let roots = super::WatchRoots::resolve(root).expect("roots");
+                let event = event_at(EventKind::Create(CreateKind::Folder), &root.join("src"));
+                v.observe_event(&roots, &event).expect("late event");
+            })
+            .expect("install");
+        let first = tokio::time::Instant::now();
+        fs::write(root.join("lib.rs"), "pub fn edited() {}")?;
+        validation.observe_event(&roots, &event_at(changed, &root.join("lib.rs")))?;
+        let total = elapsed + report_checkout_events(&roots, &validation);
+        eprintln!("8000 watch reports in {total:?}");
+        wake.try_recv()?;
+        for _ in 0..3 {
+            if rebuilt_through(&root, &state, &validation, Some(lane.clone())).await?
+                == RebuildOutcome::Published
+            {
+                break;
+            }
+        }
+        let updated = state.read().await.snapshot().0;
+        assert_eq!(declarations_named(&updated, "edited")?, 1);
+        assert!(first.elapsed() < Duration::from_secs(1));
+        assert_eq!(idle_epoch, 0);
+        assert_eq!(updated.epoch, 1);
+        assert_eq!(validation.observed_epoch(), 1);
+        assert!(wake.try_recv().is_err());
+        store.release_one();
+        store.release_one();
+        let settling = commit_state_within_bound(
+            &lane,
+            updated.reads.tree_revision(),
+            LexicalCommitState::Settled,
+        );
+        tokio::pin!(settling);
+        loop {
+            assert_eq!(validation.observe_event(&roots, &created)?, None);
+            tokio::select! {
+                result = &mut settling => break result?,
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        assert_eq!(store.calls().len(), 3);
+        assert_eq!(store.dropped_while_held(), 0);
+
+        fs::write(root.join("src/new.rs"), "pub fn new() {}")?;
+        assert_eq!(validation.observe_event(&roots, &created)?, Some(2));
+        assert!(validation.take_pending().work.covers_whole_workspace());
         Ok(())
     }
 
