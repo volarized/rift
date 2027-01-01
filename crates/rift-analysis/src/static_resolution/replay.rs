@@ -705,7 +705,7 @@ pub(super) struct Source {
     /// The work of building the function scopes of an ECMAScript file.
     pub(super) scopes: usize,
     /// What the features, target and flags admit of the conditional items of a Rust file.
-    pub(super) conditions: Box<[(ByteRange, crate::analyzer::module::RustAdmission)]>,
+    pub(super) conditions: Box<[(ByteRange, super::ItemCondition)]>,
     predicates: Box<[Box<str>]>,
     chain_modules: Box<[(Box<str>, crate::analyzer::module::RustAdmission)]>,
     /// The headers of a Rust file, when the publication read them.
@@ -2062,9 +2062,8 @@ pub(crate) struct StaticReplay {
     javascript: Option<JavaScriptContext>,
     rust: Option<RustContext>,
     rust_paths: Vec<ProjectPath>,
-    /// Indices in `rust_paths` whose conditional uses were appended after ordinary lookup.
-    /// When the last condition disappears, the new selection alone cannot identify them.
-    conditional_paths: Box<[usize]>,
+    /// External publications can replace a spelled name after the file passes.
+    has_dependencies: bool,
     rust_tables: RustTables,
     /// Set once the late passes ran, when several crates compile a source.
     rust_shared_uses: OnceLock<SharedUses>,
@@ -2575,16 +2574,12 @@ impl<'index, 'source> Replay<'index, 'source> {
         let mut declaration_bytes = 0_usize;
         let mut reused_declarations = 0_usize;
         let mut rust_paths = Vec::new();
-        let mut conditional_paths = Vec::new();
         let sources = index
             .files
             .0
             .iter()
             .map(|(&path, file)| {
                 if file.language == Some(ShippedLanguage::Rust) {
-                    if index.resolves_conditions(file.document.placement.unit()) {
-                        conditional_paths.push(rust_paths.len());
-                    }
                     rust_paths.push(file.document.path.clone());
                 }
                 let prior = previous
@@ -2703,9 +2698,7 @@ impl<'index, 'source> Replay<'index, 'source> {
             modules_used: index.javascript.manifest_work,
             owners: Arc::clone(&index.owners.packages),
         });
-        let conditional_paths = conditional_paths.into_boxed_slice();
         let base_bytes = declaration_bytes
-            .saturating_add(std::mem::size_of_val(conditional_paths.as_ref()))
             .saturating_add(manifests.as_ref().map_or(0, HeldManifests::bytes))
             .saturating_add(scope_bytes)
             .saturating_add(table_bytes)
@@ -2736,7 +2729,7 @@ impl<'index, 'source> Replay<'index, 'source> {
                 javascript: Some(javascript),
                 rust,
                 rust_paths,
-                conditional_paths,
+                has_dependencies: !namespace.dependencies().is_empty(),
                 rust_tables,
                 jvm: index.jvm.clone(),
                 rust_namespace_used: index.rust_namespace_used,
@@ -3087,6 +3080,25 @@ impl<'index, 'source> Replay<'index, 'source> {
             .is_some_and(|((overlaid, places), unit)| overlaid.base.states_placed(&unit, places))
     }
 
+    /// An overlay can keep all the Rust rows when every input still agrees.
+    /// Compare with the base itself, even when the last overlay had a Rust edit.
+    /// The base holds the finished rows, including those of shared sources, even
+    /// when the replay budget had no room for their separate pass.
+    fn leaves_all_rust(&self, moved: &BTreeSet<ProjectPath>) -> bool {
+        let (Some(base), Some(context)) = (self.base, self.current.rust.as_ref()) else {
+            return false;
+        };
+        !base.rust_paths.is_empty()
+            && !base.is_overlaid()
+            && !base.has_dependencies
+            && !self.current.has_dependencies
+            // The overlay can name a possible reader of a new module in
+            // another language. The base can restate even a named file
+            // once the complete Rust inputs and target locations agree.
+            && base.rust_paths.iter().all(|path| !moved.contains(path))
+            && base.same_rust_inputs(self.index.graph, &self.index.files.0, context)
+    }
+
     /// The files the input leaves to the publication of the base: those outside its
     /// resolution paths whose passes are the very ones the base states, held or settled. The
     /// passes that read something else were taken out, and one that ran again in any build of
@@ -3099,24 +3111,25 @@ impl<'index, 'source> Replay<'index, 'source> {
     /// reads nothing that changed, so it is left out too. A file of `moved` is when the base's
     /// rows can take the present `places`.
     ///
-    /// A source several crates compile, here or in the base, is never left out: its uses in the
-    /// other crates come from a pass over all of these sources, whose rows every publication
-    /// states itself.
+    /// Unless the entire Rust selection stays with the base, each publication states
+    /// the uses of shared sources itself.
     pub(super) fn left_to_base(
         &self,
         moved: &BTreeSet<ProjectPath>,
         places: Option<&Places>,
-    ) -> BTreeSet<&'source str> {
+    ) -> super::LeftToBase<'source> {
         let Some(base) = self.base.or(self.previous) else {
-            return BTreeSet::new();
+            return super::LeftToBase::default();
         };
+        let all_rust = self.leaves_all_rust(moved);
         let shared = [&self.current.rust, &base.rust]
             .into_iter()
             .flatten()
             .flat_map(|rust| &rust.shared)
             .map(|(path, _)| path)
             .collect::<BTreeSet<_>>();
-        self.index
+        let paths = self
+            .index
             .files
             .0
             .iter()
@@ -3124,17 +3137,9 @@ impl<'index, 'source> Replay<'index, 'source> {
                 let path = file.document.path;
                 let is_named = self.index.rust_input.resolves(path);
                 let held = match file.language {
+                    Some(ShippedLanguage::Rust) if all_rust => true,
                     Some(ShippedLanguage::Rust) => {
                         (!is_named || self.base.is_some() && self.current.has_settled(path))
-                            && !self
-                                .index
-                                .resolves_conditions(file.document.placement.unit())
-                            && base
-                                .conditional_paths
-                                .binary_search_by(|&ordinal| {
-                                    base.rust_paths[ordinal].as_str().cmp(path.as_str())
-                                })
-                                .is_err()
                             && !shared.contains(path)
                             && self.current.stands_as_in(base, path, moved.contains(path))
                     }
@@ -3152,7 +3157,8 @@ impl<'index, 'source> Replay<'index, 'source> {
                 held && (!moved.contains(path) || self.takes_places(path, places))
             })
             .map(|(&path, _)| path)
-            .collect()
+            .collect();
+        super::LeftToBase { paths, all_rust }
     }
 
     /// Goes on as a publication that had this budget from its start.
@@ -3225,8 +3231,8 @@ impl<'index, 'source> Replay<'index, 'source> {
         file: &File<'source>,
         edge_calls: &BTreeMap<rift_core::SourceUnitId, EdgeCallCoverage>,
     ) -> FileOutput {
-        let (result, location_hits) =
-            unrecorded(|| self.index.resolve_file_apart(file, edge_calls));
+        let run = || self.index.resolve_file_apart(file, edge_calls);
+        let (result, location_hits) = unrecorded(run);
         FileOutput::Computed(result, None, location_hits)
     }
 
@@ -3476,14 +3482,13 @@ impl<'index, 'source> Replay<'index, 'source> {
         inputs: &RustLateInputs,
     ) -> Option<Arc<RustLate>> {
         let path = file.document.path;
-        let held = self
-            .current
-            .rust_references
-            .get(&(path.clone(), RustReferencePass::Late))?
-            .late
-            .as_ref()?;
-        (!self.rust_again.contains(path) || *held.inputs == *inputs)
-            .then(|| Arc::clone(&held.output))
+        let pass = RustReferencePass::Late;
+        let entry = self.current.rust_references.get(&(path.clone(), pass))?;
+        let held = entry.late.as_ref()?;
+        if self.rust_again.contains(path) && *held.inputs != *inputs {
+            return None;
+        }
+        Some(Arc::clone(&held.output))
     }
 
     /// The late Rust passes of `files`, in their order. They run for a file only when one of
@@ -3516,8 +3521,7 @@ impl<'index, 'source> Replay<'index, 'source> {
             let (file, inputs) = (files[again[at]], &inputs[again[at]]);
             let path = file.document.path;
             let passes = || Arc::new(index.rust_late(file, inputs, &configurations));
-            let sources = &self.current.sources;
-            if self.current.rust.is_none() || sources.get(path).is_none_or(Option::is_none) {
+            if !self.records_rust_passes(path) {
                 return (passes(), None);
             }
             let (late, reads) = record(path.as_str(), Some(&self.interned), passes);
@@ -3962,6 +3966,13 @@ impl<'index, 'source> Replay<'index, 'source> {
         }
         self.current.bytes = self.charged();
         self.current.shared_room = self.retained_bytes_max.saturating_sub(self.current.bytes);
+        // The base answers for the shared files, so the late pass will not
+        // hand their rows on. Keep them for the next edit, within the same budget.
+        if self.index.leaves_rust_to_base()
+            && let Some(uses) = self.base.and_then(|base| base.rust_shared_uses.get())
+        {
+            self.current.hold_shared_uses(uses.clone());
+        }
         let (retained_edge_only_rows, retained_edge_only_bytes, omitted_packed_primary_bytes) =
             self.count_retained_primary();
         let files = self.index.files.0.values();
@@ -4014,6 +4025,7 @@ impl<'index, 'source> Replay<'index, 'source> {
             left_files = self.left.0,
             placed_files = self.left.1,
             rust_carried = self.index.rust_carried,
+            rust_left_to_base = self.index.leaves_rust_to_base(),
             retained_rust_path_files = self.current.rust_references.len(),
             recomputed_files = self.recomputed,
             reused_work = self.reused_work,
@@ -4559,16 +4571,28 @@ impl StaticReplay {
             return None;
         }
         let context = RustContext::captured(namespace, shared)?;
-        if self.rust.as_ref() != Some(&context) {
-            return None;
+        self.same_rust_inputs(graph, files, &context)
+            .then_some(RustCarry { used, shared_uses })
+    }
+
+    fn same_rust_inputs(
+        &self,
+        graph: &NormalizedGraph,
+        files: &BTreeMap<&str, File<'_>>,
+        context: &RustContext,
+    ) -> bool {
+        if self.rust.as_ref() != Some(context) {
+            return false;
         }
-        let moved = self.moved_units(graph)?;
-        let mut units = shared.iter().map(|source| source.placement.unit());
+        let Some(moved) = self.moved_units(graph) else {
+            return false;
+        };
+        let mut units = context.shared.iter().map(|(_, placement)| placement.unit());
         if units.any(|unit| moved.contains(unit)) {
-            return None;
+            return false;
         }
         let mut prior = self.rust_paths.iter();
-        let complete = files
+        files
             .values()
             .filter(|file| file.language == Some(ShippedLanguage::Rust))
             .all(|file| {
@@ -4582,8 +4606,7 @@ impl StaticReplay {
                             .is_some_and(|held| held.matches(file))
                 })
             })
-            && prior.next().is_none();
-        complete.then_some(RustCarry { used, shared_uses })
+            && prior.next().is_none()
     }
 
     /// Holds the uses of the sources several crates compile for the next publication.

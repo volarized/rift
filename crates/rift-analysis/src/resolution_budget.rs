@@ -1,8 +1,9 @@
 //! Scratch space shared by a publication and its parallel resolution jobs.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::sync::{
-    Arc,
+    Arc, Mutex, PoisonError,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
@@ -19,6 +20,7 @@ pub struct ResolutionBudget(Arc<State>);
 struct State {
     available: AtomicUsize,
     exhausted: AtomicBool,
+    rust_warnings: Mutex<BTreeSet<&'static str>>,
     cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
@@ -35,6 +37,7 @@ impl ResolutionBudget {
         Self(Arc::new(State {
             available: AtomicUsize::new(bytes),
             exhausted: AtomicBool::new(false),
+            rust_warnings: Mutex::default(),
             cancelled: Arc::new(cancelled),
         }))
     }
@@ -78,6 +81,15 @@ impl ResolutionBudget {
             return errors::core::server_memory_limit().fail();
         }
         Ok(())
+    }
+
+    /// Every file and worker of this publication shares the warning.
+    pub(crate) fn first_rust_warning(&self, cause: &'static str) -> bool {
+        self.0
+            .rust_warnings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(cause)
     }
 
     pub(crate) fn overrun<T>(&self) -> Option<T> {
@@ -145,6 +157,16 @@ impl Drop for Scratch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rust_walk_warnings_are_shared_by_cause_across_workers() {
+        let budget = ResolutionBudget::new(32, || false);
+        assert!(budget.first_rust_warning("imports"));
+        budget.enter(|| {
+            assert!(!ResolutionBudget::current().first_rust_warning("imports"));
+            assert!(ResolutionBudget::current().first_rust_warning("exports"));
+        });
+    }
+
     #[test]
     fn workers_share_and_release_the_publication_reservation() {
         let budget = ResolutionBudget::new(32, || false);

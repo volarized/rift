@@ -127,7 +127,7 @@ impl<'source> Index<'source> {
         };
         let name = file.text(crate_name)?;
         if !RUST_RUNTIME_CRATES.contains(&name)
-            || file.conditional(crate_name)
+            || file.skip_site(crate_name)
             || crate::analyzer::module::rust_file_scope(file.document.source) != Some(binding.scope)
         {
             return None;
@@ -148,7 +148,7 @@ impl<'source> Namespaces<'source> {
         call: &StaticCall,
         work: &mut Work,
     ) -> Option<ExternCallee<'source>> {
-        if file.conditional(call.range) || file.blocked(call.range.start) {
+        if file.skip_site(call.range) || file.blocked(call.range.start) {
             return None;
         }
         let parts = super::path_segments(file.text(call.callee_range)?, work)?;
@@ -243,7 +243,7 @@ impl<'source> Namespaces<'source> {
         let Some(spelling) = file.text(binding.name) else {
             return false;
         };
-        if file.conditional(crate_name) {
+        if !file.admits(crate_name, position) {
             return false;
         }
         match file.binding(spelling, position, is_type_binding, work) {
@@ -317,7 +317,7 @@ impl<'source> Namespaces<'source> {
             let StaticBindingKind::RustExternCrate { crate_name } = candidate.kind else {
                 continue;
             };
-            if file.inactive(crate_name) {
+            if file.inactive(crate_name) && !file.admits(crate_name, position) {
                 continue;
             }
             let Some((origin, inline)) = self.module_with_scope(file, crate_name.start, work)

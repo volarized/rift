@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use rift_core::ProjectPath;
+use rift_protocol::read::EdgeKind;
 
 use super::{
     Edits, assert_same_uses, project_with_metadata, rust_preparation, source_file, static_outputs,
@@ -626,6 +627,113 @@ fn configured_calls(view: &WorkspaceSemantics) -> Vec<&str> {
 }
 
 #[test]
+fn a_possible_reader_of_a_new_module_keeps_the_proven_rust_answers() {
+    use super::{Followed, OverlaidProject, Stated, project_following};
+
+    let manifest = ProjectPath::new(APP.0).expect("manifest path");
+    let metadata = [PackageSource::new(&manifest, APP.1)];
+    let lib = source_file(
+        "src/lib.rs",
+        "fn keep() {} pub fn run() { keep(); missing(); }",
+    );
+    let base = project_following(
+        &[&lib],
+        &metadata,
+        1,
+        Followed {
+            previous: None,
+            prepared: None,
+            overlaid: None,
+            room: Some(0),
+        },
+    );
+    // The unresolved call mentions the new module. The checkout asks for
+    // this file too, even though no Rust input changed.
+    let page = source_file("missing.ts", "export function missing() {}");
+    let files = [&lib, &page];
+    let named = std::collections::BTreeSet::from([lib.path().clone(), page.path().clone()]);
+    let overlay = OverlaidProject::build(&files, &metadata, 2, (&base, None), &named);
+    let cold = project_with_metadata(&files, &metadata, 2, None);
+    overlay.assert_states_the_tree(&base, &Stated::by(&cold), "new module");
+    assert_eq!(overlay.resolved(), (0, 0));
+}
+
+#[test]
+fn an_edit_outside_rust_leaves_rust_references_with_the_base() {
+    use super::{Followed, OverlaidProject, Stated, project_following};
+    use crate::static_resolution::PRIMARY_VISITED;
+
+    let manifest = ProjectPath::new(APP.0).expect("manifest path");
+    let metadata = [PackageSource::new(&manifest, APP.1)];
+    let enabled = format!("{}default = ['extra']\n", APP.1);
+    let wide = [PackageSource::new(&manifest, &enabled)];
+    let lib = source_file(
+        "src/lib.rs",
+        r#"#[cfg(loom)] fn leaf() {}
+           #[cfg(loom)] fn gated() { leaf(); }
+           #[cfg(feature = "extra")] fn extra() {}
+           pub fn run() { leaf(); extra(); }"#,
+    );
+    let common = source_file(
+        "tests/common/mod.rs",
+        "pub fn go() { inner(); } fn inner() {}",
+    );
+    let caller = "mod common; fn run() { common::go(); }";
+    let first = source_file("tests/first.rs", caller);
+    let second = source_file("tests/second.rs", caller);
+    let pages = ["one", "two", "three"]
+        .map(|name| source_file("web/page.ts", &format!("export function {name}() {{}}")));
+    let files = |at: usize| [&lib, &common, &first, &second, &pages[at]];
+    let changed = std::collections::BTreeSet::from([pages[0].path().clone()]);
+    // The base still answers for both crates when the replay cannot keep their pass.
+    let base = project_following(
+        &files(0),
+        &metadata,
+        1,
+        Followed {
+            previous: None,
+            prepared: None,
+            overlaid: None,
+            room: Some(0),
+        },
+    );
+    let calls = configured_calls(&base);
+    assert_eq!(
+        calls.iter().filter(|name| name.ends_with("#leaf")).count(),
+        1
+    );
+    assert!(base.static_resolution.rust_shared_start.is_some());
+    let replay = base.static_replay().expect("a record");
+    assert!(!replay.takes_shared_uses_from(replay));
+    let mut previous = None;
+    for (revision, at, manifests, reread) in [
+        (2, 1, &metadata, false),
+        (3, 2, &metadata, false),
+        (4, 2, &wide, true),
+        (5, 1, &metadata, false),
+    ] {
+        let files = files(at);
+        PRIMARY_VISITED.set(0);
+        let overlay = OverlaidProject::build(
+            &files,
+            manifests,
+            revision,
+            (&base, previous.as_ref()),
+            &changed,
+        );
+        let visits = PRIMARY_VISITED.get();
+        if reread {
+            assert!(visits > 1, "the feature changes the call to extra");
+        } else {
+            assert_eq!(visits, 1, "only the page needs a pass at {revision}");
+        }
+        let cold = project_with_metadata(&files, manifests, revision, None);
+        overlay.assert_states_the_tree(&base, &Stated::by(&cold), &format!("revision {revision}"));
+        previous = Some(overlay);
+    }
+}
+
+#[test]
 fn shared_calls_reread_only_the_features_of_the_compiling_crate() {
     const LEFT: Text = (
         "left/Cargo.toml",
@@ -799,4 +907,159 @@ fn a_discovered_target_keeps_its_features_when_another_file_becomes_shared() {
         "last shared placement",
     );
     check(&after);
+}
+
+#[test]
+fn rust_conditional_body_edit_leaves_unrelated_modules_in_the_base() {
+    use super::{OverlaidProject, Stated};
+    use crate::static_resolution::PRIMARY_VISITED;
+    use std::fmt::Write as _;
+
+    let manifest = ProjectPath::new(APP.0).expect("manifest path");
+    let metadata = [PackageSource::new(&manifest, APP.1)];
+    let visits = |count| {
+        let mut root =
+            String::from("#[cfg(x)] fn f() {} #[cfg(not(x))] fn f() {} mod caller; mod edit;\n");
+        let mut files = (0..count)
+            .map(|i| {
+                writeln!(root, "mod other{i};").expect("module");
+                source_file(
+                    &format!("src/other{i}.rs"),
+                    "fn local() {} fn run() { local(); }",
+                )
+            })
+            .collect::<Vec<_>>();
+        files.push(source_file("src/lib.rs", &root));
+        files.push(source_file("src/caller.rs", "fn run() { crate::f(); }"));
+        let before = source_file("src/edit.rs", "fn body() -> u8 { 1 }");
+        let after = source_file("src/edit.rs", "fn body() -> u8 { 2 }");
+        let changed = std::collections::BTreeSet::from([after.path().clone()]);
+        let mut sources = files.iter().collect::<Vec<_>>();
+        sources.push(&before);
+        sources.sort_by_key(|&file| file.path());
+        let base = project_with_metadata(&sources, &metadata, 1, None);
+        let at = sources
+            .iter()
+            .position(|file| file.path() == after.path())
+            .expect("edited source");
+        sources[at] = &after;
+        PRIMARY_VISITED.set(0);
+        let overlay = OverlaidProject::build(&sources, &metadata, 2, (&base, None), &changed);
+        let work = PRIMARY_VISITED.get();
+        let cold = project_with_metadata(&sources, &metadata, 2, None);
+        overlay.assert_states_the_tree(&base, &Stated::by(&cold), "unrelated edit");
+        work
+    };
+    let (few, many) = (visits(0), visits(12));
+    eprintln!("body edit beside 0 and 12 unrelated modules took {few} and {many} visits");
+    assert_eq!(many, few);
+}
+
+#[test]
+fn changing_only_a_cfg_selects_the_same_alias_ordinal_as_a_fresh_build() {
+    let first = "mod source; pub use source::item; pub use crate::item as again;";
+    let files = tree(&[
+        ("src/lib.rs", first),
+        (
+            "src/source.rs",
+            "#[cfg(any())] pub type item = u8; #[cfg(all())] pub fn item() {}",
+        ),
+    ]);
+    let before = build(&files, &[APP], 1, None);
+    let after = edited(
+        &files,
+        &Edit {
+            name: "swap active namespaces",
+            files: &[(
+                "src/source.rs",
+                Some("#[cfg(all())] pub type item = u8; #[cfg(any())] pub fn item() {}"),
+            )],
+            read_again: &["src/source.rs"],
+        },
+    );
+    let warm = build(&after, &[APP], 2, Some(&before));
+    let cold = build(&after, &[APP], 2, None);
+    assert_equals_cold(&warm, &cold, "cfg selected declaration");
+    for (state, ordinal) in [(&before, 1), (&warm, 0)] {
+        let exports = &rust_preparation(state).prepared().exports;
+        assert_eq!(exports.len(), 2);
+        assert!(
+            exports
+                .iter()
+                .all(|export| export.target_ordinal == ordinal)
+        );
+    }
+}
+
+fn through_glob(items: Text, root: &'static str, reader: &'static str) -> WorkspaceSemantics {
+    let files = tree(&[("base/src/lib.rs", root), items, ("app/src/lib.rs", reader)]);
+    let manifests = [
+        ("Cargo.toml", "[workspace]\nmembers=['base','app']\n"),
+        (
+            "base/Cargo.toml",
+            "[package]\nname='base'\nversion='0.1.0'\nedition='2021'\n",
+        ),
+        (
+            "app/Cargo.toml",
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n\
+             [dependencies]\nbase={path='../base'}\n",
+        ),
+    ];
+    build(&files, &manifests, 1, None)
+}
+
+fn assert_use(view: &WorkspaceSemantics, owner: &str, kind: EdgeKind, target: &str) {
+    assert!(
+        view.static_uses().any(|row| {
+            row.kind == kind
+                && view
+                    .use_owner(&row)
+                    .is_some_and(|id| id.as_str().ends_with(owner))
+                && matches!(&row.target, rift_provider::NormalizedTarget::Symbol(id)
+                    if id.as_str().ends_with(target))
+        }),
+        "{owner} {kind:?} {target}"
+    );
+}
+
+#[test]
+fn rust_glob_keeps_a_type_declared_after_its_implementation() {
+    let view = through_glob(
+        (
+            "base/src/util.rs",
+            "pub struct Early<T>(T);
+         impl<T> Late<T> { pub fn get(&self) -> &T { &self.0 } }
+         pub struct Late<T>(T);",
+        ),
+        "pub mod util; pub use util::*;",
+        "pub type First = base::Early<u32>; pub type Last = base::Late<u32>;",
+    );
+    assert_use(&view, "/app#First", EdgeKind::HasType, "/base/util#Early");
+    assert_use(&view, "/app#Last", EdgeKind::HasType, "/base/util#Late");
+}
+
+#[test]
+fn rust_glob_leaves_the_local_module_as_the_call_qualifier() {
+    let view = through_glob(
+        (
+            "base/src/util.rs",
+            "pub mod time { pub fn now() { #[cfg(unix)] {} #[cfg(not(unix))] {} } }",
+        ),
+        "pub mod util; pub use util::*;
+         pub mod time { pub struct Timer; impl Timer { pub fn start() {} } }",
+        "pub fn run() { base::time::Timer::start(); }",
+    );
+    assert_use(&view, "/app#run", EdgeKind::Calls, "/base/time#Timer/start");
+    assert_use(&view, "/app#run", EdgeKind::Reads, "/base/time#Timer");
+    assert_use(&view, "/app#run", EdgeKind::Reads, "/base/time");
+}
+
+#[test]
+fn rust_module_name_keeps_a_function_from_its_glob_callable() {
+    let view = through_glob(
+        ("base/src/sleep.rs", "pub fn sleep() {}"),
+        "pub mod sleep; pub use sleep::*;",
+        "pub fn run() { base::sleep(); }",
+    );
+    assert_use(&view, "/app#run", EdgeKind::Calls, "/base/sleep#sleep");
 }

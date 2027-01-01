@@ -253,6 +253,7 @@ fn export(
         identity,
         target,
         target_path,
+        target_ordinal: 0,
         target_qualified_name,
         name: request.name.clone(),
         qualified_name: request.name.clone(),

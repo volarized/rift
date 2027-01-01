@@ -453,7 +453,7 @@ impl FileTypes {
             };
             let key = path_key(&identity.qualified_path());
             if module {
-                self.modules.push((key, modules.module(file, symbol)));
+                self.modules.push((key, modules.item(file, symbol)));
                 continue;
             }
             let admitted = modules.declared(file, symbol.item_range);

@@ -949,6 +949,7 @@ fn placed_target(
         identity,
         target,
         target_path: target_file.path.as_str().to_owned(),
+        target_ordinal: 0,
         target_qualified_name,
         target_range,
         name: name.to_owned(),

@@ -417,43 +417,21 @@ impl FileImports {
                 globs.push(place);
                 continue;
             }
-            let Some(module) = namespaces
-                .module(file, imported.range.start, work)
-                .map(<[String]>::to_vec)
-            else {
+            let Some(module) = namespaces.import_module(file, imported, work) else {
                 continue;
             };
-            let namespace = namespaces.file_module_paths(file)?;
-            let scope = namespace
-                .inline
-                .iter()
-                .find(|inline| super::test_build::same_module(&inline.path, &module))
-                .map(|inline| inline.body)
-                .map_or(
-                    rift_syntax::ScopeRange::File,
-                    rift_syntax::ScopeRange::Inner,
-                );
-            if imported.scope != scope {
-                continue;
-            }
             let Some(binding) = file.rust_imports().binding(imported.range) else {
                 continue;
             };
-            let mut path = module.clone();
+            let mut path = module.to_vec();
             path.push(file.text(binding.name)?.to_owned());
             let Some(parts) = file.use_parts(imported.range, work) else {
                 // A use path outside the resolver stays unresolved for this site.
                 continue;
             };
             let parts = parts.iter().map(String::as_str).collect::<Vec<_>>();
-            let external = Self::external(
-                namespaces,
-                file,
-                &module,
-                imported.range.start,
-                &parts,
-                work,
-            );
+            let external =
+                Self::external(namespaces, file, module, imported.range.start, &parts, work);
             let target = if external {
                 parts.iter().map(|part| (*part).to_owned()).collect()
             } else {
@@ -469,7 +447,7 @@ impl FileImports {
                 .and_then(|range| file.text(range))
                 .map(str::to_owned);
             let export = Export {
-                module,
+                module: module.to_vec(),
                 target,
                 visibility,
                 file: file.document.path.clone(),

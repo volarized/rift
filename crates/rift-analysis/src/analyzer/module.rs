@@ -72,6 +72,7 @@ pub(crate) struct ExportBinding {
     pub(crate) target_owner: rift_protocol::identity::SymbolAddressNamespace,
     pub(crate) target_path: String,
     pub(crate) target_qualified_name: String,
+    pub(crate) target_ordinal: usize,
     pub(crate) target_range: Option<rift_syntax::ByteRange>,
     pub(crate) name: String,
     pub(crate) qualified_name: String,
@@ -259,7 +260,7 @@ pub(crate) fn placed_aliases(
                         &selected[target].syntax.language().identity_segment(),
                         path,
                         &export.target_qualified_name,
-                        0,
+                        export.target_ordinal,
                     ),
                     (export.target_qualified_name == ".")
                         .then(|| Box::<str>::from(export.target_path.as_str())),

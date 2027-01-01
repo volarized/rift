@@ -52,6 +52,7 @@ pub(in crate::static_resolution) enum TableName {
     TraitImplementations,
     AdditionalTraits,
     PointerTraits,
+    Guarded,
     ConditionalModules,
     InactiveModules,
     Bases,
@@ -144,6 +145,7 @@ impl TableName {
             | Self::TraitImplementations
             | Self::AdditionalTraits
             | Self::PointerTraits
+            | Self::Guarded
             | Self::ConditionalModules
             | Self::InactiveModules
             | Self::Bases

@@ -64,7 +64,7 @@ impl<'source> Namespaces<'source> {
         {
             return None;
         }
-        if file.conditional(binding.name)
+        if file.skip_site(binding.name)
             || file.blocked(binding.name.start)
             || self.pattern_is_value(file, binding.name, work)
             || !work.rust_owners.enter_references()

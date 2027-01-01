@@ -112,10 +112,11 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<bool> {
         let declaring = self.source_files.naming(declared)?;
-        if declaring.inactive(declared.symbol.item_range) {
+        let admitted_here = self.admitted_here(file, position, declared);
+        if declaring.inactive(declared.symbol.item_range) && !admitted_here {
             return Some(false);
         }
-        let is_admitted = self.available(declared);
+        let is_admitted = admitted_here || self.available(declared);
         let module = self.module(file, position, work)?;
         let scope = self.module_scope(file, position, work)?;
         let inner = work.rust_owners.import_scope(file, scope, position);
@@ -254,7 +255,7 @@ impl<'source> Namespaces<'source> {
         for method in methods {
             work.charge();
             let declared = self.method_file(method)?;
-            let mut is_known = self.available(method.target) && !method.conditional;
+            let mut is_known = self.method_available(file, position, method);
             let mut scope_only = false;
             let otherwise_known = is_known;
             let implemented = if let Some(trait_) = method.provided {
@@ -357,6 +358,25 @@ impl<'source> Namespaces<'source> {
         }
     }
 
+    fn admitted_here(&self, file: &File<'source>, position: u64, target: Target<'source>) -> bool {
+        file.guard(position).is_some_and(|source| {
+            self.source_files
+                .naming(target)
+                .and_then(|owner| owner.guard(target.symbol.item_range.start))
+                .is_some_and(|required| source.permits(required))
+        })
+    }
+
+    fn method_available(
+        &self,
+        file: &File<'source>,
+        position: u64,
+        method: Method<'source>,
+    ) -> bool {
+        !method.conditional
+            && (self.available(method.target) || self.admitted_here(file, position, method.target))
+    }
+
     /// The declaration of `method`, where the configuration admits it and a call at
     /// `position` can see it.
     pub(super) fn reached(
@@ -370,6 +390,6 @@ impl<'source> Namespaces<'source> {
         let visibility = target.symbol.visibility.as_deref();
         let is_visible = visibility.is_none_or(|written| RustKeyword::Pub.matches(written))
             || self.declaration_visible(file, position, target, work);
-        (is_visible && self.available(target) && !method.conditional).then_some(target)
+        (is_visible && self.method_available(file, position, method)).then_some(target)
     }
 }

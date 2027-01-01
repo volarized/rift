@@ -39,6 +39,8 @@ mod typescript_inline_imports;
 mod typescript_property_selectors;
 
 pub(crate) use rust::sorted_map::SortedMap;
+#[cfg(test)]
+pub(crate) use tests::PRIMARY_VISITED;
 
 use declarations::Declarations;
 use javascript_parameters::{ParameterReads, ScopedParameterReads};
@@ -551,13 +553,22 @@ fn resolve_by_prepared<'source>(
     let Some((index, succession)) = rift_tracing::traced!(
         component = "analysis",
         operation = "analysis.static_prepare",
-        { Index::new_prepared(graph, documents, namespace, &mut work, previous, None) }
+        { Index::new_prepared(graph, documents, namespace, &mut work, previous) }
     ) else {
+        let cancelled = namespace.cancelled();
+        if !cancelled && !edge_calls.is_empty() {
+            rift_tracing::warn!(
+                component = "analysis",
+                operation = "analysis.static_prepare",
+                files = edge_calls.len(),
+                "Could not prepare static analysis. No static edges are available for these files"
+            );
+        }
         for coverage in edge_calls.values_mut() {
             coverage.unavailable = true;
         }
         let unavailable = StaticResolution {
-            cancelled: namespace.cancelled(),
+            cancelled,
             edge_calls,
             ..StaticResolution::default()
         };
@@ -596,8 +607,9 @@ fn resolve_late<'source>(
     mut resolution: StaticResolution,
 ) -> StaticResolution {
     append_deferred_ecmascript(&mut resolution);
-    resolve_rust_late(index, shared, namespace, &mut work, &mut resolution);
-    index.resolve_conditional_rust(&mut work, &mut resolution);
+    if !index.leaves_rust_to_base() {
+        resolve_rust_late(index, shared, namespace, &mut work, &mut resolution);
+    }
     external::admit_declared(&index.owners, &mut resolution.external);
     resolution.python_comprehension_start =
         resolution.append_python_rows(PythonStage::Comprehensions);
@@ -1153,6 +1165,13 @@ type ScopedBindings<'source> = EnclosingDefinitions<Vec<&'source StaticBinding>>
 /// through its scopes, so a lookup costs the scopes around the position.
 const SCANNED_BINDINGS_MAX: usize = 16;
 
+/// Keep the selected configuration separate from the builds in which the item can occur.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ItemCondition {
+    selected: crate::analyzer::module::RustAdmission,
+    builds: crate::analyzer::module::RustAdmission,
+}
+
 /// The contribution that stands for a member declared several times (D38): one declaration
 /// beside members assigned to its class (`on: Handler` and `this.on = ...`), or members
 /// assigned only. Any other repetition, such as overloads, stays ambiguous.
@@ -1204,6 +1223,8 @@ struct File<'source> {
     rust_placement: OnceLock<crate::analyzer::module::RustAdmission>,
     /// Effective conditions by boundary, also for carried files without lookup tables.
     rust_admissions: OnceLock<rust::Admissions>,
+    /// The conditions around written sites, including the module declaring this file.
+    rust_guards: OnceLock<Box<conditional_rust::Scopes>>,
     /// Rust modules this file's conditional item chains declare, with their admission.
     chain_modules: BTreeMap<&'source str, crate::analyzer::module::RustAdmission>,
     /// Ordered textual macro definitions, scope changes and opaque arguments.
@@ -1224,7 +1245,7 @@ struct File<'source> {
     carried: Option<Carried>,
     // Most carried files need no lookups. Keep the table storage out of
     // both the parallel preparation results and the ordered file map.
-    tables: OnceLock<Arc<FileTables<'source>>>,
+    tables: OnceLock<Box<FileTables<'source>>>,
 }
 
 /// What an unchanged file takes over instead of its tables.
@@ -1246,8 +1267,7 @@ impl std::ops::DerefMut for File<'_> {
         if self.tables.get().is_none() {
             self.tables = OnceLock::from(self.carried_tables());
         }
-        Arc::get_mut(self.tables.get_mut().expect("file tables just built"))
-            .expect("only finished tables are shared")
+        self.tables.get_mut().expect("file tables just built")
     }
 }
 
@@ -1395,7 +1415,7 @@ struct FileTables<'source> {
     exports: Option<javascript_exports::ExportBindings<'source>>,
     member_writes: MemberWrites<'source>,
     unknown_member_writes: BTreeSet<Option<&'source str>>,
-    conditions: Vec<(ByteRange, crate::analyzer::module::RustAdmission)>,
+    conditions: Vec<(ByteRange, ItemCondition)>,
     /// The places of the heritage edges in the file, in the order of the declarations the
     /// edges start at. Built by the first lookup, like `implementations`.
     heritage: OnceLock<Vec<usize>>,
@@ -1701,14 +1721,17 @@ impl<'source> File<'source> {
     fn read_conditions(
         &self,
         configuration: Option<&crate::analyzer::module::RustConfiguration<'_>>,
-    ) -> Vec<(ByteRange, crate::analyzer::module::RustAdmission)> {
+    ) -> Vec<(ByteRange, ItemCondition)> {
         let mut conditions = Vec::new();
         for item in self.facts.conditional_items() {
             conditions.push((
                 item.range,
                 self.text(item.attribute)
                     .zip(configuration)
-                    .map(|(text, configuration)| configuration.readings(text))
+                    .map(|(text, configuration)| ItemCondition {
+                        selected: configuration.readings(text),
+                        builds: configuration.possible_builds(text),
+                    })
                     .unwrap_or_default(),
             ));
         }
@@ -1730,6 +1753,7 @@ impl<'source> File<'source> {
             rust_crate_context: None,
             rust_placement: OnceLock::new(),
             rust_admissions: OnceLock::new(),
+            rust_guards: OnceLock::new(),
             chain_modules: BTreeMap::new(),
             rust_macro_scopes: OnceLock::new(),
             implementations: OnceLock::new(),
@@ -1761,6 +1785,7 @@ impl<'source> File<'source> {
             rust_crate_context: None,
             rust_placement: OnceLock::new(),
             rust_admissions: OnceLock::new(),
+            rust_guards: OnceLock::new(),
             chain_modules: BTreeMap::new(),
             rust_macro_scopes: OnceLock::new(),
             implementations: OnceLock::new(),
@@ -1768,13 +1793,13 @@ impl<'source> File<'source> {
             rust_headers: OnceLock::new(),
             prepared: 0,
             carried: None,
-            tables: OnceLock::from(Arc::new(FileTables::empty(primary_reference_count, python))),
+            tables: OnceLock::from(Box::new(FileTables::empty(primary_reference_count, python))),
         }
     }
 
     /// The tables of a carried file. They are those the previous publication built, because
     /// the text, the facts and everything admitted of the file are the same.
-    fn carried_tables(&self) -> Arc<FileTables<'source>> {
+    fn carried_tables(&self) -> Box<FileTables<'source>> {
         let carried = self.carried.as_ref();
         let carried = carried.expect("the tables of any other file are built with it");
         // The declarations are admitted one by one in source order, as they were before.
@@ -1903,7 +1928,7 @@ impl<'source> File<'source> {
                 continue;
             }
             work.charge();
-            if self.inactive(binding.name) {
+            if self.skip_site(binding.name) {
                 continue;
             }
             let name = self.text(binding.name)?;
@@ -2266,7 +2291,7 @@ impl<'source> File<'source> {
                 package_bindings.push(ordinal);
                 continue;
             }
-            if self.inactive(symbol.item_range) {
+            if self.skip_site(symbol.item_range) {
                 continue;
             }
             work.charge();
@@ -2886,9 +2911,7 @@ struct Index<'source> {
     graph: &'source NormalizedGraph,
     provider: ProviderId,
     files: replay::Files<'source>,
-    /// Conditional sites, grouped by the predicates that admit them.
-    rust_conditions: OnceLock<conditional_rust::Selection>,
-    /// All selected crate roots, found on first use.
+    /// The root of the selected library, found on first use.
     rust_library_root: OnceLock<rust::RustLibraryRoot<'source>>,
     /// Built in preparation, or on first use when an earlier publication carries the
     /// Rust results.
@@ -2897,7 +2920,7 @@ struct Index<'source> {
     rust_input: ModulePlacementInput<'source>,
     /// The files whose rows the caller reads from the earlier publication, set before
     /// the first file is resolved. Unset, every file is resolved.
-    left_to_base: OnceLock<BTreeSet<&'source str>>,
+    left_to_base: OnceLock<LeftToBase<'source>>,
     /// The earlier tables a namespace build on first use reuses.
     rust_prior: replay::RustTables,
     /// The work charged while preparing Rust namespaces.
@@ -2928,6 +2951,13 @@ struct Index<'source> {
     performed: std::sync::atomic::AtomicUsize,
 }
 
+#[derive(Default)]
+struct LeftToBase<'source> {
+    paths: BTreeSet<&'source str>,
+    /// Leave shared Rust sources to the base as well.
+    all_rust: bool,
+}
+
 /// The Rust namespaces of one preparation, built now or deferred to first use.
 struct RustPreparation<'source> {
     namespaces: OnceLock<rust::Namespaces<'source>>,
@@ -2951,7 +2981,6 @@ impl<'source> RustPreparation<'source> {
         admitted_binding: &(impl Fn(Target<'source>) -> bool + Sync),
         work: &mut Work,
         previous: Option<&StaticReplay>,
-        assumption: Option<(&Index<'source>, &crate::analyzer::module::RustRequirements)>,
     ) -> Option<Self> {
         let carried = previous
             .and_then(|previous| previous.rust_carry_for(graph, files, (namespace, shared)));
@@ -2976,24 +3005,11 @@ impl<'source> RustPreparation<'source> {
                     component = "analysis",
                     operation = "analysis.static_rust_changes",
                     {
-                        if let Some((parent, required)) = assumption {
-                            let changed = files
-                                .iter()
-                                .filter_map(|(&path, file)| {
-                                    let original = parent.files.0.get(path)?;
-                                    (file.states() != original.states()
-                                        || parent.changes_shared_conditions(original, required))
-                                    .then(|| file.document.path.clone())
-                                })
-                                .collect();
-                            parent.rust().before_assumption(changed)
-                        } else {
-                            previous
-                                .and_then(|previous| {
-                                    previous.rust_tables_for(graph, files, (namespace, shared))
-                                })
-                                .unwrap_or_default()
-                        }
+                        previous
+                            .and_then(|previous| {
+                                previous.rust_tables_for(graph, files, (namespace, shared))
+                            })
+                            .unwrap_or_default()
                     }
                 );
                 rift_tracing::traced!(
@@ -3001,15 +3017,7 @@ impl<'source> RustPreparation<'source> {
                     operation = "analysis.static_rust_file_tables",
                     { Self::read_headers(files, previous.keeps_files()) }
                 );
-                rust::Namespaces::new(
-                    files,
-                    shared,
-                    namespace,
-                    admitted_binding,
-                    work,
-                    previous,
-                    assumption.map(|(_, required)| Arc::new(required.clone())),
-                )
+                rust::Namespaces::new(files, shared, namespace, admitted_binding, work, previous)
             }
         )?;
         Some(Self {
@@ -3064,7 +3072,7 @@ impl<'source> Index<'source> {
         namespace: &ModulePlacementInput<'source>,
         work: &mut Work,
     ) -> Option<Self> {
-        let (index, _) = Self::new_prepared(graph, documents, namespace, work, None, None)?;
+        let (index, _) = Self::new_prepared(graph, documents, namespace, work, None)?;
         Some(index)
     }
 
@@ -3078,7 +3086,6 @@ impl<'source> Index<'source> {
         namespace: &ModulePlacementInput<'source>,
         work: &mut Work,
         previous: Option<&StaticReplay>,
-        assumption: Option<(&Self, &crate::analyzer::module::RustRequirements)>,
     ) -> Option<(Self, replay::Succession)> {
         let provider = ProviderId::new(SYNTAX_PROVIDER_ID).ok();
         let syntax_publication = provider
@@ -3098,17 +3105,13 @@ impl<'source> Index<'source> {
             component = "analysis",
             operation = "analysis.static_files",
             {
-                if let Some((parent, required)) = assumption {
-                    parent.assumed_files(required, &admitted_binding, work)
-                } else {
-                    preparation::PreparedFiles::new(
-                        documents.0,
-                        &configurations,
-                        &admitted_binding,
-                        work,
-                        (previous, carrier.as_ref()),
-                    )
-                }
+                preparation::PreparedFiles::new(
+                    documents.0,
+                    &configurations,
+                    &admitted_binding,
+                    work,
+                    (previous, carrier.as_ref()),
+                )
             }
         )?;
         let files = Arc::new(files);
@@ -3119,7 +3122,6 @@ impl<'source> Index<'source> {
             &admitted_binding,
             work,
             previous,
-            assumption,
         )?;
         let held = previous.and_then(StaticReplay::manifest_files);
         let manifest_files = manifest_files::ManifestFiles::captured(namespace, held);
@@ -3138,17 +3140,12 @@ impl<'source> Index<'source> {
         );
         let held = previous.zip(manifest_files.as_ref());
         let held = held.and_then(|(previous, files)| previous.package_owners(files));
-        let owners = external::Owners::new(
-            namespace,
-            work,
-            held.or_else(|| assumption.map(|(parent, _)| &parent.owners.packages)),
-        )?;
+        let owners = external::Owners::new(namespace, work, held)?;
         let mut index = Self {
             graph,
             jvm: replay::jvm::Names::default(),
             provider: provider?,
             files: replay::Files(files),
-            rust_conditions: OnceLock::new(),
             rust_library_root: OnceLock::new(),
             rust_namespaces: rust.namespaces,
             rust_input: *namespace,
@@ -3168,18 +3165,24 @@ impl<'source> Index<'source> {
             #[cfg(test)]
             performed: std::sync::atomic::AtomicUsize::new(0),
         };
+        let succession = index.prepare_replay(previous, work)?;
+        Some((index, succession))
+    }
+
+    fn prepare_replay(
+        &mut self,
+        previous: Option<&StaticReplay>,
+        work: &mut Work,
+    ) -> Option<replay::Succession> {
         let mut succession = previous
-            .map(|previous| previous.succession(&index, documents.1))
+            .map(|previous| previous.succession(self, self.rust_shared))
             .unwrap_or_default();
-        let jvm = replay::jvm::Names::prepare(&index, previous);
-        index.jvm = jvm;
-        replay::python::prepare(&mut index, previous, &mut succession, work, &|| {
+        self.jvm = replay::jvm::Names::prepare(self, previous);
+        let namespace = self.rust_input;
+        replay::python::prepare(self, previous, &mut succession, work, &|| {
             namespace.cancelled()
         });
-        if namespace.cancelled() {
-            return None;
-        }
-        Some((index, succession))
+        (!namespace.cancelled()).then_some(succession)
     }
 
     fn admitted_binding(
@@ -3230,7 +3233,6 @@ impl<'source> Index<'source> {
                             &admitted,
                             &mut work,
                             self.rust_prior.prepared(),
-                            None,
                         )
                     })
                 }
@@ -3277,7 +3279,11 @@ impl<'source> Index<'source> {
     fn leaves_to_base(&self, path: &ProjectPath) -> bool {
         self.left_to_base
             .get()
-            .is_some_and(|left| left.contains(path.as_str()))
+            .is_some_and(|left| left.paths.contains(path.as_str()))
+    }
+
+    fn leaves_rust_to_base(&self) -> bool {
+        self.left_to_base.get().is_some_and(|left| left.all_rust)
     }
 
     /// Settles which files stay with the base, and which of them take the present places of
@@ -3296,7 +3302,7 @@ impl<'source> Index<'source> {
             .files
             .values()
             .map(|file| file.document.path)
-            .filter(|path| left.contains(path.as_str()))
+            .filter(|path| left.paths.contains(path.as_str()))
             .cloned()
             .collect();
         let placed_again = settled.intersection(&resolution.left_to_base);
@@ -3315,10 +3321,12 @@ impl<'source> Index<'source> {
         let budget = crate::ResolutionBudget::current();
         let resolve = |file: &&File<'source>| {
             budget.ready()?;
-            Some(budget.enter(|| match replay {
-                Some(replay) => replay.file(file, edge_calls),
-                None => {
-                    replay::FileOutput::Computed(self.resolve_file_apart(file, edge_calls), None, 0)
+            Some(budget.enter(|| {
+                if let Some(replay) = replay {
+                    replay.file(file, edge_calls)
+                } else {
+                    let apart = self.resolve_file_apart(file, edge_calls);
+                    replay::FileOutput::Computed(apart, None, 0)
                 }
             }))
         };
@@ -3698,7 +3706,7 @@ impl<'source> Index<'source> {
         let calls = file.facts.calls();
         let found = each_site(file, calls.len(), work, |at, work| {
             let call = &calls[at];
-            if file.inactive(call.range) {
+            if file.skip_site(call.range) {
                 return None;
             }
             work.charge();
@@ -3801,7 +3809,7 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
     ) -> Option<DeferredReferences> {
         for range in file.unsupported() {
-            if file.inactive(*range) {
+            if file.skip_site(*range) {
                 continue;
             }
             work.charge();
@@ -3811,7 +3819,7 @@ impl<'source> Index<'source> {
         }
         self.resolve_file_calls(file, work, result);
         for edge in file.facts.heritage_edges() {
-            if file.inactive(edge.from) {
+            if file.skip_site(edge.from) {
                 continue;
             }
             work.charge();
@@ -3881,7 +3889,7 @@ impl<'source> Index<'source> {
             if matches!(binding.kind, StaticBindingKind::RustExternCrate { .. }) {
                 continue;
             }
-            if file.inactive(binding.name) {
+            if file.skip_site(binding.name) {
                 continue;
             }
             work.charge();
@@ -4224,7 +4232,10 @@ impl<'source> Index<'source> {
         role: ReferenceRole,
         target: Target<'source>,
     ) -> Option<StaticOccurrence> {
-        if file.unidentified_rust_caller(role, range) {
+        if file.unidentified_rust_caller(role, range)
+            || (role != ReferenceRole::Unknown
+                && !self.permits_reference(file, range.start, target))
+        {
             return None;
         }
         file.text(range)?;

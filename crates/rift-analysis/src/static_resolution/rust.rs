@@ -147,7 +147,6 @@ impl<'source> ReadCrate<'source> {
 /// state one file each. A pass reads the calls of its own file alone, and the bounds of a
 /// declaration it records with [`record_declaration`].
 pub(super) struct Namespaces<'source> {
-    assumed: Option<Arc<crate::analyzer::module::RustRequirements>>,
     /// What each file states by itself. The tables no later stage adds to are read here.
     pub(super) stated: Arc<StatedRows>,
     /// The names exports give declarations of other modules. With them the types and
@@ -209,7 +208,6 @@ pub(super) struct Namespaces<'source> {
 impl Default for Namespaces<'_> {
     fn default() -> Self {
         Self {
-            assumed: None,
             stated: Arc::default(),
             aliases: Arc::default(),
             item_stage: STATED,
@@ -448,7 +446,7 @@ impl<'source> Namespaces<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<NamedType<'source>> {
-        if file.conditional(range) || replaced_item_use(file, range) {
+        if file.skip_site(range) || replaced_item_use(file, range) {
             return None;
         }
         self.module(file, range.start, work)?;
@@ -464,31 +462,6 @@ impl<'source> Namespaces<'source> {
         match named {
             NamedType::Item(target, ended) => Some((target, ended)),
             NamedType::Member(path) => Some((self.member_type(&path)?, ReadCrate::reader(file))),
-        }
-    }
-
-    /// Reading conditional declarations changes only their files and the paths
-    /// that depend on them. Reuse the ordinary pass just as for a source edit.
-    pub(super) fn before_assumption(&self, changed: Vec<ProjectPath>) -> PreparedRust<'_> {
-        PreparedRust {
-            modules: Some(PriorModules {
-                selection: &self.module_selection,
-                targets: &self.cargo_targets,
-                stated: &self.stated,
-                aliases: &self.aliases,
-                changed: changed.clone(),
-                manifests: ManifestChanges::default(),
-            }),
-            tables: Some(PriorTables {
-                imports: Some(&self.imports),
-                crates: Some(&self.crate_rows),
-                member_types: self.held_types(),
-                landings: Some(&self.landings),
-                wrappers: Some(&self.wrapper_rows),
-                changed,
-                bodies: EditedBodies::default(),
-            }),
-            is_in_pass: false,
         }
     }
 
@@ -695,7 +668,6 @@ impl<'source> Namespaces<'source> {
         admitted_binding: &(impl Fn(Target<'source>) -> bool + Sync),
         work: &mut Work,
         previous: PreparedRust<'_>,
-        assumed: Option<Arc<crate::analyzer::module::RustRequirements>>,
     ) -> Option<Self> {
         let mut namespaces = Self {
             source_files: super::replay::Files(Arc::clone(files)),
@@ -714,9 +686,7 @@ impl<'source> Namespaces<'source> {
             { Arc::new(crate::analyzer::module::cargo_targets(input, files)) }
         );
         namespaces.cargo_targets = Arc::clone(&targets);
-        let mut configurations = RustConfigurations::new(input);
-        configurations.assumed.clone_from(&assumed);
-        namespaces.assumed = assumed;
+        let configurations = RustConfigurations::new(input);
         let modules = modules.map(|modules| PriorModules {
             manifests: modules.manifests.with_targets(modules.targets, &targets),
             ..modules
@@ -751,6 +721,7 @@ impl<'source> Namespaces<'source> {
                     "Selected the module files of each crate"
                 );
                 namespaces.module_selection = selection;
+                super::conditional_rust::prepare(files);
                 rift_tracing::traced!(
                     component = "analysis",
                     operation = "analysis.static_rust_stated_rows",
@@ -1349,8 +1320,7 @@ impl<'source> Namespaces<'source> {
         admitted_binding: &(impl Fn(Target<'source>) -> bool + Sync),
     ) {
         // The comparison must not open the retained files' lookup tables.
-        let mut configurations = RustConfigurations::new(input);
-        configurations.assumed.clone_from(&self.assumed);
+        let configurations = RustConfigurations::new(input);
         let files = self
             .source_files
             .0
@@ -1378,16 +1348,8 @@ impl<'source> Namespaces<'source> {
             ..PreparedRust::default()
         };
         let work = &mut Work::new();
-        let fresh = Self::new(
-            files,
-            shared,
-            input,
-            admitted_binding,
-            work,
-            none,
-            self.assumed.clone(),
-        )
-        .expect("the tables are built within the same bounds");
+        let fresh = Self::new(files, shared, input, admitted_binding, work, none)
+            .expect("the tables are built within the same bounds");
         let fresh = &fresh;
         assert_eq!(
             self.imports.every_import(),
@@ -1539,7 +1501,7 @@ impl<'source> Namespaces<'source> {
         call: &StaticCall,
         work: &mut Work,
     ) -> Option<(Target<'source>, ReadCrate<'source>)> {
-        if file.conditional(call.range) || replaced_item_use(file, call.callee_range) {
+        if file.skip_site(call.range) || replaced_item_use(file, call.callee_range) {
             return None;
         }
         self.module(file, call.range.start, work)?;
@@ -1611,12 +1573,28 @@ impl<'source> Namespaces<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<Vec<String>> {
-        if file.conditional(range) || file.blocked(range.start) {
+        if file.skip_site(range) || file.blocked(range.start) {
             return None;
         }
         let parts = file.use_parts(range, work)?;
         let parts = parts.iter().map(String::as_str).collect::<Vec<_>>();
         self.absolute_path(file, range.start, &parts, work)
+    }
+
+    /// Only a module in the selected build can publish a binding. A guarded
+    /// caller can still read its own imports in the physical file.
+    fn import_module(
+        &self,
+        file: &File<'source>,
+        imported: &rift_syntax::StaticRustUse,
+        work: &mut Work,
+    ) -> Option<&[String]> {
+        let (path, body) = self.selected_module_with_scope(file, imported.range.start, work)?;
+        let scope = body.map_or(
+            rift_syntax::ScopeRange::File,
+            rift_syntax::ScopeRange::Inner,
+        );
+        (imported.scope == scope).then_some(path)
     }
 
     pub(super) fn import_source(
@@ -1625,20 +1603,7 @@ impl<'source> Namespaces<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        let path = self.module(file, range.start, work)?;
-        let namespace = self.file_module_paths(file)?;
-        let scope = namespace
-            .inline
-            .iter()
-            .find(|inline| test_build::same_module(&inline.path, path))
-            .map(|inline| inline.body)
-            .map_or(
-                rift_syntax::ScopeRange::File,
-                rift_syntax::ScopeRange::Inner,
-            );
-        if file.rust_imports().at(range)?.scope != scope {
-            return None;
-        }
+        let path = self.import_module(file, file.rust_imports().at(range)?, work)?;
         self.item(TableName::Types, path).target().filter(|target| {
             RustSymbolKind::Module.matches(target.symbol.kind) && self.available(*target)
         })
@@ -1650,7 +1615,7 @@ impl<'source> Namespaces<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        if file.conditional(range) || file.blocked(range.start) {
+        if file.skip_site(range) || file.blocked(range.start) {
             return None;
         }
         let parts = file.use_parts(range, work)?;
@@ -1698,7 +1663,7 @@ impl<'source> Namespaces<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<Vec<String>> {
-        if file.conditional(range) {
+        if file.skip_site(range) {
             return None;
         }
         let parts = file.use_parts(range, work)?;
@@ -1733,7 +1698,7 @@ impl<'source> Namespaces<'source> {
             start: position,
             end: position,
         };
-        if file.conditional(range) {
+        if file.skip_site(range) {
             return None;
         }
         let (head, tail) = parts.split_first()?;
@@ -1875,6 +1840,7 @@ impl<'source> Namespaces<'source> {
 
             return match binding.kind {
                 StaticBindingKind::Local => Self::local_callable(file, binding.name)
+                    .filter(|target| file.admits(target.symbol.item_range, position))
                     .filter(|target| {
                         !file.is_module_item(target.symbol)
                             || inline_scope.or_else(|| {
@@ -1911,7 +1877,7 @@ impl<'source> Namespaces<'source> {
 
     fn local_callable(file: &File<'source>, range: ByteRange) -> Option<Target<'source>> {
         let target = file.target_at(range).filter(callable_value)?;
-        if file.conditional(target.symbol.item_range) || file.in_impl_or_trait(target.symbol) {
+        if file.in_impl_or_trait(target.symbol) {
             return None;
         }
         Some(target)
@@ -2204,7 +2170,8 @@ impl<'source> Namespaces<'source> {
         }
         let mut path = self.reader_path(file, position, owner)?;
         path.push(member.to_owned());
-        self.visible_method((file, position, site), self.candidate_methods(&path)?, work)
+        let at = (file, position, site);
+        self.visible_method(at, self.candidate_methods(at, &path)?, work)
     }
 
     fn declaration_visible(
@@ -2350,6 +2317,20 @@ impl<'source> Namespaces<'source> {
         namespace: Namespace,
         work: &mut Work,
     ) -> Option<(Target<'source>, ReadCrate<'source>)> {
+        let table = match namespace {
+            Namespace::Type => TableName::Types,
+            Namespace::Value => TableName::Values,
+            Namespace::ConstantOrStatic => TableName::ConstantsAndStatics,
+        };
+        match self.guarded(file, position, path, table) {
+            Stated::Missing => {}
+            Stated::Ambiguous => return None,
+            Stated::Declared(target) => {
+                return self
+                    .accessible(file, position, path, target, work)
+                    .then_some((target, ReadCrate::reader(file)));
+            }
+        }
         let written = path;
         // A `use` binding of a module names its target there. Without a declaration or an
         // alias at the path, a visible binding (a private import of an ancestor module, too)
@@ -2401,11 +2382,6 @@ impl<'source> Namespaces<'source> {
             }
             // Placed aliases point at the final declaration. Only a declaration
             // written here can end the walk before all exports have been checked.
-            let table = match namespace {
-                Namespace::Type => TableName::Types,
-                Namespace::Value => TableName::Values,
-                Namespace::ConstantOrStatic => TableName::ConstantsAndStatics,
-            };
             if self.states(table, &path) {
                 break self.declared(namespace, &path).target()?;
             }
@@ -2519,7 +2495,11 @@ impl<'source> Namespaces<'source> {
         let Some(source) = self.module(file, position, work) else {
             return false;
         };
-        if !self.module_path_visible(source, target_namespace) {
+        if file.guard(position).is_some() {
+            if !self.guarded_path_visible(file, position, source, target_namespace) {
+                return false;
+            }
+        } else if !self.module_path_visible(source, target_namespace) {
             return false;
         }
         let visibility = target.symbol.visibility.as_deref();
@@ -2549,6 +2529,42 @@ impl<'source> Namespaces<'source> {
                 && target_namespace
                     .split_last()
                     .is_some_and(|(_, module)| source == module))
+    }
+
+    /// Enclosing modules are present wherever the site exists. For a path
+    /// into a sibling, prove the condition of each intervening module too.
+    fn guarded_path_visible(
+        &self,
+        file: &File<'source>,
+        position: u64,
+        source: &[String],
+        target: &[String],
+    ) -> bool {
+        for length in 1..=target.len() {
+            let prefix = &target[..length];
+            if source.starts_with(prefix) {
+                continue;
+            }
+            let module = match self.guarded(file, position, prefix, TableName::Modules) {
+                Stated::Missing if self.module_unavailable(prefix) => return false,
+                Stated::Missing => self.stated(TableName::Modules, prefix),
+                found => found,
+            };
+            match module {
+                Stated::Missing => {}
+                Stated::Ambiguous => return false,
+                Stated::Declared(module) => {
+                    if !namespace_visible(
+                        source,
+                        &prefix[..length - 1],
+                        module.symbol.visibility.as_deref(),
+                    ) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     fn module_path_visible(&self, source: &[String], target_namespace: &[String]) -> bool {
@@ -2873,8 +2889,11 @@ impl<'source> Namespaces<'source> {
         let path = target.file.path.as_str();
         let shared = self.shared_module(target);
         let scope = shared.and_then(|module| self.shared_files.get(&(path, module)));
-        let scope = scope.or_else(|| self.own_modules(path))?;
         let position = target.symbol.item_range.start;
+        if scope.is_none() && self.source_files.0.get(path)?.guard(position).is_some() {
+            return Some(Self::physical_module(self.physical_modules(path)?, position, work).0);
+        }
+        let scope = scope.or_else(|| self.own_modules(path))?;
         self.module_in(scope, position, false, work)
             .map(|(path, _)| path)
     }
@@ -2922,12 +2941,40 @@ impl<'source> Namespaces<'source> {
         position: u64,
         work: &mut Work,
     ) -> Option<(&[String], Option<ByteRange>)> {
+        if file.guard(position).is_some() {
+            let path = file.document.path.as_str();
+            let paths = self
+                .file_module_paths(file)
+                .or_else(|| self.physical_modules(path))?;
+            return Some(Self::physical_module(paths, position, work));
+        }
+        self.selected_module_with_scope(file, position, work)
+    }
+
+    fn selected_module_with_scope(
+        &self,
+        file: &File<'source>,
+        position: u64,
+        work: &mut Work,
+    ) -> Option<(&[String], Option<ByteRange>)> {
         self.module_in(
             self.file_module_paths(file)?,
             position,
             file.admission_at(position).test_only(),
             work,
         )
+    }
+
+    fn physical_module<'scope>(
+        paths: &'scope FileModulePaths,
+        position: u64,
+        work: &mut Work,
+    ) -> (&'scope [String], Option<ByteRange>) {
+        paths
+            .enclosing(position, work)
+            .map_or((&paths.base, None), |module| {
+                (module.path.as_slice(), Some(module.body))
+            })
     }
 
     fn module_in<'scope>(

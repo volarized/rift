@@ -1,7 +1,8 @@
+mod conditional;
 mod python_errors;
 
 std::thread_local! {
-    pub(super) static PRIMARY_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static PRIMARY_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PRIMARY_BATCH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -6896,8 +6897,7 @@ fn test_rust_default_feature_conditions_preserve_exact_call_source_and_target() 
         &[("src/lib.rs", source)],
         &[("Cargo.toml", manifest)],
     );
-    let mut found = calls(&result, "src/lib.rs").collect::<Vec<_>>();
-    found.sort_by_key(|row| row.binding.range().start());
+    let found = calls(&result, "src/lib.rs").collect::<Vec<_>>();
     assert_eq!(found.len(), 2);
     let sites = source.match_indices("leaf();").map(|(at, _)| at as u64);
     assert!(

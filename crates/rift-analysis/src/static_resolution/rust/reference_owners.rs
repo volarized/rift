@@ -255,7 +255,7 @@ impl<'source> Namespaces<'source> {
             };
             path.push(member.to_owned());
             let (written, _) = split_references(&other.symbol.name);
-            for visible in self.visible_methods(at, self.candidate_methods(&path)?, work)? {
+            for visible in self.visible_methods(at, self.candidate_methods(at, &path)?, work)? {
                 found.extend(self.choice(visible, &written, work));
                 if found.len() > OWNERS_MAX {
                     work.rust_owners.end_walk(at.0, "reference methods");
@@ -330,7 +330,7 @@ impl<'source> Namespaces<'source> {
     ) -> Option<std::ops::ControlFlow<Target<'source>>> {
         let mut path = self.reader_path(at.0, at.1, owner)?;
         path.push(member.to_owned());
-        let mut candidates = self.visible_methods(at, self.candidate_methods(&path)?, work)?;
+        let mut candidates = self.visible_methods(at, self.candidate_methods(at, &path)?, work)?;
         candidates
             .retain(|candidate| self.typed_pointer(candidate.method.target, work) == Some(pointer));
         if candidates.is_empty() {
@@ -387,7 +387,7 @@ impl<'source> Namespaces<'source> {
     ) -> Option<Vec<Choice<'source>>> {
         let mut path = self.reader_path(at.0, at.1, owner)?;
         path.push(member.to_owned());
-        let methods = self.visible_methods(at, self.candidate_methods(&path)?, work)?;
+        let methods = self.visible_methods(at, self.candidate_methods(at, &path)?, work)?;
         let methods = methods.into_iter();
         let methods = methods.filter_map(|visible| self.choice(visible, &[], work));
         Some(methods.collect())
