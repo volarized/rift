@@ -2330,6 +2330,16 @@ impl super::WorkCapacity for CountedTurns {
     }
 }
 
+impl crate::WorkspaceWorkers for rayon::ThreadPool {
+    fn pool(&self) -> &rayon::ThreadPool {
+        self
+    }
+
+    fn submit(&self, build: Box<dyn FnOnce() + Send>) {
+        self.spawn(build);
+    }
+}
+
 fn index_with_pressure(
     root: &Path,
     pressure: &std::sync::Arc<std::sync::atomic::AtomicUsize>,

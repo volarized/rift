@@ -2,9 +2,9 @@
 //! time, reads come first, and builds wait by priority.
 //!
 //! A build asks for a turn before each batch and keeps it until the batch ends, so it
-//! pauses between batches, never inside one. A turn is withheld from a build nobody asked
-//! for while a read waits for a read lane permit, and from every build while one of higher
-//! priority waits, and granted again when they finish. The whole build that held the last
+//! pauses between batches, never inside one. Waiting reads may defer a turn nobody asked
+//! for by one admission per worker. Higher priority builds still go first.
+//! The whole build that held the last
 //! turn keeps the lane between its batches; only a waiting whole build of higher priority
 //! takes it from it.
 //!
@@ -114,7 +114,7 @@ pub(crate) enum CollectionPriority {
 #[derive(Clone)]
 pub(crate) struct CollectionGate {
     inner: Arc<GateInner>,
-    pool: Option<Arc<rayon::ThreadPool>>,
+    pool: Option<Arc<crate::blocking::BuildPool>>,
     pub(crate) memory: Arc<crate::memory::MemoryBudget>,
 }
 
@@ -151,8 +151,10 @@ struct GateState {
     waiting: std::collections::BTreeSet<u64>,
     /// The build that holds the turn now.
     running: Option<u64>,
-    /// Whether the lane has a worker for a rebuild beside the running turn.
-    side_slot: bool,
+    /// A second worker leaves a slot for a rebuild beside the running turn.
+    workers: usize,
+    /// Successful read admissions. A cancelled wait passes no build.
+    admitted: usize,
     /// The rebuild that holds the side slot now.
     side: Option<u64>,
     /// The whole build that held the last turn of one and has not ended: it keeps the lane
@@ -208,6 +210,8 @@ impl BuildKind {
 }
 
 struct BuildEntry {
+    /// Read admissions at the start of this wait for a turn.
+    waiting_since: usize,
     root: PathBuf,
     priority: CollectionPriority,
     kind: BuildKind,
@@ -278,7 +282,7 @@ impl GateState {
     /// when a request waits on it and the turn is taken or kept by a whole build; while a read
     /// waits for a permit, only beside a turn nobody asked for.
     fn beside(&self, build: u64) -> bool {
-        if !self.side_slot || !self.is_rebuild(build) {
+        if self.workers < 2 || !self.is_rebuild(build) {
             return false;
         }
         if self.is_edit(build) {
@@ -309,9 +313,7 @@ impl GateState {
         !self.is_edit(build) && self.priority(build) == Some(CollectionPriority::Asked)
     }
 
-    /// Whether a read that waits for a permit withholds the next turn of `build`: it does
-    /// unless `build` is the rebuild of an edit or a build somebody asked for, and no other
-    /// one of its sort runs.
+    /// An edit and a requested build may each run even before the read batch ends.
     fn withheld(&self, build: u64) -> bool {
         if self.read_waits == 0 {
             return false;
@@ -319,8 +321,12 @@ impl GateState {
         let mut granted = self.running.into_iter().chain(self.side);
         if self.is_edit(build) {
             granted.any(|running| self.is_edit(running))
+        } else if self.is_asked_build(build) {
+            granted.any(|running| self.is_asked_build(running))
         } else {
-            !self.is_asked_build(build) || granted.any(|running| self.is_asked_build(running))
+            self.builds.get(&build).is_some_and(|entry| {
+                self.admitted.wrapping_sub(entry.waiting_since) < self.workers.max(1)
+            })
         }
     }
 
@@ -546,7 +552,7 @@ impl CollectionGate {
     /// This gate with a side slot for the rebuilds requests wait on, when `workers` leave
     /// one free beside the running turn.
     pub(crate) fn beside_with(self, workers: usize) -> Self {
-        self.state().side_slot = workers > 1;
+        self.state().workers = workers;
         self
     }
 
@@ -555,12 +561,12 @@ impl CollectionGate {
         self
     }
 
-    pub(crate) fn with_pool(mut self, pool: Arc<rayon::ThreadPool>) -> Self {
+    pub(crate) fn with_pool(mut self, pool: Arc<crate::blocking::BuildPool>) -> Self {
         self.pool = Some(pool);
         self
     }
 
-    pub(crate) fn pool(&self) -> Option<Arc<rayon::ThreadPool>> {
+    pub(crate) fn pool(&self) -> Option<Arc<crate::blocking::BuildPool>> {
         self.pool.clone()
     }
 
@@ -702,6 +708,7 @@ impl CollectionGate {
         state.builds.insert(
             id,
             BuildEntry {
+                waiting_since: 0,
                 root: root.to_path_buf(),
                 priority,
                 kind,
@@ -794,6 +801,13 @@ impl CollectionGate {
             match self.occupant() {
                 None => return,
                 Some(Occupant::Read) if reads.is_spent() => return,
+                // On several workers the next build starts between jobs.
+                // Finish this one instead of yielding to more reads.
+                Some(Occupant::Build)
+                    if self.pool.as_ref().is_some_and(|pool| pool.between_jobs()) =>
+                {
+                    return;
+                }
                 Some(_) => {}
             }
             if !matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
@@ -887,8 +901,7 @@ impl CollectionGate {
         self.inner.urgent.receiver_count() > 0
     }
 
-    /// Records one read lane run waiting for a permit until the answer drops; meanwhile a
-    /// turn is granted only to an edit and to a build a read or a sync asked for.
+    /// Records one read lane run waiting for a permit until the guard drops.
     pub(crate) fn read_waiting(&self) -> ReadWaiting {
         let mut state = self.state();
         state.read_waits += 1;
@@ -898,7 +911,10 @@ impl CollectionGate {
         if wakes {
             self.changed();
         }
-        ReadWaiting { gate: self.clone() }
+        ReadWaiting {
+            gate: self.clone(),
+            admitted: false,
+        }
     }
 
     /// Records one read lane run that answers a request until the answer drops. It holds up
@@ -1098,7 +1114,9 @@ impl<'gate> Waiting<'gate> {
     fn enter(gate: &'gate CollectionGate, id: u64) -> Self {
         let mut state = gate.state();
         // A build that already ended does not queue again.
-        if state.builds.contains_key(&id) {
+        let admitted = state.admitted;
+        if let Some(entry) = state.builds.get_mut(&id) {
+            entry.waiting_since = admitted;
             state.waiting.insert(id);
         }
         drop(state);
@@ -1160,6 +1178,13 @@ impl Drop for CollectionTurn {
 /// One read lane run waiting for a permit.
 pub(crate) struct ReadWaiting {
     gate: CollectionGate,
+    admitted: bool,
+}
+
+impl ReadWaiting {
+    pub(crate) fn admitted(mut self) {
+        self.admitted = true;
+    }
 }
 
 impl Drop for ReadWaiting {
@@ -1167,9 +1192,12 @@ impl Drop for ReadWaiting {
         let mut state = self.gate.state();
         state.read_waits = state.read_waits.saturating_sub(1);
         state.read_ended = Some(Instant::now());
-        let last = state.read_waits == 0;
+        if self.admitted {
+            state.admitted = state.admitted.wrapping_add(1);
+        }
+        let wakes = state.read_waits == 0 || (self.admitted && !state.waiting.is_empty());
         drop(state);
-        if last {
+        if wakes {
             self.gate.changed();
         }
     }
@@ -1435,6 +1463,25 @@ mod tests {
         let (went_on, ()) = tokio::time::timeout(STEP_MAX, both).await?;
         assert!(!went_on);
         assert!(!reads.is_spent());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stream_of_reads_defers_each_batch_by_at_most_one_read_per_worker() -> TestResult {
+        let lanes = WorkerLanes::isolated(2);
+        let gate = &lanes.gate;
+        let _backlog = gate.read_waiting();
+        let build = gate.build(Path::new("/work/example-project"), CollectionPriority::Main);
+        let cancellation = CancellationToken::new();
+        for _ in 0..2 {
+            let turn = build.turn(&cancellation);
+            tokio::pin!(turn);
+            for _ in 0..2 {
+                assert!(pending(&mut turn).await);
+                tokio::time::timeout(STEP_MAX, lanes.read.run("read", || Ok(()))).await??;
+            }
+            drop(granted(turn).await?);
+        }
         Ok(())
     }
 

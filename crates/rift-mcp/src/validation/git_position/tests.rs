@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use futures_util::FutureExt as _;
 use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
 use notify::{Event, EventKind};
 use rift_core::ProjectPath;
@@ -855,11 +854,18 @@ async fn the_supervisor_prepares_head_for_the_next_comparison() -> TestResult {
     let turn = gate.turn(&root, gate.priority(&root), &validation.cancellation);
     let turn = turn.await.ok_or("the gate grants a turn")?;
     git(&root, &["commit", "-q", "--allow-empty", "-m", "second"]);
+    // A queued preparation has claimed the commit but has no worker or
+    // comparison lock yet. Asking to compare would give it priority.
+    let second = head(&root)?;
+    let (second, claimed) = validation
+        .watched_preparation
+        .get_or_init(|| (second, tokio::sync::Notify::new()));
     report_control_file(&roots, &validation, &branch);
-    until("the second commit is under preparation", async || {
-        reads.comparing().now_or_never().is_none()
-    })
-    .await?;
+    tokio::time::timeout(STEP_MAX, claimed.notified())
+        .await
+        .map_err(|_| "the second commit is under preparation")?;
+    assert!(reads.owes_commit(second));
+    assert!(reads.begin_preparation(second).is_none());
     git(&root, &["commit", "-q", "--allow-empty", "-m", "third"]);
     let third = head(&root)?;
     report_control_file(&roots, &validation, &branch);

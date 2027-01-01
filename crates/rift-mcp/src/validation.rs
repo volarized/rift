@@ -1390,6 +1390,9 @@ pub(crate) struct IndexValidation {
     /// The epoch assigned by the native watcher to a path a test is waiting for.
     #[cfg(test)]
     watched_path: OnceLock<(ProjectPath, mpsc::Sender<u64>)>,
+    /// Signals the claim before a commit gives way to a build outside the pool.
+    #[cfg(test)]
+    watched_preparation: OnceLock<(String, Notify)>,
     paths_max: usize,
     /// Whether this validation serves reads. A one-shot sync serves none: it prepares no
     /// read and starts no dependency context read, whose probes nothing would wait for.
@@ -1944,6 +1947,8 @@ impl IndexValidation {
                 check_context_locks: OnceLock::new(),
                 #[cfg(test)]
                 watched_path: OnceLock::new(),
+                #[cfg(test)]
+                watched_preparation: OnceLock::new(),
                 paths_max,
                 serves_reads,
                 initial_preparation: SyncMutex::new(None),
@@ -5109,7 +5114,7 @@ pub(crate) fn populate_search(published: &PublishedWorkspace, serves_reads: bool
     }
 }
 
-/// Builds what the next query and the next edit over `published` ask for, on the blocking pool,
+/// Builds what the next query and the next edit over `published` ask for, on the index workers,
 /// so neither waits for it.
 ///
 /// The query reads the symbol view. An edit replaces it, so none is built once `observed`, the
@@ -5132,23 +5137,19 @@ async fn prepare_behind(
     drop(published);
     if !(whole.edits_prepared() && whole.uses_prepared() && whole.counts_prepared()) {
         let span = rift_tracing::Span::current();
-        drop(tokio::task::spawn_blocking(move || {
-            whole
-                .content_cache()
-                .on_workers(|| span.in_scope(|| prepare_tables(&whole)));
+        drop(crate::blocking::prepare_index(&whole, move |whole| {
+            span.in_scope(|| prepare_tables(whole));
         }));
     }
     if index.view_prepared() {
         return;
     }
     let span = rift_tracing::Span::current();
-    let _ = tokio::task::spawn_blocking(move || {
-        index.content_cache().on_workers(|| {
-            span.in_scope(|| {
-                rift_tracing::traced!(component = "index", operation = "index.prepare_view", {
-                    index.prepare_view(&|| {
-                        observed.load(Ordering::SeqCst) > epoch || retired.strong_count() == 0
-                    });
+    let _ = crate::blocking::prepare_index(&index, move |index| {
+        span.in_scope(|| {
+            rift_tracing::traced!(component = "index", operation = "index.prepare_view", {
+                index.prepare_view(&|| {
+                    observed.load(Ordering::SeqCst) > epoch || retired.strong_count() == 0
                 });
             });
         });
@@ -8374,6 +8375,12 @@ impl CommitPreparer<'_> {
             current.expect_comparison();
         }
         let taken = current.reads.begin_preparation(commit)?;
+        #[cfg(test)]
+        if let Some((wanted, claimed)) = self.validation.watched_preparation.get()
+            && wanted == commit
+        {
+            claimed.notify_one();
+        }
         let validation = Arc::downgrade(self.validation);
         let found = whole_index_beneath(&current);
         let work = crate::peers::Yielding {
@@ -21705,7 +21712,7 @@ pub(crate) mod tests {
             release_receiver
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .recv()
+                .recv_timeout(std::time::Duration::from_secs(120))
                 .expect("the test releases the held capture");
             scan(root, limits, request)
         };

@@ -266,7 +266,7 @@ async fn a_served_sync_pass_holds_every_selected_revision_across_worktrees() -> 
         .await?
         .ok_or("a committed workspace opens its history store")?;
     let work = super::PassWork {
-        pool: crate::blocking::WorkerLanes::isolated(2).read.rayon_pool,
+        pool: task.builds.pool().ok_or("history worker pool")?,
         store: Arc::clone(&task.store),
         open: opened.open,
         stop: CancellationToken::new(),
@@ -303,7 +303,7 @@ async fn a_pass_beside_another_filler_counts_the_held_revisions_within_its_bound
         .await?
         .ok_or("a committed workspace opens its history store")?;
     let work = super::PassWork {
-        pool: crate::blocking::WorkerLanes::isolated(2).read.rayon_pool,
+        pool: task.builds.pool().ok_or("history worker pool")?,
         store: Arc::clone(&task.store),
         open: opened.open,
         stop: CancellationToken::new(),
@@ -1223,7 +1223,7 @@ async fn an_edit_publishes_while_history_waits_on_the_same_worker() -> TestResul
                 }
                 // The next job can run even inside a stalled analysis. Check
                 // that the worker returned to the edit before taking that job.
-                let returned = crate::blocking::on_pool(&pool, move || {
+                let returned = crate::blocking::on_build(&pool, move || {
                     resumed.load(Ordering::Acquire)
                 })
                 .await

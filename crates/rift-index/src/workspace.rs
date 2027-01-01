@@ -14086,7 +14086,7 @@ mod tests {
         let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build()?);
         let pressure = Arc::new(AtomicUsize::new(0));
         let cache = WorkspaceContentCache::default().with_workers(
-            Arc::clone(&pool),
+            Arc::<rayon::ThreadPool>::clone(&pool),
             u64::MAX,
             Arc::clone(&pressure),
             |_| Some(Box::new(())),
