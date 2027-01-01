@@ -600,6 +600,7 @@ pub(in crate::server::candidates) type TargetOwners =
 /// Accepted declarations of name-only targets, by asked address and release.
 #[derive(Clone, Debug, Default)]
 pub(in crate::server::candidates) struct StandardTargets {
+    pub(in crate::server::candidates) publication: rift_protocol::context::PublicationAgreement,
     /// The release each asked address resolves at.
     releases: BTreeMap<SymbolAddress, Revision>,
     accepted: BTreeMap<(SymbolAddress, Revision), StandardTarget>,
@@ -722,6 +723,19 @@ impl StandardTargets {
     fn declaration_of(&self, asked: &SymbolAddress) -> Option<&StandardTarget> {
         let release = self.releases.get(asked)?;
         self.accepted.get(&(asked.clone(), release.clone()))
+    }
+
+    /// Selects the defining endpoint and retains the address used to find
+    /// incoming calls in the project.
+    pub(in crate::server::candidates) fn select_flow_end(
+        &self,
+        end: &mut rift_protocol::mcp_flows::FlowEndpoint,
+    ) -> Option<SymbolAddress> {
+        let rift_protocol::mcp_flows::FlowEndpoint::Symbol(symbol) = end else {
+            return None;
+        };
+        let defined = self.definition_of(symbol)?.clone();
+        Some(std::mem::replace(symbol, defined))
     }
 
     /// The address of the accepted declaration that defines `asked`, such as the one in
@@ -1148,20 +1162,30 @@ impl RiftMcp {
         params: &rift_protocol::mcp_flows::FlowsToolParams,
         claims: &rift_index::ProviderClaims,
         deadline: tokio::time::Instant,
+        open: Option<rift_protocol::read::TraversalDirection>,
+        budget: rift_provider::traversal::FlowBudget,
     ) -> Result<StandardTargets, RiftError> {
         let reads = Arc::clone(&resolved.published.reads);
         let index = reads.workspace_index_handle();
-        let prepare = crate::blocking::shared_uses(index, self.validation.cancellation.clone());
-        let (request, claims) = (params.clone(), claims.clone());
+        let prepare = crate::blocking::flow_uses(index, deadline.into_std(), params);
         let ends_at = Some(deadline.into_std());
+        budget
+            .charge(
+                rift_protocol::retained_bytes(&claims.rows)
+                    .saturating_add(std::mem::size_of_val(claims.rows.as_slice())),
+            )
+            .map_err(|_| ReadService::flow_bound(params, ends_at))?;
+        let (request, claims) = (params.clone(), claims.clone());
         let found = self
             .lanes
             .read
             .run_prepared_while_awaited("flow name-only uses", prepare, move |_| {
-                Ok(reads.flow_uses(&request, &claims, ends_at).map(|uses| {
-                    let owners = reads.external_target_owners_of(&uses);
-                    (uses, owners)
-                }))
+                Ok(reads
+                    .flow_uses_for(&request, &claims, ends_at, open, budget)
+                    .map(|uses| {
+                        let owners = reads.external_target_owners_of(&uses);
+                        (uses, owners)
+                    }))
             })
             .await?;
         let (records, owners) = match found {
@@ -1211,6 +1235,7 @@ impl RiftMcp {
         let mut named = self
             .name_standard_targets(resolved, records, owners, &mut publication, deadline)
             .await;
+        named.publication = publication;
         named.library = library_warnings(&named.unnamed, owners);
         named
     }
@@ -1781,6 +1806,7 @@ mod tests {
 
     #[test]
     fn a_std_address_defined_in_alloc_keeps_the_asked_address_and_gets_the_defining_one() {
+        use rift_protocol::mcp_flows::FlowEndpoint;
         let release = Revision::parse(RELEASE).expect("release");
         let at = (release.clone(), None);
         let vec = "rift://symbol/rust/std/vec#Vec";
@@ -1805,6 +1831,12 @@ mod tests {
         assert_eq!(named.apply_owned(row.clone()), applied.into_owned());
         assert_eq!(named.definition_of(&address(vec)), Some(&defined));
         assert_eq!(named.definition_of(&address(READ_TO_STRING)), None);
+        let mut endpoint = FlowEndpoint::Symbol(address(vec));
+        assert_eq!(named.select_flow_end(&mut endpoint), Some(address(vec)));
+        assert!(matches!(endpoint,FlowEndpoint::Symbol(symbol) if symbol==defined));
+        let mut other = FlowEndpoint::Symbol(address(READ_TO_STRING));
+        assert_eq!(named.select_flow_end(&mut other), None);
+        assert!(matches!(other,FlowEndpoint::Symbol(symbol) if symbol==address(READ_TO_STRING)));
     }
 
     /// The address shown for a name is the one the engine found, whatever the index answers;

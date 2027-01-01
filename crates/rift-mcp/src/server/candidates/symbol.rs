@@ -781,25 +781,36 @@ impl RiftMcp {
     }
 
     /// The engine claims and accepted outside targets a flows read walks.
-    async fn flow_evidence(
+    pub(super) async fn flow_evidence(
         &self,
         resolved: &crate::server::ResolvedWorkspace,
         params: &FlowsToolParams,
         deadline: crate::server::RequestDeadline,
-    ) -> Result<(ProviderClaims, StandardTargets), super::ToolFailure> {
+        open: Option<rift_protocol::read::TraversalDirection>,
+        budget: rift_provider::traversal::FlowBudget,
+    ) -> Result<(ProviderClaims, StandardTargets), RiftError> {
+        let reads = &resolved.published.reads;
+        reads.require_endpoint_syntax(&params.from)?;
+        reads.require_endpoint_syntax(&params.to)?;
         let claims = self
-            .flow_provider_claims(resolved, params, deadline)
-            .await
-            .map_err(read_failure)?;
+            .flow_provider_claims(
+                resolved,
+                params,
+                deadline,
+                open.unwrap_or(rift_protocol::read::TraversalDirection::Out),
+                budget.clone(),
+            )
+            .await?;
         let standard = self
             .standard_targets_of_flows(
                 resolved,
                 params,
                 &claims,
                 deadline.graph_walk_end(resolved.capture_elapsed),
+                open,
+                budget,
             )
-            .await
-            .map_err(read_failure)?;
+            .await?;
         Ok((claims, standard))
     }
 
@@ -852,51 +863,7 @@ impl RiftMcp {
                     })
                 })
             {
-                let deadline = self.request_deadline().await;
-                let resolved = self
-                    .published_workspace(
-                        super::wire::ErrorPhase::Read,
-                        deadline,
-                        crate::server::StoreRead::Code,
-                    )
-                    .await?;
-                let resolved = self
-                    .with_known_dependency_context(resolved, deadline)
-                    .await?;
-                if self.retained_flow_selection(&resolved, &params).await? {
-                    let (claims, standard) =
-                        self.flow_evidence(&resolved, &params, deadline).await?;
-                    let ends_at = deadline.walk_end(resolved.capture_elapsed).into_std();
-                    return self
-                        .current_tree_read(&resolved, move |reads| {
-                            flow_read(reads, &params, &claims, &standard, ends_at)
-                        })
-                        .await;
-                }
-                resolved
-                    .published
-                    .configuration
-                    .accepted_for_tool(super::wire::ErrorPhase::Read)?;
-                let configuration = resolved.published.configuration.global_configuration();
-                let dependencies = resolved.published.reads.dependency_context();
-                release::served_flow(&params, dependencies, &configuration.registries)?;
-                let client = self
-                    .global
-                    .client(&configuration)
-                    .await
-                    .map_err(read_failure)?;
-                let client = crate::global::served_client(
-                    &client,
-                    resolved.published.reads.dependency_context(),
-                    &configuration.registries,
-                )
-                .map_err(read_failure)?;
-                let mut answer =
-                    within_deadline(&client, deadline, "flows", client.flows(&params)).await?;
-                answer.echo(&params);
-                return finish_flow(answer, params.revision.as_ref())
-                    .map(Json)
-                    .map_err(read_failure);
+                return self.nonlocal_flows(params).await;
             }
             if params.revision.is_none() {
                 let from = source_revision(params.from.source()).map_err(read_failure)?;
@@ -923,7 +890,16 @@ impl RiftMcp {
             let resolved = self
                 .with_known_dependency_context(resolved, deadline)
                 .await?;
-            let (claims, standard) = self.flow_evidence(&resolved, &params, deadline).await?;
+            let (claims, standard) = self
+                .flow_evidence(
+                    &resolved,
+                    &params,
+                    deadline,
+                    None,
+                    rift_provider::traversal::FlowBudget::default(),
+                )
+                .await
+                .map_err(read_failure)?;
             let ends_at = deadline.walk_end(resolved.capture_elapsed).into_std();
             self.current_tree_read(&resolved, move |reads| {
                 flow_read(reads, &params, &claims, &standard, ends_at)
@@ -931,6 +907,64 @@ impl RiftMcp {
             .await
         }))
         .await
+    }
+
+    async fn nonlocal_flows(
+        &self,
+        params: FlowsToolParams,
+    ) -> Result<Json<FlowsToolResult>, super::ToolFailure> {
+        let deadline = self.request_deadline().await;
+        let resolved = self
+            .published_workspace(
+                super::wire::ErrorPhase::Read,
+                deadline,
+                crate::server::StoreRead::Code,
+            )
+            .await?;
+        let resolved = self
+            .with_known_dependency_context(resolved, deadline)
+            .await?;
+        if self.retained_flow_selection(&resolved, &params).await? {
+            let (claims, standard) = self
+                .flow_evidence(
+                    &resolved,
+                    &params,
+                    deadline,
+                    None,
+                    rift_provider::traversal::FlowBudget::default(),
+                )
+                .await
+                .map_err(read_failure)?;
+            let ends_at = deadline.walk_end(resolved.capture_elapsed).into_std();
+            return self
+                .current_tree_read(&resolved, move |reads| {
+                    flow_read(reads, &params, &claims, &standard, ends_at)
+                })
+                .await;
+        }
+        resolved
+            .published
+            .configuration
+            .accepted_for_tool(super::wire::ErrorPhase::Read)?;
+        let configuration = resolved.published.configuration.global_configuration();
+        let dependencies = resolved.published.reads.dependency_context();
+        release::served_flow(&params, dependencies, &configuration.registries)?;
+        let client = self
+            .global
+            .client(&configuration)
+            .await
+            .map_err(read_failure)?;
+        let client = crate::global::served_client(
+            &client,
+            resolved.published.reads.dependency_context(),
+            &configuration.registries,
+        )
+        .map_err(read_failure)?;
+        let mut answer = within_deadline(&client, deadline, "flows", client.flows(&params)).await?;
+        answer.echo(&params);
+        finish_flow(answer, params.revision.as_ref())
+            .map(Json)
+            .map_err(read_failure)
     }
 }
 
@@ -1440,13 +1474,7 @@ fn flow_read(
     }
     // The walk ends at the declaration the index names for `to`: a `std` address can be
     // defined in `core` or `alloc`.
-    let defined = match &request.to {
-        FlowEndpoint::Symbol(to) => standard.definition_of(to).cloned(),
-        FlowEndpoint::Selection(_) | FlowEndpoint::Source(_) => None,
-    };
-    if let Some(defined) = &defined {
-        request.to = FlowEndpoint::Symbol(defined.clone());
-    }
+    let written = standard.select_flow_end(&mut request.to);
     let mut answer = reads.flows_in_context(
         &request,
         &context,
@@ -1463,7 +1491,7 @@ fn flow_read(
     );
     answer.echo(params);
     place_outside_hops(&mut answer, standard);
-    if defined.is_some() {
+    if written.is_some() {
         end_at_requested(&mut answer, &params.to);
     }
     finish_flow(answer, params.revision.as_ref())
@@ -3991,7 +4019,14 @@ mod tests {
         let claims = ProviderClaims::default();
         let now = tokio::time::Instant::now();
         let refusal = server
-            .standard_targets_of_flows(&resolved, &params, &claims, now)
+            .standard_targets_of_flows(
+                &resolved,
+                &params,
+                &claims,
+                now,
+                None,
+                rift_provider::traversal::FlowBudget::default(),
+            )
             .await
             .err()
             .ok_or("the uses of `main` are not read")?;

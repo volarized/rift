@@ -45,7 +45,7 @@ impl ReadService {
         let context = self
             .local_context()
             .map_err(|_| SymbolUnavailableReason::ReadFailed)?;
-        let mut evidence = flow_evidence(self.index(), &context, claims, ends_at)?;
+        let mut evidence = flow_evidence(self.index(), &context, ends_at)?.with_claims(claims)?;
         flow_reach(&mut evidence, request).map(|(addresses, _)| addresses)
     }
 
@@ -95,8 +95,7 @@ impl ReadService {
         let checks = budget.clone();
         let stopped = || checks.charge(0).is_err();
         let read = || {
-            OccurrenceFlowEvidence::new(self.index(), &context)?
-                .ending_at(ends_at)
+            flow_evidence(self.index(), &context, ends_at)?
                 .guarded(budget, &stopped)
                 .with_claims(claims)
         };
@@ -142,7 +141,9 @@ impl ReadService {
         ends_at: Option<Instant>,
     ) -> Result<FlowsToolResult, RiftError> {
         self.accept_flow_request(request, context)?;
-        let mut evidence = match flow_evidence(self.index(), context, claims, ends_at) {
+        let evidence = flow_evidence(self.index(), context, ends_at)
+            .and_then(|evidence| evidence.with_claims(claims));
+        let mut evidence = match evidence {
             Ok(evidence) => evidence.with_retarget(&retarget),
             Err(reason) => return unwalked(request, reason),
         };
@@ -206,19 +207,15 @@ impl ReadService {
     }
 }
 
-/// The evidence of one walk: the captured uses of the project and the supplied `claims`, read
-/// until `ends_at`.
+/// The captured uses of the project for one walk, read until `ends_at`.
 fn flow_evidence<'index>(
     index: &'index rift_index::WorkspaceIndex,
     context: &'index LocalContext,
-    claims: &ProviderClaims,
     ends_at: Option<Instant>,
 ) -> Result<OccurrenceFlowEvidence<'index>, SymbolUnavailableReason> {
     #[cfg(test)]
     EVIDENCE_BUILDS.set(EVIDENCE_BUILDS.get() + 1);
-    OccurrenceFlowEvidence::new(index, context)?
-        .ending_at(ends_at)
-        .with_claims(claims)
+    Ok(OccurrenceFlowEvidence::new(index, context)?.ending_at(ends_at))
 }
 
 /// The symbol addresses the start of a flow reaches, and the claims owned on the way.
@@ -387,9 +384,8 @@ impl ReadService {
         self.accept_flow_request(request, &context)?;
         let checks = budget.clone();
         let cancelled = || checks.charge(0).is_err();
-        let mut evidence = OccurrenceFlowEvidence::new(self.index(), &context)
+        let mut evidence = flow_evidence(self.index(), &context, ends_at)
             .map_err(failure)?
-            .ending_at(ends_at)
             .guarded(budget, &cancelled)
             .with_claims(claims)
             .map_err(failure)?
@@ -402,7 +398,7 @@ impl ReadService {
             .saturating_mul(flows_max);
         let filter = traversal::FlowFilter {
             direction: open.unwrap_or(TraversalDirection::Out),
-            kinds: BTreeSet::new(),
+            kinds: BTreeSet::from([rift_protocol::read::EdgeKind::Calls]),
         };
         let page = traversal::DirectedTraversal::read(
             starts,

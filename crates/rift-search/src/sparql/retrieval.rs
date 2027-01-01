@@ -8,6 +8,7 @@ use oxrdf::{
 };
 use rift_error::{RiftError, errors};
 use rift_protocol::context::ReadContext;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::query::RetrievalInclude;
 use rift_protocol::read::{
     PAGE_LIMIT_MAX, PathPattern, PathSelector, SearchInclude, SearchParams, SearchParamsTarget,
@@ -63,6 +64,10 @@ pub struct RetrievalSelection {
     pub flow_limit: Option<usize>,
     /// Displayed flow page; seed retrieval always starts at its first page.
     pub flow_page: u64,
+    /// First symbol of a directed flow.
+    pub flow_from: Option<SymbolAddress>,
+    /// Last symbol of a directed flow.
+    pub flow_to: Option<SymbolAddress>,
     scope_choice: ScopeChoice,
     /// Every possible hit requires a project file, even when the scope includes packages.
     project_files_only: bool,
@@ -139,14 +144,16 @@ pub(super) fn rewrite(
         return super::query::refused(&format!("SERVICE {}", super::inventory::written(name)));
     }
     let flows = service == FLOWS_SERVICE;
-    let (mut request, scope_choice, written) = request(inner, flows)?;
+    let mut anchors = [None, None];
+    let (mut request, scope_choice, written) = request(inner, flows, &mut anchors)?;
+    let [flow_from, flow_to] = anchors;
     let (context, context_lacks_worktree) = match written {
         Some((context, lacks_worktree)) => (Some(context), lacks_worktree),
         None => (None, false),
     };
     let flow_page = request.page;
     let flow_limit = flows
-        .then(|| prepare_flow_request(&mut request))
+        .then(|| prepare_flow_request(&mut request, flow_from.is_some() || flow_to.is_some()))
         .transpose()?;
     let graph = NamedNode::new_unchecked(format!("{SEARCH_GRAPH_PREFIX}{index}"));
     let direct = !flows && direct_subjects(inner);
@@ -169,6 +176,8 @@ pub(super) fn rewrite(
         context_lacks_worktree,
         flow_limit,
         flow_page,
+        flow_from,
+        flow_to,
         scope_choice,
         project_files_only: false,
     })
@@ -243,11 +252,18 @@ fn direct_subjects(inner: &QueryExpression) -> bool {
     true
 }
 
-fn prepare_flow_request(request: &mut SearchParams) -> Result<usize, RiftError> {
-    if request
-        .query
-        .as_ref()
-        .is_none_or(|query| query.trim().is_empty())
+fn prepare_flow_request(request: &mut SearchParams, anchored: bool) -> Result<usize, RiftError> {
+    if anchored && request.query.is_some() {
+        return Err(flow_field_error(
+            "query",
+            "choose a text query or symbol endpoints",
+        ));
+    }
+    if !anchored
+        && request
+            .query
+            .as_ref()
+            .is_none_or(|query| query.trim().is_empty())
     {
         return Err(invalid("flow search requires a nonempty constant query"));
     }
@@ -435,9 +451,16 @@ fn exact_files(
     Ok(names)
 }
 
+fn flow_field_error(key: &str, detail: &str) -> RiftError {
+    errors::server::read_invalid().field(format!("SERVICE :flows :{key}"))
+        .violation(format!("{detail}. Accepted fields are :from, :to, :query, :max_results, :page, :context, :steps, :index, :value, :score, :provider, :evidence, :kind, :of, :usages, :range, :unit, :start and :end"))
+        .error()
+}
+
 fn request(
     inner: &mut QueryExpression,
     flows: bool,
+    anchors: &mut [Option<SymbolAddress>; 2],
 ) -> Result<(SearchParams, ScopeChoice, Option<ServiceContext>), RiftError> {
     let mut fields = Map::new();
     let mut inferred = SearchInclude::default();
@@ -455,6 +478,17 @@ fn request(
                     let Some(key) = key else {
                         continue;
                     };
+                    if flows && matches!(key, "from" | "to") {
+                        flow_anchor(&triple.object, key, required, anchors)?;
+                        triple.predicate = NamedNodePattern::NamedNode(rdf::TYPE);
+                        triple.object = TermPattern::NamedNode(NamedNode::new_unchecked(format!(
+                            "{VOCABULARY_NAMESPACE}{FLOW_CLASS}"
+                        )));
+                        continue;
+                    }
+                    if flows {
+                        check_flow_field(key)?;
+                    }
                     inferred.source |= key == "source";
                     inferred.score |= key == "score";
                     if key == "context" && matches!(&triple.object, TermPattern::Variable(_)) {
@@ -528,6 +562,54 @@ fn request(
         }
     }
     decode_request(fields, inferred, flows)
+}
+
+fn check_flow_field(key: &str) -> Result<(), RiftError> {
+    if !matches!(
+        key,
+        "query"
+            | "max_results"
+            | "page"
+            | "context"
+            | "score"
+            | "steps"
+            | "index"
+            | "value"
+            | "provider"
+            | "evidence"
+            | "kind"
+            | "of"
+            | "usages"
+            | "range"
+            | "unit"
+            | "start"
+            | "end"
+    ) {
+        return Err(flow_field_error(key, "unknown field"));
+    }
+    Ok(())
+}
+
+fn flow_anchor(
+    object: &TermPattern,
+    key: &str,
+    required: bool,
+    anchors: &mut [Option<SymbolAddress>; 2],
+) -> Result<(), RiftError> {
+    let TermPattern::NamedNode(iri) = object else {
+        return Err(flow_field_error(key, "expected a constant symbol IRI"));
+    };
+    if !required {
+        return Err(flow_field_error(key, "expected a required input"));
+    }
+    let address = SymbolAddress::parse(iri.as_str())
+        .map_err(|_| flow_field_error(key, "expected a symbol IRI"))?;
+    let anchor = &mut anchors[usize::from(key == "to")];
+    if anchor.as_ref().is_some_and(|previous| previous != &address) {
+        return Err(flow_field_error(key, "conflicting endpoints"));
+    }
+    *anchor = Some(address);
+    Ok(())
 }
 
 fn decode_request(
@@ -704,12 +786,24 @@ mod tests {
     }
 
     #[test]
+    fn unknown_flow_fields_name_the_service_and_choices() {
+        for field in ["scope", "towards"] {
+            let text = format!("SELECT ?flow {{ SERVICE :flows {{ ?flow :{field} :all }} }}");
+            let error = GraphQuery::parse(&text, &GraphLimits::default()).expect_err("field");
+            assert_eq!(error.slug(), errors::server::read_invalid::SLUG);
+            let detail = error.to_string();
+            for term in [field, "SERVICE :flows", ":from", ":to", ":query", ":steps"] {
+                assert!(detail.contains(term), "{detail}");
+            }
+        }
+    }
+
+    #[test]
     fn flow_service_refuses_variable_conflicting_or_unsupported_inputs() {
         let limits = GraphLimits::default();
         for input in [
             "?flow :query ?query",
             "?flow :query 'a', 'b'",
-            "?flow :query 'a'; :scope :all",
             "?flow :query 'a'; :max_results 0",
             "?flow :query 'a'; :max_results 33",
             "?flow :query 'a'; :max_results '5'",

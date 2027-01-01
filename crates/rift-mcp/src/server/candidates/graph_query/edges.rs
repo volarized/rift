@@ -993,17 +993,7 @@ impl RiftMcp {
             }
             depth = depth.checked_add(1).ok_or_else(coverage_failure)?;
         }
-        walk.acquired.log_steps_left_out();
-        if walk.local.is_some() {
-            self.accept_unmoved_tree(resolved).await?;
-        }
-        if (walk.local.is_some() || walk.local_reverse.is_some())
-            && let Some(warning) = resolved.published.reads.edge_identity_warning()
-        {
-            walk.acquired.warnings.push(warning);
-            walk.acquired.partial = true;
-        }
-        walk.verify_installed().await?;
+        self.verify_walk(resolved, &mut walk).await?;
         let reads = &resolved.published.reads;
         let endpoints = walk.acquired.local_endpoints();
         let endpoints = endpoints.into_iter().cloned().collect::<Vec<_>>();
@@ -1033,6 +1023,24 @@ impl RiftMcp {
             );
         walk.acquired.warn_of_standard_deadline();
         Ok(Ok(walk.acquired))
+    }
+
+    async fn verify_walk(
+        &self,
+        resolved: &ResolvedWorkspace,
+        walk: &mut AdjacencyWalk<'_>,
+    ) -> Result<(), RiftError> {
+        walk.acquired.log_steps_left_out();
+        if walk.local.is_some() {
+            self.accept_unmoved_tree(resolved).await?;
+        }
+        if (walk.local.is_some() || walk.local_reverse.is_some())
+            && let Some(warning) = resolved.published.reads.edge_identity_warning()
+        {
+            walk.acquired.warnings.push(warning);
+            walk.acquired.partial = true;
+        }
+        walk.verify_installed().await
     }
 }
 
