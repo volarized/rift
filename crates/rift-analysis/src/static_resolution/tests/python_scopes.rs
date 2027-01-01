@@ -610,3 +610,19 @@ fn test_python_external_names_follow_the_same_scopes() {
         ]
     );
 }
+
+/// Python evaluates the assigned value and the loop iterable before binding the target.
+#[test]
+fn test_python_calls_the_checked_receiver_before_rebinding_it() {
+    for statement in [
+        "part = part.leaf()",
+        "part = [part.leaf()]",
+        "for part in part.leaf(): pass",
+    ] {
+        let source = format!(
+            "class One:\n    def leaf(self): ...\n\ndef run(part):\n    \
+             if not isinstance(part, One):\n        return\n    {statement}\n"
+        );
+        assert_eq!(called(&source), ["run -> One/leaf"], "{statement}");
+    }
+}
