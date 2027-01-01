@@ -831,3 +831,54 @@ fn every_suite_is_met_without_entering_expressions() {
         assert_eq!(met, every, "{source}");
     }
 }
+
+/// A method that certainly gives no object with a class is kept apart from one that nothing
+/// tells about, and from one that never gives anything.
+#[test]
+fn test_python_return_facts_distinguish_unknown_from_no_class() {
+    for (body, expected) in [
+        ("return None", Some(vec![None])),
+        ("return", Some(vec![None])),
+        ("pass", Some(vec![None])),
+        ("return 1", Some(vec![None])),
+        ("if self.a: return 1\n        return 'a'", Some(vec![None])),
+        (
+            "if self.a: raise Error\n        self.b = 1",
+            Some(vec![None]),
+        ),
+        ("\"\"\"Text.\"\"\"", Some(vec![None])),
+        ("return Item()", Some(vec![Some("Item()")])),
+        ("return registry[0]", None),
+        ("if self.a: return 1\n        return Item()", None),
+        ("raise NotImplementedError", None),
+        ("\"\"\"Text.\"\"\"\n        raise NotImplementedError", None),
+        ("while True: self.step()", None),
+        ("...", None),
+        ("\"\"\"Text.\"\"\"\n        ...", None),
+        ("yield 1", None),
+    ] {
+        let source = format!("class Shape:\n    def made(self):\n        {body}\n");
+        let document = analyze(&source);
+        let facts = document.facts().static_facts().expect("static facts");
+        let made = symbol(&document, "Shape.made").name_range.expect("a name");
+        let text = |value: crate::ByteRange| {
+            let end = usize::try_from(value.end).expect("an offset");
+            &source[usize::try_from(value.start).expect("an offset")..end]
+        };
+        let rows = facts.python_returns_of(made).iter();
+        let rows = rows.map(|row| row.value.map(text)).collect::<Vec<_>>();
+        assert_eq!(rows, expected.unwrap_or_default(), "{body}");
+    }
+}
+
+/// No class can put another function in place of one that stands in none.
+#[test]
+fn test_python_functions_outside_classes_have_no_row_without_a_value() {
+    let source = "def made():\n    return 1\nclass Shape:\n    def area(self):\n        \
+                  def inner(): return 2\n        return inner()\n";
+    let document = analyze(source);
+    let facts = document.facts().static_facts().expect("static facts");
+    let rows = facts.python_returns().iter();
+    assert_eq!(rows.filter(|row| row.value.is_none()).count(), 0);
+    assert_eq!(facts.python_returns().len(), 1);
+}

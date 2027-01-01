@@ -493,3 +493,197 @@ fn test_python_generic_classes_give_their_type_arguments() {
         assert_eq!(observed, Vec::<String>::new(), "{annotation}: {value}");
     }
 }
+
+/// Each established integer form can index a sequence, directly and through an alias (#2073).
+#[test]
+fn test_python_integer_indexes_keep_the_element_class() {
+    for (parameters, before, index) in [
+        ("", "index = 0\n    ", "index"),
+        (", count: int", "index = count + 1\n    ", "index"),
+        (", index: int", "", "index"),
+        (", int, index: int", "", "index"),
+        ("", "index: int\n    ", "index"),
+        (", holder: Holder", "", "holder.index"),
+        ("", "for index in range(len(values)):\n        ", "index"),
+        (
+            "",
+            "for index, value in enumerate(values):\n        ",
+            "index",
+        ),
+        ("", "", "len(values)"),
+        ("", "index = len(values)\n    ", "index"),
+        ("", "index = 0\n    index = 1\n    ", "index"),
+    ] {
+        let in_loop = before.starts_with("for ");
+        let indent = if in_loop { "        " } else { "    " };
+        for (alias, index) in [
+            (String::new(), index),
+            (format!("other = {index}\n{indent}"), "other"),
+        ] {
+            let body = format!(
+                "class Holder:\n    index: int\ndef use(values: list[Item]{parameters}):\n    \
+                 {before}{alias}values[{index}].read()\n"
+            );
+            assert_eq!(readers(&body), ["use"], "{body}");
+        }
+    }
+}
+
+/// Imported builtin annotations and calls have the same meaning as their unbound names.
+#[test]
+fn test_python_integer_indexes_accept_imported_builtins() {
+    for body in [
+        "import builtins\ndef use(values: list[Item], index: builtins.int):\n    values[index].read()\n",
+        "from builtins import int as Count\ndef use(values: list[Item], index: Count):\n    values[index].read()\n",
+        "from builtins import len as size\ndef use(values: list[Item]):\n    index = size(values)\n    values[index].read()\n",
+        "from builtins import enumerate as pairs\ndef use(values: list[Item]):\n    for index, value in pairs(values):\n        values[index].read()\n",
+        "def shadow(int, len, range, enumerate): pass\ndef use(values: list[Item], index: int):\n    values[index].read()\n",
+        "def shadow(int, len, range, enumerate): pass\ndef use(values: list[Item]):\n    for index, value in enumerate(values):\n        values[index].read()\n",
+    ] {
+        assert_eq!(readers(body), ["use"], "{body}");
+    }
+}
+
+/// A star import behind an integer can replace it, here and for a module that imports it.
+#[test]
+fn test_python_integer_indexes_refuse_a_later_star_import() {
+    for (star, expected) in [("", true), ("from other import *\n", false)] {
+        for (other, is_replaced) in [("INDEX = slice(1)\n", true), ("OTHER = 1\n", false)] {
+            let main = format!(
+                "class Item:\n    def read(self): pass\nINDEX = 0\n{star}\
+                 def use(values: list[Item]):\n    values[INDEX].read()\n"
+            );
+            let user = "from main import INDEX, Item\n\
+                        def use(values: list[Item]):\n    values[INDEX].read()\n";
+            let files = [
+                ("main.py", main.as_str()),
+                ("user.py", user),
+                ("other.py", other),
+            ];
+            let result = resolution("python", &files, &[]);
+            for (path, text) in [("main.py", main.as_str()), ("user.py", user)] {
+                let is_read = calls(&result, path)
+                    .any(|edge| source_of(edge, text) == "values[INDEX].read()");
+                assert_eq!(is_read, expected || !is_replaced, "{path}: {star}{other}");
+            }
+        }
+    }
+}
+
+/// A slice, unknown value or conflicting binding cannot establish an integer index.
+#[test]
+fn test_python_integer_indexes_refuse_slices_and_conflicting_bindings() {
+    for (parameters, before, index) in [
+        (", index", "", "index"),
+        (", index: slice", "", "index"),
+        ("", "index = slice(1)\n    ", "index"),
+        ("", "index = 0\n    index = slice(1)\n    ", "index"),
+        ("", "index = slice(1)\n    index = 0\n    ", "index"),
+        ("", "first = slice(1)\n    index = first\n    ", "index"),
+        (
+            ", flag",
+            "if flag:\n        index = 0\n    else:\n        index = slice(1)\n    ",
+            "index",
+        ),
+        (", len", "index = len(values)\n    ", "index"),
+        (", range", "for index in range(3):\n        ", "index"),
+        (
+            ", enumerate",
+            "for index, value in enumerate(values):\n        ",
+            "index",
+        ),
+        ("", "first = second\n    second = first\n    ", "first"),
+    ] {
+        let body = format!(
+            "def use(values: list[Item]{parameters}):\n    {before}values[{index}].read()\n"
+        );
+        assert_eq!(readers(&body), Vec::<String>::new(), "{body}");
+    }
+    let body =
+        "class int: pass\ndef use(values: list[Item], index: int):\n    values[index].read()\n";
+    assert_eq!(readers(body), Vec::<String>::new());
+}
+
+/// A container's `copy` must not become the element's own method through a slice name.
+#[test]
+fn test_python_named_slice_does_not_call_the_element_copy() {
+    for (assigned, expected) in [
+        ("index = 0", vec!["rift://symbol/python/main#Element/copy"]),
+        ("index = slice(1)", vec![]),
+        ("index = 0\n    index = slice(1)", vec![]),
+    ] {
+        let source = format!(
+            "class Element:\n    def copy(self): pass\n\
+             def use(values: list[Element]):\n    {assigned}\n    values[index].copy()\n"
+        );
+        let result = resolution("python", &[("main.py", &source)], &[]);
+        let observed = calls(&result, "main.py")
+            .filter(|edge| source_of(edge, &source) == "values[index].copy()")
+            .map(target)
+            .collect::<Vec<_>>();
+        assert_eq!(observed, expected, "{assigned}");
+    }
+}
+
+/// Import chains can end in a missing module, even behind a local re-export.
+#[test]
+fn test_python_integer_indexes_stop_at_unresolved_imports() {
+    let source = "from missing import index\nclass Element:\n    def copy(self): pass\n\
+                  def use(values: list[Element]):\n    values[index].copy()\n";
+    let user = "from main import index, Element\n\
+                def use(values: list[Element]):\n    values[index].copy()\n";
+    let result = resolution("python", &[("main.py", source), ("user.py", user)], &[]);
+    for (path, text) in [("main.py", source), ("user.py", user)] {
+        assert!(!calls(&result, path).any(|edge| source_of(edge, text) == "values[index].copy()"));
+    }
+}
+
+/// Redirected writes leave both local and imported integer names uncertain.
+#[test]
+fn test_python_integer_indexes_refuse_global_and_nonlocal_writes() {
+    for module in [
+        "index = 0\ndef change():\n    global index\n    index = slice(1)\n",
+        "index = 0\nindex = 1\n",
+    ] {
+        let source = format!(
+            "class Element:\n    def copy(self): pass\n{module}\
+            def use(values: list[Element]):\n    values[index].copy()\n"
+        );
+        let imported = "from main import index, Element\ndef use(values: list[Element]):\n    values[index].copy()\n";
+        let result = resolution(
+            "python",
+            &[("main.py", &source), ("other.py", imported)],
+            &[],
+        );
+        for (path, text) in [("main.py", source.as_str()), ("other.py", imported)] {
+            assert!(
+                !calls(&result, path).any(|edge| source_of(edge, text) == "values[index].copy()"),
+                "{module}, {path}"
+            );
+        }
+    }
+    let body = "def outer(values: list[Item]):\n    index = 0\n    \
+        def change():\n        nonlocal index\n        index = slice(1)\n    \
+        values[index].read()\n";
+    assert!(readers(body).is_empty());
+}
+
+/// Integer operands are required even when arithmetic can return a slice.
+#[test]
+fn test_python_named_arithmetic_requires_integer_operands() {
+    for (expression, parameters, expected) in [
+        ("S() + 1", "", false),
+        ("value + 1", ", value", false),
+        ("value + 1", ", value: int", true),
+        ("~value", ", value: int", true),
+        ("1 / 2", "", false),
+        ("2 ** -1", "", false),
+        ("2 ** 3", "", true),
+    ] {
+        let body = format!(
+            "class S:\n    def __add__(self, value): return slice(1)\n\
+            def use(values: list[Item]{parameters}):\n    index = {expression}\n    values[index].read()\n"
+        );
+        assert_eq!(!readers(&body).is_empty(), expected, "{expression}");
+    }
+}

@@ -82,7 +82,8 @@ impl<'source> Index<'source> {
                 }
                 // A writer static lookup cannot resolve is not attributed to this class.
                 Some(
-                    Value::Instance(_)
+                    Value::NoClass
+                    | Value::Instance(_)
                     | Value::Checked { .. }
                     | Value::Member { .. }
                     | Value::Module(_),

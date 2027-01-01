@@ -13,7 +13,7 @@ use oxttl::TurtleParser;
 use sparesults::{QueryResultsFormat, QueryResultsParser, SliceQueryResultsParserOutput};
 
 use super::dataset::GraphDataset;
-use super::evaluation::{GraphAnswer, GraphTerm, QueryCancellation};
+use super::evaluation::{GraphAnswer, GraphTerm, QueryCancellation, matches_by_row};
 use super::limits::GraphLimits;
 use super::query::GraphQuery;
 
@@ -148,7 +148,8 @@ fn sorted(mut solutions: Vec<Solution>) -> Vec<Solution> {
     solutions
 }
 
-fn evaluate(case: &Case) -> Result<Expected, String> {
+/// The answer of one case, and whether the evaluation for each row gave it too.
+fn evaluate(case: &Case) -> Result<(Expected, bool), String> {
     let limits = GraphLimits::default();
     let text = std::fs::read_to_string(&case.query).map_err(|error| error.to_string())?;
     let query = GraphQuery::parse(&text, &limits).map_err(|error| error.to_string())?;
@@ -157,7 +158,8 @@ fn evaluate(case: &Case) -> Result<Expected, String> {
         .evaluate(&query, &QueryCancellation::new())
         .map_err(|error| error.to_string())?
         .map_err(|reason| format!("{reason:?}"))?;
-    Ok(answered(answer))
+    let by_row = matches_by_row(&dataset, &query, &answer).map_err(|error| error.to_string())?;
+    Ok((answered(answer), by_row))
 }
 
 #[test]
@@ -165,8 +167,12 @@ fn test_sparql_selected_w3c_query_evaluation_cases_match_expected_results() {
     let cases = cases();
     assert!(!cases.is_empty(), "the selection must hold cases");
     let mut failures = HashMap::new();
+    let mut answered_by_row = 0_usize;
     for case in &cases {
-        let outcome = evaluate(case);
+        let outcome = evaluate(case).map(|(answer, by_row)| {
+            answered_by_row += usize::from(by_row);
+            answer
+        });
         let expected = expected(case);
         if outcome.as_ref() != Ok(&expected) {
             failures.insert(
@@ -175,6 +181,7 @@ fn test_sparql_selected_w3c_query_evaluation_cases_match_expected_results() {
             );
         }
     }
+    assert!(answered_by_row > 0, "the selection holds plain patterns");
     let mut names: Vec<&String> = failures.keys().collect();
     names.sort_unstable();
     for name in &names {

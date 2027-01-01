@@ -234,6 +234,15 @@ struct Parts {
     breaks: [Reached; 2],
 }
 
+/// What a function gives where the statements tell it.
+pub(super) struct Returns<'tree> {
+    /// The `return` statements that give a value.
+    pub(super) values: Vec<Node<'tree>>,
+    /// Whether the end of the function or a `return` without a value is reached. A function
+    /// that only raises gives nothing at all.
+    pub(super) is_none: bool,
+}
+
 /// The statements of one function that decide what runs, each behind the one around it.
 #[derive(Default)]
 pub(super) struct Flow<'tree>(Vec<Element<'tree>>);
@@ -262,16 +271,15 @@ impl<'tree> Flow<'tree> {
     /// The `return` statements that give the result of the function. `None` when a `finally`
     /// can drop a value, or when the statements do not tell whether a `return` runs that
     /// `is_value` holds for.
-    pub(super) fn returns(
-        &self,
-        is_value: impl Fn(Node<'tree>) -> bool,
-    ) -> Option<Vec<Node<'tree>>> {
+    pub(super) fn returns(&self, is_value: impl Fn(Node<'tree>) -> bool) -> Option<Returns<'tree>> {
         let (behind, has_constant) = self.behind();
+        // The first element is the body of the function.
+        let mut is_none = behind.first() == Some(&Reached::Yes);
         let mut reached = Vec::<Reached>::with_capacity(self.0.len());
         // What is reached behind the parts of each element so far.
         let mut so_far = Vec::<Reached>::with_capacity(self.0.len());
         let mut finals = Vec::<Option<usize>>::with_capacity(self.0.len());
-        let mut returns = Vec::new();
+        let mut values = Vec::new();
         for (at, element) in self.0.iter().enumerate() {
             let mut here = Reached::Yes;
             let mut last = None;
@@ -307,14 +315,18 @@ impl<'tree> Flow<'tree> {
             if is_endless || last.is_some_and(|last| self.leaves(at, last)) {
                 return None;
             }
-            if element.part == Part::Return && is_value(element.node) {
-                if here == Reached::Unknown {
-                    return None;
-                }
-                returns.push(element.node);
+            if element.part != Part::Return {
+                continue;
+            }
+            if !is_value(element.node) {
+                is_none |= here == Reached::Yes;
+            } else if here == Reached::Unknown {
+                return None;
+            } else {
+                values.push(element.node);
             }
         }
-        Some(returns)
+        Some(Returns { values, is_none })
     }
 
     /// Whether `element` is the `else` of a loop `around` it that has no end of its own.

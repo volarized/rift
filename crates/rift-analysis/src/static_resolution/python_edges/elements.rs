@@ -12,7 +12,7 @@ use super::annotations::{annotation_text, slice_range, top_level_parts};
 use super::classes::TYPING_MODULES;
 use super::lookups::{Asked, Receiver, Step};
 use super::star_imports::StarName;
-use super::{Value, edge_python_binding, is_super};
+use super::{Lookup, Value, edge_python_binding, is_super};
 
 /// Type arguments a container takes and what iterating it produces.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -172,7 +172,12 @@ impl<'source> Index<'source> {
             Type::Written(file, range) => self.python_annotation(file, *range, work),
             Type::Values(file, values) => self.python_values_class(file, values, work),
             Type::Assigned(file, values, called) => work
-                .python_written_first(*called, |work| self.python_values_class(file, values, work)),
+                .python_written_first(*called, |work| {
+                    // Another assignment of the attribute can still give a class.
+                    self.python_values_class(file, values, work)
+                        .map_or(Lookup::Unknown, Lookup::Known)
+                })
+                .into_option(),
             Type::Parts(_) | Type::Container(_) => None,
         }
     }
@@ -185,36 +190,50 @@ impl<'source> Index<'source> {
         values: &[ByteRange],
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        let first = *values.first()?;
+        self.python_values_lookup(file, values, work).into_option()
+    }
+
+    /// The same, and whether every value certainly holds no instance. Where they hold
+    /// instances of different classes, nothing is known.
+    fn python_values_lookup(
+        &self,
+        file: &File<'source>,
+        values: &[ByteRange],
+        work: &mut Work,
+    ) -> Lookup<Target<'source>> {
+        let Some(&first) = values.first() else {
+            return Lookup::Unknown;
+        };
         work.python_expression(file.document.path.as_str(), first, |work| {
             let mut agreed: Option<Target<'source>> = None;
+            let mut is_refused = false;
             for &value in values {
-                let class = self.python_value_class(file, value, work)?;
+                let held = self.python_once(file, Asked::Class(value), work, |work| {
+                    self.python_expression_value(file, value, work)
+                });
+                let class = match held {
+                    None => return Some(Lookup::Unknown),
+                    Some(Value::Instance(class) | Value::Checked { class, .. }) => class,
+                    Some(_) => {
+                        is_refused = true;
+                        continue;
+                    }
+                };
                 if agreed.is_some_and(|known| {
                     known.file.path != class.file.path
                         || known.symbol.qualified_name != class.symbol.qualified_name
                 }) {
-                    return None;
+                    return Some(Lookup::Unknown);
                 }
                 agreed = Some(class);
             }
-            agreed
+            Some(match agreed {
+                Some(class) if !is_refused => Lookup::Known(class),
+                None if is_refused => Lookup::NoClass,
+                _ => Lookup::Unknown,
+            })
         })
-    }
-
-    fn python_value_class(
-        &self,
-        file: &File<'source>,
-        value: ByteRange,
-        work: &mut Work,
-    ) -> Option<Target<'source>> {
-        let held = self.python_once(file, Asked::Class(value), work, |work| {
-            self.python_expression_value(file, value, work)
-        })?;
-        match held {
-            Value::Instance(class) | Value::Checked { class, .. } => Some(class),
-            Value::Symbol(_) | Value::Member { .. } | Value::Module(_) => None,
-        }
+        .unwrap_or(Lookup::Unknown)
     }
 
     /// The class or instance that a call or a written name gives.
@@ -226,8 +245,7 @@ impl<'source> Index<'source> {
     ) -> Option<Value<'source>> {
         if let Some(call) = call_at(file, value) {
             let callable = self.edge_python_call(file, call, work);
-            let class = self.python_call_class(file, call.callee_range, callable, work)?;
-            return Some(Value::Instance(class));
+            return self.python_called_value(file, call.callee_range, callable, work);
         }
         let value = self.python_name_value(file, value, work)?;
         self.python_receiver(value, work)
@@ -235,14 +253,14 @@ impl<'source> Index<'source> {
 
     /// The one class of what `function`, which has no return annotation, returns when the
     /// expression at `site` calls it.
-    pub(super) fn python_returned_class(
+    pub(super) fn python_returned_value(
         &self,
         caller: &File<'source>,
         site: ByteRange,
         function: Target<'source>,
         work: &mut Work,
-    ) -> Option<Target<'source>> {
-        self.python_result_class(function, work, |work| {
+    ) -> Option<Value<'source>> {
+        self.python_result_value(function, work, |work| {
             self.python_called_receiver(caller, site, function, work)
         })
     }
@@ -254,6 +272,18 @@ impl<'source> Index<'source> {
         work: &mut Work,
         receiver: impl FnOnce(&mut Work) -> Option<Receiver>,
     ) -> Option<Target<'source>> {
+        match self.python_result_value(function, work, receiver)? {
+            Value::Instance(class) => Some(class),
+            _ => None,
+        }
+    }
+
+    fn python_result_value(
+        &self,
+        function: Target<'source>,
+        work: &mut Work,
+        receiver: impl FnOnce(&mut Work) -> Option<Receiver>,
+    ) -> Option<Value<'source>> {
         if work.python_written {
             return None;
         }
@@ -268,10 +298,7 @@ impl<'source> Index<'source> {
         let around = std::mem::replace(&mut work.python_called, called);
         let returned = self.python_step(file, Step::Returned(name), work);
         work.python_called = around;
-        match returned? {
-            Value::Instance(class) => Some(class),
-            _ => None,
-        }
+        returned
     }
 
     /// The class of what `with` gives the name behind its `as` for an instance of `class`.
@@ -352,10 +379,20 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         function: ByteRange,
         work: &mut Work,
-    ) -> Option<Target<'source>> {
-        let returns = file.facts.python_returns_of(function).iter();
-        let values = returns.map(|returned| returned.value).collect::<Vec<_>>();
-        self.python_values_class(file, &values, work)
+    ) -> Option<Value<'source>> {
+        let returns = file.facts.python_returns_of(function);
+        if returns.iter().any(|returned| returned.value.is_none()) {
+            return Some(Value::NoClass);
+        }
+        let values = returns
+            .iter()
+            .filter_map(|returned| returned.value)
+            .collect::<Vec<_>>();
+        match self.python_values_lookup(file, &values, work) {
+            Lookup::Unknown => None,
+            Lookup::NoClass => Some(Value::NoClass),
+            Lookup::Known(class) => Some(Value::Instance(class)),
+        }
     }
 
     /// What `function` is called on at `site`. A class below the one that declares it can
@@ -480,12 +517,26 @@ impl<'source> Index<'source> {
                     Value::Member {
                         declaration, class, ..
                     } => (declaration, class),
-                    Value::Instance(_) | Value::Checked { .. } | Value::Module(_) => return None,
+                    Value::NoClass
+                    | Value::Instance(_)
+                    | Value::Checked { .. }
+                    | Value::Module(_) => return None,
                 };
                 let called = self.python_attribute_receiver(declaration, class, work);
-                let stated = work.python_written_first(called, |work| {
-                    self.python_declared_type(declaration, work)
-                })?;
+                let stated = work
+                    .python_written_first(called, |work| {
+                        let Some(stated) = self.python_declared_type(declaration, work) else {
+                            return Lookup::Unknown;
+                        };
+                        let is_none = matches!(&stated, Type::Written(file, written)
+                            if file.text(*written).is_some_and(|text|
+                                PythonKeyword::None.matches(text.trim())));
+                        if is_none && !self.python_assigned_none((declaration, class), work) {
+                            return Lookup::Unknown;
+                        }
+                        Lookup::Known(stated)
+                    })
+                    .into_option()?;
                 return Some(stated.called_on(called));
             }
             let binding = edge_python_binding(self, file, text, value.start, work)?;
@@ -562,20 +613,39 @@ impl<'source> Index<'source> {
         Some(Type::Container(Box::new(Type::Parts(parts))))
     }
 
+    /// What the call that a name is assigned gets its value from. The name written at
+    /// `constructor` tells it, also where a stub alone declares it or it holds a class; for a
+    /// method of `super()` only the call does.
+    pub(super) fn python_constructor(
+        &self,
+        file: &File<'source>,
+        constructor: ByteRange,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let of_super = call_of(file, constructor).filter(|call| match call.callee {
+            StaticCallee::Member { receiver, .. } => file.text(receiver).is_some_and(is_super),
+            _ => false,
+        });
+        match of_super {
+            Some(call) => self.edge_python_call(file, call, work),
+            None => self.edge_python_name(file, constructor, work),
+        }
+    }
+
     /// The class of what a call of `callable` at `callee` gives. No file declares the methods
     /// of a mapping, so a call of one has no callable.
-    pub(super) fn python_call_class(
+    pub(super) fn python_called_value(
         &self,
         file: &File<'source>,
         callee: ByteRange,
         callable: Option<Target<'source>>,
         work: &mut Work,
-    ) -> Option<Target<'source>> {
+    ) -> Option<Value<'source>> {
         if let Some(callable) = callable {
-            return self.python_call_result(file, callee, callable, work);
+            return self.python_call_value(file, callee, callable, work);
         }
         let read = self.python_mapping_read(file, call_of(file, callee)?, work)?;
-        self.python_type_class(&read, work)
+        self.python_type_class(&read, work).map(Value::Instance)
     }
 
     /// The type of what `container[index]` gives. A number finds an element of a sequence, and
@@ -592,6 +662,9 @@ impl<'source> Index<'source> {
             return None;
         };
         let arguments = self.python_arguments(source, annotation, work)?;
+        let is_number = is_number
+            || (matches!(arguments.container, Container::Sequence | Container::Tuple)
+                && self.python_integer(file, index, work));
         let element = match (arguments.container, arguments.element()) {
             (Container::Mapping, _) => *arguments.members.get(1)?,
             (Container::Sequence | Container::Tuple, Some(element)) if is_number => element,
@@ -701,7 +774,7 @@ impl<'source> Index<'source> {
             }
             StaticBindingKind::PythonAlias { value } => self.python_value_type(file, value, work),
             StaticBindingKind::PythonInstance { constructor } => {
-                match self.edge_python_name(file, constructor, work) {
+                match self.python_constructor(file, constructor, work) {
                     Some(callable) => self.python_returned_type(callable),
                     None => self.python_library_type(file, call_of(file, constructor)?, work),
                 }
@@ -877,7 +950,7 @@ impl<'source> Index<'source> {
     }
 
     /// Whether the builtin `name` is what its name reads at `position`.
-    fn python_is_builtin(
+    pub(super) fn python_is_builtin(
         &self,
         file: &File<'source>,
         name: &str,
@@ -936,7 +1009,11 @@ pub(super) fn call_of<'source>(
 }
 
 /// The one positional argument of a call.
-fn single_argument(file: &File<'_>, call: &StaticCall, work: &mut Work) -> Option<ByteRange> {
+pub(super) fn single_argument(
+    file: &File<'_>,
+    call: &StaticCall,
+    work: &mut Work,
+) -> Option<ByteRange> {
     match call_arguments(file, call, work)?.as_slice() {
         [argument] => Some(*argument),
         _ => None,
@@ -952,7 +1029,11 @@ fn is_strict_option(file: &File<'_>, argument: ByteRange) -> bool {
 }
 
 /// The arguments of a call, as they are written.
-fn call_arguments(file: &File<'_>, call: &StaticCall, work: &mut Work) -> Option<Vec<ByteRange>> {
+pub(super) fn call_arguments(
+    file: &File<'_>,
+    call: &StaticCall,
+    work: &mut Work,
+) -> Option<Vec<ByteRange>> {
     let arguments = ByteRange {
         start: call.callee_range.end,
         end: call.range.end,

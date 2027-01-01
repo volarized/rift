@@ -165,7 +165,7 @@ impl Ranges {
             }
         }
         for returned in side.facts.python_returns() {
-            if holds(&inside, returned.value) {
+            if returned.value.is_some_and(|value| holds(&inside, value)) {
                 side.add_result(returned, touched);
             }
         }
@@ -336,7 +336,7 @@ impl<'facts> Compared<'facts> {
         }
         let returns = apart(
             sides.map(|side| side.facts.python_returns()),
-            |returned| returned.value,
+            |returned| returned.value.unwrap_or(returned.function),
             |old, new| moves.returned(old, new),
         );
         for (side, returns) in sides.into_iter().zip(returns) {

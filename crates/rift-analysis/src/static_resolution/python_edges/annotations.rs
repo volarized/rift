@@ -41,7 +41,10 @@ impl<'source> Index<'source> {
                     self.export_value(file, member, work)?
                 }
                 Value::Symbol(class) => Value::Symbol(self.python_own_member(class, member, work)?),
-                Value::Instance(_) | Value::Checked { .. } | Value::Member { .. } => return None,
+                Value::NoClass
+                | Value::Instance(_)
+                | Value::Checked { .. }
+                | Value::Member { .. } => return None,
             };
         }
         self.value_target(value)

@@ -7,9 +7,9 @@ use rift_protocol::read::SymbolKind;
 
 use super::super::replay::python::{Base, ClassBases};
 use super::super::{Binding, File, Index, Target, Work};
-use super::lookups::{Receiver, place};
+use super::lookups::Receiver;
 use super::star_imports::StarName;
-use super::{Value, edge_python_binding};
+use super::{Lookup, Value, edge_python_binding};
 use rift_syntax::{
     ByteRange, PythonBuiltin, PythonKeyword, PythonModule, PythonName, PythonResult, StaticBinding,
     StaticBindingKind, SyntaxSymbol,
@@ -118,6 +118,12 @@ const BUILTIN_CLASSES: [&str; 96] = [
 /// Modules that provide the typing names.
 pub(super) const TYPING_MODULES: [PythonModule; 2] =
     [PythonModule::Typing, PythonModule::TypingExtensions];
+
+/// Whether an object stated as the builtin `name` is none of a class of the project. Every
+/// object is one of `object`, so that tells nothing.
+fn states_builtin(name: &str) -> bool {
+    !PythonBuiltin::Object.matches(name) && BUILTIN_CLASSES.binary_search(&name).is_ok()
+}
 
 fn typing_name(qualified: &str, expected: PythonKeyword) -> bool {
     qualified.rsplit_once('.').is_some_and(|(module, name)| {
@@ -335,7 +341,7 @@ impl<'source> Value<'source> {
             Self::Checked { class, checked } => {
                 std::iter::once(class).chain(checked).copied().collect()
             }
-            Self::Symbol(_) | Self::Member { .. } | Self::Module(_) => Vec::new(),
+            Self::NoClass | Self::Symbol(_) | Self::Member { .. } | Self::Module(_) => Vec::new(),
         }
     }
 }
@@ -674,7 +680,7 @@ impl<'source> Index<'source> {
                 })?;
                 return self.python_member_value(Value::Instance(class), name, work);
             }
-            Value::Member { .. } | Value::Module(_) => return None,
+            Value::NoClass | Value::Member { .. } | Value::Module(_) => return None,
         };
         if class.symbol.kinds.contains(&SymbolKind::Module) {
             let file = self.files.declaring(class)?;
@@ -863,14 +869,23 @@ impl<'source> Index<'source> {
         };
         let called = self.python_attribute_receiver(target, class, work);
         work.python_written_first(called, |work| {
-            let held = self.python_held_value(value.clone(), work)?;
+            let held = match Lookup::of(self.python_held_value(value.clone(), work)) {
+                Lookup::Known(value) => value,
+                other => return other,
+            };
             let differs = held.classes().into_iter().any(|held| {
                 work.python_comparison(|work| {
                     self.python_assigned_otherwise((target, class), held, work)
                 })
             });
-            (!differs).then_some(held)
+            // One of several classes is no certain one, but not certainly none either.
+            if differs {
+                Lookup::Unknown
+            } else {
+                Lookup::Known(held)
+            }
         })
+        .value()
     }
 
     /// The attribute that `value` is, when a method assigns it, and the class of the instance
@@ -884,7 +899,9 @@ impl<'source> Index<'source> {
             Value::Member {
                 assigned, class, ..
             } => (*assigned, *class),
-            Value::Instance(_) | Value::Checked { .. } | Value::Module(_) => return None,
+            Value::NoClass | Value::Instance(_) | Value::Checked { .. } | Value::Module(_) => {
+                return None;
+            }
         };
         self.python_assigned_member(target)
             .then_some((target, class))
@@ -897,7 +914,7 @@ impl<'source> Index<'source> {
         class: Option<Target<'source>>,
         work: &mut Work,
     ) -> Option<Receiver> {
-        if work.python_written || !self.python_assigned_member(attribute) {
+        if !self.python_assigned_member(attribute) {
             return None;
         }
         let file = self.files.declaring(attribute)?;
@@ -917,9 +934,8 @@ impl<'source> Index<'source> {
     }
 
     /// What `method`, which `declaring` declares, is called on for an instance of `class`.
-    /// `None` for an instance of `declaring`, unless the method can read a receiver of a
-    /// method around that class.
-    pub(super) fn python_method_receiver(
+    /// An explicitly known class stays known even when it declares the method.
+    pub(in crate::static_resolution) fn python_method_receiver(
         &self,
         method: Target<'source>,
         declaring: Target<'source>,
@@ -934,9 +950,6 @@ impl<'source> Index<'source> {
             .into_iter()
             .flatten()
             .last();
-        if around.is_none() && class.is_some_and(|class| place(class) == place(declaring)) {
-            return None;
-        }
         let within = around.map_or(method, |symbol| Target {
             file: method.file,
             symbol,
@@ -991,9 +1004,11 @@ impl<'source> Index<'source> {
                     }) => std::iter::once(other)
                         .chain(checked)
                         .all(|other| key(other) != key(class)),
-                    Some(Value::Symbol(_) | Value::Member { .. } | Value::Module(_)) | None => {
-                        false
-                    }
+                    // A value without a class has none of the members read here.
+                    Some(
+                        Value::NoClass | Value::Symbol(_) | Value::Member { .. } | Value::Module(_),
+                    )
+                    | None => false,
                 }
             })
     }
@@ -1014,6 +1029,7 @@ impl<'source> Index<'source> {
         // Whether the written types behind the value have been read on their own.
         let mut is_stated = work.python_written || self.python_attribute(&value).is_some();
         let mut visited = BTreeSet::new();
+        let mut passed = Vec::new();
         loop {
             work.charge();
             if let Value::Symbol(target) = value
@@ -1022,7 +1038,7 @@ impl<'source> Index<'source> {
                 return work.python_lookup(|_| Some(Value::Symbol(class)));
             }
             let target = match value {
-                Value::Instance(_) | Value::Checked { .. } => return Some(value),
+                Value::NoClass | Value::Instance(_) | Value::Checked { .. } => return Some(value),
                 Value::Member { assigned, .. }
                     if assigned.symbol.kinds.contains(&SymbolKind::Constructible) =>
                 {
@@ -1036,19 +1052,19 @@ impl<'source> Index<'source> {
             };
             // An attribute an alias leads to is assigned by a method of its own.
             if !visited.is_empty()
-                && !work.python_written
                 && let Some((attribute, class)) = self.python_attribute(&value)
             {
+                work.python_called = self.python_attribute_receiver(attribute, class, work);
                 if !is_stated {
                     is_stated = true;
-                    let stated = work.python_written_only(|work| {
-                        self.python_followed_value(value.clone(), work)
+                    let called = work.python_called;
+                    let stated = work.python_written_first(called, |work| {
+                        Lookup::of(self.python_followed_value(value.clone(), work))
                     });
-                    if stated.is_some() || work.python_reads.waits() {
-                        return stated;
+                    if !matches!(stated, Lookup::Unknown) || work.python_reads.waits() {
+                        return stated.value();
                     }
                 }
-                work.python_called = self.python_attribute_receiver(attribute, class, work);
             }
             if !visited.insert(key(target)) {
                 return None;
@@ -1060,8 +1076,58 @@ impl<'source> Index<'source> {
             }
             let file = self.files.declaring(target)?;
             let assigned = *file.python_values.get(&target.symbol.name_range?.end)?;
-            value = self.python_assigned_value(file, assigned, work)?;
+            let given = self.python_assigned_value(file, assigned, work)?;
+            passed.push(std::mem::replace(&mut value, given));
+            if matches!(value, Value::NoClass) {
+                // Each attribute on the way can hold what another assignment gives it.
+                let mut attributes = passed.iter().filter_map(|read| self.python_attribute(read));
+                let is_none = attributes.all(|read| self.python_assigned_none(read, work));
+                return is_none.then_some(value);
+            }
         }
+    }
+
+    /// Whether every other assignment of an attribute certainly gives no instance either, for
+    /// an instance of the class `of`.
+    pub(super) fn python_assigned_none(
+        &self,
+        (target, of): (Target<'source>, Option<Target<'source>>),
+        work: &mut Work,
+    ) -> bool {
+        let Some(file) = self.files.declaring(target) else {
+            return false;
+        };
+        let mut others = file
+            .named(target.symbol.qualified_name.as_str())
+            .filter(|symbol| symbol.name_range != target.symbol.name_range)
+            .peekable();
+        if others.peek().is_none() {
+            return true;
+        }
+        let around = work.python_called;
+        // A comparison inside another one is not made, and nothing is certain then.
+        let is_none = work.python_comparison(|work| {
+            others.all(|symbol| {
+                work.charge();
+                let assignment = Target {
+                    file: file.document,
+                    symbol,
+                };
+                let name = symbol.name_range;
+                let Some(&assigned) = name.and_then(|name| file.python_values.get(&name.end))
+                else {
+                    return false;
+                };
+                work.python_called = self.python_attribute_receiver(assignment, of, work);
+                let given = work.python_lookup(|work| {
+                    let given = self.python_assigned_value(file, assigned, work)?;
+                    self.python_receiver(given, work)
+                });
+                matches!(given, Some(Value::NoClass))
+            })
+        });
+        work.python_called = around;
+        is_none
     }
 
     /// What one assignment states for its name.
@@ -1079,8 +1145,8 @@ impl<'source> Index<'source> {
                 self.python_annotation(file, annotation, work)?
             }
             StaticBindingKind::PythonInstance { constructor } => {
-                let callable = self.edge_python_name(file, constructor, work);
-                self.python_call_class(file, constructor, callable, work)?
+                let callable = self.python_constructor(file, constructor, work);
+                return self.python_called_value(file, constructor, callable, work);
             }
             StaticBindingKind::PythonAlias { value } => {
                 return self.python_name_value(file, value, work);
@@ -1134,7 +1200,8 @@ impl<'source> Index<'source> {
                 {
                     assigned
                 }
-                Value::Member { .. }
+                Value::NoClass
+                | Value::Member { .. }
                 | Value::Instance(_)
                 | Value::Checked { .. }
                 | Value::Module(_) => return None,
@@ -1230,19 +1297,19 @@ impl<'source> Index<'source> {
     }
 
     /// The class of what `callable` gives when the expression at `site` calls it.
-    pub(super) fn python_call_result(
+    pub(super) fn python_call_value(
         &self,
         caller: &File<'source>,
         site: ByteRange,
         callable: Target<'source>,
         work: &mut Work,
-    ) -> Option<Target<'source>> {
+    ) -> Option<Value<'source>> {
         if callable.symbol.kinds.contains(&SymbolKind::Constructible) {
-            return Some(callable);
+            return Some(Value::Instance(callable));
         }
         if !callable.symbol.kinds.contains(&SymbolKind::Callable) {
             // A value that holds a class object constructs an instance of that class.
-            return self.python_held_class(callable, work);
+            return self.python_held_class(callable, work).map(Value::Instance);
         }
         let file = self.files.declaring(callable)?;
         match file.python_values.get(&callable.symbol.name_range?.end) {
@@ -1250,12 +1317,28 @@ impl<'source> Index<'source> {
                 annotation,
                 result: PythonResult::Value | PythonResult::Unknown,
                 ..
-            }) => self.python_annotation(file, *annotation, work).or_else(|| {
-                let argument = self.python_type_argument(caller, site, callable, work)?;
-                self.python_type_class(&argument, work)
-            }),
-            Some(_) => None,
-            None => self.python_returned_class(caller, site, callable, work),
+            }) => {
+                let text = file.text(*annotation)?.trim();
+                if PythonKeyword::None.matches(text)
+                    || (states_builtin(text)
+                        && self.python_is_builtin(file, text, annotation.start, work))
+                {
+                    return Some(Value::NoClass);
+                }
+                let class = self.python_annotation(file, *annotation, work).or_else(|| {
+                    let argument = self.python_type_argument(caller, site, callable, work)?;
+                    self.python_type_class(&argument, work)
+                });
+                if let Some(class) = class {
+                    return Some(Value::Instance(class));
+                }
+                let imported = self.python_library_name(file, *annotation, work)?;
+                let (module, name) = imported.rsplit_once('.')?;
+                (PythonModule::Builtins.matches(module) && states_builtin(name))
+                    .then_some(Value::NoClass)
+            }
+            Some(_) => Some(Value::NoClass),
+            None => self.python_returned_value(caller, site, callable, work),
         }
     }
 

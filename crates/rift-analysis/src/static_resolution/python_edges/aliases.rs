@@ -75,7 +75,7 @@ impl<'source> Index<'source> {
                 export: Some(_), ..
             } => {
                 let (path, name) = self.python.follow(file.document.path.as_str(), name)?;
-                self.python_unchanged_module_binding(self.files.get(path)?, name)?;
+                self.python_unchanged_module_binding(self.files.names(path)?, name)?;
             }
             _ => return None,
         }

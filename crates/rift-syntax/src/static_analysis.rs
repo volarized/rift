@@ -1381,8 +1381,8 @@ pub struct PythonClassCheck {
 pub struct PythonReturn {
     /// The name of the function.
     pub function: ByteRange,
-    /// The returned expression.
-    pub value: ByteRange,
+    /// The returned expression, or no class when the function has no such value.
+    pub value: Option<ByteRange>,
 }
 
 /// An expression whose value follows from those of its operands.
@@ -1397,6 +1397,15 @@ pub struct PythonOperation {
 /// How a Python expression gets its value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PythonOperationKind {
+    /// A literal integer, or arithmetic whose operands may establish an integer.
+    Number {
+        /// The unary operand or left operand; absent for a literal.
+        first: Option<ByteRange>,
+        /// The right operand of binary arithmetic.
+        second: Option<ByteRange>,
+        /// Whether the operator preserves integer operands.
+        integer: bool,
+    },
     /// It has the value of one part: the expression inside its parentheses or behind its
     /// `:=`, or the side of a conditional expression that is not `None`.
     Same {
@@ -1440,6 +1449,9 @@ impl PythonOperation {
             |operand| valid(operand) && contains(self.range, operand) && operand != self.range;
         valid(self.range)
             && match self.kind {
+                PythonOperationKind::Number { first, second, .. } => {
+                    first.is_none_or(part) && second.is_none_or(part)
+                }
                 PythonOperationKind::Same { operand } => part(operand),
                 PythonOperationKind::Either { first, second } => part(first) && part(second),
                 PythonOperationKind::Indexed {
@@ -3122,12 +3134,16 @@ impl StaticFacts {
             })
             && self.python_returns().iter().all(|returned| {
                 valid(returned.function)
-                    && valid(returned.value)
-                    && returned.function.end <= returned.value.start
+                    && returned
+                        .value
+                        .is_none_or(|value| valid(value) && returned.function.end <= value.start)
             })
-            && self
-                .python_returns()
-                .is_sorted_by_key(|returned| (returned.function.start, returned.value.start))
+            && self.python_returns().is_sorted_by_key(|returned| {
+                (
+                    returned.function.start,
+                    returned.value.map(|value| value.start),
+                )
+            })
             && self
                 .python_operations()
                 .iter()

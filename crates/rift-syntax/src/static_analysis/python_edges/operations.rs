@@ -8,7 +8,7 @@ use crate::extract::{Visited, byte_range};
 use crate::static_analysis::{
     PythonOperation, PythonOperationKind, PythonPosition, StaticFactsParts, field, kind,
 };
-use crate::{ByteRange, PythonNodeKind};
+use crate::{ByteRange, PythonKeyword, PythonNodeKind};
 
 pub(super) struct OperationKinds {
     parenthesized: u16,
@@ -20,6 +20,8 @@ pub(super) struct OperationKinds {
     slice: u16,
     /// Indexes that are numbers: `0`, `-1` and `i + 1`.
     numbers: [u16; 3],
+    non_integer: [u16; 2],
+    power: u16,
     /// What holds the name behind `as` of a `with` statement, from the inside.
     entered: [u16; 5],
     call: u16,
@@ -53,6 +55,9 @@ impl OperationKinds {
                 id(PythonNodeKind::UnaryOperator),
                 id(PythonNodeKind::BinaryOperator),
             ],
+            non_integer: [PythonKeyword::Divide, PythonKeyword::MatrixMultiply]
+                .map(|term| grammar.id_for_node_kind(term.as_str(), false)),
+            power: grammar.id_for_node_kind(PythonKeyword::Power.as_str(), false),
             entered: [
                 id(PythonNodeKind::AsPatternTarget),
                 id(PythonNodeKind::AsPattern),
@@ -199,6 +204,9 @@ impl OperationKinds {
             let kind = PythonOperationKind::Same { operand: range };
             return Ok(Some((kind, [Some(operand), None])));
         }
+        if self.numbers.contains(&kind) {
+            return self.number(value);
+        }
         if kind == self.conditional {
             return self.either(value);
         }
@@ -215,6 +223,31 @@ impl OperationKinds {
             return Ok(Some((kind, [Some(call), None])));
         }
         Ok(None)
+    }
+
+    /// Arithmetic establishes an integer only through its own integer operands.
+    fn number<'tree>(
+        &self,
+        value: Node<'tree>,
+    ) -> Result<Option<(PythonOperationKind, Operands<'tree>)>, RiftError> {
+        let mut cursor = value.walk();
+        let mut parts = value
+            .named_children(&mut cursor)
+            .filter(|part| !part.is_extra());
+        let first = parts.next();
+        let second = parts.next();
+        let mut cursor = value.walk();
+        let integer = value.children(&mut cursor).all(|part| {
+            !self.non_integer.contains(&part.kind_id())
+                && (part.kind_id() != self.power
+                    || second.is_some_and(|right| right.kind_id() == self.numbers[0]))
+        });
+        let kind = PythonOperationKind::Number {
+            first: first.map(byte_range).transpose()?,
+            second: second.map(byte_range).transpose()?,
+            integer,
+        };
+        Ok(Some((kind, [first, second])))
     }
 
     /// The element that `container[index]` gives. A slice gives another container.
