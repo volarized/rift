@@ -171,11 +171,11 @@ fn serving_document(root: &Path) -> Option<ServerLock> {
 async fn wait_for<T>(
     attempts: u32,
     what: &str,
-    mut condition: impl FnMut() -> Option<T>,
+    mut condition: impl FnMut() -> TestResult<Option<T>>,
 ) -> TestResult<T> {
     let deadline = tokio::time::Instant::now() + PRESENCE_POLL_INTERVAL.saturating_mul(attempts);
     for _ in 0..attempts {
-        if let Some(value) = condition() {
+        if let Some(value) = condition()? {
             return Ok(value);
         }
         if tokio::time::Instant::now() >= deadline {
@@ -252,21 +252,85 @@ async fn repository_foreground(
         &mut child.0,
         "rift server start --foreground",
     )?);
-    let serving = wait_for(
+    let pid = child.0.id();
+    let serving = wait_for_repository_startup(
         GONE_POLL_ATTEMPT_COUNT,
-        "repository foreground startup",
         || {
-            if child.0.try_wait().ok().flatten().is_some() {
-                return None;
+            if let Some(status) = child.0.try_wait()? {
+                harness::record_exit(pid, status);
+                return Err(
+                    format!("repository foreground exited before serving: {status}").into(),
+                );
             }
-            match rift_mcp::probe_state_directory(state_directory) {
-                ServerPresence::Serving(lock) if lock.pid == child.0.id() => Some(*lock),
-                _ => None,
-            }
+            Ok(())
+        },
+        || match rift_mcp::probe_state_directory(state_directory) {
+            ServerPresence::Serving(lock) if lock.pid == pid => Some(*lock),
+            _ => None,
         },
     )
     .await?;
     Ok((child, serving))
+}
+
+async fn wait_for_repository_startup(
+    attempts: u32,
+    mut require_running: impl FnMut() -> TestResult,
+    mut serving: impl FnMut() -> Option<ServerLock>,
+) -> TestResult<ServerLock> {
+    let result = wait_for(attempts, "repository foreground startup", || {
+        require_running()?;
+        Ok(serving())
+    })
+    .await;
+    if result.is_err() {
+        require_running()?;
+    }
+    result
+}
+
+#[tokio::test(start_paused = true)]
+async fn repository_foreground_checks_exit_after_the_last_sleep() -> TestResult {
+    let exit = tokio::time::Instant::now() + PRESENCE_POLL_INTERVAL / 2;
+    let Err(error) = wait_for_repository_startup(
+        1,
+        || {
+            if tokio::time::Instant::now() >= exit {
+                Err("repository foreground exited before serving".into())
+            } else {
+                Ok(())
+            }
+        },
+        || None,
+    )
+    .await
+    else {
+        return Err("the fixture must not serve".into());
+    };
+    assert_eq!(
+        error.to_string(),
+        "repository foreground exited before serving"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn repository_foreground_reports_an_exit_before_serving() -> TestResult {
+    let directory = laid_out_workspace(&[("lib.rs", LIBRARY)], &harness::assigned_port_key()?)?;
+    let root = directory.path();
+    fixture_git(root, &["init", "--quiet"])?;
+    fs::write(root.join("rift.toml"), "[server\n")?;
+    let state_directory = rift_mcp::repository::serving_state_directory(root);
+    let Err(error) = repository_foreground(root, &state_directory).await else {
+        return Err("server started with malformed settings".into());
+    };
+    let error = error.to_string();
+    assert!(
+        error.starts_with("repository foreground exited before serving: ")
+            && error.ends_with(": 1"),
+        "{error}"
+    );
+    Ok(())
 }
 
 async fn stop_repository_foreground(root: &Path, child: &mut RepositoryForeground) -> TestResult {
@@ -372,28 +436,34 @@ async fn repository_workspace_reads(
     Ok(revision)
 }
 
-/// Most reads of the owner's logs before its queued records are written.
-const SETTLED_LOGS_READS_MAX: usize = 20;
-
-/// Reads the owner's logs once two reads a drain flush apart agree.
-///
-/// Records the owner accepted are written on the drain's next flush, so a read taken
-/// within one flush interval of a background step can miss records already accepted.
-async fn settled_repository_logs(root: &Path) -> TestResult<std::process::Output> {
+/// Counts election refusals once the owner's drain has published records.
+async fn repository_refusals(root: &Path) -> TestResult<usize> {
+    const LOG_READ_RETRIES: usize = 20;
     let flush =
         Duration::from_millis(2 * rift_protocol::configuration::LOGS_FLUSH_INTERVAL_MS_DEFAULT);
-    let mut previous = within("repository logs", run_rift(root, &["server", "logs"])).await??;
-    require_success(&previous, "repository logs")?;
-    for _read in 0..SETTLED_LOGS_READS_MAX {
-        tokio::time::sleep(flush).await;
-        let current = within("repository logs", run_rift(root, &["server", "logs"])).await??;
-        require_success(&current, "repository logs")?;
-        if current.stdout == previous.stdout {
-            return Ok(current);
+    for read in 0..=LOG_READ_RETRIES {
+        let logs = within(
+            "repository logs",
+            run_rift(root, &["server", "logs", "--json"]),
+        )
+        .await??;
+        require_success(&logs, "repository logs")?;
+        let records = String::from_utf8(logs.stdout)?;
+        if !records.is_empty() {
+            let mut refusals = 0;
+            for line in records.lines() {
+                let record: serde_json::Value = serde_json::from_str(line)?;
+                if record["message"] == "workspace election refused" {
+                    refusals += 1;
+                }
+            }
+            return Ok(refusals);
         }
-        previous = current;
+        if read < LOG_READ_RETRIES {
+            tokio::time::sleep(flush).await;
+        }
     }
-    Err("the owner's logs kept growing before the competing start".into())
+    Err("the owner's log drain did not publish records".into())
 }
 
 /// Inspect the stores only once the foreground process joined both drains.
@@ -460,7 +530,7 @@ async fn a_linked_build_reaches_only_its_own_workspace_log() -> TestResult {
 }
 
 async fn a_competing_foreground_start_preserves_repository_logs(root: &Path) -> TestResult {
-    let before = settled_repository_logs(root).await?;
+    let before = repository_refusals(root).await?;
     let refused = within(
         "competing foreground start",
         run_rift(root, &["server", "start", "--foreground"]),
@@ -476,15 +546,15 @@ async fn a_competing_foreground_start_preserves_repository_logs(root: &Path) -> 
         "{}",
         harness::bounded_tail(&stderr)
     );
-    let after = within(
-        "repository logs after competing start",
-        run_rift(root, &["server", "logs"]),
-    )
-    .await??;
-    require_success(&after, "repository logs after competing start")?;
+    assert!(
+        stderr.contains("workspace election refused"),
+        "the contender emitted the record checked against the owner's logs: {}",
+        harness::bounded_tail(&stderr)
+    );
     assert_eq!(
-        before.stdout, after.stdout,
-        "a refused process cannot write diagnostics into the owner's database"
+        before,
+        repository_refusals(root).await?,
+        "a refused process cannot write its election refusal into the owner's database"
     );
     Ok(())
 }
@@ -680,22 +750,40 @@ async fn repository_foreground_routes_four_linked_workspaces_and_restarts_change
     // the last repository miss, and the stores show what the repository server reached.
     let failure_window =
         FailureWindow::begin_over(&roots.iter().map(PathBuf::as_path).collect::<Vec<_>>());
+    match four_linked_workspace_checks(main.path(), &roots, names, &state_directory).await {
+        Ok(true) => failure_window.passed(),
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("test error: {error}");
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+async fn four_linked_workspace_checks(
+    main: &Path,
+    roots: &[PathBuf],
+    names: [&str; 4],
+    state_directory: &Path,
+) -> TestResult<bool> {
     // The linked workspace starts first; authority still comes from the main worktree.
-    let (mut child, before) = repository_foreground(&roots[3], &state_directory).await?;
+    let (mut child, before) = repository_foreground(&roots[3], state_directory).await?;
     let mut clients: Vec<rmcp::service::RunningService<rmcp::service::RoleClient, ()>> = Vec::new();
     let mut revisions = std::collections::BTreeSet::new();
     for (root, name) in roots.iter().zip(names) {
         let Some((client, revision)) =
             Box::pin(repository_workspace_facts(root, name, &names)).await?
         else {
-            return stop_repository_clients(&roots[3], &mut child, clients).await;
+            stop_repository_clients(&roots[3], &mut child, clients).await?;
+            return Ok(false);
         };
         revisions.insert(revision);
         clients.push(client);
     }
     a_competing_foreground_start_preserves_repository_logs(&roots[0]).await?;
     assert_eq!(revisions.len(), 4, "map revisions follow workspace bytes");
-    let after = match rift_mcp::probe_state_directory(&state_directory) {
+    let after = match rift_mcp::probe_state_directory(state_directory) {
         ServerPresence::Serving(lock) => *lock,
         other => return Err(format!("repository must remain serving: {other:?}").into()),
     };
@@ -703,9 +791,10 @@ async fn repository_foreground_routes_four_linked_workspaces_and_restarts_change
         before.pid, after.pid,
         "all proxies adopt one repository process"
     );
-    let changed = fs::read_to_string(main.path().join("rift.toml"))?
+    let changed = fs::read_to_string(main.join("rift.toml"))?
         .replace("[server]\n", "[server]\nworkspaces = 5\n");
-    fs::write(main.path().join("rift.toml"), &changed)?;
+    fs::write(main.join("rift.toml"), &changed)?;
+    harness::record_phase("search after authority settings change");
     let pinned = harness::in_worktree(
         &roots[3],
         proxied_call(&clients[3], "search", &ranked_symbol("quartz")?),
@@ -716,23 +805,26 @@ async fn repository_foreground_routes_four_linked_workspaces_and_restarts_change
         pinned["answer"]["bindings"][0]["name"]["value"], "quartz",
         "{pinned}"
     );
+    harness::record_phase("status after authority settings change");
     require_success(
         &run_rift(&roots[3], &["server", "status"]).await?,
         "status after authority settings change",
     )?;
+    harness::record_phase("stopping repository clients and server");
     stop_repository_clients(&roots[3], &mut child, clients).await?;
-    for root in &roots {
+    harness::record_phase("checking released workspace stores");
+    for root in roots {
         assert!(
             claim(root).is_ok(),
             "stopped process releases workspace store"
         );
         fs::write(root.join("rift.toml"), &changed)?;
     }
-    let (mut reopened, serving) = repository_foreground(&roots[1], &state_directory).await?;
+    harness::record_phase("opening repository with changed settings");
+    let (mut reopened, serving) = repository_foreground(&roots[1], state_directory).await?;
     assert_eq!(serving.server.workspaces, 5);
     stop_repository_foreground(&roots[1], &mut reopened).await?;
-    failure_window.passed();
-    Ok(())
+    Ok(true)
 }
 
 /// A loopback port inside the serving range that currently refuses
@@ -1494,7 +1586,7 @@ async fn stop_serving_server(root: &Path) -> TestResult<ServerLock> {
     wait_for(
         GONE_POLL_ATTEMPT_COUNT,
         "the stopped server to leave",
-        || serving_document(root).is_none().then_some(()),
+        || Ok(serving_document(root).is_none().then_some(())),
     )
     .await?;
     Ok(first)
@@ -1554,7 +1646,7 @@ async fn proxy_session_answers_while_settings_edits_replace_the_server() -> Test
     let second = wait_for(
         START_POLL_ATTEMPT_COUNT,
         "the edit to replace the server",
-        || serving_document(&root).and_then(replacement(first.pid)),
+        || Ok(serving_document(&root).and_then(replacement(first.pid))),
     )
     .await?;
 
@@ -1722,11 +1814,11 @@ async fn a_start_lost_to_a_lingering_shared_lock_spawns_again() -> TestResult {
     lingering.try_lock_shared()?;
 
     let (client, mut stderr) = relayed_proxy_client(root).await?;
-    // Keep the lock until the proxy reports the first child's exit. The
-    // lookup already bounds the wait, including a slow child startup.
+    // Wait for the proxy's verdict on the first child's exit. Its log can
+    // omit the child's stderr when that field is too long.
     let mut lookup = Box::pin(beacon_lookup(&client));
     tokio::select! {
-        lost = stderr.wait_for(r"\n    code: server_already_serving\n") => lost?,
+        lost = stderr.wait_for("the spawned server lost the start election") => lost?,
         early = &mut lookup => {
             early?;
             return Err("the lookup succeeded while the shared lock was held".into());

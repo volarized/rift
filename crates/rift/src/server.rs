@@ -1294,7 +1294,9 @@ async fn serve_foreground(
         .await;
         (log_drain, serving)
     } else {
-        let claimed = rift_mcp::claim(root).map_err(|error| foreground_refused(root, error));
+        let claimed = rift_mcp::claim_foreground(root, &shutdown)
+            .await
+            .map_err(|error| foreground_refused(root, error));
         let guard = std::sync::Arc::new(claimed.inspect_err(|_| stop_signals.abort())?);
         let storage = WorkspaceStorage::open_elected(root, std::sync::Arc::clone(&guard))
             .await
