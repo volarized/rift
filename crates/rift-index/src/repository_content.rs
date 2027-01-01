@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
-use rift_core::FileKey;
+use rift_core::{FileKey, database_open_lock_path, open_database_lock_file};
 use rift_error::RiftError;
 use rift_syntax::{SYNTAX_FACTS_BYTES_MAX, SyntaxFacts, SyntaxLimits, SyntaxProvider};
 use rusqlite::{
@@ -21,9 +21,7 @@ const WAL_BYTES_TARGET: i64 = 64 * 1024 * 1024;
 /// them over into the database file.
 const CARRY_OVER_BYTES_MIN: i64 = 4 * 1024 * 1024;
 pub(crate) const WRITE_WAIT: Duration = Duration::from_millis(50);
-// Concurrent openers of one fresh file, the history store and the workspace database among
-// them, each hold the write lock while they create their tables. Creating the store waits
-// for them as long as the history store waits.
+// The SQLite wait for schema writes. Database openers queue on the companion file first.
 const OPEN_WAIT: Duration = Duration::from_secs(1);
 
 type Key = Vec<u8>;
@@ -104,10 +102,25 @@ impl RepositoryContent {
     }
 
     pub(crate) fn open(path: PathBuf) -> Result<Self, RiftError> {
+        Self::open_checked(
+            path,
+            #[cfg(test)]
+            |_| {},
+        )
+    }
+
+    fn open_checked(
+        path: PathBuf,
+        #[cfg(test)] before_sqlite: impl FnOnce(&Path),
+    ) -> Result<Self, RiftError> {
         let opened = || -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
+            let open_lock = open_database_lock_file(&database_open_lock_path(&path))?;
+            open_lock.lock()?;
+            #[cfg(test)]
+            before_sqlite(&path);
             let writer = rift_core::write_turn(&path);
             let mut connection = open_connection(&path, true)?;
             // A file that holds every table already is only read. Otherwise the tables are
@@ -626,40 +639,7 @@ fn reclaim_free_pages(connection: &Connection) -> rusqlite::Result<()> {
     }
 }
 
-// A fresh rollback-journal file may refuse the WAL upgrade immediately when concurrent
-// openers both hold a read lock. Release the statement and retry only this transition.
-fn enter_wal(connection: &Connection, wait: Duration) -> rusqlite::Result<()> {
-    let started = std::time::Instant::now();
-    connection.busy_timeout(Duration::ZERO)?;
-    let enter = || {
-        let mode: String = connection.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
-        if mode == "wal" {
-            return Ok(());
-        }
-        let mode: String = connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
-        if mode == "wal" {
-            Ok(())
-        } else {
-            Err(rusqlite::Error::InvalidQuery)
-        }
-    };
-    loop {
-        match enter() {
-            Err(error)
-                if matches!(
-                    error.sqlite_error_code(),
-                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
-                ) && started.elapsed() < wait =>
-            {
-                std::thread::sleep(
-                    Duration::from_millis(5).min(wait.saturating_sub(started.elapsed())),
-                );
-            }
-            result => return result,
-        }
-    }
-}
-
+/// When creating a database, the caller holds its open lock through schema preparation.
 pub(crate) fn open_connection(path: &Path, create: bool) -> rusqlite::Result<Connection> {
     let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     if create {
@@ -673,15 +653,16 @@ pub(crate) fn open_connection(path: &Path, create: bool) -> rusqlite::Result<Con
         true,
     )?;
     let wait = if create { OPEN_WAIT } else { WRITE_WAIT };
+    connection.busy_timeout(wait)?;
     if create {
         // The mode takes effect only while the file has no tables; an existing file keeps
-        // its mode until compaction rebuilds it. Reading the header waits out a concurrent
-        // opener that is creating the same file.
-        connection.busy_timeout(wait)?;
+        // its mode until compaction rebuilds it.
         connection.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
-        enter_wal(&connection, wait)?;
+        let mode: String = connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+        if mode != "wal" {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
     }
-    connection.busy_timeout(wait)?;
     let page_size: i64 = connection.pragma_query_value(None, "page_size", |row| row.get(0))?;
     connection.pragma_update(None, "foreign_keys", true)?;
     connection.pragma_update(None, "synchronous", "NORMAL")?;
@@ -807,6 +788,27 @@ mod tests {
                 .get::<_, i64>(0))?,
             7
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_repository_open_takes_the_workspace_open_lock_before_sqlite() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let state = &directory.path().canonicalize()?;
+        let name = DatabaseName::Index;
+        let path = name.path(state);
+        let lock_path = name.open_lock_path(state);
+        let contender = open_database_lock_file(&lock_path)?;
+        let store = RepositoryContent::open_checked(path, |database| {
+            assert!(!database.exists());
+            assert!(matches!(
+                contender.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+        })?;
+        contender.try_lock()?;
+        let reader = store.reader.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(holds_schema(&reader)?);
         Ok(())
     }
 

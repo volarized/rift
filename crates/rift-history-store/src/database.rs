@@ -11,11 +11,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use rift_core::{database_open_lock_path, open_database_lock_file};
 use rift_error::{RiftError, errors};
 use rift_protocol::read::CommitAuthor;
 use rift_tracing::{Held, Histogram, ObservableUpDownCounter, Observation, ObservationGuard};
 use rusqlite::{
-    CachedStatement, Connection, OptionalExtension as _, Transaction, TransactionBehavior, params,
+    CachedStatement, Connection, OpenFlags, OptionalExtension as _, Transaction,
+    TransactionBehavior, params,
 };
 use tokio::sync::{Mutex, MutexGuard};
 
@@ -75,12 +77,14 @@ const COMMIT_CHILD_TABLES: [&str; 2] = ["contribution_changes", "changed_paths"]
 /// Opens one connection to `database` in WAL mode, where a writer never
 /// blocks a reader. The open is one `db.client.operation.duration` point.
 fn connect(database: &Path) -> Result<Connection, RiftError> {
-    timed(CONNECT_OPERATION, || open_connection(database))
+    timed(CONNECT_OPERATION, || open_connection(database, false))
 }
 
-/// The open [`connect`] times: the file, its busy timeout, WAL mode, and synchronous mode.
-fn open_connection(database: &Path) -> Result<Connection, RiftError> {
-    let connection = Connection::open(database).map_err(|source| {
+/// Only schema preparation can create the database and switch its journal mode.
+fn open_connection(database: &Path, prepare: bool) -> Result<Connection, RiftError> {
+    let mut flags = OpenFlags::default();
+    flags.set(OpenFlags::SQLITE_OPEN_CREATE, prepare);
+    let connection = Connection::open_with_flags(database, flags).map_err(|source| {
         errors::history_store::database()
             .operation("open store")
             .detail(source)
@@ -99,18 +103,28 @@ fn open_connection(database: &Path) -> Result<Connection, RiftError> {
                 .detail(source)
                 .error()
         })?;
-    enter_wal(&connection, BUSY_TIMEOUT).map_err(|source| {
-        errors::history_store::database()
-            .operation("enter WAL mode")
-            .detail(source)
-            .error()
-    })?;
-    connection.busy_timeout(BUSY_TIMEOUT).map_err(|source| {
+    #[cfg(test)]
+    let wait = tests::open_wait(prepare);
+    #[cfg(not(test))]
+    let wait = BUSY_TIMEOUT;
+    connection.busy_timeout(wait).map_err(|source| {
         errors::history_store::database()
             .operation("set busy timeout")
             .detail(source)
             .error()
     })?;
+    #[cfg(test)]
+    let mut connection = connection;
+    if prepare {
+        #[cfg(test)]
+        tests::gate_wal_commit(&mut connection);
+        enter_wal(&connection).map_err(|source| {
+            errors::history_store::database()
+                .operation("enter WAL mode")
+                .detail(source)
+                .error()
+        })?;
+    }
     connection
         .pragma_update(None, "synchronous", "NORMAL")
         .map_err(|source| {
@@ -122,37 +136,12 @@ fn open_connection(database: &Path) -> Result<Connection, RiftError> {
     Ok(connection)
 }
 
-// A fresh rollback-journal file may refuse the WAL upgrade immediately when concurrent
-// openers both hold a read lock. Release the statement and retry only this transition.
-fn enter_wal(connection: &Connection, wait: Duration) -> rusqlite::Result<()> {
-    let started = std::time::Instant::now();
-    connection.busy_timeout(Duration::ZERO)?;
-    let enter = || {
-        let mode: String = connection.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
-        if mode == "wal" {
-            return Ok(());
-        }
-        let mode: String = connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
-        if mode == "wal" {
-            Ok(())
-        } else {
-            Err(rusqlite::Error::InvalidQuery)
-        }
-    };
-    loop {
-        match enter() {
-            Err(error)
-                if matches!(
-                    error.sqlite_error_code(),
-                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
-                ) && started.elapsed() < wait =>
-            {
-                std::thread::sleep(
-                    Duration::from_millis(5).min(wait.saturating_sub(started.elapsed())),
-                );
-            }
-            result => return result,
-        }
+fn enter_wal(connection: &Connection) -> rusqlite::Result<()> {
+    let mode: String = connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+    if mode == "wal" {
+        Ok(())
+    } else {
+        Err(rusqlite::Error::InvalidQuery)
     }
 }
 
@@ -161,7 +150,21 @@ pub(crate) fn create_schema(
     database: &Path,
     revision: Option<&str>,
 ) -> Result<Namespace, RiftError> {
-    let mut db = connect(database)?;
+    // Take the companion lock before opening SQLite, so another preparer cannot
+    // hold a rollback-journal read lock while this one changes the file header.
+    let lock_path = database_open_lock_path(database);
+    let lock_error = |source| {
+        errors::history_store::folder()
+            .operation("lock store open")
+            .path(&lock_path)
+            .detail(source)
+            .error()
+    };
+    let lock = open_database_lock_file(&lock_path).map_err(lock_error)?;
+    #[cfg(test)]
+    tests::report_open_wait(&lock);
+    lock.lock().map_err(lock_error)?;
+    let mut db = timed(CONNECT_OPERATION, || open_connection(database, true))?;
     let existing = match revision {
         Some(revision) => Namespace::find(&db, revision),
         None => Ok(Some(Namespace::default())),
@@ -1345,17 +1348,134 @@ impl StoreReads {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::collections::BTreeSet;
+    use std::fs::{File, TryLockError};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::time::Duration;
 
     use rift_error::errors;
     use rift_protocol::read::CommitAuthor;
     use rift_tracing::{MetricSeries, MetricSnapshot, ScopedRecorder, SeriesValue};
-    use rusqlite::ffi;
+    use rusqlite::{Connection, ffi};
 
     use super::{QUERY_OPERATION, timed};
     use crate::{CommitRecord, HistoryStore, StoreLocation};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    const SHORT_BUSY_TIMEOUT: Duration = Duration::from_millis(1);
+    const GATE_TIMEOUT: Duration = Duration::from_secs(10);
+
+    enum OpenGate {
+        Hold {
+            ready: Sender<()>,
+            release: Receiver<()>,
+        },
+        Wait(Sender<()>),
+    }
+
+    thread_local! {
+        static OPEN_GATE: RefCell<Option<OpenGate>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn open_wait(prepare: bool) -> Duration {
+        if prepare && OPEN_GATE.with_borrow(|gate| matches!(gate, Some(OpenGate::Wait(_)))) {
+            SHORT_BUSY_TIMEOUT
+        } else {
+            super::BUSY_TIMEOUT
+        }
+    }
+
+    pub(super) fn report_open_wait(file: &File) {
+        OPEN_GATE.with_borrow(|gate| {
+            if let Some(OpenGate::Wait(waiting)) = gate {
+                assert!(matches!(file.try_lock(), Err(TryLockError::WouldBlock)));
+                waiting.send(()).expect("report the waiting opener");
+            }
+        });
+    }
+
+    pub(super) fn gate_wal_commit(connection: &mut Connection) {
+        let hold = OPEN_GATE.with_borrow_mut(|gate| {
+            if matches!(gate, Some(OpenGate::Hold { .. })) {
+                gate.take()
+            } else {
+                None
+            }
+        });
+        if let Some(OpenGate::Hold { ready, release }) = hold {
+            let mut gate = Some((ready, release));
+            // SQLite calls this after taking the exclusive rollback-journal lock
+            // and before committing the new database header.
+            connection
+                .commit_hook(Some(move || {
+                    gate.take().is_some_and(|(ready, release)| {
+                        ready.send(()).is_err() || release.recv_timeout(GATE_TIMEOUT).is_err()
+                    })
+                }))
+                .expect("install the WAL commit gate");
+        }
+    }
+
+    #[test]
+    fn concurrent_repository_openers_wait_for_a_held_wal_switch() -> TestResult {
+        let repo = tempfile::tempdir()?;
+        let root = repo.path();
+        std::thread::scope(|threads| -> TestResult {
+            let (ready, held) = mpsc::channel();
+            let (release, released) = mpsc::channel();
+            let first = threads.spawn(move || {
+                OPEN_GATE.replace(Some(OpenGate::Hold {
+                    ready,
+                    release: released,
+                }));
+                HistoryStore::open(&StoreLocation::repository(root, "first"))
+            });
+            held.recv_timeout(GATE_TIMEOUT)?;
+
+            let (waiting, waits) = mpsc::channel();
+            let others: Vec<_> = (0..5)
+                .map(|index| {
+                    let waiting = waiting.clone();
+                    threads.spawn(move || {
+                        OPEN_GATE.replace(Some(OpenGate::Wait(waiting)));
+                        let result = HistoryStore::open(&StoreLocation::repository(
+                            root,
+                            &format!("scope-{index}"),
+                        ));
+                        OPEN_GATE.replace(None);
+                        result
+                    })
+                })
+                .collect();
+            drop(waiting);
+            let waited = (0..others.len()).try_for_each(|_| waits.recv_timeout(GATE_TIMEOUT));
+            if waited.is_ok() {
+                std::thread::sleep(SHORT_BUSY_TIMEOUT * 2);
+            }
+            release.send(())?;
+
+            let first = first.join().expect("first opener")?;
+            for other in others {
+                assert!(
+                    other
+                        .join()
+                        .expect("waiting opener")?
+                        .location()
+                        .has_scope()?
+                );
+            }
+            waited?;
+            let connection = first.reader().connect()?;
+            let mode: String =
+                connection
+                    .connection()
+                    .pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+            assert_eq!(mode, "wal");
+            Ok(())
+        })
+    }
 
     /// One commit with no changed path, rename, move, or declaration: writing it new runs
     /// four statements, the held read, the delete of a recorded failure, and the two inserts.
