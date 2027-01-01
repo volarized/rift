@@ -107,6 +107,7 @@ pub struct DocumentPlacement {
 /// range with one search.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RustReplacedScopes {
+    prelude: crate::RustPreludeMacros,
     all: Vec<crate::ByteRange>,
     blocks: Vec<crate::ByteRange>,
 }
@@ -123,9 +124,24 @@ impl RustReplacedScopes {
             }
         }
         Self {
+            prelude: crate::RustPreludeMacros::NONE,
             all: Self::union(all),
             blocks: Self::union(blocks),
         }
+    }
+
+    /// Remember the macros inherited from other files. The argument
+    /// ranges themselves belong to the current text of this file.
+    #[must_use]
+    pub fn with_prelude(mut self, prelude: crate::RustPreludeMacros) -> Self {
+        self.prelude = prelude;
+        self
+    }
+
+    /// The macros inherited from other files, without ranges tied to this revision.
+    #[must_use]
+    pub fn inherited(&self) -> Self {
+        Self::default().with_prelude(self.prelude)
     }
 
     fn union(mut scopes: Vec<crate::ByteRange>) -> Vec<crate::ByteRange> {
@@ -151,7 +167,7 @@ impl RustReplacedScopes {
     /// Whether the file has no such scope.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.all.is_empty()
+        self.all.is_empty() && !self.prelude.intersects(crate::RustPreludeMacros::ALL)
     }
 
     /// Every scope, sorted and disjoint.
@@ -364,6 +380,7 @@ impl DocumentPlacement {
             (
                 &self.rust_replaced_scopes.all,
                 &self.rust_replaced_scopes.blocks,
+                self.rust_replaced_scopes.prelude,
             ),
         );
         serde_json::to_value(material).ok()
@@ -474,6 +491,12 @@ impl DocumentPlacement {
     #[must_use]
     pub fn rust_replaced_block_encloses(&self, range: crate::ByteRange) -> bool {
         RustReplacedScopes::encloses(&self.rust_replaced_scopes.blocks, range)
+    }
+
+    /// Prelude macro names replaced by the enclosing crate or module.
+    #[must_use]
+    pub const fn rust_inherited_macros(&self) -> crate::RustPreludeMacros {
+        self.rust_replaced_scopes.prelude
     }
 
     /// The established module of the document.

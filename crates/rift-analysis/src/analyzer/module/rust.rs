@@ -2576,6 +2576,7 @@ fn shadowed_scopes(
     prelude: rift_syntax::RustPreludeMacros,
 ) -> rift_syntax::RustReplacedScopes {
     let facts = syntax.static_facts();
+    let inherited = prelude;
     // The file's own imports and definitions replace a prelude macro like the crate's.
     let prelude = facts.map_or(prelude, |facts| prelude.union(facts.rust_file_prelude()));
     let barriers = facts
@@ -2593,6 +2594,7 @@ fn shadowed_scopes(
         };
         (scope, barrier.block)
     }))
+    .with_prelude(inherited)
 }
 
 /// Whether one of the sorted disjoint `scopes` encloses `range`.

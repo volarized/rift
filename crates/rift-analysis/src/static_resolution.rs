@@ -1129,6 +1129,8 @@ struct File<'source> {
     rust_admissions: OnceLock<rust::Admissions>,
     /// Rust modules this file's conditional item chains declare, with their admission.
     chain_modules: BTreeMap<&'source str, crate::analyzer::module::RustAdmission>,
+    /// Ordered textual macro definitions, scope changes and opaque arguments.
+    rust_macro_scopes: OnceLock<rust::MacroScopes<'source>>,
     /// The Rust implementations around a position, each by its place in the file. Built by
     /// the first lookup; a file nobody looks into has none.
     implementations: OnceLock<EnclosingDefinitions<usize>>,
@@ -1625,6 +1627,7 @@ impl<'source> File<'source> {
             rust_placement: OnceLock::new(),
             rust_admissions: OnceLock::new(),
             chain_modules: BTreeMap::new(),
+            rust_macro_scopes: OnceLock::new(),
             implementations: OnceLock::new(),
             rust_imports: OnceLock::new(),
             rust_headers: OnceLock::new(),
@@ -1654,6 +1657,7 @@ impl<'source> File<'source> {
             rust_placement: OnceLock::new(),
             rust_admissions: OnceLock::new(),
             chain_modules: BTreeMap::new(),
+            rust_macro_scopes: OnceLock::new(),
             implementations: OnceLock::new(),
             rust_imports: OnceLock::new(),
             rust_headers: OnceLock::new(),

@@ -1791,3 +1791,22 @@ pub fn read(clock: &Clock) -> u8 {{ clock.hour() }}"
             .expect("valid shadowed methods");
     }
 }
+
+#[test]
+fn macro_use_module_call_leads_to_the_file_that_declares_the_macro() {
+    let analysis = analyze_rust_root(
+        vec![
+            (
+                "src/lib.rs",
+                "#[macro_use] mod defs; pub fn run() -> u8 { pick!() }",
+            ),
+            ("src/defs.rs", "macro_rules! pick { () => { 1 }; }"),
+        ],
+        MANIFEST,
+    );
+    assert!(analysis.publication().edges.iter().any(|edge| {
+        edge.from.as_str() == format!("{ROOT}#run")
+            && edge.to.as_str() == format!("{ROOT}/defs#pick")
+            && edge.kinds == [EdgeKind::Calls]
+    }));
+}

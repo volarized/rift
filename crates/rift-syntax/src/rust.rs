@@ -1427,7 +1427,7 @@ pub(crate) fn parse_tree(
     Some(tree)
 }
 
-fn rust_parser() -> Result<Parser, RiftError> {
+pub(crate) fn rust_parser() -> Result<Parser, RiftError> {
     let language = rust_grammar();
     let mut parser = Parser::new();
     parser.set_language(&language).map_err(|_| {

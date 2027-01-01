@@ -2,6 +2,7 @@ mod attributes;
 mod imports;
 #[cfg(test)]
 pub(super) use imports::IMPORT_STEPS;
+mod macro_arguments;
 mod macro_scopes;
 mod macros;
 mod patterns;
@@ -493,9 +494,8 @@ impl Kinds {
         } else if self.values.operations[..2].contains(&id) || id == K::IndexExpression.id() {
             self.record_operation(syntax_element, source, facts)?;
         } else if id == self.edge_macro {
-            facts.unsupported_bindings.push(byte_range(syntax_element)?);
             self.record_macro_binding(visited, source, macros, facts)?;
-            self.record_macro_invocation(visited, source, facts)?;
+            self.record_macro_invocation(visited, source, facts, budget, macros)?;
         } else if id == self.local_type_items[2]
             && syntax_element.child_by_field_id(self.body).is_none()
         {
@@ -696,6 +696,29 @@ impl Kinds {
         }
     }
 
+    fn record_prelude_changes(
+        &self,
+        syntax_element: Node<'_>,
+        attribute: Option<RustAttribute>,
+        source: &str,
+        macros: &mut Macros<'_>,
+    ) {
+        if matches!(
+            attribute,
+            Some(RustAttribute::NoStd | RustAttribute::NoImplicitPrelude)
+        ) || (attribute == Some(RustAttribute::CfgAttr)
+            && [RustAttribute::NoStd, RustAttribute::NoImplicitPrelude]
+                .into_iter()
+                .any(|name| self.contains_attribute(syntax_element, source, name)))
+        {
+            macros.shadow_expressions(
+                syntax_element
+                    .parent()
+                    .is_some_and(|parent| parent.parent().is_none()),
+            );
+        }
+    }
+
     fn record_attribute(
         &self,
         visited: Visited<'_, '_>,
@@ -713,6 +736,7 @@ impl Kinds {
             || (name.is_some_and(|name| RustAttribute::CfgAttr.matches(name))
                 && self.contains_attribute(syntax_element, source, RustAttribute::Cfg));
         let attribute = name.and_then(RustAttribute::parse);
+        self.record_prelude_changes(syntax_element, attribute, source, macros);
         // `cfg_attr(predicate, macro_use)` imports macros whenever the predicate holds.
         let macro_use = attribute == Some(RustAttribute::MacroUse)
             || (attribute == Some(RustAttribute::CfgAttr)
@@ -757,12 +781,16 @@ impl Kinds {
                     .is_some_and(|name| self.standard_root(name, source));
             if extern_crate && item.parent().is_some_and(|scope| scope.parent().is_none()) {
                 macros.shadow_crate();
-            } else if extern_crate
-                || (attribute == Some(RustAttribute::MacroUse)
-                    && K::from_id(item.kind_id()) == Some(K::ModItem)
-                    && item.child_by_field_id(self.body).is_none())
-            {
+            } else if extern_crate {
                 macros.shadow_all();
+            } else if macro_use && K::from_id(item.kind_id()) == Some(K::ModItem) {
+                if item.child_by_field_id(self.body).is_none()
+                    && attribute == Some(RustAttribute::MacroUse)
+                {
+                    macros.shadow_all();
+                } else if attribute != Some(RustAttribute::MacroUse) {
+                    macros.shadow_expressions(false);
+                }
             }
             if conditional_attribute {
                 facts.conditional_items.push(super::StaticConditionalItem {
@@ -777,7 +805,19 @@ impl Kinds {
                 let mut prelude = RustPreludeMacros::NONE;
                 let expands =
                     !tool && attributes::expands(attribute, arguments, source, 0, &mut prelude);
-                self.record_macro_attribute_barrier(visited, item, expands, prelude, facts)?;
+                let imported = if attribute == Some(RustAttribute::MacroUse)
+                    && arguments.is_none()
+                    && K::from_id(item.kind_id()) == Some(K::ModItem)
+                {
+                    item.child_by_field_id(self.name)
+                        .map(byte_range)
+                        .transpose()?
+                } else {
+                    None
+                };
+                self.record_macro_attribute_barrier(
+                    visited, item, imported, expands, prelude, facts,
+                )?;
             }
         }
         Ok(())

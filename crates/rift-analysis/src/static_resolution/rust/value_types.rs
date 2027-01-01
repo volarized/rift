@@ -1026,7 +1026,7 @@ impl<'source> Namespaces<'source> {
     }
 
     /// The source selected at a module base, with missing and changed rows recorded.
-    fn glob_module_file(&self, module: &[String]) -> Option<&File<'source>> {
+    pub(super) fn glob_module_file(&self, module: &[String]) -> Option<&File<'source>> {
         let row = self.stated.row(super::TableName::Bases, module);
         super::super::replay::lookups::record_row(
             super::TableName::Bases.into(),

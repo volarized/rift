@@ -1334,6 +1334,13 @@ fn placed_names(
                 )
                 .with_module(namespace.rust_modules.remove(path))
                 .with_rust_package(namespace.rust_packages.get(path).cloned())
+                .with_rust_replaced_scopes(
+                    namespace
+                        .rust_replaced_scopes
+                        .get(path)
+                        .map(rift_syntax::RustReplacedScopes::inherited)
+                        .unwrap_or_default(),
+                )
                 .with_logical_declarations(namespace.mappings.remove(path).unwrap_or_default())
                 .with_aliases(aliases.remove(path).unwrap_or_default())
         })

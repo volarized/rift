@@ -171,6 +171,11 @@ impl<'tree> Visits<'tree> {
         }
     }
 
+    /// Named nodes in source order, with their links into this walk.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = Visited<'_, 'tree>> {
+        (0..self.links.len()).map(|index| self.visited(index))
+    }
+
     /// The visited syntax elements of one grammar kind, in source order.
     pub(crate) fn of_kind(&self, kind: u16) -> impl Iterator<Item = Node<'tree>> {
         let elements = self.links.iter().map(|link| link.node);

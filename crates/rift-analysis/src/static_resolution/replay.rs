@@ -984,6 +984,7 @@ impl RustContext {
                     held.unit() == current.unit()
                         && held.module() == current.module()
                         && held.module_path() == current.module_path()
+                        && held.rust_inherited_macros() == current.rust_inherited_macros()
                         && held.rust_package() == current.rust_package()
                 } else {
                     held.agrees_beside_alias_places(current)

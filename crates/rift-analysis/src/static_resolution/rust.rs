@@ -16,7 +16,7 @@ mod late;
 mod local_crates;
 mod macro_calls;
 mod trait_objects;
-pub(super) use macro_calls::admit_macro_imports;
+pub(super) use macro_calls::{MacroScopes, admit_macro_imports};
 mod member_changes;
 mod member_rows;
 mod members;

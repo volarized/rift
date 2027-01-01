@@ -16,6 +16,7 @@ type Inventory<'a> = BTreeMap<&'a str, &'a SelectedFile<'a>>;
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SharedRustModule {
     package: Option<String>,
+    prelude: rift_syntax::RustPreludeMacros,
     module: SymbolAddress,
     provider_suffix: String,
     anchors: super::file_rows::FileAnchors,
@@ -48,6 +49,9 @@ impl SharedRustModule {
         .with_shared_identity_anchors(Some(self.anchors), None)
         .with_module(Some(self.module))
         .with_rust_package(self.package)
+        .with_rust_replaced_scopes(
+            rift_syntax::RustReplacedScopes::default().with_prelude(self.prelude),
+        )
     }
 }
 
@@ -452,6 +456,7 @@ pub(super) fn project(
     let declarations = rows.declarations(input, file, (scope, &read, prelude), configurations);
     files.generate(path, &declarations);
     Some(SharedRustModule {
+        prelude,
         package: configurations.package().map(str::to_owned),
         module: module_identity(input, scope)?,
         provider_suffix: scope.join("::"),

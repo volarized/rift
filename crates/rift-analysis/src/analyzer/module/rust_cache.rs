@@ -121,6 +121,12 @@ impl RustModuleCache {
                     )
                 })
             });
+        // Captured scopes hold only the inherited names, with no local ranges.
+        let (inherited, tracker) = rift_protocol::retained_map_material(
+            &prepared.rust_replaced_scopes,
+            tracker,
+            |_, tracker| (0, tracker),
+        );
         let (packages, tracker) = prepared.rust_packages.get_heap_size_with_tracker(tracker);
         let (modules, tracker) = prepared.rust_modules.get_heap_size_with_tracker(tracker);
         let (outside, tracker) = prepared.outside_modules.get_heap_size_with_tracker(tracker);
@@ -155,7 +161,7 @@ impl RustModuleCache {
         }
         (
             [
-                anchors, modules, packages, outside, crates, bindings, aliases, exports,
+                anchors, modules, packages, inherited, outside, crates, bindings, aliases, exports,
             ]
             .into_iter()
             .fold(0, usize::saturating_add),
@@ -284,6 +290,12 @@ fn captured_products(prepared: &PreparedModule) -> PreparedModule {
         anchors: prepared.anchors.clone(),
         rust_modules: prepared.rust_modules.clone(),
         rust_packages: Arc::clone(&prepared.rust_packages),
+        rust_replaced_scopes: prepared
+            .rust_replaced_scopes
+            .iter()
+            .map(|(path, scopes)| (path.clone(), scopes.inherited()))
+            .filter(|(_, scopes)| !scopes.is_empty())
+            .collect(),
         outside_modules: prepared.outside_modules.clone(),
         rust_crates: prepared.rust_crates.clone(),
         shared_rust_modules: prepared.shared_rust_modules.clone(),

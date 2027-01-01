@@ -12,6 +12,7 @@ use crate::{ByteRange, RustGrammarSyntaxKind as K, RustKeyword};
 
 #[derive(Default)]
 pub(in crate::static_analysis) struct Macros<'source> {
+    pub(super) argument_depth: usize,
     definitions: BTreeMap<&'source str, Vec<Definition>>,
     pub(in crate::static_analysis) rows: MacroRows,
 }
@@ -38,7 +39,7 @@ impl MacroRows {
 impl Macros<'_> {
     /// Records that the file brings `name` into scope.
     ///
-    /// Shadowing is file-wide and based on the written name. External glob imports,
+    /// Attribute shadowing is file-wide and based on the written name. External glob imports,
     /// nonstandard `#[macro_use] extern crate`, possibly with the attribute under
     /// `cfg_attr`, and body-less `#[macro_use] mod` items shadow every prelude name.
     /// Standard crate imports and `super`/`self`/`crate` globs are exempt. The latter
@@ -49,6 +50,16 @@ impl Macros<'_> {
         let named = RustPreludeMacros::named(name);
         if named != RustPreludeMacros::NONE {
             self.rows.shadowed.push(named);
+        }
+    }
+
+    /// The implicit expression macros are unavailable under a changed prelude.
+    pub(super) fn shadow_expressions(&mut self, root: bool) {
+        self.rows.shadowed.push(RustPreludeMacros::EXPRESSIONS);
+        if root {
+            self.rows
+                .crate_shadowed
+                .push(RustPreludeMacros::EXPRESSIONS);
         }
     }
 
@@ -103,7 +114,10 @@ impl Kinds {
             let binds_argument = !attributes && simple_binding(definition, source).is_some();
             let scope = byte_range(scope.syntax_element())?;
             let start = byte_range(definition)?.start;
-            macros.shadow(name);
+            let attributes = RustPreludeMacros::named(name).attributes_only();
+            if attributes != RustPreludeMacros::NONE {
+                macros.rows.shadowed.push(attributes);
+            }
             let definitions = macros.definitions.entry(name).or_default();
             discard_ended(definitions, start);
             let definition = Definition {

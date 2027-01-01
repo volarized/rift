@@ -2537,3 +2537,252 @@ fn rust_primitive_implementations_can_name_a_foreign_trait_or_a_shadowing_type()
                 .is_some_and(|from| from.as_str() == format!("{ROOT}/types#str"))
     }));
 }
+
+#[test]
+fn rust_standard_expression_macros_resolve_calls_and_field_reads() {
+    let source = r#"
+pub fn leaf() -> u8 { 1 }
+pub struct P { pub x: u8 }
+pub fn b(p: P) {
+    assert_eq!(leaf(), p.x);
+    println!("{}", leaf());
+    let _ = vec![leaf()];
+}
+"#;
+    let result = rust(source);
+    assert_eq!(
+        call(&result, source, "leaf()"),
+        vec![format!("{ROOT}#leaf"); 3]
+    );
+    assert_eq!(
+        targets(&result, source, ReferenceRole::Read, "p.x"),
+        [format!("{ROOT}#P/x")]
+    );
+}
+
+#[test]
+fn rust_expression_macro_families_parse_their_expression_slots() {
+    for invocation in [
+        "assert!(leaf())",
+        "assert_ne!(false, leaf())",
+        "debug_assert!(leaf())",
+        "debug_assert_eq!(leaf(), true)",
+        "debug_assert_ne!(leaf(), false)",
+        r#"format!("{}", leaf())"#,
+        r#"print!("{}", leaf())"#,
+        r#"eprint!("{}", leaf())"#,
+        r#"eprintln!("{}", leaf())"#,
+        r#"write!(out, "{}", leaf())"#,
+        r#"writeln!(out, "{}", leaf())"#,
+        r#"panic!("{}", leaf())"#,
+        r#"todo!("{}", leaf())"#,
+        r#"unreachable!("{}", leaf())"#,
+        "matches!(leaf(), true)",
+        "matches!(1, x if leaf())",
+        "vec![leaf(); 2]",
+        "dbg!(dbg!(leaf()))",
+        r#"std::println!("{}", leaf())"#,
+    ] {
+        let source = format!("fn leaf() -> bool {{ true }} fn run() {{ let _ = {invocation}; }}");
+        let result = rust(&source);
+        assert_eq!(
+            call(&result, &source, "leaf()"),
+            [format!("{ROOT}#leaf")],
+            "{invocation}"
+        );
+    }
+}
+
+#[test]
+fn rust_opaque_macro_arguments_are_one_cut_per_nonempty_tree() {
+    let source = r"
+macro_rules! custom { ($($t:tt)*) => { 0 }; }
+macro_rules! println { ($($t:tt)*) => { 0 }; }
+fn leaf() {}
+fn run() {
+    let _ = custom!(leaf(), leaf());
+    let _ = custom!();
+    let _ = println!(leaf());
+    let _ = unknown!(leaf());
+    let _ = dbg!(leaf());
+}
+";
+    let result = rust(source);
+    assert_eq!(call(&result, source, "leaf()"), [format!("{ROOT}#leaf")]);
+    assert_eq!(
+        result
+            .omitted
+            .get(&rift_protocol::read::EdgeKind::References),
+        Some(&3)
+    );
+    assert_eq!(
+        result.omitted.get(&rift_protocol::read::EdgeKind::Calls),
+        Some(&2)
+    );
+}
+
+#[test]
+fn rust_macro_arguments_obey_parent_file_shadowing() {
+    let source = "pub fn leaf() {} pub fn run() { let _ = dbg!(leaf()); }";
+    for (prefix, count) in [("", 1), ("macro_rules! dbg { ($e:expr) => { () }; }", 0)] {
+        let root = format!("{prefix} mod child;");
+        let result = resolution(
+            "rust",
+            &[("src/lib.rs", &root), ("src/child.rs", source)],
+            &[MANIFEST],
+        );
+        assert_eq!(
+            super::calls(&result, "src/child.rs")
+                .filter(|edge| source_of(edge, source) == "leaf()")
+                .count(),
+            count,
+            "{prefix}"
+        );
+    }
+}
+
+#[test]
+fn rust_replaced_expression_macros_leave_opaque_arguments() {
+    for source in [
+        "fn leaf() {} fn run() { dbg!(leaf()); } use std::stringify as dbg;",
+        "#![no_implicit_prelude] fn leaf() {} fn run() { dbg!(leaf()); }",
+        "fn leaf() {} fn run() { install!(); dbg!(leaf()); }",
+        "fn leaf() {} fn run() { other::dbg!(leaf()); }",
+    ] {
+        let result = rust(source);
+        assert!(call(&result, source, "leaf()").is_empty(), "{source}");
+        assert_eq!(
+            result
+                .omitted
+                .get(&rift_protocol::read::EdgeKind::References),
+            Some(&1),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn rust_std_macro_qualifier_obeys_module_scope_and_raw_names() {
+    for qualifier in ["std", "r#std"] {
+        let source = format!(
+            r"
+mod inner {{
+    mod {qualifier} {{ pub use ::std::stringify as dbg; }}
+    fn hidden() {{}}
+    fn run() {{ std::dbg!(hidden()); }}
+}}
+fn leaf() {{}}
+fn run() {{ std::dbg!(leaf()); dbg!(leaf()); }}
+"
+        );
+        let result = rust(&source);
+        assert!(call(&result, &source, "hidden()").is_empty());
+        assert_eq!(
+            call(&result, &source, "leaf()"),
+            vec![format!("{ROOT}#leaf"); 2]
+        );
+        assert_eq!(
+            result
+                .omitted
+                .get(&rift_protocol::read::EdgeKind::References),
+            Some(&1)
+        );
+    }
+}
+
+#[test]
+fn rust_macro_definition_shadows_only_the_remaining_textual_scope() {
+    let source = r"
+fn leaf() {}
+fn prior() { dbg!(leaf()); }
+fn sibling() {
+    { macro_rules! dbg { ($e:expr) => { () }; } dbg!(leaf()); }
+    dbg!(leaf());
+}
+macro_rules! dbg { ($e:expr) => { () }; }
+fn later() { dbg!(leaf()); }
+";
+    let result = rust(source);
+    assert_eq!(
+        call(&result, source, "leaf()"),
+        vec![format!("{ROOT}#leaf"); 2]
+    );
+    assert_eq!(
+        result
+            .omitted
+            .get(&rift_protocol::read::EdgeKind::References),
+        Some(&2)
+    );
+    assert_eq!(call(&result, source, "dbg!(leaf())").len(), 2);
+}
+
+#[test]
+fn rust_standard_statement_keeps_nested_and_subsequent_macro_targets() {
+    let source = r#"
+macro_rules! pick { () => { 1 }; }
+fn run() { println!("{}", pick!()); let _ = pick!(); }
+fn opaque() { install!(); let _ = pick!(); }
+"#;
+    let result = rust(source);
+    assert_eq!(
+        call(&result, source, "pick!()"),
+        vec![format!("{ROOT}#pick"); 2]
+    );
+    assert_eq!(
+        result.omitted.get(&rift_protocol::read::EdgeKind::Calls),
+        Some(&3)
+    );
+}
+
+#[test]
+fn rust_matches_uses_the_complete_scrutinee_and_the_guard_payload() {
+    let source = r"
+struct B;
+impl B { fn ready(&self) -> bool { true } }
+struct C;
+impl C { fn ready(&self) -> bool { false } }
+enum E { V(B), W(C) }
+fn pick<A, D>() -> bool { true }
+fn run(e: E, b: C) {
+    let _ = matches!(pick::<u8, u16>(), true);
+    let _ = matches!(e, E::V(b) if b.ready());
+    let _ = b.ready();
+    let _ = stringify!(pick::<u8, u16>());
+}
+";
+    let result = rust(source);
+    assert_eq!(
+        call(&result, source, "pick::<u8, u16>()"),
+        [format!("{ROOT}#pick")]
+    );
+    let mut owners = call(&result, source, "b.ready()");
+    owners.sort();
+    assert_eq!(
+        owners,
+        [format!("{ROOT}#B/ready"), format!("{ROOT}#C/ready")]
+    );
+    assert_eq!(
+        result
+            .omitted
+            .get(&rift_protocol::read::EdgeKind::References),
+        Some(&1)
+    );
+}
+
+#[test]
+fn rust_format_args_requires_the_standard_macro() {
+    let source = r#"
+fn leaf() -> u8 { 1 }
+fn show() { let _ = format_args!("{}", leaf()); }
+macro_rules! format_args { ($($t:tt)*) => { () }; }
+fn hidden() { let _ = format_args!("{}", leaf()); }
+"#;
+    let result = rust(source);
+    assert_eq!(call(&result, source, "leaf()"), [format!("{ROOT}#leaf")]);
+    assert_eq!(
+        result
+            .omitted
+            .get(&rift_protocol::read::EdgeKind::References),
+        Some(&1)
+    );
+}

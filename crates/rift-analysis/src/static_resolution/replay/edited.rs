@@ -314,6 +314,7 @@ impl Source {
             && held.identity_path() == placement.identity_path()
             && held.module() == placement.module()
             && held.module_path() == placement.module_path()
+            && held.rust_inherited_macros() == placement.rust_inherited_macros()
             && held.rust_package() == placement.rust_package();
         if !is_placed_alike || !self.same_chain_modules(file) {
             return None;
@@ -381,6 +382,7 @@ impl Source {
             && held.identity_path() == placement.identity_path()
             && held.module() == placement.module()
             && held.module_path() == placement.module_path()
+            && held.rust_inherited_macros() == placement.rust_inherited_macros()
             && held.rust_package() == placement.rust_package()
             && held.logical_identity(".") == placement.logical_identity(".");
         if is_dependency || !is_placed_alike || !self.same_conditions(file) {

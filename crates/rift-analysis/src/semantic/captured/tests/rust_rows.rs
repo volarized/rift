@@ -579,6 +579,38 @@ fn a_function_a_macro_makes_leaves_the_rust_tables_of_the_last_publication() {
 }
 
 #[test]
+fn rust_child_arguments_follow_edits_to_inherited_macros() {
+    let child = (
+        "src/child.rs",
+        "pub fn leaf() {} pub fn run() { let _ = dbg!(leaf()); }",
+    );
+    let files = tree(&[("src/lib.rs", "mod child;"), child]);
+    let first = build(&files, &[APP], 1, None);
+    let calls = |view: &WorkspaceSemantics| {
+        view.static_occurrences()
+            .filter(|row| row.role == rift_core::ReferenceRole::Call)
+            .filter(|row| matches!(&row.target, rift_provider::NormalizedTarget::Symbol(id) if id.as_str().ends_with("#leaf")))
+            .count()
+    };
+    assert_eq!(calls(&first), 1);
+    let next = edited(
+        &files,
+        &Edit {
+            name: "the parent replaces dbg",
+            files: &[(
+                "src/lib.rs",
+                Some("macro_rules! dbg { ($e:expr) => { () }; } mod child;"),
+            )],
+            read_again: &[],
+        },
+    );
+    let warm = build(&next, &[APP], 2, Some(&first));
+    let cold = build(&next, &[APP], 2, None);
+    assert_equals_cold(&warm, &cold, "the parent replaces dbg");
+    assert_eq!(calls(&warm), 0);
+}
+
+#[test]
 fn shared_calls_reread_only_the_features_of_the_compiling_crate() {
     const LEFT: Text = (
         "left/Cargo.toml",

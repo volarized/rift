@@ -82,6 +82,10 @@ pub struct StaticRustMacroCall {
     pub range: ByteRange,
     /// Written macro name.
     pub name: ByteRange,
+    /// Nonempty token tree, including its delimiters.
+    pub arguments: Option<ByteRange>,
+    /// Standard macro required for the expression facts, empty for an opaque call.
+    pub expressions: RustPreludeMacros,
 }
 
 /// A Rust macro declaration's name, item and textual scope.
@@ -102,6 +106,8 @@ pub struct StaticRustMacroBarrier {
     pub item: ByteRange,
     /// Source region whose textual macro scope the item can change.
     pub scope: crate::document::ScopeRange,
+    /// Name of a module with an explicit outer `#[macro_use]`.
+    pub macro_use: Option<ByteRange>,
     /// Whether the scope is a block rather than a module or the file. An item added to a
     /// block can take a name that code in the block reads from outside it.
     pub block: bool,
@@ -116,22 +122,28 @@ pub struct StaticRustMacroBarrier {
 
 /// A set of standard prelude macros that Rust resolves by name, so an import or a local
 /// macro definition can replace them: `test`, `bench`, `global_allocator`, `derive` and
-/// the standard derives.
+/// the standard derives, and function-like macros with expression arguments.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
-pub struct RustPreludeMacros(u16);
+pub struct RustPreludeMacros(u64);
 
 const _: () = assert!(
     RustPreludeMacros::DERIVES as usize
         + <crate::RustStandardDerive as strum::VariantArray>::VARIANTS.len()
-        <= u16::BITS as usize
+        <= RustPreludeMacros::FUNCTIONS as usize
+        && RustPreludeMacros::FUNCTIONS as usize
+            + <crate::RustStandardMacro as strum::VariantArray>::VARIANTS.len()
+            < u64::BITS as usize
 );
 
 impl RustPreludeMacros {
     /// The empty set.
     pub const NONE: Self = Self(0);
     /// Every prelude macro name, including all standard derives.
-    pub const ALL: Self = Self(u16::MAX);
+    pub const ALL: Self = Self(u64::MAX);
+    const FUNCTIONS: u16 = 16;
+    pub(crate) const EXPRESSIONS: Self = Self(u64::MAX << Self::FUNCTIONS);
+    pub(crate) const STANDARD_ROOT: Self = Self(1 << 63);
     const DERIVES: u16 = 4;
 
     /// The prelude macro behind one attribute, if any.
@@ -156,10 +168,24 @@ impl RustPreludeMacros {
     /// The prelude macro an authored name replaces, if any.
     #[must_use]
     pub fn named(name: &str) -> Self {
+        let name = name.strip_prefix("r#").unwrap_or(name);
+        if name == "std" {
+            return Self::STANDARD_ROOT;
+        }
+        if let Some(function) = crate::RustStandardMacro::parse(name) {
+            return Self(1 << (Self::FUNCTIONS + function as u16));
+        }
         crate::RustAttribute::parse(name)
             .map(Self::attribute)
             .or_else(|| crate::RustStandardDerive::parse(name).map(Self::derive))
             .unwrap_or(Self::NONE)
+    }
+
+    /// Only attribute and derive names. Function-like macros defined in
+    /// this file replace the prelude from their declaration onwards.
+    #[must_use]
+    pub const fn attributes_only(self) -> Self {
+        Self(self.0 & !Self::EXPRESSIONS.0)
     }
 
     /// Adds every macro of `other`.
@@ -657,6 +683,8 @@ pub struct StaticRustUse {
     pub scope: crate::document::ScopeRange,
     /// Whether the path imports every visible member.
     pub glob: bool,
+    /// A named import can replace a standard expression macro throughout its scope.
+    pub shadow: RustPreludeMacros,
     /// Authored visibility on the use declaration; absent for a private import.
     pub visibility: Option<ByteRange>,
 }
@@ -711,6 +739,7 @@ impl StaticRustUse {
                 .collect::<Option<Vec<_>>>()?,
             scope: shift.scope(self.scope)?,
             glob: self.glob,
+            shadow: self.shadow,
             visibility: match self.visibility {
                 Some(range) => Some(shift.text(range)?),
                 None => None,
@@ -735,6 +764,7 @@ impl StaticRustMacroBarrier {
         Some(Self {
             item: shift.range(self.item)?,
             scope: shift.scope(self.scope)?,
+            macro_use: shift.optional(self.macro_use)?,
             ..*self
         })
     }
@@ -2102,7 +2132,7 @@ impl StaticFacts {
         &self.0.rust_root_macro_calls
     }
 
-    /// Authored Rust macro calls with a bare name.
+    /// Bare Rust macro calls and paths without an established root.
     #[must_use]
     pub fn rust_textual_macro_calls(&self) -> &[StaticRustMacroCall] {
         &self.0.rust_textual_macro_calls
@@ -2856,7 +2886,14 @@ impl StaticFacts {
         self.rust_root_macro_calls()
             .iter()
             .chain(self.rust_textual_macro_calls())
-            .all(|call| valid(call.range) && valid(call.name) && call.range.encloses(call.name))
+            .all(|call| {
+                valid(call.range)
+                    && valid(call.name)
+                    && call.range.encloses(call.name)
+                    && call
+                        .arguments
+                        .is_none_or(|args| valid(args) && call.range.encloses(args))
+            })
             && self.rust_macro_definitions().iter().all(|definition| {
                 valid(definition.name)
                     && valid(definition.item)
@@ -2866,6 +2903,9 @@ impl StaticFacts {
             })
             && self.rust_macro_barriers().iter().all(|barrier| {
                 valid(barrier.item)
+                    && barrier
+                        .macro_use
+                        .is_none_or(|name| valid(name) && barrier.item.encloses(name))
                     && Self::scope_valid(barrier.scope, valid)
                     && barrier.scope.encloses(barrier.item)
             })
