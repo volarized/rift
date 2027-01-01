@@ -80,7 +80,7 @@ const FLOOR_EDGES: &[(EdgeKind, usize)] = &[
     (EdgeKind::Calls, 256),
     (EdgeKind::Contains, 897),
     (EdgeKind::Extends, 7),
-    (EdgeKind::HasType, 194),
+    (EdgeKind::HasType, 187),
     (EdgeKind::Imports, 163),
     (EdgeKind::Overrides, 5),
     (EdgeKind::Reads, 760),

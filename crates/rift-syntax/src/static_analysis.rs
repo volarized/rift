@@ -298,7 +298,9 @@ pub struct StaticValue {
     pub range: ByteRange,
     /// Value inside the expression.
     pub value: ByteRange,
-    /// Other branch of a value selection.
+    /// Other branch of a selection or a related range specific to the form.
+    /// For an assertion or `satisfies`, the full written type if it describes
+    /// only the expression, including any type arguments.
     pub alternative: Option<ByteRange>,
     /// Syntactic form of the expression.
     pub kind: StaticValueKind,

@@ -66,6 +66,12 @@ fn test_yargs_static_collection_floors() -> Result<(), Box<dyn std::error::Error
             edge.target.candidate.owner.clone(),
         ));
     }
+    // Both branches initialize the cmd property with the cast itself.
+    assert!(pairs[&EdgeKind::HasType].iter().any(|(from, to)| {
+        from.as_str()
+            .ends_with("parse-command#parseCommand/$object-literal/cmd")
+            && to.as_str().ends_with("common-types#NotEmptyArray")
+    }));
     for (kind, floor) in FLOOR_EDGES {
         let count = pairs.get(kind).map_or(0, BTreeSet::len);
         assert!(
@@ -92,7 +98,7 @@ const FLOOR_EDGES: &[(EdgeKind, usize)] = &[
     (EdgeKind::Calls, 488),
     (EdgeKind::Contains, 1326),
     (EdgeKind::Extends, 3),
-    (EdgeKind::HasType, 577),
+    (EdgeKind::HasType, 562),
     (EdgeKind::Implements, 1),
     (EdgeKind::Imports, 116),
     (EdgeKind::Overrides, 14),

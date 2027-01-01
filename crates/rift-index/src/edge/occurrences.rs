@@ -1509,6 +1509,8 @@ fn ranges(
 }
 
 #[cfg(test)]
+mod type_edges;
+#[cfg(test)]
 mod whole_pass_tests;
 
 #[cfg(test)]

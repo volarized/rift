@@ -437,6 +437,15 @@ fn loop_kinds(grammar: &tree_sitter::Language) -> [u16; 4] {
     ]
 }
 
+/// A named part of an expression, skipping interleaved comments.
+fn expression_part(element: Node<'_>, position: usize) -> Option<Node<'_>> {
+    let mut cursor = element.walk();
+    element
+        .named_children(&mut cursor)
+        .filter(|child| !child.is_extra())
+        .nth(position)
+}
+
 impl Kinds {
     fn resolve_edge(
         grammar: &tree_sitter::Language,
@@ -574,7 +583,7 @@ impl Kinds {
         self.record_skippable(syntax_element, facts, function)?;
         self.record_reference(visited, source, facts, excluded)?;
         self.record_member(syntax_element, source, facts)?;
-        self.record_value(syntax_element, source, facts)?;
+        self.record_value(visited, source, facts)?;
         self.record_promise(syntax_element, source, facts)?;
         self.record_dynamic_value(syntax_element, source, facts)?;
         self.record_pattern_values(syntax_element, source, facts)?;
@@ -1547,13 +1556,52 @@ impl Kinds {
         Ok(())
     }
 
+    /// Only parentheses may separate a cast from the declaration it types.
+    /// For a `JSDoc` cast the visit is the comment beside the expression.
+    fn initializes_declaration<'tree>(
+        &self,
+        mut visited: Visited<'_, 'tree>,
+        mut value: Node<'tree>,
+    ) -> bool {
+        while let Some(parent) = visited.parent() {
+            let outer = parent.syntax_element();
+            let id = outer.kind_id();
+            if id == self.parenthesized {
+                visited = parent;
+                value = outer;
+                continue;
+            }
+            if self.default_patterns.contains(&id) {
+                return outer.child_by_field_id(self.right) == Some(value);
+            }
+            let untyped_parameter = self.parameter_wrappers.contains(&id)
+                && self
+                    .type_field
+                    .and_then(|field| outer.child_by_field_id(field))
+                    .is_none();
+            let declaration = id == self.variable
+                || id == self.object_literal[1]
+                || untyped_parameter
+                || matches!(
+                    EcmaScriptNodeKind::parse(outer.kind()),
+                    Some(
+                        EcmaScriptNodeKind::FieldDefinition
+                            | EcmaScriptNodeKind::PublicFieldDefinition
+                    )
+                );
+            return declaration && outer.child_by_field_id(self.value) == Some(value);
+        }
+        false
+    }
+
     fn record_value(
         &self,
-        element: Node<'_>,
+        visited: Visited<'_, '_>,
         source: &str,
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
         use super::{StaticValue, StaticValueKind as Form};
+        let element = visited.syntax_element();
         if element.has_error() {
             return Ok(());
         }
@@ -1582,18 +1630,17 @@ impl Kinds {
         let (value, alternative) = match kind {
             Form::Assertion => {
                 let written = if EcmaScriptNodeKind::TypeAssertion.matches(element.kind()) {
-                    element
-                        .named_child(0)
-                        .and_then(|arguments| arguments.named_child(0))
+                    expression_part(element, 0).and_then(|arguments| expression_part(arguments, 0))
                 } else {
-                    element.named_child(1)
+                    expression_part(element, 1)
                 };
-                // As in an annotation, a generic type is read by its name.
+                // Inference uses the name. References cover the type arguments too.
                 (
                     written.and_then(|written| self.type_or_its_name(written)),
-                    None,
+                    written.filter(|_| !self.initializes_declaration(visited, element)),
                 )
             }
+            Form::Satisfies => (expression_part(element, 0), expression_part(element, 1)),
             Form::Conditional => (
                 element.child_by_field_name("consequence"),
                 element.child_by_field_name("alternative"),

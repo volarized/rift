@@ -16,6 +16,7 @@ pub(super) struct Scopes {
     values: BTreeMap<ByteRange, Option<usize>>,
     classes: EnclosingDefinitions<usize>,
     definitions: EnclosingDefinitions<usize>,
+    expression_types: EnclosingDefinitions<ByteRange>,
     callables: EnclosingDefinitions<usize>,
     /// Every arrow function and function expression, named or not.
     pub(super) function_values: EnclosingDefinitions<ByteRange>,
@@ -90,6 +91,7 @@ impl Scopes {
             classes: crate::EnclosingDefinitions::new(classes),
             deferred,
             definitions: crate::EnclosingDefinitions::new(definitions),
+            expression_types: expression_types(file, work),
             function_values,
             callables: crate::EnclosingDefinitions::new(callables),
             functions: crate::EnclosingDefinitions::new(functions),
@@ -119,6 +121,16 @@ impl Scopes {
     ) -> Option<&'source SyntaxSymbol> {
         let ordinal = self.values.get(&scope).copied().flatten()?;
         file.document.facts.symbols().get(ordinal)
+    }
+
+    /// The written type belongs to an expression inside the declaration.
+    /// A property declared inside a type literal keeps its own signature.
+    pub(super) fn expression_type(&self, file: &File<'_>, range: ByteRange) -> bool {
+        let Some(written) = self.expression_types.resolve(range.start, range.end) else {
+            return false;
+        };
+        self.definition(file, range.start, range.end)
+            .is_none_or(|owner| !written.encloses(owner.range))
     }
 
     pub(super) fn class<'source>(
@@ -162,6 +174,7 @@ impl Scopes {
         use get_size2::GetSize as _;
         let (classes, tracker) = self.classes.get_heap_size_with_tracker(tracker);
         let (definitions, tracker) = self.definitions.get_heap_size_with_tracker(tracker);
+        let (expression_types, tracker) = self.expression_types.get_heap_size_with_tracker(tracker);
         let (callables, tracker) = self.callables.get_heap_size_with_tracker(tracker);
         let (function_values, tracker) = self.function_values.get_heap_size_with_tracker(tracker);
         let (functions, tracker) = self.functions.get_heap_size_with_tracker(tracker);
@@ -169,6 +182,7 @@ impl Scopes {
         let (deferred, tracker) = self.deferred.get_heap_size_with_tracker(tracker);
         let bytes = classes
             .saturating_add(definitions)
+            .saturating_add(expression_types)
             .saturating_add(callables)
             .saturating_add(function_values)
             .saturating_add(functions)
@@ -201,6 +215,21 @@ impl File<'_> {
         let body = *self.javascript_class_bodies.get(&symbol.name_range?)?;
         symbol.body_range?.encloses(body).then_some(body)
     }
+}
+
+fn expression_types(file: &File<'_>, work: &mut Work) -> EnclosingDefinitions<ByteRange> {
+    use rift_syntax::StaticValueKind;
+    EnclosingDefinitions::new(file.facts.values().iter().filter_map(|value| {
+        if !matches!(
+            value.kind,
+            StaticValueKind::Assertion | StaticValueKind::Satisfies
+        ) {
+            return None;
+        }
+        work.charge();
+        let written = value.alternative?;
+        Some((written.start, written.end, written))
+    }))
 }
 
 fn deferred_scopes(file: &File<'_>, work: &mut Work) -> crate::EnclosingDefinitions<ByteRange> {

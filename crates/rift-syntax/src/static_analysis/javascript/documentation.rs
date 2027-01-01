@@ -11,7 +11,10 @@ use crate::{EcmaScriptDocTag, EcmaScriptKeyword};
 use rift_error::RiftError;
 use tree_sitter::Node;
 
-use super::super::{StaticBindingKind, StaticDeclaredReturn, StaticFactsParts, StaticReference};
+use super::super::{
+    StaticBindingKind, StaticDeclaredReturn, StaticFactsParts, StaticReference, StaticValue,
+    StaticValueKind,
+};
 use super::{Kinds, byte_range};
 use crate::ByteRange;
 use crate::extract::Visited;
@@ -44,6 +47,18 @@ impl EcmaScriptDocTag {
     pub fn declares_type_in(comment: &str) -> bool {
         tags(comment, 0).any(|tag| matches!(tag.kind, Self::Typedef | Self::Callback))
     }
+}
+
+/// A cast may be the leading operand of a longer expression, as in `(v).n`.
+fn cast_operand(mut value: Node<'_>) -> Option<Node<'_>> {
+    while !EcmaScriptNodeKind::ParenthesizedExpression.matches(value.kind()) {
+        let first = super::expression_part(value, 0)?;
+        if first.start_byte() != value.start_byte() {
+            return None;
+        }
+        value = first;
+    }
+    Some(value)
 }
 
 impl Kinds {
@@ -123,6 +138,23 @@ impl Kinds {
         for tag in tags(text, range.start) {
             if let Some(written) = tag.written {
                 record_type_references(source, written, documentation, facts)?;
+                // A JSDoc cast precedes a parenthesized expression.
+                if tag.kind == EcmaScriptDocTag::Type
+                    && let Some(expression) = comment.next_named_sibling()
+                    && let Some(value) = cast_operand(expression)
+                {
+                    facts.values.push(StaticValue {
+                        range: ByteRange {
+                            start: range.start,
+                            end: byte_range(value)?.end,
+                        },
+                        value: written,
+                        alternative: (expression != value
+                            || !self.initializes_declaration(visited, value))
+                        .then_some(written),
+                        kind: StaticValueKind::Assertion,
+                    });
+                }
             }
         }
         Ok(())

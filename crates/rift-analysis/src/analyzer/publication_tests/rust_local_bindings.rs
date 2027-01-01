@@ -1301,6 +1301,28 @@ impl Counter {
 }
 
 #[test]
+fn blanket_impl_uses_its_type_parameter() {
+    let source = "pub trait Mark {} impl<T: Copy> Mark for T {}";
+    let result = analyze(source);
+    let parameter = declaration_at(&result, source, "T: Copy");
+    let owner = result
+        .declarations
+        .iter()
+        .find(|row| row.syntax_element_kind.as_deref() == Some("impl_item"))
+        .expect("blanket implementation");
+    let start = position(source, "T {}");
+    assert!(result.edges.iter().any(|edge| {
+        edge.kinds == [EdgeKind::HasType]
+            && edge.from == owner.symbol
+            && edge.to == parameter.symbol
+            && edge
+                .occurrence
+                .as_ref()
+                .is_some_and(|site| (site.range.start, site.range.end) == (start, start + 1))
+    }));
+}
+
+#[test]
 fn package_rust_generic_parameters_keep_their_physical_item_scopes() {
     let source = "pub struct Pair<T>(T);
 impl<T> Pair<T> {
