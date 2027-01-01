@@ -18,7 +18,6 @@ const PACKAGE_INDEX_SCHEMA_PATH: &str = "public/package-index.schema.json";
 const PLUGIN_DIR_DEFAULT: &str = "plugins/claude";
 const PLUGIN_MANIFEST_PATH: &str = ".claude-plugin/plugin.json";
 const PLUGIN_SKILL_PATH: &str = "skills/rift/SKILL.md";
-const PLUGIN_TOOLS_PATH: &str = "skills/rift/references/tools.md";
 const USAGE: &str = "usage: rift-schema-export [--check] [--docs | --plugin | --analyzer-manifest | --global-contract] [OUTPUT_DIR] [PLUGIN_DIR]";
 const REGENERATE_COMMAND: &str = "just generate";
 
@@ -35,7 +34,7 @@ pub enum ExportError {
         /// Argument as given.
         argument: String,
     },
-    /// The skill decision table names a tool the served surface lacks.
+    /// The skill shows a call of a tool the served surface lacks.
     TemplateToolMissing {
         /// Missing tool name.
         name: &'static str,
@@ -84,7 +83,7 @@ impl fmt::Display for ExportError {
             ),
             Self::TemplateToolMissing { name } => write!(
                 formatter,
-                "the skill decision table names `{name}` but the served surface does not carry it; align the table in the skill module with the tool router"
+                "the skill shows a call of `{name}` but the served surface does not carry it; align the scenarios in the skill module with the tool router"
             ),
             Self::AnalyzerManifest { source } => write!(formatter, "{source}"),
             Self::GlobalContract { source } => write!(formatter, "{source}"),
@@ -247,14 +246,7 @@ fn run_plugin(request: &ExportRequest) -> Result<(), ExportError> {
             request.plugin_dir.join(PLUGIN_MANIFEST_PATH),
             skill::plugin_manifest(),
         ),
-        (
-            request.plugin_dir.join(PLUGIN_SKILL_PATH),
-            generated.skill_md,
-        ),
-        (
-            request.plugin_dir.join(PLUGIN_TOOLS_PATH),
-            generated.tools_md,
-        ),
+        (request.plugin_dir.join(PLUGIN_SKILL_PATH), generated),
     ];
     write_documents(request.check, &documents)
 }

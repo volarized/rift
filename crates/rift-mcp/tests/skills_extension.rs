@@ -56,7 +56,7 @@ async fn skills_extension_serves_generated_files_and_refuses_unknown_skills() ->
     assert_eq!(serde_json::to_value(&got)?["resultType"], "complete");
 
     let generated = generate(&rift_mcp::schema::tool_listing(), SkillForm::Installed)?;
-    assert!(generated.skill_md.starts_with(&format!(
+    assert!(generated.starts_with(&format!(
         "---\nname: {}\ndescription: {}\n---\n",
         skill.frontmatter.name,
         json!(skill.frontmatter.description),
@@ -64,19 +64,12 @@ async fn skills_extension_serves_generated_files_and_refuses_unknown_skills() ->
     let SkillResources::Files(files) = &skill.resources else {
         return Err("static skill files".into());
     };
-    assert_eq!(files.len(), 2);
-    for (file, (uri, expected)) in files.iter().zip([
-        ("skill://rift/SKILL.md", generated.skill_md),
-        ("skill://rift/references/tools.md", generated.tools_md),
-    ]) {
-        assert_eq!(file.uri, uri);
-        verify_file(&client, file, &expected).await?;
-    }
-    for uri in [
-        "skill://missing/SKILL.md",
-        "skill://rift/references/tools.md",
-        "skill://rift/../SKILL.md",
-    ] {
+    let [file] = files.as_slice() else {
+        return Err("one skill file".into());
+    };
+    assert_eq!(file.uri, "skill://rift/SKILL.md");
+    verify_file(&client, file, &generated).await?;
+    for uri in ["skill://missing/SKILL.md", "skill://rift/../SKILL.md"] {
         let error = refusal(client.get_skill(GetSkillRequestParams::new(uri)).await)?;
         assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
     }

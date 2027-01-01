@@ -167,6 +167,32 @@ pub(crate) enum SymbolFixture {
     CasePairs,
     /// Hits whose addresses name another language, which the client refuses.
     InvalidIdentity,
+    /// The package named in the agent skill.
+    Itoa,
+}
+
+impl SymbolFixture {
+    fn package(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Itoa => ("cargo", "itoa", "1.0.15"),
+            _ => COLLECTED,
+        }
+    }
+
+    fn unit(self) -> &'static str {
+        match self {
+            Self::Itoa => "rift://source?namespace=cargo&package=itoa&path=src/lib.rs",
+            _ => COLLECTED_UNIT,
+        }
+    }
+
+    fn source(self) -> &'static str {
+        match self {
+            Self::Itoa => "pub fn Buffer() {}\n",
+            Self::CasePairs => CASE_SOURCE,
+            Self::Valid | Self::InvalidIdentity => COLLECTED_SOURCE,
+        }
+    }
 }
 
 /// Raw edge operations the fixture advertises.
@@ -547,7 +573,12 @@ async fn global_handler(
     if path.ends_with("/symbols") {
         state.hold_read().await;
         state.hold_later_symbols().await;
-        if options.rust_standard_library {
+        if options.rust_standard_library
+            && (!matches!(options.symbol, SymbolFixture::Itoa)
+                || body["revision"]
+                    .as_str()
+                    .is_some_and(|revision| revision.starts_with("pkg:stdlib/")))
+        {
             return standard_library_response(&state, &body);
         }
         if options.refused_symbol.is_some_and(|named| {
@@ -1137,7 +1168,11 @@ fn symbol_metadata(fixture: SymbolFixture, id: &str) -> Value {
 /// The release revision the global API answers a package or runtime symbol `fqdn` at: the one
 /// release the fixture collected of its owner.
 fn release_revision(id: &str) -> Value {
-    let (manager, name, version) = COLLECTED;
+    let (manager, name, version) = if id == collected_identity(SymbolFixture::Itoa, "Buffer") {
+        SymbolFixture::Itoa.package()
+    } else {
+        COLLECTED
+    };
     let (owner, version) = NAMED_POSITIONS
         .iter()
         .find(|named| named_identity(named) == id)
@@ -1170,10 +1205,8 @@ fn source_fixture_text(id: &str, fixture: SymbolFixture) -> String {
         GREETING_SOURCE.to_owned()
     } else if id == named_identity(&NAMED_POSITIONS[2]) {
         GREETING_MODEL_SOURCE.to_owned()
-    } else if matches!(fixture, SymbolFixture::CasePairs) {
-        CASE_SOURCE.to_owned()
     } else {
-        COLLECTED_SOURCE.to_owned()
+        fixture.source().to_owned()
     }
 }
 
@@ -1355,11 +1388,7 @@ fn syntax_fixture(fixture: SymbolFixture, request: &Value) -> Option<Value> {
         .iter()
         .copied()
         .find(|name| collected_identity(fixture, name) == id)?;
-    let source = if matches!(fixture, SymbolFixture::CasePairs) {
-        CASE_SOURCE
-    } else {
-        COLLECTED_SOURCE
-    };
+    let source = fixture.source();
     let item = format!("pub fn {name}() {{}}");
     let start = source.find(&item)?;
     let parts = [
@@ -1375,7 +1404,7 @@ fn syntax_fixture(fixture: SymbolFixture, request: &Value) -> Option<Value> {
         .map(|(index, (kind, offset, source))| {
             let syntax_element_start = start + offset;
             let mut syntax_element = json!({
-                "index": index, "unit": COLLECTED_UNIT, "language": "rust",
+                "index": index, "unit": fixture.unit(), "language": "rust",
                 "kind": kind,
                 "range": {"start": syntax_element_start, "end": syntax_element_start + source.len()},
                 "source": source,
@@ -1468,16 +1497,17 @@ fn runtime_syntax_fixture(request: &Value) -> Value {
 /// source order. [`BODY_MATCH_QUERY`] answers `beacon` as a body match. A publication
 /// change adds `publication_changed`.
 fn search_page(fixture: SymbolFixture, request: &Value, publication_changed: bool) -> Value {
+    let (_, name, version) = fixture.package();
     if request
         .pointer("/context/packages")
         .and_then(Value::as_array)
         .is_some_and(|packages| {
             packages.iter().any(|package| {
-                package["name"] == COLLECTED.1
+                package["name"] == name
                     && package
                         .get("version")
                         .and_then(Value::as_str)
-                        .is_some_and(|version| version != COLLECTED.2)
+                        .is_some_and(|asked| asked != version)
             })
         })
     {
@@ -1623,6 +1653,7 @@ fn declaration_range(source: &str, declaration: &str) -> std::ops::Range<usize> 
 /// Original declarations carried by the selected collection.
 fn fixture_declarations(fixture: SymbolFixture) -> &'static [&'static str] {
     match fixture {
+        SymbolFixture::Itoa => &["Buffer"],
         SymbolFixture::CasePairs => &CASE_DECLARATIONS,
         SymbolFixture::Valid | SymbolFixture::InvalidIdentity => &DECLARATIONS,
     }
@@ -1669,7 +1700,7 @@ const fn class_wire(class: IdentifierMatchClass) -> (&'static str, &'static str)
 }
 
 pub(crate) fn collected_identity(fixture: SymbolFixture, declaration: &str) -> String {
-    let (_, name, _) = COLLECTED;
+    let (_, name, _) = fixture.package();
     let language = if matches!(fixture, SymbolFixture::InvalidIdentity) {
         "python"
     } else {
@@ -1690,14 +1721,10 @@ pub(crate) fn collected_identity(fixture: SymbolFixture, declaration: &str) -> S
 
 /// One original declaration with its canonical package identity and physical source unit.
 pub(crate) fn collected_hit(fixture: SymbolFixture, declaration: &str, with_source: bool) -> Value {
-    let source = match fixture {
-        SymbolFixture::CasePairs => CASE_SOURCE,
-        SymbolFixture::Valid | SymbolFixture::InvalidIdentity => COLLECTED_SOURCE,
-    };
+    let source = fixture.source();
     let range = declaration_range(source, declaration);
     let line = source[..range.start].matches('\n').count() + 1;
-    let (manager, name, version) = COLLECTED;
-    let package = package_value((manager, name, version));
+    let package = package_value(fixture.package());
     let mut hit = json!({
         "package": package,
         "symbol": {
@@ -1712,7 +1739,7 @@ pub(crate) fn collected_hit(fixture: SymbolFixture, declaration: &str, with_sour
                 "source_kind": "authored"
             }
         },
-        "unit": COLLECTED_UNIT,
+        "unit": fixture.unit(),
         "range": {"start": range.start, "end": range.end},
         "line": line
     });

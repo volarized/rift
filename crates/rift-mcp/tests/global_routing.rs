@@ -3268,3 +3268,139 @@ async fn shared_empty_collection_passes_native_stats_validation() -> TestResult 
     ));
     Ok(())
 }
+
+/// Writes the example project and its linked worktree before the server starts.
+fn agent_skill_worktree(endpoint: &str) -> TestResult<(tempfile::TempDir, std::path::PathBuf)> {
+    use rift_history::fixture::{commit_all, git, init};
+
+    let directory = tempfile::tempdir()?;
+    let main = directory.path().join("example-project");
+    let agent = directory.path().join("agent-a");
+    fs::create_dir_all(main.join("src"))?;
+    init(&main);
+    fs::write(
+        main.join("Cargo.toml"),
+        "[package]\nname = 'example-project'\nversion = '0.1.0'\n",
+    )?;
+    fs::write(
+        main.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = '1.98.1'\n",
+    )?;
+    fs::write(
+        main.join("src/lib.rs"),
+        "pub fn load() { let _ = std::fs::read_to_string(\"a\"); }\n",
+    )?;
+    fs::write(
+        main.join("rift.toml"),
+        format!(
+            "{}[global]\nenabled = true\nendpoint = {:?}\nattempts = 1\n",
+            crate::hermetic_search::HERMETIC_TABLES,
+            endpoint,
+        ),
+    )?;
+    commit_all(&main, "add source files");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            agent.to_str().ok_or("worktree path")?,
+            "HEAD",
+        ],
+    );
+    Ok((directory, agent))
+}
+
+/// The agent skill's global reads use the linked worktree's dependency and runtime context.
+#[tokio::test]
+async fn global_calls_from_the_agent_skill() -> TestResult {
+    let fixture = GlobalFixture::start_with(FixtureOptions {
+        symbol: SymbolFixture::Itoa,
+        rust_standard_library: true,
+        ..FixtureOptions::default()
+    })
+    .await?;
+    let (_directory, agent) = agent_skill_worktree(&fixture.endpoint)?;
+    let (client, task) = workspace_client::served_root_unsettled(&agent).await?;
+    workspace_client::await_worktree_ready(&client, "worktree=agent-a").await?;
+
+    let skill = include_str!("../../../plugins/claude/skills/rift/SKILL.md");
+    let (_, section) = skill
+        .split_once("## Look into a dependency or the standard library\n")
+        .ok_or("dependency section")?;
+    let (_, block) = section.split_once("```text\n").ok_or("call block")?;
+    let (calls, _) = block.split_once("\n```").ok_or("end of call block")?;
+    let mut answers = Vec::new();
+    for call in calls.lines() {
+        let (tool, arguments) = call.split_once(' ').ok_or("tool and arguments")?;
+        let arguments: Value = serde_json::from_str(arguments)?;
+        let answer = call_retrying_acceptance(&client, tool_request(tool, &arguments)).await?;
+        answers.push((tool, answer));
+    }
+    let [
+        ("symbols", library_answer),
+        ("search", search_answer),
+        ("symbols", package_answer),
+    ] = answers.as_slice()
+    else {
+        return Err(format!("expected the three dependency calls, got {answers:?}").into());
+    };
+
+    let requests = fixture.requests().await;
+    let package = "rift://symbol/rust/itoa#Buffer";
+    let library = "rift://symbol/rust/std/fs#read_to_string";
+    let rows = workspace_client::query::rows(search_answer)?;
+    assert_eq!(rows.len(), 1, "{search_answer}");
+    assert_eq!(workspace_client::query::iri(&rows[0], "s")?, package);
+
+    for (answer, symbol, source, path) in [
+        (
+            library_answer,
+            library,
+            "namespace=stdlib",
+            "core/src/fs.rs",
+        ),
+        (package_answer, package, "package=itoa", "src/lib.rs"),
+    ] {
+        assert_eq!(answer["symbols"][0]["symbol"], symbol, "{answer}");
+        let place = &answer["symbols"][0]["sources"][0];
+        assert!(
+            place["source"]
+                .as_str()
+                .is_some_and(|uri| uri.contains(source)),
+            "{answer}\n{requests:?}"
+        );
+        assert_eq!(place["path"], path, "{answer}");
+    }
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.path().ends_with("/search")
+                && request
+                    .body
+                    .as_ref()
+                    .is_some_and(|body| body["query"] == "Buffer"
+                        && body["context"]["packages"]
+                            == json!([{"manager":"cargo","registry":"crates.io","name":"itoa"}]))),
+        "{requests:?}"
+    );
+    for (symbol, version) in [
+        (package, "pkg:cargo/itoa@1.0.15"),
+        (library, "pkg:stdlib/rust@1.98.1"),
+    ] {
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.path().ends_with("/symbols")
+                    && request
+                        .body
+                        .as_ref()
+                        .is_some_and(|body| body["revision"] == version && body["fqdn"] == symbol)),
+            "{requests:?}"
+        );
+    }
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}

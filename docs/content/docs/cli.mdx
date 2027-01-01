@@ -184,13 +184,11 @@ including the main worktree, the database is `.rift/metrics`.
 
 ## rift configure
 
-`rift configure skill` writes Rift's skill, `SKILL.md` with its `references/tools.md` sidecar,
-into an agent's skills folder. `rift configure mcp` registers `rift mcp` as a stdio MCP server in
+`rift configure skill` writes Rift's skill, `SKILL.md`, into an agent's skills folder. `rift configure mcp` registers `rift mcp` as a stdio MCP server in
 the agent's MCP configuration. Rerun both after every Rift upgrade.
 
 A client that supports the MCP Skills extension needs no skill step: `rift mcp` declares
-`io.modelcontextprotocol/skills` and serves the same skill at `skill://rift/SKILL.md`, with its
-sidecar at `skill://rift/references/tools.md`.
+`io.modelcontextprotocol/skills` and serves the same skill at `skill://rift/SKILL.md`.
 
 `--agent` takes a comma-separated list and writes into each agent's own project locations:
 

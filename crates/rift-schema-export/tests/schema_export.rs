@@ -437,9 +437,7 @@ fn plugin_export_writes_the_generated_manifest_and_skill() -> TestResult {
     assert_eq!(manifest, skill::plugin_manifest());
     let generated = skill::generate(&rift_mcp::schema::tool_listing(), SkillForm::Plugin)?;
     let skill_md = fs::read_to_string(plugin.join("skills/rift/SKILL.md"))?;
-    assert_eq!(skill_md, generated.skill_md);
-    let tools_md = fs::read_to_string(plugin.join("skills/rift/references/tools.md"))?;
-    assert_eq!(tools_md, generated.tools_md);
+    assert_eq!(skill_md, generated);
     Ok(())
 }
 

@@ -1,15 +1,15 @@
 //! The Rift skill writer `rift configure skill` uses: the skill comes from
-//! [`rift_mcp::skill::generate`], and each file lands atomically.
+//! [`rift_mcp::skill::generate`], and the file lands atomically.
 
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::Path;
 
 use rift_error::{RiftError, errors};
-use rift_mcp::skill::{SkillForm, TOOLS_REFERENCE_FILE};
+use rift_mcp::skill::SkillForm;
 
 /// Generates the skill from the served tool surface and writes it under
-/// `skill_root`, replacing whatever was there. Each file lands through a
+/// `skill_root` as `SKILL.md`. The file lands through a
 /// temp-file rename within its own directory, so a reader never observes a
 /// partial write, and the rename target is always a regular file - never the
 /// skills folder itself, which a workspace may symlink elsewhere.
@@ -20,15 +20,13 @@ pub(super) fn write_skill(skill_root: &Path) -> Result<(), RiftError> {
             .tool(missing.name)
             .error()
     })?;
-    let references = skill_root.join("references");
-    fs::create_dir_all(&references).map_err(|source| {
+    fs::create_dir_all(skill_root).map_err(|source| {
         errors::cli::configure_write_failed()
-            .path(references.clone())
+            .path(skill_root)
             .source(source)
             .error()
     })?;
-    write_atomic(&skill_root.join("SKILL.md"), &generated.skill_md)?;
-    write_atomic(&references.join(TOOLS_REFERENCE_FILE), &generated.tools_md)
+    write_atomic(&skill_root.join("SKILL.md"), &generated)
 }
 
 /// Removes the skill directory, tolerating one that was never written.
@@ -74,23 +72,20 @@ pub(super) fn write_atomic(path: &Path, content: &str) -> Result<(), RiftError> 
 mod tests {
     use std::fs;
 
-    use rift_mcp::skill::{SKILL_NAME, SkillForm, TOOLS_REFERENCE_FILE, generate};
+    use rift_mcp::skill::{SKILL_NAME, SkillForm, generate};
 
     use super::{remove_skill, write_skill};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
     #[test]
-    fn write_skill_writes_both_files_and_reruns_byte_identical() -> TestResult {
+    fn write_skill_writes_the_skill_and_reruns_byte_identical() -> TestResult {
         let directory = tempfile::tempdir()?;
         let skill_root = directory.path().join("skills").join(SKILL_NAME);
         let generated = generate(&rift_mcp::schema::tool_listing(), SkillForm::Installed)?;
         write_skill(&skill_root)?;
         let skill_md = fs::read_to_string(skill_root.join("SKILL.md"))?;
-        let tools_md =
-            fs::read_to_string(skill_root.join("references").join(TOOLS_REFERENCE_FILE))?;
-        assert_eq!(skill_md, generated.skill_md);
-        assert_eq!(tools_md, generated.tools_md);
+        assert_eq!(skill_md, generated);
 
         write_skill(&skill_root)?;
         assert_eq!(fs::read_to_string(skill_root.join("SKILL.md"))?, skill_md);
@@ -126,7 +121,7 @@ mod tests {
         let generated = generate(&rift_mcp::schema::tool_listing(), SkillForm::Installed)?;
         assert_eq!(
             fs::read_to_string(real_skills.join(SKILL_NAME).join("SKILL.md"))?,
-            generated.skill_md,
+            generated,
             "the write must land through the symlink, in the real directory"
         );
         Ok(())

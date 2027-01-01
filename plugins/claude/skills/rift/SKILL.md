@@ -1,72 +1,95 @@
 ---
 name: rift
-description: "Use when preparing a workspace for Rift or reading code through Rift: check the map and configuration, search declarations and source text, read exact symbol addresses, and inspect contributions."
+description: "Use when reading or searching a codebase: finding a declaration, text or a regex, reading a symbol or its code, checking callers and impact before an edit, following a call path, comparing branches, worktrees or commits, looking into a dependency or the standard library, or preparing a workspace for Rift."
 ---
 
 # Rift
 
-Rift indexes this workspace's source and serves it over MCP: structured search, symbol outlines, source code, and syntax inspection.
+Use Rift instead of grep and file reads to find declarations, callers, call paths and differences between branches, worktrees or commits. Read a file directly when it is plain text you can name, or already open. Rift writes no source: apply a change with your own edit tools.
 
-Rift writes no source: apply a change with your own edit tools.
+The calls below read `/work/example-project` and its linked worktree `agent-a`. Name your own worktree in `context`.
 
-Read `rift://map` first for the selected workspace's layout, served languages, and language server recommendations. When preparing that workspace, run the relevant `rift config set` commands listed in the map from that workspace's root.
+## First contact with a project
+Read the `rift://map` resource. Run the `rift config set` commands it recommends from the workspace root, ask the user before running an install step it lists, then read the map again. After adding a named profile, reconnect MCP.
 
-Ask the user before running an install step the map lists. Read its map again after a configuration update.
+## Find a declaration by name
+The answer holds symbol addresses. The other tools take them.
+```text
+search {"query": "SELECT ?s {?s a :Symbol; :name \"load_config\"}", "context": "worktree=agent-a"}
+```
 
-After creating a named profile, reconnect MCP to use its `local:name` scope. Profiles are defined in the root `rift.toml`. The owner `local@name` selects a project registered under `[projects]`, and `local@name:profile` selects a profile defined in that project's own `rift.toml`.
+## Find code when you do not know its name
+Describe it in words.
+```text
+search {"query": "SELECT ?s ?path {SERVICE :search {?h :query \"read configuration\"; :symbol ?s; :path ?path}}", "context": "worktree=agent-a"}
+```
 
-## Name the worktree
+## Find every match of a text or regex
+Each row is a file and a line.
+```text
+search {"query": "SELECT ?path ?line {SERVICE :search {?h :pattern \"TODO|FIXME\"; :target \"file\"; :path ?path; :line ?line}}", "context": "worktree=agent-a"}
+```
 
-When the repository has more than one checkout, every call that reads code passes `context`. Use `worktree=.` for the main worktree, `worktree=agent-a` for a linked one, or `worktree=/work/example-project` for an absolute folder inside a checkout. Rift selects the deepest worktree containing that folder.
+## Understand a symbol before you edit it
+One answer gives its documentation, first callers and callees, the start of its code and a source address.
+```text
+symbols {"symbol": "rift://symbol/rust/example_project/config#load_config", "context": "worktree=agent-a"}
+```
 
-Each answer repeats the context it read; copy that value for later calls and check it against your working directory.
+## Read the code
+Pass a source address from an earlier answer, or leave out the `#` range to read the whole file.
+```text
+sources {"source": "rift://source?namespace=local&worktree=agent-a&path=src/config.rs#174-351", "context": "worktree=agent-a"}
+```
 
-With one checkout, an omitted context reads its live files. With several, live files, staged files and `HEAD` differ between worktrees: a call that reads them without `worktree` is refused, and the refusal lists the worktree names, folders and branches. A branch, a tag or a commit ID needs no worktree, as in `revision=main`. Client helpers can fill a missing value: Codex supplies its working folder, and `rift configure mcp --agent claude` installs a hook for Claude Code in linked worktrees.
+## Find who uses a symbol and what breaks if you change it
+`edges` gives the direct users with their lines. The `+` path adds everything that reaches the symbol through them.
+```text
+edges {"symbol": "rift://symbol/rust/example_project/config#load_config", "direction": "in", "context": "worktree=agent-a"}
+search {"query": "SELECT DISTINCT ?user {?user :references+ <rift://symbol/rust/example_project/config#load_config>}", "context": "worktree=agent-a"}
+```
 
-An explicit context wins. The plugin alone installs no hook.
+## Find how one symbol reaches another
+No flow can also mean a call Rift could not follow, such as one inside a macro: check the callers with `edges`.
+```text
+flows {"from": "rift://symbol/rust/example_project#load_default_config", "to": "rift://symbol/rust/example_project/config#parse_config", "context": "worktree=agent-a"}
+```
 
-Join context keys with `&`: `worktree=agent-a&revision=HEAD~1` reads a commit, `worktree=.&staged=true` reads the Git index, and `package=pkg:cargo/serde@1.0.228` selects a package release. `project=docs-site&profile=docs` selects a registered project's profile. `change` takes a context on each side as `from` and `to`, each under the same rule.
+## See what a branch changed, or compare worktrees
+The answer lists the changed symbols with a source address for each side. The second call compares the main worktree with `agent-a`.
+```text
+change {"from": "revision=main", "to": "worktree=agent-a"}
+change {"from": "worktree=.", "to": "worktree=agent-a"}
+```
 
-## Which tool
+## Read staged or committed code
+Check what is staged, read a symbol one commit back, or find the commit by its message.
+```text
+change {"from": "worktree=agent-a&revision=HEAD", "to": "worktree=agent-a&staged=true"}
+symbols {"symbol": "rift://symbol/rust/example_project/config#load_config", "context": "worktree=agent-a&revision=HEAD~1"}
+search {"query": "SELECT ?message ?revision {SERVICE :search {?h :target \"commit\"; :query \"load_config\"; :hit ?record . ?record :commit ?commit . ?commit :message ?message; :revision ?revision}}", "context": "worktree=agent-a"}
+```
 
-| Situation | Tool |
-| --- | --- |
-| The target is unknown. | `search` |
-| Every match of a regex in the project's text is needed. | `search` (with `:pattern` in `SERVICE :search`) |
-| The exact symbol address is known. | `symbols` |
-| A package or runtime declaration is needed. | `search` (with `:scope "global"` or `"all"` in `SERVICE :search`; read the returned symbol address with `symbols`) |
-| A package version the project does not use, or a package it lacks, is needed. | `search` (with `:packages` and `:scope "global"` or `"all"` in `SERVICE :search`; read the returned symbol address with `symbols`, selecting the hit's release with `package` in `context`) |
-| The symbols that one known symbol calls, references, or is referenced by are needed. | `edges` (with `symbol`; each edge names its direction, `in` or `out`) |
-| The source and syntax structure of a symbol's declarations are needed. | `symbols`, `sources`, `search` (read outlines with `symbols`, code at returned source addresses with `sources`, and `:SyntaxElement` with `search`) |
-| The call path between two known symbols, step by step, is needed. | `flows` (with `from` and `to`) |
-| The declarations that reference a symbol, its impact (what changes when it does), or whether one symbol reaches another is needed. | `search` (with SPARQL property paths) |
-| The declarations two revisions, or a revision and the working tree, hold differently are needed. | `change` (with `from` and `to` context strings) |
-| The commit that made a change, found by its message, is needed. | `search` (with `:target "commit"` in `SERVICE :search`) |
+## Look into a dependency or the standard library
+Read a symbol the project uses by its address. Search a package by name, then read a hit, with `package` in `context` for a release the project does not use.
+```text
+symbols {"symbol": "rift://symbol/rust/std/fs#read_to_string", "context": "worktree=agent-a"}
+search {"query": "SELECT ?s {SERVICE :search {?h :query \"Buffer\"; :scope \"global\"; :packages '[{\"manager\":\"cargo\",\"registry\":\"crates.io\",\"name\":\"itoa\"}]'^^rdf:JSON; :symbol ?found . ?found :fqdn ?s}}", "context": "worktree=agent-a"}
+symbols {"symbol": "rift://symbol/rust/itoa#Buffer", "context": "worktree=agent-a&package=pkg:cargo/itoa@1.0.15"}
+```
 
-## Search queries
+## Read the next page
+Read page 1, then repeat the call with `page` and the same `query`, `context` and `max_results`. If a later page is refused, read page 1 again.
+```text
+search {"query": "SELECT ?s {?s a :Symbol}", "context": "worktree=agent-a", "max_results": 5}
+search {"query": "SELECT ?s {?s a :Symbol}", "context": "worktree=agent-a", "max_results": 5, "page": 2}
+```
 
-`search` takes required SPARQL `query` text. Replace `<symbol-address>` with a symbol address returned by Rift.
-
-- Name: `SELECT ?s {?s a :Symbol; :name "load_config"}`
-- Usages: `SELECT ?u {<symbol-address> :usages ?u}`
-- Locations: `SELECT * {<symbol-address> :usages/:range [:unit ?u; :start ?s; :end ?e]}`
-- Distinct callers: `SELECT DISTINCT ?s {?s :references <symbol-address>}`
-- Third-level callees: `SELECT ?s {<symbol-address> :calls/:calls/:calls ?s}`
-- Flows: `SELECT ?flow ?index ?symbol {SERVICE :flows {?flow :query "load_config"; :max_results 2; :steps ?step . ?step :index ?index; :value ?symbol}} ORDER BY ?flow ?index`
-- Regex: `SELECT ?p {SERVICE :search {?h :pattern "TODO|FIXME"; :target "file"; :path ?p}}`
-- Count: `SELECT (COUNT(?u) AS ?n) {<symbol-address> :usages ?u}`
-
-Read page 1 first, then pass `page` with the same `query` and `context`: later pages continue the answer of page 1. When one is refused, read page 1 again. Use `revision` inside `context` for committed source.
-
-`symbols` shows documentation, up to 5 edges per direction and the first 100 lines of each source by default. Use `sources` for code and `edges` for all edges, with those of a configured language server.
-
-## When a call refuses
-
-For `invalid_request`, correct the argument the message names. A missing worktree context lists the available checkouts; choose the folder holding your working directory. If `temporarily_unavailable` reports indexing in progress, wait before retrying.
-
-A missing symbol returns an empty source list with nearby addresses. Read `rift server logs` when the message needs the workspace's recorded diagnostics.
-
-See [references/tools.md](references/tools.md) for every served tool's parameters.
+## Recover from a refused call
+Change what the message names and send the call again. For a missing worktree, choose the one that holds your working directory. After `temporarily_unavailable`, resend later. `rift server logs` has the details.
+```text
+symbols {"symbol": "rift://symbol/rust/example_project/config#load_config", "context": "worktree=/work/example-project"}
+```
 
 ## Without the rift CLI
 
@@ -75,6 +98,6 @@ The plugin starts its MCP server by running `rift mcp`, so the `rift` executable
 - Linux and macOS: `curl --proto '=https' --tlsv1.2 -fsSL https://volar.sh/rift/install.sh | bash`
 - Windows PowerShell: `irm https://volar.sh/rift/install.ps1 | iex`
 
-The installer downloads the latest verified release for your platform and installs it for the current user. Reconnect with `/mcp` after installing.
+Reconnect with `/mcp` after installing.
 
-A workspace that also carries a `rift` entry in its own `.mcp.json` (written by `rift configure mcp`) runs a second proxy beside the plugin's; both reach the same workspace server. Keep one: remove the project entry or uninstall the plugin.
+If the workspace's own `.mcp.json` also has a `rift` entry, keep one: remove that entry or uninstall the plugin.

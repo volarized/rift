@@ -6,25 +6,24 @@ use rmcp::model::{
     skill_name_from_uri,
 };
 
-use crate::skill::{GeneratedSkill, SKILL_DESCRIPTION, SKILL_NAME, SkillForm, generate};
+use crate::skill::{SKILL_DESCRIPTION, SKILL_NAME, SkillForm, generate};
 
 const SKILL_URI: &str = "skill://rift/SKILL.md";
-const TOOLS_URI: &str = "skill://rift/references/tools.md";
 
-fn generated() -> GeneratedSkill {
+fn generated() -> String {
     generate(&crate::schema::tool_listing(), SkillForm::Installed)
         .unwrap_or_else(|error| unreachable!("the served tools generate the Rift skill: {error}"))
 }
 
 pub(crate) fn entry() -> Skill {
-    let generated = generated();
+    let skill_md = generated();
     Skill::new(
         SKILL_URI,
         SkillFrontmatter::new(SKILL_NAME, SKILL_DESCRIPTION),
-        SkillResources::Files(vec![
-            SkillResource::from_bytes(SKILL_URI, generated.skill_md.as_bytes()),
-            SkillResource::from_bytes(TOOLS_URI, generated.tools_md.as_bytes()),
-        ]),
+        SkillResources::Files(vec![SkillResource::from_bytes(
+            SKILL_URI,
+            skill_md.as_bytes(),
+        )]),
     )
 }
 
@@ -48,12 +47,10 @@ pub(crate) fn bounded_uri_refusal(message: &str) -> Option<String> {
 }
 
 pub(crate) fn read(uri: &str) -> Option<ReadResourceResult> {
-    let text = match uri {
-        SKILL_URI => generated().skill_md,
-        TOOLS_URI => generated().tools_md,
-        _ => return None,
-    };
+    if uri != SKILL_URI {
+        return None;
+    }
     Some(ReadResourceResult::new(vec![
-        ResourceContents::text(text, uri).with_mime_type("text/markdown"),
+        ResourceContents::text(generated(), uri).with_mime_type("text/markdown"),
     ]))
 }
