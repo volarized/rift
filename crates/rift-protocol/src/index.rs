@@ -14,6 +14,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 mod artifact;
+mod byte_map;
+pub use byte_map::{SourceByteMap, SourceEncoding};
 mod record_form;
 pub use artifact::{PackageArtifact, WheelTag, python_identifier_is_valid};
 pub use record_form::{
@@ -126,6 +128,9 @@ pub struct PackageOccurrence {
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackageSourceUnit {
+    /// Published ranges count UTF-8 bytes. Absent when they already address original bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub utf8_to_original: Option<SourceByteMap>,
     /// The unit this file is filed under.
     pub unit: SourceAddress,
     /// The file's path relative to the package root.
@@ -153,7 +158,8 @@ pub struct PackageSymbol {
     pub origin: SymbolOrigin,
     /// The unit the declaration was read from.
     pub unit: SourceAddress,
-    /// The declaration's byte range inside its unit.
+    /// The declaration's UTF-8 byte range inside its decoded unit.
+    /// See `PackageSourceUnit::original_range`.
     pub range: TextRange,
     /// The grammar kind of the declaration's item syntax element, the syntax element spanning `range`,
     /// as `function_item`. Absent when the syntax provider names no item syntax element for the

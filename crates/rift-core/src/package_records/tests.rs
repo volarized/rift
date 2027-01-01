@@ -510,3 +510,28 @@ fn package_records_refuse_a_file_that_is_not_the_current_shape() {
     let bytes = rift_protocol::canonical::canonical_json(&frame).expect("encode extra field");
     assert!(decode_package_publication(bytes.as_bytes()).is_err());
 }
+
+#[test]
+fn decoded_unit_map_survives_a_source_cut_and_checks_character_boundaries() {
+    let mut expected = publication();
+    let unit = &mut expected.units[0];
+    let text = "# coding=cp1252\n# €\ndef leaf(): pass\n";
+    unit.utf8_to_original =
+        crate::source_text::byte_map(std::path::Path::new(&unit.path.0), text).expect("map");
+    unit.source = "# coding=cp1252\n".to_owned();
+    unit.source_complete = false;
+    let bytes = encode_package_publication(&expected).expect("records");
+    let restored = decode_package_publication(bytes.as_bytes()).expect("restored");
+    let at = text.find("def").expect("declaration") as u64;
+    let unit = &restored.units[0];
+    let range = |start| rift_protocol::read::TextRange { start, end: at + 3 };
+    assert_eq!(
+        unit.original_range(&range(at)).expect("declaration").start,
+        at - 2
+    );
+    assert!(unit.original_range(&range(at - 2)).is_none());
+    let mut damaged = compact(&bytes);
+    damaged["records"]["units"][0]["utf8_to_original"]["continuations"] = json!([1, 1]);
+    let invalid = rift_protocol::canonical::canonical_json(&damaged).expect("canonical record");
+    assert!(decode_package_publication(invalid.as_bytes()).is_err());
+}

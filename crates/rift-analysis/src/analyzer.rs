@@ -1729,9 +1729,15 @@ impl Records {
         let source = held.file.source();
         let needs_document = documentation_format(held.file.path().as_str())
             != Some(DocumentationSourceFormat::Notebook);
+        let utf8_to_original =
+            rift_core::source_text::byte_map(std::path::Path::new(&path.0), source)?;
+        if let Some(map) = &utf8_to_original {
+            self.charge_source(Some(map.charged_bytes()))?;
+        }
         let mut retained = self.retained(source, &path, if needs_document { 2 } else { 1 })?;
 
         let record = PackageSourceUnit {
+            utf8_to_original,
             unit: unit.clone(),
             path: path.clone(),
             language: language.clone(),
@@ -2490,6 +2496,21 @@ impl Records {
         Ok(())
     }
 
+    fn charge_source(&mut self, amount: Option<u64>) -> Result<(), RiftError> {
+        if let Some(limits) = self.retained_source {
+            let observed = amount.and_then(|bytes| self.retained_source_bytes.checked_add(bytes));
+            self.retained_source_bytes = observed
+                .filter(|bytes| *bytes <= limits.total_bytes_max)
+                .ok_or_else(|| {
+                    errors::analysis::package_retained_source_bytes_exceeded()
+                        .bound(limits.total_bytes_max)
+                        .observed(observed.unwrap_or(u64::MAX))
+                        .error()
+                })?;
+        }
+        Ok(())
+    }
+
     /// The bytes one record retains, reporting a cut once for the record that made it.
     fn retained(
         &mut self,
@@ -2504,21 +2525,11 @@ impl Records {
         while kept > 0 && !source.is_char_boundary(kept) {
             kept -= 1;
         }
-        if let Some(limits) = self.retained_source {
-            let observed = u64::try_from(kept)
+        self.charge_source(
+            u64::try_from(kept)
                 .ok()
-                .and_then(|bytes| bytes.checked_mul(copies))
-                .and_then(|bytes| self.retained_source_bytes.checked_add(bytes));
-            let bytes = observed
-                .filter(|bytes| *bytes <= limits.total_bytes_max)
-                .ok_or_else(|| {
-                    errors::analysis::package_retained_source_bytes_exceeded()
-                        .bound(limits.total_bytes_max)
-                        .observed(observed.unwrap_or(u64::MAX))
-                        .error()
-                })?;
-            self.retained_source_bytes = bytes;
-        }
+                .and_then(|bytes| bytes.checked_mul(copies)),
+        )?;
         let complete = kept == source.len();
         if !complete {
             self.warn(PackageAnalysisWarning::SourceTruncated {
