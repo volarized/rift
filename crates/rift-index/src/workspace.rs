@@ -127,6 +127,7 @@ pub struct WorkspaceIndexLimits {
     workspace_bytes_max: usize,
     directory_depth_max: usize,
     record_size: ByteSize,
+    pub(crate) server_memory: u64,
     syntax: SyntaxLimits,
 }
 
@@ -230,6 +231,33 @@ impl WorkspaceIndexLimits {
         self.workspace_bytes_max
     }
 
+    /// How many declarations in one file fit in an eighth of the server memory budget.
+    #[must_use]
+    pub const fn declarations_for_memory(bytes: u64) -> u64 {
+        bytes / 8 / crate::content_cache::DECLARATION_BYTES
+    }
+
+    /// Sets the parser and declaration budget for checkouts and commit comparisons.
+    #[must_use]
+    pub const fn with_server_memory(self, server_memory: u64) -> Self {
+        Self {
+            server_memory,
+            ..self
+        }
+    }
+
+    fn check_declarations(self, path: &ProjectPath, count: usize) -> Result<(), RiftError> {
+        if u64::try_from(count).unwrap_or(u64::MAX)
+            > Self::declarations_for_memory(self.server_memory)
+        {
+            return errors::index::workspace_syntax()
+                .path(path)
+                .cause(errors::core::server_memory_limit().error())
+                .fail();
+        }
+        Ok(())
+    }
+
     /// Uses the accepted dependency collection bound for installed Python metadata.
     #[must_use]
     pub const fn with_record_size(self, record_size: ByteSize) -> Self {
@@ -295,6 +323,7 @@ impl Default for WorkspaceIndexLimits {
             )
             .unwrap_or(usize::MAX),
             record_size: DependenciesCollectionConfiguration::default().record_size,
+            server_memory: rift_protocol::configuration::SERVER_MEMORY_DEFAULT,
             syntax: SyntaxLimits::default().for_index(),
         }
     }
@@ -2082,14 +2111,8 @@ impl IndexContents {
         content_cache: &WorkspaceContentCache,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(BuiltContents, Arc<rift_analysis::FrameworkContext>), RiftError> {
-        let context = self.apply_frameworks(
-            root,
-            language,
-            limits.syntax(),
-            previous,
-            content_cache,
-            cancelled,
-        )?;
+        let context =
+            self.apply_frameworks(root, language, limits, previous, content_cache, cancelled)?;
         self.capture_build_paths(root, limits, (content_cache, cancelled))?;
         built_contents_with_owner(
             (root, owner),
@@ -2160,7 +2183,7 @@ impl IndexContents {
         &mut self,
         root: &Path,
         language: &WorkspaceLanguagePolicy,
-        limits: SyntaxLimits,
+        limits: WorkspaceIndexLimits,
         previous: Option<&WorkspaceIndex>,
         cache: &WorkspaceContentCache,
         cancelled: &(dyn Fn() -> bool + Sync),
@@ -2171,7 +2194,7 @@ impl IndexContents {
                 WorkspaceIndexWarning::FrameworkContextUnresolved { .. }
             )
         });
-        let context = self.resolve_frameworks(language, limits, cancelled)?;
+        let context = self.resolve_frameworks(language, limits.syntax(), cancelled)?;
         self.warnings.append(&mut self.shared.framework_warnings);
         let paths = self.framework_paths(&context, previous);
         for path in paths {
@@ -2215,21 +2238,23 @@ impl IndexContents {
                 .filter(|facts| {
                     facts.source_identity().is_some()
                         && facts.source_identity() == file.syntax().source_identity()
-                        && facts.syntax_limits() == Some(limits)
+                        && facts.syntax_limits() == Some(limits.syntax())
                         && facts.language() == provider.language()
                 });
             let raw = retained.map_or_else(|| Arc::clone(file.syntax_facts()), Arc::clone);
-            let indexed = |path, syntax| with_framework_syntax(&file, path, syntax);
             if context.for_path(&path).is_none() {
                 self.raw_syntax.remove(&path);
-                self.files.insert(path.clone(), indexed(path, raw));
+                self.files.insert(
+                    path.clone(),
+                    Arc::new(with_framework_syntax(&file, path, raw)),
+                );
                 continue;
             }
 
             match framework_syntax(
                 &context, &file, &absolute, provider, limits, cache, cancelled,
             ) {
-                Ok((document, warnings)) => {
+                Ok((indexed, warnings)) => {
                     let warnings = framework_warnings(&path, &warnings);
                     self.warnings.extend(warnings.iter().cloned());
                     self.raw_syntax.insert(
@@ -2239,8 +2264,7 @@ impl IndexContents {
                             warnings: Arc::from(warnings),
                         },
                     );
-                    self.files
-                        .insert(path.clone(), indexed(path, document.into_facts()));
+                    self.files.insert(path, Arc::new(indexed));
                 }
                 Err(error) => {
                     let Some(warning) = left_out_file(error, path.clone())? else {
@@ -2297,17 +2321,15 @@ fn with_framework_syntax(
     file: &IndexedFile,
     path: ProjectPath,
     syntax: Arc<rift_syntax::SyntaxFacts>,
-) -> Arc<IndexedFile> {
-    Arc::new(
-        IndexedFile::new_with_shared_syntax(
-            path,
-            Arc::clone(file.source_content()),
-            file.file_key().clone(),
-            file.executable(),
-            syntax,
-        )
-        .with_capture_identity(file.capture_identity()),
+) -> IndexedFile {
+    IndexedFile::new_with_shared_syntax(
+        path,
+        Arc::clone(file.source_content()),
+        file.file_key().clone(),
+        file.executable(),
+        syntax,
     )
+    .with_capture_identity(file.capture_identity())
 }
 
 fn framework_syntax(
@@ -2315,29 +2337,31 @@ fn framework_syntax(
     file: &IndexedFile,
     absolute: &Path,
     provider: &dyn SyntaxProvider,
-    limits: SyntaxLimits,
+    limits: WorkspaceIndexLimits,
     cache: &WorkspaceContentCache,
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<(SyntaxDocument, Vec<rift_protocol::read::ReadWarning>), RiftError> {
+) -> Result<(IndexedFile, Vec<rift_protocol::read::ReadWarning>), RiftError> {
     let source = file.syntax_source();
     let document = analyze_source(
         source,
         absolute,
         provider,
-        limits,
+        limits.syntax(),
         &cache.syntax_memory.for_publication(),
         cancelled,
     )?;
     let (document, warnings, _) = context
-        .apply_for_publication(source, limits, document)
+        .apply_for_publication(source, limits.syntax(), document)
         .map_err(|error| {
             errors::index::workspace_syntax()
                 .path(absolute)
                 .cause(error)
                 .error()
         })?;
-    cache.check_declarations(file.path(), document.symbols().len())?;
-    Ok((document, warnings))
+    // Binding the component to its path can add a module after template parsing.
+    let indexed = with_framework_syntax(file, file.path().clone(), document.into_facts());
+    limits.check_declarations(file.path(), indexed.syntax().symbols().len())?;
+    Ok((indexed, warnings))
 }
 
 fn framework_warnings(
@@ -3456,7 +3480,10 @@ impl IndexContents {
             text_file,
             context_path,
             provider,
-            (syntax, WORKSPACE_FILES_MAX_DEFAULT),
+            WorkspaceIndexLimits {
+                syntax,
+                ..WorkspaceIndexLimits::default()
+            },
             None,
             &WorkspaceContentCache::default(),
             &|| false,
@@ -3474,12 +3501,11 @@ impl IndexContents {
         cache: &WorkspaceContentCache,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), RiftError> {
-        let context = (limits.syntax(), limits.files_max());
         let turn = crate::content_cache::file_turn();
         let parse = |(at, (text_file, path, provider)): (usize, UnparsedSource)| {
             turn();
             let parsed =
-                ParsedSource::parse(text_file, &path, provider, context, None, cache, cancelled);
+                ParsedSource::parse(text_file, &path, provider, limits, None, cache, cancelled);
             (at, parsed)
         };
         let parsers = source_parsers().min(sources.len());
@@ -5380,7 +5406,7 @@ impl WorkspaceIndex {
                     None => contents.apply_frameworks(
                         &self.root,
                         &self.language,
-                        self.limits.syntax(),
+                        self.limits,
                         Some(self),
                         &self.content_cache,
                         cancelled,
@@ -5598,7 +5624,7 @@ impl WorkspaceIndex {
                         file,
                         &absolute,
                         provider,
-                        (self.limits.syntax(), self.limits.files_max()),
+                        self.limits,
                         Some(self),
                         &self.content_cache,
                         cancelled,
@@ -5751,7 +5777,7 @@ impl WorkspaceIndex {
         let frameworks = contents.apply_frameworks(
             &root,
             &language,
-            limits.syntax(),
+            limits,
             previous,
             &content_cache,
             cancelled,
@@ -7094,8 +7120,8 @@ impl WorkspaceIndex {
 
     /// Lexical rows for files of one retained commit, from committed source. Each file is
     /// parsed by the provider that claims its path into the same static facts a checkout
-    /// holds, then documented by the builder the served tree uses. Framework templates and
-    /// notebook cells are not derived for committed source.
+    /// holds, including its inline templates, then documented by the builder the served
+    /// tree uses. Notebook cells are not derived for committed source.
     ///
     /// # Errors
     /// Returns an encoding error.
@@ -7134,6 +7160,33 @@ impl WorkspaceIndex {
         Ok(projections)
     }
 
+    /// A retained version is keyed by its own source. Resolve its inline templates
+    /// from those bytes, independent of the checkout and the other files in a batch.
+    fn with_file_templates(
+        &self,
+        file: IndexedFile,
+        absolute: &Path,
+        provider: &dyn SyntaxProvider,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<IndexedFile, RiftError> {
+        let source = rift_analysis::PackageSource::new(file.path(), file.source())
+            .with_identity(file.file_key());
+        let context = self.frameworks.resolve_file(source, cancelled)?;
+        if context.for_path(file.path()).is_none() {
+            return Ok(file);
+        }
+        let (indexed, _) = framework_syntax(
+            &context,
+            &file,
+            absolute,
+            provider,
+            self.limits,
+            &self.content_cache,
+            cancelled,
+        )?;
+        Ok(indexed)
+    }
+
     /// The static facts of one committed file, parsed the way a checkout read parses it.
     /// Returns the text a search reads, when the file holds text, and the parsed file,
     /// when a provider claims it and its syntax bounds admit it. A file whose
@@ -7158,16 +7211,23 @@ impl WorkspaceIndex {
             .language
             .classifies(&absolute)
             .and_then(|class| match class {
-                Some(ClassifiedPath::Source(provider)) => syntax_read(
-                    &text,
-                    &absolute,
-                    provider,
-                    self.limits.syntax(),
-                    &self.content_cache,
-                    &|| cancelled() || self.content_cache.under_pressure(),
-                    false,
-                )
-                .map(Some),
+                Some(ClassifiedPath::Source(provider)) => {
+                    let stopped = || cancelled() || self.content_cache.under_pressure();
+                    let read = syntax_read(
+                        &text,
+                        &absolute,
+                        provider,
+                        self.limits,
+                        &self.content_cache,
+                        &stopped,
+                        false,
+                    )?;
+                    let IndexRead::Included(raw) = read else {
+                        return Ok(Some(read));
+                    };
+                    let file = self.with_file_templates(raw, &absolute, provider, cancelled);
+                    syntax_outcome(&text, file, self.limits).map(Some)
+                }
                 Some(ClassifiedPath::Text) | None => Ok(None),
             });
         Ok(match read {
@@ -8790,9 +8850,9 @@ impl WorkspaceIndex {
                 &mut extra_bytes,
                 &self.content_cache.syntax_memory,
             )?;
-            self.content_cache
+            self.limits
                 .check_declarations(file.path(), file.syntax().symbols().len())?;
-            files.push(file);
+            files.push(self.with_file_templates(file, &path, provider, &|| false)?);
         }
         Ok(files)
     }
@@ -8898,7 +8958,7 @@ impl WorkspaceIndex {
                     &file,
                     &context_path,
                     provider,
-                    self.limits.syntax(),
+                    self.limits,
                     &self.content_cache,
                     &|| false,
                     false,
@@ -12478,7 +12538,7 @@ fn syntax_read(
     file: &TextSourceFile,
     context_path: &Path,
     provider: &dyn SyntaxProvider,
-    limits: SyntaxLimits,
+    limits: WorkspaceIndexLimits,
     cache: &WorkspaceContentCache,
     cancelled: &(dyn Fn() -> bool + Sync),
     edited: bool,
@@ -12491,9 +12551,15 @@ fn syntax_read(
     let document = if file.read_record().is_none()
         && matches!(file.identity, Some(FileIdentity::Blob { .. }))
     {
-        cache.analyze_unheld(file.syntax_source(), provider, limits, cancelled)
+        cache.analyze_unheld(file.syntax_source(), provider, limits.syntax(), cancelled)
     } else {
-        cache.analyze_edited(file.syntax_source(), provider, limits, cancelled, edited)
+        cache.analyze_edited(
+            file.syntax_source(),
+            provider,
+            limits.syntax(),
+            cancelled,
+            edited,
+        )
     };
     let syntax = match document {
         Err(error)
@@ -12508,7 +12574,11 @@ fn syntax_read(
         }
         result => analyzed(result, context_path),
     };
-    syntax_outcome(file, syntax.map(|syntax| indexed_file(file, syntax)), cache)
+    syntax_outcome(
+        file,
+        syntax.map(|syntax| indexed_file(file, syntax)),
+        limits,
+    )
 }
 
 fn parser_offset_warning(path: &ProjectPath, bytes: usize) -> Option<WorkspaceIndexWarning> {
@@ -12519,10 +12589,10 @@ fn parser_offset_warning(path: &ProjectPath, bytes: usize) -> Option<WorkspaceIn
 fn syntax_outcome<T: std::borrow::Borrow<IndexedFile>>(
     file: &TextSourceFile,
     indexed: Result<T, RiftError>,
-    cache: &WorkspaceContentCache,
+    limits: WorkspaceIndexLimits,
 ) -> Result<IndexRead<T>, RiftError> {
     let checked = indexed.and_then(|indexed| {
-        cache.check_declarations(file.path(), indexed.borrow().syntax().symbols().len())?;
+        limits.check_declarations(file.path(), indexed.borrow().syntax().symbols().len())?;
         Ok(indexed)
     });
     match checked {
@@ -12816,7 +12886,7 @@ impl ParsedSource {
                     read.share_with_base(file),
                     path,
                     provider,
-                    (limits.syntax(), limits.files_max()),
+                    limits,
                     previous,
                     content_cache,
                     cancelled,
@@ -12829,15 +12899,16 @@ impl ParsedSource {
         mut text_file: TextSourceFile,
         path: &Path,
         provider: &dyn SyntaxProvider,
-        (limits, entries_max): (SyntaxLimits, usize),
+        limits: WorkspaceIndexLimits,
         previous: Option<&WorkspaceIndex>,
         cache: &WorkspaceContentCache,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Self {
+        let entries_max = limits.files_max();
         let file_key = text_file.file_key().clone();
         let identity = text_file.cache_identity();
         let context = (
-            limits,
+            limits.syntax(),
             rift_syntax::syntax_cache_path_mode(provider.language(), text_file.path()),
         );
         let (cached_source, cached_syntax) = identity.as_ref().map_or((None, None), |identity| {
@@ -12849,7 +12920,7 @@ impl ParsedSource {
         }
         let mut parsed_new = false;
         let parsed = if let Some(file) = previous.and_then(|index| index.parsed_as(&text_file)) {
-            syntax_outcome(&text_file, Ok(file), cache)
+            syntax_outcome(&text_file, Ok(file), limits)
         } else if let Some(syntax) = cached_syntax.or_else(|| {
             identity.as_ref().and_then(|identity| {
                 cache.restore(
@@ -12870,7 +12941,7 @@ impl ParsedSource {
                 )
                 .with_capture_identity(text_file.capture_identity),
             );
-            syntax_outcome(&text_file, Ok(file), cache)
+            syntax_outcome(&text_file, Ok(file), limits)
         } else {
             parsed_new = true;
             syntax_read(
@@ -16618,16 +16689,11 @@ mod tests {
         let directory = tempfile::tempdir().expect("workspace");
         let path = project("large.rs");
         fs::write(directory.path().join("large.rs"), "fn a() {}\nfn b() {}\n").expect("source");
-        let mut cache = WorkspaceContentCache::default();
-        cache.memory_limit = Some(8 * 3072);
-        let index = WorkspaceIndex::build_with_languages_cancellable_and_cache(
+        let index = WorkspaceIndex::build(
             directory.path(),
-            WorkspaceIndexLimits::default(),
+            WorkspaceIndexLimits::default().with_server_memory(8 * 3072),
             &SourceVisibility::default(),
             &TextFileInclusion::default(),
-            &LanguageFileSelections::default(),
-            &cache,
-            &|| false,
         )
         .expect("index");
         assert!(index.text_file(&path).is_some());
@@ -19371,10 +19437,10 @@ mod tests {
         )
         .expect("source");
         commit_settled(root, &[root.join("large.rs"), root.join("lib.rs")]);
-        let build = |cache: &WorkspaceContentCache| {
+        let build = |cache: &WorkspaceContentCache, count: u64| {
             WorkspaceIndex::build_with_languages_cancellable_and_cache(
                 root,
-                WorkspaceIndexLimits::default(),
+                WorkspaceIndexLimits::default().with_server_memory(8 * 3072 * count),
                 &SourceVisibility::default(),
                 &TextFileInclusion::default(),
                 &LanguageFileSelections::default(),
@@ -19383,9 +19449,8 @@ mod tests {
             )
             .expect("publication")
         };
-        let mut cache = WorkspaceContentCache::default();
-        cache.memory_limit = Some(8 * 3 * 3072);
-        let full = build(&cache);
+        let cache = WorkspaceContentCache::default();
+        let full = build(&cache, 3);
         assert_eq!(
             full.file(&path)
                 .expect("at the limit")
@@ -19396,9 +19461,8 @@ mod tests {
         );
         assert!(full.warnings().is_empty());
 
-        for mut limited in [cache, WorkspaceContentCache::default()] {
-            limited.memory_limit = Some(8 * 2 * 3072);
-            let index = build(&limited);
+        for limited in [cache, WorkspaceContentCache::default()] {
+            let index = build(&limited, 2);
             assert_eq!(index.symbols("caller").expect("symbols").len(), 1);
             assert_eq!(index.symbols("beacon").expect("symbols").len(), 1);
             assert!(index.file(&path).is_none());
@@ -19446,6 +19510,209 @@ mod tests {
             assert_eq!(warning.path(), &path);
             assert!(warning.holds_text());
             assert!(warning.reason().contains("server.limits.memory"));
+        }
+    }
+
+    // TypeScript declares Beacon and the template property. The embedded script adds lamp.
+    const INLINE_COMPONENT: &str = "import {Component} from '@angular/core'; @Component({template:'<script>const lamp = 1;</script>'}) class Beacon {}";
+
+    fn component_index(root: &Path, count: u64) -> WorkspaceIndex {
+        WorkspaceIndex::build(
+            root,
+            WorkspaceIndexLimits::default().with_server_memory(8 * 3072 * count),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+        )
+        .expect("component index")
+    }
+
+    #[test]
+    fn startup_memory_counts_the_framework_module_in_the_final_file() {
+        use rift_protocol::configuration::WorkspaceConfiguration;
+        use rift_protocol::read::PathPattern;
+
+        let directory = tempfile::tempdir().expect("workspace");
+        let path = project("view.ts");
+        // Vue sees a comment. Angular sees the TypeScript decorator and its script.
+        let text = format!("// <!--\n{INLINE_COMPONENT}\n// -->\n");
+        fs::write(directory.path().join(path.as_str()), &text).expect("component");
+        let mut settings = WorkspaceConfiguration::default();
+        settings
+            .languages
+            .entry("typescript".to_owned())
+            .or_default()
+            .include = Some(Vec::new());
+        settings
+            .languages
+            .entry("vue".to_owned())
+            .or_default()
+            .include = Some(vec![PathPattern("**/*.ts".to_owned())]);
+        for count in [2_u64, 1] {
+            let index = WorkspaceIndex::build_with_languages(
+                directory.path(),
+                WorkspaceIndexLimits::default().with_server_memory(8 * 3072 * count),
+                &SourceVisibility::default(),
+                &TextFileInclusion::from(&settings),
+                &LanguageFileSelections::from(&settings),
+            )
+            .expect("component index");
+            assert_eq!(index.text_file(&path).expect("text").content(), text);
+            if count == 2 {
+                let declarations = index.file(&path).expect("exact fit").syntax().symbols();
+                assert_eq!(declarations.len(), 2);
+                assert_eq!(declarations[0].kind, "module");
+                assert_eq!(declarations[1].name, "lamp");
+            } else {
+                assert!(index.file(&path).is_none());
+                assert!(index.warnings().iter().any(|warning| warning_matches(
+                    warning,
+                    &path,
+                    errors::core::server_memory_limit::SLUG
+                )));
+            }
+        }
+    }
+
+    #[test]
+    fn startup_memory_retained_files_reuse_compiled_framework_patterns() {
+        use rift_protocol::configuration::{SyntaxFrameworkConfiguration, WorkspaceConfiguration};
+        use rift_protocol::read::PathPattern;
+
+        let directory = tempfile::tempdir().expect("workspace");
+        let mut settings = WorkspaceConfiguration::default();
+        settings
+            .providers
+            .syntax
+            .frameworks
+            .push(SyntaxFrameworkConfiguration {
+                include: vec![PathPattern("**/*.html".to_owned())],
+                angular: true,
+            });
+        let index = WorkspaceIndex::build_with_languages(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::from(&settings),
+            &LanguageFileSelections::from(&settings),
+        )
+        .expect("policy");
+        let before = rift_analysis::PathMatcher::builds();
+        for (name, source, expected) in [
+            ("first.html", "<p id='lamp'></p>", 0),
+            ("other.rs", "fn second() {}", 1),
+            ("last.html", "<p>text</p>", 0),
+        ] {
+            let path = project(name);
+            let file = super::CommittedFile {
+                path: &path,
+                source,
+                file_key: rift_core::FileKey::released("fixture".into(), "1".into(), name.into()),
+                executable: false,
+            };
+            let (_, parsed) = index
+                .committed_static_facts(&file, &|| false)
+                .expect("read");
+            assert_eq!(
+                parsed.expect("parsed").syntax().symbols().len(),
+                expected,
+                "{name}"
+            );
+        }
+        assert_eq!(rift_analysis::PathMatcher::builds() - before, 0);
+    }
+
+    #[test]
+    fn retained_rows_count_template_declarations_at_the_declaration_limit() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let path = project("view.ts");
+        let committed = super::CommittedFile {
+            path: &path,
+            source: INLINE_COMPONENT,
+            file_key: rift_core::FileKey::released(
+                "fixture".into(),
+                "1".into(),
+                path.as_str().into(),
+            ),
+            executable: false,
+        };
+        for count in [1, 2, 3] {
+            let index = component_index(directory.path(), count);
+            let rows = index
+                .committed_lexical_rows(std::slice::from_ref(&committed), 2 << 20, &|| false)
+                .expect("committed rows");
+            let records =
+                serde_json::from_slice::<Vec<serde_json::Value>>(&rows[&path]).expect("rows");
+            assert!(!records.is_empty(), "the source stays searchable");
+            for name in ["Beacon", "template", "lamp"] {
+                assert_eq!(
+                    records.iter().any(|row| row["name"] == name),
+                    count == 3,
+                    "{name} at limit {count}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn forced_search_counts_template_declarations_at_the_declaration_limit() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        let path = project("view.ts");
+        fs::write(root.join(".gitignore"), "copy.ts\n").expect("ignore");
+        for name in ["view.ts", "copy.ts"] {
+            fs::write(root.join(name), INLINE_COMPONENT).expect("component");
+        }
+        let copy = project("copy.ts");
+        for count in [1, 2, 3] {
+            let index = component_index(root, count);
+            assert!(index.text_file(&copy).is_none());
+            let forced = index
+                .force_include_index(&["copy.ts".to_owned()], 1)
+                .expect("forced search");
+            for (selection, file) in [(&index, &path), (&forced, &copy)] {
+                assert_eq!(
+                    selection.text_file(file).expect("text").content(),
+                    INLINE_COMPONENT
+                );
+                assert_eq!(
+                    selection
+                        .file(file)
+                        .map(|file| file.syntax().symbols().len()),
+                    (count == 3).then_some(3)
+                );
+                assert_eq!(
+                    selection.warnings().iter().any(|warning| warning_matches(
+                        warning,
+                        file,
+                        errors::core::server_memory_limit::SLUG
+                    )),
+                    count < 3
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn forced_file_reads_check_the_declaration_limit() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        fs::write(root.join("large.rs"), "fn a() {}\nfn b() {}\n").expect("source");
+        fs::write(root.join("view.ts"), INLINE_COMPONENT).expect("component");
+        for (name, count) in [("large.rs", 1), ("view.ts", 1), ("view.ts", 2)] {
+            let index = component_index(root, count);
+            let path = project(name);
+            assert!(index.file(&path).is_none());
+            let error = index
+                .force_include_files(&[name.to_owned()], 1)
+                .expect_err("over the limit");
+            let warning = left_out_file(error, path.clone())
+                .expect("bound")
+                .expect("warning");
+            assert!(warning_matches(
+                &warning,
+                &path,
+                errors::core::server_memory_limit::SLUG
+            ));
         }
     }
 
@@ -19718,7 +19985,7 @@ mod tests {
             &text,
             Path::new("/workspace/lib.rs"),
             &provider,
-            SyntaxLimits::default(),
+            WorkspaceIndexLimits::default(),
             &WorkspaceContentCache::default(),
             &|| false,
             false,

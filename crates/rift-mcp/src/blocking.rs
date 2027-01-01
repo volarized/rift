@@ -380,6 +380,10 @@ impl<Kind: LaneKind> std::fmt::Debug for Lane<Kind> {
 }
 
 impl<Kind: LaneKind> Lane<Kind> {
+    pub(crate) fn memory_limit(&self) -> u64 {
+        self.memory.limit()
+    }
+
     fn new(
         workers: usize,
         withholds: Option<CollectionGate>,

@@ -211,6 +211,7 @@ impl MainIndex {
     /// a failed preparation.
     async fn prepared(
         root: PathBuf,
+        memory: u64,
         progress: &(impl Fn(IndexProgress) + Sync),
     ) -> Result<Self, RiftError> {
         let claimed = root.clone();
@@ -225,13 +226,14 @@ impl MainIndex {
         })
         .await
         .map_err(|error| unavailable("prepare main index", error))??;
-        let configuration = RiftMcp::startup_configuration(&root).await?;
+        let mut configuration = RiftMcp::startup_configuration(&root).await?;
+        configuration.startup_memory = Some(memory);
         if let Err(error) = &configuration.accepted {
             return Err((**error).clone());
         }
         let limits = WorkspaceIndexLimits::default();
         let mut lanes =
-            WorkerLanes::for_configuration(&configuration.server_configuration(), None)?;
+            WorkerLanes::for_configuration(&configuration.worker_configuration(), None)?;
         let content_cache = lanes.content_cache();
         let repository_root = root.clone();
         lanes.content_cache = lanes
@@ -271,7 +273,7 @@ impl MainIndex {
         };
         let writing = OnceLock::new();
         counting_files(
-            Box::pin(prepare_initial_workspace(&context)),
+            prepare_initial_workspace(&context),
             report_files(&published, &writing, progress),
         )
         .await?;
@@ -353,6 +355,7 @@ impl RunState {
     async fn ready_for(
         &mut self,
         root: &Path,
+        memory: u64,
         progress: &(impl Fn(IndexProgress) + Sync),
     ) -> Result<Option<PathBuf>, RiftError> {
         let folder = root.to_path_buf();
@@ -382,7 +385,7 @@ impl RunState {
         let Some(main) = base.filter(|_| shared) else {
             return Ok(own);
         };
-        match Box::pin(MainIndex::prepared(main.clone(), progress)).await {
+        match Box::pin(MainIndex::prepared(main.clone(), memory, progress)).await {
             Ok(prepared) => self.main = Some(prepared),
             Err(error) => rift_tracing::warn!(
                 component = "index",
@@ -405,6 +408,7 @@ async fn assembled_once(
     storage: Option<WorkspaceStorage>,
     checkout: BuildCheckout,
     main: Option<&MainIndex>,
+    configuration: Box<crate::validation::ConfigurationState>,
 ) -> Result<AssembledServer, RiftError> {
     let root = absolute_root(root)?;
     let peers = main.map_or_else(|| PeerIndexes::new(&root), |main| main.peers.clone());
@@ -419,7 +423,7 @@ async fn assembled_once(
             checkout,
             history_gate: None,
             lanes: main.map(|main| main.lanes.clone()),
-            one_shot: true,
+            sync_configuration: Some(configuration),
             peers: Some(peers),
         },
     )
@@ -432,13 +436,23 @@ async fn assembled_once(
 pub(crate) async fn sync_workspace(
     root: &Path,
     storage: WorkspaceStorage,
+    configuration: Box<crate::validation::ConfigurationState>,
     checkout: BuildCheckout,
     ((mode, max_revisions), history_wait): ((SyncMode, Option<u64>), Duration),
     run: &mut RunState,
     progress: &(impl Fn(IndexProgress) + Sync),
 ) -> Result<(IndexCounts, u64, Vec<SyncWarning>), RiftError> {
-    let own = run.ready_for(root, progress).await?;
-    let mut assembled = assembled_once(root, Some(storage), checkout, run.main.as_ref()).await?;
+    let own = run
+        .ready_for(root, configuration.index_memory(), progress)
+        .await?;
+    let mut assembled = assembled_once(
+        root,
+        Some(storage),
+        checkout,
+        run.main.as_ref(),
+        configuration,
+    )
+    .await?;
     let lane = assembled.server.lexical.clone();
     assembled.context.lexical = None;
     let state = Arc::clone(&assembled.server.published);
@@ -1135,6 +1149,8 @@ async fn finish_trigrams(index: &rift_search::SearchIndex) -> Result<(), RiftErr
 mod tests {
     use rift_history::fixture::{commit_settled, git, init};
 
+    use rift_protocol::configuration::SERVER_MEMORY_DEFAULT;
+
     use super::*;
     use crate::index_management::{SyncRun, sync, sync_in};
 
@@ -1212,12 +1228,81 @@ mod tests {
         root: &Path,
         main: Option<&MainIndex>,
     ) -> TestResult<(AssembledServer, Arc<PublishedWorkspace>)> {
-        let mut assembled = assembled_once(root, None, BuildCheckout::Unversioned, main).await?;
+        let mut assembled = assembled_once(
+            root,
+            None,
+            BuildCheckout::Unversioned,
+            main,
+            RiftMcp::startup_configuration(root).await?,
+        )
+        .await?;
         assembled.context.lexical = None;
         prepare_initial_workspace(&assembled.context).await?;
         let published = Arc::clone(&assembled.server.published.read().await.current);
         assert!(published.preparation.is_none(), "the build finished");
         Ok((assembled, published))
+    }
+
+    #[tokio::test]
+    async fn startup_memory_applies_to_the_linked_publication_and_history() -> TestResult {
+        use crate::validation::ConfigurationState;
+
+        let (_folder, main, [linked, _]) = repository()?;
+        crate::server::hermetic_workspace(&main, "[server.limits]\nmemory = '512mb'\n")?;
+        let expected = ConfigurationState::accept(&main);
+        let (assembled, _) = built(&main, None).await?;
+        let base = MainIndex::published_by(&assembled.server, main).ok_or("main index")?;
+        let (served, published) = built(&linked, Some(&base)).await?;
+        assert_eq!(served.server.lanes.memory.limit(), 512 << 20);
+        assert_eq!(
+            published.reads.workspace_index().limits(),
+            expected.index_limits(WorkspaceIndexLimits::default())?
+        );
+        assert_eq!(
+            crate::history::store_revision("test", &published.configuration),
+            crate::history::store_revision("test", &expected)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_memory_survives_reload_for_live_and_commit_reads() -> TestResult {
+        use crate::validation::{ConfigurationState, RebuildRequest, WorkspaceCandidate};
+
+        let (_folder, main, _) = repository()?;
+        let (assembled, current) = built(&main, None).await?;
+        let key = |state: &ConfigurationState| crate::history::store_revision("test", state);
+        let original = key(&current.configuration);
+        crate::server::hermetic_workspace(&main, "[server.limits]\nmemory = '512mb'\n")?;
+        let restarted = ConfigurationState::accept(&main);
+        assert_ne!(original, key(&restarted));
+        let commit = assembled
+            .server
+            .commit_publication()
+            .await
+            .expect("commit policy");
+        let request = RebuildRequest {
+            previous: Some(Arc::clone(&current)),
+            ..RebuildRequest::initial(1)
+        };
+        let WorkspaceCandidate::Stable { published, .. } =
+            crate::validation::build_workspace_candidate(
+                &main,
+                WorkspaceIndexLimits::default(),
+                &request,
+            )?
+        else {
+            return Err("live publication".into());
+        };
+        for publication in [&commit, &published] {
+            assert_eq!(publication.configuration.file_state, restarted.file_state);
+            assert_eq!(key(&publication.configuration), original);
+            assert_eq!(
+                publication.reads.workspace_index().limits(),
+                current.reads.workspace_index().limits()
+            );
+        }
+        Ok(())
     }
 
     /// Every use `published` states, each with its file and its target.
@@ -1262,7 +1347,11 @@ mod tests {
         let (_folder, main, [linked, other]) = repository()?;
         std::fs::write(linked.join("src/cedar.rs"), CHANGED)?;
         let mut run = RunState::over(vec![other]);
-        assert_eq!(run.ready_for(&linked, &|_| {}).await?, None);
+        assert_eq!(
+            run.ready_for(&linked, SERVER_MEMORY_DEFAULT, &|_| {})
+                .await?,
+            None
+        );
         let base = run.main.as_ref().ok_or("the main index is held")?;
         assert_eq!(base.root, main);
         let (_, layered) = built(&linked, Some(base)).await?;
@@ -1319,7 +1408,12 @@ mod tests {
         );
 
         let mut state = run.state.lock().await;
-        assert_eq!(state.ready_for(&linked, &|_| {}).await?, None);
+        assert_eq!(
+            state
+                .ready_for(&linked, SERVER_MEMORY_DEFAULT, &|_| {})
+                .await?,
+            None
+        );
         let (_, layered) = built(&linked, state.main.as_ref()).await?;
         let base = layered.reads.workspace_index().base();
         assert!(
@@ -1329,7 +1423,9 @@ mod tests {
             ),
             "the main worktree is not built again"
         );
-        state.ready_for(folder.path(), &|_| {}).await?;
+        state
+            .ready_for(folder.path(), SERVER_MEMORY_DEFAULT, &|_| {})
+            .await?;
         assert!(state.main.is_none());
         Ok(())
     }
@@ -1358,7 +1454,8 @@ mod tests {
         let (_folder, main, [linked, other]) = repository()?;
         std::fs::write(main.join("rift.toml"), "[server\n")?;
         let mut run = RunState::over(vec![other]);
-        run.ready_for(&linked, &|_| {}).await?;
+        run.ready_for(&linked, SERVER_MEMORY_DEFAULT, &|_| {})
+            .await?;
         assert!(run.main.is_none());
         let (_, whole) = built(&linked, run.main.as_ref()).await?;
         assert!(whole.reads.workspace_index().base().is_none());

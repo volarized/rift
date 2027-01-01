@@ -278,6 +278,7 @@ impl RiftMcp {
             root: self.root.clone(),
             source_root: self.source_root.clone(),
             limits: self.limits,
+            memory: self.lanes.memory.limit(),
         }
     }
 
@@ -371,9 +372,17 @@ struct SourceSelection {
     root: std::path::PathBuf,
     source_root: std::path::PathBuf,
     limits: rift_index::WorkspaceIndexLimits,
+    memory: u64,
 }
 
 impl SourceSelection {
+    fn configuration(&self) -> ConfigurationState {
+        ConfigurationState {
+            startup_memory: Some(self.memory),
+            ..ConfigurationState::accept(&self.root)
+        }
+    }
+
     /// The policy of the current configuration, which reads the files selected in it.
     fn policy<'a>(
         &self,
@@ -405,7 +414,7 @@ impl SourceSelection {
         &self,
         names: rift_history::RevisionNames,
     ) -> Result<Option<rift_server::SourceFiles>, RiftError> {
-        let configuration = ConfigurationState::accept(&self.root);
+        let configuration = self.configuration();
         let (policy, settings) = self.policy(&configuration)?;
         let accepted = policy.source_root() == self.source_root;
         Ok(accepted.then(|| rift_server::SourceFiles::new(policy).with_context(names, settings)))
@@ -416,7 +425,7 @@ impl SourceSelection {
         &self,
         address: &SourceAddress,
     ) -> Result<rift_index::WorkspaceSourcePolicy, RiftError> {
-        let (mut policy, _) = self.policy(&ConfigurationState::accept(&self.root))?;
+        let (mut policy, _) = self.policy(&self.configuration())?;
         let SourceTarget::Path(path) = address.target() else {
             return Err(unavailable(address));
         };

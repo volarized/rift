@@ -366,7 +366,7 @@ impl HistoryAnalysis {
             inclusion: text_inclusion.clone(),
             languages: languages.clone(),
             limits,
-            cache: rift_index::WorkspaceContentCache::default(),
+            cache: rift_index::WorkspaceContentCache::for_history(limits),
             visible: rift_index::RevisionPaths::build(repository.root(), visibility)?,
             language: rift_index::WorkspaceLanguagePolicy::build(
                 repository.root(),

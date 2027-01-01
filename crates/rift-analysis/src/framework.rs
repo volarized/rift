@@ -37,7 +37,8 @@ pub struct FrameworkContext {
     /// What each source states by itself, for the sources that state anything: a changed
     /// tree reads its changed sources and joins them with these.
     stated: BTreeMap<ProjectPath, Arc<StatedFramework>>,
-    explicit: Vec<SyntaxFrameworkConfiguration>,
+    explicit: Arc<[SyntaxFrameworkConfiguration]>,
+    selections: Arc<Selections>,
     limits: SyntaxLimits,
 }
 
@@ -55,10 +56,11 @@ struct StatedFramework {
 }
 
 /// The explicit selections with their compiled patterns.
-struct Selections<'explicit>(Vec<(&'explicit SyntaxFrameworkConfiguration, PathMatcher)>);
+#[derive(Debug, Default)]
+struct Selections(Vec<(bool, PathMatcher)>);
 
-impl<'explicit> Selections<'explicit> {
-    fn new(explicit: &'explicit [SyntaxFrameworkConfiguration]) -> Result<Self, RiftError> {
+impl Selections {
+    fn new(explicit: &[SyntaxFrameworkConfiguration]) -> Result<Self, RiftError> {
         explicit
             .iter()
             .filter(|selection| !selection.include.is_empty())
@@ -69,7 +71,7 @@ impl<'explicit> Selections<'explicit> {
                     .map(|pattern| pattern.0.clone())
                     .collect::<Vec<_>>();
                 PathMatcher::build(Path::new("."), &include, &[])
-                    .map(|matcher| (selection, matcher))
+                    .map(|matcher| (selection.angular, matcher))
             })
             .collect::<Result<Vec<_>, _>>()
             .map(Self)
@@ -81,7 +83,7 @@ impl<'explicit> Selections<'explicit> {
             .0
             .iter()
             .filter(|(_, matcher)| matcher.includes(Path::new(path.as_str())))
-            .map(|(selection, _)| selection.angular);
+            .map(|(angular, _)| *angular);
         let first = selected.next();
         let contested = selected.next().is_some();
         (
@@ -226,13 +228,14 @@ impl FrameworkContext {
         if cancelled() {
             return errors::index::workspace_cancelled().fail();
         }
-        let selections = Selections::new(explicit)?;
+        let selections = Arc::new(Selections::new(explicit)?);
         let sources = sources
             .iter()
             .map(|source| (source.path(), *source))
             .collect::<BTreeMap<_, _>>();
         let mut answer = Self {
-            explicit: explicit.to_vec(),
+            explicit: Arc::from(explicit),
+            selections,
             limits,
             ..Self::default()
         };
@@ -243,7 +246,7 @@ impl FrameworkContext {
             if cancelled() {
                 return errors::index::workspace_cancelled().fail();
             }
-            answer.read(*source, &selections)?;
+            answer.read(*source)?;
         }
         answer.join(&|path| sources.get(path).copied());
         Ok(answer)
@@ -256,7 +259,37 @@ impl FrameworkContext {
         explicit: &[SyntaxFrameworkConfiguration],
         limits: SyntaxLimits,
     ) -> bool {
-        self.explicit == explicit && self.limits == limits
+        self.explicit.as_ref() == explicit && self.limits == limits
+    }
+
+    /// A new tree under the same settings, without any of the checkout's sources.
+    fn empty_tree(&self) -> Self {
+        Self {
+            explicit: Arc::clone(&self.explicit),
+            selections: Arc::clone(&self.selections),
+            limits: self.limits,
+            ..Self::default()
+        }
+    }
+
+    /// Resolves one independent file with the patterns already compiled for this tree.
+    ///
+    /// # Errors
+    /// Returns parser failures or cancellation.
+    pub fn resolve_file(
+        &self,
+        source: PackageSource<'_>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Self, RiftError> {
+        if cancelled() {
+            return errors::index::workspace_cancelled().fail();
+        }
+        let mut answer = self.empty_tree();
+        if framework_source(source.path()) {
+            answer.read(source)?;
+            answer.join(&|path| (path == source.path()).then_some(source));
+        }
+        Ok(answer)
     }
 
     /// The context of a tree that differs from the one this context was resolved over in
@@ -273,13 +306,8 @@ impl FrameworkContext {
         source: &dyn Fn(&ProjectPath) -> Option<PackageSource<'tree>>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Option<Self>, RiftError> {
-        let selections = Selections::new(&self.explicit)?;
-        let mut answer = Self {
-            stated: self.stated.clone(),
-            explicit: self.explicit.clone(),
-            limits: self.limits,
-            ..Self::default()
-        };
+        let mut answer = self.empty_tree();
+        answer.stated.clone_from(&self.stated);
         let mut moved = false;
         for path in changed.iter().filter(|path| framework_source(path)) {
             if cancelled() {
@@ -287,7 +315,7 @@ impl FrameworkContext {
             }
             moved |= answer.stated.remove(path).is_some() || self.files.contains_key(path);
             if let Some(source) = source(path) {
-                answer.read(source, &selections)?;
+                answer.read(source)?;
                 moved |= answer.stated.contains_key(path);
             }
         }
@@ -307,13 +335,9 @@ impl FrameworkContext {
     }
 
     /// Reads what one framework source states by itself.
-    fn read(
-        &mut self,
-        source: PackageSource<'_>,
-        selections: &Selections<'_>,
-    ) -> Result<(), RiftError> {
+    fn read(&mut self, source: PackageSource<'_>) -> Result<(), RiftError> {
         let path = source.path();
-        let (angular, contested) = selections.select(path);
+        let (angular, contested) = self.selections.select(path);
         let mut stated = StatedFramework {
             angular,
             contested,

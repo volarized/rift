@@ -1806,7 +1806,8 @@ struct AssembleOptions {
     checkout: BuildCheckout,
     history_gate: Option<AnalysisGate>,
     lanes: Option<WorkerLanes>,
-    one_shot: bool,
+    /// A one-shot sync uses the same acceptance as its concurrent history pass.
+    sync_configuration: Option<Box<ConfigurationState>>,
     /// The other checkouts of the repository the serving process serves.
     peers: Option<crate::peers::PeerIndexes>,
 }
@@ -1820,7 +1821,7 @@ struct AssemblyPublication {
     root: PathBuf,
     limits: WorkspaceIndexLimits,
     identity: ProductIdentity,
-    startup_configuration: ConfigurationState,
+    startup_configuration: Box<ConfigurationState>,
     lanes: WorkerLanes,
     validation: Arc<IndexValidation>,
     published: Arc<PublishedWorkspace>,
@@ -2020,7 +2021,7 @@ impl RiftMcp {
                 checkout,
                 history_gate: None,
                 lanes: None,
-                one_shot: false,
+                sync_configuration: None,
                 peers: None,
             },
         )
@@ -2056,7 +2057,7 @@ impl RiftMcp {
                 checkout,
                 history_gate: None,
                 lanes: Some(lanes),
-                one_shot: false,
+                sync_configuration: None,
                 peers: Some(peers),
             },
         )
@@ -2065,9 +2066,9 @@ impl RiftMcp {
     }
 
     /// Accepts startup configuration without blocking the serving runtime.
-    async fn startup_configuration(root: &Path) -> Result<ConfigurationState, RiftError> {
+    async fn startup_configuration(root: &Path) -> Result<Box<ConfigurationState>, RiftError> {
         let root = root.to_path_buf();
-        tokio::task::spawn_blocking(move || ConfigurationState::accept(&root))
+        tokio::task::spawn_blocking(move || Box::new(ConfigurationState::accept(&root)))
             .await
             .map_err(|error| {
                 errors::server::read_task()
@@ -2130,7 +2131,7 @@ impl RiftMcp {
                 checkout,
                 history_gate,
                 lanes: None,
-                one_shot: false,
+                sync_configuration: None,
                 peers: None,
             },
         )
@@ -2166,10 +2167,16 @@ impl RiftMcp {
                     .error()
             })?;
         let analyzer_revision: Arc<str> = Arc::from(rift_analysis::analyzer_revision().0);
-        let startup_configuration = Self::startup_configuration(&root).await?;
+        let one_shot = options.sync_configuration.is_some();
+        // Keep the accepted settings boxed through assembly and publication.
+        let mut startup_configuration = match options.sync_configuration {
+            Some(configuration) => configuration,
+            None => Self::startup_configuration(&root).await?,
+        };
         let lanes = Self::assembly_lanes(&location, &startup_configuration, options.lanes).await?;
+        startup_configuration.startup_memory = Some(lanes.memory.limit());
         let files_max = startup_configuration.index_limits(limits)?.files_max();
-        let (validation, invalidations) = if options.one_shot {
+        let (validation, invalidations) = if one_shot {
             IndexValidation::new_for_sync(files_max)
         } else {
             IndexValidation::new(files_max)
@@ -2193,7 +2200,7 @@ impl RiftMcp {
             Some(storage) => storage,
             None => WorkspaceStorage::open_admitted(&root, location).await?,
         };
-        let (activity, history) = if options.one_shot {
+        let (activity, history) = if one_shot {
             (Arc::new(IdleTracker::new()), None)
         } else {
             Self::open_history_tier(
@@ -2238,7 +2245,7 @@ impl RiftMcp {
             activity,
             history,
             peers: options.peers,
-            one_shot: options.one_shot,
+            one_shot,
             watcher,
             invalidations,
             history_fill,
@@ -2254,7 +2261,7 @@ impl RiftMcp {
         let mut lanes = match configured {
             Some(lanes) => lanes,
             None => {
-                WorkerLanes::for_configuration(&startup_configuration.server_configuration(), None)?
+                WorkerLanes::for_configuration(&startup_configuration.worker_configuration(), None)?
             }
         };
         // Every assembled server resolves workspace storage, and a Git workspace's index
@@ -3064,7 +3071,7 @@ impl RiftMcp {
                 // A new policy can change visibility, limits or history access.
                 // Use the same empty index as at startup under the new rules.
                 // The supervisor owns the checkout's actual preparation.
-                let configuration = ConfigurationState::accept(&root);
+                let configuration = published.configuration.reload(&root);
                 if let Err(error) = &configuration.accepted {
                     return Err(error.as_ref().clone());
                 }
@@ -4147,7 +4154,7 @@ impl RiftMcp {
                 checkout: BuildCheckout::Unversioned,
                 history_gate: None,
                 lanes: Some(WorkerLanes::isolated(1)),
-                one_shot: false,
+                sync_configuration: None,
                 peers: None,
             },
         )

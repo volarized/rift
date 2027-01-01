@@ -303,8 +303,35 @@ pub struct SyncResult {
 /// its whole index.
 #[derive(Debug)]
 pub struct SyncRun {
+    memory: Arc<OfflineMemory>,
     pub(crate) state: tokio::sync::Mutex<crate::server::maintenance::RunState>,
     history_wait: Duration,
+}
+
+/// One command uses the budget a server would start with for each repository.
+/// Subsequent worktrees and profiles keep it even if the main file changes.
+#[derive(Debug, Default)]
+struct OfflineMemory(std::sync::Mutex<std::collections::BTreeMap<PathBuf, u64>>);
+
+impl OfflineMemory {
+    fn for_repository(
+        &self,
+        repository: &rift_history::Repository,
+        current: &crate::validation::ConfigurationState,
+    ) -> u64 {
+        let mut limits = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *limits
+            .entry(repository.common_directory().to_owned())
+            .or_insert_with(|| match repository.main_worktree_root() {
+                Some(main) if main != repository.root() => {
+                    crate::validation::ConfigurationState::accept(&main).index_memory()
+                }
+                _ => current.index_memory(),
+            })
+    }
 }
 
 impl Default for SyncRun {
@@ -318,6 +345,7 @@ impl SyncRun {
     #[must_use]
     pub fn over(roots: Vec<PathBuf>) -> Self {
         Self {
+            memory: Arc::default(),
             state: tokio::sync::Mutex::new(crate::server::maintenance::RunState::over(roots)),
             history_wait: rift_index::HistoryFillWait::DEFAULT_BUDGET,
         }
@@ -360,12 +388,16 @@ pub async fn sync_in(
     state.starts(root);
     accept_revisions(max_revisions)?;
     let launch_root = root.to_path_buf();
+    let memory = Arc::clone(&run.memory);
     let (sync_lock, guard, configuration) = tokio::task::spawn_blocking(move || {
         let identity = Arc::new(crate::storage::WorkspaceIdentity::open(&launch_root)?);
         state::ensure_directory(&identity.state)?;
-        let configuration = crate::validation::ConfigurationState::accept(&launch_root);
+        let mut configuration = crate::validation::ConfigurationState::accept(&launch_root);
         if let Err(error) = &configuration.accepted {
             return Err((**error).clone());
+        }
+        if let Some(repository) = rift_history::Repository::discover(&launch_root)? {
+            configuration.startup_memory = Some(memory.for_repository(&repository, &configuration));
         }
         identity.check(&launch_root)?;
         let sync_lock = Arc::new(state::SyncLock::claim(&identity.state)?);
@@ -382,11 +414,12 @@ pub async fn sync_in(
     let history_lock = Arc::clone(&sync_lock);
     let cancellation = CancellationToken::new();
     let _cancel = cancellation.clone().drop_guard();
+    let history_configuration = configuration.clone();
     let history = tokio::task::spawn_blocking(move || {
         let _lock = history_lock;
         history::sync(
             &workspace,
-            &configuration,
+            &history_configuration,
             (mode, max_revisions),
             &cancellation,
         )
@@ -395,6 +428,7 @@ pub async fn sync_in(
         crate::server::maintenance::sync_workspace(
             root,
             storage.clone(),
+            Box::new(configuration),
             checkout,
             ((mode, max_revisions), run.history_wait),
             &mut state,
@@ -533,6 +567,7 @@ pub(crate) async fn prune_served(
     mut job: crate::index_prune::PruneJob,
 ) -> Result<(Pruned, crate::index_prune::PruneJob), RiftError> {
     let runtime = tokio::runtime::Handle::current();
+    let memory = lane.memory_limit();
     lane.run_lending(
         "prune index history",
         stop.clone(),
@@ -548,6 +583,7 @@ pub(crate) async fn prune_served(
             let target = job.target(&workspace.path)?;
             let pruned = job.run.prune_with(
                 &target,
+                Some(memory),
                 &|visited, total| report("checking worktree history", Some((visited, total))),
                 &|action, counts| report(action, counts),
                 stop,

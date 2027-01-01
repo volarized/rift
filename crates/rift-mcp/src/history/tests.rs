@@ -205,6 +205,105 @@ fn a_batch_takes_its_first_commit_whatever_it_parsed_and_more_within_both_bounds
 }
 
 #[test]
+fn the_declaration_limit_selects_the_stored_rows_and_history() -> TestResult {
+    let directory = committed_workspace("[server.limits]\nmemory = '512mb'\n")?;
+    let small = ConfigurationState::accept(directory.path());
+    let setting = |bytes| {
+        let mut state = small.clone();
+        let config = state.accepted.as_mut().expect("settings");
+        config.server.limits.memory = rift_protocol::configuration::ByteSize::from_bytes(bytes);
+        state
+    };
+    let same = setting((512 << 20) + 1);
+    let large = setting(1 << 30);
+    let keys = |state: &ConfigurationState| {
+        (
+            crate::validation::derivation_revision(ANALYZER_A, state),
+            store_revision(ANALYZER_A, state),
+        )
+    };
+    let (rows, history) = keys(&small);
+    assert_eq!(keys(&same), (rows.clone(), history.clone()));
+    let (other_rows, other_history) = keys(&large);
+    assert_ne!(rows, other_rows);
+    assert_ne!(history, other_history);
+    Ok(())
+}
+
+#[test]
+fn startup_memory_bounds_the_history_parser() -> TestResult {
+    let directory = committed_workspace("[server.limits]\nmemory = '512mb'\n")?;
+    let root = directory.path();
+    // Punctuation in a comment costs parser space even with just one declaration.
+    let text = format!("//{}\nfunction beacon() {{}}\n", "!".repeat(4_160_000));
+    fs::write(root.join("dense.js"), text)?;
+    commit_all(root, "add a function");
+    for (memory, expected) in [(512 << 20, 0), (1 << 30, 1)] {
+        let mut state = ConfigurationState::accept(root);
+        state
+            .accepted
+            .as_mut()
+            .expect("settings")
+            .server
+            .limits
+            .memory = rift_protocol::configuration::ByteSize::from_bytes(memory);
+        let opened = OpenedStore::open_with_owner(
+            local_workspace(root)?,
+            &state,
+            &state.history_configuration(),
+            ANALYZER_A,
+        )()
+        .ok_or("history")?;
+        let plan = opened.analysis.plan(&HashMap::new())?;
+        let head = opened
+            .analysis
+            .analyze(&plan.pending()[0], &|| false)?
+            .ok_or("head")?;
+        let owners = head
+            .record()
+            .contributions
+            .iter()
+            .filter_map(|row| row.after.as_ref())
+            .count();
+        assert_eq!(owners, expected, "parser ceiling {memory}");
+    }
+    Ok(())
+}
+
+#[test]
+fn background_and_served_history_apply_the_declaration_limit() -> TestResult {
+    use crate::validation::tests::{declaration_configuration, declaration_workspace};
+
+    let directory = declaration_workspace()?;
+    let root = directory.path();
+    for (count, expected) in [(1, 0), (2, 2)] {
+        let configuration = declaration_configuration(root, count);
+        let opened = OpenedStore::open_with_owner(
+            local_workspace(root)?,
+            &configuration,
+            &configuration.history_configuration(),
+            ANALYZER_A,
+        )()
+        .ok_or("history")?;
+        let sync = (opened.open)(None)?;
+        for analysis in [&opened.analysis, &sync] {
+            let plan = analysis.plan(&HashMap::new())?;
+            let head = analysis
+                .analyze(&plan.pending()[0], &|| false)?
+                .ok_or("not stopped")?;
+            let owners = head
+                .record()
+                .contributions
+                .iter()
+                .filter_map(|row| row.after.as_ref())
+                .count();
+            assert_eq!(owners, expected, "limit {count}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn two_analyzers_and_two_strategies_key_distinct_history_scopes() -> TestResult {
     let everything = committed_workspace("")?;
     let selective = committed_workspace(

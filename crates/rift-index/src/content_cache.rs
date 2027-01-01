@@ -49,7 +49,7 @@ struct ContentCacheState {
 const CACHE_PRUNE_INTERVAL: usize = 1_024;
 
 /// Estimated space for a declaration in the graph and its read tables.
-const DECLARATION_BYTES: u64 = 3 << 10;
+pub(crate) const DECLARATION_BYTES: u64 = 3 << 10;
 
 /// What the build manifest at one path requests, for the text it was read from.
 #[derive(Debug)]
@@ -190,6 +190,15 @@ struct AttachedRepository {
 }
 
 impl WorkspaceContentCache {
+    /// A separate history cache with the same parser ceiling as the served tree.
+    #[must_use]
+    pub fn for_history(limits: crate::WorkspaceIndexLimits) -> Self {
+        Self {
+            syntax_memory: crate::syntax_memory::SyntaxMemory::local(limits.server_memory),
+            ..Self::default()
+        }
+    }
+
     /// Path matchers shared with the workspace configuration that owns this cache.
     #[must_use]
     pub fn path_rules(&self) -> &crate::WorkspacePathRules {
@@ -623,26 +632,6 @@ impl WorkspaceContentCache {
         {
             repository.remember(identity, context, provider, facts, entries_max, reused);
         }
-    }
-
-    /// A single file may use up to an eighth of the budget for declarations.
-    /// Apply this to the complete file, including facts from an earlier build.
-    pub(crate) fn check_declarations(
-        &self,
-        path: &ProjectPath,
-        count: usize,
-    ) -> Result<(), RiftError> {
-        let declarations = u64::try_from(count).unwrap_or(u64::MAX);
-        let limit = self
-            .memory_limit
-            .unwrap_or(rift_protocol::configuration::SERVER_MEMORY_DEFAULT);
-        if declarations.saturating_mul(DECLARATION_BYTES) > limit / 8 {
-            return errors::index::workspace_syntax()
-                .path(path)
-                .cause(errors::core::server_memory_limit().error())
-                .fail();
-        }
-        Ok(())
     }
 
     /// Evict optional walks before assembling a large graph across all files.
