@@ -154,11 +154,13 @@ fn prepare_with(
     // Each file an entry names, with a module or without one the entries settle.
     let mut entry_files = BTreeSet::new();
     if let Some(metadata) = &metadata {
+        let mut aliases = BTreeMap::new();
         let entries = [ShippedLanguage::TypeScript, ShippedLanguage::JavaScript].map(|language| {
             let has_files = selected
                 .iter()
                 .any(|file| module_language(file.syntax.language()) == Some(language));
-            let (modules, unresolved) = entry_modules(&files, metadata, language, has_files);
+            let (modules, unresolved) =
+                entry_modules(&files, metadata, language, has_files, &mut aliases);
             prepared.unresolved_exports |=
                 unresolved && (has_files || language != ShippedLanguage::TypeScript);
             (language, modules)
@@ -184,33 +186,14 @@ fn prepare_with(
         for (language, modules) in &entries {
             entry_files.extend(modules.keys().map(|path| (*language, path.clone())));
         }
-        let inventory = selected
-            .iter()
-            .filter_map(|file| {
-                module_language(file.syntax.language()).map(|language| (file.path, language))
-            })
-            .collect::<BTreeSet<_>>();
-        for (language, modules) in &entries {
-            if selected
-                .iter()
-                .any(|file| module_language(file.syntax.language()) == Some(*language))
-            {
-                prepared.unresolved_exports |= modules
-                    .keys()
-                    .any(|path| !inventory.contains(&(path, *language)));
-            }
-        }
-        for file in selected {
-            let Some(module) = entries
-                .iter()
-                .find(|(language, _)| module_language(file.syntax.language()) == Some(*language))
-                .and_then(|(_, modules)| modules.get(file.path))
-                .and_then(Option::as_deref)
-            else {
-                continue;
-            };
-            prepare_entry_file(input, &files, file, module, &mut prepared);
-        }
+        place_entries(
+            input,
+            &files,
+            selected,
+            &entries,
+            &mut aliases,
+            &mut prepared,
+        );
         prepare_ambient_modules(input, &files, selected, &mut prepared);
         map_declared_types(&files, metadata, selected, &mut prepared);
     }
@@ -239,6 +222,48 @@ fn prepare_with(
     prepare_local_files(input, &files, selected, &mut prepared, local_file);
     prepare_relative_augmentations(input, &files, selected, &mut prepared);
     (prepared, files.placement_queries())
+}
+
+fn place_entries(
+    input: &ModulePlacementInput<'_>,
+    files: &PackageFiles<'_>,
+    selected: &[SelectedFile<'_>],
+    entries: &[(ShippedLanguage, BTreeMap<ProjectPath, Option<String>>)],
+    aliases: &mut BTreeMap<(ShippedLanguage, ProjectPath), Vec<String>>,
+    prepared: &mut PreparedModule,
+) {
+    let inventory = selected
+        .iter()
+        .filter_map(|file| {
+            module_language(file.syntax.language()).map(|language| (file.path, language))
+        })
+        .collect::<BTreeSet<_>>();
+    for (language, modules) in entries {
+        if selected
+            .iter()
+            .any(|file| module_language(file.syntax.language()) == Some(*language))
+        {
+            prepared.unresolved_exports |= modules
+                .keys()
+                .any(|path| !inventory.contains(&(path, *language)));
+        }
+    }
+    for file in selected {
+        let Some(module) = entries
+            .iter()
+            .find(|(language, _)| module_language(file.syntax.language()) == Some(*language))
+            .and_then(|(_, modules)| modules.get(file.path))
+            .and_then(Option::as_deref)
+        else {
+            continue;
+        };
+        prepare_entry_file(input, files, file, module, prepared);
+        if let Some(language) = module_language(file.syntax.language())
+            && let Some(names) = aliases.remove(&(language, file.path.clone()))
+        {
+            place_module_aliases(input, file, names, prepared);
+        }
+    }
 }
 
 fn prepare_node_builtins(
@@ -1131,6 +1156,7 @@ pub(crate) fn checked_javascript_module_paths<'input>(
             &metadata,
             ShippedLanguage::JavaScript,
             true,
+            &mut BTreeMap::new(),
         )
         .0
     } else {
@@ -1234,6 +1260,7 @@ fn entry_modules(
     metadata: &PackageMetadata,
     language: ShippedLanguage,
     has_files: bool,
+    aliases: &mut BTreeMap<(ShippedLanguage, ProjectPath), Vec<String>>,
 ) -> (BTreeMap<ProjectPath, Option<String>>, bool) {
     let declaration_root = (language == ShippedLanguage::TypeScript)
         .then(|| {
@@ -1306,12 +1333,12 @@ fn entry_modules(
     let modules = candidates
         .into_iter()
         .map(|(path, candidates)| {
-            let (module, unresolved_aliases) = if shared_inferred(&candidates) {
-                (Some(format!("{}/{}", metadata.name, path.as_str())), false)
-            } else {
-                file_module(candidates)
-            };
-            unresolved |= unresolved_aliases || module.is_none();
+            let previous = shared_inferred(&candidates)
+                .then(|| format!("{}/{}", metadata.name, path.as_str()));
+            let (module, others) = file_module(candidates, previous);
+            if !others.is_empty() {
+                aliases.insert((language, path.clone()), others);
+            }
             (path, module)
         })
         .collect();
@@ -1445,46 +1472,90 @@ struct EntryCandidate {
     pattern: bool,
 }
 
-/// The module of the selected file and whether competing unconditional aliases remain.
-/// Expanded patterns do not displace authored exact routes, even conditional ones.
-/// Among unconditional routes only the authored package root can settle a shared file.
-/// Otherwise preserve the existing precedence of unconditional routes and ordered keys.
-fn file_module(mut candidates: Vec<EntryCandidate>) -> (Option<String>, bool) {
-    if candidates.iter().any(|entry| !entry.inferred) {
-        candidates.retain(|entry| !entry.inferred);
-    }
-    let unresolved_patterns = candidates.iter().any(|candidate| candidate.pattern)
-        && candidates
-            .iter()
-            .filter(|candidate| candidate.unconditional)
-            .count()
-            > 1;
-    if candidates.iter().any(|candidate| !candidate.pattern) {
-        candidates.retain(|candidate| !candidate.pattern);
-    }
-    let unconditional = candidates
-        .iter()
-        .filter(|candidate| candidate.unconditional)
-        .count();
-    if unconditional > 1 {
-        let root = candidates
-            .into_iter()
-            .find(|candidate| candidate.unconditional && candidate.key == ".")
-            .map(|candidate| candidate.module);
-        return (root, true);
-    }
+/// Keep the established member address. Exact, explicit targets precede
+/// inferred and expanded ones. An unconditional route already owning a file
+/// takes precedence over a conditional root.
+fn file_module(
+    mut candidates: Vec<EntryCandidate>,
+    previous: Option<String>,
+) -> (Option<String>, Vec<String>) {
     candidates.sort_by(|left, right| {
-        (!left.unconditional, left.key != ".", &left.key).cmp(&(
-            !right.unconditional,
-            right.key != ".",
-            &right.key,
-        ))
+        (
+            left.inferred,
+            left.pattern,
+            !left.unconditional,
+            left.key != ".",
+            &left.key,
+        )
+            .cmp(&(
+                right.inferred,
+                right.pattern,
+                !right.unconditional,
+                right.key != ".",
+                &right.key,
+            ))
     });
-    let module = candidates
-        .into_iter()
-        .next()
-        .map(|candidate| candidate.module);
-    (module, unresolved_patterns)
+    let mut names = candidates.into_iter().map(|candidate| candidate.module);
+    let module = previous.or_else(|| names.next());
+    let others = names.filter(|name| Some(name) != module.as_ref()).collect();
+    (module, others)
+}
+
+/// The exported unit itself is the declaration shared by the module spellings.
+/// Its members stay at the defining module and are never copied under the alias.
+fn place_module_aliases(
+    input: &ModulePlacementInput<'_>,
+    file: &SelectedFile<'_>,
+    names: Vec<String>,
+    prepared: &mut PreparedModule,
+) {
+    let path = file.path.as_str();
+    let Some(target) = prepared
+        .anchors
+        .get(path)
+        .and_then(|anchors| anchors.get("."))
+    else {
+        return;
+    };
+    if file.source.is_empty() || file.syntax.has_errors() {
+        prepared.unresolved_exports = true;
+        return;
+    }
+    for name in names {
+        let Ok(identity) = target.with_path(&SymbolPath::module_specifier(&name, Vec::new()))
+        else {
+            prepared.unresolved_exports = true;
+            continue;
+        };
+        prepared.exports.push(ExportBinding {
+            path: path.to_owned(),
+            binding: SyntaxExportBinding {
+                kind: SyntaxExportKind::Namespace,
+                range: ByteRange {
+                    start: 0,
+                    end: file.source.len() as u64,
+                },
+                local: None,
+                exported: None,
+                source: None,
+                container: None,
+                type_only: false,
+            },
+            identity,
+            target: target.clone(),
+            target_owner: input.namespace().address_namespace(),
+            target_path: path.to_owned(),
+            target_qualified_name: ".".to_owned(),
+            target_range: None,
+            qualified_name: name.clone(),
+            name,
+        });
+    }
+}
+
+/// A published package can reference its own exports under its checked manifest name.
+pub(crate) fn has_self_reference(input: &ModulePlacementInput<'_>) -> bool {
+    captured_metadata(input).is_some_and(|metadata| metadata.exports.is_some())
 }
 
 fn export_subpath_is_valid(path: &str) -> bool {

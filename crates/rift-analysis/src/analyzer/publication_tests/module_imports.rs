@@ -10336,3 +10336,44 @@ fn destructured_receivers_read_fields_and_prototype_values_are_properties() {
         );
     }
 }
+
+#[test]
+fn shared_package_subpaths_alias_the_module_and_resolve_self_imports() {
+    for routes in [
+        r#""./a":"./a.js",".":"./a.js""#,
+        r#"".":"./a.js","./a":"./a.js""#,
+        r#""./a":{"import":"./a.js"},".":{"import":"./a.js"}"#,
+    ] {
+        let manifest = format!(
+            r#"{{"name":"beacon","version":"1.0.0","type":"module","exports":{{{routes},"./use":"./use.js"}}}}"#
+        );
+        let result = fixture::package_result_with_metadata(
+            ShippedLanguage::JavaScript,
+            vec![
+                ("a.js", "export function x() {}"),
+                (
+                    "use.js",
+                    "import { x } from 'beacon/a'; export function use() { x(); }",
+                ),
+            ],
+            None,
+            Some(("package.json", &manifest)),
+        )
+        .expect("self import");
+        let publication = result.publication();
+        publication.validate_facts().expect("valid alias facts");
+        for (from, to, kind) in [
+            ("/beacon/a", "/beacon", EdgeKind::Aliases),
+            ("/beacon/use#use", "/beacon#x", EdgeKind::Calls),
+        ] {
+            assert!(
+                publication.edges.iter().any(|edge| {
+                    edge.from.as_str().ends_with(from)
+                        && edge.to.as_str().ends_with(to)
+                        && edge.kinds == [kind]
+                }),
+                "{routes} {from} -> {to}"
+            );
+        }
+    }
+}

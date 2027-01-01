@@ -1120,7 +1120,7 @@ fn missing_conditional_and_pattern_exports_leave_sources_unresolved() {
 }
 
 #[test]
-fn conflicting_export_subpaths_refuse_one_physical_module_assignment() {
+fn shared_export_subpaths_publish_one_module_and_an_alias() {
     let found = prepared(
         ShippedLanguage::TypeScript,
         &[(
@@ -1129,8 +1129,12 @@ fn conflicting_export_subpaths_refuse_one_physical_module_assignment() {
         )],
         &[("hub.ts", "export function beacon() {}")],
     );
-    assert!(found.anchors.is_empty());
-    assert!(found.unresolved_exports);
+    let canonical = &found.anchors["hub.ts"]["."];
+    assert_eq!(canonical.path().specifier(), "prettier/hub");
+    assert!(found.exports.iter().any(|alias| {
+        alias.identity.path().specifier() == "prettier/other" && &alias.target == canonical
+    }));
+    assert!(!found.unresolved_exports);
     let duplicate: Result<super::PackageMetadata, _> = serde_json::from_str(
         r#"{"name":"prettier","version":"3.8.5","exports":{"./hub":"./hub.ts","./hub":"./other.ts"}}"#,
     );
@@ -2613,42 +2617,32 @@ fn export_arrays_do_not_skip_unknown_or_excluded_targets() {
 #[test]
 fn export_subpaths_of_one_file_keep_one_module() {
     let load = "export function load() {}";
-    for (exports, path, expected, unresolved) in [
+    for (exports, path, expected) in [
         (
             r#"{".":"./index.js","./main":{"import":"./index.js"}}"#,
             "index.js",
             Some("prettier"),
-            false,
         ),
         (
             r#"{".":{"import":"./a.js"},"./a":{"import":"./a.js"}}"#,
             "a.js",
             Some("prettier"),
-            false,
         ),
         (
             r#"{"./b":{"import":"./a.js"},"./a":{"import":"./a.js"}}"#,
             "a.js",
             Some("prettier/a"),
-            false,
         ),
-        (
-            r#"{".":"./a.js","./a":"./a.js"}"#,
-            "a.js",
-            Some("prettier"),
-            true,
-        ),
+        (r#"{".":"./a.js","./a":"./a.js"}"#, "a.js", Some("prettier")),
         (
             r#"{"./a":{"default":"./a.js"},".":{"default":"./a.js"}}"#,
             "a.js",
             Some("prettier"),
-            true,
         ),
         (
             r#"{"./sub":{"require":"./s.cjs","import":"./s.mjs"}}"#,
             "s.mjs",
             Some("prettier/sub"),
-            false,
         ),
     ] {
         let mut files = vec![(path, load)];
@@ -2678,9 +2672,7 @@ fn export_subpaths_of_one_file_keep_one_module() {
             ),
             None => assert!(held.is_empty(), "{exports}"),
         }
-        if unresolved {
-            assert!(unresolved_exports, "{exports}");
-        }
+        assert!(!unresolved_exports, "{exports}");
     }
 }
 
@@ -2995,5 +2987,53 @@ fn conditional_substitution_precedes_the_runtime_file_probe() {
         ("off.d.ts", "prettier/off.d.ts"),
     ] {
         assert_eq!(found.anchors[path]["."].path().specifier(), module);
+    }
+}
+
+#[test]
+fn shared_routes_preserve_the_existing_unconditional_member_address() {
+    for routes in [
+        r#""./leaf":"./x.mjs",".":{"import":"./x.mjs"}"#,
+        r#"".":{"import":"./x.mjs"},"./leaf":"./x.mjs""#,
+    ] {
+        let manifest = format!(r#"{{"name":"prettier","version":"3.8.5","exports":{{{routes}}}}}"#);
+        let found = prepared(
+            ShippedLanguage::JavaScript,
+            &[("package.json", &manifest)],
+            &[("x.mjs", "export function run() {}")],
+        );
+        assert_eq!(
+            found.anchors["x.mjs"]["run"].as_str(),
+            "rift://symbol/javascript/prettier/leaf#run"
+        );
+        assert!(
+            found
+                .exports
+                .iter()
+                .any(|alias| alias.identity.path().specifier() == "prettier"
+                    && alias.target.path().specifier() == "prettier/leaf")
+        );
+    }
+}
+
+#[test]
+fn adjacent_declaration_aliases_share_the_existing_path() {
+    let found = prepared(
+        ShippedLanguage::TypeScript,
+        &[(
+            "package.json",
+            r#"{"name":"prettier","version":"3.8.5","exports":{"./one":{"import":"./x.mjs"},"./two":{"import":"./x.mjs"}}}"#,
+        )],
+        &[("x.d.mts", "export declare function run(): void;")],
+    );
+    let target = &found.anchors["x.d.mts"]["."];
+    assert_eq!(target.path().specifier(), "prettier/x.d.mts");
+    for name in ["prettier/one", "prettier/two"] {
+        assert!(
+            found
+                .exports
+                .iter()
+                .any(|alias| alias.identity.path().specifier() == name && &alias.target == target)
+        );
     }
 }

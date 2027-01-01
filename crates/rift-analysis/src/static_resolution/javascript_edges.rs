@@ -1230,7 +1230,9 @@ impl<'source> Index<'source> {
             let Ok(range) = SourceRange::new(alias.range.start, alias.range.end) else {
                 continue;
             };
-            if let Some(module) = module {
+            if let Some(module) =
+                module.filter(|_| !alias.identity.path().declarations().is_empty())
+            {
                 result.record(Some(StaticOccurrence {
                     binding: rift_core::DeclarationBinding::new(
                         file.document.placement.unit().clone(),

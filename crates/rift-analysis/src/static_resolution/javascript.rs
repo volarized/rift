@@ -181,6 +181,7 @@ impl ModuleContext {
         let mut packages = PackageManifests::new(namespace);
         let is_local = namespace.namespace().is_local();
         let mut imports = BTreeMap::new();
+        let own = !is_local && crate::analyzer::module::typescript::has_self_reference(namespace);
         for source in sources() {
             let Some(directory) = manifest_directory(source.path().as_str()) else {
                 continue;
@@ -189,8 +190,13 @@ impl ModuleContext {
                 <= namespace.syntax().source_bytes_max())
             .then(|| serde_json::from_str(source.text()).ok())
             .flatten();
-            if let Some(manifest) = manifest.as_ref().filter(|_| is_local) {
+            if let Some(manifest) = manifest
+                .as_ref()
+                .filter(|_| is_local || (own && directory.is_empty()))
+            {
                 packages.record(directory, source.text(), manifest, &mut work);
+            }
+            if let Some(manifest) = manifest.as_ref().filter(|_| is_local) {
                 if manifest.get("imports").is_some()
                     && let Some(routes) = PackageRoutes::stated_imports(source.text())
                 {

@@ -890,7 +890,10 @@ fn javascript_exports_patterns_follow_subpath_and_target_precedence() {
             r#"{"./*":{"import":null,"require":"./src/*.js"}}"#,
             Some("beacon/feature"),
         ),
-        (r#"{"./a/*":"./src/*.js","./b/*":"./src/*.js"}"#, None),
+        (
+            r#"{"./a/*":"./src/*.js","./b/*":"./src/*.js"}"#,
+            Some("beacon/a/feature"),
+        ),
         (
             r#"{".":"./src/feature.js","./*":"./src/*.js"}"#,
             Some("beacon"),
@@ -931,6 +934,18 @@ fn javascript_exports_patterns_follow_subpath_and_target_precedence() {
             ],
         );
 
+        // The two public paths share a file. Its member has one address,
+        // and the other module name leads to the same declaration.
+        if module == Some("beacon/a/feature") {
+            assert!(
+                edges(&analysis).contains(&(
+                    path(&["beacon/b/feature"]),
+                    EdgeKind::Aliases,
+                    path(&["beacon/a/feature"]),
+                )),
+                "{exports}"
+            );
+        }
         let declared = declared(&analysis);
         if module.is_none() {
             assert!(
