@@ -11870,7 +11870,15 @@ fn syntax_read(
     if let Some(warning) = parser_offset_warning(file.path(), file.content().len()) {
         return Ok(IndexRead::held_unparsed(warning));
     }
-    let document = cache.analyze_edited(file.syntax_source(), provider, limits, cancelled, edited);
+    // A Git object cannot be edited. A working file can share its blob
+    // identity but has a read record and can use the tree on the next save.
+    let document = if file.read_record().is_none()
+        && matches!(file.identity, Some(FileIdentity::Blob { .. }))
+    {
+        cache.analyze_unheld(file.syntax_source(), provider, limits, cancelled)
+    } else {
+        cache.analyze_edited(file.syntax_source(), provider, limits, cancelled, edited)
+    };
     let syntax = match document {
         Err(error)
             if matches!(

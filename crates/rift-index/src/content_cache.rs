@@ -590,20 +590,13 @@ impl WorkspaceContentCache {
         cancelled: &(dyn Fn() -> bool + Sync),
         edited: bool,
     ) -> Result<SyntaxDocument, RiftError> {
-        if source.text.len() < HELD_FILE_BYTES_MIN {
-            return provider.analyze(source, limits);
-        }
-        let keep = is_registered_provider(provider)
+        let keep = source.text.len() >= HELD_FILE_BYTES_MIN
+            && is_registered_provider(provider)
             && (edited
                 || (source.text.len() >= crate::held_trees::HELD_ON_BUILD_BYTES_MIN
                     && self.room_ahead(source.text)));
         if !keep {
-            return self.syntax_memory.for_publication().analyze(
-                source,
-                cancelled,
-                &mut HeldTree::default(),
-                |_| provider.analyze(source, limits),
-            );
+            return self.analyze_unheld(source, provider, limits, cancelled);
         }
         self.analyze_held(
             source,
@@ -614,6 +607,32 @@ impl WorkspaceContentCache {
             &self.syntax_memory.for_publication(),
         )
         .0
+    }
+
+    /// Reserve the same parser space without retaining a tree for a later edit.
+    pub(crate) fn analyze_unheld(
+        &self,
+        source: SyntaxSource<'_>,
+        provider: &dyn SyntaxProvider,
+        limits: SyntaxLimits,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<SyntaxDocument, RiftError> {
+        if source.text.len() < HELD_FILE_BYTES_MIN {
+            return provider.analyze(source, limits);
+        }
+        rift_tracing::traced!(
+            component = "index",
+            operation = "index.analyze_edited",
+            bytes = source.text.len(),
+            {
+                self.syntax_memory.for_publication().analyze(
+                    source,
+                    cancelled,
+                    &mut HeldTree::default(),
+                    |_| provider.analyze(source, limits),
+                )
+            }
+        )
     }
 
     fn analyze_held(
