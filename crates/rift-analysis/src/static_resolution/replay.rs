@@ -4495,6 +4495,10 @@ impl StaticReplay {
         held.filter(|held| Arc::ptr_eq(&held.files, files))
     }
 
+    pub(super) fn previous_module_context(&self) -> Option<&Arc<ModuleContext>> {
+        Some(&self.javascript.as_ref()?.modules)
+    }
+
     /// The ECMAScript context read from `files`, and the work of reading it.
     pub(super) fn module_context(
         &self,
@@ -4507,7 +4511,8 @@ impl StaticReplay {
 
     /// The npm and Python dependency owners read from `files`.
     pub(super) fn package_owners(&self, files: &Arc<ManifestFiles>) -> Option<&Arc<PackageOwners>> {
-        Some(&self.manifests_of(files)?.owners)
+        let held = self.manifests.as_ref()?;
+        held.files.same_owners(files).then_some(&held.owners)
     }
 
     /// Tells which files of a publication over `graph` are as this one captured them. `None`

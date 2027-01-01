@@ -19,6 +19,7 @@ mod python_replay;
 mod rust_imports;
 mod rust_member_types;
 mod rust_rows;
+mod typescript_configurations;
 
 fn assert_same_uses(left: &WorkspaceSemantics, right: &WorkspaceSemantics) {
     assert_eq!(left.modules, right.modules);

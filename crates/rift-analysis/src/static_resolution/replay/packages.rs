@@ -21,16 +21,14 @@ use super::lookups::TableGroup;
 use super::reads;
 use crate::analyzer::module::typescript::ModuleReader;
 
-/// One thing a step reads of the package manifests or the compiler options. The first name
-/// of a question about a file is the directory of the file, since every file there gets the
-/// same answer.
+/// One thing a step reads of manifests or compiler options. Compiler questions name the
+/// importing file; manifest scope questions name its directory.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub(in crate::static_resolution) enum PackageQuestion {
+    /// The importing file's program dependency and loader answer.
+    Configuration(Box<str>),
     /// The module format the nearest manifest states.
     Format(Box<str>),
-    /// How TypeScript loads the modules a file names, statically and by an import call, and
-    /// how it looks for a package.
-    Loaders(Box<str>),
     /// What the manifest in a directory names for the directory itself.
     Folder(Box<str>),
     /// Where a specifier leads that names the package itself or a workspace package.
@@ -61,7 +59,7 @@ pub(in crate::static_resolution) enum PackageQuestion {
 impl PackageQuestion {
     pub(super) fn heap_bytes(&self) -> usize {
         match self {
-            Self::Format(name) | Self::Loaders(name) | Self::Folder(name) => name.len(),
+            Self::Configuration(name) | Self::Format(name) | Self::Folder(name) => name.len(),
             Self::Mapped(directory, name)
             | Self::ExactImport(directory, name)
             | Self::NestedImport(directory, name)
@@ -101,11 +99,44 @@ impl JavaScriptContext {
     /// A step that keeps no list of its questions counts as differing.
     #[rift_tracing::timed("analysis.static_package_check", component = "analysis")]
     pub(super) fn differing(&self, now: &Self, askers: &Askers) -> Option<BTreeSet<AskerId>> {
-        if self == now {
+        if Arc::ptr_eq(&self.modules, &now.modules) && Arc::ptr_eq(&self.packages, &now.packages) {
             return Some(BTreeSet::new());
         }
         if !self.modules.has_owner_of(&now.modules) {
             return None;
+        }
+        if Arc::ptr_eq(&self.packages, &now.packages)
+            && let Some(changed) = self.modules.changed_configurations(&now.modules)
+        {
+            if changed.is_empty() {
+                return Some(BTreeSet::new());
+            }
+            let candidates = changed
+                .iter()
+                .flat_map(|path| {
+                    askers.of(&Question::Package(PackageQuestion::Configuration(
+                        path.as_str().into(),
+                    )))
+                })
+                .copied()
+                .collect::<BTreeSet<_>>();
+            let mut differing = candidates
+                .into_iter()
+                .filter(|number| {
+                    let Some(asker) = askers.name(*number) else {
+                        return false;
+                    };
+                    askers
+                        .questions(asker)
+                        .iter()
+                        .any(|question| match question.as_ref() {
+                            Question::Package(question) => !self.answers_alike(now, question),
+                            _ => false,
+                        })
+                })
+                .collect::<BTreeSet<_>>();
+            differing.extend(askers.of(&Question::Unlisted(TableGroup::EcmaScript)));
+            return Some(differing);
         }
         let parts = askers.asked().parts();
         let compare = |at: usize| {
@@ -135,11 +166,11 @@ impl JavaScriptContext {
         let work = &mut Work::new();
         let (modules, packages) = (&self.modules, &self.packages);
         match question {
+            PackageQuestion::Configuration(from) => {
+                modules.loaders(from) == now.modules.loaders(from)
+            }
             PackageQuestion::Format(directory) => {
                 modules.format(directory, work) == now.modules.format(directory, work)
-            }
-            PackageQuestion::Loaders(directory) => {
-                modules.loaders(directory) == now.modules.loaders(directory)
             }
             PackageQuestion::Folder(directory) => {
                 modules.folder(directory) == now.modules.folder(directory)
@@ -165,7 +196,7 @@ impl JavaScriptContext {
                         .import_alias(directory, specifier, *reader, work)
             }
             PackageQuestion::Mapped(directory, specifier) => {
-                modules.mapped(directory, specifier) == now.modules.mapped(directory, specifier)
+                modules.mappings_alike(&now.modules, directory, specifier)
             }
             PackageQuestion::ExactImport(directory, specifier) => {
                 modules.exact_import(directory, specifier, work)

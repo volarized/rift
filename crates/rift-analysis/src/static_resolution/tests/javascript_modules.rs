@@ -154,3 +154,134 @@ fn a_qualified_type_reads_an_imported_namespace_beside_its_type() {
         }
     }
 }
+
+#[test]
+fn a_missing_manifest_uses_node_default_and_manifest_edits_reach_readers() {
+    use super::{parse_sources, resolution_from_parsed, resolve_unshared};
+    const SOURCES: &[(&str, &str)] = &[
+        (
+            "nested/main.js",
+            "const { free } = require('./k');\nfunction a() { free(); }\n\
+             const all = require('./k'); function b() { all.free(); }",
+        ),
+        (
+            "nested/k.js",
+            "function free() {} module.exports = { free };",
+        ),
+    ];
+    const MODULE: (&str, &str) = ("package.json", r#"{"type":"module"}"#);
+    let parsed = parse_sources(SOURCES);
+    let mut previous: Option<super::StaticResolution> = None;
+    for (metadata, expected) in [
+        (vec![], 2),
+        (vec![MODULE], 0),
+        (vec![MODULE, ("nested/package.json", "{}")], 2),
+        (vec![MODULE], 0),
+        (vec![], 2),
+        (vec![("package.json", "{}")], 2),
+    ] {
+        let mut cold =
+            resolution_from_parsed("javascript", SOURCES, &metadata, &parsed, &resolve_unshared);
+        let mut answer = resolution_from_parsed(
+            "javascript",
+            SOURCES,
+            &metadata,
+            &parsed,
+            &|graph, documents, namespace| {
+                crate::static_resolution::resolve_reusing(
+                    graph,
+                    documents,
+                    &[],
+                    namespace,
+                    previous.as_ref().and_then(|prior| prior.replay.as_deref()),
+                )
+            },
+        );
+        let replay = answer.replay.take();
+        cold.replay = None;
+        assert_eq!(format!("{answer:?}"), format!("{cold:?}"));
+        let found = calls(&answer, "nested/main.js")
+            .map(target)
+            .collect::<Vec<_>>();
+        assert_eq!(found.len(), expected, "{metadata:?}: {found:?}");
+        assert!(
+            found
+                .iter()
+                .all(|target| target.ends_with("/nested/k#free"))
+        );
+        // Replay borrows the rows of the previous publication.
+        answer.replay = replay;
+        previous = Some(answer);
+    }
+    // A manifest without a `type` states what no manifest does.
+    let last = previous
+        .and_then(|answer| answer.replay)
+        .expect("replay of the last manifest");
+    assert_eq!(last.reused, SOURCES.len());
+}
+
+#[test]
+fn a_type_in_a_comment_follows_the_format_of_the_file_it_names() {
+    let paths = (
+        "jsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./*"]}}}"#,
+    );
+    let manifest = ("package.json", "{}");
+    for (folder, metadata) in [
+        (".", vec![]),
+        (".", vec![manifest]),
+        ("@", vec![paths]),
+        ("@", vec![paths, manifest]),
+    ] {
+        let comment = format!(
+            "/** @param {{import('{folder}/esm.js').K}} k
+              * @param {{import('{folder}/plain.js').P}} p */
+            function run(k, p) {{ k.go(); p.go(); }}\n"
+        );
+        let commonjs = format!("{comment}module.exports = {{ run }};");
+        let module = format!("{comment}export {{ run }};");
+        let sources = [
+            ("main.js", commonjs.as_str()),
+            ("legacy.cjs", commonjs.as_str()),
+            ("module.js", module.as_str()),
+            ("esm.js", "export class K { go() {} }"),
+            ("plain.js", "class P { go() {} }\nexports.P = P;"),
+        ];
+        let result = resolution("javascript", &sources, &metadata);
+        for path in ["main.js", "legacy.cjs", "module.js"] {
+            let mut found = calls(&result, path).map(target).collect::<Vec<_>>();
+            found.sort_unstable();
+            assert_eq!(
+                found,
+                [
+                    "rift://symbol/javascript/esm#K/go",
+                    "rift://symbol/javascript/plain#P/go"
+                ],
+                "{path}: {metadata:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_script_without_a_stated_format_loads_a_module_with_import() {
+    let sources = [
+        (
+            "main.js",
+            "import('./leaf.js').then(run);\nfunction run() {}",
+        ),
+        ("leaf.js", "export const value = 1;"),
+    ];
+    let leaf = Some("rift://symbol/javascript/leaf");
+    for (metadata, expected) in [
+        (vec![], leaf),
+        (vec![("package.json", r#"{"name":"app"}"#)], leaf),
+        (vec![("package.json", r#"{"type":"commonjs"}"#)], None),
+    ] {
+        let result = resolution("javascript", &sources, &metadata);
+        let mut found = result.occurrences.iter().filter(|edge| {
+            edge.role == ReferenceRole::Import && edge.binding.unit().key().as_str() == "main.js"
+        });
+        assert_eq!(found.next().map(target), expected, "{metadata:?}");
+    }
+}

@@ -13,6 +13,7 @@ use rift_syntax::{SYNTAX_PROVIDER_ID, ShippedLanguage};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
+use super::askers::Question;
 use super::packages::PackageQuestion;
 use super::{Entry, File, Index, Source, StaticReplay};
 use crate::{StaticReplayArtifact, StaticReplayContext};
@@ -33,6 +34,8 @@ struct Artifact<E, K = Box<RawValue>> {
     paths: Vec<PathWitness<K>>,
     /// What the pass asked the package manifests, when it asked no other table.
     packages: Option<Vec<PackageQuestion>>,
+    /// Only the configurations read by this row, including its own file.
+    configurations: Vec<(PackageQuestion, serde_json::Value)>,
     entry: E,
 }
 
@@ -95,6 +98,29 @@ impl StaticReplay {
         let context = self.portable_context(ShippedLanguage::of(language.language()))?;
         let held = self.entries.get(path)?;
         let packages = held.package_questions();
+        // An unlisted pass cannot state the per-file compiler options it read.
+        if ShippedLanguage::of(language.language()).is_some_and(ShippedLanguage::is_ecmascript)
+            && held
+                .questions
+                .as_slice()
+                .iter()
+                .any(|question| matches!(question.as_ref(), Question::Unlisted(_)))
+        {
+            return None;
+        }
+        let configuration_questions =
+            held.questions
+                .as_slice()
+                .iter()
+                .filter_map(|question| match question.as_ref() {
+                    Question::Package(
+                        question @ (PackageQuestion::Configuration(_)
+                        | PackageQuestion::Mapped(_, _)),
+                    ) => Some(question.clone()),
+                    _ => None,
+                });
+        let configurations =
+            self.configuration_witnesses(path.as_str(), configuration_questions)?;
         let entry = held.portable(source.placement.unit(), self, graph)?;
         let paths = entry
             .files
@@ -107,6 +133,7 @@ impl StaticReplay {
             source: source.portable()?,
             paths,
             packages,
+            configurations,
             entry: entry.as_ref(),
         };
         let mut bytes = ArtifactBytes(HEADER.to_vec());
@@ -115,6 +142,38 @@ impl StaticReplay {
             context,
             bytes: bytes.0.into(),
         })
+    }
+
+    fn configuration_witnesses(
+        &self,
+        path: &str,
+        questions: impl Iterator<Item = PackageQuestion>,
+    ) -> Option<Vec<(PackageQuestion, serde_json::Value)>> {
+        let Some(context) = self.javascript.as_ref() else {
+            return Some(Vec::new());
+        };
+        let facts = self.sources.get(path)?.as_ref()?.facts.upgrade()?;
+        if !ShippedLanguage::of(facts.language()).is_some_and(ShippedLanguage::is_ecmascript) {
+            return Some(Vec::new());
+        }
+        let questions = std::iter::once(PackageQuestion::Configuration(path.into()))
+            .chain(questions)
+            .collect::<std::collections::BTreeSet<_>>();
+        questions
+            .into_iter()
+            .map(|question| {
+                let answer = match &question {
+                    PackageQuestion::Configuration(from) => {
+                        context.modules.configuration_witness(from)?
+                    }
+                    PackageQuestion::Mapped(from, specifier) => {
+                        context.modules.mapping_witness(from, specifier)?
+                    }
+                    _ => return None,
+                };
+                Some((question, answer))
+            })
+            .collect()
     }
 
     fn path_witness(&self, path: &str) -> Option<PathWitness<&RawValue>> {
@@ -242,10 +301,13 @@ pub(super) fn restore(
         source,
         paths,
         packages,
+        configurations,
         mut entry,
     } = serde_json::from_slice::<Artifact<Entry>>(payload).ok()?;
     let document = file.document;
-    if analyzer != env!("RIFT_ANALYZER_REVISION")
+    if !configurations.windows(2).all(|pair| pair[0].0 < pair[1].0)
+        || configurations != replay.configuration_witnesses(&path, configurations.iter().map(|(question, _)| question.clone()))?
+        || analyzer != env!("RIFT_ANALYZER_REVISION")
         || document.path.as_str() != path
         || replay.path_witness(&path)? != PathWitness::Present(source)
         || !entry.files.windows(2).all(|pair| pair[0] < pair[1])

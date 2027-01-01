@@ -282,14 +282,20 @@ fn re_exports_of_a_workspace_package_reach_its_declaration() {
 }
 
 /// How the options of `tsconfig.json` decide which file of a package TypeScript takes.
-#[test]
-fn compiler_options_decide_what_typescript_reads_of_a_manifest() {
+fn compiler_manifest_cases() -> impl IntoIterator<
+    Item = (
+        &'static str,
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+    ),
+> {
     let both = r#""types":"./old.ts","exports":{".":{"node":"./node.ts","default":"./new.ts"}}"#;
     let same = r#""types":"./new.ts","exports":"./new.ts""#;
     let entry = r#""types":"./old.ts","exports":"./new.ts""#;
     let added = r#""exports":{".":{"source":"./old.ts","default":"./new.ts"}}"#;
     let subpath = r#""exports":{"./old":"./new.ts"}"#;
-    for (options, manifest, specifier, expected) in [
+    [
         (
             r#""moduleResolution":"bundler""#,
             both,
@@ -340,14 +346,14 @@ fn compiler_options_decide_what_typescript_reads_of_a_manifest() {
             r#""moduleResolution":"bundler","customConditions":["source"]"#,
             added,
             "@app/tool",
-            None,
+            Some("old"),
         ),
         // TypeScript tries `paths` and `baseUrl` before a package.
         (
             r#""moduleResolution":"bundler","paths":{"@app/tool":["./packages/tool/old.ts"]}"#,
             same,
             "@app/tool",
-            None,
+            Some("old"),
         ),
         (
             r#""moduleResolution":"bundler","paths":{"@app/tool":["./packages/tool/new.ts"]}"#,
@@ -359,7 +365,7 @@ fn compiler_options_decide_what_typescript_reads_of_a_manifest() {
             r#""moduleResolution":"bundler","paths":{"@app/tool":["./dist/tool.d.ts"]}"#,
             same,
             "@app/tool",
-            None,
+            Some("new"),
         ),
         (
             r#""moduleResolution":"bundler","paths":{"@app/*":["./src/*"]}"#,
@@ -367,7 +373,12 @@ fn compiler_options_decide_what_typescript_reads_of_a_manifest() {
             "@app/tool",
             Some("new"),
         ),
-    ] {
+    ]
+}
+
+#[test]
+fn compiler_options_decide_what_typescript_reads_of_a_manifest() {
+    for (options, manifest, specifier, expected) in compiler_manifest_cases() {
         let source =
             format!("import {{ run }} from '{specifier}';\nexport function start() {{ run(); }}\n");
         let manifest = format!(r#"{{"name":"@app/tool","type":"module",{manifest}}}"#);
@@ -407,7 +418,7 @@ fn compiler_options_decide_what_a_private_import_names() {
         (r#""module":"commonjs""#, None),
         (
             r##""moduleResolution":"bundler","paths":{"#db":["./gen/db.ts"]}"##,
-            None,
+            Some("new"),
         ),
     ] {
         let configuration = format!(r#"{{"compilerOptions":{{{options}}}}}"#);

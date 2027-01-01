@@ -230,6 +230,9 @@ impl<'source> Exports<'_, 'source> {
         loader: Loader,
         work: &mut Work,
     ) -> Option<&File<'source>> {
+        if let Some(mapped) = mapped_file(self.files, self.modes, from, module) {
+            return Some(mapped);
+        }
         if module.starts_with('#') {
             return package_import_file(
                 self.files,
@@ -1183,14 +1186,13 @@ pub(super) fn package_import_file<'index, 'source>(
     kind: ImportKind,
     work: &mut Work,
 ) -> Option<&'index File<'source>> {
+    if let Some(mapped) = mapped_file(files, modes, from, specifier) {
+        return Some(mapped);
+    }
     let typescript = ShippedLanguage::of(from.document.facts.language())
         .is_some_and(ShippedLanguage::is_typescript);
     let current = from.document.path.as_str();
-    if !typescript
-        && kind != ImportKind::Require
-        && !kind.is_esm_dynamic(modes, current)
-        && modes.mode(current, work) == ModuleMode::CommonJs
-    {
+    if !typescript && kind.is_refused(modes, current, work) {
         return None;
     }
     let reader = kind.reader(modes, current, typescript)?;
@@ -1213,9 +1215,60 @@ pub(super) fn package_import_file<'index, 'source>(
     Some(imported)
 }
 
-/// Whether TypeScript takes the file of a package or a private import and none that the
-/// options `paths` and `baseUrl` name for the specifier, which it tries before. A path in
-/// `paths` for this very specifier can name a build output, which is no captured file.
+/// The first served file selected by paths or baseUrl, before manifest lookup. Every missing
+/// candidate is read through `ExportFiles` so creation or removal invalidates its users.
+pub(super) fn mapped_file<'index, 'source>(
+    files: &'index dyn ExportFiles<'source>,
+    modes: &PackageModes<'source>,
+    from: &File<'source>,
+    specifier: &str,
+) -> Option<&'index File<'source>> {
+    if super::external::is_node_module(specifier)
+        || crate::analyzer::module::typescript::relative_specifier(specifier)
+    {
+        return None;
+    }
+    let mapped = modes.mapped(from.document.path.as_str(), specifier);
+    if !mapped.javascript
+        && !ShippedLanguage::of(from.document.facts.language())
+            .is_some_and(ShippedLanguage::is_typescript)
+    {
+        return None;
+    }
+    if !mapped.selectable {
+        return None;
+    }
+    if modes.takes_typed_folders_first(from.document.path.as_str()) {
+        let typed = mapped
+            .paths
+            .iter()
+            .zip(&mapped.written_extensions)
+            .find_map(|(path, written_extension)| {
+                written_extension
+                    .then(|| files.get(path))
+                    .flatten()
+                    .or_else(|| {
+                        declared_file(files, modes, path, Spelling::Relative, Loader::CommonJs)
+                    })
+            });
+        if typed.is_some() {
+            return typed;
+        }
+    }
+    mapped
+        .paths
+        .iter()
+        .zip(&mapped.written_extensions)
+        .find_map(|(path, written_extension)| {
+            written_extension
+                .then(|| files.get(path))
+                .flatten()
+                .or_else(|| declared_file(files, modes, path, Spelling::Relative, Loader::CommonJs))
+                .or_else(|| module_file(files, modes, path, false))
+        })
+}
+
+/// Unread configurations keep the captured package decision.
 fn stands_after_mapped_paths<'source>(
     files: &dyn ExportFiles<'source>,
     modes: &PackageModes<'source>,
@@ -1224,11 +1277,14 @@ fn stands_after_mapped_paths<'source>(
     imported: &File<'source>,
 ) -> bool {
     let mapped = modes.mapped(from, specifier);
-    let mut found = mapped.paths.iter().filter_map(|path| {
+    if mapped.selectable {
+        return true;
+    }
+    let first = mapped.paths.iter().find_map(|path| {
         declared_file(files, modes, path, Spelling::Relative, Loader::CommonJs)
             .or_else(|| files.get(path))
     });
-    found.next().map_or(!mapped.is_exact, |first| {
+    first.map_or(!mapped.is_exact, |first| {
         first.document.path == imported.document.path
     })
 }
@@ -1339,15 +1395,17 @@ pub(super) fn package_module_file<'index, 'source>(
     if specifier.starts_with(['.', '/', '#']) {
         return None;
     }
+    if let Some(mapped) = mapped_file(files, modes, from, specifier) {
+        return Some(mapped);
+    }
     let current = from.document.path.as_str();
     let typescript = ShippedLanguage::of(from.document.facts.language())
         .is_some_and(ShippedLanguage::is_typescript);
     let reader = kind.reader(modes, current, typescript)?;
     let place = modes.package_place(current, specifier, reader, work)?;
-    let dynamic_esm = kind.is_esm_dynamic(modes, current);
     if is_declaration_file(current)
-        || (!dynamic_esm && super::javascript::typescript_commonjs(current))
-        || (!dynamic_esm && modes.mode(current, work) == ModuleMode::CommonJs)
+        || (!kind.is_esm_dynamic(modes, current) && super::javascript::typescript_commonjs(current))
+        || kind.is_refused(modes, current, work)
     {
         return None;
     }

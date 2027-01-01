@@ -65,6 +65,23 @@ impl ManifestFiles {
         }))
     }
 
+    pub(super) fn same_owners(&self, other: &Self) -> bool {
+        let reads_owners = |(path, _): &&(ProjectPath, FileKey)| {
+            matches!(
+                path.as_str().rsplit('/').next(),
+                Some("package.json" | "pyproject.toml" | "METADATA" | "PKG-INFO")
+            )
+        };
+        self.namespace == other.namespace
+            && self.release == other.release
+            && self.source_bytes_max == other.source_bytes_max
+            && self
+                .files
+                .iter()
+                .filter(reads_owners)
+                .eq(other.files.iter().filter(reads_owners))
+    }
+
     fn bytes(&self) -> usize {
         let paths = self.files.iter().map(|(path, _)| path.as_str().len());
         paths

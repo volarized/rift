@@ -17,7 +17,7 @@ const CHUNK_ROWS_MAX: usize = 64;
 type Chunk<K, V> = Vec<(K, V)>;
 
 #[derive(Debug)]
-pub(super) struct SortedMap<K, V> {
+pub(crate) struct SortedMap<K, V> {
     /// Sorted by key across all chunks. No chunk is empty.
     chunks: Arc<Vec<Arc<Chunk<K, V>>>>,
 }
@@ -47,11 +47,11 @@ impl<K: PartialEq, V: PartialEq> PartialEq for SortedMap<K, V> {
 
 impl<K, V> SortedMap<K, V> {
     /// Every row in key order.
-    pub(super) fn iter(&self) -> impl Iterator<Item = &(K, V)> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &(K, V)> {
         self.chunks.iter().flat_map(|chunk| chunk.iter())
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.chunks.is_empty()
     }
 
@@ -85,7 +85,7 @@ impl<K, V> SortedMap<K, V> {
             .filter(|row| order(&row.0) == Ordering::Equal)
     }
 
-    pub(super) fn retained_size<T: GetSizeTracker>(
+    pub(crate) fn retained_size<T: GetSizeTracker>(
         &self,
         tracker: T,
         mut measure: impl FnMut(&K, &V, T) -> (usize, T),
@@ -126,7 +126,7 @@ impl<K: Ord, V> SortedMap<K, V> {
             .saturating_sub(1)
     }
 
-    pub(super) fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&V>
+    pub(crate) fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
     {
@@ -140,7 +140,7 @@ impl<K: Ord, V> SortedMap<K, V> {
 
 impl<K: Ord + Clone, V: Clone> SortedMap<K, V> {
     /// Sets the row at `key` and returns the one it replaces.
-    pub(super) fn insert(&mut self, key: K, row: V) -> Option<V> {
+    pub(crate) fn insert(&mut self, key: K, row: V) -> Option<V> {
         let at = self.chunk_of(&key);
         let chunks = Arc::make_mut(&mut self.chunks);
         let Some(chunk) = chunks.get_mut(at).map(Arc::make_mut) else {
@@ -161,7 +161,7 @@ impl<K: Ord + Clone, V: Clone> SortedMap<K, V> {
     }
 
     /// Takes the row at `key` out.
-    pub(super) fn remove<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<V>
+    pub(crate) fn remove<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
     {
@@ -178,6 +178,14 @@ impl<K: Ord + Clone, V: Clone> SortedMap<K, V> {
             chunks.remove(at);
         }
         Some(row)
+    }
+}
+
+impl<K: Eq, V: Eq> Eq for SortedMap<K, V> {}
+
+impl<K: serde::Serialize, V: serde::Serialize> serde::Serialize for SortedMap<K, V> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.iter().map(|(key, value)| (key, value)))
     }
 }
 

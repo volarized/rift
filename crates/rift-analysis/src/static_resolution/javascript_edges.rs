@@ -1666,6 +1666,11 @@ impl<'source> Index<'source> {
     ) -> Option<&File<'source>> {
         let current = file.document.path.as_str();
         let specifier = file.text(module)?;
+        if let Some(mapped) =
+            javascript_exports::mapped_file(&self.files, &self.javascript, file, specifier)
+        {
+            return Some(mapped);
+        }
         if specifier.starts_with('#') {
             return javascript_exports::package_import_file(
                 &self.files,
@@ -1722,10 +1727,7 @@ impl<'source> Index<'source> {
                     .flatten()
             })
         } else {
-            if kind != ImportKind::Require
-                && !kind.is_esm_dynamic(&self.javascript, current)
-                && self.javascript.mode(current, work) == ModuleMode::CommonJs
-            {
+            if kind.is_refused(&self.javascript, current, work) {
                 return None;
             }
             ShippedLanguage::of(file.document.facts.language())

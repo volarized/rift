@@ -72,6 +72,8 @@ pub struct ModulePlacementInput<'input> {
     resolution_paths: Option<&'input BTreeSet<ProjectPath>>,
     overlaid: Option<OverlaidResolution<'input>>,
     module_preparation: Option<&'input crate::WorkspaceSemantics>,
+    typescript_resolution:
+        Option<&'input Arc<crate::analyzer::module::typescript::ResolutionModes>>,
     cargo_manifests: Option<&'input Arc<CargoManifests>>,
     tree: Option<ModuleTree<'input>>,
     /// The bytes the recorded passes may take, where a test leaves them less room.
@@ -105,6 +107,7 @@ impl<'input> ModulePlacementInput<'input> {
             resolution_paths: None,
             overlaid: None,
             module_preparation: None,
+            typescript_resolution: None,
             cargo_manifests: None,
             tree: None,
             #[cfg(test)]
@@ -205,6 +208,7 @@ impl<'input> ModulePlacementInput<'input> {
             resolution_paths: None,
             overlaid: None,
             module_preparation: None,
+            typescript_resolution: None,
             cargo_manifests: None,
             tree: None,
             #[cfg(test)]
@@ -280,6 +284,20 @@ impl<'input> ModulePlacementInput<'input> {
 
     pub(crate) const fn tree(&self) -> Option<ModuleTree<'input>> {
         self.tree
+    }
+
+    pub(crate) const fn with_typescript_resolution(
+        mut self,
+        resolution: &'input Arc<crate::analyzer::module::typescript::ResolutionModes>,
+    ) -> Self {
+        self.typescript_resolution = Some(resolution);
+        self
+    }
+
+    pub(crate) const fn typescript_resolution(
+        &self,
+    ) -> Option<&'input Arc<crate::analyzer::module::typescript::ResolutionModes>> {
+        self.typescript_resolution
     }
 
     /// Takes the Cargo manifests of this input's sources from `manifests`.
@@ -508,6 +526,7 @@ impl<'input> ModulePlacementInput<'input> {
             files: &files,
             context_sources: &context,
             library: None,
+            typescript_resolution: None,
             cargo_manifests: None,
             tree: None,
             ..self
