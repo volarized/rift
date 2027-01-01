@@ -103,7 +103,7 @@ fn dependency_and_assigned_member_rows_restore_after_restart() {
             .external
             .iter()
             .any(|occurrence| occurrence.target.as_str()
-                == "rift://symbol/typescript/zod#z/string"),
+                == "rift://symbol/javascript/zod#z/string"),
         "{:?}",
         initial.external
     );
@@ -112,15 +112,15 @@ fn dependency_and_assigned_member_rows_restore_after_restart() {
     // A stored dependency target that is no symbol address refuses only its own row.
     let main = ProjectPath::new("main.ts").expect("fixture path");
     let text = String::from_utf8(artifacts[&main].bytes.to_vec()).expect("textual row");
-    assert!(text.contains("rift://symbol/typescript/zod#z/string"));
+    assert!(text.contains("rift://symbol/javascript/zod#z/string"));
     let mut damaged = artifacts.clone();
     damaged.insert(
         main.clone(),
         crate::StaticReplayArtifact {
             bytes: Arc::from(
                 text.replace(
-                    "rift://symbol/typescript/zod#z/string",
-                    "rift://symbol/typescript/zod#%",
+                    "rift://symbol/javascript/zod#z/string",
+                    "rift://symbol/javascript/zod#%",
                 )
                 .into_bytes(),
             ),

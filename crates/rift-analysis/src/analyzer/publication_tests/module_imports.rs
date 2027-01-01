@@ -799,7 +799,7 @@ fn package_retains_private_properties_of_distinct_returned_literals() {
 
 const MODULE: &str = "rift://symbol/typescript/app";
 const SIBLING: &str = "rift://symbol/typescript/app/near";
-const DEPENDENCY: &str = "rift://symbol/typescript/zod#ZodType";
+const DEPENDENCY: &str = "rift://symbol/javascript/zod#ZodType";
 const ENTRY: &str = "src/index.ts";
 const NEAR: &str = "src/near.ts";
 const MANIFEST: &str = r#"{"name":"app","version":"1.0.0","type":"module","exports":{".":{"types":"./src/index.ts"},"./near":{"types":"./src/near.ts"}},"dependencies":{"shape":"npm:zod@^4"}}"#;

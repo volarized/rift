@@ -1830,7 +1830,12 @@ impl RouteTargets {
         }
     }
 
-    fn path(&self, reader: ModuleReader, added: ConfiguredConditions<'_>) -> Option<&str> {
+    fn path(
+        &self,
+        reader: ModuleReader,
+        added: ConfiguredConditions<'_>,
+        runtime: bool,
+    ) -> Option<&str> {
         let target = self.target.as_ref()?;
         let added = match added {
             ConfiguredConditions::Known(names) => names,
@@ -1847,7 +1852,7 @@ impl RouteTargets {
                 .copied()
                 .chain(added.iter().map(|name| PackageCondition::parse(name)))
                 .collect::<Vec<_>>();
-            target.selected_file(types, &selected)
+            target.selected_file(types && !runtime, &selected)
         };
         match reader {
             ModuleReader::Node(loader) => select(
@@ -2014,7 +2019,7 @@ impl PackageRoutes {
         charge: impl FnMut(),
     ) -> Option<ProjectPath> {
         export_subpath_is_valid(specifier.strip_prefix(PRIVATE_IMPORT_PREFIX)?)
-            .then(|| self.route(specifier, reader, added, charge))?
+            .then(|| self.route(specifier, reader, added, false, charge))?
     }
 
     /// The file an export gives `reader`, in the folder of the manifest. An empty `subpath`
@@ -2026,14 +2031,37 @@ impl PackageRoutes {
         added: ConfiguredConditions<'_>,
         charge: impl FnMut(),
     ) -> Option<ProjectPath> {
+        self.select_export(subpath, reader, added, false, charge)
+    }
+
+    /// The same loader and conditions, without TypeScript's declaration overlay.
+    pub(crate) fn runtime_export(
+        &self,
+        subpath: &str,
+        reader: ModuleReader,
+        added: ConfiguredConditions<'_>,
+        charge: impl FnMut(),
+    ) -> Option<ProjectPath> {
+        self.select_export(subpath, reader, added, true, charge)
+    }
+
+    fn select_export(
+        &self,
+        subpath: &str,
+        reader: ModuleReader,
+        added: ConfiguredConditions<'_>,
+        runtime: bool,
+        charge: impl FnMut(),
+    ) -> Option<ProjectPath> {
         if subpath.is_empty() {
-            return self.route(PACKAGE_ROOT_KEY, reader, added, charge);
+            return self.route(PACKAGE_ROOT_KEY, reader, added, runtime, charge);
         }
         export_subpath_is_valid(subpath).then(|| {
             self.route(
                 &format!("{PACKAGE_ROOT_KEY}/{subpath}"),
                 reader,
                 added,
+                runtime,
                 charge,
             )
         })?
@@ -2044,11 +2072,12 @@ impl PackageRoutes {
         key: &str,
         reader: ModuleReader,
         added: ConfiguredConditions<'_>,
+        runtime: bool,
         mut charge: impl FnMut(),
     ) -> Option<ProjectPath> {
         charge();
         let path = if let Some(targets) = self.exact.get(key) {
-            targets.path(reader, added)?.to_owned()
+            targets.path(reader, added, runtime)?.to_owned()
         } else {
             let mut selected = None;
             for pattern in &self.patterns {
@@ -2058,7 +2087,7 @@ impl PackageRoutes {
                     .and_then(|suffix| suffix.strip_suffix(&pattern.suffix))
                     .filter(|matched| !matched.is_empty())
                 {
-                    let target = pattern.targets.path(reader, added)?;
+                    let target = pattern.targets.path(reader, added, runtime)?;
                     selected = expanded_pattern(target, matched, EXPANDED_TARGET_BYTES_MAX);
                     break;
                 }

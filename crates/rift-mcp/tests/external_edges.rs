@@ -251,7 +251,7 @@ async fn test_typescript_edges_name_packages_and_node_modules() -> TestResult {
     ];
     let (_directory, client, task) = served_workspace(&files, None).await?;
     captured_seed(&client, "encode", "src/app.ts").await?;
-    let zod = "rift://symbol/typescript/zod";
+    let zod = "rift://symbol/javascript/zod";
     let read_file = "rift://symbol/javascript/fs#readFileSync";
     let types = format!("{zod}#ZodType");
     let cases: [(&str, &str, &[&str]); 4] = [
@@ -363,7 +363,7 @@ async fn a_typescript_walk_names_its_project_callees_beside_a_broken_file() -> T
              export function run() { helper(); parse(1); }\n",
         ),
     ];
-    let library = "rift://symbol/typescript/zod#parse";
+    let library = "rift://symbol/javascript/zod#parse";
     assert_named_callees(&files, "src/app.ts", 2, library).await
 }
 

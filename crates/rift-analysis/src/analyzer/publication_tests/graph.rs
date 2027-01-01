@@ -1354,7 +1354,7 @@ fn package_stores_typescript_imported_type_uses_at_each_written_site() {
     .expect("admitted TypeScript package");
     let (publication, files, semantics, _) = analysis.into_parts();
     let unit = files[0].placement.unit().to_string();
-    let target = "rift://symbol/typescript/zod#ZodType";
+    let target = "rift://symbol/javascript/zod#ZodType";
     let rows = |edges: &[rift_protocol::index::StoredEdge]| {
         let mut rows = edges
             .iter()

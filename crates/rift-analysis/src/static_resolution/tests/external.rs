@@ -194,14 +194,14 @@ fn typescript_sites_name_packages_and_node_modules() {
     assert_eq!(
         calls,
         BTreeSet::from([
-            "rift://symbol/typescript/@scope/parser/sub#default",
-            "rift://symbol/typescript/real#other",
-            "rift://symbol/typescript/zod#z/string",
+            "rift://symbol/javascript/@scope/parser/sub#default",
+            "rift://symbol/javascript/real#other",
+            "rift://symbol/javascript/zod#z/string",
             "rift://symbol/javascript/fs#readFileSync",
         ])
     );
     let imports = targets(&result, ReferenceRole::Import);
-    assert!(imports.contains("rift://symbol/typescript/zod#ZodType"));
+    assert!(imports.contains("rift://symbol/javascript/zod#ZodType"));
     assert!(!imports.iter().any(|target| target.contains("undeclared")));
     let implemented = result
         .external
@@ -209,7 +209,7 @@ fn typescript_sites_name_packages_and_node_modules() {
         .filter(|occurrence| occurrence.edge_kind == Some(EdgeKind::Implements))
         .map(|occurrence| occurrence.target.as_str())
         .collect::<Vec<_>>();
-    assert_eq!(implemented, ["rift://symbol/typescript/zod#ZodType"]);
+    assert_eq!(implemented, ["rift://symbol/javascript/zod#ZodType"]);
     assert!(
         result
             .omitted
@@ -260,7 +260,7 @@ export function scoped<Imported>(value: Imported): Imported { return value; }
     assert_eq!(
         external,
         BTreeSet::from([
-            (schema, "Imported", "rift://symbol/typescript/zod#ZodType",),
+            (schema, "Imported", "rift://symbol/javascript/zod#ZodType",),
             (
                 encoder,
                 "node.TextEncoder",
@@ -330,14 +330,14 @@ fn ecmascript_module_imports_and_reexports_name_the_package_module() {
         &[("src/app.ts", source)],
         &[("package.json", ZOD)],
     );
-    let module = "rift://symbol/typescript/zod";
+    let module = "rift://symbol/javascript/zod";
     assert_eq!(
         sites(&result, ReferenceRole::Import, source),
         BTreeSet::from([
             ("z", module),
             ("export * from \"zod\";", module),
             ("export { ZodError as Failure } from \"zod\";", module),
-            ("ZodError", "rift://symbol/typescript/zod#ZodError"),
+            ("ZodError", "rift://symbol/javascript/zod#ZodError"),
             ("export * as all from \"zod\";", module),
         ])
     );
@@ -614,7 +614,7 @@ fn one_target_has_one_language_in_every_file_that_spells_it() {
         BTreeSet::from([
             "rift://symbol/javascript/plain#plain",
             "rift://symbol/javascript/typed#typed",
-            "rift://symbol/typescript/zod#parse",
+            "rift://symbol/javascript/zod#parse",
             "rift://symbol/javascript/fs#readFileSync",
         ])
     );
@@ -878,5 +878,378 @@ fn javascript_jsdoc_required_alias_uses_property_and_namespace_names_no_type() {
     assert_eq!(
         targets(&result, ReferenceRole::Type),
         BTreeSet::from(["rift://symbol/javascript/x#Thing"])
+    );
+}
+
+#[test]
+fn npm_aliases_and_node_defaults_have_one_target() {
+    let source = r#"import { run } from "alias/sub";
+        import fs, * as all from "node:fs";
+        import { promises } from "fs";
+        import * as p from "fs/promises";
+        import E, { EventEmitter } from "events";
+        export function go() {
+            run(); fs.readFileSync(); all.default.readFileSync();
+            promises.readFile(); p.readFile(); new E(); new EventEmitter();
+        }"#;
+    let app = (
+        "package.json",
+        r#"{"name":"app","dependencies":{"alias":"npm:real@1"}}"#,
+    );
+    for metadata in [
+        vec![app],
+        vec![
+            app,
+            (
+                "node_modules/alias/package.json",
+                r#"{"name":"real","main":"index.js"}"#,
+            ),
+            (
+                "node_modules/real/package.json",
+                r#"{"name":"real","main":"index.ts"}"#,
+            ),
+        ],
+    ] {
+        for (language, path) in [("javascript", "app.mjs"), ("typescript", "app.mts")] {
+            let result = resolution(language, &[(path, source)], &metadata);
+            let calls = targets(&result, ReferenceRole::Call);
+            for target in ["real/sub#run", "fs#readFileSync", "fs/promises#readFile"] {
+                assert!(
+                    calls.contains(format!("rift://symbol/javascript/{target}").as_str()),
+                    "{calls:?}"
+                );
+            }
+            let imports = targets(&result, ReferenceRole::Import);
+            assert!(imports.contains("rift://symbol/javascript/events#EventEmitter"));
+            assert!(!imports.contains("rift://symbol/javascript/events"));
+            assert_eq!(
+                result
+                    .external
+                    .iter()
+                    .filter(|site| site.role == ReferenceRole::Call
+                        && site.target.as_str().ends_with("/fs/promises#readFile"))
+                    .count(),
+                2
+            );
+        }
+    }
+}
+
+#[test]
+fn npm_subpaths_keep_the_registry_language_across_implementation_languages() {
+    let source = "import { x } from 'local'; import { y } from 'local/tools/a'; x(); y();";
+    let metadata = [
+        ("package.json", r#"{"dependencies":{"local":"npm:real@1"}}"#),
+        (
+            "node_modules/local/package.json",
+            r#"{"name":"real","main":"./old.ts","exports":{
+            ".":{"custom":"./src/index.ts","types":"./index.d.ts","default":"./index.js"},
+            "./tools/*":{"import":"./tools/*.mts","require":"./tools/*.cjs"}
+        }}"#,
+        ),
+    ];
+    for (language, path) in [("javascript", "app.mjs"), ("typescript", "app.mts")] {
+        let result = resolution(language, &[(path, source)], &metadata);
+        assert_eq!(
+            targets(&result, ReferenceRole::Call),
+            BTreeSet::from([
+                "rift://symbol/javascript/real#x",
+                "rift://symbol/javascript/real/tools/a#y"
+            ])
+        );
+    }
+}
+
+#[test]
+fn builtin_default_is_selected_once_at_each_site() {
+    for (binding, call, count) in [
+        ("import fs from 'node:fs';", "fs.readFileSync()", 1),
+        (
+            "import * as fs from 'node:fs';",
+            "fs.default.readFileSync()",
+            1,
+        ),
+        ("import fs from 'node:fs';", "fs.default.readFileSync()", 0),
+        (
+            "import * as fs from 'node:fs';",
+            "fs.default.default.readFileSync()",
+            0,
+        ),
+    ] {
+        let source = format!("{binding} {call};");
+        let result = resolution("javascript", &[("app.mjs", &source)], &[]);
+        assert_eq!(
+            result
+                .external
+                .iter()
+                .filter(|site| site.role == ReferenceRole::Call
+                    && site.target.as_str().ends_with("/fs#readFileSync"))
+                .count(),
+            count,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn installed_exports_follow_the_site_loader_even_for_shared_imports() {
+    let source = "require('pkg/other'); import('pkg/other');";
+    for (require, count) in [(r#""./other.cjs""#, 2), ("null", 1)] {
+        let manifest = format!(
+            r#"{{"exports":{{".":{{"import":"./esm.mjs","require":"./main.cjs"}},"./other":{{"import":"./esm.mjs","require":{require}}}}}}}"#
+        );
+        let result = resolution(
+            "javascript",
+            &[("app.cjs", source)],
+            &[
+                ("package.json", r#"{"dependencies":{"pkg":"1"}}"#),
+                ("node_modules/pkg/package.json", &manifest),
+            ],
+        );
+        assert_eq!(
+            result
+                .external
+                .iter()
+                .filter(|site| site.role == ReferenceRole::Import
+                    && site.target.as_str().ends_with("/pkg/other"))
+                .count(),
+            count,
+            "{require}"
+        );
+    }
+}
+
+#[test]
+fn runtime_builtins_keep_commonjs_imports_and_calls() {
+    let source = r"
+        const { push, ondrain, text } = require('stream/iter');
+        const { kOutHeaders, kHighWaterMark } = require('node:_http_outgoing');
+        function write() { const writer = push(); ondrain(writer); return text(writer); }
+    ";
+    let result = resolution("javascript", &[("app.cjs", source)], &[]);
+    let calls = BTreeSet::from([
+        "rift://symbol/javascript/stream/iter#push",
+        "rift://symbol/javascript/stream/iter#ondrain",
+        "rift://symbol/javascript/stream/iter#text",
+    ]);
+    assert_eq!(targets(&result, ReferenceRole::Call), calls);
+    let mut imports = calls;
+    imports.extend([
+        "rift://symbol/javascript/_http_outgoing#kOutHeaders",
+        "rift://symbol/javascript/_http_outgoing#kHighWaterMark",
+    ]);
+    assert_eq!(targets(&result, ReferenceRole::Import), imports);
+}
+
+#[test]
+fn runtime_builtins_keep_their_prefix_rules_and_package_owners() {
+    let source = r"
+        import '_stream_passthrough'; import 'node:_tls_wrap'; import 'node:zlib/iter';
+        import 'node:bench'; import 'node:bench/reporters'; import 'node:dtls';
+        import 'node:quic'; import 'node:ffi'; import 'node:vfs';
+        import 'ffi'; import 'quic'; import 'ws'; import 'node-fetch';
+    ";
+    let result = resolution(
+        "typescript",
+        &[("app.mts", source)],
+        &[(
+            "package.json",
+            r#"{"dependencies":{"ffi":"1","quic":"1","ws":"1","node-fetch":"workspace:*"}}"#,
+        )],
+    );
+    let mut modules = BTreeSet::new();
+    let mut packages = BTreeSet::new();
+    for site in result
+        .external
+        .iter()
+        .filter(|site| site.role == ReferenceRole::Import)
+    {
+        match &site.target_owner {
+            rift_protocol::identity::SymbolNamespace::Runtime { runtime } if runtime == "node" => {
+                modules.insert(site.target.path().specifier());
+            }
+            rift_protocol::identity::SymbolNamespace::Package { name, .. } => {
+                packages.insert(name.as_str());
+            }
+            other => panic!("unexpected owner {other:?}"),
+        }
+    }
+    assert_eq!(packages, BTreeSet::from(["ffi", "quic", "ws"]));
+    assert_eq!(
+        modules,
+        BTreeSet::from(
+            [
+                "_stream_passthrough",
+                "_tls_wrap",
+                "zlib/iter",
+                "bench",
+                "bench/reporters",
+                "dtls",
+                "quic",
+                "ffi",
+                "vfs",
+            ]
+            .map(str::to_owned)
+        )
+    );
+}
+
+#[test]
+fn runtime_precedence_keeps_mapped_and_declared_modules_ahead_of_optional_builtins() {
+    for specifier in ["stream/iter", "zlib/iter", "ws"] {
+        let config =
+            format!(r#"{{"compilerOptions":{{"paths":{{"{specifier}":["./local.ts"]}}}}}}"#);
+        let source = format!("import {{ pick }} from '{specifier}'; pick();");
+        let result = resolution(
+            "typescript",
+            &[
+                ("main.ts", &source),
+                ("local.ts", "export function pick() {}"),
+            ],
+            &[("tsconfig.json", &config)],
+        );
+        assert_eq!(
+            super::calls(&result, "main.ts")
+                .map(super::target)
+                .collect::<Vec<_>>(),
+            ["rift://symbol/typescript/local#pick"],
+            "{specifier}"
+        );
+        assert!(result.external.is_empty(), "{:?}", result.external);
+    }
+
+    let result = resolution(
+        "javascript",
+        &[(
+            "main.mjs",
+            "import 'stream/iter'; import 'node:stream/iter'; import 'zlib/iter';",
+        )],
+        &[
+            (
+                "package.json",
+                r#"{"dependencies":{"stream":"npm:streams@1","zlib":"1"}}"#,
+            ),
+            (
+                "node_modules/zlib/package.json",
+                r#"{"name":"zlib","exports":{"./iter":"./iter.js"}}"#,
+            ),
+        ],
+    );
+    let owners = result
+        .external
+        .iter()
+        .filter(|row| row.role == ReferenceRole::Import)
+        .map(|row| match &row.target_owner {
+            rift_protocol::identity::SymbolNamespace::Package { name, .. } => {
+                (name.as_str(), row.target.as_str())
+            }
+            rift_protocol::identity::SymbolNamespace::Runtime { runtime } => {
+                (runtime.as_str(), row.target.as_str())
+            }
+            other => panic!("unexpected owner {other:?}"),
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        owners,
+        BTreeSet::from([
+            ("streams", "rift://symbol/javascript/streams/iter"),
+            ("node", "rift://symbol/javascript/stream/iter"),
+            ("zlib", "rift://symbol/javascript/zlib/iter"),
+        ])
+    );
+}
+
+#[test]
+fn runtime_precedence_uses_an_installed_parent_package_without_a_declaration() {
+    let source = [("sub/a.cjs", "require('undici'); require('stream/iter');")];
+    let result = resolution(
+        "javascript",
+        &source,
+        &[
+            ("sub/package.json", "{}"),
+            (
+                "node_modules/undici/package.json",
+                r#"{"name":"undici","main":"index.js"}"#,
+            ),
+            ("node_modules/stream/package.json", r#"{"name":"streams"}"#),
+        ],
+    );
+    let imports = result
+        .external
+        .iter()
+        .filter(|row| row.role == ReferenceRole::Import)
+        .map(|row| {
+            let rift_protocol::identity::SymbolNamespace::Package { name, .. } = &row.target_owner
+            else {
+                panic!("unexpected owner {:?}", row.target_owner);
+            };
+            (name.as_str(), row.target.as_str())
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        imports,
+        BTreeSet::from([
+            ("undici", "rift://symbol/javascript/undici"),
+            ("streams", "rift://symbol/javascript/streams/iter"),
+        ])
+    );
+
+    let unknown = resolution(
+        "javascript",
+        &[("sub/a.cjs", "require('undici'); require('bun:sqlite');")],
+        &[("sub/package.json", "{}")],
+    );
+    assert_eq!(
+        targets(&unknown, ReferenceRole::Import),
+        BTreeSet::from(["rift://symbol/javascript/bun:sqlite"])
+    );
+    assert_eq!(unknown.omitted.get(&EdgeKind::Imports), Some(&1));
+}
+
+#[test]
+fn runtime_builtins_keep_bun_modules_separate_from_node() {
+    let result = super::resolution_by(
+        "javascript",
+        &[(
+            "app.mjs",
+            "import 'bun'; import 'bun:test'; import 'bun:sqlite'; import 'node:test';
+             import 'ffi'; import 'ws'; import 'undici'; import 'abort-controller/polyfill';",
+        )],
+        &[],
+        &|graph, documents, input| {
+            // Bare package names can only select Bun once the competing
+            // installation is known to be absent.
+            let paths = std::collections::BTreeMap::from([(
+                rift_protocol::read::ProjectPath("node_modules".to_owned()),
+                None,
+            )]);
+            let input = input.with_build_paths(&paths).expect("observed folder");
+            super::resolve_unshared(graph, documents, &input)
+        },
+    );
+    let owners = result
+        .external
+        .iter()
+        .filter(|site| site.role == ReferenceRole::Import)
+        .map(|site| {
+            let rift_protocol::identity::SymbolNamespace::Runtime { runtime } = &site.target_owner
+            else {
+                panic!("unexpected owner {:?}", site.target_owner);
+            };
+            (runtime.as_str(), site.target.as_str())
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        owners,
+        BTreeSet::from([
+            ("bun", "rift://symbol/javascript/abort-controller"),
+            ("bun", "rift://symbol/javascript/bun"),
+            ("bun", "rift://symbol/javascript/bun:ffi"),
+            ("bun", "rift://symbol/javascript/undici"),
+            ("bun", "rift://symbol/javascript/ws"),
+            ("bun", "rift://symbol/javascript/bun:test"),
+            ("bun", "rift://symbol/javascript/bun:sqlite"),
+            ("node", "rift://symbol/javascript/test"),
+        ])
     );
 }

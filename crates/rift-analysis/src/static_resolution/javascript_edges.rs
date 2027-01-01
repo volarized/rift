@@ -379,6 +379,16 @@ impl<'source> Index<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<SymbolAddress> {
+        self.javascript_site_from(file, range, work, false)
+    }
+
+    pub(super) fn javascript_site_from(
+        &self,
+        file: &File<'source>,
+        range: ByteRange,
+        work: &mut Work,
+        dynamic: bool,
+    ) -> Option<SymbolAddress> {
         let scopes = self.javascript.scopes_of(file)?;
         let callable = scopes.callable(file, range.start, range.end);
         let value = scopes.function_values.resolve(range.start, range.end);
@@ -408,12 +418,14 @@ impl<'source> Index<'source> {
                         if EcmaScriptNodeKind::VariableDeclarator.matches(kind)
                             || EcmaScriptNodeKind::Pair.matches(kind) =>
                     {
-                        matches!(
-                            file.document.placement.origin().location(),
-                            Some(SourceLocation::Dependency { .. })
-                        ) && symbol
-                            .name_range
-                            .is_some_and(|name| name.end <= range.start)
+                        (dynamic
+                            || matches!(
+                                file.document.placement.origin().location(),
+                                Some(SourceLocation::Dependency { .. })
+                            ))
+                            && symbol
+                                .name_range
+                                .is_some_and(|name| name.end <= range.start)
                     }
                     _ => false,
                 }),
@@ -445,63 +457,24 @@ impl<'source> Index<'source> {
         self.javascript_references(file, work, result, parameter_reads);
         for &module in file.facts.javascript_dynamic_imports() {
             work.charge();
-            result.record(self.javascript_module_specifier(
+            let literal = ByteRange {
+                start: module.start.saturating_sub(1),
+                end: module.end.saturating_add(1),
+            };
+            let imported =
+                self.javascript_module_specifier(file, module, ImportKind::Dynamic, work);
+            self.record_module_import(
                 file,
-                module,
-                ImportKind::Dynamic,
+                (literal, module, ImportKind::Dynamic),
+                imported,
                 work,
-            ));
+                result,
+            );
         }
 
         // A relative TypeScript import can load a module without binding any name.
         // Leave named imports to the bindings that own their occurrences.
-        let mut unbound = BTreeMap::new();
-        if self.javascript.owner.is_local() {
-            for &literal in file.facts.typescript_module_imports() {
-                work.charge();
-                let module = ByteRange {
-                    start: literal.start + 1,
-                    end: literal.end.saturating_sub(1),
-                };
-                if module.start < module.end {
-                    unbound.insert(module, literal);
-                }
-            }
-        }
-        for binding in file.facts.bindings() {
-            work.charge();
-            if let StaticBindingKind::JavaScriptImport { module, .. }
-            | StaticBindingKind::JavaScriptEdgeNamespace { module } = binding.kind
-            {
-                unbound.remove(&module);
-            }
-            if let StaticBindingKind::JavaScriptEdgeNamespace { module } = binding.kind {
-                let imported = self.javascript_namespace_import(file, binding.name, module, work);
-                let site = (binding.name, module);
-                self.record_module_import(file, site, imported, work, result);
-            }
-            if let StaticBindingKind::JavaScriptImport { module, .. } = binding.kind
-                && let Some(written) = self.javascript_written_import(file, binding, module, work)
-            {
-                // An import without a separate written module is no unresolved site.
-                result.record(Some(written));
-            }
-            if let StaticBindingKind::JavaScriptRequire {
-                module,
-                export: None,
-                require,
-            } = binding.kind
-                && self.builtin_require(file, require.start, work)
-            {
-                let imported = self.javascript_require_import(file, binding.name, module, work);
-                let site = (binding.name, module);
-                self.record_module_import(file, site, imported, work, result);
-            }
-        }
-        for (module, literal) in unbound {
-            let imported = self.javascript_namespace_import(file, literal, module, work);
-            self.record_module_import(file, (literal, module), imported, work, result);
-        }
+        self.javascript_import_edges(file, work, result);
         let mut ambient = None;
         for export in file.document.facts.export_bindings().unwrap_or_default() {
             work.charge();
@@ -534,6 +507,101 @@ impl<'source> Index<'source> {
             result.record(occurrence());
         }
         self.javascript_contains(file, work, result);
+    }
+
+    fn javascript_import_edges(
+        &self,
+        file: &File<'source>,
+        work: &mut Work,
+        result: &mut StaticResolution,
+    ) {
+        let mut unbound = BTreeMap::new();
+        if self.javascript.owner.is_local() {
+            for &literal in file.facts.typescript_module_imports() {
+                work.charge();
+                let module = ByteRange {
+                    start: literal.start + 1,
+                    end: literal.end.saturating_sub(1),
+                };
+                if module.start < module.end {
+                    unbound.insert(module, literal);
+                }
+            }
+        }
+        for binding in file.facts.bindings() {
+            work.charge();
+            if let StaticBindingKind::JavaScriptImport { module, .. }
+            | StaticBindingKind::JavaScriptEdgeNamespace { module } = binding.kind
+            {
+                unbound.remove(&module);
+            }
+            if let StaticBindingKind::JavaScriptEdgeNamespace { module } = binding.kind {
+                let imported = self.javascript_namespace_import(file, binding.name, module, work);
+                let site = (binding.name, module, ImportKind::Static);
+                self.record_module_import(file, site, imported, work, result);
+            }
+            if let StaticBindingKind::JavaScriptImport { module, .. } = binding.kind
+                && let Some(written) = self.javascript_written_import(file, binding, module, work)
+            {
+                // An import without a separate written module is no unresolved site.
+                result.record(Some(written));
+            }
+            if let StaticBindingKind::JavaScriptRequire {
+                module,
+                export: None,
+                require,
+            } = binding.kind
+                && self.builtin_require(file, require.start, work)
+            {
+                let imported = self.javascript_require_import(file, binding.name, module, work);
+                let site = (binding.name, module, ImportKind::Require);
+                self.record_module_import(file, site, imported, work, result);
+            }
+        }
+        for &(site, module, require) in file.facts.unbound_imports() {
+            work.charge();
+            if require && !self.builtin_require(file, site.start, work) {
+                continue;
+            }
+            let Some(module) = module else {
+                result.record_kind(None, EdgeKind::Imports);
+                continue;
+            };
+            if require {
+                let literal = ByteRange {
+                    start: module.start.saturating_sub(1),
+                    end: module.end.saturating_add(1),
+                };
+                let imported =
+                    self.javascript_module_specifier(file, module, ImportKind::Require, work);
+                self.record_module_import(
+                    file,
+                    (literal, module, ImportKind::Require),
+                    imported,
+                    work,
+                    result,
+                );
+            } else {
+                unbound.insert(module, site);
+            }
+        }
+        for (module, literal) in unbound {
+            let imported = self
+                .javascript_module_specifier(file, module, ImportKind::Static, work)
+                .or_else(|| {
+                    (self.javascript.owner.is_local()
+                        && file.language.is_some_and(ShippedLanguage::is_typescript))
+                    .then(|| self.javascript_namespace_import(file, literal, module, work))
+                    .flatten()
+                });
+            self.record_module_import(
+                file,
+                (literal, module, ImportKind::Static),
+                imported,
+                work,
+                result,
+            );
+        }
     }
 
     fn javascript_references(

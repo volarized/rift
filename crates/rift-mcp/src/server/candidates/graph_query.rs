@@ -5113,8 +5113,8 @@ pub fn beta() {}
             &files,
             ":implements",
             &[
-                "rift://symbol/typescript/zod#parse",
-                "rift://symbol/typescript/zod#ZodType",
+                "rift://symbol/javascript/zod#parse",
+                "rift://symbol/javascript/zod#ZodType",
             ],
         ))
         .await

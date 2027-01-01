@@ -326,7 +326,11 @@ impl ModuleContext {
     }
 
     /// The conditions the configuration of `directory` adds for `reader`.
-    fn added_conditions(&self, from: &str, reader: ModuleReader) -> ConfiguredConditions<'_> {
+    pub(super) fn added_conditions(
+        &self,
+        from: &str,
+        reader: ModuleReader,
+    ) -> ConfiguredConditions<'_> {
         if !reader.language().is_typescript() {
             return ConfiguredConditions::Known(&[]);
         }

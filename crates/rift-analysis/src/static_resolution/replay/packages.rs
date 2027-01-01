@@ -52,8 +52,12 @@ pub(in crate::static_resolution) enum PackageQuestion {
     NestedImport(Box<str>, Box<str>),
     /// The registry package a dependency name selects.
     Dependency(Box<str>, Box<str>),
-    /// The language of the entry of an installed package.
-    EntryLanguage(Box<str>, Box<str>),
+    /// The runtime route selected at this import site.
+    Installed {
+        directory: Box<str>,
+        specifier: Box<str>,
+        reader: ModuleReader,
+    },
 }
 
 impl PackageQuestion {
@@ -64,7 +68,11 @@ impl PackageQuestion {
             | Self::ExactImport(directory, name)
             | Self::NestedImport(directory, name)
             | Self::Dependency(directory, name)
-            | Self::EntryLanguage(directory, name)
+            | Self::Installed {
+                directory,
+                specifier: name,
+                ..
+            }
             | Self::PackagePlace {
                 directory,
                 specifier: name,
@@ -209,9 +217,15 @@ impl JavaScriptContext {
             PackageQuestion::Dependency(directory, name) => {
                 packages.dependency(directory, name) == now.packages.dependency(directory, name)
             }
-            PackageQuestion::EntryLanguage(directory, name) => {
-                packages.entry_language(directory, name)
-                    == now.packages.entry_language(directory, name)
+            PackageQuestion::Installed {
+                directory,
+                specifier,
+                reader,
+            } => {
+                packages.answer(modules, directory, specifier, *reader, work)
+                    == now
+                        .packages
+                        .answer(&now.modules, directory, specifier, *reader, work)
             }
         }
     }
