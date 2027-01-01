@@ -198,13 +198,16 @@ impl RiftMcp {
             return Ok(Vec::new());
         }
         let selection = self.source_selection();
+        let names = crate::context::QueryRevisions::current();
         let check = self.workspace_check();
         let cache = self.lanes.content_cache();
         self.lanes
             .read
             .run_while_awaited("local source text", move |ended| {
                 check()?;
-                let mut files = selection.files()?;
+                let mut files = selection
+                    .files()?
+                    .map(|files| files.with_revisions(names.0));
                 let mut outcomes = Vec::with_capacity(addresses.len());
                 for (position, address) in addresses {
                     if ended.is_cancelled() {

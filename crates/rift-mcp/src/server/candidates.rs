@@ -998,11 +998,12 @@ impl RiftMcp {
     > {
         let root = self.root.clone();
         let context = context.cloned().unwrap_or_default();
+        let revisions = crate::context::QueryRevisions::current();
         let resolved = self
             .lanes
             .read
             .run("context resolution", move || {
-                crate::context::resolve_context(&root, &context)
+                revisions.resolve(&root, &context)
             })
             .await?;
         let commit = match resolved.reads() {

@@ -353,7 +353,10 @@ impl RiftProxy {
                 .capability(capability)
                 .fail();
         }
-        Box::pin(self.evaluate_retrieval(request, query, limits)).await
+        crate::context::QueryRevisions::scope(Box::pin(
+            self.evaluate_retrieval(request, query, limits),
+        ))
+        .await
     }
 
     /// Accepts the services of `query` whose context needs a worktree and names none when the
@@ -618,8 +621,9 @@ impl RiftProxy {
         let root = self.context_start(&context).await?;
         let project = context.project().map(str::to_owned);
         let context = context.without_project();
+        let revisions = crate::context::QueryRevisions::current();
         self.query_routes
-            .work(move || crate::context::resolve_context(&root, &context))
+            .work(move || revisions.resolve(&root, &context))
             .await
             .map(|resolved| {
                 let mut answer = resolved.answer();

@@ -92,6 +92,38 @@ pub struct NamedRevision {
     revision: ResolvedRevision,
 }
 
+type Names =
+    std::collections::BTreeMap<(PathBuf, PathBuf, String), Result<NamedRevision, RiftError>>;
+
+/// The first meaning of each Git name in a project and checkout during one request.
+#[derive(Clone, Debug, Default)]
+pub struct RevisionNames(std::sync::Arc<std::sync::Mutex<Names>>);
+
+impl RevisionNames {
+    /// Resolves a name once, including when several parts of a request run on different workers.
+    ///
+    /// # Errors
+    /// Returns the first refusal of [`Repository::resolve_named`] for this selection.
+    pub fn resolve(
+        &self,
+        project: &Path,
+        repository: &Repository,
+        name: &str,
+    ) -> Result<NamedRevision, RiftError> {
+        let key = (
+            project.to_owned(),
+            repository.worktree_root().to_owned(),
+            name.to_owned(),
+        );
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(key)
+            .or_insert_with(|| repository.resolve_named(name))
+            .clone()
+    }
+}
+
 impl NamedRevision {
     /// The full reference name, such as `refs/heads/main` or `refs/remotes/origin/main`;
     /// `None` for a commit id or a parent such as `HEAD~1`.

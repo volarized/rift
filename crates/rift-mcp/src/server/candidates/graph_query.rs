@@ -579,7 +579,7 @@ impl RiftMcp {
         &self,
         params: QueryParams,
     ) -> Result<Json<QueryOutput>, ToolFailure> {
-        self.graph_query_in_context(params, None).await
+        crate::context::QueryRevisions::scope(self.graph_query_in_context(params, None)).await
     }
 
     /// Answers one query from one publication, and starts it over on the newer one when the
@@ -827,7 +827,9 @@ impl RiftMcp {
             Arc::clone(&snapshots),
             self.prepare_graphs(resolved, queries, limits, deadline, params),
         );
-        let graphs = match Box::pin(prepared).await? {
+        // Check that graph preparation is Send separately from the outer query scope.
+        let prepared: futures_util::future::BoxFuture<'_, _> = Box::pin(prepared);
+        let graphs = match prepared.await? {
             Ok(graphs) => graphs,
             Err(reason) => return Ok(QueryReadResult::Unavailable(reason).into()),
         };

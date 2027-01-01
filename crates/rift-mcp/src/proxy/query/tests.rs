@@ -64,6 +64,7 @@ struct RecordingUpstream {
     moving_parts: usize,
     moving_reason: Option<rift_protocol::symbol_read::SymbolUnavailableReason>,
     moving_staged: Option<std::path::PathBuf>,
+    commit_after_first: Option<std::path::PathBuf>,
     staged_moves: usize,
     selected_context: Option<rift_protocol::context::AnswerContext>,
     source_bytes: usize,
@@ -306,6 +307,12 @@ impl RecordingUpstream {
         call: usize,
     ) -> CallToolResponse {
         self.hold_query_workers(call);
+        if call == 0
+            && let Some(root) = &self.commit_after_first
+        {
+            std::fs::write(root.join("lib.rs"), "pub fn harbor() {}\n").expect("rename function");
+            rift_history::fixture::commit_all(root, "rename lantern to harbor");
+        }
         let after = request
             .arguments
             .as_ref()
@@ -1690,6 +1697,53 @@ async fn a_history_change_restarts_every_service_of_a_combined_query() -> TestRe
     assert_eq!(bindings.len(), 3);
     assert!(!answer.to_string().contains("before trim"));
     assert_eq!(tools(&local), ["search_retrieval"; 4]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_services_keep_one_head_until_the_next_query() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let root = registered.path();
+    rift_history::fixture::init(root);
+    std::fs::write(root.join("lib.rs"), "pub fn lantern() {}\n")?;
+    rift_history::fixture::commit_all(root, "add lantern");
+    let head = || -> TestResult<String> {
+        Ok(rift_history::Repository::open(root)?
+            .resolve_named("HEAD")?
+            .revision()
+            .commit_id())
+    };
+    let before = head()?;
+    let proxy = proxy_with_api(primary.path(), root)?;
+    let recording = RecordingUpstream {
+        pinned: true,
+        commit_after_first: Some(root.to_path_buf()),
+        ..RecordingUpstream::default()
+    };
+    let (api, _connection) = connect_upstream(&proxy.backends["api"], recording).await?;
+    let request = selected_search(
+        "worktree=.",
+        &[
+            ":pattern 'lantern'; :context 'project=api&worktree=.&revision=HEAD';",
+            ":pattern 'harbor'; :context 'project=api&worktree=.&revision=HEAD';",
+        ],
+    )?;
+    proxy.query_forward(&request).await??;
+    let after = head()?;
+    assert_ne!(before, after);
+    proxy.query_forward(&request).await??;
+    assert_eq!(tools(&api), ["search_retrieval"; 4]);
+    for ((_, arguments), commit) in api
+        .received()
+        .iter()
+        .zip([&before, &before, &after, &after])
+    {
+        assert_eq!(
+            arguments["revision"],
+            serde_json::to_value(rift_protocol::revision::Revision::commit(commit)?)?
+        );
+    }
     Ok(())
 }
 

@@ -51,11 +51,45 @@ pub fn comparison_settings(
             .or_insert_with(|| crate::load_configuration(folder))
             .clone()
     };
+    captured_settings(root, change, &mut configured)
+}
+
+fn captured_settings(
+    root: &Path,
+    change: &ChangeSelection,
+    configured: &mut dyn FnMut(&Path) -> Result<WorkspaceConfiguration, RiftError>,
+) -> Result<[(PathBuf, WorkspaceConfiguration); 2], RiftError> {
     crate::search::validate_change_sides(change)?;
     let mut select = |side: &LocalState| {
-        crate::configuration::captured_source_root(root, side, &mut configured)
+        crate::configuration::captured_source_root(root, side, configured)
     };
     Ok([select(&change.from)?, select(&change.to)?])
+}
+
+/// Pins the raw revision selectors of a comparison before discovery or a retry.
+///
+/// # Errors
+/// Returns the refusal of either selection or revision.
+pub fn pin_comparison(root: &Path, change: &mut ChangeSelection) -> Result<(), RiftError> {
+    let settings = comparison_settings(root, change)?;
+    pin_sides(change, &settings)
+}
+
+fn pin_sides(
+    change: &mut ChangeSelection,
+    settings: &[(PathBuf, WorkspaceConfiguration); 2],
+) -> Result<(), RiftError> {
+    let names = rift_history::RevisionNames::default();
+    for (side, (folder, _)) in [&mut change.from, &mut change.to].into_iter().zip(settings) {
+        if let Some(name) = &mut side.revision {
+            let repository = Repository::open(folder)?;
+            *name = names
+                .resolve(folder, &repository, name)?
+                .revision()
+                .commit_id();
+        }
+    }
+    Ok(())
 }
 
 /// The state one checkout published, and the configuration it was captured under.
@@ -221,33 +255,6 @@ struct SelectedSide {
 }
 
 impl SelectedSide {
-    #[rift_tracing::timed("change.select", component = "change")]
-    fn resolve(
-        root: &Path,
-        selector: &LocalState,
-        reads: ComparedReads<'_>,
-        limits: WorkspaceIndexLimits,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Self, RiftError> {
-        selector.source("selection")?;
-        let mut captured = |root: &Path| {
-            reads
-                .configuration(root)
-                .map_or_else(|| crate::load_configuration(root), Ok)
-        };
-        let (root, configuration) =
-            crate::configuration::captured_source_root(root, selector, &mut captured)?;
-        Self::configured(
-            root,
-            &configuration,
-            selector,
-            reads,
-            limits,
-            None,
-            cancelled,
-        )
-    }
-
     fn visibility(
         root: &Path,
         configuration: &WorkspaceConfiguration,
@@ -263,6 +270,7 @@ impl SelectedSide {
         Ok(visibility)
     }
 
+    #[rift_tracing::timed("change.select", component = "change")]
     fn configured(
         root: PathBuf,
         configuration: &WorkspaceConfiguration,
@@ -1644,9 +1652,25 @@ impl<'a> Comparison<'a> {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
         go_on(cancelled)?;
-        let before = SelectedSide::resolve(root, &selection.from, reads, limits, cancelled)?;
-        go_on(cancelled)?;
-        let after = SelectedSide::resolve(root, &selection.to, reads, limits, cancelled)?;
+        let settings = captured_settings(root, selection, &mut |folder| {
+            reads
+                .configuration(folder)
+                .map_or_else(|| crate::load_configuration(folder), Ok)
+        })?;
+        let mut selection = selection.clone();
+        pin_sides(&mut selection, &settings)?;
+        let [(first, from), (second, to)] = settings;
+        let before = SelectedSide::configured(
+            first,
+            &from,
+            &selection.from,
+            reads,
+            limits,
+            None,
+            cancelled,
+        )?;
+        let after =
+            SelectedSide::configured(second, &to, &selection.to, reads, limits, None, cancelled)?;
         Self::compare([before, after], reads, limits, cancelled)
     }
 

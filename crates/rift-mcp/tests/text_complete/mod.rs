@@ -549,6 +549,17 @@ fn query_heading(
     lines: &mut std::str::Lines<'_>,
     structured: &serde_json::Value,
 ) -> Result<bool, String> {
+    if let Some(contexts) = structured.get("contexts") {
+        for selected in contexts.as_array().ok_or("query service contexts")? {
+            let service = selected["service"].as_u64().ok_or("query service number")?;
+            let heading = format!("service {service}");
+            if lines.next() != Some(heading.as_str()) {
+                return Err("query service heading differs".into());
+            }
+            let context = context_line(selected)?.ok_or("missing query service context")?;
+            element_context(lines, Some(&context), &heading)?;
+        }
+    }
     let answer = &structured["answer"];
     let rows = match answer["result"].as_str() {
         Some("boolean") => 1,
@@ -793,6 +804,21 @@ mod tests {
         );
         assert!(text_states(SYMBOLS_TOOL, &answer).is_err());
         assert_eq!(text_states(SEARCH_TOOL, &answer), Ok(()));
+    }
+
+    #[test]
+    fn query_text_names_each_service_and_its_checkout_before_the_rows() {
+        let structured = json!({
+            "contexts": [{"service": 1, "context": {"value": "worktree=.&revision=main"}}],
+            "answer": { "result": "boolean", "value": true }
+        });
+        let text =
+            format!("service 1\ncontext: worktree=.&revision=main (main worktree)\n\n{ASK_TRUE}");
+        let check = |text: &str| text_states(SEARCH_TOOL, &result_of(text, structured.clone()));
+        assert_eq!(check(&text), Ok(()));
+        assert!(check(&text.replace("service 1", "service 2")).is_err());
+        assert!(check(&text.replace("revision=main", "revision=other")).is_err());
+        assert!(check(ASK_TRUE).is_err());
     }
 
     #[test]

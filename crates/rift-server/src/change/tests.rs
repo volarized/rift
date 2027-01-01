@@ -3133,7 +3133,16 @@ fn selected_side<'a>(
     current: &'a ReadService,
     limits: WorkspaceIndexLimits,
 ) -> Result<Side<'a>, RiftError> {
-    let selected = SelectedSide::resolve(root, selector, current.into(), limits, &|| false)?;
+    let (root, settings) = crate::local_source_root(root, selector)?;
+    let selected = SelectedSide::configured(
+        root,
+        &settings,
+        selector,
+        current.into(),
+        limits,
+        None,
+        &|| false,
+    )?;
     let paths = selected.identities.keys().cloned().collect();
     selected.read(current.into(), limits, &paths, false, &|| false)
 }

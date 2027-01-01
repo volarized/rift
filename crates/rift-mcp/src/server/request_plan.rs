@@ -281,11 +281,12 @@ impl RiftMcp {
             let selected = context.clone().with_worktree(name);
             let checkouts = Arc::clone(&listed);
             let requested = selected.clone();
+            let revisions = crate::context::QueryRevisions::current();
             let candidate = self
                 .lanes
                 .read
                 .run("package checkout", move || {
-                    crate::context::resolve_context_in(&checkouts, &requested)
+                    revisions.resolve_in(&checkouts, &requested)
                 })
                 .await;
             let candidate = match candidate {
@@ -511,6 +512,40 @@ mod tests {
             ),
         )?;
         Ok(RiftMcp::build_settled(root, WorkspaceIndexLimits::default()).await?)
+    }
+
+    #[tokio::test]
+    async fn search_and_flow_plans_keep_the_head_of_the_query() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        rift_history::fixture::init(root);
+        crate::server::hermetic_workspace(root, "[global]\nenabled = false\n")?;
+        std::fs::write(root.join("lib.rs"), "pub fn lantern() {}\n")?;
+        rift_history::fixture::commit_all(root, "add lantern");
+        let server =
+            RiftMcp::build_settled_unwatched(root, WorkspaceIndexLimits::default()).await?;
+        let context = ToolContext::parse("worktree=.&revision=HEAD")?;
+        let params = rift_protocol::query::QueryParams {
+            query: "SELECT ?symbol { SERVICE :search { ?hit :pattern 'lantern'; \
+                    :target 'symbol'; :symbol ?symbol } SERVICE :flows { ?flow :context 'revision=HEAD'; \
+                    :from <rift://symbol/rust/app#lantern>; :steps ?step . ?step :value ?symbol } }"
+                .to_owned(),
+            ..Default::default()
+        };
+        crate::context::QueryRevisions::scope(async {
+            let (_, answer) = server.call_context(Some(&context)).await?;
+            std::fs::write(root.join("lib.rs"), "pub fn harbor() {}\n")?;
+            rift_history::fixture::commit_all(root, "rename lantern to harbor");
+            let plans = server
+                .plan_query_services(&params, Some(&context), server.request_deadline().await)
+                .await?;
+            assert_eq!(plans.len(), 2);
+            for service in plans {
+                assert_eq!(service.plan.answer.commit, answer.commit);
+            }
+            Ok(())
+        })
+        .await
     }
 
     #[tokio::test]

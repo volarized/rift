@@ -2708,6 +2708,13 @@ impl RiftMcp {
         &self,
         Parameters(params): Parameters<rift_protocol::mcp_sources::SourcesParams>,
     ) -> Result<Json<rift_protocol::mcp_sources::SourcesToolResult>, ToolFailure> {
+        crate::context::QueryRevisions::scope(self.sources_at_revisions(params)).await
+    }
+
+    async fn sources_at_revisions(
+        &self,
+        params: rift_protocol::mcp_sources::SourcesParams,
+    ) -> Result<Json<rift_protocol::mcp_sources::SourcesToolResult>, ToolFailure> {
         if params.page == 0
             || params.max_results == 0
             || params.max_results > rift_protocol::mcp_sources::SOURCES_MAX_RESULTS
@@ -2761,6 +2768,13 @@ impl RiftMcp {
     async fn search_query(
         &self,
         Parameters(params): Parameters<rift_protocol::query::QueryToolParams>,
+    ) -> Result<Json<crate::output::QueryOutput>, ToolFailure> {
+        crate::context::QueryRevisions::scope(self.search_at_revisions(params)).await
+    }
+
+    async fn search_at_revisions(
+        &self,
+        params: rift_protocol::query::QueryToolParams,
     ) -> Result<Json<crate::output::QueryOutput>, ToolFailure> {
         params.request(None).map_err(candidates::read_failure)?;
         let (commit, context) = self
@@ -3426,6 +3440,17 @@ impl RiftMcp {
         (params, rows): (SearchParams, SearchRows),
         change: rift_protocol::change::ChangeSelection,
     ) -> Result<Json<SearchResult>, ToolFailure> {
+        let root = self.root.clone();
+        let change = self
+            .lanes
+            .read
+            .run("comparison revisions", move || {
+                let mut change = change;
+                rift_server::pin_comparison(&root, &mut change)?;
+                Ok(change)
+            })
+            .await
+            .map_err(candidates::read_failure)?;
         let compare = || Box::pin(self.compared_search((params.clone(), rows), change.clone()));
         self.over_resting_files(compare).await
     }
@@ -16461,6 +16486,40 @@ done
                 return Err("lantern has one declaration".into());
             };
             assert_eq!(source.source.selector("revision"), Some(commit));
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn explicit_source_revisions_share_the_head_of_the_context() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        rift_history::fixture::init(root);
+        super::hermetic_workspace(root, "[global]\nenabled = false\n")?;
+        fs::write(root.join("index.ts"), calling_module("lantern"))?;
+        rift_history::fixture::commit_all(root, "first");
+        let server =
+            RiftMcp::build_settled_unwatched(root, WorkspaceIndexLimits::default()).await?;
+        let params: rift_protocol::mcp_sources::SourcesParams = serde_json::from_value(json!({
+            "context": "revision=HEAD",
+            "source": "rift://source?namespace=local&revision=HEAD&path=index.ts"
+        }))?;
+        crate::context::QueryRevisions::scope(async {
+            let (commit, context, worktree) = server
+                .call_context_worktree(params.context.as_ref())
+                .await?;
+            fs::write(root.join("index.ts"), calling_module("harbor"))?;
+            rift_history::fixture::commit_all(root, "second");
+            let result = server
+                .read_sources(&params, (commit.as_ref(), false), &worktree)
+                .await?;
+            let [rift_protocol::mcp_sources::SourceEntry::Lines(page)] = result.sources.as_slice()
+            else {
+                return Err("expected source lines".into());
+            };
+            assert_eq!(page.source.selector("revision"), context.commit.as_deref());
+            assert_eq!(page.text, calling_module("lantern").trim_end());
             Ok(())
         })
         .await

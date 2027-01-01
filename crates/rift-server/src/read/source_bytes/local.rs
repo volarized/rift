@@ -69,6 +69,7 @@ pub(super) fn local_source_bytes(
 #[derive(Debug)]
 pub struct SourceFiles {
     served: WorkspaceSourcePolicy,
+    revisions: rift_history::RevisionNames,
     /// The policy of each other root an address named, or why it has none.
     others: Vec<(LocalState, Result<WorkspaceSourcePolicy, RiftError>)>,
     /// The pauses left for saved files that are being changed.
@@ -79,12 +80,20 @@ impl SourceFiles {
     /// A reader for the root of `served`, a policy of [`WorkspaceSourcePolicy::for_sources`],
     /// and for the roots that addresses name from there.
     #[must_use]
-    pub const fn new(served: WorkspaceSourcePolicy) -> Self {
+    pub fn new(served: WorkspaceSourcePolicy) -> Self {
         Self {
+            revisions: rift_history::RevisionNames::default(),
             served,
             others: Vec::new(),
             pauses: WorkspaceSourcePolicy::READ_PAUSES_MAX,
         }
+    }
+
+    /// Shares the revision names already resolved for the context of these addresses.
+    #[must_use]
+    pub fn with_revisions(mut self, names: rift_history::RevisionNames) -> Self {
+        self.revisions = names;
+        self
     }
 
     /// Reads the whole file of `address` from saved files, stage 0 or a resolved commit, whatever
@@ -124,7 +133,14 @@ impl SourceFiles {
                 policy
             }
         };
-        let file = selected_file(address, policy, cache, cancelled, &mut self.pauses)?;
+        let file = selected_file(
+            address,
+            policy,
+            cache,
+            cancelled,
+            &mut self.pauses,
+            &self.revisions,
+        )?;
         Ok((file.address.without_range(), file.bytes))
     }
 }
@@ -145,14 +161,15 @@ fn resolved_file(
 ) -> Result<ResolvedFile, RiftError> {
     let relative = relative_path(address, local_path(address)?);
     let mut pauses = WorkspaceSourcePolicy::READ_PAUSES_MAX;
+    let names = rift_history::RevisionNames::default();
     let Some(state) = other_root(address, policy) else {
-        return selected_file(address, policy, cache, cancelled, &mut pauses);
+        return selected_file(address, policy, cache, cancelled, &mut pauses, &names);
     };
     let mut policy = root_policy(policy, &state)?;
     policy
         .select_source(&relative)
         .map_err(|error| source_refusal(address, error))?;
-    selected_file(address, &policy, cache, cancelled, &mut pauses)
+    selected_file(address, &policy, cache, cancelled, &mut pauses, &names)
 }
 
 /// The path of the file `address` names in its project, profile or submodule.
@@ -212,6 +229,7 @@ fn selected_file(
     cache: &WorkspaceContentCache,
     cancelled: &dyn Fn() -> bool,
     pauses: &mut u32,
+    names: &rift_history::RevisionNames,
 ) -> Result<ResolvedFile, RiftError> {
     let path = local_path(address)?;
     let root = policy.source_root();
@@ -253,7 +271,10 @@ fn selected_file(
     let ((bytes, identity), revision) = match address.selector("revision") {
         Some(revision) => {
             let repository = Repository::open(root)?;
-            let revision = repository.resolve(revision)?;
+            let revision = names
+                .resolve(root, &repository, revision)?
+                .revision()
+                .clone();
             let id = revision.commit_id();
             let selection =
                 repository.select_source(GitSourceState::Commit(revision), submodule)?;
