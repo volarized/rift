@@ -195,10 +195,12 @@ impl LocalSymbolViewInput {
         key: impl Into<Vec<u8>>,
         bytes: Vec<u8>,
         expires: Option<SystemTime>,
+        paged: bool,
     ) -> Self {
         self.query = Some(HeldQuery {
             key: key.into(),
             bytes: Arc::from(bytes),
+            paged,
         });
         self.expires = expires;
         self
@@ -685,6 +687,7 @@ struct CapturedMetadata {
 struct HeldQuery {
     key: Vec<u8>,
     bytes: Arc<[u8]>,
+    paged: bool,
 }
 
 /// What a later page of one answer reads: whose view it is, until when, and the encoded
@@ -831,10 +834,21 @@ impl LocalSymbolViews {
     /// Releases the oldest retained answer under memory pressure.
     #[must_use]
     pub fn release_oldest(&self) -> bool {
-        self.state
+        let mut state = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .release_least_recent(None)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The workspace alone can exceed the budget. Reclaiming the last paged
+        // answer then loses it as its next page takes a worker. Expiry and the
+        // store's count and byte bounds still apply.
+        if state.views.len() == 1
+            && let Some(view) = state.views.values().next()
+            && view.query.as_ref().is_some_and(|query| query.paged)
+            && view.expires > SystemTime::now()
+        {
+            return false;
+        }
+        state.release_least_recent(None)
     }
 
     /// The server budget in effect for the publication.

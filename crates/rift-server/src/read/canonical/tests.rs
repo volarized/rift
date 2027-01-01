@@ -424,7 +424,7 @@ fn query_material_keeps_original_expiry_and_releases_at_the_provider_bound() {
     store.publish_at(now);
     let expires = now + Duration::from_secs(30);
     let input = captured_input(&reads)
-        .with_query([1; 32], b"answer".to_vec(), Some(expires))
+        .with_query([1; 32], b"answer".to_vec(), Some(expires), false)
         .with_sources(&reads.index)
         .expect("sources")
         .with_warnings(vec![rift_protocol::read::ReadWarning::GlobalAccessDisabled])
@@ -459,7 +459,7 @@ fn a_later_page_reads_the_answer_captured_last() {
     let store = LocalSymbolViews::new([61; 32]);
     let limits = RetainedViewLimits::new(16, 1 << 20);
     for ordinal in 0..12 {
-        let input = captured_input(&reads).with_query([1; 32], vec![ordinal], None);
+        let input = captured_input(&reads).with_query([1; 32], vec![ordinal], None, false);
         let view = store
             .capture_at(input, limits, now)
             .expect("capture")
@@ -486,7 +486,7 @@ fn graph_query_pages_outlive_the_publication_they_answer_from() {
     store.accept_limits_at(Some(limits), now);
     let first = store
         .capture_at(
-            input.with_query([1; 32], b"original result".to_vec(), Some(expires)),
+            input.with_query([1; 32], b"original result".to_vec(), Some(expires), false),
             limits,
             now,
         )
@@ -511,13 +511,14 @@ fn graph_query_pages_outlive_the_publication_they_answer_from() {
     store.accept_limits_at(Some(limits), now);
     let second = store
         .capture_at(
-            captured_input(&current).with_query([2; 32], b"new result".to_vec(), None),
+            captured_input(&current).with_query([2; 32], b"new result".to_vec(), None, false),
             limits,
             now,
         )
         .expect("capture")
         .expect("both query views fit the bound");
-    let oversized = captured_input(&current).with_query([3; 32], vec![0; limits.bytes_max()], None);
+    let oversized =
+        captured_input(&current).with_query([3; 32], vec![0; limits.bytes_max()], None, false);
     assert!(
         store
             .capture_at(oversized, limits, now)
@@ -591,7 +592,7 @@ fn query_material_uses_the_existing_byte_and_view_bounds() {
     let limited = BoundedViews::new(budget, [44; 32]);
     limited.publish_at(now);
     capture(&limited, &reads, now);
-    let input = captured_input(&reads).with_query([1; 32], vec![0; 1024], None);
+    let input = captured_input(&reads).with_query([1; 32], vec![0; 1024], None, false);
     assert!(
         limited
             .capture_at(input, now)
@@ -603,7 +604,7 @@ fn query_material_uses_the_existing_byte_and_view_bounds() {
     for ordinal in 0..VIEWS_DEFAULT {
         let mut key = [0; 32];
         key[..8].copy_from_slice(&(ordinal as u64).to_be_bytes());
-        let input = captured_input(&reads).with_query(key, vec![0], None);
+        let input = captured_input(&reads).with_query(key, vec![0], None, false);
         let admitted = measured.capture_at(input, now).expect("capture");
         assert!(admitted.is_some(), "a full store releases its oldest view");
     }
@@ -621,7 +622,7 @@ fn query_material_uses_the_existing_byte_and_view_bounds() {
 }
 
 fn query_input(reads: &ReadService, ordinal: u8, bytes: usize) -> LocalSymbolViewInput {
-    captured_input(reads).with_query([ordinal; 32], vec![ordinal; bytes], None)
+    captured_input(reads).with_query([ordinal; 32], vec![ordinal; bytes], None, false)
 }
 
 #[test]
