@@ -3647,8 +3647,7 @@ fn a_body_edit_of_a_file_with_safe_foreign_functions_keeps_its_readers() {
     body_edits_keep_the_readers(&text, &IMPORTED_EDITS[..2]);
 }
 
-/// The grammar does not know `break 'label &mut value`, so the module keeps its parse error
-/// through every edit.
+/// The module keeps its parse error through every edit.
 #[test]
 fn a_body_edit_of_a_file_with_a_parse_error_keeps_its_readers() {
     let text = imported_with_a_parse_error();
@@ -3658,10 +3657,7 @@ fn a_body_edit_of_a_file_with_a_parse_error_keeps_its_readers() {
 
 /// The module with a parse error below everything the other files name.
 fn imported_with_a_parse_error() -> String {
-    format!(
-        "{IMPORTED}pub fn found(list: &mut [u8]) -> &mut u8 {{\n    'found: {{\n        \
-         break 'found &mut list[0];\n    }}\n}}\n"
-    )
+    format!("{IMPORTED}pub fn found() {{\n    let = ;\n}}\n")
 }
 
 /// Three steps ask what an edit changed. Beside a parse error the answer parses both whole

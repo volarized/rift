@@ -950,14 +950,9 @@ impl RustSyntaxProvider {
         let generic_references =
             generics::references(source.text, &syntax_elements, &symbols, &facts);
         facts.set_rust_generic_references(generic_references);
-        // The tree in hand answers both kinds of ranges, so a later read parses no second time.
-        let ranges = parses_as_query(source.text, limits).then(|| {
-            (
-                macro_invocation_ranges(source.text, Some(&tree), usize::MAX),
-                inner_attribute_ranges(source.text, Some(&tree)),
-            )
-        });
-        let document = SyntaxDocument::new_rust(
+        let invocations = macro_invocation_ranges(source.text, Some(&tree), usize::MAX);
+        let attributes = inner_attribute_ranges(source.text, Some(&tree));
+        Ok(SyntaxDocument::new_rust(
             self.language.clone(),
             source,
             limits,
@@ -966,13 +961,9 @@ impl RustSyntaxProvider {
             tree.root_node().has_error(),
         )
         .with_static_facts(Some(facts))
-        .with_invalid_declarations(tree.root_node(), source, limits);
-        Ok(match ranges {
-            Some((invocations, attributes)) => document
-                .with_rust_macro_invocation_ranges(invocations)
-                .with_rust_inner_attribute_ranges(attributes),
-            None => document,
-        })
+        .with_invalid_declarations(tree.root_node(), source, limits)
+        .with_rust_macro_invocation_ranges(invocations)
+        .with_rust_inner_attribute_ranges(attributes))
     }
 }
 
@@ -1382,17 +1373,12 @@ pub(crate) fn parse_tree(
 ) -> Option<tree_sitter::Tree> {
     let prepared = blanking::blank_unknown_keywords(text);
     let tree = crate::held_tree::parse(parser, prepared.as_ref(), limits, held.as_deref_mut())?;
-    let repaired = blanking::blank_empty_trait_bounds(prepared.as_ref(), tree.root_node(), limits);
-    // The walk reads the authored text, and the repaired tree when there is one.
-    if (matches!(prepared, std::borrow::Cow::Owned(_)) || repaired.is_some())
+    if matches!(prepared, std::borrow::Cow::Owned(_))
         && let Some(held) = held
     {
         held.leave_walk();
     }
-    let Some(repaired) = repaired else {
-        return Some(tree);
-    };
-    crate::held_tree::parse(parser, &repaired, limits, None).or(Some(tree))
+    Some(tree)
 }
 
 fn rust_parser() -> Result<Parser, RiftError> {
@@ -1485,16 +1471,6 @@ pub(crate) fn inner_attribute_ranges(
         .filter(|node| node.kind_id() == RustGrammarSyntaxKind::InnerAttributeItem.id())
         .map(|node| extract::byte_range(node).ok())
         .collect()
-}
-
-/// Whether the tree parsed from `source` under `limits` is the tree [`RustQuery::captures`]
-/// parses under the default bounds.
-///
-/// Only the empty trait bound repair reads the bounds, and it runs only on a source that
-/// names `where`.
-fn parses_as_query(source: &str, limits: SyntaxLimits) -> bool {
-    limits.syntax_elements_max() == SyntaxLimits::DEFAULT.syntax_elements_max()
-        || !source.contains(RustKeyword::Where.as_str())
 }
 
 fn declaration_name(syntax_element: Node<'_>, text: &str) -> Option<String> {

@@ -1728,8 +1728,7 @@ mod tests {
     /// Items the grammar does not know. The second has the error in its body.
     const UNKNOWN: [&str; 2] = [
         "pub macro Unknown($item:item) { /* built in */ }\n",
-        "pub fn last(list: &mut Vec<u8>) -> &mut u8 {\n    'found: {\n        \
-         break 'found &mut list[0];\n    }\n}\n",
+        "pub fn last() {\n    let = ;\n}\n",
     ];
 
     #[test]

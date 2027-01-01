@@ -2268,7 +2268,7 @@ fn python_syntax_kinds_preserve_pinned_grammar() {
         if kind.ends_with("_statement") {
             expected.push(SyntaxKind::Statement);
         }
-        if kind.contains("comment") {
+        if kind == "comment" {
             expected.push(SyntaxKind::Comment);
         }
         if kind == "decorator" {
