@@ -802,7 +802,9 @@ impl WorkspaceSemantics {
             rust,
             typescript,
             python,
-        } = Self::prepared_namespaces(input, &selected, tree, (previous, kept), cancelled)?;
+        } = crate::ResolutionBudget::current().checked(|| {
+            Self::prepared_namespaces(input, &selected, tree, (previous, kept), cancelled)
+        })??;
         let prior_sources = placed_before
             .map(|previous| &previous.captured_sources)
             .filter(|sources| sources.owner.as_ref() == Some(input.namespace()));

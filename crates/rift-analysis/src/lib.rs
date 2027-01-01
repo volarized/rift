@@ -16,6 +16,10 @@ mod framework;
 #[cfg(feature = "collector")]
 mod glob;
 mod input;
+#[cfg(feature = "collector")]
+mod resolution_budget;
+#[cfg(feature = "collector")]
+pub use resolution_budget::ResolutionBudget;
 mod revision;
 #[cfg(feature = "collector")]
 mod selection;

@@ -130,6 +130,32 @@ impl<'source> Index<'source> {
         binding: &StaticBinding,
         work: &mut Work,
     ) -> bool {
+        let (file, binding) = if let StaticBindingKind::PythonImport {
+            export: Some(_), ..
+        } = binding.kind
+        {
+            let Some((path, name)) = file
+                .text(binding.name)
+                .and_then(|name| self.python.follow(file.document.path.as_str(), name))
+            else {
+                return false;
+            };
+            let Some(source) = self.files.names(path) else {
+                return false;
+            };
+            let Some(next) = self.python_unchanged_module_binding(source, name) else {
+                return false;
+            };
+            // follow exhausts the import chain. A terminal import is unresolved.
+            if matches!(next.kind, StaticBindingKind::PythonImport { .. })
+                || !matches!(self.python_star_export(source, name, work), StarName::None)
+            {
+                return false;
+            }
+            (source, next)
+        } else {
+            (file, binding)
+        };
         match binding.kind {
             StaticBindingKind::PythonAnnotation { annotation } => {
                 self.python_integer_annotation(file, annotation, work)
@@ -159,30 +185,6 @@ impl<'source> Index<'source> {
                     }
                     _ => false,
                 }
-            }
-            StaticBindingKind::PythonImport {
-                export: Some(_), ..
-            } => {
-                let Some((path, name)) = file
-                    .text(binding.name)
-                    .and_then(|name| self.python.follow(file.document.path.as_str(), name))
-                else {
-                    return false;
-                };
-                let Some(source) = self.files.names(path) else {
-                    return false;
-                };
-                let Some(binding) = self.python_unchanged_module_binding(source, name) else {
-                    return false;
-                };
-                // follow exhausts the import chain. A terminal import is unresolved,
-                // so following it again would revisit this very binding.
-                if matches!(binding.kind, StaticBindingKind::PythonImport { .. }) {
-                    return false;
-                }
-                // A star import behind the binding can replace it before another module reads it.
-                matches!(self.python_star_export(source, name, work), StarName::None)
-                    && self.python_integer_binding(source, binding, work)
             }
             _ => false,
         }

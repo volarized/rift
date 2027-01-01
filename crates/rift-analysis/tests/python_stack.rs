@@ -240,7 +240,12 @@ fn a_chain_of_container_aliases_ends() {
     let found = chained(format!(
         "{CLASS}from typing import List\na0: List[C] = []\n{links}for x in a{LAST}:\n    x.m()\n"
     ));
-    assert_edges(&found, 2005, &["module -> module#a998"]);
+    // The last alias still iterates a List[C]. The call through x reaches C.m.
+    assert_edges(
+        &found,
+        2006,
+        &["module -> module#a998", "module -> module#C/m"],
+    );
 }
 
 #[test]

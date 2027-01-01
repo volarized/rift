@@ -57,20 +57,15 @@ fn star_runs(star: &StaticBinding) -> bool {
 
 /// The modules one read of a name asks for it through star imports.
 #[derive(Default)]
-struct Starred<'index> {
+struct Starred<'index, 'source> {
     /// Whether a star import of the module at a path binds the name. One that is still being
     /// read has no answer yet, so modules that star import each other end without one.
     answers: BTreeMap<&'index str, Option<bool>>,
-    /// How many modules are being read, each star imported by the one before it.
-    nested: usize,
+    awaited: Option<(String, &'index File<'source>)>,
     /// Whether the read asks what a module gives others. Then a star import in a branch, which
     /// may not run, leaves a binding before it in place.
     is_passed_on: bool,
 }
-
-/// The largest [`Starred::nested`]. Each module takes stack, so a longer row of star imports
-/// is left unknown.
-const STARS_NESTED_MAX: usize = 32;
 
 impl<'source> Index<'source> {
     /// The binding or star import a read of `name` at `position` selects.
@@ -105,7 +100,7 @@ impl<'source> Index<'source> {
         position: u64,
         work: &mut Work,
     ) -> StarName<'index, 'source> {
-        self.python_star_through(file, name, position, &mut Starred::default(), work)
+        self.python_star_walk(file, name, position, false, work)
     }
 
     /// [`Self::python_star`], with the answers of the modules read so far.
@@ -114,7 +109,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         name: &str,
         position: u64,
-        starred: &mut Starred<'index>,
+        starred: &mut Starred<'index, 'source>,
         work: &mut Work,
     ) -> StarName<'index, 'source> {
         let mut stars = file.python_star_imports().peekable();
@@ -153,7 +148,7 @@ impl<'source> Index<'source> {
             {
                 continue;
             }
-            let bound = self.python_star_name(file, star, name, starred, work);
+            let bound = self.python_star_name(file, star, starred);
             if matches!(bound, StarName::None) {
                 continue;
             }
@@ -172,11 +167,54 @@ impl<'source> Index<'source> {
         name: &str,
         work: &mut Work,
     ) -> StarName<'index, 'source> {
+        self.python_star_walk(file, name, file.python_end(), true, work)
+    }
+
+    /// An unanswered import pauses its caller. The placeholder in answers
+    /// breaks cycles, and only the completed child can replace it.
+    fn python_star_walk<'index>(
+        &'index self,
+        file: &File<'source>,
+        name: &str,
+        position: u64,
+        is_passed_on: bool,
+        work: &mut Work,
+    ) -> StarName<'index, 'source> {
         let mut starred = Starred {
-            is_passed_on: true,
+            is_passed_on,
             ..Starred::default()
         };
-        self.python_star_through(file, name, file.python_end(), &mut starred, work)
+        let mut scratch = crate::resolution_budget::Scratch::new();
+        let mut pending = Vec::<(String, &'index File<'source>)>::new();
+        loop {
+            if scratch.take(0).is_none() {
+                return StarName::Unknown;
+            }
+            if let Some((qualified, module)) = pending.last() {
+                let result =
+                    self.python_star_binds(qualified.as_str(), module, name, &mut starred, work);
+                if starred.awaited.is_none() {
+                    starred
+                        .answers
+                        .insert(module.document.path.as_str(), result);
+                    pending.pop();
+                    continue;
+                }
+            } else {
+                let result = self.python_star_through(file, name, position, &mut starred, work);
+                if starred.awaited.is_none() {
+                    return result;
+                }
+            }
+            let Some((qualified, module)) = starred.awaited.take() else {
+                return StarName::Unknown;
+            };
+            if scratch.take(qualified.len() + 128).is_none() {
+                return StarName::Unknown;
+            }
+            starred.answers.insert(module.document.path.as_str(), None);
+            pending.push((qualified, module));
+        }
     }
 
     /// What the star imports of `file` bind to `name` once the module has run.
@@ -194,9 +232,7 @@ impl<'source> Index<'source> {
         &'index self,
         file: &File<'source>,
         star: &StaticBinding,
-        name: &str,
-        starred: &mut Starred<'index>,
-        work: &mut Work,
+        starred: &mut Starred<'index, 'source>,
     ) -> StarName<'index, 'source> {
         let StaticBindingKind::PythonImport {
             module,
@@ -222,18 +258,10 @@ impl<'source> Index<'source> {
             return StarName::Unknown;
         };
         let path = module.document.path.as_str();
-        let known = starred.answers.get(path).copied();
-        let binds = known.unwrap_or_else(|| {
-            starred.answers.insert(path, None);
-            if starred.nested == STARS_NESTED_MAX {
-                return None;
-            }
-            starred.nested += 1;
-            let binds = self.python_star_binds(&qualified, module, name, starred, work);
-            starred.nested -= 1;
-            starred.answers.insert(path, binds);
-            binds
-        });
+        let Some(&binds) = starred.answers.get(path) else {
+            starred.awaited = Some((qualified, module));
+            return StarName::Unknown;
+        };
         match binds {
             Some(true) => StarName::Module(module),
             Some(false) => StarName::None,
@@ -248,7 +276,7 @@ impl<'source> Index<'source> {
         qualified: &str,
         module: &'index File<'source>,
         name: &str,
-        starred: &mut Starred<'index>,
+        starred: &mut Starred<'index, 'source>,
         work: &mut Work,
     ) -> Option<bool> {
         if module.python_module_unread() {

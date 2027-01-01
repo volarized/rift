@@ -993,11 +993,44 @@ fn python_integer_alias_proofs_take_work_in_proportion_to_the_chain() {
             ("pyproject.toml", "[project]\nname = 'app'\n"),
             &|index, file, call, work| {
                 assert!(index.edge_python_call(file, call, work).is_some());
-                assert_eq!(work.python_reads.refusals.cuts, 0);
+                assert_eq!(
+                    work.python_reads.refusals,
+                    crate::static_resolution::python_edges::lookups::Refusals::default()
+                );
                 work.used
             },
         )
     };
     let (small, large) = (used(50), used(200));
     assert!(large < small * 6, "{large} is not in proportion to {small}");
+}
+
+#[test]
+fn import_walks_resolve_the_last_definition_and_stop_at_a_back_edge() {
+    for imported in ["f", "*"] {
+        let mut files = vec![(
+            "pkg/__init__.py".to_owned(),
+            format!("from .m0 import {imported}\ndef entry(): return f()\n"),
+        )];
+        for i in 0..64 {
+            files.push((
+                format!("pkg/m{i}.py"),
+                format!("from .m{} import {imported}\n", i + 1),
+            ));
+        }
+        let read = |last: &str| {
+            let mut rows = files
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str()))
+                .collect::<Vec<_>>();
+            rows.push(("pkg/m64.py", last));
+            resolution("python", &rows, &[])
+        };
+        assert!(calls(&read("def f(): pass\n"), "m64#f"), "{imported}");
+        let cycle = read(&format!(
+            "from .m0 import {imported}\ndef kept(): pass\ndef other(): kept()\n"
+        ));
+        assert!(!calls(&cycle, "#f"));
+        assert!(calls(&cycle, "m64#kept"));
+    }
 }

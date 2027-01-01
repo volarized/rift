@@ -673,7 +673,8 @@ fn place_namespace(
 ) -> Result<module::PreparedModule, RiftError> {
     let package = input.namespace();
     let selected = selected_files(analyzed);
-    let mut namespace = module::prepare(input, &selected);
+    let mut namespace =
+        crate::ResolutionBudget::current().checked(|| module::prepare(input, &selected))?;
     let placements = analyzed
         .iter()
         .map(|held| &held.placement)

@@ -451,28 +451,29 @@ impl PreparedSemantics {
                 .unwrap_or_else(|| owners::UnitDefinitions::build(&graph)),
         );
         drop(self.definition_reuse);
-        let static_resolution = match static_inputs {
-            Some((sources, shared, input)) if self.refused_contributions.is_empty() => {
-                rift_tracing::traced!(
-                    component = "analysis",
-                    operation = "analysis.static_resolution",
-                    {
-                        let previous = self.previous_static.as_deref();
-                        match artifacts {
-                            Some(artifacts) => {
-                                crate::static_resolution::resolve_reusing_with_artifacts(
-                                    &graph, sources, shared, input, previous, artifacts,
-                                )
+        let static_resolution =
+            crate::ResolutionBudget::current().checked(|| match static_inputs {
+                Some((sources, shared, input)) if self.refused_contributions.is_empty() => {
+                    rift_tracing::traced!(
+                        component = "analysis",
+                        operation = "analysis.static_resolution",
+                        {
+                            let previous = self.previous_static.as_deref();
+                            match artifacts {
+                                Some(artifacts) => {
+                                    crate::static_resolution::resolve_reusing_with_artifacts(
+                                        &graph, sources, shared, input, previous, artifacts,
+                                    )
+                                }
+                                None => crate::static_resolution::resolve_reusing(
+                                    &graph, sources, shared, input, previous,
+                                ),
                             }
-                            None => crate::static_resolution::resolve_reusing(
-                                &graph, sources, shared, input, previous,
-                            ),
                         }
-                    }
-                )
-            }
-            _ => StaticResolution::default(),
-        };
+                    )
+                }
+                _ => StaticResolution::default(),
+            })?;
         if static_resolution.cancelled {
             return rift_error::errors::index::workspace_cancelled().fail();
         }

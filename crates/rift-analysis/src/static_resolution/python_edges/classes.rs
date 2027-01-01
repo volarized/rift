@@ -381,10 +381,12 @@ impl<'source> Index<'source> {
         class: Target<'source>,
         work: &mut Work,
     ) -> Option<Arc<HeldOrder>> {
-        let start = work.python_reads.run;
+        let start = work.python_reads.order_steps;
+        let before = work.python_reads.refusals;
         let order = self.build_order(class, work);
         if work.python_depth == 0 {
-            work.python_reads.run = start;
+            work.python_reads.order_steps = start;
+            work.python_reads.refusals = before;
         }
         order
     }
@@ -1616,12 +1618,16 @@ fn python_property_slot<'source>(
 }
 
 type Bases<'source> = BTreeMap<ClassKey<'source>, Vec<Option<ClassKey<'source>>>>;
+/// Bound the class linearizations used by one lookup, including cache hits.
+const ORDER_STEPS_MAX: usize = 1 << 18;
+
 fn order_steps(work: &mut Work, steps: usize) -> Option<()> {
+    work.scratch.take(0)?;
     let reads = &mut work.python_reads;
-    let remaining = super::lookups::LOOKUPS_MAX.saturating_sub(reads.run);
+    let remaining = ORDER_STEPS_MAX.saturating_sub(reads.order_steps);
     let charged = steps.min(remaining);
     work.used = work.used.saturating_add(charged);
-    reads.run += charged;
+    reads.order_steps += charged;
     if steps >= remaining {
         reads.refusals.cuts += 1;
         return None;
@@ -1667,7 +1673,7 @@ fn order_classes<'source>(
         };
         let order = merge_order(class, &bases, orders, &mut members, work);
 
-        if work.python_reads.run >= super::lookups::LOOKUPS_MAX {
+        if work.python_reads.order_steps >= ORDER_STEPS_MAX {
             return None;
         }
         orders.insert(class, order.unwrap_or_else(ClassOrder::invalid));
@@ -2007,7 +2013,7 @@ mod tests {
                 pending.insert(link(i), vec![Some(link(i - 1)), Some(mixin)]);
             }
             let mut work = Work::new();
-            work.python_reads.run = super::super::lookups::LOOKUPS_MAX - 8;
+            work.python_reads.order_steps = super::ORDER_STEPS_MAX - 8;
             assert!(order_classes(pending.clone(), &mut Orders::new(), &mut work).is_none());
             assert_eq!(work.python_reads.refusals.cuts, 1);
             let mut work = Work::new();

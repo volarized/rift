@@ -396,7 +396,8 @@ fn prepare_partitions<T: Send, R: Send>(
 ) -> (T, R) {
     #[cfg(feature = "parallel")]
     {
-        rayon::join(typescript, rust)
+        let budget = crate::ResolutionBudget::current();
+        rayon::join(|| budget.enter(typescript), || budget.enter(rust))
     }
     #[cfg(not(feature = "parallel"))]
     {

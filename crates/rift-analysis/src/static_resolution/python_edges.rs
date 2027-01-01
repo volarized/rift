@@ -987,19 +987,21 @@ impl<'source> Index<'source> {
         let (path, imported) = self.python.follow(file.document.path.as_str(), name)?;
         file = self.files.names(path)?;
         name = imported;
-        let mut open = Vec::new();
+        let mut open = names::OpenNames::default();
+        let mut scratch = crate::resolution_budget::Scratch::new();
         loop {
+            scratch.take(6 * size_of::<ModuleName<'_>>())?;
             if file.python_module_unread() {
                 return None;
             }
             let at = (file.document.path.as_str(), name);
-            let is_back = names::is_open(&open, at);
+            let is_back = open.contains(at);
             if is_back {
-                let before = names::starred_behind(&mut open, at)?;
+                let before = open.behind(at)?;
                 file = self.files.names(before.0)?;
                 name = before.1;
             } else {
-                open.push(names::OpenName::new(at));
+                open.push(at);
             }
             if !is_back
                 && let StarName::Module(module) = self.python_star_passed_on(file, name, work)
@@ -1007,7 +1009,7 @@ impl<'source> Index<'source> {
                 if !self.python_module_slot_available(file, name, work) {
                     return None;
                 }
-                names::wait_for_star(&mut open);
+                open.star(at);
                 file = self.python_export_file(module, name, work)?;
                 continue;
             }

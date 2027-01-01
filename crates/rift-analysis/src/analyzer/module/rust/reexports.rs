@@ -213,24 +213,61 @@ fn written_item<'a>(
         .filter(|range| range.start <= start)
 }
 
+/// Reserve the request, its conflict and wake-up entries, and the binding
+/// before allocating any of their owned paths. Trees and growing vectors
+/// can hold spare slots alongside the occupied ones.
+fn reserve(
+    scratch: &mut crate::resolution_budget::Scratch,
+    namespace: &[String],
+    path: &ProjectPath,
+    name: &str,
+    target: &[String],
+) -> Option<()> {
+    let text = strings(namespace.iter().chain(target))
+        .saturating_add(path.as_str().len())
+        .saturating_add(name.len());
+    let row = size_of::<super::Requested<'_>>()
+        + size_of::<super::super::ExportBinding>()
+        + size_of::<Shadow>();
+    scratch.take(
+        row.saturating_mul(3)
+            .saturating_add(text.saturating_mul(12)),
+    )
+}
+
 /// Expand local globs into ordinary requests so visibility, admission and ambiguity
 /// checks remain identical for explicit and glob reexports.
 #[rift_tracing::timed("analysis.rust_expand_globs", component = "analysis")]
 pub(super) fn expand(
     globs: &Globs,
     declarations: &mut LocalDeclarations<'_, '_, '_>,
-    requested: &mut Vec<Request>,
+    requested: &[Request],
+    scratch: &mut crate::resolution_budget::Scratch,
+    mut emit: impl FnMut(Request),
     work: &mut usize,
 ) -> Option<()> {
+    for (namespace, (path, _, name, target, _)) in requested {
+        reserve(scratch, namespace, path, name, target)?;
+    }
+    for (module, name) in &globs.shadows {
+        scratch.take(strings(module) + name.len() + 3 * size_of::<Shadow>())?;
+    }
+    for glob in &globs.members {
+        scratch.take(strings(glob.namespace.iter().chain(&glob.target)) + 3 * size_of::<Glob>())?;
+    }
     let mut explicit = globs.shadows.clone();
     // The names each module gained since its globs were visited last.
     let mut gained = BTreeMap::<Vec<String>, BTreeSet<String>>::new();
-    for (module, (_, _, name, _, _)) in requested.iter() {
+    for (module, (_, _, name, _, _)) in requested {
         explicit.insert((module.clone(), name.clone()));
         gained
             .entry(module.clone())
             .or_default()
             .insert(name.clone());
+    }
+    for request in requested {
+        scratch.take(0)?;
+        emit(request.clone());
     }
     let targets = globs
         .members
@@ -257,26 +294,33 @@ pub(super) fn expand(
                 continue;
             };
             let gained = gained.get(module);
-            declarations.charge(work, gained.map_or(0, BTreeSet::len).checked_add(1)?)?;
+            LocalDeclarations::charge(work, gained.map_or(0, BTreeSet::len).checked_add(1)?)?;
+            let mut batch = crate::resolution_budget::Scratch::new();
             let mut names = if first {
-                declarations.members(module, work)?
+                declarations.members(module, work, &mut batch)?
             } else {
                 BTreeSet::new()
             };
-            names.extend(gained.into_iter().flatten().cloned());
+            for name in gained.into_iter().flatten() {
+                batch.take(3 * size_of::<String>() + name.len())?;
+                names.insert(name.clone());
+            }
             for name in names {
+                scratch.take(0)?;
                 if explicit.contains(&(glob.namespace.clone(), name.clone()))
-                    || !seen.insert((index, name.clone()))
+                    || seen.contains(&(index, name.clone()))
                 {
                     continue;
                 }
+                reserve(scratch, &glob.namespace, &glob.file, &name, &glob.target)?;
+                seen.insert((index, name.clone()));
                 let mut target = glob.target.clone();
                 target.push(name.clone());
                 added
                     .entry(glob.namespace.clone())
                     .or_default()
                     .insert(name.clone());
-                requested.push((
+                emit((
                     glob.namespace.clone(),
                     (glob.file.clone(), glob.range, name, target, glob.visibility),
                 ));
@@ -292,13 +336,6 @@ pub(super) fn expand(
         first = false;
     }
     Some(())
-}
-
-/// Bounds declaration lookup and glob expansion by the captured syntax limits.
-pub(super) fn work_max(limits: rift_syntax::SyntaxLimits) -> Option<usize> {
-    limits
-        .syntax_elements_max()
-        .checked_mul(limits.syntax_depth_max())
 }
 
 /// Qualifies literal macro exports at the file module where they were requested.

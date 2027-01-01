@@ -605,7 +605,9 @@ impl PythonTables {
     ) -> Option<(&'rows str, &'rows str)> {
         let mut at = (path, name);
         let mut visited = BTreeSet::new();
+        let mut scratch = crate::resolution_budget::Scratch::new();
         while let Some(next) = self.imported(at.0, at.1) {
+            scratch.take(3 * size_of::<(&str, &str)>())?;
             if !visited.insert(at) {
                 return None;
             }
@@ -662,7 +664,9 @@ impl PythonTables {
         }
         let (mut path, mut name) = (path, name);
         let mut visited = BTreeSet::new();
+        let mut scratch = crate::resolution_budget::Scratch::new();
         loop {
+            scratch.take(3 * size_of::<(&str, &str)>())?;
             let aliases = self.aliases.get(path).map_or(&[][..], |aliases| &**aliases);
             let found = aliases.binary_search_by(|alias| (*alias.name).cmp(name));
             let alias = found.ok().map(|at| &aliases[at]);
@@ -1037,7 +1041,8 @@ fn differences<R>(
     mut state: impl FnMut(Option<&R>, Option<&R>),
 ) {
     let (mut before, mut after) = (before.iter().peekable(), after.iter().peekable());
-    loop {
+    let budget = crate::ResolutionBudget::current();
+    while budget.ready().is_some() {
         let next = match (before.peek(), after.peek()) {
             (None, None) => return,
             (Some(_), None) => Ordering::Less,
@@ -1154,7 +1159,11 @@ fn each<T: Sync, R: Send>(items: &[T], run: impl Fn(&T) -> R + Send + Sync) -> V
     #[cfg(feature = "parallel")]
     {
         use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
-        items.par_iter().map(run).collect()
+        let budget = crate::ResolutionBudget::current();
+        items
+            .par_iter()
+            .map(|item| budget.enter(|| run(item)))
+            .collect()
     }
     #[cfg(not(feature = "parallel"))]
     {

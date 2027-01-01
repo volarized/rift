@@ -1716,20 +1716,25 @@ impl<'source> Index<'source> {
     ) -> Option<ExternalTarget> {
         let parts = identifier_path(text, ".", work)?;
         let (head, tail) = parts.split_first()?;
-        if file.javascript_reassigned(head, None) {
-            return None;
-        }
-        let binding = match self.python_read(file, head, position, work) {
-            Read::Binding(binding) => Binding::Found(binding),
-            Read::Missing => Binding::Missing,
-            Read::Blocked => Binding::Blocked,
-            // The name the star import binds is the starred module's own, as it reads once
-            // that module has run.
-            Read::Star(module) => {
-                // The imports of the module are read beside the name.
-                let module = self.files.get(module.document.path.as_str())?;
-                let read = module.python_star_read(head)?;
-                return work.python_lookup(|work| self.external_python(module, text, read, work));
+        let mut file = file;
+        let mut position = position;
+        let mut visited = std::collections::BTreeSet::new();
+        let mut scratch = crate::resolution_budget::Scratch::new();
+        let binding = loop {
+            scratch.take(3 * size_of::<(&str, u64)>())?;
+            if file.javascript_reassigned(head, None)
+                || !visited.insert((file.document.path.as_str(), position))
+            {
+                return None;
+            }
+            match self.python_read(file, head, position, work) {
+                Read::Binding(binding) => break Binding::Found(binding),
+                Read::Missing => break Binding::Missing,
+                Read::Blocked => break Binding::Blocked,
+                Read::Star(module) => {
+                    file = self.files.get(module.document.path.as_str())?;
+                    position = file.python_star_read(head)?;
+                }
             }
         };
         let (namespace, declarations) = match binding {
