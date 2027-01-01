@@ -4878,7 +4878,7 @@ fn a_name_bound_in_many_scopes_resolves_to_its_innermost_binding() {
 }
 
 #[test]
-fn many_conditional_items_leave_only_the_inactive_ones_out() {
+fn many_conditional_items_keep_calls_to_unconditional_targets() {
     // More conditional items than a lookup reads in order: nested and sibling items.
     let mut source = String::from("fn leaf() {}\n");
     for item in 0..24 {
@@ -4898,8 +4898,8 @@ fn many_conditional_items_leave_only_the_inactive_ones_out() {
     );
 
     let found = calls(&result, "src/lib.rs").collect::<Vec<_>>();
-    // One call from each active module and one from `root`; none from an inactive item.
-    assert_eq!(found.len(), 25);
+    // Three calls per group, with one more from the root.
+    assert_eq!(found.len(), 73);
     assert!(
         found
             .iter()
@@ -6855,14 +6855,20 @@ fn test_rust_default_feature_conditions_preserve_exact_call_source_and_target() 
         &[("src/lib.rs", source)],
         &[("Cargo.toml", manifest)],
     );
-    let found = calls(&result, "src/lib.rs").collect::<Vec<_>>();
-    assert_eq!(found.len(), 1);
-    assert_eq!(source_of(found[0], source), "leaf()");
-    assert_eq!(target(found[0]), "rift://symbol/rust/fixture#leaf");
-    assert_eq!(
-        found[0].binding.range().start(),
-        u64::try_from(source.rfind("leaf()").expect("active call")).expect("offset")
+    let mut found = calls(&result, "src/lib.rs").collect::<Vec<_>>();
+    found.sort_by_key(|row| row.binding.range().start());
+    assert_eq!(found.len(), 2);
+    let sites = source.match_indices("leaf();").map(|(at, _)| at as u64);
+    assert!(
+        found
+            .iter()
+            .map(|call| call.binding.range().start())
+            .eq(sites)
     );
+    for call in found {
+        assert_eq!(source_of(call, source), "leaf()");
+        assert_eq!(target(call), "rift://symbol/rust/fixture#leaf");
+    }
 }
 
 #[test]
@@ -8260,7 +8266,20 @@ fn later() { let _ = pick!(); missing!(); somewhere::pick!(); crate::absent!(); 
         sites,
         [u64::try_from(source.rfind("pick!(); missing").expect("later pick")).expect("offset")]
     );
-    assert_eq!(result.omitted.get(&super::EdgeKind::Calls), Some(&4));
+    // Four active omissions and one unresolved invocation inside the inactive function.
+    assert_eq!(result.omitted.get(&super::EdgeKind::Calls), Some(&5));
+    let active = resolution(
+        "rust",
+        &[
+            (
+                "src/lib.rs",
+                source.split("#[cfg(any())]").next().expect("active source"),
+            ),
+            ("src/defs.rs", "macro_rules! pick { () => { 1 }; }"),
+        ],
+        &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+    );
+    assert_eq!(active.omitted.get(&super::EdgeKind::Calls), Some(&4));
 }
 
 #[test]
@@ -8348,5 +8367,238 @@ fn rust_macro_statement_work_scales_with_the_number_of_calls() {
             measured.get()
         };
         assert!(measure(256) <= 3 * measure(128), "{statement}");
+    }
+}
+
+#[test]
+fn rust_conditional_calls_select_the_matching_definition() {
+    let source = r"
+        #[cfg(loom)] fn gated() {}
+        #[cfg(loom)] fn same() { gated(); }
+        #[cfg(all(loom, doc))] fn stronger() { gated(); }
+        #[cfg(not(loom))] fn other() { gated(); }
+        fn outside() { gated(); }
+        #[cfg(loom)] fn variant() {}
+        #[cfg(not(loom))] fn variant() {}
+        #[cfg(loom)] fn ambiguous() { variant(); }
+    ";
+    let result = resolution(
+        "rust",
+        &[("src/lib.rs", source)],
+        &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+    );
+    let mut offsets = calls(&result, "src/lib.rs")
+        .map(|call| {
+            let name = if source_of(call, source) == "variant()" {
+                "variant"
+            } else {
+                "gated"
+            };
+            assert_eq!(target(call), format!("rift://symbol/rust/fixture#{name}"));
+            call.binding.range().start()
+        })
+        .collect::<Vec<_>>();
+    offsets.sort_unstable();
+    let expected = [
+        ("same", "gated()"),
+        ("stronger", "gated()"),
+        ("ambiguous", "variant()"),
+    ]
+    .map(|(name, site)| {
+        let start = source.find(&format!("fn {name}")).expect("function");
+        u64::try_from(start + source[start..].find(site).expect("call")).expect("offset")
+    });
+    assert_eq!(offsets, expected);
+    assert_eq!(
+        result.omitted.get(&rift_protocol::read::EdgeKind::Calls),
+        Some(&2)
+    );
+}
+
+#[test]
+fn changing_an_unknown_predicate_changes_the_replayed_call() {
+    let before = "#[cfg(loom)] fn leaf() {} #[cfg(loom)] fn run() { leaf(); }";
+    let after = "#[cfg(loom)] fn leaf() {} #[cfg(mock)] fn run() { leaf(); }";
+    let first = resolution(
+        "rust",
+        &[("src/lib.rs", before)],
+        &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+    );
+    assert_eq!(calls(&first, "src/lib.rs").count(), 1);
+    let _ = rust_read_values::after_an_edit(
+        &[("src/lib.rs", before)],
+        &[("src/lib.rs", after)],
+        "leaf()",
+    );
+    let second = resolution(
+        "rust",
+        &[("src/lib.rs", after)],
+        &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+    );
+    assert_eq!(
+        second.omitted.get(&rift_protocol::read::EdgeKind::Calls),
+        Some(&1)
+    );
+}
+
+#[test]
+fn an_active_definition_keeps_the_call_and_both_containment_sites() {
+    use rift_protocol::read::EdgeKind;
+    let source = r"
+        mod m {
+            #[cfg(all())] pub fn leaf() {}
+            #[cfg(any())] pub fn leaf() {}
+        }
+        fn run() { m::leaf(); }
+    ";
+    let result = resolution(
+        "rust",
+        &[("src/lib.rs", source)],
+        &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+    );
+    assert_eq!(result.omitted.get(&EdgeKind::Calls), None);
+    let active = calls(&result, "src/lib.rs").collect::<Vec<_>>();
+    assert_eq!(active.len(), 1);
+    assert_eq!(target(active[0]), "rift://symbol/rust/fixture/m#leaf");
+    assert!(
+        active[0]
+            .target_binding
+            .as_ref()
+            .expect("definition")
+            .range()
+            .start()
+            < source.find("any()").expect("alternative") as u64
+    );
+    assert_eq!(
+        result
+            .occurrences
+            .iter()
+            .filter(|row| {
+                row.edge_kind == Some(EdgeKind::Contains)
+                    && target(row) == "rift://symbol/rust/fixture/m#leaf"
+            })
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn rust_predicates_compare_negated_disjunctions_and_preserve_distinct_outlines() {
+    let source = r#"
+        #[cfg(not(any(loom,mock)))] fn leaf() {}
+        #[cfg(all(not(loom),not(mock)))] fn yes() { leaf(); }
+        #[cfg(loom)] fn no() { leaf(); }
+        #[cfg(loom)] #[path="a.rs"] pub mod m;
+        #[cfg(not(loom))] #[path="b.rs"] pub mod m;
+        pub fn caller() { m::select(); }
+    "#;
+    let result = resolution(
+        "rust",
+        &[
+            ("src/lib.rs", source),
+            ("src/a.rs", "pub fn select() { first(); } fn first() {}"),
+            ("src/b.rs", "pub fn select() { second(); } fn second() {}"),
+        ],
+        &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+    );
+    for (path, name) in [("src/a.rs", "first"), ("src/b.rs", "second")] {
+        assert_eq!(
+            calls(&result, path).map(target).collect::<Vec<_>>(),
+            [format!("rift://symbol/rust/fixture/m#{name}")]
+        );
+    }
+    let mut selected = calls(&result, "src/lib.rs")
+        .filter(|row| source_of(row, source) == "m::select()")
+        .map(|row| {
+            row.target_binding
+                .as_ref()
+                .expect("physical")
+                .unit()
+                .key()
+                .as_str()
+        })
+        .collect::<Vec<_>>();
+    selected.sort_unstable();
+    assert!(selected.is_empty(), "the caller selects neither module");
+    let leaves = calls(&result, "src/lib.rs")
+        .filter(|row| source_of(row, source) == "leaf()")
+        .collect::<Vec<_>>();
+    assert_eq!(leaves.len(), 1);
+    assert_eq!(
+        leaves[0].binding.range().start(),
+        source.find("leaf();").expect("matching") as u64
+    );
+}
+
+#[test]
+fn an_untouched_caller_keeps_the_selected_target_across_edits() {
+    let sources = |api| {
+        [
+            ("src/lib.rs", "pub mod api; pub mod consumer;"),
+            ("src/consumer.rs", "pub fn run() { crate::api::leaf(); }"),
+            ("src/api.rs", api),
+        ]
+    };
+    let one = sources("#[cfg(all())] pub fn leaf() {}");
+    let two = sources("#[cfg(all())] pub fn leaf() {} #[cfg(any())] pub fn leaf() {}");
+    let alternatives = sources("#[cfg(loom)] pub fn leaf() {} #[cfg(not(loom))] pub fn leaf() {}");
+    let single = sources("#[cfg(loom)] pub fn leaf() {}");
+    for (before, after, count) in [(&single, &alternatives, 0), (&alternatives, &single, 0)] {
+        let _ = rust_read_values::after_an_edit(before, after, "crate::api::leaf()");
+        assert_eq!(
+            rust_read_values::calls_in(after, "src/consumer.rs", "crate::api::leaf()").len(),
+            count
+        );
+    }
+    for (before, after) in [(&one, &two), (&two, &one)] {
+        let _ = rust_read_values::after_an_edit(before, after, "crate::api::leaf()");
+        assert_eq!(
+            rust_read_values::calls_in(after, "src/consumer.rs", "crate::api::leaf()"),
+            ["rift://symbol/rust/fixture/api#leaf"]
+        );
+    }
+}
+
+#[test]
+fn rust_conditional_code_counts_macro_sites_once() {
+    use rift_protocol::read::EdgeKind;
+    let source = r"
+        macro_rules! known { () => { 1 }; }
+        #[cfg(loom)] fn gated() { let _ = known!(); let _ = missing!(); }
+    ";
+    let result = resolution(
+        "rust",
+        &[("src/lib.rs", source)],
+        &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+    );
+    assert_eq!(
+        calls(&result, "src/lib.rs").map(target).collect::<Vec<_>>(),
+        ["rift://symbol/rust/fixture#known"]
+    );
+    assert_eq!(result.omitted.get(&EdgeKind::Calls), Some(&1));
+}
+
+#[test]
+fn rust_conditional_sites_observe_workspace_cancellation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for stop in [false, true] {
+        let polls = AtomicUsize::new(0);
+        let cancelled = || {
+            polls.fetch_add(1, Ordering::Relaxed);
+            stop
+        };
+        let result = resolution_by(
+            "rust",
+            &[(
+                "src/lib.rs",
+                "fn leaf() {} #[cfg(any())] fn off() { leaf(); }",
+            )],
+            &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+            &|graph, documents, input| {
+                resolve(graph, documents, &[], &input.with_cancellation(&cancelled))
+            },
+        );
+        assert!(polls.load(Ordering::Relaxed) > 0);
+        assert_eq!(calls(&result, "src/lib.rs").count(), usize::from(!stop));
     }
 }

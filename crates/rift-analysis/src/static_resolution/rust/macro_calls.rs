@@ -317,6 +317,7 @@ impl<'source> Index<'source> {
         for call in file.facts.rust_root_macro_calls() {
             work.charge();
             if file.conditional(call.range) {
+                result.record_unit_kind(file.document.placement.unit(), None, EdgeKind::Calls);
                 continue;
             }
             count_opaque_arguments(file, call, result);
@@ -338,6 +339,7 @@ impl<'source> Index<'source> {
         for call in file.facts.rust_textual_macro_calls() {
             work.charge();
             if file.conditional(call.range) {
+                result.record_unit_kind(file.document.placement.unit(), None, EdgeKind::Calls);
                 continue;
             }
             count_opaque_arguments(file, call, result);

@@ -89,6 +89,7 @@ enum Build {
 
 #[derive(Clone)]
 pub(crate) struct Configurations<'input> {
+    pub(crate) assumed: Option<Arc<Requirements>>,
     package: Option<String>,
     walks: Arc<BTreeMap<usize, String>>,
     pub(super) primary: Arc<BTreeMap<String, String>>,
@@ -101,6 +102,7 @@ pub(crate) struct Configurations<'input> {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Configuration<'input> {
+    assumed: Option<&'input Requirements>,
     build: Build,
     features: Option<&'input Features>,
     registry_cfg_if: bool,
@@ -390,6 +392,7 @@ impl<'input> Configurations<'input> {
             (parent, Arc::new(flags.iter().copied().collect()))
         });
         Self {
+            assumed: None,
             package: None,
             walks: Arc::default(),
             primary: Arc::default(),
@@ -449,6 +452,7 @@ impl<'input> Configurations<'input> {
             if let Some(configuration) = self.manifests.configurations().get(directory) {
                 let configuration = configuration.as_deref();
                 return Configuration {
+                    assumed: self.assumed.as_deref(),
                     build: self.build,
                     features: configuration.map(|configuration| &configuration.features),
                     registry_cfg_if: configuration
@@ -468,6 +472,7 @@ impl<'input> Configurations<'input> {
             }
             if directory.is_empty() {
                 return Configuration {
+                    assumed: self.assumed.as_deref(),
                     build: self.build,
                     features: None,
                     registry_cfg_if: false,
@@ -668,18 +673,25 @@ impl Configuration<'_> {
 
     pub(crate) fn readings(&self, source: &str) -> Admission {
         let normal = self.attribute(source);
-        if matches!(self.build, Build::Project) && source.contains(RustAttribute::TEST) {
-            let build = Self {
-                build: Build::Test,
-                ..*self
+        let mut state =
+            if matches!(self.build, Build::Project) && source.contains(RustAttribute::TEST) {
+                let build = Self {
+                    build: Build::Test,
+                    ..*self
+                };
+                Admission {
+                    normal,
+                    test: build.attribute(source),
+                }
+            } else {
+                Admission::both(normal)
             };
-            Admission {
-                normal,
-                test: build.attribute(source),
-            }
-        } else {
-            Admission::both(normal)
+        if let Some(assumed) = self.assumed {
+            let mut gate = Requirements::default();
+            gate.add(source);
+            assumed.apply(&gate, &mut state);
         }
+        state
     }
 
     pub(super) fn conditions(&self, predicate: &[&str]) -> Admission {
@@ -827,6 +839,161 @@ pub(super) fn split<'tokens, 'source>(
     Some(parts)
 }
 
+/// A cfg predicate in negation normal form. Share the parsed tree across
+/// scopes, including all sites under one long disjunction.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Predicate {
+    Atom(Arc<str>, bool),
+    All(Arc<[Predicate]>),
+    Any(Arc<[Predicate]>),
+}
+
+impl Predicate {
+    fn parse(input: &[&str], inverted: bool, depth: usize) -> Option<Self> {
+        let depth = depth.checked_sub(1)?;
+        match input {
+            ["not", "(", inner @ .., ")"] => Self::parse(inner, !inverted, depth),
+            [op @ ("any" | "all"), "(", inner @ .., ")"] => {
+                let mut parts = split(inner)?
+                    .into_iter()
+                    .map(|part| Self::parse(part, inverted, depth))
+                    .collect::<Option<Vec<_>>>()?;
+                parts.sort_unstable();
+                parts.dedup();
+                if parts.len() == 1 {
+                    return parts.pop();
+                }
+                Some(if (*op == "all") == inverted {
+                    Self::Any(parts.into())
+                } else {
+                    Self::All(parts.into())
+                })
+            }
+            _ => Some(Self::Atom(input.concat().into(), inverted)),
+        }
+    }
+
+    fn opposite(&self) -> Self {
+        match self {
+            Self::Atom(name, inverted) => Self::Atom(Arc::clone(name), !inverted),
+            Self::All(parts) | Self::Any(parts) => {
+                let mut terms = parts.iter().map(Self::opposite).collect::<Vec<_>>();
+                terms.sort_unstable();
+                if matches!(self, Self::All(_)) {
+                    Self::Any(terms.into())
+                } else {
+                    Self::All(terms.into())
+                }
+            }
+        }
+    }
+
+    fn excludes(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Atom(a, x), Self::Atom(b, y)) => a == b && x != y,
+            (Self::All(parts), other) | (other, Self::All(parts)) => {
+                parts.iter().any(|part| part.excludes(other))
+            }
+            (Self::Any(parts), other) | (other, Self::Any(parts)) => {
+                !parts.is_empty() && parts.iter().all(|part| part.excludes(other))
+            }
+        }
+    }
+
+    fn implies(&self, target: &Self) -> bool {
+        if self == target {
+            return true;
+        }
+        match (self, target) {
+            (_, Self::All(parts)) => parts.iter().all(|part| self.implies(part)),
+            (Self::Any(parts), _) => {
+                !parts.is_empty() && parts.iter().all(|part| part.implies(target))
+            }
+            (Self::All(parts), _) => parts.iter().any(|part| part.implies(target)),
+            (_, Self::Any(parts)) => parts.iter().any(|part| self.implies(part)),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Requirements(BTreeSet<Predicate>);
+
+impl Requirements {
+    pub(crate) fn add(&mut self, attribute: &str) {
+        let predicate = tokens(attribute)
+            .and_then(|tokens| match tokens.as_slice() {
+                ["#", "[", "cfg", "(", inner @ .., ")", "]"]
+                | ["#", "!", "[", "cfg", "(", inner @ .., ")", "]"] => {
+                    Predicate::parse(inner, false, 64)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| Predicate::Atom(attribute.into(), false));
+        let mut pending = vec![predicate];
+        while let Some(part) = pending.pop() {
+            if let Predicate::All(parts) = part {
+                pending.extend(parts.iter().cloned());
+            } else {
+                self.0.insert(part);
+            }
+        }
+    }
+
+    fn requires(&self, target: &Predicate) -> bool {
+        if self.0.contains(target) {
+            return true;
+        }
+        match target {
+            Predicate::Any(parts) if parts.iter().any(|part| self.requires(part)) => true,
+            Predicate::All(parts) => parts.iter().all(|part| self.requires(part)),
+            Predicate::Atom(..) => false,
+            Predicate::Any(_) => self.0.iter().any(|source| source.implies(target)),
+        }
+    }
+
+    /// Apply the same predicate to every placement while preserving build-specific exclusions.
+    pub(crate) fn apply(&self, target: &Self, state: &mut Admission) {
+        if self.incompatible(target) {
+            *state = Admission::both(Some(false));
+        } else if state.admitted() != Some(true) && self.implies(target) {
+            if state.normal == state.test {
+                *state = Admission::both(Some(true));
+            } else {
+                state.normal.get_or_insert(true);
+                state.test.get_or_insert(true);
+            }
+        }
+    }
+
+    pub(crate) fn implies(&self, target: &Self) -> bool {
+        target.0.iter().all(|part| self.requires(part))
+    }
+
+    pub(crate) fn incompatible(&self, target: &Self) -> bool {
+        target.0.iter().any(|part| {
+            if let Predicate::Atom(name, inverted) = part {
+                return self
+                    .0
+                    .contains(&Predicate::Atom(Arc::clone(name), !*inverted))
+                    || self
+                        .0
+                        .range(Predicate::Any(Arc::from([]))..)
+                        .any(|p| p.excludes(part));
+            }
+            self.0.iter().any(|p| p.excludes(part)) || self.0.contains(&part.opposite())
+        })
+    }
+
+    pub(crate) fn extend(&mut self, other: &Self) {
+        self.0.extend(other.0.iter().cloned());
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Configuration, Features};
@@ -900,6 +1067,7 @@ mod tests {
         ]);
         let features = Features::new(declared);
         let configuration = Configuration {
+            assumed: None,
             build: super::Build::Project,
             features: Some(&features),
             registry_cfg_if: false,
@@ -913,6 +1081,18 @@ mod tests {
             build: super::Build::Package,
             ..configuration
         };
+        let mut required = super::Requirements::default();
+        required.add("#[cfg(loom)]");
+        let projected = Configuration {
+            assumed: Some(&required),
+            ..configuration
+        };
+        assert_eq!(projected.readings("#[cfg(loom)]").admitted(), Some(true));
+        assert_eq!(
+            projected.readings("#[cfg(not(loom))]").admitted(),
+            Some(false)
+        );
+        assert!(projected.readings("#[cfg(test)]").test_only());
         let test = configuration.readings("#[cfg(test)]");
         assert!(test.test_only());
         assert_eq!(package.readings("#[cfg(test)]").admitted(), Some(false));

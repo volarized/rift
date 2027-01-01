@@ -863,7 +863,7 @@ fn rust_receiver_references_strip_to_their_operand() {
 }
 
 #[test]
-fn rust_conditional_items_supply_no_macro_field_or_value_target() {
+fn rust_conditional_sources_use_unconditional_macros_and_fields() {
     let source = "#[macro_export] macro_rules! exported { () => { 0 } }\n\
                   macro_rules! local { () => { 0 } }\n\
                   #[cfg(unknown)] macro_rules! hidden { () => { 0 } }\n\
@@ -876,7 +876,7 @@ fn rust_conditional_items_supply_no_macro_field_or_value_target() {
     let result = rust(source);
     assert_eq!(
         call(&result, source, "crate::exported!()"),
-        [format!("{ROOT}#exported")]
+        [format!("{ROOT}#exported"), format!("{ROOT}#exported")]
     );
     assert_eq!(call(&result, source, "local!()"), [format!("{ROOT}#local")]);
     assert!(call(&result, source, "hidden!()").is_empty());
@@ -885,10 +885,10 @@ fn rust_conditional_items_supply_no_macro_field_or_value_target() {
         [format!("{ROOT}#KNOWN")]
     );
     assert!(targets(&result, source, ReferenceRole::Read, "LIMIT").is_empty());
-    // Only the active literal writes the field; the conditional function's literal does not.
+    // The field is present wherever either literal is written.
     assert_eq!(
         targets(&result, source, ReferenceRole::Write, "x"),
-        [format!("{ROOT}#Point/x")]
+        [format!("{ROOT}#Point/x"), format!("{ROOT}#Point/x")]
     );
 }
 
@@ -1000,7 +1000,7 @@ fn rust_late_passes_keep_only_complete_rows_under_every_budget() {
 }
 
 #[test]
-fn rust_extern_aliases_skip_conditional_and_crate_relative_calls() {
+fn rust_extern_aliases_in_conditional_code_still_exclude_crate_relative_calls() {
     let source = "extern crate std as platform;\n\
                   pub fn active() { platform::thread::yield_now(); crate::missing(); }\n\
                   #[cfg(unknown)] pub fn hidden() { platform::thread::park(); }\n";
@@ -1009,7 +1009,10 @@ fn rust_extern_aliases_skip_conditional_and_crate_relative_calls() {
         external(&result, source, "platform::thread::yield_now()"),
         ["rift://symbol/rust/std/thread#yield_now"]
     );
-    assert!(external(&result, source, "platform::thread::park()").is_empty());
+    assert_eq!(
+        external(&result, source, "platform::thread::park()"),
+        ["rift://symbol/rust/std/thread#park"]
+    );
     assert!(external(&result, source, "crate::missing()").is_empty());
 }
 

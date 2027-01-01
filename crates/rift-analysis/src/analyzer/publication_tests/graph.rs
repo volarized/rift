@@ -1698,7 +1698,12 @@ pub fn inactive() -> Number { leaf() }
         .expect("shared physical unit")
         .unit;
     for module in ["east", "west"] {
-        for (caller, spelling) in [("caller", "leaf()"), ("through_self", "self::leaf()")] {
+        // Even the disabled body has the local leaf and Number of this placement.
+        for (caller, spelling) in [
+            ("caller", "leaf()"),
+            ("through_self", "self::leaf()"),
+            ("inactive", "leaf()"),
+        ] {
             let declaration = format!("fn {caller}() -> Number");
             let first = SHARED.find(&declaration).expect("declared function");
             let start = first + SHARED[first..].find(spelling).expect("authored call");
@@ -1735,18 +1740,18 @@ pub fn inactive() -> Number { leaf() }
                     .ends_with(&format!("/beacon/{module}#caller"))
         }));
     }
-    let wrong = publication
-        .edges
-        .iter()
-        .filter(|edge| {
-            edge.from.as_str().ends_with("#inactive")
-                || (edge.from.as_str().ends_with("#shadowed")
-                    && ["/beacon/east#leaf", "/beacon/west#leaf"]
-                        .iter()
-                        .any(|suffix| edge.to.as_str().ends_with(suffix)))
-        })
-        .collect::<Vec<_>>();
-    assert!(wrong.is_empty(), "{wrong:?}");
+    // One type and one call per module, with no cross-module targets.
+    assert_eq!(
+        publication
+            .edges
+            .iter()
+            .filter(|edge| edge.from.as_str().ends_with("#inactive"))
+            .count(),
+        4
+    );
+    assert!(publication.edges.iter().all(|edge| {
+        !edge.from.as_str().ends_with("#shadowed") || !edge.to.as_str().ends_with("#leaf")
+    }));
 }
 
 #[test]

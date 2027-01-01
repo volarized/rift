@@ -40,6 +40,7 @@ fn project_patterns_select_their_fields_and_tuple_elements() {
         "fn run(e: &(K,)) { let &(ref k,) = e; k.go(); }",
         "fn run((k, _): (K, J)) { k.go(); }",
         "fn run(e: E) { match e { E::A(k) | E::B(k) => k.go(), _ => {} } }",
+        "fn run(e: E) { #[cfg(feature = \"wide\")] if let E::A(k) = e { k.go(); } }",
     ] {
         goes_to(body, "k.go()", "K/go");
     }
@@ -104,7 +105,6 @@ fn ambiguous_patterns_and_unknown_imports_have_no_method_target() {
         "use unknown::*; fn run(e: Option<K>) { if let Some(k) = e { k.go(); } }",
         "fn run(e: E) { if let shape!(k) = e { k.go(); } }",
         "fn run(e: E) { if let E::A(k) = e { let k = unknown(); k.go(); } }",
-        "fn run(e: E) { #[cfg(feature = \"wide\")] if let E::A(k) = e { k.go(); } }",
     ] {
         let source = format!("{TYPES}{body}");
         assert!(

@@ -678,6 +678,7 @@ pub(super) struct Source {
     pub(super) scopes: usize,
     /// What the features, target and flags admit of the conditional items of a Rust file.
     pub(super) conditions: Box<[(ByteRange, crate::analyzer::module::RustAdmission)]>,
+    predicates: Box<[Box<str>]>,
     chain_modules: Box<[(Box<str>, crate::analyzer::module::RustAdmission)]>,
     /// The headers of a Rust file, when the publication read them.
     pub(super) headers: Option<Arc<FileHeaders>>,
@@ -717,6 +718,7 @@ impl Source {
             library_root: file.library_root().is_some(),
             scopes: scopes.map_or(0, |scopes| scopes.used),
             conditions: file.conditions.as_slice().into(),
+            predicates: file.condition_texts().map(Box::from).collect(),
             chain_modules: file
                 .chain_modules
                 .iter()
@@ -742,6 +744,7 @@ impl Source {
                 library_root: self.library_root,
                 scopes: self.scopes,
                 conditions: self.conditions.clone(),
+                predicates: self.predicates.clone(),
                 chain_modules: self.chain_modules.clone(),
                 headers: self.headers.clone(),
                 portable: OnceLock::new(),
@@ -865,7 +868,13 @@ impl Source {
     /// Whether the configuration admits the same conditional items of `file` as before. A
     /// manifest edit that leaves them alone changes nothing a pass reads of the file.
     fn same_conditions(&self, file: &File<'_>) -> bool {
-        self.conditions.as_ref() == file.conditions.as_slice() && self.same_chain_modules(file)
+        self.conditions.as_ref() == file.conditions.as_slice()
+            && self
+                .predicates
+                .iter()
+                .map(AsRef::as_ref)
+                .eq(file.condition_texts())
+            && self.same_chain_modules(file)
     }
 
     fn same_chain_modules(&self, file: &File<'_>) -> bool {
@@ -2025,6 +2034,9 @@ pub(crate) struct StaticReplay {
     javascript: Option<JavaScriptContext>,
     rust: Option<RustContext>,
     rust_paths: Vec<ProjectPath>,
+    /// Indices in `rust_paths` whose conditional uses were appended after ordinary lookup.
+    /// When the last condition disappears, the new selection alone cannot identify them.
+    conditional_paths: Box<[usize]>,
     rust_tables: RustTables,
     /// Set once the late passes ran, when several crates compile a source.
     rust_shared_uses: OnceLock<SharedUses>,
@@ -2529,12 +2541,16 @@ impl<'index, 'source> Replay<'index, 'source> {
         let mut declaration_bytes = 0_usize;
         let mut reused_declarations = 0_usize;
         let mut rust_paths = Vec::new();
+        let mut conditional_paths = Vec::new();
         let sources = index
             .files
             .0
             .iter()
             .map(|(&path, file)| {
                 if file.language == Some(ShippedLanguage::Rust) {
+                    if index.resolves_conditions(file.document.placement.unit()) {
+                        conditional_paths.push(rust_paths.len());
+                    }
                     rust_paths.push(file.document.path.clone());
                 }
                 let prior = previous
@@ -2653,7 +2669,9 @@ impl<'index, 'source> Replay<'index, 'source> {
             modules_used: index.javascript.manifest_work,
             owners: Arc::clone(&index.owners.packages),
         });
+        let conditional_paths = conditional_paths.into_boxed_slice();
         let base_bytes = declaration_bytes
+            .saturating_add(std::mem::size_of_val(conditional_paths.as_ref()))
             .saturating_add(manifests.as_ref().map_or(0, HeldManifests::bytes))
             .saturating_add(scope_bytes)
             .saturating_add(table_bytes)
@@ -2684,6 +2702,7 @@ impl<'index, 'source> Replay<'index, 'source> {
                 javascript: Some(javascript),
                 rust,
                 rust_paths,
+                conditional_paths,
                 rust_tables,
                 jvm: index.jvm.clone(),
                 rust_namespace_used: index.rust_namespace_used,
@@ -3073,6 +3092,15 @@ impl<'index, 'source> Replay<'index, 'source> {
                 let held = match file.language {
                     Some(ShippedLanguage::Rust) => {
                         (!is_named || self.base.is_some() && self.current.has_settled(path))
+                            && !self
+                                .index
+                                .resolves_conditions(file.document.placement.unit())
+                            && base
+                                .conditional_paths
+                                .binary_search_by(|&ordinal| {
+                                    base.rust_paths[ordinal].as_str().cmp(path.as_str())
+                                })
+                                .is_err()
                             && !shared.contains(path)
                             && self.current.stands_as_in(base, path, moved.contains(path))
                     }

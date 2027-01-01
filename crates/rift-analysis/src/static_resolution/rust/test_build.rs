@@ -124,13 +124,7 @@ impl File<'_> {
             return all;
         }
         self.rust_admissions
-            .get_or_init(|| {
-                let items = match &self.carried {
-                    Some(carried) => &*carried.source.conditions,
-                    None => self.conditions.as_slice(),
-                };
-                Admissions::new(items)
-            })
+            .get_or_init(|| Admissions::new(self.states()))
             .at(position)
     }
 

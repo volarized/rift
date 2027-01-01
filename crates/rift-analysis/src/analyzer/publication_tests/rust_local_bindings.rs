@@ -1570,12 +1570,16 @@ pub fn inactive() -> u8 { consume(limits::MAXIMUM, leaf) }
             && edge.from.as_str().ends_with("#run")
             && edge.to.as_str().ends_with("#consume")
     }));
+    for suffix in ["/limits#MAXIMUM", "#leaf"] {
+        assert!(full.edges.iter().any(|edge| edge.kinds == [EdgeKind::Reads]
+            && edge.from.as_str().ends_with("#inactive")
+            && edge.to.as_str().ends_with(suffix)));
+    }
     assert!(full.edges.iter().all(|edge| {
         edge.kinds != [EdgeKind::Reads]
-            || !(edge.from.as_str().ends_with("#inactive")
-                || (edge.from.as_str().ends_with("#shadow")
-                    && edge.to.as_str().ends_with("#leaf")
-                    && !edge.to.as_str().contains("#shadow/")))
+            || !(edge.from.as_str().ends_with("#shadow")
+                && edge.to.as_str().ends_with("#leaf")
+                && !edge.to.as_str().contains("#shadow/"))
     }));
 }
 
@@ -1595,6 +1599,14 @@ fn package_rust_grouped_imports_keep_written_qualifiers_and_terminal_imports() {
     let full = analyze(SOURCE);
     let mut expected = std::collections::BTreeSet::new();
     for (path, qualifiers) in [
+        (
+            "crate::serial::{wire::Code as Inactive}",
+            &[
+                ("crate", ""),
+                ("serial", "/serial"),
+                ("wire", "/serial/wire"),
+            ][..],
+        ),
         (
             "crate::serial::{wire::Code, wire::Marker}",
             &[
