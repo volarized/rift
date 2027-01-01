@@ -109,7 +109,7 @@ impl TreeRoot {
     /// Returns [`RiftError`] only when the composed text does not parse,
     /// which encoding rules out; the arm exists so no failure is unwrapped.
     pub fn document_uri(&self, path: &ProjectPath) -> Result<Uri, RiftError> {
-        self.compose_uri(path.as_str())
+        self.compose_uri(path.stored_name())
     }
 
     /// Composes and parses the URI text for one relative path.
@@ -149,7 +149,7 @@ impl TreeRoot {
             [b'/', ..] => &remainder[1..],
             _ => return errors::lsp::uri_outside_root().fail(),
         };
-        ProjectPath::new(relative)
+        ProjectPath::from_stored(relative)
     }
 
     /// The root one project path below this one names. A project path holds no dot

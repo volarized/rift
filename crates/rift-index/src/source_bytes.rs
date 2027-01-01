@@ -162,26 +162,45 @@ impl WorkspaceSourcePolicy {
         if !rift_protocol::identity::source_unit_path_is_valid(path) {
             return Err(unavailable(path));
         }
-        let absolute = self.source_root().join(path);
-        if !self.visible(&absolute) {
-            // An ignore file below a folder with another spelling describes the
-            // recorded path only. Do not disclose it through a filesystem alias.
-            if let Ok(canonical) = std::fs::canonicalize(&absolute)
-                && let Some(recorded) = self.project_path(&canonical)
-                && recorded.as_str() != path
-                && recorded.as_str().to_lowercase() == path.to_lowercase()
-            {
-                return Err(not_found(path));
-            }
-            return Err(self.hidden_refusal(path));
-        }
         #[cfg(windows)]
         if path.contains(':') {
             return Err(unavailable(path));
         }
         // A filesystem alias must not bypass an exclusion written for the recorded name.
-        validate_source_name(self, &absolute, path)
-            .map_err(|error| self.name_refusal(path, &absolute, error))?;
+        let root = self.source_root();
+        let requested = root.join(path);
+        // This is the same canonical-name check used for every source read.
+        // On case-insensitive disks a successful open alone says nothing about case.
+        let absolute = selected_source_name(&requested, path, || {
+            lock(&self.spellings).alternative(root, path, limits.files_max(), cancelled)
+        })
+        .map_err(|error| {
+            if error.slug() == errors::server::read_cancelled::SLUG {
+                error
+            } else if self.visible(&requested) {
+                self.name_refusal(path, &requested, error)
+            } else if let Ok(canonical) = std::fs::canonicalize(&requested)
+                && let Some(recorded) = self.project_path(&canonical)
+                && recorded.as_str() != path
+                && recorded.as_str().to_lowercase() == path.to_lowercase()
+            {
+                // Ignore rules for the recorded spelling must also protect a case alias.
+                not_found(path)
+            } else {
+                self.hidden_refusal(path)
+            }
+        })?;
+        if !self.visible(&absolute) {
+            return Err(self.hidden_refusal(path));
+        }
+        if absolute != requested {
+            let selected = self
+                .project_path(&absolute)
+                .ok_or_else(|| unavailable(path))?;
+            if !self.serves(selected.stored_name())? {
+                return Err(not_found(path));
+            }
+        }
         let metadata =
             std::fs::symlink_metadata(&absolute).map_err(|error| unopened(path, error))?;
         if metadata.is_dir() {
@@ -197,7 +216,7 @@ impl WorkspaceSourcePolicy {
         }
         let stat = FileStat::of(&metadata);
         observe(SourceReadStep::Validated);
-        let opened = open_below(self, path)?;
+        let opened = open_below(self, path, &absolute)?;
         observe(SourceReadStep::Opened);
         opened.validate(self, path, &absolute, stat)?;
         let reader = SourceReader {
@@ -236,7 +255,7 @@ impl WorkspaceSourcePolicy {
         let served = self.project_path(canonical).filter(|recorded| {
             std::fs::symlink_metadata(canonical).is_ok_and(|metadata| metadata.is_file())
                 && self
-                    .serves(recorded.as_str())
+                    .serves(recorded.stored_name())
                     .is_ok_and(std::convert::identity)
         });
         served.map_or_else(
@@ -353,7 +372,7 @@ impl OpenedSource {
                 .map_err(|error| storage(path, error))?,
         )
         .map_err(|error| storage(path, error))?;
-        let named_file = open_below(policy, path)?;
+        let named_file = open_below(policy, path, absolute)?;
         let named = same_file::Handle::from_file(
             named_file
                 .file
@@ -386,15 +405,16 @@ impl OpenedSource {
     }
 }
 
+/// Keep the accepted spelling through the before and after handle checks.
 fn validate_source_name(
     policy: &WorkspaceSourcePolicy,
     absolute: &Path,
     path: &str,
 ) -> Result<(), RiftError> {
-    validate_source_name_with(policy.source_root(), absolute, path, |folder| {
-        std::fs::read_dir(folder)
-    })
-    .map(|_| ())
+    if !absolute.starts_with(policy.source_root()) {
+        return Err(unavailable(path));
+    }
+    validate_name(absolute, path)
 }
 
 fn validate_name(absolute: &Path, path: &str) -> Result<(), RiftError> {
@@ -404,72 +424,21 @@ fn validate_name(absolute: &Path, path: &str) -> Result<(), RiftError> {
     Ok(())
 }
 
-fn validate_source_name_with(
-    root: &Path,
-    absolute: &Path,
+/// An exact name needs only the canonicalization every read already performs.
+fn selected_source_name(
+    requested: &Path,
     path: &str,
-    mut list: impl FnMut(&Path) -> std::io::Result<std::fs::ReadDir>,
+    alternative: impl FnOnce() -> Result<Option<std::path::PathBuf>, RiftError>,
 ) -> Result<std::path::PathBuf, RiftError> {
-    let canonical = std::fs::canonicalize(absolute).map_err(|error| unopened(path, error))?;
-    let relative = absolute.strip_prefix(root).map_err(|_| unavailable(path))?;
-    let canonical = canonical
-        .strip_prefix(root)
-        .map_err(|_| unavailable(path))?;
-    let mut resolved = canonical.components();
-    let mut stored = root.to_path_buf();
-    for component in relative.components() {
-        let found = resolved.next().ok_or_else(|| unavailable(path))?;
-        let name = component.as_os_str();
-        if component == found {
-            stored.push(name);
-            continue;
-        }
-        if let std::path::Component::Normal(name) = component
-            && !name.as_encoded_bytes().is_ascii()
-            && let Some(text) = name.to_str()
-        {
-            // A differing Unicode name must identify one listed entry under both spellings.
-            let composed = rift_core::composed(text);
-            let wanted = composed.as_deref().unwrap_or(text);
-            let mut selected = None;
-            for entry in list(&stored).map_err(|error| unopened(path, error))? {
-                let entry = entry.map_err(|error| storage(path, error))?;
-                let listed = entry.file_name();
-                let Some(listed_text) = listed.to_str() else {
-                    continue;
-                };
-                let composed = rift_core::composed(listed_text);
-                if composed.as_deref().unwrap_or(listed_text) != wanted {
-                    continue;
-                }
-                if selected.is_some() {
-                    return Err(unavailable(path));
-                }
-                selected = Some(listed);
-            }
-            let listed = selected.ok_or_else(|| unavailable(path))?;
-            if listed.as_os_str() != name
-                && listed.to_str().and_then(rift_core::composed).as_deref() != Some(text)
-            {
-                return Err(unavailable(path));
-            }
-            let listed_path = stored.join(&listed);
-            let metadata =
-                std::fs::symlink_metadata(&listed_path).map_err(|error| storage(path, error))?;
-            if !(metadata.is_file() || metadata.is_dir())
-                || !same_file::is_same_file(&listed_path, stored.join(name))
-                    .map_err(|error| storage(path, error))?
-            {
-                return Err(unavailable(path));
-            }
-            stored.push(listed);
-        } else {
-            return Err(unavailable(path));
-        }
-    }
-    if resolved.next().is_some() {
-        return Err(unavailable(path));
-    }
+    let refusal = match std::fs::canonicalize(requested) {
+        Ok(found) if found == requested => return Ok(found),
+        Ok(_) => unavailable(path),
+        Err(error) => unopened(path, error),
+    };
+    let Some(stored) = alternative()?.filter(|entry| entry != requested) else {
+        return Err(refusal);
+    };
+    validate_name(&stored, path)?;
     Ok(stored)
 }
 
@@ -526,7 +495,11 @@ pub(crate) fn root_identity(_root: &Path) -> Result<RootIdentity, RiftError> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn open_below(policy: &WorkspaceSourcePolicy, path: &str) -> Result<OpenedSource, RiftError> {
+fn open_below(
+    policy: &WorkspaceSourcePolicy,
+    path: &str,
+    selected: &Path,
+) -> Result<OpenedSource, RiftError> {
     use nix::fcntl::{OFlag, openat};
     use nix::sys::stat::Mode;
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -543,7 +516,8 @@ fn open_below(policy: &WorkspaceSourcePolicy, path: &str) -> Result<OpenedSource
     )
     .map_err(|error| storage(path, error))?;
     validate_root(policy, &opened_root, path)?;
-    let mut components = path.split('/').peekable();
+    let stored = selected.strip_prefix(root).map_err(|_| unavailable(path))?;
+    let mut components = stored.iter().peekable();
     while let Some(component) = components.next() {
         let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK;
         let flags = if components.peek().is_some() {
@@ -567,7 +541,11 @@ fn open_below(policy: &WorkspaceSourcePolicy, path: &str) -> Result<OpenedSource
 }
 
 #[cfg(windows)]
-fn open_below(policy: &WorkspaceSourcePolicy, path: &str) -> Result<OpenedSource, RiftError> {
+fn open_below(
+    policy: &WorkspaceSourcePolicy,
+    path: &str,
+    selected: &Path,
+) -> Result<OpenedSource, RiftError> {
     use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
     // Denying delete sharing pins every opened parent against replacement during traversal.
     const SHARE_READ_WRITE: u32 = 3;
@@ -578,7 +556,8 @@ fn open_below(policy: &WorkspaceSourcePolicy, path: &str) -> Result<OpenedSource
     let mut parents = Vec::new();
     let mut opened_root = None;
     let mut absolute = root.to_path_buf();
-    for component in std::iter::once("").chain(path.split('/')) {
+    let stored = selected.strip_prefix(root).map_err(|_| unavailable(path))?;
+    for component in std::iter::once(std::ffi::OsStr::new("")).chain(stored.iter()) {
         absolute.push(component);
         let file = File::options()
             .read(true)
@@ -607,7 +586,11 @@ fn open_below(policy: &WorkspaceSourcePolicy, path: &str) -> Result<OpenedSource
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn open_below(_policy: &WorkspaceSourcePolicy, path: &str) -> Result<OpenedSource, RiftError> {
+fn open_below(
+    _policy: &WorkspaceSourcePolicy,
+    path: &str,
+    _selected: &Path,
+) -> Result<OpenedSource, RiftError> {
     Err(unavailable(path))
 }
 
@@ -1207,7 +1190,7 @@ mod contract_tests {
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-    /// #2069: a composed path reads the listed entry only where both names reach it.
+    /// The served path reads the stored entry even when only its listed spelling opens.
     #[test]
     fn saved_composed_names_require_one_resolved_entry() -> TestResult {
         for stored in ["caf\u{e9}", "cafe\u{301}"] {
@@ -1225,11 +1208,7 @@ mod contract_tests {
                 &SourceVisibility::default(),
                 &TextFileInclusion::default(),
             )?;
-            if root.join(path).exists() {
-                assert_eq!(policy.source_bytes(path)?.0, b"pub fn accent() {}");
-            } else {
-                assert!(policy.source_bytes(path).is_err());
-            }
+            assert_eq!(policy.source_bytes(path)?.0, b"pub fn accent() {}");
             let upper = stored.to_uppercase();
             assert!(policy.source_bytes(&format!("{upper}/{upper}.rs")).is_err());
             #[cfg(unix)]
@@ -1297,7 +1276,7 @@ mod contract_tests {
                 std::fs::create_dir(root.join(stored))?;
                 std::fs::write(root.join(stored).join("file.rs"), "pub fn hidden() {}")?;
                 let visibility = if ignore {
-                    std::fs::write(root.join(".gitignore"), "caf\u{e9}/\n")?;
+                    std::fs::write(root.join(".gitignore"), format!("{stored}/\n"))?;
                     SourceVisibility::default()
                 } else {
                     SourceVisibility::new(Vec::new(), vec!["caf\u{e9}/**".into()], true)
@@ -1327,7 +1306,6 @@ mod contract_tests {
     }
 
     /// #2069: the index's composed rules also govern reads of decomposed stored names.
-    #[cfg(target_os = "macos")]
     #[test]
     fn saved_composed_rules_read_decomposed_names() -> TestResult {
         let rules = [
@@ -1341,7 +1319,7 @@ mod contract_tests {
             ),
             (
                 SourceVisibility::default(),
-                "*\n!caf\u{e9}/\n!caf\u{e9}/file.rs\n",
+                "*\n!cafe\u{301}/\n!cafe\u{301}/file.rs\n",
             ),
         ];
         for (visibility, ignore) in rules {
@@ -1378,7 +1356,12 @@ mod contract_tests {
 
     #[test]
     fn saved_exact_names_list_no_folder() -> TestResult {
-        for name in ["plain/file.rs", "中文/文件.rs", "cafe\u{301}/file.rs"] {
+        for name in [
+            "plain/file.rs",
+            "中文/文件.rs",
+            "café/file.rs",
+            "cafe\u{301}/file.rs",
+        ] {
             let directory = tempfile::tempdir()?;
             let root = directory.path().canonicalize()?;
             let absolute = root.join(name);
@@ -1390,9 +1373,9 @@ mod contract_tests {
                 .to_str()
                 .ok_or("Unicode path")?;
             let mut listings = 0;
-            let stored = validate_source_name_with(&root, &absolute, path, |folder| {
+            let stored = selected_source_name(&absolute, path, || {
                 listings += 1;
-                std::fs::read_dir(folder)
+                Ok(None)
             })?;
             assert_eq!(stored, absolute);
             assert_eq!(listings, 0, "{name}");

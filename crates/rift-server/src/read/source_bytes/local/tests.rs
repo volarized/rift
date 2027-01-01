@@ -1025,10 +1025,7 @@ fn saved_sources_read_the_composed_path_the_index_lists() -> TestResult {
             let source = super::local_source_bytes(&uri, &policy, &cache, &|| false)?;
             assert_eq!(source.bytes(), bytes);
         }
-        assert_eq!(
-            index.files().count(),
-            usize::from(root.join("caf\u{e9}.rs").exists())
-        );
+        assert_eq!(index.files().count(), 1);
     }
     Ok(())
 }

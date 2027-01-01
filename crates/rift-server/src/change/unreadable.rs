@@ -171,7 +171,7 @@ fn known_blob(side: &SelectedSide, path: &str, other: &SelectedSide) -> Option<G
     }
     let snapshot = side.snapshot.as_ref()?;
     let name = other.stored_name(path);
-    let file = side.root.join(name);
+    let file = side.root.join(side.stored_name(path));
     let proven = if stamp == Stamp::Unknown {
         snapshot.closed_blob(name, &file)
     } else {

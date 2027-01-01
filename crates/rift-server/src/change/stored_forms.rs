@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 use rift_core::{FileStat, ProjectPath};
 use rift_error::{RiftError, errors};
 use rift_history::{GitIndexSnapshot, Repository, WorkingForm};
-use rift_index::{TextSourceFile, WorkspaceIndex, WorkspaceSourcePolicy};
+use rift_index::{WorkspaceIndex, WorkspaceSourcePolicy};
 
 use super::WorkingFile;
 
@@ -55,12 +55,12 @@ pub(super) struct StoredForms {
 impl StoredForms {
     /// The rules for the files at `paths` of the checkout at `root`, for a question `asked` at
     /// this time.
-    pub(super) fn of(
+    pub(super) fn of<'a>(
         (root, asked): (&Path, SystemTime),
-        paths: &BTreeSet<String>,
+        paths: impl Iterator<Item = &'a str>,
     ) -> Result<Self, RiftError> {
         let repository = Repository::open(root)?;
-        let files = repository.attribute_files(paths.iter().map(String::as_str))?;
+        let files = repository.attribute_files(paths)?;
         let attributes = files
             .into_iter()
             .map(|file| {
@@ -97,11 +97,13 @@ impl StoredForms {
         let mut converted = Vec::new();
         for path in paths {
             let project_path = ProjectPath::new(path.clone())?;
-            let Some(source) = index.text_file(&project_path).map(TextSourceFile::content) else {
+            let Some(text) = index.text_file(&project_path) else {
                 continue;
             };
+            let project_path = text.path().clone();
+            let source = text.content();
             let file = index.file(&project_path);
-            let form = forms.repository_form(path, source.as_bytes())?;
+            let form = forms.repository_form(project_path.stored_name(), source.as_bytes())?;
             converted.push((project_path, forms.has_read_index()));
             let working = match form {
                 // The index holds the declarations of these bytes.
@@ -132,7 +134,7 @@ impl StoredForms {
         saved: SavedFiles<'_>,
         converted: &[(ProjectPath, bool)],
     ) -> Result<bool, RiftError> {
-        let paths = converted.iter().map(|(path, _)| path.as_str());
+        let paths = converted.iter().map(|(path, _)| path.stored_name());
         let mut are_later = false;
         for file in &self.repository.attribute_files(paths)? {
             let found = found_stat(file);
@@ -199,9 +201,5 @@ fn last_change(metadata: &Metadata) -> Option<SystemTime> {
 
 /// The project path of `file`, and none for one that is not below `root`.
 fn path_below(root: &Path, file: &Path) -> Option<ProjectPath> {
-    let names = file.strip_prefix(root).ok()?.iter();
-    let names = names
-        .map(|name| name.to_str())
-        .collect::<Option<Vec<_>>>()?;
-    ProjectPath::new(names.join("/")).ok()
+    rift_index::relative_path(file.strip_prefix(root).ok()?).ok()
 }
