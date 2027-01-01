@@ -46,6 +46,13 @@ impl QueryDisplay {
         self
     }
 
+    pub(crate) fn with_blank_prefix(mut self, width: usize) -> Self {
+        if width > BLANK_PREFIX_MIN {
+            self.blank_prefix = self.blank_prefix.max(width);
+        }
+        self
+    }
+
     pub(crate) fn for_answer(answer: &QueryAnswer) -> Self {
         Self {
             blank_prefix: blank_prefix(answer),

@@ -526,6 +526,7 @@ impl RiftProxy {
                 dataset.annotate_providers(&mut answer)?;
                 let retention = RetainedViewLimits::for_server(&configuration, memory);
                 let options = QueryPageOptions {
+                    window_total: None,
                     include: params.include,
                     configuration: &configuration,
                     page: params.page,
@@ -824,6 +825,7 @@ impl RiftProxy {
                     Some(&view),
                     &answer,
                     QueryPageOptions {
+                        window_total: None,
                         include,
                         configuration: &configuration,
                         page,

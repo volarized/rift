@@ -259,6 +259,7 @@ impl LocalSymbolViewInput {
             ..local_view_input(
                 Arc::new(self.material.index.with_sources(sources)?),
                 self.material.metadata,
+                self.material.blank_names,
             )
         })
     }
@@ -294,7 +295,11 @@ impl LocalSymbolViewInput {
             query: self.query,
             expires: self.expires,
             source_state: self.source_state,
-            ..local_view_input(Arc::clone(&self.material.index), metadata)
+            ..local_view_input(
+                Arc::clone(&self.material.index),
+                metadata,
+                self.material.blank_names,
+            )
         })
     }
 
@@ -579,9 +584,121 @@ impl LocalSymbolViewInput {
         check()
     }
 
+    /// Projects a name window in RDF term order. Unresolved candidates still go through
+    /// the evaluator, even beyond the page. A sole candidate has no choice to resolve.
+    ///
+    /// # Errors
+    /// Returns the same candidate, source and graph failures as [`Self::project_symbols`].
+    pub fn project_name_window(
+        &self,
+        reads: &ReadService,
+        window: &mut rift_search::sparql::NameWindow,
+        dataset: &mut rift_search::sparql::GraphDatasetBuilder,
+        cancellation: &rift_search::sparql::QueryCancellation,
+        deadline: std::time::Instant,
+    ) -> Result<(), RiftError> {
+        use rift_search::sparql::{GraphFact, RevisionIri, SymbolNode, SymbolSelection};
+        let revision = RevisionIri::of(&reads.served_revision()?)?;
+        let check = || check_graph_projection(cancellation, deadline);
+        let name = window.name.clone();
+        let selection = SymbolSelection::Named(&name);
+        if !window.descending {
+            self.project_blank_names(window, dataset, &revision, check)?;
+        }
+        reads.index().visit_symbol_names(
+            &name,
+            window.descending,
+            |id, stated| matches_symbol(selection, SymbolNode::Established(id), stated),
+            check,
+            |id, sole| {
+                if sole {
+                    if window.project(id.as_str(), false, false) {
+                        dataset.insert(GraphFact::SymbolName {
+                            symbol: id,
+                            name: &name,
+                        })?;
+                    }
+                    return Ok(());
+                }
+                let catalog = symbol_contributions(reads, id)?;
+                let Some(first) = catalog.contributions().next() else {
+                    return Ok(());
+                };
+                // A name common to all candidates with at least one unconditional
+                // candidate is settled by GraphDatasetBuilder::settle_common_facts.
+                let shared = catalog
+                    .contributions()
+                    .any(|row| row.identity() != first.identity());
+                let settled = !shared
+                    || (catalog
+                        .contributions()
+                        .all(|row| row.symbol().name == first.symbol().name)
+                        && catalog
+                            .contributions()
+                            .any(|row| row.identity().binding().is_empty()));
+                let matches = catalog.contributions().any(|row| row.symbol().name == name);
+                let project = if matches {
+                    window.project(id.as_str(), false, !settled)
+                } else {
+                    // Resolver bindings may also constrain another subject.
+                    !settled
+                };
+                if project {
+                    project_catalog(id, &catalog, &revision, None, dataset)?;
+                }
+                Ok(())
+            },
+        )?;
+        if window.descending {
+            self.project_blank_names(window, dataset, &revision, check)?;
+        }
+        check()
+    }
+
+    /// Project only this page, accounting for the widths of all other labels.
+    fn project_blank_names(
+        &self,
+        window: &mut rift_search::sparql::NameWindow,
+        dataset: &mut rift_search::sparql::GraphDatasetBuilder,
+        revision: &rift_search::sparql::RevisionIri,
+        check: impl Fn() -> Result<(), RiftError>,
+    ) -> Result<(), RiftError> {
+        use rift_search::sparql::{GraphFact, SymbolNode};
+        let group = self
+            .material
+            .blank_names
+            .group(&self.material.index, &window.name, &check)?;
+        window.blank_prefix = window.blank_prefix.max(group.prefix);
+        let count = group.rows.len();
+        let descending = window.descending;
+        let page = window.project_blanks(count, |range| {
+            let range = if descending {
+                count - range.end..count - range.start
+            } else {
+                range
+            };
+            let through = |end: usize| {
+                end.checked_sub(1)
+                    .map_or(0, |i| group.rows[i].bytes_through)
+            };
+            through(range.end) - through(range.start)
+        });
+        for i in page {
+            check()?;
+            let row = &group.rows[if descending { count - 1 - i } else { i }];
+            dataset.insert(GraphFact::SymbolDetails {
+                address: SymbolNode::Unestablished(&row.reference),
+                name: &window.name,
+                kind: &row.kind,
+                language: &row.language,
+                revision,
+            })?;
+        }
+        Ok(())
+    }
+
     /// Projects the source syntax of each contribution of the selected canonical symbols, read
-    /// once per file from the bytes the served publication holds, with the coverage [`Self::project_symbols`]
-    /// reports for the selected symbols.
+    /// once per file from the bytes the served publication holds.
     ///
     /// # Errors
     /// Returns a source read or graph admission refusal before completing the projection.
@@ -592,25 +709,43 @@ impl LocalSymbolViewInput {
         dataset: &mut rift_search::sparql::GraphDatasetBuilder,
         cancellation: &rift_search::sparql::QueryCancellation,
         deadline: std::time::Instant,
-    ) -> Result<InventoryCoverage, RiftError> {
+    ) -> Result<(), RiftError> {
         use rift_protocol::identity::SourceTarget;
         use rift_protocol::occurrence::OccurrenceCandidate;
         use rift_protocol::read::TextRange;
         use rift_search::sparql::{RevisionIri, SyntaxLocation};
 
-        let coverage =
-            self.project_symbols(reads, selection.symbols, dataset, cancellation, deadline)?;
+        let unit = match selection.unit {
+            Some(iri) => {
+                let Ok(unit) = rift_protocol::identity::SourceAddress::parse(iri) else {
+                    return Ok(());
+                };
+                Some(unit)
+            }
+            None => None,
+        };
         let revision = RevisionIri::of(&reads.served_revision()?)?;
         let context = reads.local_context()?;
         let mut files = BTreeMap::<
             rift_core::ProjectPath,
             Vec<(&SymbolAddress, TextRange, OccurrenceCandidate)>,
         >::new();
-        let symbols = self.syntax_symbols(selection.symbols)?;
+        let symbols = self.syntax_symbols(reads, selection.symbols, unit.as_ref())?;
         for id in &symbols {
             check_graph_projection(cancellation, deadline)?;
             let catalog = symbol_contributions(reads, id)?;
-            if !catalog.is_complete() && catalog.contributions().next().is_some() {
+            // A unit can also contain declarations without their own syntax subtree.
+            // Apply the name to the whole identity before requesting any of its syntax.
+            if !catalog.contributions().any(|row| {
+                matches_symbol(
+                    selection.symbols,
+                    rift_search::sparql::SymbolNode::Established(id),
+                    &row.symbol().name,
+                )
+            }) {
+                continue;
+            }
+            if !catalog.is_complete() {
                 rift_tracing::warn!(
                     component = "server",
                     operation = "source syntax",
@@ -618,7 +753,16 @@ impl LocalSymbolViewInput {
                     "declarations of this language lack identity, so other candidates may exist"
                 );
             }
+            project_catalog(id, &catalog, &revision, None, dataset)?;
             for contribution in catalog.contributions() {
+                // A different file can supply the language or kind of this same candidate.
+                if rift_index::WorkspaceIndex::is_file_module(contribution)
+                    || unit
+                        .as_ref()
+                        .is_some_and(|unit| unit.target() != contribution.source().uri.target())
+                {
+                    continue;
+                }
                 let source = context
                     .qualify_source(&contribution.source().uri)
                     .map_err(|_| {
@@ -659,26 +803,53 @@ impl LocalSymbolViewInput {
                 })?;
             }
         }
-        Ok(coverage)
+        Ok(())
     }
 
-    /// The established symbols a syntax projection reads: the identified symbol by direct
-    /// lookup, or every captured symbol a name or whole inventory selects.
+    /// A required unit selects the file first. Each selected identity can have
+    /// contributions in other files, including its matching name, kind or language.
     fn syntax_symbols(
         &self,
+        reads: &ReadService,
         selection: rift_search::sparql::SymbolSelection<'_>,
+        unit: Option<&rift_protocol::identity::SourceAddress>,
     ) -> Result<Vec<SymbolAddress>, RiftError> {
-        use rift_search::sparql::{SymbolNode, SymbolSelection};
+        use rift_protocol::identity::{SourceNamespace, SourceTarget};
+        use rift_search::sparql::SymbolSelection;
         let index = &self.material.index;
         if let SymbolSelection::Identified(selected) = selection {
-            let identity = SymbolAddress::parse(selected)?;
-            return Ok(vec![identity]);
+            return Ok(vec![SymbolAddress::parse(selected)?]);
+        }
+        if let Some(unit) = unit {
+            let (SourceNamespace::Local, SourceTarget::Path(path)) =
+                (unit.namespace(), unit.target())
+            else {
+                return Ok(Vec::new());
+            };
+            let path = rift_core::ProjectPath::new(path)?;
+            let mut selected = BTreeSet::new();
+            let source = rift_core::SourceUnitId::for_project(&path)?;
+            selected.extend(reads.index().file_module_at(&path));
+            for layer in reads
+                .index()
+                .graph_layers()
+                .filter(|layer| layer.answers(&source))
+            {
+                for &position in layer.graph().file_record_positions(&source).iter() {
+                    if let Some((_, Some(id))) = layer.graph().record_state(position)
+                        && index.established_identity(id).is_some()
+                    {
+                        selected.insert(id.clone());
+                    }
+                }
+            }
+            return Ok(selected.into_iter().collect());
         }
         let mut selected = Vec::new();
         for (id, symbol) in selected_objects(index, selection) {
             if matches_symbol(
                 selection,
-                SymbolNode::Established(id),
+                rift_search::sparql::SymbolNode::Established(id),
                 symbol?.facts().name(),
             ) {
                 selected.push(id.clone());
@@ -716,9 +887,101 @@ pub(super) fn symbol_contributions(
     })
 }
 
+/// One row per distinct structural label. The index owns the reference strings.
+#[derive(Debug)]
+struct BlankRow {
+    reference: rift_core::ContributionReference,
+    bytes_through: usize,
+    kind: Box<str>,
+    language: rift_protocol::read::Language,
+}
+
+#[derive(Debug, Default)]
+struct BlankGroup {
+    prefix: usize,
+    rows: Vec<BlankRow>,
+}
+
+/// Only names present in this publication take space. Never hold the lock
+/// across a scan or publish a partial group after cancellation.
+#[derive(Debug, Default)]
+pub(super) struct BlankNames(Mutex<BTreeMap<String, Arc<BlankGroup>>>);
+
+impl BlankNames {
+    fn group(
+        &self,
+        index: &rift_index::WorkspaceSymbolView,
+        name: &str,
+        check: &impl Fn() -> Result<(), RiftError>,
+    ) -> Result<Arc<BlankGroup>, RiftError> {
+        let groups = || {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        if let Some(group) = groups().get(name) {
+            return Ok(Arc::clone(group));
+        }
+        let mut labels = BTreeMap::new();
+        for symbol in index.unestablished_declarations(Some(&[name]), None) {
+            check()?;
+            let symbol = symbol?;
+            let contribution = symbol.assembled().contributions().first().ok_or_else(|| {
+                errors::server::search_coverage_unavailable()
+                    .operation("graph query acquisition")
+                    .error()
+            })?;
+            let facts = symbol.facts();
+            if facts.name() == name {
+                let reference = contribution.reference();
+                let label = rift_search::sparql::SymbolNode::blank(reference);
+                labels.insert(
+                    label.as_str().to_owned(),
+                    BlankRow {
+                        reference: reference.clone(),
+                        bytes_through: 0,
+                        kind: facts.kind().0.as_str().into(),
+                        language: facts.language().clone(),
+                    },
+                );
+            }
+        }
+        let mut group = BlankGroup {
+            prefix: 0,
+            rows: Vec::with_capacity(labels.len()),
+        };
+        let mut previous: Option<String> = None;
+        let mut bytes = 0;
+        for (label, mut row) in labels {
+            check()?;
+            bytes += label.len();
+            row.bytes_through = bytes;
+            if let Some(last) = previous {
+                let common = label
+                    .bytes()
+                    .zip(last.bytes())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                group.prefix = group.prefix.max(common + 1);
+            }
+            group.rows.push(row);
+            previous = Some(label);
+        }
+        if group.rows.is_empty() {
+            return Ok(Arc::default());
+        }
+        Ok(Arc::clone(
+            groups()
+                .entry(name.to_owned())
+                .or_insert_with(|| Arc::new(group)),
+        ))
+    }
+}
+
 #[derive(Debug)]
 struct LocalSymbolMaterial {
     index: Arc<rift_index::WorkspaceSymbolView>,
+    blank_names: Arc<BlankNames>,
     metadata: Vec<u8>,
 }
 
@@ -1501,8 +1764,18 @@ fn project_symbol_address(
     scan: Option<&rift_search::sparql::SymbolScan<'_>>,
     dataset: &mut rift_search::sparql::GraphDatasetBuilder,
 ) -> Result<bool, RiftError> {
-    use rift_search::sparql::{GraphFact, SymbolNode};
     let catalog = symbol_contributions(reads, id)?;
+    project_catalog(id, &catalog, revision, scan, dataset)
+}
+
+fn project_catalog(
+    id: &SymbolAddress,
+    catalog: &rift_provider::SymbolCandidateCatalog,
+    revision: &rift_search::sparql::RevisionIri,
+    scan: Option<&rift_search::sparql::SymbolScan<'_>>,
+    dataset: &mut rift_search::sparql::GraphDatasetBuilder,
+) -> Result<bool, RiftError> {
+    use rift_search::sparql::{GraphFact, SymbolNode};
     let first = catalog.contributions().next();
     let mut sole = true;
     let mut unconditional = false;
@@ -1698,7 +1971,11 @@ impl ReadService {
     /// Returns the original captured index or read failure.
     pub fn local_search_view_input(&self) -> Result<LocalSymbolViewInput, RiftError> {
         let (index, metadata) = self.local_view_material()?;
-        Ok(local_view_input(index, metadata))
+        Ok(local_view_input(
+            index,
+            metadata,
+            Arc::clone(&self.blank_names),
+        ))
     }
 
     fn local_view_material(
@@ -1724,9 +2001,14 @@ fn material_error(operation: &str, error: &impl std::fmt::Display) -> RiftError 
 fn local_view_input(
     index: Arc<rift_index::WorkspaceSymbolView>,
     metadata: Vec<u8>,
+    blank_names: Arc<BlankNames>,
 ) -> LocalSymbolViewInput {
     LocalSymbolViewInput {
-        material: LocalSymbolMaterial { index, metadata },
+        material: LocalSymbolMaterial {
+            index,
+            blank_names,
+            metadata,
+        },
         transfer: Weak::new(),
         query: None,
         expires: None,

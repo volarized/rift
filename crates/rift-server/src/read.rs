@@ -139,6 +139,8 @@ pub struct ReadService {
     /// The captured uses this snapshot read as edges: at the addresses reads asked for, and
     /// all of them once a read needs every one.
     captured_edges: HeldEdges,
+    /// Distinct unnamed addresses in graph order, shared by reads of this index.
+    blank_names: Arc<canonical::BlankNames>,
     /// The commits this checkout and its main checkout stand on, held over the index this
     /// snapshot reads the unchanged files from. The snapshots of one such index share them.
     commit_trees: Arc<CommitTrees>,
@@ -327,6 +329,7 @@ impl ReadService {
                 dependency_configuration: dependencies,
                 stored_history: OnceLock::new(),
                 captured_edges: HeldEdges::default(),
+                blank_names: Arc::default(),
                 commit_trees: Arc::default(),
             })
         })
@@ -358,6 +361,7 @@ impl ReadService {
             dependency_configuration: dependencies,
             stored_history: OnceLock::new(),
             captured_edges: HeldEdges::default(),
+            blank_names: Arc::default(),
             commit_trees: Arc::default(),
         }
     }
@@ -396,6 +400,7 @@ impl ReadService {
             dependency_configuration: self.dependency_configuration.clone(),
             stored_history: self.carried_history(),
             captured_edges: HeldEdges::default(),
+            blank_names: Arc::clone(&self.blank_names),
             commit_trees: Arc::clone(&self.commit_trees),
         }
     }
@@ -952,6 +957,7 @@ impl ReadService {
                 dependency_configuration: self.dependency_configuration.clone(),
                 stored_history: self.carried_history(),
                 captured_edges: HeldEdges::default(),
+                blank_names: Arc::default(),
                 commit_trees,
             }))
         })
@@ -1063,6 +1069,7 @@ impl ReadService {
             dependency_configuration: dependencies,
             stored_history: self.carried_history(),
             captured_edges: HeldEdges::default(),
+            blank_names: Arc::clone(&self.blank_names),
             commit_trees: Arc::clone(&self.commit_trees),
         }
     }
@@ -1128,6 +1135,7 @@ impl ReadService {
             dependency_configuration: self.dependency_configuration.clone(),
             stored_history: self.carried_history(),
             captured_edges: HeldEdges::default(),
+            blank_names: Arc::default(),
             commit_trees,
         }))
     }
@@ -1173,6 +1181,7 @@ impl ReadService {
                 dependency_configuration: self.dependency_configuration.clone(),
                 stored_history: self.carried_history(),
                 captured_edges: HeldEdges::default(),
+                blank_names: Arc::default(),
                 commit_trees,
             })
         })
@@ -1602,6 +1611,7 @@ impl ReadService {
             dependency_configuration: DependenciesConfiguration::default(),
             stored_history: OnceLock::new(),
             captured_edges: HeldEdges::default(),
+            blank_names: Arc::default(),
             commit_trees: Arc::default(),
         })
     }

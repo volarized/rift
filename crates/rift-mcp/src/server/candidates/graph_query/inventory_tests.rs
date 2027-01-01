@@ -1005,6 +1005,7 @@ async fn inventory_triples(server: &RiftMcp, text: &str) -> TestResult<usize> {
             local_semantics: query.semantic_inventory(),
             exact: None,
         },
+        None,
         &mut dataset,
         &cancellation,
         server.request_deadline().await,

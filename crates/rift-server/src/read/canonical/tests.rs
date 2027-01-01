@@ -1340,3 +1340,201 @@ fn captured_preparation_views_measure_shared_accounting_cost() {
     }
     panic!("measurement did not prepare the workspace within 64 captures");
 }
+
+#[test]
+fn syntax_unit_reads_only_the_selected_file_with_or_without_a_name() {
+    use rift_search::sparql::{
+        GraphAnswer, GraphDataset, GraphLimits, GraphQuery, GraphTerm, QueryCancellation,
+    };
+
+    let root = tempfile::tempdir().expect("workspace");
+    std::fs::write(
+        root.path().join("chosen.js"),
+        "export function shared() {}\nexport function other() {}\n",
+    )
+    .expect("chosen file");
+    for number in 0..32 {
+        std::fs::write(
+            root.path().join(format!("part{number}.js")),
+            "export function shared() {}\n",
+        )
+        .expect("other file");
+    }
+    let reads = ReadService::build(
+        root.path(),
+        WorkspaceIndexLimits::default(),
+        &SourceVisibility::default(),
+        &TextFileInclusion::default(),
+        HistoryConfiguration::default(),
+    )
+    .expect("publication");
+    let input = captured_input(&reads);
+    let limits = GraphLimits::default();
+    let cancellation = QueryCancellation::new();
+    for (name, expected) in [
+        ("", vec!["other", "shared"]),
+        ("?s :name 'shared' .", vec!["shared"]),
+        ("?s :name 'absent' .", vec![]),
+    ] {
+        let query = GraphQuery::parse(&format!(
+            "SELECT DISTINCT ?s {{ {name} ?e :of ?s; :index 0; :range [ :unit <rift://source?namespace=local&path=chosen.js> ] . }} ORDER BY ?s"
+        ), &limits).expect("syntax query");
+        let mut dataset = GraphDataset::builder(limits);
+        let before = rift_index::symbol_rows_read();
+        input
+            .project_syntax_elements(
+                &reads,
+                query.syntax_element_selection().expect("syntax selection"),
+                &mut dataset,
+                &cancellation,
+                std::time::Instant::now() + Duration::from_secs(60),
+            )
+            .expect("syntax");
+        let read = rift_index::symbol_rows_read() - before;
+        assert!(read <= 6, "{name} read {read} rows for two declarations");
+        let Ok(GraphAnswer::Solutions(table)) = dataset
+            .build()
+            .evaluate(&query, &cancellation)
+            .expect("answer")
+        else {
+            panic!("symbol rows");
+        };
+        let expected = expected
+            .into_iter()
+            .map(|name| {
+                vec![Some(GraphTerm::Iri(format!(
+                    "rift://symbol/javascript/chosen#{name}"
+                )))]
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(table.rows, expected);
+    }
+}
+
+#[test]
+fn syntax_unit_keeps_typescript_facts_of_the_javascript_implementation() {
+    use rift_search::sparql::{
+        GraphAnswer, GraphDataset, GraphLimits, GraphQuery, GraphTerm, QueryCancellation,
+    };
+    let (_directory, reads, identity) = fixture(true);
+    let limits = GraphLimits::default();
+    let query = GraphQuery::parse(
+        "SELECT DISTINCT ?s { ?s :name 'open'; :language 'typescript' . ?e :of ?s; :index 0; :range [ :unit <rift://source?namespace=local&path=index.js> ] . } ORDER BY ?s",
+        &limits,
+    ).expect("merged declaration");
+    let mut dataset = GraphDataset::builder(limits);
+    let cancellation = QueryCancellation::new();
+    captured_input(&reads)
+        .project_syntax_elements(
+            &reads,
+            query.syntax_element_selection().expect("syntax selection"),
+            &mut dataset,
+            &cancellation,
+            std::time::Instant::now() + Duration::from_secs(60),
+        )
+        .expect("syntax");
+    let Ok(GraphAnswer::Solutions(table)) = dataset
+        .build()
+        .evaluate(&query, &cancellation)
+        .expect("answer")
+    else {
+        panic!("symbol rows")
+    };
+    assert_eq!(
+        table.rows,
+        vec![vec![Some(GraphTerm::Iri(identity.as_str().to_owned()))]]
+    );
+}
+
+#[test]
+fn ordered_blank_names_scan_once_and_preserve_every_page() -> Result<(), RiftError> {
+    use rift_protocol::read::Pagination;
+    use rift_search::sparql::{
+        GraphAnswer, GraphDataset, GraphLimits, GraphQuery, GraphTerm, QueryCancellation,
+        RevisionIri, SymbolNode,
+    };
+    let root = tempfile::tempdir().expect("workspace");
+    std::fs::write(root.path().join("package.json"), r#"{"name":"beacon"}"#).expect("package");
+    for i in 0..24 {
+        std::fs::write(
+            root.path().join(format!("part{i}.ts")),
+            "export const run = { value: (globalThis as any)?.value ?? }\n",
+        )
+        .expect("unestablished declaration");
+    }
+    let reads = ReadService::build(
+        root.path(),
+        WorkspaceIndexLimits::default(),
+        &SourceVisibility::default(),
+        &TextFileInclusion::default(),
+        HistoryConfiguration::default(),
+    )?;
+    let input = captured_input(&reads);
+    let mut labels = BTreeSet::new();
+    for row in input
+        .material
+        .index
+        .unestablished_declarations(Some(&["run"]), None)
+    {
+        let row = row?;
+        let reference = row.assembled().contributions()[0].reference();
+        labels.insert(SymbolNode::blank(reference).as_str().to_owned());
+    }
+    assert_eq!(labels.len(), 24);
+    let labels: Vec<_> = labels.into_iter().collect();
+    let revision = RevisionIri::of(&reads.served_revision()?)?;
+    let limits = GraphLimits::default();
+    for (order, page, expected) in [
+        ("?s", 1, 0),
+        ("DESC(?s)", 1, 23),
+        ("?s", 14, 13),
+        ("DESC(?s)", 24, 0),
+    ] {
+        let query = GraphQuery::parse(
+            &format!("SELECT DISTINCT ?s {{ ?s :name 'run' }} ORDER BY {order}"),
+            &limits,
+        )?;
+        let pagination = Pagination::new(page, 1, 0);
+        let mut window = query.ordered_symbol_name(&pagination).expect("name window");
+        let mut dataset = GraphDataset::builder(limits);
+        let visits = std::cell::Cell::new(0);
+        captured_input(&reads).project_blank_names(&mut window, &mut dataset, &revision, || {
+            visits.set(visits.get() + 1);
+            Ok(())
+        })?;
+        let maximum = if order == "?s" && page == 1 {
+            3 * labels.len()
+        } else {
+            1
+        };
+        assert!(
+            visits.get() <= maximum,
+            "{} visits for {} labels",
+            visits.get(),
+            labels.len()
+        );
+        let mut reference = query.ordered_symbol_name(&pagination).expect("window");
+        for i in 0..labels.len() {
+            let j = if window.descending {
+                labels.len() - 1 - i
+            } else {
+                i
+            };
+            assert_eq!(reference.project(&labels[j], true, false), j == expected);
+        }
+        assert_eq!(window.total, labels.len());
+        assert_eq!(window.omitted_bytes, reference.omitted_bytes);
+        assert!(window.blank_prefix > 0);
+        let Ok(GraphAnswer::Solutions(table)) = dataset
+            .build()
+            .evaluate(&query, &QueryCancellation::new())?
+        else {
+            panic!("expected solutions");
+        };
+        assert_eq!(
+            table.rows,
+            vec![vec![Some(GraphTerm::BlankNode(labels[expected].clone()))]]
+        );
+    }
+    Ok(())
+}

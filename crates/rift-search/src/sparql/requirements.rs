@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use oxrdf::vocab::{rdf, xsd};
 use rift_protocol::read::{EdgeKind, SymbolAddress, TraversalDirection};
 use spargebra::Query;
-use spargebra::algebra::{Expression, PropertyPathExpression, QueryExpression};
+use spargebra::algebra::{Expression, OrderExpression, PropertyPathExpression, QueryExpression};
 use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
 
 use super::symbols::SymbolTerms;
@@ -56,6 +56,98 @@ impl SymbolScan<'_> {
     }
 }
 
+/// Counts distinct terms in query order. Only page facts and unresolved candidate
+/// choices need the graph evaluator. A later page repeats the scan on its revision.
+#[derive(Debug)]
+pub struct NameWindow {
+    /// Literal selected by the triple.
+    pub name: String,
+    /// Whether the last address precedes the first blank label.
+    pub descending: bool,
+    /// Page size of the projected rows.
+    pub size: usize,
+    slice: std::ops::Range<usize>,
+    page: std::ops::Range<usize>,
+    variable_bytes: usize,
+    seen: usize,
+    /// Count after the query's LIMIT and OFFSET, before tool pagination.
+    pub total: usize,
+    /// Shared subjects retained for resolution before the requested page.
+    pub preceding: usize,
+    /// Charge the complete answer against the retained view bound.
+    pub omitted_bytes: usize,
+    /// Width distinguishing blank labels across the answer.
+    pub blank_prefix: usize,
+}
+
+impl NameWindow {
+    /// Counts one distinct subject. A shared IRI is always projected so an off-page
+    /// choice still observes the query's resolution bound.
+    pub fn project(&mut self, value: &str, blank: bool, shared: bool) -> bool {
+        if shared && self.seen < self.page.start {
+            self.preceding += 1;
+        }
+        let page = self.project_run(1, blank, |_| value.len());
+        !page.is_empty() || shared
+    }
+
+    /// Counts a sorted run of distinct blank labels. The caller supplies the
+    /// total label bytes in any subrange, in query order.
+    pub fn project_blanks(
+        &mut self,
+        count: usize,
+        bytes: impl Fn(std::ops::Range<usize>) -> usize,
+    ) -> std::ops::Range<usize> {
+        self.project_run(count, true, bytes)
+    }
+
+    fn project_run(
+        &mut self,
+        count: usize,
+        blank: bool,
+        bytes: impl Fn(std::ops::Range<usize>) -> usize,
+    ) -> std::ops::Range<usize> {
+        let start = self.seen;
+        self.seen += count;
+        let relative = |position: usize| position.saturating_sub(start).min(count);
+        let included = relative(self.slice.start)..relative(self.slice.end);
+        let on_page = |position| relative(position).clamp(included.start, included.end);
+        let page = on_page(self.page.start)..on_page(self.page.end);
+        self.total += included.len();
+        if included != page {
+            // Variables, canonical IRIs and structural labels need no JSON escaping.
+            let envelope = if blank {
+                r#"{"":{"type":"blank_node","value":""}},"#
+            } else {
+                r#"{"":{"type":"iri","value":""}},"#
+            };
+            for omitted in [included.start..page.start, page.end..included.end] {
+                if !omitted.is_empty() {
+                    self.omitted_bytes = self
+                        .omitted_bytes
+                        .saturating_add(
+                            omitted
+                                .len()
+                                .saturating_mul(envelope.len() + self.variable_bytes),
+                        )
+                        .saturating_add(bytes(omitted));
+                }
+            }
+        }
+        page
+    }
+
+    /// The number of rows selected for this page.
+    #[must_use]
+    pub fn rows(&self) -> usize {
+        self.page
+            .end
+            .min(self.slice.end)
+            .min(self.seen)
+            .saturating_sub(self.page.start)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct HistoryRequirements {
     pub(super) required: bool,
@@ -84,6 +176,8 @@ impl HistoryRequirements {
 pub struct SyntaxSelection<'query> {
     /// The logical symbols whose declarations supply the syntax elements.
     pub symbols: SymbolSelection<'query>,
+    /// The required source unit of the element's range or contribution.
+    pub unit: Option<&'query str>,
     /// Whether the pattern requests exact syntax element source text.
     pub source: bool,
 }
@@ -309,6 +403,81 @@ impl GraphQuery {
         Some(scan)
     }
 
+    /// The window of a distinct, ordered subject projection over a single name triple.
+    #[must_use]
+    pub fn ordered_symbol_name(
+        &self,
+        page: &rift_protocol::read::Pagination,
+    ) -> Option<NameWindow> {
+        let Query::Select(select) = self.query() else {
+            return None;
+        };
+        if select.dataset.is_some() || self.is_exact() {
+            return None;
+        }
+        let (pattern, offset, limit) = match &select.expression {
+            QueryExpression::Slice {
+                inner,
+                offset,
+                limit,
+            } => (inner.as_ref(), *offset, *limit),
+            pattern => (pattern, 0, None),
+        };
+        let QueryExpression::Distinct { inner } = pattern else {
+            return None;
+        };
+        let QueryExpression::Project { inner, variables } = inner.as_ref() else {
+            return None;
+        };
+        let QueryExpression::OrderBy { inner, expression } = inner.as_ref() else {
+            return None;
+        };
+        let QueryExpression::Bgp { patterns } = inner.as_ref() else {
+            return None;
+        };
+        let ([variable], [ordering], [triple]) = (
+            variables.as_slice(),
+            expression.as_slice(),
+            patterns.as_slice(),
+        ) else {
+            return None;
+        };
+        let (order, descending) = match ordering {
+            OrderExpression::Asc(Expression::Variable(order)) => (order, false),
+            OrderExpression::Desc(Expression::Variable(order)) => (order, true),
+            _ => return None,
+        };
+        if variable == order
+            && matches!(&triple.subject, TermPattern::Variable(subject) if subject == variable)
+            && property(triple) == Some("name")
+            && let TermPattern::Literal(name) = &triple.object
+            && *name.datatype() == xsd::STRING
+            && self.reads_base()
+            && !self.names_local_graph()
+        {
+            let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+            let limit = limit
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(usize::MAX);
+            let size = usize::try_from(page.max_results).unwrap_or(usize::MAX);
+            let start = offset.saturating_add(page.offset());
+            return Some(NameWindow {
+                name: name.value().to_owned(),
+                descending,
+                size,
+                slice: offset..offset.saturating_add(limit),
+                page: start..start.saturating_add(size),
+                variable_bytes: variable.as_str().len(),
+                seen: 0,
+                total: 0,
+                preceding: 0,
+                omitted_bytes: 0,
+                blank_prefix: 0,
+            });
+        }
+        None
+    }
+
     /// Proves that a graph pattern needs only the syntax elements of selected declarations.
     #[must_use]
     pub fn syntax_element_selection(&self) -> Option<SyntaxSelection<'_>> {
@@ -394,7 +563,20 @@ impl GraphQuery {
         } else {
             SymbolSelection::All
         };
-        Some(SyntaxSelection { symbols, source })
+        let unit = patterns.iter().find_map(|field| {
+            if property(field) == Some("unit")
+                && (ranges.contains(&&field.subject) || contributions.contains(&&field.subject))
+                && let TermPattern::NamedNode(unit) = &field.object
+            {
+                return Some(unit.as_str());
+            }
+            None
+        });
+        Some(SyntaxSelection {
+            symbols,
+            unit,
+            source,
+        })
     }
 
     /// The one symbol whose own facts answer the query.

@@ -73,7 +73,7 @@ pub use workspace::{
     relative_path, source_line_matches, symbol_matches, text_line_matches, validate_project_owner,
 };
 #[cfg(any(test, feature = "fixtures"))]
-pub use workspace::{advance_capture_clock, objects_assembled};
+pub use workspace::{advance_capture_clock, objects_assembled, symbol_rows_read};
 
 /// Compile-time marker for index-layer ownership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

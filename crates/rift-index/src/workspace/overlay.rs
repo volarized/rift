@@ -2284,6 +2284,27 @@ impl<'held> Object<'held> {
         }
     }
 
+    /// One readable declaration needs neither grouping nor a cached presentation.
+    pub(super) fn sole_source(
+        self,
+    ) -> Option<(
+        Option<&'held rift_core::DeclarationBinding>,
+        &'held rift_core::ContributionOrigin,
+    )> {
+        let Self::Record {
+            records,
+            row,
+            position,
+        } = self
+        else {
+            return None;
+        };
+        if !row.readable {
+            return None;
+        }
+        records.semantics.graph().sole_record_source(position)
+    }
+
     /// Whether a declaration of the object can have facts `select` accepts, decided without
     /// assembling it. An object that cannot be read is accepted, for its failure, and so is
     /// one that is assembled from declarations of both layers.
@@ -2398,7 +2419,7 @@ impl SymbolDeclarations {
     fn own_from<'a>(
         &'a self,
         first: Bound<&SymbolAddress>,
-    ) -> impl Iterator<Item = (&'a SymbolAddress, Option<usize>)> + use<'a> {
+    ) -> impl DoubleEndedIterator<Item = (&'a SymbolAddress, Option<usize>)> + use<'a> {
         Self::positions_from(
             &self.objects,
             |i| {
@@ -2612,29 +2633,57 @@ impl SymbolDeclarations {
         &'held self,
         first: Bound<&SymbolAddress>,
     ) -> Box<dyn Iterator<Item = HeldObject<'held>> + 'held> {
+        self.ordered_objects(first, false)
+    }
+
+    pub(super) fn ordered_objects<'held>(
+        &'held self,
+        first: Bound<&SymbolAddress>,
+        descending: bool,
+    ) -> Box<dyn Iterator<Item = HeldObject<'held>> + 'held> {
+        fn ordered<T>(
+            mut rows: impl DoubleEndedIterator<Item = T>,
+            descending: bool,
+        ) -> impl Iterator<Item = T> {
+            std::iter::from_fn(move || {
+                if descending {
+                    rows.next_back()
+                } else {
+                    rows.next()
+                }
+            })
+        }
         let range = (first, Bound::Unbounded);
         let own = move |(identity, position): (&'held SymbolAddress, Option<usize>)| {
             Some((identity, self.record(position?)?))
         };
         let Some(under) = &self.under else {
-            return Box::new(self.own_from(first).filter_map(own));
+            return Box::new(ordered(self.own_from(first), descending).filter_map(own));
         };
-        let decided = under.selected.range::<SymbolAddress, _>(range).filter_map(
-            move |(identity, selected)| match selected {
+        let decided = ordered(under.selected.range::<SymbolAddress, _>(range), descending)
+            .filter_map(move |(identity, selected)| match selected {
                 Selected::Own => own(self.own_position(identity)?),
                 Selected::Recovered(object) => Some((identity, Object::Recovered(object.as_ref()))),
                 Selected::Hidden | Selected::Ambiguous | Selected::Base => None,
-            },
-        );
-        Box::new(Ascending::new(
-            decided,
-            under.base.held_objects_from(first).filter(|(identity, _)| {
+            });
+        let base = under
+            .base
+            .ordered_objects(first, descending)
+            .filter(|(identity, _)| {
                 under
                     .selected
                     .get(*identity)
                     .is_none_or(|selected| matches!(selected, Selected::Base))
-            }),
-        ))
+            });
+        if descending {
+            let reverse = |(id, object)| (std::cmp::Reverse(id), object);
+            Box::new(
+                Ascending::new(decided.map(reverse), base.map(reverse))
+                    .map(|(id, object)| (id.0, object)),
+            )
+        } else {
+            Box::new(Ascending::new(decided, base))
+        }
     }
 
     #[cfg(test)]

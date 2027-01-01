@@ -435,6 +435,7 @@ fn reads_of_a_rust_miss_beside_a_broken_package_answer() -> TestResult {
     service.local_search_view_input()?.project_syntax_elements(
         &service,
         SyntaxSelection {
+            unit: None,
             symbols: SymbolSelection::Identified(absent),
             source: false,
         },
@@ -463,6 +464,7 @@ fn graph_reads_of_a_rust_miss_inside_the_broken_package_have_no_rows() -> TestRe
     let mut dataset = GraphDataset::builder(GraphLimits::default());
     input.project_symbols(&service, absent, &mut dataset, &cancellation, deadline)?;
     let syntax = SyntaxSelection {
+        unit: None,
         symbols: absent,
         source: false,
     };

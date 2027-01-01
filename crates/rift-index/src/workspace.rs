@@ -25,6 +25,8 @@ use revision::read_in_turn;
 pub(crate) use revision::{BuildRead, IndexLineage, ReadProof};
 pub use symbol_view::WorkspaceSymbolView;
 pub(crate) use symbol_view::module_identity;
+#[cfg(any(test, feature = "fixtures"))]
+pub use symbol_view::symbol_rows_read;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -4190,7 +4192,7 @@ impl SymbolDeclarations {
         positions: &'a [usize],
         identity: F,
         first: std::ops::Bound<&SymbolAddress>,
-    ) -> impl Iterator<Item = (&'a SymbolAddress, Option<usize>)> + use<'a, F>
+    ) -> impl DoubleEndedIterator<Item = (&'a SymbolAddress, Option<usize>)> + use<'a, F>
     where
         F: Fn(usize) -> &'a SymbolAddress + Copy + 'a,
     {
