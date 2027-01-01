@@ -2,6 +2,7 @@ use super::*;
 use rift_core::{SourceVisibility, TextFileInclusion};
 use rift_index::WorkspaceIndexLimits;
 use rift_protocol::configuration::HistoryConfiguration;
+use rift_protocol::read::Pagination;
 
 thread_local! {
     pub(super) static VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -424,7 +425,12 @@ fn query_material_keeps_original_expiry_and_releases_at_the_provider_bound() {
     store.publish_at(now);
     let expires = now + Duration::from_secs(30);
     let input = captured_input(&reads)
-        .with_query([1; 32], b"answer".to_vec(), Some(expires), false)
+        .with_query(
+            [1; 32],
+            b"answer".to_vec(),
+            Some(expires),
+            &Pagination::new(1, 1, 1),
+        )
         .with_sources(&reads.index)
         .expect("sources")
         .with_warnings(vec![rift_protocol::read::ReadWarning::GlobalAccessDisabled])
@@ -433,20 +439,20 @@ fn query_material_keeps_original_expiry_and_releases_at_the_provider_bound() {
         .capture_at(input, now)
         .expect("capture")
         .expect("view");
-    let (held, bytes) = store.query_at(&[1; 32], now).expect("query");
+    let (held, bytes) = store.query_at(&[1; 32], 1, now).expect("query");
     assert_eq!(held, view);
     assert_eq!(&*bytes, b"answer");
     assert_eq!(
         view.expires_at,
         chrono::DateTime::<chrono::Utc>::from(expires).to_rfc3339()
     );
-    assert!(store.query_at(&[2; 32], now).is_none());
+    assert!(store.query_at(&[2; 32], 1, now).is_none());
     assert!(
         store
-            .query_at(&[1; 32], expires - Duration::from_secs(1))
+            .query_at(&[1; 32], 1, expires - Duration::from_secs(1))
             .is_some()
     );
-    assert!(store.query_at(&[1; 32], expires).is_none());
+    assert!(store.query_at(&[1; 32], 1, expires).is_none());
     assert!(store.state.lock().expect("state").views.is_empty());
 }
 
@@ -459,13 +465,18 @@ fn a_later_page_reads_the_answer_captured_last() {
     let store = LocalSymbolViews::new([61; 32]);
     let limits = RetainedViewLimits::new(16, 1 << 20);
     for ordinal in 0..12 {
-        let input = captured_input(&reads).with_query([1; 32], vec![ordinal], None, false);
+        let input = captured_input(&reads).with_query(
+            [1; 32],
+            vec![ordinal],
+            None,
+            &Pagination::new(1, 1, 1),
+        );
         let view = store
             .capture_at(input, limits, now)
             .expect("capture")
             .expect("the answer fits the bound");
         for _ in 0..2 {
-            let (held, bytes) = store.query_at(&[1; 32], now).expect("a later page");
+            let (held, bytes) = store.query_at(&[1; 32], 1, now).expect("a later page");
             assert_eq!(held, view);
             assert_eq!(&*bytes, [ordinal]);
         }
@@ -486,7 +497,12 @@ fn graph_query_pages_outlive_the_publication_they_answer_from() {
     store.accept_limits_at(Some(limits), now);
     let first = store
         .capture_at(
-            input.with_query([1; 32], b"original result".to_vec(), Some(expires), false),
+            input.with_query(
+                [1; 32],
+                b"original result".to_vec(),
+                Some(expires),
+                &Pagination::new(1, 1, 1),
+            ),
             limits,
             now,
         )
@@ -511,14 +527,23 @@ fn graph_query_pages_outlive_the_publication_they_answer_from() {
     store.accept_limits_at(Some(limits), now);
     let second = store
         .capture_at(
-            captured_input(&current).with_query([2; 32], b"new result".to_vec(), None, false),
+            captured_input(&current).with_query(
+                [2; 32],
+                b"new result".to_vec(),
+                None,
+                &Pagination::new(1, 1, 1),
+            ),
             limits,
             now,
         )
         .expect("capture")
         .expect("both query views fit the bound");
-    let oversized =
-        captured_input(&current).with_query([3; 32], vec![0; limits.bytes_max()], None, false);
+    let oversized = captured_input(&current).with_query(
+        [3; 32],
+        vec![0; limits.bytes_max()],
+        None,
+        &Pagination::new(1, 1, 1),
+    );
     assert!(
         store
             .capture_at(oversized, limits, now)
@@ -530,13 +555,13 @@ fn graph_query_pages_outlive_the_publication_they_answer_from() {
         store.captured_view_at(&first.id, &root, &owner, now),
         Ok(first.clone())
     );
-    let (view, bytes) = store.query_at(&[1; 32], now).expect("first result");
+    let (view, bytes) = store.query_at(&[1; 32], 1, now).expect("first result");
     assert_eq!(view, first);
     assert_eq!(&*bytes, b"original result");
-    let (view, bytes) = store.query_at(&[2; 32], expires).expect("second result");
+    let (view, bytes) = store.query_at(&[2; 32], 1, expires).expect("second result");
     assert_eq!(view, second);
     assert_eq!(&*bytes, b"new result");
-    assert!(store.query_at(&[1; 32], expires).is_none());
+    assert!(store.query_at(&[1; 32], 1, expires).is_none());
 }
 
 /// An answer read after each of several edits stays readable, and none of the publications
@@ -576,7 +601,7 @@ fn answers_between_edits_hold_no_earlier_publication() {
         .count();
     assert_eq!(alive, 0, "publications held after their last read");
     for edit in 0..6_u8 {
-        let (_, bytes) = store.query_at(&[edit; 32], now).expect("a later page");
+        let (_, bytes) = store.query_at(&[edit; 32], 1, now).expect("a later page");
         assert_eq!(&*bytes, &[edit]);
     }
 }
@@ -592,19 +617,21 @@ fn query_material_uses_the_existing_byte_and_view_bounds() {
     let limited = BoundedViews::new(budget, [44; 32]);
     limited.publish_at(now);
     capture(&limited, &reads, now);
-    let input = captured_input(&reads).with_query([1; 32], vec![0; 1024], None, false);
+    let input =
+        captured_input(&reads).with_query([1; 32], vec![0; 1024], None, &Pagination::new(1, 1, 1));
     assert!(
         limited
             .capture_at(input, now)
             .expect("byte bound")
             .is_none()
     );
-    assert!(limited.query_at(&[1; 32], now).is_none());
+    assert!(limited.query_at(&[1; 32], 1, now).is_none());
     assert_eq!(limited.state.lock().expect("state").views.len(), 1);
     for ordinal in 0..VIEWS_DEFAULT {
         let mut key = [0; 32];
         key[..8].copy_from_slice(&(ordinal as u64).to_be_bytes());
-        let input = captured_input(&reads).with_query(key, vec![0], None, false);
+        let input =
+            captured_input(&reads).with_query(key, vec![0], None, &Pagination::new(1, 1, 1));
         let admitted = measured.capture_at(input, now).expect("capture");
         assert!(admitted.is_some(), "a full store releases its oldest view");
     }
@@ -614,15 +641,67 @@ fn query_material_uses_the_existing_byte_and_view_bounds() {
     );
     assert!(
         measured
-            .query_at(&[0; 32], now + VIEW_LIFETIME - Duration::from_secs(1))
+            .query_at(&[0; 32], 1, now + VIEW_LIFETIME - Duration::from_secs(1))
             .is_some()
     );
-    assert!(measured.query_at(&[0; 32], now + VIEW_LIFETIME).is_none());
+    assert!(
+        measured
+            .query_at(&[0; 32], 1, now + VIEW_LIFETIME)
+            .is_none()
+    );
     assert!(measured.state.lock().expect("state").views.is_empty());
 }
 
 fn query_input(reads: &ReadService, ordinal: u8, bytes: usize) -> LocalSymbolViewInput {
-    captured_input(reads).with_query([ordinal; 32], vec![ordinal; bytes], None, false)
+    captured_input(reads).with_query(
+        [ordinal; 32],
+        vec![ordinal; bytes],
+        None,
+        &Pagination::new(1, 1, 1),
+    )
+}
+
+#[test]
+fn pressure_releases_other_views_while_two_queries_have_pages() {
+    let (_directory, reads, _) = fixture(true);
+    let now = SystemTime::now();
+    let store = BoundedViews::with_limits(RetainedViewLimits::new(4, 1 << 20), [62; 32]);
+    let first = |key, value, size| {
+        captured_input(&reads).with_query([key], vec![value], None, &Pagination::new(1, size, 2))
+    };
+    for input in [
+        first(1, 10, 1),
+        first(2, 20, 2),
+        first(1, 11, 2),
+        query_input(&reads, 3, 32),
+    ] {
+        store
+            .capture_at(input, now)
+            .expect("capture")
+            .expect("fits");
+    }
+    // A smaller page of the second answer now leaves another page to read.
+    assert!(store.query(&[2], 1).is_some());
+    store.publish_at(now);
+    // Both the superseded answer and the single page can go.
+    assert!(store.release_oldest());
+    assert!(store.release_oldest());
+    assert!(!store.release_oldest());
+    assert!(
+        store
+            .capture_with_at(first(2, 21, 2), now, |_| Ok(false))
+            .expect("response")
+            .is_none()
+    );
+    assert!(!store.release_oldest());
+    for (key, value) in [(1, 11), (2, 20)] {
+        let (_, bytes) = store.query(&[key], 1).expect("current answer");
+        assert_eq!(&*bytes, [value]);
+    }
+    store.accept_limits(Some(RetainedViewLimits::new(1, 1 << 20)));
+    assert!(store.query(&[1], 1).is_none());
+    assert!(store.query(&[2], 1).is_some());
+    assert!(store.query_at(&[2], 1, now + VIEW_LIFETIME).is_none());
 }
 
 #[test]
@@ -661,20 +740,20 @@ fn full_store_releases_least_recently_used_view_and_admits_the_next() {
         "a released view reads as expired, not as another context"
     );
     assert!(
-        store.query_at(&[2; 32], now).is_none(),
+        store.query_at(&[2; 32], 1, now).is_none(),
         "a released view's answer is gone, so its next page is refused"
     );
-    assert!(store.query_at(&[3; 32], now).is_some());
+    assert!(store.query_at(&[3; 32], 1, now).is_some());
     store
         .capture_at(query_input(&reads, 5, 1), now)
         .expect("capture")
         .expect("next view");
     assert!(
-        store.query_at(&[3; 32], now).is_some(),
+        store.query_at(&[3; 32], 1, now).is_some(),
         "a query read keeps its view in use"
     );
     assert!(
-        store.query_at(&[1; 32], now).is_none(),
+        store.query_at(&[1; 32], 1, now).is_none(),
         "the view read least recently is released next"
     );
 }
@@ -797,10 +876,10 @@ fn lowered_bounds_release_views_down_to_the_new_count() {
     assert_eq!(state.views.len(), 2);
     drop(state);
     for released in 1..=3 {
-        assert!(store.query_at(&[released; 32], now).is_none());
+        assert!(store.query_at(&[released; 32], 1, now).is_none());
     }
-    assert!(store.query_at(&[4; 32], now).is_some());
-    assert!(store.query_at(&[5; 32], now).is_some());
+    assert!(store.query_at(&[4; 32], 1, now).is_some());
+    assert!(store.query_at(&[5; 32], 1, now).is_some());
 }
 
 #[test]
