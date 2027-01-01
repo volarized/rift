@@ -2458,3 +2458,82 @@ fn run(p: inner::Pair<{argument}>, q: inner::Plain) {{
         );
     }
 }
+
+#[test]
+fn rust_local_trait_edges_share_the_implementation_owner() {
+    use rift_protocol::read::EdgeKind;
+    for (parameters, ty) in [
+        ("", "Own"),
+        ("", "(Own)"),
+        ("", "[u8]"),
+        ("", "[u8; 2]"),
+        ("", "(u8, u8)"),
+        ("", "()"),
+        ("", "&str"),
+        ("<T>", "&T"),
+        ("<T: ?Sized>", "T"),
+        ("<T: Clone>", "T"),
+        ("", "str"),
+        ("", "u32"),
+        ("", "String"),
+        ("<T>", "Vec<T>"),
+        ("<T>", "Box<T>"),
+        ("", "dyn std::fmt::Debug"),
+        ("", "fn()"),
+    ] {
+        let source = format!(
+            "pub struct Own; pub trait Say {{ fn say(&self) -> u8; }}
+             fn leaf() -> u8 {{ 1 }}
+             impl{parameters} Say for {ty} {{ fn say(&self) -> u8 {{ leaf() }} }}"
+        );
+        let result = rust(&source);
+        let source_of_edge = |kind, to: &str| {
+            result
+                .occurrences
+                .iter()
+                .find(|row| row.edge_kind == Some(kind) && target(row) == to)
+                .and_then(|row| row.edge_from.as_ref())
+                .map(|address| address.as_str().to_owned())
+        };
+        let owner = source_of_edge(EdgeKind::Implements, &format!("{ROOT}#Say"))
+            .unwrap_or_else(|| panic!("missing implementation for {ty}"));
+        let method = format!("{owner}/say");
+        assert_eq!(
+            source_of_edge(EdgeKind::Contains, &method),
+            Some(owner),
+            "{ty}"
+        );
+        assert_eq!(
+            source_of_edge(EdgeKind::Overrides, &format!("{ROOT}#Say/say")),
+            Some(method),
+            "{ty}"
+        );
+        assert_eq!(call(&result, &source, "leaf()"), [format!("{ROOT}#leaf")]);
+        assert_eq!(result.omitted.get(&EdgeKind::Implements), None, "{ty}");
+    }
+}
+
+#[test]
+fn rust_primitive_implementations_can_name_a_foreign_trait_or_a_shadowing_type() {
+    use rift_protocol::read::EdgeKind;
+    let result = rust("impl std::fmt::Display for u32 {}");
+    assert!(result.external.iter().any(|row| {
+        row.edge_kind == Some(EdgeKind::Implements)
+            && row.target.as_str() == "rift://symbol/rust/std/fmt#Display"
+            && row
+                .edge_from
+                .as_ref()
+                .is_some_and(|from| from.as_str() == format!("{ROOT}#u32"))
+    }));
+    let result = rust(
+        "pub mod types { pub struct str; } use types::str; pub trait Say {} impl Say for str {}",
+    );
+    assert!(result.occurrences.iter().any(|row| {
+        row.edge_kind == Some(EdgeKind::Implements)
+            && target(row) == format!("{ROOT}#Say")
+            && row
+                .edge_from
+                .as_ref()
+                .is_some_and(|from| from.as_str() == format!("{ROOT}/types#str"))
+    }));
+}

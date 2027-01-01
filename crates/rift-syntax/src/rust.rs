@@ -3,7 +3,7 @@
 mod attachment;
 mod blanking;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use rift_error::errors;
@@ -1023,19 +1023,25 @@ struct RustGrammarRules {
 /// The visibility of every trait the file declares, by name; `None` for a name two traits
 /// share with different visibilities.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FileTraits(BTreeMap<String, Option<RustVisibility>>);
+pub(crate) struct FileTraits {
+    visibility: BTreeMap<String, Option<RustVisibility>>,
+    /// Implementations sharing a written owner without a nominal declaration
+    /// in this module. Retained walks must see the same collisions.
+    distinct: BTreeSet<usize>,
+}
 
 impl FileTraits {
     /// Whether the impls in the texts `kept` find the same here and in `old`: none of the
     /// texts holds the name of a trait that differs.
     pub(crate) fn agree(&self, old: &Self, kept: [&str; 2]) -> bool {
         let changed = |traits: &Self, others: &Self| {
-            let traits = traits.0.iter();
-            let changed =
-                traits.filter(|(name, visibility)| others.0.get(*name) != Some(*visibility));
+            let traits = traits.visibility.iter();
+            let changed = traits
+                .filter(|(name, visibility)| others.visibility.get(*name) != Some(*visibility));
             changed.map(|(name, _)| name.clone()).collect::<Vec<_>>()
         };
-        extract::unwritten(&[changed(self, old), changed(old, self)].concat(), kept)
+        self.distinct == old.distinct
+            && extract::unwritten(&[changed(self, old), changed(old, self)].concat(), kept)
     }
 }
 
@@ -1052,17 +1058,52 @@ enum VisibilityOwner {
     Unknown,
 }
 
+fn structural_impl(syntax_element: Node<'_>) -> bool {
+    syntax_element.kind_id() == RustGrammarSyntaxKind::ImplItem.id()
+        && syntax_element
+            .child_by_field_name(RustGrammarField::Type.as_str())
+            .is_some_and(|self_type| {
+                !matches!(
+                    RustGrammarSyntaxKind::from_id(implemented_type(self_type).kind_id()),
+                    Some(
+                        RustGrammarSyntaxKind::TypeIdentifier
+                            | RustGrammarSyntaxKind::ScopedTypeIdentifier
+                    )
+                )
+            })
+}
+
 /// The visibility of each trait declared at module scope in the file -
 /// the source root and the bodies of inline `mod` items, never function
 /// bodies - by trait name. Each syntax element is read once, so the work is linear in
 /// the parsed tree.
 fn file_traits(root: Node<'_>, text: &str) -> FileTraits {
+    use RustGrammarSyntaxKind as K;
     let mut traits: BTreeMap<String, Option<RustVisibility>> = BTreeMap::new();
+    let mut distinct = BTreeSet::new();
     let mut pending = vec![root];
     let mut cursor = root.walk();
     while let Some(scope) = pending.pop() {
+        let mut local = BTreeSet::new();
+        let mut blocks = BTreeMap::<String, Vec<usize>>::new();
         for item in scope.named_children(&mut cursor) {
             match RustGrammarSyntaxKind::from_id(item.kind_id()) {
+                Some(K::StructItem | K::EnumItem | K::UnionItem | K::TypeItem) => {
+                    local.extend(declaration_name(item, text));
+                }
+                Some(K::ImplItem)
+                    if item
+                        .child_by_field_name(RustGrammarField::Trait.as_str())
+                        .is_some() =>
+                {
+                    // Methods on an array, tuple or reference share the written
+                    // receiver even when several traits provide them.
+                    if !structural_impl(item)
+                        && let Some(name) = declaration_name(item, text)
+                    {
+                        blocks.entry(name).or_default().push(item.start_byte());
+                    }
+                }
                 Some(RustGrammarSyntaxKind::TraitItem) => {
                     let Some(name) = declaration_name(item, text) else {
                         continue;
@@ -1083,8 +1124,16 @@ fn file_traits(root: Node<'_>, text: &str) -> FileTraits {
                 _ => {}
             }
         }
+        for (name, starts) in blocks {
+            if starts.len() > 1 && !local.contains(&name) {
+                distinct.extend(starts);
+            }
+        }
     }
-    FileTraits(traits)
+    FileTraits {
+        visibility: traits,
+        distinct,
+    }
 }
 
 /// The trait path an impl's `trait` field spells, without generic arguments.
@@ -1099,6 +1148,16 @@ fn implemented_trait_name<'text>(implementation: Node<'_>, text: &'text str) -> 
 }
 
 impl RustGrammarRules {
+    fn item_name(&self, item: Node<'_>, text: &str) -> Option<String> {
+        if item.kind_id() == RustGrammarSyntaxKind::ImplItem.id()
+            && self.traits.distinct.contains(&item.start_byte())
+        {
+            let ty = item.child_by_field_name(RustGrammarField::Type.as_str())?;
+            return implementation_header(item, ty, text);
+        }
+        declaration_name(item, text)
+    }
+
     /// Where the visited declaration's visibility comes from: a trait item
     /// takes its trait's, an item of a trait impl takes the visibility of the
     /// trait the file declares under that name, and a variant and its fields
@@ -1137,7 +1196,7 @@ impl RustGrammarRules {
                     return VisibilityOwner::Own;
                 }
                 implemented_trait_name(implementation, text)
-                    .and_then(|name| self.traits.0.get(name).cloned().flatten())
+                    .and_then(|name| self.traits.visibility.get(name).cloned().flatten())
                     .map_or(VisibilityOwner::Unknown, VisibilityOwner::Inherited)
             }
             (
@@ -1212,7 +1271,7 @@ impl GrammarRules for RustGrammarRules {
         ) {
             local_bindings::generic_name(visited, text).map(str::to_owned)
         } else {
-            declaration_name(syntax_element, text).or_else(|| {
+            self.item_name(syntax_element, text).or_else(|| {
                 if kind != RustSymbolKind::Closure {
                     return None;
                 }
@@ -1256,18 +1315,7 @@ impl GrammarRules for RustGrammarRules {
     }
 
     fn rust_structural_impl(&self, syntax_element: Node<'_>) -> bool {
-        syntax_element.kind_id() == RustGrammarSyntaxKind::ImplItem.id()
-            && syntax_element
-                .child_by_field_name(RustGrammarField::Type.as_str())
-                .is_some_and(|self_type| {
-                    !matches!(
-                        RustGrammarSyntaxKind::from_id(implemented_type(self_type).kind_id()),
-                        Some(
-                            RustGrammarSyntaxKind::TypeIdentifier
-                                | RustGrammarSyntaxKind::ScopedTypeIdentifier
-                        )
-                    )
-                })
+        structural_impl(syntax_element)
     }
 
     fn container_name(&self, syntax_element: Node<'_>, text: &str) -> Option<String> {
@@ -1285,10 +1333,8 @@ impl GrammarRules for RustGrammarRules {
                 let name = syntax_element.child_by_field_name(RustGrammarField::Name.as_str())?;
                 text.get(name.byte_range()).map(Into::into)
             }
-            RustGrammarSyntaxKind::LetDeclaration => declaration_name(syntax_element, text),
-            RustGrammarSyntaxKind::ImplItem => {
-                let item = syntax_element.child_by_field_name(RustGrammarField::Type.as_str())?;
-                implemented_type_name(item, text)
+            RustGrammarSyntaxKind::LetDeclaration | RustGrammarSyntaxKind::ImplItem => {
+                self.item_name(syntax_element, text)
             }
             _ => None,
         }
@@ -1475,10 +1521,9 @@ pub(crate) fn inner_attribute_ranges(
 
 fn declaration_name(syntax_element: Node<'_>, text: &str) -> Option<String> {
     if syntax_element.kind_id() == RustGrammarSyntaxKind::ImplItem.id() {
-        return implemented_type_name(
-            syntax_element.child_by_field_name(RustGrammarField::Type.as_str())?,
-            text,
-        );
+        let ty = syntax_element.child_by_field_name(RustGrammarField::Type.as_str())?;
+        return bounded_implementation(syntax_element, ty, text)
+            .or_else(|| implemented_type_name(ty, text));
     }
     if syntax_element.kind_id() == RustGrammarSyntaxKind::LetDeclaration.id() {
         let value = syntax_element.child_by_field_name(RustGrammarField::Value.as_str())?;
@@ -1503,6 +1548,70 @@ fn declaration_name(syntax_element: Node<'_>, text: &str) -> Option<String> {
                 .map(implemented_type)
         })?;
     text.get(name.byte_range()).map(Into::into)
+}
+
+/// A bounded blanket implementation has no nominal declaration to share.
+/// Keep the parameters and where clause with the trait so two blocks for
+/// the same parameter have separate member names in one module.
+fn bounded_implementation(item: Node<'_>, ty: Node<'_>, text: &str) -> Option<String> {
+    use RustGrammarSyntaxKind as K;
+    if ty.kind_id() != K::TypeIdentifier.id() {
+        return None;
+    }
+    let name = text.get(ty.byte_range())?;
+    let parameters = item.child_by_field_name("type_parameters")?;
+    let parameter = parameters
+        .named_children(&mut parameters.walk())
+        .find(|parameter| {
+            parameter.kind_id() == K::TypeParameter.id()
+                && parameter
+                    .child_by_field_name(RustGrammarField::Name.as_str())
+                    .and_then(|node| text.get(node.byte_range()))
+                    == Some(name)
+        })?;
+    if parameter.child_by_field_name("bounds").is_none()
+        && !item
+            .named_children(&mut item.walk())
+            .any(|child| child.kind_id() == K::WhereClause.id())
+    {
+        return None;
+    }
+    implementation_header(item, ty, text)
+}
+
+/// Keep token spellings (including literal contents), dropping comments and
+/// spacing between tokens. Use the same name for the item and its container.
+fn implementation_header(item: Node<'_>, ty: Node<'_>, text: &str) -> Option<String> {
+    let parameters = item.child_by_field_name("type_parameters");
+    let implemented = item.child_by_field_name(RustGrammarField::Trait.as_str())?;
+    let clause = item
+        .named_children(&mut item.walk())
+        .find(|child| child.kind_id() == RustGrammarSyntaxKind::WhereClause.id());
+    let mut owner = String::from(RustKeyword::Impl.as_str());
+    for part in [parameters, Some(implemented), Some(ty), clause]
+        .into_iter()
+        .flatten()
+    {
+        if part == ty {
+            owner.push_str(" for ");
+        } else if Some(part) != parameters {
+            owner.push(' ');
+        }
+        let mut pending = vec![part];
+        while let Some(node) = pending.pop() {
+            if node.is_extra() {
+                continue;
+            }
+            if node.child_count() == 0 {
+                owner.push_str(text.get(node.byte_range())?);
+            } else {
+                let start = pending.len();
+                pending.extend(node.children(&mut node.walk()));
+                pending[start..].reverse();
+            }
+        }
+    }
+    Some(owner)
 }
 
 /// The type an `impl` block implements, without the generic arguments the

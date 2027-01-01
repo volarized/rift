@@ -2728,7 +2728,11 @@ fn file_anchors(
         if symbol.qualified_name != base {
             continue;
         }
-        let structural = symbol.is_rust_structural_impl();
+        // A bound can contain a qualified path. Keep the whole implementation
+        // header in one component, as for a structural self type.
+        let structural = symbol.is_rust_structural_impl()
+            || (RustSymbolKind::Impl.matches(symbol.kind)
+                && (symbol.name.starts_with("impl<") || symbol.name.starts_with("impl ")));
         let names = if structural {
             let mut names = match symbol.container.as_deref() {
                 Some(container) => written_owner(container, &owners),

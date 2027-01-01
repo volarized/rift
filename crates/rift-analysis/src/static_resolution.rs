@@ -3863,7 +3863,11 @@ impl<'source> Index<'source> {
         edge: &rift_syntax::HeritageEdge,
         work: &mut Work,
     ) -> Option<NormalizedTarget> {
-        let from = if file.language == Some(ShippedLanguage::Rust) {
+        let from = if file.language == Some(ShippedLanguage::Rust)
+            && edge.kind == rift_protocol::read::EdgeKind::Implements
+        {
+            self.rust_implementation_source(file, edge.from, work)?
+        } else if file.language == Some(ShippedLanguage::Rust) {
             self.edge_type_target(file, edge.from, work)?
         } else {
             file.target_at(edge.from)
