@@ -728,21 +728,41 @@ impl<'source> Index<'source> {
         Some((file, found?))
     }
 
-    /// Reads each authored JavaScript destructuring key answered by one returned literal.
+    /// Reads the written binding keys of a known receiver or a returned literal.
     pub(super) fn javascript_call_object_selectors(
         &self,
         file: &File<'source>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        if file.language != Some(ShippedLanguage::JavaScript)
-            || !file.document.facts.declaration_syntax_complete()
-        {
+        if !file.document.facts.declaration_syntax_complete() {
             return;
         }
-        for &(key, call) in file.facts.call_object_selectors() {
+        for &(key, receiver) in file.facts.call_object_selectors() {
             work.charge();
-            result.record(self.javascript_call_object_selector(file, key, call, work));
+            if file.callbacks.calls.contains_key(&receiver) {
+                result.record(self.javascript_call_object_selector(file, key, receiver, work));
+                continue;
+            }
+            let target = work.javascript_lookup(|work| {
+                self.javascript_named_member(
+                    file,
+                    file.text(receiver)?,
+                    file.text(key)?,
+                    receiver.start,
+                    ReferenceRole::Read,
+                    work,
+                )
+            });
+            if let Some(target) = target {
+                result.record(
+                    self.occurrence(file, key, key, ReferenceRole::Read, target)
+                        .map(|mut occurrence| {
+                            occurrence.edge_from = self.javascript_call_from(file, key, work);
+                            occurrence
+                        }),
+                );
+            }
         }
     }
 

@@ -474,6 +474,7 @@ impl StaticFacts {
             jvm_methods: _,
             javascript_module_syntax,
             commonjs_writes,
+            object_writes,
             skippable,
             javascript_module_statement,
             typescript_module_imports,
@@ -578,6 +579,11 @@ impl StaticFacts {
                 && *commonjs_expression_export == now.commonjs_expression_export
                 && edit.rows(commonjs_writes, &now.commonjs_writes, |edit, old, new| {
                     edit.same(old.0, new.0) && old.1 == new.1
+                })
+                && edit.rows(object_writes, &now.object_writes, |edit, old, new| {
+                    edit.same(old.0, new.0)
+                        && edit.same(old.1, new.1)
+                        && edit.same_optional(old.2, new.2)
                 })
                 && edit.all_placed(skippable, &now.skippable)
                 && edit.all_kept(typescript_module_imports, &now.typescript_module_imports)

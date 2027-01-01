@@ -971,7 +971,7 @@ impl<'source> Index<'source> {
         self.javascript_object_member(owner, &rest.join("."), role, work)
     }
 
-    fn javascript_named_member(
+    pub(super) fn javascript_named_member(
         &self,
         file: &File<'source>,
         receiver: &str,

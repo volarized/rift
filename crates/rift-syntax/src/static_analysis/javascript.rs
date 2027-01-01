@@ -2253,6 +2253,23 @@ impl Kinds {
         Ok(())
     }
 
+    fn object_operation(&self, callee: Node<'_>, source: &str) -> Option<EcmaScriptWellKnownName> {
+        let receiver = callee.child_by_field_id(self.object)?;
+        if !EcmaScriptWellKnownName::Object.matches(text(receiver, source)?) {
+            return None;
+        }
+        let key = if callee.kind_id() == self.subscript {
+            self.literal_subscript(callee, source)?
+        } else {
+            callee.child_by_field_id(self.property)?
+        };
+        EcmaScriptWellKnownName::parse(&format!(
+            "{}.{}",
+            EcmaScriptWellKnownName::Object.as_str(),
+            text(key, source)?
+        ))
+    }
+
     fn record_call(
         &self,
         visited: Visited<'_, '_>,
@@ -2266,6 +2283,53 @@ impl Kinds {
         else {
             return Ok(());
         };
+        if let Some(
+            operation @ (EcmaScriptWellKnownName::ObjectAssign
+            | EcmaScriptWellKnownName::ObjectDefineProperty),
+        ) = self.object_operation(callee, source)
+            && let Some(args) = syntax_element.child_by_field_id(self.arguments)
+        {
+            let mut cursor = args.walk();
+            let mut arguments = args
+                .named_children(&mut cursor)
+                .filter(|child| !child.is_extra());
+            if let Some(receiver) = arguments.next() {
+                let call = byte_range(syntax_element)?;
+                let receiver = byte_range(receiver)?;
+                for argument in arguments {
+                    if operation == EcmaScriptWellKnownName::ObjectDefineProperty {
+                        facts
+                            .object_writes
+                            .push((call, receiver, self.literal(argument, source)?));
+                        break;
+                    }
+                    if argument.kind_id() != self.object_literal[0] {
+                        facts.object_writes.push((call, receiver, None));
+                        continue;
+                    }
+                    let mut keys = argument.walk();
+                    for entry in argument
+                        .named_children(&mut keys)
+                        .filter(|child| !child.is_extra())
+                    {
+                        let key = if EcmaScriptNodeKind::ShorthandPropertyIdentifier
+                            .matches(entry.kind())
+                        {
+                            Some(byte_range(entry)?)
+                        } else if let Some(key) = entry.child_by_field_name("key") {
+                            if key.kind_id() == self.property_identifier {
+                                Some(byte_range(key)?)
+                            } else {
+                                self.literal(key, source)?
+                            }
+                        } else {
+                            None
+                        };
+                        facts.object_writes.push((call, receiver, key));
+                    }
+                }
+            }
+        }
         // The TypeScript grammar aliases inline import types to call expressions.
         if EcmaScriptNodeKind::Import.matches(callee.kind())
             && syntax_element.grammar_id() == self.call
@@ -2709,7 +2773,7 @@ impl Kinds {
         };
         if name.kind_id() != self.identifier {
             let start = facts.bindings.len();
-            self.record_destructured(name, syntax_element, facts)?;
+            self.record_destructured(name, syntax_element, source, facts)?;
             if !self.record_required_names(name, syntax_element, scope, source, facts)? {
                 let start = facts.bindings.len();
                 self.record_parameter(name, scope, facts)?;
@@ -2864,16 +2928,32 @@ impl Kinds {
         &self,
         pattern: Node<'_>,
         declarator: Node<'_>,
+        source: &str,
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
-        let call = declarator
+        let Some(mut call) = declarator
             .child_by_field_id(self.value)
-            .filter(|value| value.kind_id() == self.call);
-        let Some(call) = call.filter(|_| pattern.kind_id() == self.patterns[0]) else {
+            .filter(|_| pattern.kind_id() == self.patterns[0])
+        else {
             return Ok(());
         };
+        while call.kind_id() == self.parenthesized {
+            let Some(inner) = call
+                .named_children(&mut call.walk())
+                .find(|node| !node.is_extra())
+            else {
+                return Ok(());
+            };
+            call = inner;
+        }
+        if call.kind_id() == self.identifier || EcmaScriptKeyword::This.matches(call.kind()) {
+            return self.record_call_object_selectors(pattern, call, source, facts);
+        }
+        if call.kind_id() != self.call {
+            return Ok(());
+        }
         let Some(shapes) = &self.type_shapes else {
-            return self.record_call_object_selectors(pattern, call, facts);
+            return self.record_call_object_selectors(pattern, call, source, facts);
         };
         let mut cursor = pattern.walk();
         for entry in pattern.named_children(&mut cursor) {
@@ -2907,6 +2987,7 @@ impl Kinds {
         &self,
         pattern: Node<'_>,
         call: Node<'_>,
+        source: &str,
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
         if call.child_by_field_name("optional_chain").is_some() {
@@ -2929,10 +3010,20 @@ impl Kinds {
                         Some(value)
                     }
                 });
-                entry.child_by_field_name("key").filter(|key| {
-                    key.kind_id() == self.property_identifier
-                        && local.is_some_and(|local| local.kind_id() == self.identifier)
-                })
+                entry
+                    .child_by_field_name("key")
+                    .filter(|_| local.is_some_and(|local| local.kind_id() == self.identifier))
+                    .and_then(|key| {
+                        if key.kind_id() == self.property_identifier {
+                            Some(key)
+                        } else {
+                            crate::ecmascript::literal_property_fragment(
+                                key,
+                                self.string_literal,
+                                source,
+                            )
+                        }
+                    })
             } else {
                 None
             };
@@ -3225,7 +3316,12 @@ impl Kinds {
                     self.record_direct_local_assignment(visited, left, value, facts)?;
                 }
             }
-        } else if id == self.update {
+        } else if id == self.update
+            || (EcmaScriptNodeKind::UnaryExpression.matches(syntax_element.kind())
+                && syntax_element
+                    .child(0)
+                    .is_some_and(|op| EcmaScriptKeyword::Delete.matches(op.kind())))
+        {
             self.record_mutation(syntax_element, self.argument, facts)?;
         } else if id == self.for_in {
             if syntax_element.child_by_field_id(self.loop_kind).is_none() {

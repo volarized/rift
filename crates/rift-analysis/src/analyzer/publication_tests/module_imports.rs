@@ -10272,3 +10272,67 @@ fn conditional_runtime_exports_select_adjacent_declarations() {
         );
     }
 }
+
+#[test]
+fn destructured_receivers_read_fields_and_prototype_values_are_properties() {
+    let source = r#"
+        class W {
+            constructor() { this.buf = []; this.size = 0; }
+            read() { const { buf, size: count = 0 } = this; return buf; }
+            wrapped() { const { buf } = (this); return buf; }
+            quoted() { const { 'buf': b } = this; return b; }
+            computed(key) { const { [key]: b } = this; return b; }
+        }
+        function Old() {}
+        Old.prototype._version = 3;
+        Old.prototype.run = function () { return 1; };
+        function use() { const w = new W(); const { buf } = w; return buf; }
+        module.exports = { W, Old, use };
+    "#;
+    let result = fixture::package_result_with_metadata(
+        ShippedLanguage::JavaScript,
+        vec![("index.js", source)],
+        None,
+        Some((
+            "package.json",
+            r#"{"name":"beacon","version":"1.0.0","main":"index.js"}"#,
+        )),
+    )
+    .expect("package");
+    let found = result.publication();
+    found.validate_facts().expect("member facts");
+    for (from, to) in [
+        ("W/read", "W/buf"),
+        ("W/read", "W/size"),
+        ("use", "W/buf"),
+        ("W/wrapped", "W/buf"),
+        ("W/quoted", "W/buf"),
+    ] {
+        assert!(
+            found
+                .edges
+                .iter()
+                .any(|edge| edge.kinds == [EdgeKind::Reads]
+                    && declaration_ends_with(edge.from.as_str(), from)
+                    && declaration_ends_with(edge.to.as_str(), to)),
+            "{from} reads {to}"
+        );
+    }
+    assert!(
+        !found
+            .edges
+            .iter()
+            .any(|edge| edge.kinds == [EdgeKind::Reads]
+                && declaration_ends_with(edge.from.as_str(), "W/computed")
+                && declaration_ends_with(edge.to.as_str(), "W/buf"))
+    );
+    for name in ["Old/_version", "Old/run"] {
+        assert!(
+            found
+                .declarations
+                .iter()
+                .any(|row| declaration_ends_with(row.symbol.as_str(), name)),
+            "{name}"
+        );
+    }
+}
