@@ -5930,29 +5930,35 @@ impl RiftMcp {
             return cached.continuation(uri, page, output);
         }
         let mut map = cached.map.clone();
+        let roots = match &self.peers {
+            Some(peers) => peers.indexed_roots().await,
+            None => current
+                .preparation
+                .is_none()
+                .then(|| self.root.clone())
+                .into_iter()
+                .collect(),
+        };
+        // Publication and a filesystem check can occupy the entire blocking
+        // pool. Resolve all served paths in the worktree read itself.
         let root = self.root.clone();
-        let (worktrees, stored) = self
+        let (worktrees, stored, indexed) = self
             .lanes
             .read
             .run("map worktrees", move || {
+                let indexed = roots
+                    .into_iter()
+                    .filter_map(|path| std::fs::canonicalize(path).ok())
+                    .collect();
                 let worktrees = match rift_history::Repository::open(&root) {
                     Ok(repository) => repository.worktrees()?,
-                    Err(_) => return Ok((Vec::new(), Vec::new())),
+                    Err(_) => return Ok((Vec::new(), Vec::new(), indexed)),
                 };
                 let stored = crate::index_management::worktree_states(&root)?;
-                Ok((worktrees, stored))
+                Ok((worktrees, stored, indexed))
             })
             .await
             .map_err(|error| error.mcp().tool_error(wire::ErrorPhase::Read))?;
-        let indexed = match &self.peers {
-            Some(peers) => peers.indexed_roots().await,
-            None => tokio::fs::canonicalize(&self.root)
-                .await
-                .ok()
-                .into_iter()
-                .filter(|_| current.preparation.is_none())
-                .collect(),
-        };
         let places = match &self.peers {
             Some(peers) => peers.indexed_places().await,
             None => None,
@@ -5979,9 +5985,17 @@ impl RiftMcp {
         }
         resource::map_answer(uri, &map, output)
     }
+
     /// Refuses cached workspace resources after their root disappears.
     async fn ensure_workspace_root(&self) -> Result<(), ErrorData> {
-        match tokio::fs::metadata(&self.root).await {
+        let root = self.root.clone();
+        let metadata = self
+            .lanes
+            .read
+            .run("map workspace root", move || Ok(std::fs::metadata(root)))
+            .await
+            .map_err(|error| error.mcp().tool_error(wire::ErrorPhase::Read))?;
+        match metadata {
             Ok(metadata) if metadata.is_dir() => Ok(()),
             Ok(_) => errors::server::read_not_found()
                 .path(&self.root)
@@ -10733,6 +10747,41 @@ done
             failure.is_err(),
             "a Git read cannot succeed from the older snapshot"
         );
+        Ok(())
+    }
+
+    /// On a current-thread runtime only blocking work starts a thread. Count
+    /// that work on a fresh runtime so startup cannot leave an idle thread.
+    #[test]
+    fn the_map_reads_worktrees_without_a_blocking_thread() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        rift_history::fixture::init(directory.path());
+        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        super::hermetic_workspace(directory.path(), "")?;
+        rift_history::fixture::commit_all(directory.path(), "introduce beacon");
+        let setup = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let mut assembled = setup.block_on(unsupervised_server(directory.path()))?;
+        let server = &mut assembled.server;
+        setup.block_on(server.lexical_committed())?;
+        let peers = assembled.context.peers.clone().ok_or("served checkout")?;
+        for serving in [Some(peers), None] {
+            server.peers = serving;
+            let threads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let started = Arc::clone(&threads);
+            let reader = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .on_thread_start(move || {
+                    started.fetch_add(1, Ordering::Relaxed);
+                })
+                .build()?;
+            let answer = reader.block_on(server.read_map("rift://map", OutputPolicy::All))?;
+            let map: serde_json::Value =
+                serde_json::from_str(&resource_json_text(&answer, "rift://map")?)?;
+            assert_eq!(map["worktrees"][0]["state"]["state"], "indexed");
+            assert_eq!(threads.load(Ordering::Relaxed), 0);
+        }
         Ok(())
     }
 

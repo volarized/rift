@@ -30,7 +30,7 @@ pub(crate) const CONFIGURATION_PARENTS_MAX: usize =
 /// variable naming a key is malformed or names no key; or when a value breaks
 /// a documented bound.
 pub fn load_configuration(root: &Path) -> Result<WorkspaceConfiguration, RiftError> {
-    load(None, root, &ConfigurationEnvironment::from_process())
+    load(None, root, &mut ProjectConfigurations::from_process())
 }
 
 /// Reads the settings that identify a linked checkout's history stores and select
@@ -117,7 +117,7 @@ fn keep_settings(table: &mut dyn toml_edit::TableLike, keys: &[&str]) {
 /// # Errors
 /// As [`load_configuration`], without environment overrides.
 pub fn validate_configuration_file(root: &Path) -> Result<(), RiftError> {
-    load(None, root, &ConfigurationEnvironment::default()).map(drop)
+    load(None, root, &mut ProjectConfigurations::default()).map(drop)
 }
 
 /// Where a workspace sees one project it loads: the workspace root, and the
@@ -142,11 +142,62 @@ pub fn load_configuration_within(
     origin: ProjectOrigin<'_>,
     root: &Path,
 ) -> Result<WorkspaceConfiguration, RiftError> {
-    load(
-        Some(origin),
-        root,
-        &ConfigurationEnvironment::from_process(),
-    )
+    ProjectConfigurations::from_process().within(origin, root)
+}
+
+/// One pass over projects, with one environment. Sibling projects often
+/// inherit the same document. Keep just its last accepted contents and the
+/// defaults. Paths, profile membership and the document itself are read live.
+#[derive(Default)]
+pub(crate) struct ProjectConfigurations {
+    environment: ConfigurationEnvironment,
+    parent: Option<(String, Box<WorkspaceConfiguration>)>,
+    defaults: Option<Box<WorkspaceConfiguration>>,
+}
+
+impl ProjectConfigurations {
+    pub(crate) fn from_process() -> Self {
+        Self {
+            environment: ConfigurationEnvironment::from_process(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn within(
+        &mut self,
+        origin: ProjectOrigin<'_>,
+        root: &Path,
+    ) -> Result<WorkspaceConfiguration, RiftError> {
+        load(Some(origin), root, self)
+    }
+
+    fn inherited(
+        &mut self,
+        file: &str,
+        document: Option<&str>,
+    ) -> Result<&WorkspaceConfiguration, RiftError> {
+        let Some(raw) = document else {
+            return Ok(match &mut self.defaults {
+                Some(settings) => settings,
+                empty => empty.insert(Box::new(accept_workspace(file, None, &self.environment)?)),
+            });
+        };
+        if self
+            .parent
+            .as_ref()
+            .is_some_and(|(previous, _)| previous != raw)
+        {
+            self.parent = None;
+        }
+        let (_, settings) = match &mut self.parent {
+            Some(accepted) => accepted,
+            empty => {
+                let settings = accept_workspace(file, document, &self.environment)?;
+                empty.insert((raw.to_owned(), Box::new(settings)))
+            }
+        };
+        Ok(settings)
+    }
 }
 
 /// Loads the project at `root`; a refusal names its file as `origin` sees it,
@@ -154,7 +205,7 @@ pub fn load_configuration_within(
 fn load(
     origin: Option<ProjectOrigin<'_>>,
     root: &Path,
-    environment: &ConfigurationEnvironment,
+    projects: &mut ProjectConfigurations,
 ) -> Result<WorkspaceConfiguration, RiftError> {
     let normalized = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let root = normalized.as_path();
@@ -183,18 +234,20 @@ fn load(
         error
     };
     if configuration_root == root {
-        return accept_root(root, &named, document.as_deref(), environment).map_err(located);
+        return accept_root(root, &named, document.as_deref(), &projects.environment)
+            .map_err(located);
     }
-    let configuration =
-        accept_workspace(&named, document.as_deref(), environment).map_err(located)?;
+    let configuration = projects
+        .inherited(&named, document.as_deref())
+        .map_err(located)?;
     let selected =
         std::fs::canonicalize(root).map_err(|error| profile_invalid("", &error.to_string()))?;
-    let profiles = profile_roots(configuration_root, &configuration)?;
+    let profiles = profile_roots(configuration_root, configuration)?;
     profiles
         .into_iter()
         .find(|(_, path)| *path == selected)
         .and_then(|(name, _)| configuration.for_profile(&name))
-        .map_or_else(|| accept_workspace(&named, None, environment), Ok)
+        .map_or_else(|| projects.inherited(&named, None).cloned(), Ok)
 }
 
 /// A working copy edit must never be attributed to the commit it replaced.
@@ -443,6 +496,12 @@ fn read_document(root: &Path, named: &str) -> Result<Option<String>, RiftError> 
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Workspace configurations this thread checked, including the defaults.
+    pub(crate) static ACCEPTANCES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Accepts one workspace configuration: the document and variables, then
 /// every value bound, the history release patterns, and the log capture
 /// filter. A refusal of a bound names the variables that overrode a key, since
@@ -457,6 +516,8 @@ fn accept_workspace(
     document: Option<&str>,
     environment: &ConfigurationEnvironment,
 ) -> Result<WorkspaceConfiguration, RiftError> {
+    #[cfg(test)]
+    ACCEPTANCES.set(ACCEPTANCES.get() + 1);
     let shipped: Vec<String> = rift_syntax::definitions()
         .iter()
         .map(|definition| definition.shipped().language().identity_segment())

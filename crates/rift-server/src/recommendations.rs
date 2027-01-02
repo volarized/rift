@@ -636,6 +636,7 @@ fn decisions(
         .collect();
     let mut recommendations = Vec::new();
     let mut pending = Vec::new();
+    let mut configurations = crate::configuration::ProjectConfigurations::from_process();
     for ((project, language), origin) in projects {
         let relative = project_name(root, &project);
         let nested;
@@ -643,7 +644,7 @@ fn decisions(
             primary
         } else {
             let written = written_project(root, primary, registered, &project);
-            nested = crate::load_configuration_within(
+            nested = configurations.within(
                 crate::ProjectOrigin {
                     workspace: root,
                     written: &written,
@@ -1319,6 +1320,44 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn map_recommendations_accept_the_shared_document_and_defaults_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        for folder in [".git", "app", "docs", "tools"] {
+            std::fs::create_dir(root.join(folder))?;
+        }
+        std::fs::write(
+            root.join("rift.toml"),
+            "[profiles.docs]\nroot = 'docs'\n[profiles.docs.languages.python]\nlsp.embedded = 'ty'\n",
+        )?;
+        let projects = project_entries(
+            &root,
+            &[
+                ("app", "python", "app/main.py"),
+                ("docs", "python", "docs/check.py"),
+                ("tools", "python", "tools/build.py"),
+            ],
+        );
+        crate::configuration::ACCEPTANCES.set(0);
+        let rows = decisions(
+            &root,
+            &WorkspaceConfiguration::default(),
+            projects,
+            &BTreeMap::new(),
+            RecommendationSelection::Complete,
+            None,
+        )?;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].status, LspRecommendationStatus::Configured);
+        for row in [&rows[0], &rows[2]] {
+            assert_ne!(row.status, LspRecommendationStatus::Configured);
+        }
+        assert_eq!(crate::configuration::ACCEPTANCES.get(), 2);
+        Ok(())
     }
 
     #[test]
