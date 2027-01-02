@@ -4,6 +4,7 @@
 //! established owner and source path backwards through paired changes. Co-change
 //! counts the owners captured at the commits, independently of the served tree.
 
+use std::borrow::Borrow;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -11,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use rift_error::errors;
 use rift_history::{Repository, ResolvedRevision};
 use rift_history_store::edges::{CoChangeTally, edge_commit};
-use rift_history_store::{StoreReader, StoreReads, StoredCommit};
+use rift_history_store::{StoreReader, StoreReads, StoreSnapshots, StoredCommit};
 use rift_index::SymbolMatch;
 use rift_protocol::change::ChangeKind;
 use rift_protocol::configuration::{HistoryConfiguration, HistoryStrategy};
@@ -64,6 +65,21 @@ impl StoredHistory {
     /// Opens one read connection to the store.
     pub(crate) fn connect(&self) -> Result<StoreReads, RiftError> {
         self.reader.connect()
+    }
+
+    /// Opens the history snapshot for one answer.
+    pub(crate) fn read_snapshot<T>(
+        &self,
+        snapshots: &StoreSnapshots,
+        answer: impl FnOnce(&mut StoreReads, bool) -> Result<T, RiftError>,
+    ) -> Result<T, RiftError> {
+        snapshots.read(&self.reader, answer)
+    }
+
+    /// Whether this answer already read the store after its readiness check.
+    #[must_use]
+    pub fn has_snapshot(&self, snapshots: &StoreSnapshots) -> bool {
+        snapshots.contains(&self.reader)
     }
 
     /// How far the history task's latest fill has got, which the task records
@@ -272,28 +288,27 @@ impl std::fmt::Debug for StoredHistory {
 
 /// Per-request timeline composition over one served revision.
 #[derive(Debug)]
-pub(crate) struct SymbolTimelines {
+pub(crate) struct SymbolTimelines<R> {
     _span: rift_tracing::Span,
-    source: StoredTimelines,
+    source: StoredTimelines<R>,
 }
 
-impl SymbolTimelines {
-    /// Opens the workspace repository and resolves where timelines start:
-    /// the served commit for a revision read, `HEAD` for a current-tree
-    /// read. An attached contribution store supplies every comparison.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`]: `unsupported` when `[providers.history]` is
-    /// disabled, the version-control fault when the workspace has no
-    /// repository or its head does not resolve, the store fault when the
-    /// attached store cannot be read, and the refusal of a revision whose
-    /// history the store does not hold.
-    pub(crate) fn open(
-        root: &Path,
+/// The repository and history selection that start the timelines of a graph.
+pub(crate) struct TimelineStart<'a> {
+    root: &'a Path,
+    history: &'a HistoryConfiguration,
+    stored: &'a StoredHistory,
+    start: ResolvedRevision,
+    revision_read: bool,
+    span: rift_tracing::Span,
+}
+
+impl<'a> TimelineStart<'a> {
+    pub(crate) fn resolve(
+        root: &'a Path,
         revision: Option<&RevisionId>,
-        history: &HistoryConfiguration,
-        store: Option<&StoredHistory>,
+        history: &'a HistoryConfiguration,
+        store: Option<&'a StoredHistory>,
     ) -> Result<Self, RiftError> {
         if !history.enabled {
             return errors::server::read_unsupported()
@@ -322,13 +337,106 @@ impl SymbolTimelines {
                 .capability("symbol history requires an attached contribution store")
                 .error()
         })?;
-        let source = StoredTimelines::open(stored, &start, (root, history), revision.is_some())?;
         Ok(Self {
-            _span: span,
-            source,
+            root,
+            history,
+            stored,
+            start,
+            revision_read: revision.is_some(),
+            span,
         })
     }
 
+    pub(crate) fn read<T>(
+        self,
+        snapshots: &StoreSnapshots,
+        project: impl FnOnce(SymbolTimelines<&StoreReads>) -> Result<T, RiftError>,
+    ) -> Result<T, RiftError> {
+        self.stored.read_snapshot(snapshots, |reads, first_read| {
+            if first_read && !self.revision_read {
+                self.stored.require_ready(reads, self.root)?;
+            }
+            let start = self.select_start(reads, first_read)?;
+            project(self.timelines(&*reads, start))
+        })
+    }
+
+    /// Picks the chain head for current selective history, or the served commit.
+    /// An excluded revision is refused after the fill settles. A revision read
+    /// also refuses a commit whose analysis failed, with its stored reason.
+    fn select_start(
+        &self,
+        reads: &mut StoreReads,
+        first_read: bool,
+    ) -> Result<Option<String>, RiftError> {
+        let start = match (self.stored.strategy, self.revision_read) {
+            (HistoryStrategy::Selective, false) => reads.chain_head()?,
+            _ => Some(self.start.commit_id()),
+        };
+        let Some(id) = &start else {
+            (self.stored.lagging)();
+            return Ok(None);
+        };
+        if self.revision_read {
+            if !holds(reads, id)? {
+                if first_read {
+                    // The fill may have completed since the first read. Restart before
+                    // accepting any rows into the answer.
+                    *reads = self.stored.reader.snapshot()?;
+                    self.stored.require_ready(reads, self.root)?;
+                }
+                refuse_unkept(reads, id, self.history)?;
+            }
+            refuse_unanalyzed(reads, id)?;
+        } else if !holds(reads, id)? {
+            (self.stored.lagging)();
+        }
+        Ok(start)
+    }
+
+    fn timelines<R: Borrow<StoreReads>>(
+        self,
+        reads: R,
+        start: Option<String>,
+    ) -> SymbolTimelines<R> {
+        SymbolTimelines {
+            _span: self.span,
+            source: StoredTimelines {
+                reads,
+                first_parent: self.stored.strategy == HistoryStrategy::Everything,
+                start,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+impl SymbolTimelines<StoreReads> {
+    /// Opens the workspace repository and resolves where timelines start:
+    /// the served commit for a revision read, `HEAD` for a current-tree
+    /// read. An attached contribution store supplies every comparison.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`]: `unsupported` when `[providers.history]` is
+    /// disabled, the version-control fault when the workspace has no
+    /// repository or its head does not resolve, the store fault when the
+    /// attached store cannot be read, and the refusal of a revision whose
+    /// history the store does not hold.
+    pub(crate) fn open(
+        root: &Path,
+        revision: Option<&RevisionId>,
+        history: &HistoryConfiguration,
+        store: Option<&StoredHistory>,
+    ) -> Result<Self, RiftError> {
+        let timeline = TimelineStart::resolve(root, revision, history, store)?;
+        let mut reads = timeline.stored.reader.snapshot()?;
+        let start = timeline.select_start(&mut reads, true)?;
+        Ok(timeline.timelines(reads, start))
+    }
+}
+
+impl<R: Borrow<StoreReads>> SymbolTimelines<R> {
     /// Composes one symbol's history over every file its declarations live in: one
     /// timeline per distinct path and qualified name among `bindings`, its commit edges
     /// merged newest first, edges of one time keeping their binding order, then the
@@ -342,6 +450,7 @@ impl SymbolTimelines {
         &mut self,
         bindings: &[SymbolMatch<'_>],
         identity: SymbolAddress,
+        check: &impl Fn() -> Result<(), RiftError>,
     ) -> Result<SymbolHistory, RiftError> {
         let mut composed = BTreeSet::new();
         let mut merged = PathTimeline::complete();
@@ -353,9 +462,9 @@ impl SymbolTimelines {
             if !composed.insert(key) {
                 continue;
             }
-            merged.absorb(self.source.timeline(*matched, &identity)?);
+            merged.absorb(self.source.timeline(*matched, &identity, check)?);
         }
-        self.answer(identity, merged)
+        self.answer(identity, merged, check)
     }
 
     /// The wire history of `identity` from its composed timeline: commit edges newest
@@ -364,6 +473,7 @@ impl SymbolTimelines {
         &self,
         identity: SymbolAddress,
         timeline: PathTimeline,
+        check: &impl Fn() -> Result<(), RiftError>,
     ) -> Result<SymbolHistory, RiftError> {
         let PathTimeline {
             mut edges,
@@ -385,7 +495,7 @@ impl SymbolTimelines {
             )
         });
         let mut tally = CoChangeTally::new(identity.clone());
-        self.source.count_co_changes(&touched, &mut tally)?;
+        self.source.count_co_changes(&touched, &mut tally, check)?;
         let co_changes = tally.into_edges();
         edges.extend(co_changes);
         if !complete {
@@ -436,60 +546,16 @@ impl PathTimeline {
 /// Timelines read from the history store: one read connection, and the
 /// held commit they start at.
 #[derive(Debug)]
-struct StoredTimelines {
-    reads: StoreReads,
+struct StoredTimelines<R> {
+    reads: R,
     first_parent: bool,
     start: Option<String>,
 }
 
-impl StoredTimelines {
-    /// Opens one read connection and settles where the timelines start.
-    ///
-    /// Under `everything` they start at the served commit. Under `selective`
-    /// a current-tree read starts at the newest release the store holds and
-    /// a revision read at the served commit when it is a held release. A
-    /// current-tree read whose start the store does not hold answers no edge
-    /// and asks the history task to fill.
-    ///
-    /// A revision read at a commit the store does not hold is refused: with the fill's
-    /// progress while that runs, and then with the selection that leaves the commit out.
-    /// One at a commit whose analysis failed is refused with the reason; a current-tree
-    /// read goes on to the commits before it.
-    fn open(
-        stored: &StoredHistory,
-        served: &ResolvedRevision,
-        (root, history): (&Path, &HistoryConfiguration),
-        revision_read: bool,
-    ) -> Result<Self, RiftError> {
-        let reads = stored.connect()?;
-        let start = match (stored.strategy, revision_read) {
-            (HistoryStrategy::Selective, false) => reads.chain_head()?,
-            _ => Some(served.commit_id()),
-        };
-        let held = match &start {
-            Some(start) => holds(&reads, start)?,
-            None => false,
-        };
-        if revision_read && let Some(start) = &start {
-            if !held {
-                stored.require_ready(&reads, root)?;
-                refuse_unkept(&reads, start, history)?;
-            }
-            refuse_unanalyzed(&reads, start)?;
-        }
-        if !held && !revision_read {
-            (stored.lagging)();
-        }
-        Ok(Self {
-            reads,
-            first_parent: stored.strategy == HistoryStrategy::Everything,
-            start,
-        })
-    }
-
+impl<R: Borrow<StoreReads>> StoredTimelines<R> {
     /// The commit before the unanalyzed commit `id`, where the store reaches past it.
     fn base_of_unanalyzed(&self, id: &str) -> Result<Option<String>, RiftError> {
-        let failed = self.reads.unanalyzed(id)?;
+        let failed = self.reads.borrow().unanalyzed(id)?;
         Ok(failed
             .filter(|failed| !failed.boundary)
             .and_then(|failed| failed.base))
@@ -502,6 +568,7 @@ impl StoredTimelines {
         &self,
         matched: SymbolMatch<'_>,
         identity: &SymbolAddress,
+        check: &impl Fn() -> Result<(), RiftError>,
     ) -> Result<PathTimeline, RiftError> {
         let mut timeline = PathTimeline {
             edges: Vec::new(),
@@ -515,12 +582,14 @@ impl StoredTimelines {
         let mut path = matched.file.path().as_str().to_owned();
         let mut next = Some(start);
         let mut incomplete = false;
+        let reads = self.reads.borrow();
         loop {
             let Some(id) = next else {
                 timeline.complete = !incomplete;
                 break;
             };
-            let Some(commit) = self.reads.commit(&id)? else {
+            check()?;
+            let Some(commit) = reads.commit(&id)? else {
                 next = self.base_of_unanalyzed(&id)?;
                 if next.is_none() {
                     break;
@@ -529,10 +598,7 @@ impl StoredTimelines {
                 continue;
             };
             incomplete |= !commit.complete;
-            for record in self
-                .reads
-                .contribution_changes_for(&commit, &identity, &path)?
-            {
+            for record in reads.contribution_changes_for(&commit, &identity, &path)? {
                 let selected = record
                     .change
                     .after
@@ -616,13 +682,12 @@ impl StoredTimelines {
         (identity, path): (&SymbolAddress, &str),
         incomplete: &mut bool,
     ) -> Result<bool, RiftError> {
-        let here = self
-            .reads
-            .contribution_changes_for(commit, identity, path)?;
+        let reads = self.reads.borrow();
+        let here = reads.contribution_changes_for(commit, identity, path)?;
         if here.iter().any(|record| record.change.before.is_some()) {
             return Ok(false);
         }
-        let everywhere = self.reads.contribution_changes_of(commit, identity)?;
+        let everywhere = reads.contribution_changes_of(commit, identity)?;
         let unknown = everywhere
             .iter()
             .any(|record| record.change.kind == ChangeKind::Removed);
@@ -645,21 +710,22 @@ impl StoredTimelines {
         &self,
         touched: &[StoredCommit],
         tally: &mut CoChangeTally,
+        check: &impl Fn() -> Result<(), RiftError>,
     ) -> Result<(), RiftError> {
         if !self.first_parent {
             return Ok(());
         }
         for commit in touched {
-            let owners = self.reads.changed_owners(commit)?;
+            check()?;
+            let owners = self.reads.borrow().changed_owners(commit)?;
             tally.count_commit(&owners);
         }
         Ok(())
     }
 }
 
-/// Refuses a read at the commit `id`, which the store did not hold before the fill was seen
-/// to have ended, naming the selection that leaves it out. The fill may have written the
-/// commit in between, so the store is asked once more.
+/// Refuses a read at a commit the ready store does not hold, naming the selection
+/// that leaves it out.
 fn refuse_unkept(
     reads: &StoreReads,
     id: &str,
@@ -860,7 +926,11 @@ pub(crate) mod tests {
             .symbols("beacon_one")
             .map_err(|error| error.to_string())?;
         let timeline = timelines
-            .symbol_timeline(&matches[..1], timeline_identity(service, matches[0])?)
+            .symbol_timeline(
+                &matches[..1],
+                timeline_identity(service, matches[0])?,
+                &|| Ok(()),
+            )
             .map_err(|error| error.to_string())?;
         Ok(timeline)
     }
@@ -1008,7 +1078,11 @@ pub(crate) mod tests {
             .symbols(name)
             .map_err(|error| error.to_string())?;
         let timeline = timelines
-            .symbol_timeline(&matches[..1], timeline_identity(service, matches[0])?)
+            .symbol_timeline(
+                &matches[..1],
+                timeline_identity(service, matches[0])?,
+                &|| Ok(()),
+            )
             .map_err(|error| error.to_string())?;
         Ok(timeline)
     }
@@ -1056,6 +1130,58 @@ pub(crate) mod tests {
         assert_eq!(author, Some("Rift Fixture"));
 
         assert_eq!(lagged.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_history_timeline_keeps_its_commits_and_co_changes_during_a_trim() -> TestResult {
+        let (directory, service) = shared_path_fixture()?;
+        let root = directory.path();
+        let folder = tempfile::tempdir()?;
+        let history = HistoryConfiguration::default();
+        let store = filled_store(root, folder.path(), &history)?;
+        let (stored, _) = stored(&store, HistoryStrategy::Everything);
+        stored.progress().record_plan(2, 0);
+        service.attach_history_store(&stored);
+        let expected = stored_timeline(root, &service, &history, &stored, "beacon_one")?;
+        assert!(
+            expected
+                .edges
+                .iter()
+                .any(|edge| edge_commit(edge).is_some())
+        );
+        assert!(
+            expected
+                .edges
+                .iter()
+                .any(|edge| edge_commit(edge).is_none())
+        );
+        let snapshots = StoreSnapshots::default();
+        let params =
+            serde_json::from_value(serde_json::json!({"target": "commit", "query": "grow"}))?;
+        assert!(
+            !service
+                .search_commit_snapshot(&params, crate::SearchRows::Every, &snapshots, &|| Ok(()))?
+                .results
+                .is_empty()
+        );
+
+        stored.progress().record(2, 0, None, true);
+        assert!(!stored.ready(root)?);
+        let mut filler = store.filler()?.ok_or("missing filler")?;
+        assert!(filler.trim(&BTreeSet::new())? > 0);
+
+        let matches = service.index().symbols("beacon_one")?;
+        let identity = timeline_identity(&service, matches[0])?;
+        let answer = TimelineStart::resolve(root, None, &history, Some(&stored))?
+            .read(&snapshots, |mut timelines| {
+                timelines.symbol_timeline(&matches[..1], identity, &|| Ok(()))
+            })?;
+        assert_eq!(answer, expected);
+        drop(snapshots);
+        stored.progress().record_trimmed();
+        let fresh = stored_timeline(root, &service, &history, &stored, "beacon_one")?;
+        assert!(fresh.edges.is_empty());
         Ok(())
     }
 
@@ -1110,8 +1236,17 @@ pub(crate) mod tests {
         if bindings.is_empty() {
             return Ok(None);
         }
-        let mut timelines = service.symbol_timelines()?;
-        Ok(Some(timelines.symbol_timeline(&bindings, id)?))
+        let mut timelines = SymbolTimelines::open(
+            service.index().root(),
+            service.revision(),
+            service.history_configuration(),
+            service.stored_history(),
+        )?;
+        Ok(Some(timelines.symbol_timeline(
+            &bindings,
+            id,
+            &|| Ok(()),
+        )?))
     }
 
     /// A symbol declared twice in one file answers one timeline over both declarations:

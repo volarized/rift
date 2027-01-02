@@ -30,6 +30,7 @@ enum Retrieval {
     Whole,
     Parts,
     MovingPages,
+    MovingHistory,
     Staged,
 }
 
@@ -360,8 +361,24 @@ impl RecordingUpstream {
             });
             retrieval["view"] = json!({"id": capture, "expires_at": "2099-01-01T00:00:00Z"});
         }
+        let generation = usize::from(call > 0);
+        if self.retrieval == Retrieval::MovingHistory {
+            retrieval["results"] = json!([{"hit":{"target":"commit", "commit":{
+                "revision":"a".repeat(40),
+                "message": if generation == 0 { "before trim" } else { "after trim" },
+                "author":{"name":"Fixture", "email":"fixture@rift.invalid"},
+                "timestamp":"2026-01-01T00:00:00Z", "paths":[]
+            }}}]);
+            retrieval["pagination"]["total"] = json!(1);
+        }
         let text_revision = self.text_revision(&retrieval);
         let mut result = CallToolResult::structured(retrieval);
+        if self.retrieval == Retrieval::MovingHistory {
+            result.meta.get_or_insert_default().insert(
+                crate::server::candidates::RETRIEVAL_HISTORY_KEY.to_owned(),
+                json!(["primary", generation]),
+            );
+        }
         if let Some(context) = &self.selected_context {
             result.meta.get_or_insert_default().insert(
                 crate::server::candidates::RETRIEVAL_CONTEXT_KEY.to_owned(),
@@ -1582,6 +1599,38 @@ async fn test_combined_query_pages_read_the_context_they_name() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_history_change_restarts_every_service_of_a_combined_query() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api(primary.path(), registered.path())?;
+    let changing = RecordingUpstream {
+        retrieval: Retrieval::MovingHistory,
+        ..RecordingUpstream::default()
+    };
+    let (local, _local_connection) = connect_upstream(&proxy, changing).await?;
+    let (_api, _api_connection) = connect_recording_upstream(&proxy.backends["api"]).await?;
+    let statement = "SELECT ?message ?symbol {
+        { SERVICE :search { ?a :target 'commit'; :query 'first'; :hit ?one .
+            ?one :commit ?first . ?first :message ?message } }
+        UNION { SERVICE :search { ?b :target 'symbol'; :context 'project=api';
+            :pattern 'beacon'; :symbol ?symbol } }
+        UNION { SERVICE :search { ?c :target 'commit'; :query 'second'; :hit ?two .
+            ?two :commit ?second . ?second :message ?message } }
+    }";
+    let request = CallToolRequestParams::new("search")
+        .with_arguments(serde_json::from_value(json!({"query": statement}))?);
+    let CallToolResponse::Complete(result) = proxy.query_forward(&request).await?? else {
+        return Err("expected a complete result".into());
+    };
+    let answer = result.structured_content.ok_or("typed query result")?;
+    let bindings = answer["answer"]["bindings"].as_array().ok_or("bindings")?;
+    assert_eq!(bindings.len(), 3);
+    assert!(!answer.to_string().contains("before trim"));
+    assert_eq!(tools(&local), ["search_retrieval"; 4]);
+    Ok(())
+}
+
 /// Two services that exchange their contexts read the same producer revisions in another
 /// order, and the answer follows the order.
 #[tokio::test]
@@ -2706,7 +2755,7 @@ async fn a_changed_index_restarts_both_staged_services_from_the_first() -> TestR
             continue;
         }
         let rows = rows?;
-        let (rows, _) = rows.map_err(|error| format!("{error:?}"))?;
+        let (rows, _, _) = rows.map_err(|error| format!("{error:?}"))?;
         assert_eq!(rows.len(), 2);
         for service in rows {
             let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &service.results[0].hit

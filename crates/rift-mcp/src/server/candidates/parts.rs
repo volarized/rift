@@ -16,6 +16,8 @@ use crate::output::{Json, ToolFailure};
 
 pub(crate) const RETRIEVAL_CONTEXT_KEY: &str = "rift/retrieval-context";
 
+pub(crate) const RETRIEVAL_HISTORY_KEY: &str = "rift/retrieval-history";
+
 pub(crate) const RETRIEVAL_AFTER_KEY: &str = "rift/retrieval-after";
 
 /// The largest prefix of the remaining rows that fits one encoded message. The offset
@@ -171,6 +173,25 @@ impl Drop for RetrievalLease {
 }
 
 impl RiftMcp {
+    async fn retrieval_workspace(
+        &self,
+        params: &SearchParams,
+    ) -> Result<super::super::ResolvedWorkspace, ToolFailure> {
+        let deadline = self.request_deadline().await;
+        // A search of the current files raises their refusal itself, in `graph_search`; one of
+        // a commit or of the staged files answers beside it.
+        let phase = wire::ErrorPhase::Read;
+        let read = super::super::StoreRead::Unread;
+        if params.target == rift_protocol::read::SearchParamsTarget::Commit {
+            self.commit_workspace().await
+        } else if params.change.is_some() && params.view.is_none() {
+            // The comparison starts the tool clock once both checkouts are ready.
+            self.wait_for_publication(phase, deadline, read).await
+        } else {
+            self.published_for_answer(phase, deadline, read).await
+        }
+    }
+
     /// Reads one encoded part of a page, keeping transport captures separate from user views.
     pub(in crate::server) async fn retrieval_response(
         &self,
@@ -183,19 +204,7 @@ impl RiftMcp {
             views: Arc::clone(&self.retrieval_views),
             id: params.view.clone().or_else(|| capture.clone()),
         };
-        let deadline = self.request_deadline().await;
-        // A search of the current files raises their refusal itself, in `graph_search`; one of
-        // a commit or of the staged files answers beside it.
-        let phase = wire::ErrorPhase::Read;
-        let read = super::super::StoreRead::Unread;
-        let resolved = if params.target == rift_protocol::read::SearchParamsTarget::Commit {
-            self.commit_workspace().await?
-        } else if params.change.is_some() && params.view.is_none() {
-            // The comparison starts the tool clock once both checkouts are ready.
-            self.wait_for_publication(phase, deadline, read).await?
-        } else {
-            self.published_for_answer(phase, deadline, read).await?
-        };
+        let resolved = self.retrieval_workspace(&params).await?;
         let owner = resolved
             .published
             .reads
@@ -204,18 +213,11 @@ impl RiftMcp {
             .clone();
         let views = Arc::clone(&self.retrieval_views);
         let staged = params.revision.as_ref() == Some(&Revision::staged());
-        let stat = if staged {
-            Some(self.staged_index_stat().await?)
+        let source_state = if staged {
+            Some(self.retrieval_source_state(&resolved).await?)
         } else {
             None
         };
-        let source_state = stat.map(|index| rift_server::StagedSourceState {
-            index,
-            configuration: match &resolved.published.configuration.file_state {
-                crate::validation::ConfigurationFileState::Captured { stat, .. } => Some(*stat),
-                crate::validation::ConfigurationFileState::MissingOrUnreadable => None,
-            },
-        });
         if let Some(capture) = capture.as_ref().or(params.view.as_ref()).filter(|_| staged)
             && let Some(source_state) = source_state
             && let Err(reason) = views.source_state(capture, &self.root, &owner, source_state)
@@ -237,9 +239,19 @@ impl RiftMcp {
             );
             return retrieval_part(&answer, &publication, 0, limit).map_err(read_failure);
         }
-        let (answer, publication) = if staged {
-            self.staged_retrieval(params, &resolved, (stat.flatten(), capture.as_ref()))
+        let history = (resolved.read == super::super::StoreRead::Commits)
+            .then(|| Arc::new(rift_history_store::StoreSnapshots::default()));
+        let (answer, publication) = if let Some(history) = &history {
+            super::super::GRAPH_HISTORY
+                .scope(Arc::clone(history), self.graph_search(params))
                 .await?
+        } else if staged {
+            self.staged_retrieval(
+                params,
+                &resolved,
+                (source_state.and_then(|state| state.index), capture.as_ref()),
+            )
+            .await?
         } else {
             self.graph_search(params).await?
         };
@@ -248,19 +260,15 @@ impl RiftMcp {
         let mut answer = answer;
         crate::output::Render::log_warnings(&mut answer);
         let available = matches!(&answer, SearchReadResult::Results(_));
-        let limits = views.limits_for(
-            &resolved
-                .published
-                .configuration
-                .search_configuration()
-                .query,
-        );
+        let configuration = resolved.published.configuration.search_configuration();
+        let limits = views.limits_for(&configuration.query);
         let root = self.root.clone();
         let (result, created, next) = self
             .lanes
             .read
             .run_while_awaited("retrieval parts", move |ended| {
-                retain_retrieval_parts(
+                let (limit, evidence) = history_evidence(history.as_deref(), limit)?;
+                let (mut result, created, next) = retain_retrieval_parts(
                     (answer, publication),
                     (limit, ended),
                     views,
@@ -268,7 +276,14 @@ impl RiftMcp {
                     key,
                     (source_state, staged, capture, resolved.published.revision),
                     limits,
-                )
+                )?;
+                if let Some(evidence) = evidence {
+                    result
+                        .meta
+                        .get_or_insert_default()
+                        .insert(RETRIEVAL_HISTORY_KEY.to_owned(), evidence);
+                }
+                Ok((result, created, next))
             })
             .await
             .map_err(read_failure)?;
@@ -376,6 +391,19 @@ impl RiftMcp {
         })
     }
 
+    async fn retrieval_source_state(
+        &self,
+        resolved: &super::super::ResolvedWorkspace,
+    ) -> Result<rift_server::StagedSourceState, ToolFailure> {
+        Ok(rift_server::StagedSourceState {
+            index: self.staged_index_stat().await?,
+            configuration: match &resolved.published.configuration.file_state {
+                crate::validation::ConfigurationFileState::Captured { stat, .. } => Some(*stat),
+                crate::validation::ConfigurationFileState::MissingOrUnreadable => None,
+            },
+        })
+    }
+
     async fn staged_index_stat(
         &self,
     ) -> Result<Option<rift_protocol::file_identity::FileStat>, ToolFailure> {
@@ -397,6 +425,20 @@ impl RiftMcp {
             .await
             .map_err(read_failure)
     }
+}
+
+/// The first part identifies the transaction for the entire page. Further
+/// parts replay its encoded rows without reopening history.
+fn history_evidence(
+    snapshots: Option<&rift_history_store::StoreSnapshots>,
+    limit: usize,
+) -> Result<(usize, Option<serde_json::Value>), RiftError> {
+    let Some(snapshots) = snapshots else {
+        return Ok((limit, None));
+    };
+    let evidence = serde_json::json!(snapshots.publication()?);
+    let extra = RETRIEVAL_HISTORY_KEY.len() + evidence.to_string().len() + 32;
+    Ok((limit.saturating_sub(extra), Some(evidence)))
 }
 
 type RetainedRetrieval = (CallToolResult, Option<RetrievalLease>, Option<u64>);

@@ -32,7 +32,11 @@ const VIEW_PREFIX: &str = "proxy.";
 /// Most sets of producer revisions whose combined revision the proxy remembers.
 const PRODUCER_SETS_MAX: usize = 64;
 
-type CollectedProducers = (Vec<SearchResult>, Vec<QueryServiceContext>);
+type CollectedProducers = (
+    Vec<SearchResult>,
+    Vec<QueryServiceContext>,
+    BTreeMap<String, u64>,
+);
 
 type Response = Result<CallToolResponse, rmcp::ErrorData>;
 
@@ -53,6 +57,7 @@ struct CombinedRevision {
 }
 
 tokio::task_local! {
+    static HISTORY_PUBLICATIONS: std::cell::RefCell<BTreeMap<String, u64>>;
     static STAGED_INDEX_STATES: std::cell::RefCell<BTreeMap<std::path::PathBuf, Option<rift_protocol::file_identity::FileStat>>>;
     static STAGED_CAPTURES: std::cell::RefCell<BTreeMap<std::path::PathBuf, rift_protocol::symbol_read::CapturedViewId>>;
 }
@@ -170,6 +175,7 @@ pub(super) enum ProducerFailure {
     Internal(RiftError),
     Forwarded(Box<Response>),
     RestartStaged,
+    RestartHistory,
 }
 
 impl From<RiftError> for ProducerFailure {
@@ -464,7 +470,7 @@ impl RiftProxy {
             rift_protocol::query::QUERY_MAX_RESULTS,
         )?;
         let context = self.combined_context(request).await?;
-        let (selected, contexts) = match self.collect_producers(&query).await? {
+        let collected = match self.collect_producers(&query).await? {
             Ok(selected) => selected,
             Err(response) => return Ok(*response),
         };
@@ -472,7 +478,7 @@ impl RiftProxy {
         crate::server::ToolTime::new("search", budget)
             .after_producers(|deadline| {
                 let limits = limits.with_evaluation_deadline(deadline, budget);
-                self.combined_answer(query, limits, params, context, (selected, contexts))
+                self.combined_answer(query, limits, params, context, collected)
             })
             .await?
     }
@@ -483,14 +489,14 @@ impl RiftProxy {
         limits: GraphLimits,
         params: QueryParams,
         context: rift_protocol::context::AnswerContext,
-        (selected, contexts): CollectedProducers,
+        (selected, contexts, history): CollectedProducers,
     ) -> Result<Response, RiftError> {
         let revision = self
             .query_routes
             .combined_revision(selected.iter().map(|result| result.revision.as_ref()))?;
         served_revision(params.revision.as_ref(), revision.as_ref())?;
         let mut key = answer_key(&query, params.language, &context, &selected)?;
-        key.extend(serde_json::to_vec(&contexts).map_err(encoding_failure)?);
+        key.extend(serde_json::to_vec(&(&contexts, history)).map_err(encoding_failure)?);
         if let Some(response) = self
             .retained_page(&key, &params, &context, revision.as_ref())
             .await?
@@ -595,26 +601,31 @@ impl RiftProxy {
         &self,
         query: &GraphQuery,
     ) -> Result<Result<CollectedProducers, Box<Response>>, RiftError> {
+        let mut changed = "the staged files";
         for _ in 0..crate::validation::INDEX_CAPTURE_ATTEMPTS_MAX {
             match STAGED_INDEX_STATES
                 .scope(
                     std::cell::RefCell::default(),
                     STAGED_CAPTURES.scope(
                         std::cell::RefCell::default(),
-                        self.collect_producers_in_capture(query),
+                        HISTORY_PUBLICATIONS.scope(
+                            std::cell::RefCell::default(),
+                            self.collect_producers_in_capture(query),
+                        ),
                     ),
                 )
                 .await
             {
                 Ok(answer) => return Ok(answer),
-                Err(ProducerFailure::RestartStaged) => {}
+                Err(ProducerFailure::RestartStaged) => changed = "the staged files",
+                Err(ProducerFailure::RestartHistory) => changed = "the commit history",
                 Err(ProducerFailure::Internal(error)) => return Err(error),
                 Err(ProducerFailure::Forwarded(response)) => return Ok(Err(response)),
             }
         }
-        Err(query_failure(
-            "the staged files kept changing while the search was read",
-        ))
+        Err(query_failure(&format!(
+            "{changed} kept changing while the search was read"
+        )))
     }
 
     async fn collect_producers_in_capture(
@@ -707,7 +718,8 @@ impl RiftProxy {
             }
             selected.push(*result);
         }
-        Ok(Ok((selected, contexts)))
+        let history = HISTORY_PUBLICATIONS.with(std::cell::RefCell::take);
+        Ok(Ok((selected, contexts, history)))
     }
 
     async fn routed_producer<'a>(
@@ -1112,6 +1124,9 @@ impl RiftProxy {
                     return Ok((unavailable, publication));
                 }
             };
+            if after == 0 && request.target == SearchParamsTarget::Commit {
+                accept_history_publication(&result)?;
+            }
             page.text_revisions = crate::server::candidates::retrieval_text_revisions(&result)?;
             if staged && capture.is_none() {
                 capture = page.view.as_ref().map(|view| view.id.clone());
@@ -1151,6 +1166,24 @@ impl RiftProxy {
             }
         }
     }
+}
+
+/// A fill or prune can commit between two producer calls, including two
+/// pages of one service. Restart the entire collection before joining rows.
+fn accept_history_publication(result: &rmcp::model::CallToolResult) -> Result<(), ProducerFailure> {
+    let evidence = result
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.0.get(crate::server::candidates::RETRIEVAL_HISTORY_KEY))
+        .ok_or_else(|| query_failure("the commit search supplied no history generation"))?;
+    let (store, generation): (String, u64) =
+        serde_json::from_value(evidence.clone()).map_err(encoding_failure)?;
+    let accepted = HISTORY_PUBLICATIONS
+        .with(|held| *held.borrow_mut().entry(store).or_insert(generation) == generation);
+    if !accepted {
+        return Err(ProducerFailure::RestartHistory);
+    }
+    Ok(())
 }
 
 fn accept_selected_context(result: &rmcp::model::CallToolResult) -> Result<(), ProducerFailure> {

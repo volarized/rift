@@ -76,7 +76,9 @@ impl Namespace {
 
     pub(crate) fn rebuild(self, db: &mut Connection, schema: &str) -> rusqlite::Result<()> {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if crate::database::current_schema(&tx, self)? {
+        if crate::database::current_tables(&tx, self)? {
+            // Existing stores gain publication tracking without losing any rows.
+            tx.execute_batch(&self.sql(crate::database::PUBLICATION_SCHEMA))?;
             return tx.commit();
         }
         let tables = if self.0.is_some() {
@@ -86,6 +88,7 @@ impl Namespace {
                 .collect::<rusqlite::Result<Vec<_>>>()?
         } else {
             [
+                "publication",
                 "commit_text",
                 "contribution_changes",
                 "changed_paths",
@@ -118,7 +121,7 @@ impl Namespace {
             && scope == expected
         {
             tx.execute_batch(&scope.sql(
-                "DROP TABLE @commit_text; DROP TABLE @contribution_changes; DROP TABLE @changed_paths; DROP TABLE @commits; DROP TABLE IF EXISTS @unanalyzed_commits;",
+                "DROP TABLE IF EXISTS @publication; DROP TABLE @commit_text; DROP TABLE @contribution_changes; DROP TABLE @changed_paths; DROP TABLE @commits; DROP TABLE IF EXISTS @unanalyzed_commits;",
             ))?;
             tx.execute("DELETE FROM history_scopes WHERE revision=?1", [revision])?;
         }

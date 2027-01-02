@@ -993,6 +993,7 @@ async fn inventory_triples(server: &RiftMcp, text: &str) -> TestResult<usize> {
         &mut dataset,
         &cancellation,
         server.request_deadline().await,
+        &rift_history_store::StoreSnapshots::default(),
     )?;
     Ok(dataset.build_cancellable(&cancellation)?.triple_count())
 }

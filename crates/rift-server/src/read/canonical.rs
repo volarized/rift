@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
 use rift_error::{RiftError, errors};
+use rift_history_store::StoreSnapshots;
 use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::symbol_read::{CapturedView, CapturedViewId, SymbolUnavailableReason};
 
@@ -138,6 +139,29 @@ impl LocalSymbolViewInput {
         cancellation: &rift_search::sparql::QueryCancellation,
         deadline: std::time::Instant,
     ) -> Result<(), RiftError> {
+        self.project_history_with(
+            reads,
+            &StoreSnapshots::default(),
+            selection,
+            dataset,
+            cancellation,
+            deadline,
+        )
+    }
+
+    /// Projects history with the snapshots shared by the graph's other reads.
+    ///
+    /// # Errors
+    /// Returns the refusals of [`Self::project_history`].
+    pub fn project_history_with(
+        &self,
+        reads: &ReadService,
+        snapshots: &StoreSnapshots,
+        selection: rift_search::sparql::SymbolSelection<'_>,
+        dataset: &mut rift_search::sparql::GraphDatasetBuilder,
+        cancellation: &rift_search::sparql::QueryCancellation,
+        deadline: std::time::Instant,
+    ) -> Result<(), RiftError> {
         use rift_search::sparql::SymbolNode;
 
         if self.project_symbols(reads, selection, dataset, cancellation, deadline)?
@@ -149,31 +173,34 @@ impl LocalSymbolViewInput {
                 "some declarations lack identity; history is read for established symbols"
             );
         }
-        let mut timelines = reads.symbol_timelines()?;
-        // A commit made after the caller's wait leaves the timelines without their start.
-        if reads.revision.is_none()
-            && let Some(stored) = reads.stored_history()
-        {
-            stored.require_ready(&stored.connect()?, reads.index().root())?;
-        }
-        for (identity, symbol) in selected_objects(&self.material.index, selection) {
-            check_graph_projection(cancellation, deadline)?;
-            let id = SymbolAddress::parse(identity.as_str())?;
-            if !matches_symbol(
-                selection,
-                SymbolNode::Established(&id),
-                symbol?.facts().name(),
-            ) {
-                continue;
+        let start = crate::history::TimelineStart::resolve(
+            reads.index().root(),
+            reads.revision.as_ref(),
+            reads.history_configuration(),
+            reads.stored_history(),
+        )?;
+        let check = || check_graph_projection(cancellation, deadline);
+        check()?;
+        start.read(snapshots, |mut timelines| {
+            for (identity, symbol) in selected_objects(&self.material.index, selection) {
+                check()?;
+                let id = SymbolAddress::parse(identity.as_str())?;
+                if !matches_symbol(
+                    selection,
+                    SymbolNode::Established(&id),
+                    symbol?.facts().name(),
+                ) {
+                    continue;
+                }
+                let (bindings, _) =
+                    self.material
+                        .index
+                        .symbols_by_identity_page(identity, 0, usize::MAX)?;
+                let history = timelines.symbol_timeline(&bindings, id, &check)?;
+                dataset.insert_history(&history)?;
             }
-            let (bindings, _) =
-                self.material
-                    .index
-                    .symbols_by_identity_page(identity, 0, usize::MAX)?;
-            let history = timelines.symbol_timeline(&bindings, id)?;
-            dataset.insert_history(&history)?;
-        }
-        check_graph_projection(cancellation, deadline)
+            check()
+        })
     }
 
     /// Keep this view in its existing slot while the caller owns the transfer.

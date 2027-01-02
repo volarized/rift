@@ -1105,6 +1105,8 @@ tokio::task_local! {
     /// searches.
     pub(crate) static LIST_DEADLINE: RequestDeadline;
 
+    /// History snapshots shared by the graph's retrieval services and history projection.
+    static GRAPH_HISTORY: Arc<rift_history_store::StoreSnapshots>;
 
     /// What the reads of one answer share.
     static ANSWER_READS: AnswerReads;
@@ -2934,11 +2936,18 @@ impl RiftMcp {
                 reads.attach_history_store(history.stored());
             }
             let asked = params.clone();
+            let snapshots = GRAPH_HISTORY.try_with(Arc::clone).unwrap_or_default();
+            let end = deadline.at();
             let answer = self
                 .lanes
                 .read
-                .run("commit search", move || {
-                    reads.search_commit_rows(&asked, rows)
+                .run_while_awaited("commit search", move |cancelled| {
+                    reads.search_commit_snapshot(&asked, rows, &snapshots, &|| {
+                        if cancelled.is_cancelled() || tokio::time::Instant::now() >= end {
+                            return errors::server::read_cancelled().fail();
+                        }
+                        Ok(())
+                    })
                 })
                 .await;
             match answer {
@@ -2972,7 +2981,13 @@ impl RiftMcp {
     /// Waits for the selected commits. Working-tree preparation and lexical writes
     /// can proceed independently.
     async fn commit_search_reads(&self) -> Result<Arc<ReadService>, ToolFailure> {
-        let progress = self.history.as_ref().map(|lane| lane.stored().progress());
+        let progress = self.history.as_ref().and_then(|lane| {
+            let stored = lane.stored();
+            let already_read = GRAPH_HISTORY
+                .try_with(|snapshots| stored.has_snapshot(snapshots))
+                .unwrap_or(false);
+            (!already_read).then(|| stored.progress())
+        });
         loop {
             let changed = progress.as_ref().map(|progress| progress.changed());
             let published = self.commit_publication().await?;
@@ -11845,6 +11860,22 @@ done
         commit_search_after_unwatched_ref_change(true).await
     }
 
+    async fn retrieved_history_generation(server: &RiftMcp) -> TestResult<(String, u64)> {
+        let params = serde_json::from_value(json!({"target":"commit", "query":"beacon"}))?;
+        let result = Box::pin(server.retrieval_response(
+            params,
+            None,
+            0,
+            crate::transport::ANSWER_BYTES_MAX,
+        ))
+        .await?;
+        let evidence = result
+            .meta
+            .and_then(|mut meta| meta.0.remove(super::candidates::RETRIEVAL_HISTORY_KEY))
+            .ok_or("commit retrieval must identify the snapshot")?;
+        Ok(serde_json::from_value(evidence)?)
+    }
+
     async fn commit_search_after_unwatched_ref_change(selective: bool) -> TestResult {
         use rift_history::fixture::{commit_all, git, init};
 
@@ -11878,6 +11909,7 @@ done
         .await;
         wait_for_complete_publication(&server).await?;
         assert_eq!(beacon_commits(&server).await?.results.len(), 1);
+        let (store, before) = retrieved_history_generation(&server).await?;
         let epoch = server.validation.observed_epoch();
 
         if selective {
@@ -11887,6 +11919,9 @@ done
         }
         let answer = beacon_commits(&server).await?;
         assert_eq!(answer.results.len(), 2, "{answer:#?}");
+        let (same_store, after) = retrieved_history_generation(&server).await?;
+        assert_eq!(store, same_store);
+        assert!(after > before);
         let head = rift_history::Repository::open(root)?
             .resolve("HEAD")?
             .commit_id();
