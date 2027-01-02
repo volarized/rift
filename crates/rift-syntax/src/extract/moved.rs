@@ -275,9 +275,12 @@ moved_kinds! {
         Qualified,
         Constructor,
         Member { receiver, member },
+        JvmObject { owner, member },
         Unsupported,
     }
     StaticBindingKind {
+        JvmImport { target, star, member },
+        JvmReceiver { target },
         Local,
         Shadow,
         TypeScriptInference,

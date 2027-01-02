@@ -20,6 +20,7 @@ mod javascript_scopes;
 mod javascript_stages;
 mod javascript_values;
 mod javascript_workspaces;
+mod jvm;
 mod kept_target;
 mod manifest_files;
 mod occurrence_rows;
@@ -882,6 +883,7 @@ struct Work {
     javascript_depth: u8,
     javascript_reads: javascript_lookups::Reads,
     rust_owners: rust::ReceiverOwners,
+    jvm: jvm::Guard,
 }
 
 impl Work {
@@ -898,6 +900,7 @@ impl Work {
             javascript_depth: 0,
             javascript_reads: javascript_lookups::Reads::default(),
             rust_owners: rust::ReceiverOwners::default(),
+            jvm: jvm::Guard::default(),
         }
     }
 
@@ -1000,6 +1003,25 @@ impl Work {
         let stated = lookup(self);
         (self.python_called, self.python_written) = around;
         stated
+    }
+
+    fn jvm_lookup<'source, T: jvm::Answer<'source>>(
+        &mut self,
+        index: &Index<'source>,
+        question: &jvm::Question,
+        lookup: impl FnOnce(&mut Self) -> Option<T>,
+    ) -> Option<T> {
+        if let Some(answer) = self.jvm.closed.get(question) {
+            return answer.as_ref().and_then(|answer| T::restore(index, answer));
+        }
+        if !self.jvm.enter(question) {
+            return None;
+        }
+        let result = lookup(self);
+        self.jvm
+            .closed
+            .insert(question.clone(), result.as_ref().map(T::remember));
+        self.jvm.leave(question).then_some(result).flatten()
     }
 
     fn charge(&mut self) {
@@ -1202,6 +1224,7 @@ struct FileTables<'source> {
     by_name: Named<'source, Vec<&'source StaticBinding>>,
     /// Extern crate aliases are resolved after existing name, call and publication work.
     rust_extern_aliases: Vec<&'source StaticBinding>,
+    jvm_stars: Vec<&'source StaticBinding>,
     /// Authored bindings that can shadow an implicit runtime spelling.
     rust_runtime_aliases: BTreeMap<&'source str, EnclosingDefinitions<&'source StaticBinding>>,
     /// Exact class initializer bodies, by the stable variable's physical name.
@@ -1443,6 +1466,7 @@ impl<'source> FileTables<'source> {
         Self {
             by_name: Named::new(python),
             rust_extern_aliases: Vec::new(),
+            jvm_stars: Vec::new(),
             rust_runtime_aliases: BTreeMap::new(),
             javascript_class_bodies: BTreeMap::new(),
             by_scope: Named::new(python),
@@ -1749,6 +1773,12 @@ impl<'source> File<'source> {
         let mut runtime_aliases = Bindings::new();
         let mut has_python_global = false;
         for binding in self.facts.bindings() {
+            if matches!(
+                binding.kind,
+                StaticBindingKind::JvmImport { star: true, .. }
+            ) {
+                self.jvm_stars.push(binding);
+            }
             if matches!(binding.kind, StaticBindingKind::RustExternCrate { .. }) {
                 self.rust_extern_aliases.push(binding);
                 if let Some(name) = self.text(binding.name)
@@ -2151,6 +2181,10 @@ impl<'source> File<'source> {
             }
             if python && symbol.kinds.contains(&SymbolKind::Constructible) {
                 self.class_scopes.insert(symbol.item_range);
+                classes.push((symbol.range.start, symbol.range.end, symbol));
+            } else if replay::jvm::is_jvm(self.language)
+                && symbol.kinds.contains(&SymbolKind::MemberContainer)
+            {
                 classes.push((symbol.range.start, symbol.range.end, symbol));
             }
             if symbol.kinds.contains(&SymbolKind::Callable) {
@@ -2657,6 +2691,7 @@ enum Binding<'source> {
 }
 
 struct Index<'source> {
+    jvm: replay::jvm::Names,
     graph: &'source NormalizedGraph,
     provider: ProviderId,
     files: replay::Files<'source>,
@@ -2885,6 +2920,7 @@ impl<'source> Index<'source> {
         let owners = external::Owners::new(namespace, work, held)?;
         let mut index = Self {
             graph,
+            jvm: replay::jvm::Names::default(),
             provider: provider?,
             files: replay::Files(files),
             rust_library_root: OnceLock::new(),
@@ -2909,6 +2945,8 @@ impl<'source> Index<'source> {
         let mut succession = previous
             .map(|previous| previous.succession(&index, documents.1))
             .unwrap_or_default();
+        let jvm = replay::jvm::Names::prepare(&index, previous);
+        index.jvm = jvm;
         replay::python::prepare(&mut index, previous, &mut succession, work);
         Some((index, succession))
     }
@@ -3659,6 +3697,12 @@ impl<'source> Index<'source> {
             ReferenceRole::Call,
             target,
         )?;
+        if replay::jvm::is_jvm(file.language)
+            && let Some(caller) = file.enclosing_callable(call.range)
+            && let Some(address) = caller.admitted_identity()
+        {
+            occurrence.edge_from = Some(address);
+        }
         if file.language == Some(ShippedLanguage::Python)
             && let Some(caller) = file.python_caller(call.range)
         {
@@ -3695,7 +3739,20 @@ impl<'source> Index<'source> {
         if let NormalizedTarget::Symbol(from) = self.heritage_source(file, edge, work)? {
             occurrence.edge_from = Some(from);
         }
-        occurrence.edge_kind = Some(edge.kind);
+        occurrence.edge_kind = Some(
+            if matches!(
+                file.language,
+                Some(ShippedLanguage::Kotlin | ShippedLanguage::KotlinScript)
+            ) && target.symbol.kinds.contains(&SymbolKind::Implementable)
+                && !file
+                    .target_at(edge.from)
+                    .is_some_and(|source| source.symbol.kinds.contains(&SymbolKind::Implementable))
+            {
+                rift_protocol::read::EdgeKind::Implements
+            } else {
+                edge.kind
+            },
+        );
         Some(occurrence)
     }
 
@@ -3812,6 +3869,7 @@ impl<'source> Index<'source> {
             Some(language) if language.is_ecmascript() => {
                 self.edge_javascript_target(file, range, work)
             }
+            language if replay::jvm::is_jvm(language) => self.jvm_type(file, range, work),
             Some(ShippedLanguage::Python) => self.python_type(file, range, work),
             Some(ShippedLanguage::Rust) => self.rust().edge_type_target(file, range, work),
             _ => None,
@@ -3830,6 +3888,7 @@ impl<'source> Index<'source> {
         match file.language {
             Some(language) if language.is_ecmascript() => self.javascript_call(file, call, work),
             Some(ShippedLanguage::Rust) => self.rust().call(file, call, work),
+            language if replay::jvm::is_jvm(language) => self.jvm_call(file, call, work),
             Some(ShippedLanguage::Python) => self.edge_python_call(file, call, work),
             _ => None,
         }
@@ -4173,7 +4232,14 @@ fn admitted_facts<'source>(
 fn supported_language(facts: &SyntaxFacts) -> bool {
     ShippedLanguage::of(facts.language()).is_some_and(|language| {
         language.is_ecmascript()
-            || matches!(language, ShippedLanguage::Rust | ShippedLanguage::Python)
+            || matches!(
+                language,
+                ShippedLanguage::Rust
+                    | ShippedLanguage::Python
+                    | ShippedLanguage::Java
+                    | ShippedLanguage::Kotlin
+                    | ShippedLanguage::KotlinScript
+            )
     })
 }
 

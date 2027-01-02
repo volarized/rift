@@ -30,6 +30,7 @@ const SHARDS: usize = 16;
 /// The tables whose rows more than one file decides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(in crate::static_resolution) enum TableName {
+    JvmDeclarations,
     Files,
     Values,
     ConstantsAndStatics,
@@ -97,6 +98,7 @@ pub(in crate::static_resolution) enum TableName {
 /// the language of its file, so a changed row of another group never concerns it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(in crate::static_resolution) enum TableGroup {
+    Jvm,
     EcmaScript,
     Rust,
     Python,
@@ -105,6 +107,9 @@ pub(in crate::static_resolution) enum TableGroup {
 impl TableGroup {
     pub(super) fn of(language: ShippedLanguage) -> Option<Self> {
         match language {
+            ShippedLanguage::Java | ShippedLanguage::Kotlin | ShippedLanguage::KotlinScript => {
+                Some(Self::Jvm)
+            }
             ShippedLanguage::Rust => Some(Self::Rust),
             ShippedLanguage::Python => Some(Self::Python),
             _ => language.is_ecmascript().then_some(Self::EcmaScript),
@@ -115,6 +120,7 @@ impl TableGroup {
 impl TableName {
     pub(super) const fn group(self) -> TableGroup {
         match self {
+            Self::JvmDeclarations => TableGroup::Jvm,
             Self::Files
             | Self::Values
             | Self::ConstantsAndStatics

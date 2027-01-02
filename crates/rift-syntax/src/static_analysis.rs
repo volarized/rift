@@ -316,6 +316,13 @@ pub enum StaticCallee {
         /// Member name.
         member: ByteRange,
     },
+    /// Member of an object inside an unknown implicit receiver scope.
+    JvmObject {
+        /// Innermost object whose members precede the outer receiver.
+        owner: ByteRange,
+        /// Authored member name.
+        member: ByteRange,
+    },
     /// Computed or otherwise unsupported callee.
     Unsupported,
 }
@@ -383,6 +390,20 @@ pub struct StaticTypeUnionBranch {
 /// Syntactic evidence held by one name binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum StaticBindingKind {
+    /// A Java or Kotlin import, retaining its authored target and import category.
+    JvmImport {
+        /// Qualified name written in the import.
+        target: ByteRange,
+        /// Whether the import ends in a wildcard.
+        star: bool,
+        /// Whether Java imports static members.
+        member: bool,
+    },
+    /// A receiver with an explicitly written type.
+    JvmReceiver {
+        /// The authored type of this binding.
+        target: ByteRange,
+    },
     /// The name range belongs to a local declaration.
     Local,
     /// The binding prevents lookup in an outer scope.
@@ -754,6 +775,57 @@ impl StaticBindingKind {
             Self::JavaScriptConstInstance { constructor } => Self::JavaScriptConstInstance {
                 constructor: range(constructor)?,
             },
+            Self::PythonImport { .. }
+            | Self::PythonReceiver { .. }
+            | Self::PythonAnnotation { .. }
+            | Self::PythonInstance { .. }
+            | Self::PythonAlias { .. }
+            | Self::PythonElement { .. }
+            | Self::PythonUnpacked { .. }
+            | Self::PythonNone { .. }
+            | Self::PythonMemberWrite { .. }
+            | Self::PythonFunction { .. }
+            | Self::PythonModule { .. } => {
+                return self.shifted_python(shift);
+            }
+            Self::JvmImport {
+                target,
+                star,
+                member,
+            } => Self::JvmImport {
+                target: range(target)?,
+                star,
+                member,
+            },
+            Self::JvmReceiver { target } => Self::JvmReceiver {
+                target: range(target)?,
+            },
+            Self::RustUse { path } => Self::RustUse { path: range(path)? },
+            Self::RustExternCrate { crate_name } => Self::RustExternCrate {
+                crate_name: shift.text(crate_name)?,
+            },
+            Self::RustReceiver { type_path } => Self::RustReceiver {
+                type_path: range(type_path)?,
+            },
+            Self::RustValue { initializer } => Self::RustValue {
+                initializer: range(initializer)?,
+            },
+            Self::Local
+            | Self::Shadow
+            | Self::TypeScriptInference
+            | Self::JavaScriptTypeDeclaration
+            | Self::PythonEmptyList
+            | Self::PythonGlobal
+            | Self::PythonNonlocal
+            | Self::RustBlockType
+            | Self::RustTypeParameter => self,
+        })
+    }
+
+    /// The evidence of a Python binding that names positions, moved as [`Self::shifted`] says.
+    fn shifted_python(self, shift: crate::EditShift) -> Option<Self> {
+        let range = |range: ByteRange| shift.range(range);
+        Some(match self {
             Self::PythonImport { module, export } => Self::PythonImport {
                 module: range(module)?,
                 export: shift.optional(export)?,
@@ -802,25 +874,7 @@ impl StaticBindingKind {
             Self::PythonModule { module } => Self::PythonModule {
                 module: range(module)?,
             },
-            Self::RustUse { path } => Self::RustUse { path: range(path)? },
-            Self::RustExternCrate { crate_name } => Self::RustExternCrate {
-                crate_name: shift.text(crate_name)?,
-            },
-            Self::RustReceiver { type_path } => Self::RustReceiver {
-                type_path: range(type_path)?,
-            },
-            Self::RustValue { initializer } => Self::RustValue {
-                initializer: range(initializer)?,
-            },
-            Self::Local
-            | Self::Shadow
-            | Self::TypeScriptInference
-            | Self::JavaScriptTypeDeclaration
-            | Self::PythonEmptyList
-            | Self::PythonGlobal
-            | Self::PythonNonlocal
-            | Self::RustBlockType
-            | Self::RustTypeParameter => self,
+            _ => return None,
         })
     }
 }
@@ -973,6 +1027,10 @@ pub struct StaticRustGenericReference {
 /// Collections retained by static syntax capture.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct StaticFactsParts {
+    /// Authored JVM calls and their argument expressions, ordered by start and end.
+    pub jvm_arguments: Vec<(ByteRange, Vec<ByteRange>)>,
+    /// JVM methods and their written parameter types, in source order.
+    pub jvm_methods: Vec<(ByteRange, Vec<ByteRange>)>,
     /// Whether ECMAScript syntax requires module interpretation without an explicit mode.
     pub javascript_module_syntax: bool,
     /// Assignments to `module.exports` or a computed key of `module` that run while the file
@@ -1176,6 +1234,8 @@ pub struct StaticFactsParts {
 
 crate::extract::row_lists! {
     StaticFactsParts {
+        jvm_arguments,
+        jvm_methods,
         commonjs_writes,
         skippable,
         typescript_module_imports,
@@ -2292,6 +2352,18 @@ impl StaticFacts {
             .map(|row| vector_capacity(&row.fields))
             .chain(paths.map(|row| vector_capacity(&row.path)))
             .chain(arguments.map(|(_, arguments)| vector_capacity(arguments)))
+            .chain(
+                self.0
+                    .jvm_arguments
+                    .iter()
+                    .map(|(_, arguments)| vector_capacity(arguments)),
+            )
+            .chain(
+                self.0
+                    .jvm_methods
+                    .iter()
+                    .map(|(_, parameters)| vector_capacity(parameters)),
+            )
             .fold(0, usize::saturating_add)
     }
 
@@ -2309,6 +2381,8 @@ impl StaticFacts {
             vector_capacity(&self.0.declared_types),
             vector_capacity(&self.0.type_signatures),
             vector_capacity(&self.0.parameters),
+            vector_capacity(&self.0.jvm_arguments),
+            vector_capacity(&self.0.jvm_methods),
             vector_capacity(&self.0.callback_pattern_parameters),
             vector_capacity(&self.0.function_types),
             vector_capacity(&self.0.return_types),
@@ -2402,6 +2476,8 @@ impl StaticFacts {
             self.declared_types().len(),
             self.type_signatures().len(),
             self.parameters().len(),
+            self.0.jvm_arguments.len(),
+            self.0.jvm_methods.len(),
             self.callback_pattern_parameters().len(),
             self.function_types().len(),
             self.return_types().len(),
@@ -2772,6 +2848,35 @@ impl StaticFacts {
                 .all(|pair| pair[0].start < pair[1].start)
     }
 
+    /// The argument count captured for this JVM invocation.
+    #[must_use]
+    pub fn jvm_argument_count(&self, range: ByteRange) -> Option<u32> {
+        u32::try_from(self.jvm_argument_ranges(range)?.len()).ok()
+    }
+
+    /// Argument expressions captured for one JVM invocation.
+    #[must_use]
+    pub fn jvm_argument_ranges(&self, range: ByteRange) -> Option<&[ByteRange]> {
+        let index = self
+            .0
+            .jvm_arguments
+            .binary_search_by_key(&range, |row| row.0)
+            .ok()?;
+        Some(self.0.jvm_arguments[index].1.as_slice())
+    }
+
+    /// Written parameter types captured for a JVM method with a supported parameter list.
+    #[must_use]
+    pub fn jvm_parameter_types(&self, range: ByteRange) -> Option<&[ByteRange]> {
+        let index = self
+            .0
+            .jvm_methods
+            .binary_search_by_key(&range.start, |row| row.0.start)
+            .ok()?;
+        let (held, parameters) = &self.0.jvm_methods[index];
+        (*held == range).then_some(parameters.as_slice())
+    }
+
     fn function_ranges_valid(&self, valid: impl Fn(ByteRange) -> bool + Copy) -> bool {
         self.function_values()
             .iter()
@@ -2811,7 +2916,8 @@ impl StaticFacts {
                         | rift_protocol::read::EdgeKind::Implements
                 )
         });
-        let calls = self.calls().iter().all(|call| call.valid(valid));
+        let calls =
+            self.jvm_rows_valid(valid, limits) && self.calls().iter().all(|call| call.valid(valid));
         let mut argument_requires = BTreeSet::new();
         let references = self.references().iter().all(|reference| {
             valid(reference.target)
@@ -2884,6 +2990,38 @@ impl StaticFacts {
             return errors::syntax::facts_range_invalid().fail();
         }
         Ok(())
+    }
+
+    /// Whether the arguments and parameter types of JVM calls and methods are in order, within the
+    /// limits and inside their call or method.
+    fn jvm_rows_valid(&self, valid: impl Fn(ByteRange) -> bool, limits: SyntaxLimits) -> bool {
+        self.0
+            .jvm_arguments
+            .windows(2)
+            .all(|pair| pair[0].0 < pair[1].0)
+            && self
+                .0
+                .jvm_methods
+                .windows(2)
+                .all(|pair| pair[0].0.start < pair[1].0.start)
+            && self
+                .0
+                .jvm_methods
+                .iter()
+                .all(|(_, parameters)| parameters.len() <= limits.syntax_elements_max())
+            && self.0.jvm_arguments.iter().all(|(range, arguments)| {
+                valid(*range)
+                    && arguments.len() <= limits.syntax_elements_max()
+                    && arguments
+                        .iter()
+                        .all(|argument| valid(*argument) && range.encloses(*argument))
+            })
+            && self.0.jvm_methods.iter().all(|(range, parameters)| {
+                valid(*range)
+                    && parameters
+                        .iter()
+                        .all(|parameter| valid(*parameter) && range.encloses(*parameter))
+            })
     }
 
     fn checked_argument_requires(
@@ -3002,6 +3140,9 @@ impl StaticCall {
         let inside = |range| valid(range) && contains(self.callee_range, range);
         let member = match self.callee {
             StaticCallee::Member { receiver, member } => inside(receiver) && inside(member),
+            StaticCallee::JvmObject { owner, member } => {
+                valid(owner) && contains(owner, self.range) && inside(member)
+            }
             StaticCallee::Direct
             | StaticCallee::Qualified
             | StaticCallee::Constructor
@@ -3065,6 +3206,8 @@ impl StaticBinding {
             }
             StaticBindingKind::RustReceiver { type_path } => valid(type_path),
             StaticBindingKind::RustValue { initializer } => valid(initializer),
+            StaticBindingKind::JvmImport { target, .. }
+            | StaticBindingKind::JvmReceiver { target } => valid(target),
             StaticBindingKind::Local
             | StaticBindingKind::Shadow
             | StaticBindingKind::TypeScriptInference
@@ -3093,6 +3236,7 @@ fn vector_capacity<T>(items: &Vec<T>) -> usize {
 }
 
 enum Grammar<'source> {
+    Jvm(crate::jvm::static_facts::CallScopes),
     Python(
         &'static python_edges::EdgePythonKinds,
         python_edges::Names<'source>,
@@ -3123,8 +3267,8 @@ impl CapturedRows {
         let grammar = match &self.grammar {
             GrammarRows::Python(names) => names.retained_bytes(),
             GrammarRows::Rust { macros, .. } => macros.retained_bytes(),
-            // Its rows are counted, not stored.
-            GrammarRows::JavaScript(_) => 0,
+            // The rows of JavaScript are counted, not stored.
+            GrammarRows::Jvm | GrammarRows::JavaScript(_) => 0,
         };
         self.facts.retained_bytes() + grammar
     }
@@ -3133,6 +3277,7 @@ impl CapturedRows {
 /// Captured rows only one grammar has.
 #[derive(Debug, Clone)]
 enum GrammarRows {
+    Jvm,
     Python(python_edges::NameRows),
     Rust {
         macros: rust::MacroRows,
@@ -3155,10 +3300,22 @@ pub(crate) struct Capture<'source> {
     functions: Vec<(usize, usize)>,
     source: &'source str,
     facts: StaticFacts,
-    edge_heritage: &'static heritage_edges::EdgeHeritageKinds,
+    edge_heritage: Option<&'static heritage_edges::EdgeHeritageKinds>,
 }
 
 impl<'source> Capture<'source> {
+    pub(crate) fn for_jvm(source: &'source str, language: crate::JvmLanguage) -> Self {
+        Self {
+            opaque: None,
+            unions: Vec::new(),
+            functions: Vec::new(),
+            grammar: Grammar::Jvm(crate::jvm::static_facts::CallScopes::new(language)),
+            source,
+            facts: StaticFacts::default(),
+            edge_heritage: None,
+        }
+    }
+
     pub(crate) fn for_javascript(source: &'source str) -> Self {
         Self {
             opaque: None,
@@ -3169,7 +3326,7 @@ impl<'source> Capture<'source> {
                 javascript::Documentation::default(),
                 javascript::ModuleRows::default(),
             ),
-            edge_heritage: heritage_edges::edge_javascript_kinds(),
+            edge_heritage: Some(heritage_edges::edge_javascript_kinds()),
             source,
             facts: StaticFacts::default(),
         }
@@ -3188,7 +3345,7 @@ impl<'source> Capture<'source> {
                 javascript::Documentation::default(),
                 javascript::ModuleRows::default(),
             ),
-            edge_heritage: heritage_edges::edge_typescript_kinds(dialect),
+            edge_heritage: Some(heritage_edges::edge_typescript_kinds(dialect)),
             source,
             facts: StaticFacts::default(),
         }
@@ -3205,7 +3362,7 @@ impl<'source> Capture<'source> {
             ),
             source,
             facts: StaticFacts::default(),
-            edge_heritage: heritage_edges::edge_python_kinds(),
+            edge_heritage: Some(heritage_edges::edge_python_kinds()),
         }
     }
 
@@ -3220,7 +3377,7 @@ impl<'source> Capture<'source> {
                 Vec::new(),
                 rust::Macros::default(),
             ),
-            edge_heritage: heritage_edges::edge_rust_kinds(),
+            edge_heritage: Some(heritage_edges::edge_rust_kinds()),
             source,
             facts: StaticFacts::default(),
         }
@@ -3237,6 +3394,7 @@ impl<'source> Capture<'source> {
         self.opaque = self.opaque.filter(|start| *start < depth);
         let mut blocked = self.opaque.is_some();
         match &mut self.grammar {
+            Grammar::Jvm(scopes) => scopes.enter(visited, depth),
             Grammar::Python(kinds, names) => kinds.enter(visited, depth, self.source, names),
             Grammar::Rust(kinds, ..) => {
                 #[cfg(test)]
@@ -3276,8 +3434,13 @@ impl<'source> Capture<'source> {
             }
             return Ok(());
         }
-        self.edge_heritage.record_edge(visited, &mut self.facts.0)?;
+        if let Some(heritage) = self.edge_heritage {
+            heritage.record_edge(visited, &mut self.facts.0)?;
+        }
         match &mut self.grammar {
+            Grammar::Jvm(scopes) => {
+                crate::jvm::static_facts::record(scopes, visited, &mut self.facts.0)
+            }
             Grammar::Python(kinds, names) => {
                 kinds.record_edge(visited, self.source, &mut self.facts.0, names)
             }
@@ -3317,6 +3480,7 @@ impl<'source> Capture<'source> {
     pub(crate) fn lengths(&self, lengths: &mut Vec<usize>) {
         self.facts.0.lengths(lengths);
         match &self.grammar {
+            Grammar::Jvm(_) => {}
             Grammar::Python(_, names) => names.rows.lengths(lengths),
             Grammar::Rust(_, _, _, macros) => macros.rows.lengths(lengths),
             Grammar::JavaScript(_, _, modules) => modules.lengths(lengths),
@@ -3326,6 +3490,7 @@ impl<'source> Capture<'source> {
     /// The rows captured so far.
     pub(crate) fn rows(&self) -> CapturedRows {
         let grammar = match &self.grammar {
+            Grammar::Jvm(_) => GrammarRows::Jvm,
             Grammar::Python(_, names) => GrammarRows::Python(names.rows.clone()),
             Grammar::Rust(_, budget, _, macros) => GrammarRows::Rust {
                 macros: macros.rows.clone(),
@@ -3348,6 +3513,7 @@ impl<'source> Capture<'source> {
     ) -> Option<()> {
         self.facts.0.join(kept.facts.0, join)?;
         match (&mut self.grammar, kept.grammar) {
+            (Grammar::Jvm(_), GrammarRows::Jvm) => Some(()),
             (Grammar::Python(_, names), GrammarRows::Python(rows)) => names.rows.join(rows, join),
             (
                 Grammar::Rust(_, budget, _, macros),
@@ -3381,6 +3547,7 @@ impl<'source> Capture<'source> {
                 skippable.dedup_by(|skipped, last| last.encloses(*skipped));
                 javascript::settle_class_values(self.source, &mut self.facts.0);
             }
+            Grammar::Jvm(_) => self.facts.0.jvm_arguments.sort_unstable_by_key(|row| row.0),
             Grammar::Python(_, _) => {}
         }
         self.facts
@@ -3660,6 +3827,7 @@ mod typescript_union_branch_tests {
             ("py", "", "x = ", "", "\n"),
             ("rs", "fn read() {", "f(x,", ")", ";}"),
             ("java", "class Read {int run(){return ", "f(x,", ")", ";}}"),
+            ("kt", "fun run() = ", "f(x,", ")", "\n"),
             ("c", "int run(){return ", "f(x,", ")", ";}"),
         ] {
             let text = format!("{opening}{}x{}{suffix}", item.repeat(n), closing.repeat(n));
@@ -3678,6 +3846,10 @@ mod typescript_union_branch_tests {
                 .expect("nested expression");
             let steps = crate::extract::PARENT_STEPS.get();
             let elements = doc.syntax_elements().len();
+            if matches!(extension, "java" | "kt") {
+                let facts = doc.facts().static_facts().expect("JVM facts");
+                assert_eq!(facts.calls().len(), n, "{extension}");
+            }
             counts.push((extension, item, steps, elements, doc.has_errors()));
         }
         assert!(

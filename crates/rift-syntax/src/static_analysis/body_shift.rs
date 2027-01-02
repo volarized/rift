@@ -456,6 +456,8 @@ impl StaticFacts {
     ) -> bool {
         // Each field is named, so that a new one has to be placed here.
         let StaticFactsParts {
+            jvm_arguments: _,
+            jvm_methods: _,
             javascript_module_syntax,
             commonjs_writes,
             skippable,

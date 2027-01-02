@@ -103,6 +103,7 @@ impl StaticReplay {
                 .saturating_add(self.askers.bytes())
                 .saturating_add(self.settled.len().saturating_mul(super::SETTLED_BYTES))
                 .saturating_add(self.answers.bytes())
+                .saturating_add(self.jvm.bytes())
                 .saturating_add(self.python.as_ref().map_or(0, |python| python.bytes()))
                 .saturating_add(units)
                 .saturating_add(rust_references)

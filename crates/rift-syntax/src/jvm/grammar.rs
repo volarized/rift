@@ -32,6 +32,11 @@ pub(super) enum NodeKind {
     EnumBody,
     Method,
     Function,
+    AnonymousFunction,
+    IsExpression,
+    AsExpression,
+    TypeTest,
+    WhenSubject,
     Constructor,
     PrimaryConstructor,
     Object,
@@ -50,6 +55,11 @@ pub(super) enum NodeKind {
     Lambda,
     LambdaParameters,
     LocalBinding,
+    Loop,
+    For,
+    When,
+    CatchType,
+    Try,
     TypeParameter,
     InstanceOf,
     PatternVariable,
@@ -63,6 +73,14 @@ pub(super) enum NodeKind {
     ConstructorDelegation,
     MemberAccess,
     Arguments,
+    Superclass,
+    Interfaces,
+    ExtendedInterfaces,
+    TypeList,
+    Delegations,
+    Delegation,
+    ExplicitDelegation,
+    Star,
 }
 
 const COMMON: &[(NodeKind, &str)] = &[
@@ -78,6 +96,11 @@ const COMMON: &[(NodeKind, &str)] = &[
 ];
 
 const JAVA: &[(NodeKind, &str)] = &[
+    (NodeKind::Superclass, "superclass"),
+    (NodeKind::Interfaces, "super_interfaces"),
+    (NodeKind::ExtendedInterfaces, "extends_interfaces"),
+    (NodeKind::TypeList, "type_list"),
+    (NodeKind::Star, "asterisk"),
     (NodeKind::Root, "program"),
     (NodeKind::Package, "package_declaration"),
     (NodeKind::Import, "import_declaration"),
@@ -107,7 +130,12 @@ const JAVA: &[(NodeKind, &str)] = &[
     (NodeKind::SpreadParameter, "spread_parameter"),
     (NodeKind::Lambda, "lambda_expression"),
     (NodeKind::LambdaParameters, "inferred_parameters"),
-    (NodeKind::LocalBinding, "enhanced_for_statement"),
+    (NodeKind::Loop, "enhanced_for_statement"),
+    (NodeKind::For, "for_statement"),
+    (NodeKind::Catch, "catch_clause"),
+    (NodeKind::CatchType, "catch_type"),
+    (NodeKind::Block, "switch_block"),
+    (NodeKind::Try, "try_with_resources_statement"),
     (NodeKind::LocalBinding, "resource"),
     (NodeKind::Parameters, "formal_parameters"),
     (NodeKind::InstanceOf, "instanceof_expression"),
@@ -127,6 +155,9 @@ const JAVA: &[(NodeKind, &str)] = &[
 ];
 
 const KOTLIN: &[(NodeKind, &str)] = &[
+    (NodeKind::Delegations, "delegation_specifiers"),
+    (NodeKind::Delegation, "delegation_specifier"),
+    (NodeKind::ExplicitDelegation, "explicit_delegation"),
     (NodeKind::Root, "source_file"),
     (NodeKind::Package, "package_header"),
     (NodeKind::Import, "import"),
@@ -137,6 +168,11 @@ const KOTLIN: &[(NodeKind, &str)] = &[
     (NodeKind::EnumBody, "enum_class_body"),
     (NodeKind::EnumConstant, "enum_entry"),
     (NodeKind::Function, "function_declaration"),
+    (NodeKind::AnonymousFunction, "anonymous_function"),
+    (NodeKind::IsExpression, "is_expression"),
+    (NodeKind::AsExpression, "as_expression"),
+    (NodeKind::TypeTest, "type_test"),
+    (NodeKind::WhenSubject, "when_subject"),
     (NodeKind::Constructor, "secondary_constructor"),
     (NodeKind::PrimaryConstructor, "primary_constructor"),
     (NodeKind::Object, "object_declaration"),
@@ -147,6 +183,10 @@ const KOTLIN: &[(NodeKind, &str)] = &[
     (NodeKind::Accessor, "getter"),
     (NodeKind::Accessor, "setter"),
     (NodeKind::Catch, "catch_block"),
+    (NodeKind::When, "when_expression"),
+    (NodeKind::Loop, "for_statement"),
+    (NodeKind::Lambda, "lambda_literal"),
+    (NodeKind::LambdaParameters, "lambda_parameters"),
     (NodeKind::VariableList, "multi_variable_declaration"),
     (NodeKind::Variable, "variable_declaration"),
     (NodeKind::Parameter, "parameter"),
@@ -171,13 +211,19 @@ pub(super) enum Keyword {
     Abstract,
     Annotation,
     Companion,
+    #[strum(serialize = ")")]
+    CloseParen,
     Constructor,
+    #[strum(serialize = ".")]
+    Dot,
     Enum,
     Final,
     Get,
     Internal,
+    Inner,
     Interface,
     Object,
+    New,
     Open,
     Private,
     Protected,
@@ -185,6 +231,8 @@ pub(super) enum Keyword {
     Sealed,
     Set,
     Static,
+    #[strum(serialize = "*")]
+    Star,
     Super,
     This,
     Val,
@@ -194,12 +242,14 @@ pub(super) enum Keyword {
 impl Keyword {
     fn available_in(self, language: JvmLanguage) -> bool {
         match self {
-            Self::Static => language == JvmLanguage::Java,
-            Self::Annotation
+            Self::Static | Self::New => language == JvmLanguage::Java,
+            Self::Star
+            | Self::Annotation
             | Self::Companion
             | Self::Constructor
             | Self::Get
             | Self::Internal
+            | Self::Inner
             | Self::Object
             | Self::Open
             | Self::Set
@@ -219,6 +269,7 @@ pub(super) enum Field {
     Member,
     Name,
     Parameters,
+    Object,
     Type,
 }
 
@@ -228,6 +279,7 @@ struct Fields {
     field: Option<NonZeroU16>,
     name: NonZeroU16,
     parameters: Option<NonZeroU16>,
+    object: Option<NonZeroU16>,
     type_field: NonZeroU16,
 }
 
@@ -244,6 +296,7 @@ impl Fields {
             field: java_field(Field::Member),
             name: required(Field::Name),
             parameters: java_field(Field::Parameters),
+            object: java_field(Field::Object),
             type_field: required(Field::Type),
         }
     }
@@ -330,6 +383,7 @@ impl Kinds {
             Field::Member => self.fields.field?,
             Field::Name => self.fields.name,
             Field::Parameters => self.fields.parameters?,
+            Field::Object => self.fields.object?,
             Field::Type => self.fields.type_field,
         };
         node.child_by_field_id(id.get())

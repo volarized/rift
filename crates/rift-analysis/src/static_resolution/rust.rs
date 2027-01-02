@@ -1484,7 +1484,9 @@ impl<'source> Namespaces<'source> {
             StaticCallee::Member { receiver, member } => {
                 self.receiver_method_in_crate(file, receiver, file.text(member)?, work)
             }
-            StaticCallee::Unsupported | StaticCallee::Constructor => return None,
+            StaticCallee::Unsupported
+            | StaticCallee::Constructor
+            | StaticCallee::JvmObject { .. } => return None,
         };
         // The call may only have no target yet, since an argument waits for its owner.
         if own.is_some() || work.rust_owners.waits() {
