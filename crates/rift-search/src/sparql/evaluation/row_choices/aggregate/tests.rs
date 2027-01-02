@@ -41,6 +41,7 @@ fn fallback(dataset: &GraphDataset, text: &str) -> Result<GraphAnswer, RiftError
         Ok(Some(answer)) => Ok(answer),
         Ok(None) => panic!("COUNT form must be covered: {text}"),
         Err(Failure::Evaluation(error)) => panic!("{text}: {error}"),
+        Err(Failure::Selection) => panic!("candidate graphs disagree"),
         Err(Failure::Choices(addresses)) => panic!("{text}: {addresses:?}"),
     }
 }

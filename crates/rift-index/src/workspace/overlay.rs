@@ -66,13 +66,16 @@ impl fmt::Debug for WorkspaceBase {
 }
 
 /// Whether an index holds every file itself or reads the unchanged ones from a base.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) enum IndexLayer {
     /// The index holds every file: the main checkout's.
     Whole,
     /// The index holds the files that differ from `base` and reads the rest from it.
     Overlay {
         base: WorkspaceBase,
+        /// A build over the whole tree already observed the paths of its
+        /// unchanged packages. An index of only the changed files did not.
+        observed_tree: bool,
         /// Paths never read from the base: changed, deleted, and renamed-from.
         shadowed: Arc<BTreeSet<ProjectPath>>,
         /// Paths whose rows the base no longer answers for: the shadowed and the added
@@ -99,6 +102,7 @@ impl IndexLayer {
             Self::Whole => Ok(Self::Whole),
             Self::Overlay {
                 base,
+                observed_tree,
                 shadowed,
                 invalidated,
                 edges,
@@ -107,6 +111,7 @@ impl IndexLayer {
                 let index = base.index.reselect_documentation(selection, cancelled)?;
                 Ok(Self::Overlay {
                     base: WorkspaceBase::new(base.generation, Arc::new(index)),
+                    observed_tree: *observed_tree,
                     shadowed: Arc::clone(shadowed),
                     invalidated: Arc::clone(invalidated),
                     edges: edges.clone(),
@@ -468,7 +473,7 @@ impl WorkspaceIndex {
     /// edit of a manifest can, are found by a build over the tree.
     #[must_use]
     pub fn over(self, base: WorkspaceBase, removed: BTreeSet<ProjectPath>) -> Self {
-        self.laid_over(base, removed, &BTreeSet::new())
+        self.laid_over(base, removed, &BTreeSet::new(), false)
     }
 
     /// Lays this index over `base` as [`Self::over`] does, where the files of `republished`
@@ -481,6 +486,7 @@ impl WorkspaceIndex {
         base: WorkspaceBase,
         removed: BTreeSet<ProjectPath>,
         republished: &BTreeSet<ProjectPath>,
+        observed_tree: bool,
     ) -> Self {
         self.build_inputs = OnceLock::new();
         let files = std::mem::take(&mut self.files).into_own();
@@ -537,6 +543,7 @@ impl WorkspaceIndex {
         ));
         self.layer = IndexLayer::Overlay {
             base,
+            observed_tree,
             shadowed,
             invalidated,
             edges: None,
@@ -570,8 +577,7 @@ impl WorkspaceIndex {
     ///
     /// `contents` holds every file of the tree. A file the base holds under the same
     /// bytes is one the build took from it, and the overlay holds none of those. `edit`
-    /// names what an edit of `prior` can have changed; without it every file is compared.
-    /// A build without `prior` can name an index in `edit` whose edges its own ones follow.
+    /// names where the tree can differ from the base; without it every file is compared.
     ///
     /// A tree whose invalidated files are more than half of it is built whole, but not by an
     /// edit, which waits for the files it changed alone: the whole build is left to the next
@@ -669,14 +675,15 @@ impl WorkspaceIndex {
             })
             .collect();
         super::check_cancelled(cancelled)?;
-        index
-            .laid_over(base.clone(), removed, &republished)
-            .with_shared_reads(reads)
-            .resolved_after(
-                prior.or_else(|| edit.and_then(|edit| edit.resolved)),
-                edit.is_some(),
-                cancelled,
-            )
+        let index = index
+            .laid_over(base.clone(), removed, &republished, true)
+            .with_shared_reads(reads);
+        // Placement supplies the whole tree's binding dependents. An empty
+        // overlay may have skipped placement and still needs the base's.
+        if edit.is_some_and(|edit| edit.declarations_only) && !index.files.own().is_empty() {
+            return Ok(index);
+        }
+        index.resolved_after(prior, edit.is_some(), cancelled)
     }
 
     /// This overlay with its edges resolved: the edges of `prior`, another build over the
@@ -692,7 +699,10 @@ impl WorkspaceIndex {
         match prior.filter(|prior| self.holds_tree_resolved_by(prior)) {
             Some(prior) => Ok(self.carrying_resolution_of(prior)),
             None if !edited && self.outgrows_base() => self.folded(cancelled),
-            None => self.resolve_edges_after(prior, cancelled),
+            None => self.resolve_edges_after(
+                prior.and_then(Self::resolved_edges).map(Arc::as_ref),
+                cancelled,
+            ),
         }
     }
 
@@ -731,12 +741,14 @@ impl WorkspaceIndex {
         let (
             IndexLayer::Overlay {
                 base,
+                observed_tree,
                 shadowed,
                 invalidated,
                 ..
             },
             IndexLayer::Overlay {
                 base: prior_base,
+                observed_tree: prior_observed_tree,
                 shadowed: prior_shadowed,
                 invalidated: prior_invalidated,
                 edges: Some(_),
@@ -748,6 +760,7 @@ impl WorkspaceIndex {
         };
         !prior.has_limited_lookups()
             && Arc::ptr_eq(base.index(), prior_base.index())
+            && observed_tree == prior_observed_tree
             && self.root == prior.root
             && self.build_path_requests == prior.build_path_requests
             && self.python_imports == prior.python_imports
@@ -1064,6 +1077,24 @@ impl WorkspaceIndex {
         self.resolve_edges_after(None, &|| false)
     }
 
+    /// Finish the graph of a commit held for comparisons. Concurrent
+    /// comparisons keep reading the same declarations while this runs.
+    ///
+    /// # Errors
+    /// Returns the resolution error or cancellation.
+    pub fn resolve_commit(
+        &self,
+        earlier: &WorkspaceSemantics,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Self, RiftError> {
+        self.with_layer(
+            self.layer.clone(),
+            self.notebooks.clone(),
+            self.documentation_declarations.clone(),
+        )
+        .resolve_edges_after(Some(earlier), cancelled)
+    }
+
     /// A module with only local bindings can resolve its own body against
     /// the placements already held by the base. A changed exported result
     /// or a reader outside this set needs the tree's resolution.
@@ -1130,12 +1161,11 @@ impl WorkspaceIndex {
     }
 
     /// Resolves the edges as [`Self::resolve_edges`] does, and asks `cancelled` between the
-    /// phases. Over the base `prior` lies over, the passes `prior` recorded replay in place
-    /// of the base's, so a file that differs from the base is resolved again only when it,
-    /// or something its passes read, changed since `prior`.
+    /// phases. A file that differs from the base is resolved again only when
+    /// it, or something its passes read, changed since `earlier`.
     fn resolve_edges_after(
         mut self,
-        prior: Option<&Self>,
+        earlier: Option<&WorkspaceSemantics>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
         let IndexLayer::Overlay {
@@ -1184,7 +1214,7 @@ impl WorkspaceIndex {
                 preparation: Some(self.semantics.as_ref()),
                 overlaid: Some(rift_analysis::OverlaidResolution {
                     base: base.semantics.as_ref(),
-                    earlier: prior.and_then(Self::resolved_edges).map(Arc::as_ref),
+                    earlier,
                 }),
             },
         )?;
@@ -1201,8 +1231,8 @@ impl WorkspaceIndex {
         Ok(self)
     }
 
-    /// The target observations of this tree: the base's, which the unchanged packages'
-    /// module placement reads, with the overlay's own laid over them.
+    /// Resolution must see the same candidates as placement. Only an overlay
+    /// built from changed files alone needs the base's other observations.
     fn build_observations(
         &self,
         base: &Self,
@@ -1210,6 +1240,15 @@ impl WorkspaceIndex {
         BTreeSet<rift_protocol::read::ProjectPath>,
         BTreeMap<rift_protocol::read::ProjectPath, Option<rift_analysis::ArchiveMemberKind>>,
     ) {
+        if matches!(
+            self.layer,
+            IndexLayer::Overlay {
+                observed_tree: true,
+                ..
+            }
+        ) {
+            return (self.build_path_requests.clone(), self.build_paths.clone());
+        }
         let mut build_path_requests = base.build_path_requests.clone();
         build_path_requests.extend(self.build_path_requests.iter().cloned());
         let mut build_paths = base.build_paths.clone();
@@ -1412,6 +1451,8 @@ pub(super) type Reframed<'contents> = (
 
 /// What an edit of a publication can have changed over the base both trees lie over.
 pub(super) struct EditedPaths<'edit> {
+    /// A comparison reads the placed declarations without their uses.
+    pub(super) declarations_only: bool,
     /// Every path at which the edited tree can differ from the base, or `None` when the
     /// publication lay over another base: every file is then compared, by the address of its
     /// text.
@@ -1421,9 +1462,6 @@ pub(super) struct EditedPaths<'edit> {
     /// The publication's own reads of the files it shares with the base.
     pub(super) reads: Option<&'edit Arc<CheckoutReads>>,
     pub(super) inherits_reads: bool,
-    /// An index over the same base whose edges the ones of a build without a publication
-    /// before it follow. Nothing else of the build reads it.
-    pub(super) resolved: Option<&'edit WorkspaceIndex>,
 }
 
 impl EditedPaths<'_> {
@@ -1543,7 +1581,7 @@ impl IndexContents {
         });
     }
 
-    /// The one of `earlier` that lies over `base` with its edges resolved and holds the
+    /// The one of `earlier` that lies over `base` and holds the
     /// fewest other files than these contents, or `None` when `base` itself holds as few.
     /// `touched` names every path at which these contents can differ from `base`.
     pub(super) fn nearest_over<'index>(
@@ -1559,10 +1597,9 @@ impl IndexContents {
         earlier
             .iter()
             .filter(|index| {
-                index.resolved_edges().is_some()
-                    && index
-                        .base()
-                        .is_some_and(|held| Arc::ptr_eq(held.index(), base.index()))
+                index
+                    .base()
+                    .is_some_and(|held| Arc::ptr_eq(held.index(), base.index()))
             })
             .map(|index| {
                 let near = index.paths_near(touched);
@@ -3698,8 +3735,8 @@ mod tests {
                 "import { renamed } from './index';\nexport function used() { return renamed(); }\n",
             ),
         ];
-        // The third edit keeps the placements computed by the second one.
-        const EDITS: [(&str, &str, Option<bool>); 3] = [
+        // The third edit and the unrelated addition keep the second edit's placements.
+        const EDITS: [(&str, &str, Option<bool>); 5] = [
             (
                 "src/lib.rs",
                 "pub fn start() -> u8 {\n    added()\n}\npub fn added() -> u8 {\n    2\n}\n",
@@ -3711,6 +3748,8 @@ mod tests {
                 Some(false),
             ),
             ("src/lib.rs", "pub fn start() {}\n", Some(true)),
+            ("another.py", "def another():\n    pass\n", Some(true)),
+            ("pkg/extra.ts", "export const extra = 1;\n", Some(false)),
         ];
         let edges = |index: &WorkspaceIndex| {
             let uses = index.static_uses();

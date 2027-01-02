@@ -107,12 +107,16 @@ struct CommitTree {
     files: Arc<[TreeFile]>,
     /// `None` when the base was derived under other rules, or its checkout is gone.
     index: Option<Arc<WorkspaceIndex>>,
+    /// While only declarations are needed, keep one replay source over
+    /// this base. No chain of earlier commits is retained.
+    earlier: Option<Arc<rift_analysis::WorkspaceSemantics>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CommitUse {
     Prepare,
     Read,
+    Graph,
 }
 
 impl CommitTree {
@@ -173,7 +177,7 @@ impl CommitTrees {
             .position(|tree| tree.commit == commit && tree.rules == *rules)?;
         // A preparation can finish before the reader takes the comparison lock.
         // Hand it over once even when some answers did not fit.
-        if purpose == CommitUse::Read && trees[at].limited() {
+        if purpose != CommitUse::Prepare && trees[at].limited() {
             return Some(trees.swap_remove(at));
         }
         Some(trees[at].clone())
@@ -198,13 +202,13 @@ impl CommitTrees {
         let mut trees = self.locked();
         trees.retain(|tree| commits.contains(&tree.commit) && tree.rules == built.rules);
         if let Some(at) = trees.iter().position(|tree| tree.commit == built.commit) {
-            if !trees[at].limited() {
+            if !trees[at].limited() && (trees[at].earlier.is_none() || built.earlier.is_some()) {
                 return trees[at].index.clone();
             }
             // A concurrent complete build takes precedence.
             trees.swap_remove(at);
         }
-        if purpose == CommitUse::Read && built.limited() {
+        if purpose != CommitUse::Prepare && built.limited() {
             return built.index;
         }
         let index = built.index.clone();
@@ -289,7 +293,13 @@ impl ReadService {
         if !commits.iter().any(|held| held == commit) {
             return Ok(None);
         }
-        if let Some(tree) = self.commit_trees.find(commit, rules, purpose) {
+        if let Some(mut tree) = self.commit_trees.find(commit, rules, purpose) {
+            if purpose == CommitUse::Graph
+                && let (Some(index), Some(earlier)) = (&tree.index, tree.earlier.take())
+            {
+                tree.index = Some(Arc::new(index.resolve_commit(&earlier, cancelled)?));
+                return Ok(self.commit_trees.keep(tree, &commits, purpose));
+            }
             return Ok(tree.index);
         }
         // Built without the lock. A thread that waits for a part of the build takes on other
@@ -297,6 +307,12 @@ impl ReadService {
         // thread it runs on. Reads that ask at once each build the tree and share one.
         let files = files()?;
         let held = self.commit_trees.under(rules);
+        // The first preparation supplies a replay source. After HEAD
+        // moves, a comparison needs only the new declarations.
+        let replay = held.iter().find_map(|tree| {
+            let graph = tree.index.as_ref()?.resolved_edges();
+            graph.or(tree.earlier.as_ref())
+        });
         let read_before = held.iter().filter_map(|tree| {
             Some(EarlierTree {
                 index: tree.index.as_deref()?,
@@ -312,16 +328,20 @@ impl ReadService {
             (self.index.root(), &base_of(&self.index)),
             &earlier,
             selected,
-            &files,
+            (&files, purpose != CommitUse::Graph && replay.is_some()),
             rules.limits,
             (&rules.inclusion, &rules.languages),
             cancelled,
         )?
         .map(Arc::new);
+        let pending = index
+            .as_ref()
+            .is_some_and(|tree| tree.resolved_edges().is_none());
         let built = CommitTree {
             commit: commit.to_owned(),
             rules: rules.clone(),
             files: files.into(),
+            earlier: replay.filter(|_| pending).cloned(),
             index,
         };
         Ok(self.commit_trees.keep(built, &commits, purpose))
@@ -565,7 +585,7 @@ impl ReadService {
             inclusion: text_inclusion.clone(),
             languages: languages.clone(),
         };
-        let held = self.named_commit_index(revision, &rules, cancelled, CommitUse::Read)?;
+        let held = self.named_commit_index(revision, &rules, cancelled, CommitUse::Graph)?;
         Ok(held.map(|(commit, index)| Self {
             tree_revision: index.tree_revision(),
             index,

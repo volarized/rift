@@ -196,7 +196,7 @@ struct UseRun {
 /// of the first row.
 fn file_use_runs<'a>(
     files: &mut std::collections::BTreeMap<rift_core::SourceUnitId, Vec<UseRun>>,
-    units: impl Iterator<Item = &'a rift_core::SourceUnitId>,
+    units: impl Iterator<Item = (&'a rift_core::SourceUnitId, usize)>,
     start: usize,
     run: impl Fn(std::ops::Range<usize>) -> UseRun,
 ) {
@@ -208,7 +208,7 @@ fn file_use_runs<'a>(
             files.insert(unit.clone(), vec![run(rows)]);
         }
     };
-    for unit in units {
+    for (unit, width) in units {
         match open {
             Some((current, _)) if current == unit => {}
             Some((current, first)) => {
@@ -217,7 +217,7 @@ fn file_use_runs<'a>(
             }
             None => open = Some((unit, end)),
         }
-        end += 1;
+        end += width;
     }
     if let Some((current, first)) = open {
         close(current, first..end);
@@ -768,6 +768,7 @@ impl WorkspaceSemantics {
         base: &Self,
     ) -> std::collections::BTreeSet<rift_core::ProjectPath> {
         let left = &self.static_resolution.left_to_base;
+        let carried = &self.static_resolution.from_overlay;
         let own = self.static_use_files();
         // Most files are left to the base, so none of them gets a path of its own here.
         let gone = base
@@ -779,12 +780,59 @@ impl WorkspaceSemantics {
             .filter(|unit| {
                 unit.resolver().as_str() == "project"
                     && !left.contains(unit.key().as_str())
-                    && !(same_rows(self.internal_rows(unit), base.internal_rows(unit))
-                        && same_rows(self.external_rows(unit), base.external_rows(unit)))
+                    && !carried.contains(unit.key().as_str())
+            })
+            .filter(|unit| {
+                !same_rows(self.internal_rows(unit), base.internal_rows(unit))
+                    || !same_rows(self.external_rows(unit), base.external_rows(unit))
             })
             .filter_map(|unit| rift_core::ProjectPath::new(unit.key().as_str()).ok())
             .chain(self.static_resolution.placed_again.iter().cloned())
+            .chain(carried.iter().cloned())
             .collect()
+    }
+
+    /// The files this overlay answers for, including those with no occurrences.
+    pub(crate) fn overlay_answers(&self) -> Option<&std::collections::BTreeSet<String>> {
+        self.answered.as_deref()
+    }
+
+    /// Restore the earlier overlay's part of a selection whose inputs are unchanged.
+    /// Every other file in the selection still reads its rows from the same base.
+    pub(crate) fn restate_overlay_rows<'a>(
+        &self,
+        resolution: &mut StaticResolution,
+        paths: impl Iterator<Item = &'a rift_core::ProjectPath>,
+    ) {
+        let Some(answered) = self.overlay_answers() else {
+            return;
+        };
+        let units = paths
+            .filter(|path| answered.contains(path.as_str()))
+            .filter_map(|path| {
+                let unit = rift_core::SourceUnitId::for_project(path).ok()?;
+                let path = resolution.left_to_base.take(path)?;
+                resolution.from_overlay.insert(path);
+                Some(unit)
+            })
+            .collect::<Vec<_>>();
+        // The replacements refer to the base, not to the previous overlay.
+        let places = std::mem::take(&mut resolution.places);
+        self.restate_rows(resolution, &units);
+        resolution.places = places;
+    }
+
+    /// Merge the finished batches and call coverage of these files in their original order.
+    fn restate_rows(&self, resolution: &mut StaticResolution, units: &[rift_core::SourceUnitId]) {
+        if units.is_empty() {
+            return;
+        }
+        let rows = |external| {
+            let rows = units.iter().flat_map(|unit| self.use_rows(unit, external));
+            rows.collect::<Vec<_>>()
+        };
+        let (internal, external) = (rows(false), rows(true));
+        resolution.state_rows_of(&self.static_resolution, units, (&internal, &external));
     }
 
     /// Whether every row this publication states of the file `unit` can be taken over with
@@ -1302,6 +1350,20 @@ impl WorkspaceSemantics {
         previous: Option<&UsageOrders>,
     ) {
         use crate::static_resolution::UsageOrder;
+        // An overlay first chooses the files it answers for. Sorting the whole
+        // tree here and the retained rows again in answering does no useful
+        // work for a comparison, which reads by file.
+        if resolution
+            .replay
+            .as_ref()
+            .is_some_and(|replay| replay.is_overlaid())
+        {
+            self.static_occurrence_order = Arc::default();
+            self.external_occurrence_order = Arc::default();
+            self.static_resolution = resolution;
+            self.forget_occurrence_files();
+            return;
+        }
         let external = previous.map(|held| &held.external);
         let internal = previous.map(|held| &held.internal);
         self.static_occurrence_order = rift_tracing::traced!(
@@ -1454,26 +1516,52 @@ impl WorkspaceSemantics {
         let answers = |unit: &rift_core::SourceUnitId| {
             unit.resolver().as_str() != "project" || answered.contains(unit.key().as_str())
         };
+        // files_stating_other_uses has already grouped the rows by file.
+        // If every group stays, its batch offsets are still exact.
+        let files = self.static_use_files.get();
         let mut resolution = std::mem::take(&mut self.static_resolution);
         resolution.replay = resolution.replay.filter(|replay| replay.is_overlaid());
         let left = std::mem::take(&mut resolution.left_to_base);
+        resolution.from_overlay.clear();
         resolution.placed_again = std::collections::BTreeSet::new();
-        resolution.retain_units(answers);
+        let keeps_rows = if let Some(files) = files {
+            let mut internal = Vec::new();
+            let mut external = Vec::new();
+            for run in files
+                .iter()
+                .filter(|(unit, _)| !answers(unit))
+                .flat_map(|(_, runs)| runs)
+            {
+                let omitted = if run.external {
+                    &mut external
+                } else {
+                    &mut internal
+                };
+                omitted.push(run.rows.clone());
+            }
+            let unchanged = internal.is_empty() && external.is_empty();
+            if !unchanged {
+                resolution.omit_runs(internal, external);
+            }
+            unchanged
+        } else {
+            resolution.retain_units(answers);
+            false
+        };
         let left = left
             .intersection(paths)
             .filter_map(|path| rift_core::SourceUnitId::for_project(path).ok())
             .collect::<Vec<_>>();
-        if !left.is_empty() {
-            let rows = |external| {
-                let rows = left.iter().flat_map(|unit| base.use_rows(unit, external));
-                rows.collect::<Vec<_>>()
-            };
-            let (internal, external) = (rows(false), rows(true));
-            let taken = (internal.as_slice(), external.as_slice());
-            resolution.state_rows_of(&base.static_resolution, &left, taken);
-        }
+        base.restate_rows(&mut resolution, &left);
         resolution.places = crate::static_resolution::Places::default();
-        self.hold_static_resolution(resolution, None);
+        if keeps_rows && left.is_empty() {
+            self.static_resolution = resolution;
+            let files = Arc::clone(&self.static_use_files);
+            self.forget_occurrence_files();
+            self.static_use_files = files;
+        } else {
+            self.hold_static_resolution(resolution, None);
+        }
         self.typescript_module_cache = None;
         self.python_module_cache = None;
         self.placed_context = None;
@@ -1605,13 +1693,13 @@ impl WorkspaceSemantics {
                 };
                 file_use_runs(
                     &mut files,
-                    rows.internal.iter().map(|row| row.binding.unit()),
+                    rows.internal.file_units(|row| row.binding.unit()),
                     rows.internal.positions().start,
                     |rows| run(false, rows),
                 );
                 file_use_runs(
                     &mut files,
-                    rows.external.iter().map(|row| row.binding.unit()),
+                    rows.external.file_units(|row| row.binding.unit()),
                     rows.external.positions().start,
                     |rows| run(true, rows),
                 );

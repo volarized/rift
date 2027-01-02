@@ -5,6 +5,7 @@ use crate::sparql::query::GraphQuery;
 use oxrdf::{NamedNode, Variable};
 use spargebra::algebra::{Expression, OrderExpression, QueryExpression};
 use spargebra::query::{Query, SelectQuery};
+use spargebra::term::{NamedNodePattern, TermTemplate, TripleTemplate};
 use spargebra::vocab::sparql;
 use std::collections::{BTreeSet, HashSet};
 
@@ -41,50 +42,69 @@ impl Plan {
         if !query.is_exact() || query.names_local_graph() {
             return None;
         }
+        // Measure the algebra directly. A sliced DESCRIBE of a constant can
+        // project no variables from a nonempty scope, which SPARQL's SELECT
+        // syntax cannot render.
         checkpoint
-            .retain(2048 + query.query().to_string().len().saturating_mul(32))
+            .retain(2048 + query.query().to_sse().len().saturating_mul(32))
             .ok()?;
         let mut output = query.query().clone();
+        if output.dataset().is_some() {
+            return None;
+        }
+        let template = SelectQuery {
+            dataset: None,
+            expression: QueryExpression::Bgp {
+                patterns: Vec::new(),
+            },
+            base_iri: output.base_iri().cloned(),
+        };
         let mut distinct = false;
-        let (template, core, columns) = match &mut output {
-            Query::Select(select) if select.dataset.is_none() => {
-                let mut columns = None;
-                let slot = input(&mut select.expression, &mut columns, &mut distinct)?;
-                let core = slot.clone();
-                let columns = columns?;
-                *slot = QueryExpression::Values {
-                    variables: columns.clone(),
-                    bindings: Vec::new(),
-                };
-                if !order_selected(&mut select.expression, &columns) {
-                    return None;
+        let (core, columns, output) = if let Query::Ask(ask) = &output {
+            // Presence depends only on the rows inside the outer projection.
+            let core = match &ask.expression {
+                QueryExpression::Project { inner, .. } => inner.as_ref(),
+                other => other,
+            };
+            (core.clone(), Vec::new(), None)
+        } else {
+            let used = match &output {
+                Query::Construct(construct) => {
+                    let (variables, blanks) = template_variables(&construct.template);
+                    distinct = !blanks;
+                    Some(variables)
                 }
-                let template = SelectQuery {
-                    dataset: None,
-                    expression: QueryExpression::Bgp {
-                        patterns: Vec::new(),
-                    },
-                    base_iri: select.base_iri.clone(),
-                };
-                (template, core, columns)
+                Query::Describe(_) => {
+                    distinct = true;
+                    None
+                }
+                _ => None,
+            };
+            let graph = matches!(output, Query::Construct(_) | Query::Describe(_));
+            let expression = projection(&mut output)?;
+            if graph {
+                remove_unused_graph_order(expression);
             }
-            Query::Ask(ask) if ask.dataset.is_none() => {
-                let template = SelectQuery {
-                    dataset: None,
-                    expression: QueryExpression::Bgp {
-                        patterns: Vec::new(),
-                    },
-                    base_iri: ask.base_iri.clone(),
-                };
-                // The parser projects all in-scope variables for ASK. Presence
-                // depends only on the rows inside that outer projection.
-                let core = match &ask.expression {
-                    QueryExpression::Project { inner, .. } => inner.as_ref(),
-                    other => other,
-                };
-                (template, core.clone(), Vec::new())
+            // Each template blank node is fresh per solution. A slice also
+            // counts solutions before the graph merges duplicate triples.
+            distinct &= !matches!(expression, QueryExpression::Slice { .. });
+            let mut columns = None;
+            let slot = input(expression, &mut columns, &mut distinct)?;
+            let mut columns = columns?;
+            if let Some(used) = used {
+                columns.retain(|variable| used.contains(variable));
             }
-            _ => return None,
+            let core = std::mem::replace(
+                slot,
+                QueryExpression::Values {
+                    variables: Vec::new(),
+                    bindings: Vec::new(),
+                },
+            );
+            if !prepare_values(expression, &mut columns, graph) {
+                return None;
+            }
+            (core, columns, Some(output))
         };
         let mut scope = columns.clone();
         core.on_in_scope_variable(|variable| {
@@ -97,19 +117,86 @@ impl Plan {
             pattern,
             columns,
             template,
-            output: matches!(output, Query::Select(_)).then_some(output),
+            output,
             distinct,
         })
     }
 
     pub(super) fn fill(&mut self, bindings: Vec<Vec<Option<spargebra::term::GroundTerm>>>) {
-        if let Some(Query::Select(select)) = &mut self.output
+        if let Some(expression) = self.output.as_mut().and_then(projection)
             && let Some(QueryExpression::Values { bindings: held, .. }) =
-                input(&mut select.expression, &mut None, &mut false)
+                input(expression, &mut None, &mut false)
         {
             *held = bindings;
         }
     }
+}
+
+/// DESCRIBE adds constant targets outside the projection. Leave those
+/// bindings in place when replacing the WHERE matches with proven rows.
+fn projection(query: &mut Query) -> Option<&mut QueryExpression> {
+    match query {
+        Query::Select(select) => Some(&mut select.expression),
+        Query::Construct(construct) => Some(&mut construct.expression),
+        Query::Describe(describe) => {
+            let mut pattern = &mut describe.pattern;
+            while let QueryExpression::Extend {
+                inner,
+                expression: Expression::NamedNode(_),
+                ..
+            } = pattern
+            {
+                pattern = inner;
+            }
+            Some(pattern)
+        }
+        Query::Ask(_) => None,
+    }
+}
+
+/// A graph is a set of triples. Without a slice, sorting its input cannot
+/// change the graph, and hidden sort keys need not agree across candidates.
+/// Only remove the outer sort, leaving subqueries and their slices alone.
+fn remove_unused_graph_order(expression: &mut QueryExpression) {
+    if let QueryExpression::Slice {
+        inner,
+        offset: 0,
+        limit: None,
+    } = expression
+    {
+        *expression = *std::mem::take(inner);
+    }
+    if let QueryExpression::Project { inner, .. } = expression
+        && let QueryExpression::OrderBy {
+            inner: unsorted, ..
+        } = inner.as_mut()
+    {
+        *inner = std::mem::take(unsorted);
+    }
+}
+
+/// CONSTRUCT projects every WHERE variable, but only template variables
+/// can distinguish output triples, including embedded triples.
+fn template_variables(template: &[TripleTemplate]) -> (BTreeSet<Variable>, bool) {
+    let mut variables = BTreeSet::new();
+    let mut blanks = false;
+    let mut pending = template.iter().collect::<Vec<_>>();
+    while let Some(triple) = pending.pop() {
+        if let NamedNodePattern::Variable(variable) = &triple.predicate {
+            variables.insert(variable.clone());
+        }
+        for term in [&triple.subject, &triple.object] {
+            match term {
+                TermTemplate::Variable(variable) => {
+                    variables.insert(variable.clone());
+                }
+                TermTemplate::BlankNode(_) => blanks = true,
+                TermTemplate::Triple(nested) => pending.push(nested),
+                TermTemplate::NamedNode(_) | TermTemplate::Literal(_) => {}
+            }
+        }
+    }
+    (variables, blanks)
 }
 
 impl Pattern {
@@ -219,14 +306,23 @@ fn input<'a>(
     }
 }
 
-fn order_selected(expr: &mut QueryExpression, columns: &[Variable]) -> bool {
+/// Graph templates and DESCRIBE targets may omit a variable that still
+/// determines which solutions enter a slice. Keep it through the sort.
+fn prepare_values(expr: &mut QueryExpression, columns: &mut Vec<Variable>, graph: bool) -> bool {
     match expr {
         QueryExpression::OrderBy { inner, expression } => {
             if !expression.iter().all(|order| {
                 let (OrderExpression::Asc(expr) | OrderExpression::Desc(expr)) = order;
-                let mut selected = is_settled(expr);
-                selected &= selected_variables(expr, columns);
-                selected
+                is_settled(expr)
+                    && order_variables(expr, &mut |variable| {
+                        if columns.contains(variable) {
+                            return true;
+                        }
+                        if graph {
+                            columns.push(variable.clone());
+                        }
+                        graph
+                    })
             }) {
                 return false;
             }
@@ -236,13 +332,17 @@ fn order_selected(expr: &mut QueryExpression, columns: &[Variable]) -> bool {
                     .cloned()
                     .map(|variable| OrderExpression::Asc(Expression::Variable(variable))),
             );
-            order_selected(inner, columns)
+            prepare_values(inner, columns, graph)
         }
         QueryExpression::Project { inner, .. }
         | QueryExpression::Distinct { inner }
         | QueryExpression::Slice { inner, .. }
-        | QueryExpression::Reduced { inner } => order_selected(inner, columns),
-        _ => true,
+        | QueryExpression::Reduced { inner } => prepare_values(inner, columns, graph),
+        QueryExpression::Values { variables, .. } => {
+            variables.clone_from(columns);
+            true
+        }
+        _ => false,
     }
 }
 
@@ -277,22 +377,21 @@ fn required(expr: &QueryExpression) -> BTreeSet<Variable> {
     }
 }
 
-fn selected_variables(expr: &Expression, columns: &[Variable]) -> bool {
+fn order_variables(expr: &Expression, keep: &mut impl FnMut(&Variable) -> bool) -> bool {
     match expr {
         Expression::NamedNode(_) | Expression::Literal(_) => true,
-        Expression::Variable(variable) | Expression::Bound(variable) => columns.contains(variable),
+        Expression::Variable(variable) | Expression::Bound(variable) => keep(variable),
         Expression::And(a, b) | Expression::Or(a, b) => {
-            selected_variables(a, columns) && selected_variables(b, columns)
+            order_variables(a, keep) && order_variables(b, keep)
         }
         Expression::In(value, args) => {
-            selected_variables(value, columns)
-                && args.iter().all(|arg| selected_variables(arg, columns))
+            order_variables(value, keep) && args.iter().all(|arg| order_variables(arg, keep))
         }
         Expression::If(a, b, c) => [a.as_ref(), b.as_ref(), c.as_ref()]
             .iter()
-            .all(|arg| selected_variables(arg, columns)),
+            .all(|arg| order_variables(arg, keep)),
         Expression::Coalesce(args) | Expression::FunctionCall(_, args) => {
-            args.iter().all(|arg| selected_variables(arg, columns))
+            args.iter().all(|arg| order_variables(arg, keep))
         }
         Expression::Exists(_) => false,
     }

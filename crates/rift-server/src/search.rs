@@ -805,6 +805,13 @@ pub(crate) struct HitPayloads {
 }
 
 impl HitPayloads {
+    pub(crate) const fn change(source: bool) -> Self {
+        Self {
+            source,
+            score: false,
+        }
+    }
+
     pub(crate) fn requested(params: &SearchParams) -> Self {
         Self {
             source: params.include.source,

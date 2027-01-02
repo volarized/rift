@@ -246,8 +246,8 @@ impl GraphDataset {
     /// answer differently, `result_bound` more resolutions than one read evaluates. Candidates
     /// that no fact the query can read tells apart make no resolution of their own.
     ///
-    /// Past that bound, a `SELECT` of plain patterns is evaluated once, and only the candidates
-    /// each row meets are combined. The bound then holds for each match.
+    /// Past that bound, row plans combine the candidates of each match. Graph
+    /// answers must also agree on the facts of each described subject.
     ///
     /// Evaluation runs on the query thread while the calling thread holds the deadline: at the
     /// evaluation timeout it cancels `cancellation`, which spareval checks at every dataset read
@@ -363,6 +363,7 @@ impl GraphDataset {
         })??;
         match outcome {
             Ok(answer) => Ok(answer),
+            Err(Failure::Selection) => Ok(Err(SymbolUnavailableReason::Selection)),
             Err(Failure::Evaluation(error)) => {
                 Err(evaluation_failure(error, &budget, &expired, limits))
             }
@@ -419,6 +420,8 @@ impl GraphDataset {
 
 /// Why an evaluation stopped before answering.
 enum Failure {
+    /// Candidate resolutions disagree about the graph to return.
+    Selection,
     /// spareval failed, cancellation included; the cause is decided after the thread joins.
     Evaluation(QueryEvaluationError),
     /// One match needs more choices than one read evaluates between the candidates of these IRIs.

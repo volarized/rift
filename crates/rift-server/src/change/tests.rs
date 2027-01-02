@@ -5113,6 +5113,29 @@ fn a_file_moved_out_of_an_ignored_folder_is_still_paired() -> TestResult {
     Ok(())
 }
 
+/// A registry setting is held for dependency resolution alone. Identical settings
+/// must not trigger a commit build or fill the first page with spurious removals.
+#[test]
+fn unchanged_registry_settings_do_not_open_a_comparison() -> TestResult {
+    let mut files = COMMITTED.to_vec();
+    files.extend([(".npmrc", "audit=false\n"), ("pkg/.npmrc", "fund=false\n")]);
+    let checkouts = LinkedWorktree::of(&[("first", files.as_slice())])?;
+    let clean = checkouts.whole_main()?;
+    assert!(all_uncommitted(&clean)?.changes.is_empty());
+    assert_eq!(clean.commits_in_memory(), 0);
+
+    checkouts.edit_main(&[("pkg/.npmrc", Some("fund=true\n"))])?;
+    let edited = checkouts.edited_main(&clean)?;
+    let result = all_uncommitted(&edited)?;
+    let [change] = result.changes.as_slice() else {
+        return Err(format!("one registry setting changed: {result:?}").into());
+    };
+    assert_eq!(change.kind, ChangeKind::Modified);
+    let path = changed_path(&serde_json::to_value(&change.after)?);
+    assert_eq!(path.as_deref(), Some("pkg/.npmrc"));
+    Ok(())
+}
+
 /// No search answers from a lockfile, and it is compared once it was edited alone.
 #[test]
 fn an_unedited_lockfile_is_not_compared() -> TestResult {

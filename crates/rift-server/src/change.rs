@@ -18,7 +18,7 @@ use rift_protocol::{
     },
     configuration::WorkspaceConfiguration,
     identity::SymbolAddress,
-    read::{MatchedField, SearchParams, SearchResult},
+    read::{MatchedField, Pagination, SearchHit, SearchParams, SearchResult},
 };
 use std::{
     collections::BTreeMap,
@@ -864,16 +864,17 @@ fn saved_identities(
             rift_index::WorkspaceIndexWarning::UnreadableFolder(folder) => Some(folder.clone()),
             _ => None,
         });
+        // A dependency input can be held without being searchable. Omitting its
+        // record here would report a tracked file as deleted on every comparison.
         let paths = index
-            .text_files()
-            .map(|file| file.path().clone())
+            .held_record_paths()
+            .cloned()
             .chain(
                 index
                     .warnings()
                     .iter()
                     .map(|warning| warning.path().clone()),
             )
-            .chain(index.excluded_lockfiles().cloned())
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
@@ -1910,6 +1911,13 @@ impl<'a> Comparison<'a> {
         let (rows, names) = self.changes(cancelled)?;
         let complete = rows.settle(Some(&names));
         let count = rows.reserve_answer(self.charge, cancelled)?;
+        if let Ok(result) = COMMIT_HITS.try_with(|hits| {
+            let positions = hit_positions(&rows, &names, cancelled)?;
+            self.hits(&rows, in_file_order(positions), true, cancelled)
+                .map(|rows| hits.set(rows))
+        }) {
+            result?;
+        }
         let files = files::changed(self, (&rows, &names), bytes_max, cancelled)?;
         let mut warnings = self.warnings()?;
         let files = files
@@ -2293,66 +2301,12 @@ pub fn search_change(
     let (rows, names) = compared.changes(cancelled)?;
     rows.settle(Some(&names));
     let requested = crate::search::path_matcher(root, params.paths.as_ref())?;
-    let mut positions = Vec::new();
-    for change in &rows.changes {
-        go_on(cancelled)?;
-        if change.kind.is_some()
-            && let Some(row) = rows.shown(change)
-        {
-            positions.push((row.place(), ChangeHit::Declaration(change)));
-        }
-    }
-    for name in &names {
-        go_on(cancelled)?;
-        if name.kind.is_some()
-            && let Some(place) = name.place()
-        {
-            positions.push((place, ChangeHit::Name(name)));
-        }
-    }
+    let mut positions = hit_positions(&rows, &names, cancelled)?;
     if let Some(requested) = requested {
         positions.retain(|((path, _), _)| requested.includes(&root.join(path.as_str())));
     }
     let (selected, pagination) = page(in_file_order(positions), params.page, limit);
-    if let Some(charge) = compared.charge.filter(|_| !selected.is_empty()) {
-        let bytes = selected.iter().fold(0_usize, |total, hit| {
-            total.saturating_add(hit.bytes(&rows, params.include.source))
-        });
-        charge(bytes, 0)?;
-    }
-    let payloads = HitPayloads::requested(params);
-    let mut results = Vec::with_capacity(selected.len());
-    let (mut before_lines, mut after_lines) = (OrderedLines::default(), OrderedLines::default());
-    for hit in selected {
-        go_on(cancelled)?;
-        let change = match hit {
-            ChangeHit::Name(name) => {
-                results.extend(name.hit(payloads)?);
-                continue;
-            }
-            ChangeHit::Declaration(change) => change,
-        };
-        let (Some(wire), Some(row)) = (rows.wire(change)?, rows.shown(change)) else {
-            continue;
-        };
-        let (side, lines) = if change.after.is_some() {
-            (&compared.after, &mut after_lines)
-        } else {
-            (&compared.before, &mut before_lines)
-        };
-        let mut hit = build_symbol_hit(
-            side.index.index(),
-            row.matched,
-            None,
-            vec![MatchedField::Change],
-            payloads,
-        )?;
-        // The hits come from the compared revisions' own indexes, not the published one.
-        let SymbolMatch { file, symbol, .. } = row.matched;
-        hit.line = Some(lines.line(file.path().as_str(), file.source(), symbol.range.start));
-        hit.change = Some(wire);
-        results.push(hit);
-    }
+    let results = compared.hits(&rows, selected, params.include.source, cancelled)?;
     go_on(cancelled)?;
     Ok(SearchResult {
         text_revisions: Vec::new(),
@@ -2362,6 +2316,128 @@ pub fn search_change(
         pagination,
         warnings: compared.warnings()?,
     })
+}
+
+type PositionedHit<'a> = ((&'a ProjectPath, u64), ChangeHit<'a>);
+
+fn hit_positions<'a>(
+    rows: &'a ComparedRows<'_>,
+    names: &'a [NameChange<'a>],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<PositionedHit<'a>>, RiftError> {
+    let mut positions = Vec::new();
+    for change in &rows.changes {
+        go_on(cancelled)?;
+        if change.kind.is_some()
+            && let Some(row) = rows.shown(change)
+        {
+            positions.push((row.place(), ChangeHit::Declaration(change)));
+        }
+    }
+    for name in names {
+        go_on(cancelled)?;
+        if name.kind.is_some()
+            && let Some(place) = name.place()
+        {
+            positions.push((place, ChangeHit::Name(name)));
+        }
+    }
+    Ok(positions)
+}
+
+impl Comparison<'_> {
+    /// Live searches materialize just their page. A stored comparison keeps all
+    /// hits with source so later requests can select different paths and pages.
+    fn hits(
+        &self,
+        rows: &ComparedRows<'_>,
+        selected: Vec<ChangeHit<'_>>,
+        source: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<SearchHit>, RiftError> {
+        if let Some(charge) = self.charge.filter(|_| !selected.is_empty()) {
+            let bytes = selected.iter().fold(0_usize, |total, hit| {
+                total.saturating_add(hit.bytes(rows, source))
+            });
+            charge(bytes, 0)?;
+        }
+        let payloads = HitPayloads::change(source);
+        let mut results = Vec::with_capacity(selected.len());
+        let (mut before_lines, mut after_lines) =
+            (OrderedLines::default(), OrderedLines::default());
+        for hit in selected {
+            go_on(cancelled)?;
+            let change = match hit {
+                ChangeHit::Name(name) => {
+                    results.extend(name.hit(payloads)?);
+                    continue;
+                }
+                ChangeHit::Declaration(change) => change,
+            };
+            let (Some(wire), Some(row)) = (rows.wire(change)?, rows.shown(change)) else {
+                continue;
+            };
+            let (side, lines) = if change.after.is_some() {
+                (&self.after, &mut after_lines)
+            } else {
+                (&self.before, &mut before_lines)
+            };
+            let mut hit = build_symbol_hit(
+                side.index.index(),
+                row.matched,
+                None,
+                vec![MatchedField::Change],
+                payloads,
+            )?;
+            // The hits come from the compared revisions' own indexes, not the published one.
+            let SymbolMatch { file, symbol, .. } = row.matched;
+            hit.line = Some(lines.line(file.path().as_str(), file.source(), symbol.range.start));
+            hit.change = Some(wire);
+            results.push(hit);
+        }
+        Ok(results)
+    }
+}
+
+tokio::task_local! {
+    // Capture only the rows of this synchronous comparison, before its indexes are released.
+    static COMMIT_HITS: std::cell::Cell<Vec<SearchHit>>;
+}
+
+impl CommitPair {
+    /// Collect both tools' rows in one pass through the two selected trees.
+    ///
+    /// # Errors
+    /// Returns comparison, symbol and cancellation failures.
+    pub fn build_with_hits(
+        &self,
+        charge: &Charge<'_>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(CommitComparison, Vec<SearchHit>), RiftError> {
+        COMMIT_HITS.sync_scope(std::cell::Cell::default(), || {
+            Ok((
+                self.build(charge, cancelled)?,
+                COMMIT_HITS.with(std::cell::Cell::take),
+            ))
+        })
+    }
+}
+
+impl CommitPage {
+    /// The search window and paths to select from a comparison of commits.
+    ///
+    /// # Errors
+    /// Returns the same selection and paging refusals as [`search_change`].
+    pub fn search(
+        root: &Path,
+        params: &SearchParams,
+        rows: SearchRows,
+    ) -> Result<(Pagination, Option<rift_analysis::PathMatcher>), RiftError> {
+        validate_search(params)?;
+        let limit = rows.limit(params)?;
+        let paths = crate::search::path_matcher(root, params.paths.as_ref())?;
+        Ok((Pagination::new(params.page, limit as u64, 0), paths))
+    }
 }
 
 /// The changes in the order of their files and of their positions there.

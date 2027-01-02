@@ -148,12 +148,14 @@ impl WorkspaceIndex {
     /// there holds here.
     ///
     /// `earlier` are indexes laid over the same base: of other commits, or of the edited
-    /// checkout. No place of a declaration comes from them. The edges follow the ones of the
-    /// nearest tree, the one with the fewest other files: a pass recorded there replays when
-    /// all it read is the same in the commit, and runs again otherwise.
+    /// checkout. The nearest tree, the one with the fewest other files, supplies the previous
+    /// placements and resolution just as for a checkout edit. Each can be reused only while
+    /// the inputs it read still agree with the commit.
     ///
     /// Answers `None` when `base` was derived under other inputs than the ones given, reads
     /// files from a base itself, or is of a checkout whose repository cannot be read.
+    /// With `declarations_only` the caller must finish the graph with
+    /// [`Self::resolve_commit`] before reading edges.
     /// `cancelled` is asked between the phases of the build.
     ///
     /// # Errors
@@ -165,7 +167,7 @@ impl WorkspaceIndex {
         (root, base): (&Path, &WorkspaceBase),
         earlier: &[EarlierTree<'_>],
         selected: &GitSourceSelection,
-        listed: &[TreeFile],
+        (listed, declarations_only): (&[TreeFile], bool),
         limits: WorkspaceIndexLimits,
         (text_inclusion, languages): (&TextFileInclusion, &LanguageFileSelections),
         cancelled: &(dyn Fn() -> bool + Sync),
@@ -226,15 +228,8 @@ impl WorkspaceIndex {
         if let Some(earlier) = earlier {
             contents.share_equal_files(earlier, &read_again);
         }
-        contents.capture_committed_build_paths(root, limits, &held.content_cache, &|paths| {
-            crate::revision::selected_path_states(selected, paths)
-        })?;
-        // Placement and resolution read one set of states: what the checkout observed, less
-        // the paths the commit holds otherwise, and what the commit itself states.
-        let stated = std::mem::replace(&mut contents.build_paths, held.build_paths.clone());
-        contents
-            .build_path_requests
-            .extend(held.build_path_requests.iter().cloned());
+        // Keep build observations for unchanged files. The selected tree
+        // supplies all package entry candidates in the capture below.
         for path in &held.build_path_requests {
             if differing.contains(path.0.as_str()) {
                 let state = committed
@@ -243,13 +238,15 @@ impl WorkspaceIndex {
                 contents.build_paths.insert(path.clone(), state);
             }
         }
-        contents.build_paths.extend(stated);
+        contents.capture_committed_build_paths(root, limits, &held.content_cache, &|paths| {
+            crate::revision::selected_path_states(selected, paths)
+        })?;
         let edit = EditedPaths {
+            declarations_only,
             near: Some(differing.clone()),
             read_again: &read_again,
             reads: None,
             inherits_reads: false,
-            resolved: earlier,
         };
         Self::built_over(
             base,
@@ -266,7 +263,7 @@ impl WorkspaceIndex {
                     ReadProof::default(),
                 ),
             ),
-            (None, Some(&edit)),
+            (earlier, Some(&edit)),
             cancelled,
         )
         .map(Some)

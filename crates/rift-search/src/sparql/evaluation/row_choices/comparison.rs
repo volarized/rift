@@ -64,6 +64,7 @@ pub(in crate::sparql) fn matches_by_row(
     let table = match table {
         Ok(Some(table)) => table,
         Ok(None) => return Ok(false),
+        Err(Failure::Selection) => panic!("candidate graphs disagree"),
         Err(Failure::Choices(addresses)) => panic!("too many choices at {addresses:?}"),
         Err(Failure::Evaluation(error)) => {
             return Err(super::super::evaluation_failure(

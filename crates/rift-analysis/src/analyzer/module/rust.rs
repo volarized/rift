@@ -290,6 +290,7 @@ fn walked(
             );
             #[cfg(test)]
             WALK_WORK.set((passes, work.steps()));
+            rows.spent = closing;
             return walk;
         }
         targets.retain(|(root, ..)| !walk.refused.contains(root));

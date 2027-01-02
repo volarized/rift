@@ -680,32 +680,77 @@ impl WorkspaceSemantics {
         input: &ModulePlacementInput<'_>,
         tree: &[&IndexedFile],
     ) -> bool {
+        let sources = &self.captured_sources;
+        sources.owner.as_ref() == Some(input.namespace())
+            && input.files().len() == tree.len()
+            && sources.files.len() <= tree.len()
+            && self
+                .placed_context
+                .as_ref()
+                .is_some_and(|context| context.is_of(input))
+            && self.keeps_ecmascript_files(
+                tree,
+                sources.files.iter().map(|(path, held)| (path, &held.facts)),
+                None,
+            )
+    }
+
+    /// An earlier overlay placed the entire tree. Its own sources hold every
+    /// placement that differed from the base, including re-exports.
+    fn places_overlay_ecmascript(&self, input: &ModulePlacementInput<'_>) -> bool {
+        let (Some(placed), Some(tree)) = (&self.placed_tree, input.tree()) else {
+            return false;
+        };
+        let base = tree.base;
+        self.captured_sources.owner.as_ref() == Some(input.namespace())
+            && std::ptr::eq(placed.base.as_ptr(), Arc::as_ptr(base.graph.publications()))
+            && placed.files.len() <= tree.documents.len()
+            && input.files().len() == tree.documents.len()
+            && placed.context.is_of(input)
+            && self.keeps_ecmascript_files(
+                tree.documents,
+                placed.files.iter().map(|(path, _, facts)| (path, facts)),
+                Some(base),
+            )
+    }
+
+    /// Walk both ordered trees. An added source can keep the earlier placements only
+    /// if it cannot configure a package or change a file or directory lookup. In an
+    /// overlay each reused placement must also be available here or in the same base.
+    fn keeps_ecmascript_files<'a>(
+        &self,
+        tree: &[&IndexedFile],
+        previous: impl Iterator<
+            Item = (
+                &'a rift_core::ProjectPath,
+                &'a Weak<rift_syntax::SyntaxFacts>,
+            ),
+        >,
+        base: Option<&Self>,
+    ) -> bool {
+        let Some(cache) = &self.typescript_module_cache else {
+            return false;
+        };
         let is_apart = |facts: &rift_syntax::SyntaxFacts| {
             rift_syntax::ShippedLanguage::of(facts.language())
                 .is_some_and(|language| !language.is_ecmascript())
         };
-        let sources = &self.captured_sources;
-        let Some(cache) = &self.typescript_module_cache else {
-            return false;
-        };
-        if sources.owner.as_ref() != Some(input.namespace())
-            || input.files().len() != tree.len()
-            || sources.files.len() > tree.len()
-            || !self
-                .placed_context
-                .as_ref()
-                .is_some_and(|context| context.is_of(input))
-        {
-            return false;
-        }
-        let mut previous = sources.files.iter().peekable();
+        let mut previous = previous.peekable();
         for document in tree {
             let path = document.path();
-            if let Some((_, held)) = previous.next_if(|(old, _)| *old == path) {
-                if std::ptr::eq(held.facts.as_ptr(), Arc::as_ptr(document.syntax_facts())) {
+            if let Some((_, facts)) = previous.next_if(|(old, _)| *old == path) {
+                if std::ptr::eq(facts.as_ptr(), Arc::as_ptr(document.syntax_facts())) {
+                    if let Some(base) = base
+                        && keeps_placement(document, true)
+                        && !self.captured_sources.files.contains_key(path)
+                        && (self.apart.holds(path)
+                            || !base.captured_sources.files.contains_key(path))
+                    {
+                        return false;
+                    }
                     continue;
                 }
-                if !held.facts.upgrade().is_some_and(|facts| is_apart(&facts)) {
+                if !facts.upgrade().is_some_and(|old| is_apart(&old)) {
                     return false;
                 }
             } else if !cache.independent_of_addition(path.as_str()) {
@@ -716,45 +761,6 @@ impl WorkspaceSemantics {
             }
         }
         previous.next().is_none()
-    }
-
-    /// An earlier overlay placed the entire tree. Its own sources hold every
-    /// placement that differed from the base, including re-exports. Adding a
-    /// file changes the set of paths once, even when later edits keep it.
-    fn places_overlay_ecmascript(&self, input: &ModulePlacementInput<'_>) -> bool {
-        let (Some(placed), Some(tree)) = (&self.placed_tree, input.tree()) else {
-            return false;
-        };
-        let base = tree.base;
-        self.typescript_module_cache.is_some()
-            && self.captured_sources.owner.as_ref() == Some(input.namespace())
-            && std::ptr::eq(placed.base.as_ptr(), Arc::as_ptr(base.graph.publications()))
-            && placed.files.len() == tree.documents.len()
-            && input.files().len() == tree.documents.len()
-            && placed.context.is_of(input)
-            && placed
-                .files
-                .iter()
-                .zip(tree.documents)
-                .all(|((path, _, facts), file)| {
-                    if path != file.path() {
-                        return false;
-                    }
-                    let same = std::ptr::eq(facts.as_ptr(), Arc::as_ptr(file.syntax_facts()));
-                    if keeps_placement(file, true) {
-                        return same
-                            && (self.captured_sources.files.contains_key(path)
-                                || (!self.apart.holds(path)
-                                    && base.captured_sources.files.contains_key(path)));
-                    }
-                    let apart = |facts: &rift_syntax::SyntaxFacts| {
-                        rift_syntax::ShippedLanguage::of(facts.language())
-                            .is_some_and(|language| !language.is_ecmascript())
-                    };
-                    same || states_no_configuration(path.as_str())
-                        && apart(file.syntax())
-                        && facts.upgrade().is_some_and(|old| apart(&old))
-                })
     }
 
     /// What this publication prepared of the ECMAScript files of `documents`, whose names stay

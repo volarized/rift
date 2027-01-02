@@ -24,7 +24,7 @@ use rmcp::handler::server::tool::IntoCallToolResult as _;
 use rmcp::model::CallToolRequest;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CancelledNotificationParam, ClientRequest, Extensions,
-    GetExtensions as _, Implementation, ListResourceTemplatesRequest,
+    GetExtensions as _, GetMeta as _, Implementation, ListResourceTemplatesRequest,
     ListResourceTemplatesRequestMethod, ListResourceTemplatesResult, ListResourcesRequest,
     ListResourcesRequestMethod, ListResourcesResult, ListToolsRequest, ListToolsRequestMethod,
     ListToolsResult, PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams,
@@ -412,19 +412,61 @@ pub(crate) fn served_projects(
         .collect())
 }
 
+// A forwarded HTTP call has no session after its reply. Keep one lock for
+// each backend until the stdio connection that made the calls closes.
+pub(crate) const COMPARISON_CLIENT: &str = "rift/comparisonClient";
+type ClientLock = std::sync::OnceLock<Option<tempfile::NamedTempFile>>;
+
+fn comparison_client(proxy: &RiftProxy) -> Option<tempfile::NamedTempFile> {
+    // The proxy and server may have different temporary directories. Only
+    // the random file name crosses the connection, never a caller's path.
+    let directory = proxy.repository.as_ref().map_or_else(
+        || serving_state_directory(&proxy.root),
+        |repo| repo.common.join(rift_core::constants::RIFT_STATE_DIRECTORY),
+    );
+    let file = tempfile::Builder::new()
+        .prefix("rift-client-")
+        .rand_bytes(24)
+        .tempfile_in(directory)
+        .ok()?;
+    file.as_file().try_lock().ok()?;
+    Some(file)
+}
+
+pub(crate) fn client_connected(directory: &Path, name: &str) -> bool {
+    name.strip_prefix("rift-client-")
+        .is_some_and(|id| id.len() == 24 && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+        && crate::election::open_regular_file(&directory.join(name)).is_ok_and(|file| {
+            matches!(
+                file.try_lock_shared(),
+                Err(std::fs::TryLockError::WouldBlock)
+            )
+        })
+}
+
 /// Serves one proxy over `transport` through initialization, quit, and
 /// shutdown.
 ///
 /// Split from [`serve_proxy`] so initialization failure and quit handling
 /// are testable without live stdio I/O.
 async fn serve_connection<Transport, TransportError, Adapter>(
-    proxy: RiftProxy,
+    mut proxy: RiftProxy,
     transport: Transport,
 ) -> Result<(), RiftError>
 where
     Transport: rmcp::transport::IntoTransport<RoleServer, TransportError, Adapter>,
     TransportError: std::error::Error + Send + Sync + 'static,
 {
+    let mut clients = Vec::new();
+    let mut attach = |backend: &mut RiftProxy| {
+        let client = Arc::new(ClientLock::new());
+        backend.client = Arc::downgrade(&client);
+        clients.push(client);
+    };
+    attach(&mut proxy);
+    for backend in Arc::make_mut(&mut proxy.backends).values_mut() {
+        attach(backend);
+    }
     let checkouts = CheckoutWatch::of(&proxy.root).await;
     // Taken before the client can list the tools, so no crossing after its listing is lost.
     let several = checkouts.several();
@@ -456,6 +498,7 @@ where
         "MCP proxy ready"
     );
     let reason = service.waiting().await;
+    drop(clients);
     if let Some(watcher) = watcher {
         watcher.abort();
     }
@@ -509,6 +552,7 @@ async fn warm_up(proxy: RiftProxy) {
 /// task and the serving handler act on one connection.
 #[derive(Clone, Debug)]
 struct RiftProxy {
+    client: std::sync::Weak<ClientLock>,
     root: Arc<Path>,
     repository: Option<ConnectionRepository>,
     accepted_root: Option<Arc<Path>>,
@@ -800,6 +844,7 @@ impl RiftProxy {
         executable: Arc<Result<ClientExecutable, RiftError>>,
     ) -> Self {
         Self {
+            client: std::sync::Weak::new(),
             root: Arc::from(root),
             repository,
             accepted_root: None,
@@ -1365,6 +1410,8 @@ impl RiftProxy {
                 }
                 leased = self.leased_peer(lost) => leased?,
             };
+            // The server has created its state directory by the time it answers the lease.
+            self.attach_comparison_client(&mut request);
             let sent = tokio::time::Instant::now();
             let failure = match self.answered(&peer, request.clone(), budget).await? {
                 Ok(result) => return answered_as(self.named(result), answer).map(Ok),
@@ -1383,6 +1430,25 @@ impl RiftProxy {
             );
             budget = budget.saturating_sub(sent.elapsed());
             lost = Some(generation);
+        }
+    }
+
+    fn attach_comparison_client(&self, request: &mut ClientRequest) {
+        // A search can carry a comparison inside the query text.
+        if let ClientRequest::CallToolRequest(call) = request
+            && (matches!(call.params.name.as_ref(), "change" | "search")
+                || call
+                    .params
+                    .arguments
+                    .as_ref()
+                    .is_some_and(|args| args.contains_key("change")))
+            && let Some(client) = self.client.upgrade()
+            && let Some(file) = client.get_or_init(|| comparison_client(self))
+            && let Some(name) = file.path().file_name().and_then(std::ffi::OsStr::to_str)
+        {
+            request
+                .get_meta_mut()
+                .insert(COMPARISON_CLIENT.into(), name.into());
         }
     }
 
@@ -6517,6 +6583,89 @@ mod tests {
                 )),
             })
         }
+    }
+
+    struct ComparisonClient;
+
+    impl rmcp::ServerHandler for ComparisonClient {
+        fn get_info(&self) -> rmcp::model::ServerConfig {
+            rmcp::model::ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        }
+
+        fn call_tool(
+            &self,
+            _: CallToolRequestParams,
+            context: RequestContext<RoleServer>,
+        ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> {
+            let client = context.meta.get(super::COMPARISON_CLIENT);
+            std::future::ready(Ok(
+                CallToolResult::structured(json!({"client": client})).into()
+            ))
+        }
+    }
+
+    async fn forwarded_comparison(request: CallToolRequestParams) -> TestResult {
+        use rmcp::ServiceExt as _;
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        rift_history::fixture::init(&root);
+        std::fs::write(root.join("lib.rs"), "pub fn beacon() {}")?;
+        rift_history::fixture::commit_all(&root, "beacon");
+        let state = super::serving_state_directory(&root);
+        std::fs::create_dir_all(&state)?;
+        let (left, right) = tokio::io::duplex(64 * 1024);
+        let (upstream, running) = tokio::join!(
+            Box::pin(ComparisonClient.serve(left)),
+            Box::pin(().serve(right))
+        );
+        let _upstream = upstream?;
+        let (mut client, connection) =
+            super::proxied_client(&root, test_identity(), running?, vec![])
+                .await
+                .map_err(|error| error.to_string())?;
+        let result = client.call_tool(request).await?;
+        let value = result.structured_content.ok_or("structured answer")?;
+        let name = value["client"]
+            .as_str()
+            .ok_or("missing comparison client")?;
+        assert!(name.starts_with("rift-client-"));
+        let path = state.join(name);
+        {
+            // Neither process needs to know where the other keeps temporary files.
+            let file = crate::election::open_regular_file(&path)?;
+            assert!(matches!(
+                file.try_lock_shared(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+        }
+        client.close().await?;
+        tokio::time::timeout(Duration::from_secs(10), connection).await???;
+        assert!(!path.try_exists()?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stored_answers_forward_the_client_of_a_change_inside_service_search() -> TestResult {
+        let query = r#"SELECT ?symbol {
+            SERVICE :search {
+                ?hit :change '{"from":{"revision":"baseline"},"to":{"revision":"HEAD"}}'^^rdf:JSON;
+                     :symbol ?symbol .
+            }
+        }"#;
+        Box::pin(forwarded_comparison(tool_call(
+            "search",
+            &json!({"query":query}),
+        )))
+        .await
+    }
+
+    #[tokio::test]
+    async fn stored_answers_share_the_client_lock_outside_the_temporary_directory() -> TestResult {
+        let request = tool_call(
+            "change",
+            &json!({"from":"revision=baseline", "to":"revision=HEAD"}),
+        );
+        Box::pin(forwarded_comparison(request)).await
     }
 
     /// A downstream client talking to a proxy under `output`, whose upstream

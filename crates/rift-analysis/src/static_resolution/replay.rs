@@ -68,6 +68,10 @@ use units::{UnitClaim, UnitLedger, UnitStamp, Units};
 
 /// An unrecorded pass can still share the first target lookups within its own file.
 const SCRATCH_LOCATIONS_MAX: usize = 128;
+
+/// Bound the extra graph states kept for the whole ECMAScript selection.
+/// Beyond this, the individual passes still have their ordinary record.
+const MOVED_DECLARATIONS_MAX: usize = 8192;
 /// Bounds retained per-file replay payloads. Source and context witnesses are bounded
 /// separately by the captured file and declaration limits.
 const RETAINED_BYTES_MAX: usize = 384 * 1024 * 1024;
@@ -1794,6 +1798,8 @@ impl Pass {
 #[derive(Clone, Copy, Debug)]
 struct Settled {
     next: Following,
+    /// Only rows from the base can be relocated by [`Places::between`].
+    from_overlay: bool,
     /// What it added to the charge.
     bytes: usize,
 }
@@ -2063,6 +2069,8 @@ pub(crate) struct StaticReplay {
     /// Set when this is the publication of an overlay's tree.
     overlaid: Option<Overlaid>,
     javascript: Option<JavaScriptContext>,
+    /// Together with the matching sources this rules out a removed module.
+    javascript_files: usize,
     rust: Option<RustContext>,
     rust_paths: Vec<ProjectPath>,
     /// External publications can replace a spelled name after the file passes.
@@ -2369,11 +2377,15 @@ impl<'index, 'source> GraphChecks<'index, 'source> {
                         && !changed.contains(unit.key().as_str())
                         && !invalid.contains(unit)
                 });
-                let kept = placed.into_values().chain(standing);
-                let kept = kept.collect::<BTreeSet<_>>();
-                let differs = |unit: &SourceUnitId| {
+                let placed = placed.into_values().collect::<BTreeSet<_>>();
+                let differs = |unit: &SourceUnitId, from_overlay: bool| {
+                    // A body edit may keep every answer except its position.
+                    // Only the base has a map to the present positions. With
+                    // just the questions of an overlay pass, ask them again.
                     let is_moved = moved.is_none_or(|moved| moved.contains(unit));
-                    (is_moved || invalid.contains(unit)) && !kept.contains(unit)
+                    (is_moved || invalid.contains(unit))
+                        && !standing.contains(unit)
+                        && (from_overlay || !placed.contains(unit))
                 };
                 let candidates = previous.recorded(&candidates, differs, stale);
                 let stamped = units.stamped().unwrap_or(previous);
@@ -2577,6 +2589,7 @@ impl<'index, 'source> Replay<'index, 'source> {
         let mut declaration_bytes = 0_usize;
         let mut reused_declarations = 0_usize;
         let mut rust_paths = Vec::new();
+        let mut javascript_files = 0;
         let sources = index
             .files
             .0
@@ -2584,6 +2597,8 @@ impl<'index, 'source> Replay<'index, 'source> {
             .map(|(&path, file)| {
                 if file.language == Some(ShippedLanguage::Rust) {
                     rust_paths.push(file.document.path.clone());
+                } else if file.language.is_some_and(ShippedLanguage::is_ecmascript) {
+                    javascript_files += 1;
                 }
                 let prior = previous
                     .filter(|_| !changed.contains(path))
@@ -2730,6 +2745,7 @@ impl<'index, 'source> Replay<'index, 'source> {
                 publication: Some(Arc::downgrade(index.graph.publications())),
                 overlaid: base.and_then(|base| Overlaid::over(base, index.graph)),
                 javascript: Some(javascript),
+                javascript_files,
                 rust,
                 rust_paths,
                 has_dependencies: !namespace.dependencies().is_empty(),
@@ -3070,7 +3086,27 @@ impl<'index, 'source> Replay<'index, 'source> {
     pub(super) fn keep_states(&mut self, places: &Places, left: (usize, usize)) {
         self.left = left;
         if let Some(overlaid) = &mut self.current.overlaid {
-            overlaid.states = States::of(self.index.graph, places.units());
+            // Even a file without room for a record can use the whole selection
+            // proof next time. Remember the declarations that the base cannot
+            // vouch for, just as for readers of moved declarations.
+            let moved = overlaid.moved.iter().flatten().filter(|unit| {
+                self.index
+                    .files
+                    .0
+                    .get(unit.key().as_str())
+                    .is_some_and(|file| file.language.is_some_and(ShippedLanguage::is_ecmascript))
+            });
+            let mut remaining = MOVED_DECLARATIONS_MAX;
+            let moved = moved.take_while(|unit| {
+                let records = self.index.graph.file_record_positions(unit).len();
+                let Some(room) = remaining.checked_sub(records.saturating_add(1)) else {
+                    return false;
+                };
+                remaining = room;
+                true
+            });
+            let units = places.units().chain(moved).collect::<BTreeSet<_>>();
+            overlaid.states = States::of(self.index.graph, units);
         }
     }
 
@@ -3107,6 +3143,97 @@ impl<'index, 'source> Replay<'index, 'source> {
             && base.same_rust_inputs(self.index.graph, &self.index.files.0, context)
     }
 
+    /// A commit can keep Rust inputs that differ from the checkout's. When
+    /// `rust_carry_for` proved all of them against the preceding overlay, its
+    /// published rows survive even for passes that did not fit the replay budget.
+    fn earlier_rust(
+        &self,
+        moved: &BTreeSet<ProjectPath>,
+    ) -> Option<&'source crate::WorkspaceSemantics> {
+        let overlay = self.index.rust_input.overlaid()?;
+        let earlier = overlay.earlier?;
+        let previous = self.previous?;
+        (self.index.rust_carried
+            && !previous.rust_paths.is_empty()
+            && !previous.has_dependencies
+            && !self.current.has_dependencies
+            && !earlier.has_limited_rust_lookups()
+            && earlier.overlay_answers().is_some()
+            && std::ptr::eq(earlier.static_replay()?, previous)
+            && previous.lies_over(overlay.base.graph().publications())
+            && previous.rust_paths.iter().all(|path| !moved.contains(path)))
+        .then_some(earlier)
+    }
+
+    /// The publication that actually supplied the replay record. An earlier
+    /// overlay answers for its own files only, always over this very base.
+    fn javascript_publication(&self) -> Option<&'source crate::WorkspaceSemantics> {
+        let overlay = self.index.rust_input.overlaid()?;
+        let previous = self.previous?;
+        let view = if std::ptr::eq(previous, self.base?) {
+            overlay.base
+        } else {
+            let earlier = overlay.earlier?;
+            earlier.overlay_answers()?;
+            if !previous.lies_over(overlay.base.graph().publications())
+                || !std::ptr::eq(previous, earlier.static_replay()?)
+            {
+                return None;
+            }
+            earlier
+        };
+        (self.javascript_replays
+            && !previous.has_dependencies
+            && !self.current.has_dependencies
+            && !view.has_limited_lookups()
+            && !overlay.base.has_limited_lookups())
+        .then_some(view)
+    }
+
+    /// The selection proof also covers passes whose questions did not fit.
+    /// Succession compared each source, placement and admission. Check both
+    /// module contexts and every declaration that moved relative to the base.
+    fn same_javascript_inputs(&self) -> bool {
+        let Some(previous) = self.previous else {
+            return false;
+        };
+        if previous.javascript_files != self.current.javascript_files
+            || previous.javascript != self.current.javascript
+        {
+            return false;
+        }
+        let Some(moved) = previous.moved_units(self.index.graph) else {
+            return false;
+        };
+        let standing = previous.standing_units(self.index.graph, |unit| moved.contains(unit));
+        self.index
+            .files
+            .0
+            .values()
+            .filter(|file| file.language.is_some_and(ShippedLanguage::is_ecmascript))
+            .all(|file| {
+                let unit = file.document.placement.unit();
+                let path = file.document.path;
+                !self.changed.contains(path)
+                    && !self.pending.contains(&Pass::Primary.of(path))
+                    && !self.following.contains(path)
+                    && (!moved.contains(unit) || standing.contains(unit))
+            })
+    }
+
+    /// A pass that survived the file, package and graph checks still answers
+    /// exactly as it did in the last publication. A relocated target needs
+    /// the pass's updated rows instead.
+    fn keeps_javascript_pass(&self, path: &ProjectPath) -> bool {
+        self.previous.is_some_and(|previous| {
+            !self.following.contains(path)
+                && self
+                    .current
+                    .follows_as_in(previous, path, Pass::Primary)
+                    .is_some()
+        })
+    }
+
     /// The files the input leaves to the publication of the base: those outside its
     /// resolution paths whose passes are the very ones the base states, held or settled. The
     /// passes that read something else were taken out, and one that ran again in any build of
@@ -3129,7 +3256,16 @@ impl<'index, 'source> Replay<'index, 'source> {
         let Some(base) = self.base.or(self.previous) else {
             return super::LeftToBase::default();
         };
+        let javascript = self.javascript_publication();
+        let same_javascript = javascript.is_some() && self.same_javascript_inputs();
+        let earlier_javascript = javascript.filter(|view| view.overlay_answers().is_some());
+        let mut javascript_from_base = BTreeSet::new();
         let all_rust = self.leaves_all_rust(moved);
+        let earlier_rust = if all_rust {
+            None
+        } else {
+            self.earlier_rust(moved)
+        };
         let shared = [&self.current.rust, &base.rust]
             .into_iter()
             .flatten()
@@ -3145,11 +3281,34 @@ impl<'index, 'source> Replay<'index, 'source> {
                 let path = file.document.path;
                 let is_named = self.index.rust_input.resolves(path);
                 let held = match file.language {
-                    Some(ShippedLanguage::Rust) if all_rust => true,
+                    Some(ShippedLanguage::Rust) if all_rust || earlier_rust.is_some() => true,
                     Some(ShippedLanguage::Rust) => {
                         (!is_named || self.base.is_some() && self.current.has_settled(path))
                             && !shared.contains(path)
                             && self.current.stands_as_in(base, path, moved.contains(path))
+                    }
+                    Some(language) if language.is_ecmascript() && self.base.is_some() => {
+                        if same_javascript {
+                            return true;
+                        }
+                        if javascript.is_none() {
+                            return false;
+                        }
+                        if let Some(pass) = self.current.settled.get(&Pass::Primary.of(path))
+                            && !pass.from_overlay
+                        {
+                            // Even an earlier overlay that answered for this
+                            // file may have moved its targets. Use the base
+                            // rows together with the base's relocation map.
+                            if earlier_javascript
+                                .and_then(crate::WorkspaceSemantics::overlay_answers)
+                                .is_some_and(|answered| answered.contains(path.as_str()))
+                            {
+                                javascript_from_base.insert(path.as_str());
+                            }
+                            return !moved.contains(path) || self.takes_places(path, places);
+                        }
+                        return self.keeps_javascript_pass(path);
                     }
                     // One pass states every row of a file in the other languages.
                     Some(language)
@@ -3166,7 +3325,13 @@ impl<'index, 'source> Replay<'index, 'source> {
             })
             .map(|(&path, _)| path)
             .collect();
-        super::LeftToBase { paths, all_rust }
+        super::LeftToBase {
+            paths,
+            all_rust,
+            earlier_rust,
+            earlier_javascript,
+            javascript_from_base,
+        }
     }
 
     /// Goes on as a publication that had this budget from its start.
@@ -3713,9 +3878,9 @@ impl<'index, 'source> Replay<'index, 'source> {
     /// Keeps of a pass without room what it asked, in brief. So a later publication knows
     /// whether an edit concerns the file, and resolves it again only then.
     ///
-    /// The rows of the pass have to stand where they are read from. An overlay leaves a file
-    /// to its base, so nothing is kept of a pass the base has not. The same holds of what
-    /// comes from the previous publication until this one resolves its files.
+    /// The rows of the pass must still be readable. An ECMAScript pass can
+    /// also read from the previous overlay. During takeover only an unchanged
+    /// result can still be found there.
     fn give_way(&mut self, path: &ProjectPath, held: &HeldPass) {
         let asker = held.pass().of(path);
         self.pending.remove(&asker);
@@ -3723,7 +3888,21 @@ impl<'index, 'source> Replay<'index, 'source> {
             None if self.resolves => None,
             base => base.or(self.previous),
         };
-        if stated.is_some_and(|stated| !stated.has_result(path, held.pass(), held.entry())) {
+        let overlay_rows = self.base.is_some()
+            && self
+                .index
+                .files
+                .0
+                .get(path.as_str())
+                .and_then(|file| file.language)
+                .is_some_and(ShippedLanguage::is_ecmascript)
+            && (self.resolves
+                || self
+                    .previous
+                    .is_some_and(|previous| previous.has_result(path, held.pass(), held.entry())));
+        if !overlay_rows
+            && stated.is_some_and(|stated| !stated.has_result(path, held.pass(), held.entry()))
+        {
             self.current.forget(&asker);
             return;
         }
@@ -3734,7 +3913,9 @@ impl<'index, 'source> Replay<'index, 'source> {
         // The budget itself holds: `trim` forgets them when no record is left to give way.
         let beside = self.base_bytes.saturating_add(self.current.answers.bytes());
         let room = self.retained_bytes_max.saturating_sub(beside) / 2;
-        self.current.settle(&asker, held.entry(), room);
+        let from_overlay = self.is_own(path, held);
+        self.current
+            .settle(&asker, held.entry(), room, from_overlay);
     }
 
     /// Holds a new result in place of the earlier one of the same pass. Beyond the budget
@@ -3980,11 +4161,16 @@ impl<'index, 'source> Replay<'index, 'source> {
         }
         self.current.bytes = self.charged();
         self.current.shared_room = self.retained_bytes_max.saturating_sub(self.current.bytes);
-        // The base answers for the shared files, so the late pass will not
-        // hand their rows on. Keep them for the next edit, within the same budget.
-        if self.index.leaves_rust_to_base()
-            && let Some(uses) = self.base.and_then(|base| base.rust_shared_uses.get())
-        {
+        // A skipped late pass cannot hand on the shared files. Take them
+        // from the publication that supplied their rows, within the same budget.
+        let held = self.index.left_to_base.get().and_then(|left| {
+            if left.all_rust {
+                self.base
+            } else {
+                left.earlier_rust?.static_replay()
+            }
+        });
+        if let Some(uses) = held.and_then(|held| held.rust_shared_uses.get()) {
             self.current.hold_shared_uses(uses.clone());
         }
         let (retained_edge_only_rows, retained_edge_only_bytes, omitted_packed_primary_bytes) =
@@ -4240,7 +4426,7 @@ impl StaticReplay {
     /// asked has another answer since. `None` when that is not known.
     fn follows_as_in(&self, base: &Self, path: &ProjectPath, pass: Pass) -> Option<Following> {
         if let Some(settled) = self.settled.get(&pass.of(path)) {
-            return Some(settled.next);
+            return (!settled.from_overlay || base.is_overlaid()).then_some(settled.next);
         }
         let held = self.result(path, pass)?;
         base.has_result(path, pass, held)
@@ -4296,7 +4482,7 @@ impl StaticReplay {
     fn recorded(
         &self,
         candidates: &BTreeSet<AskerId>,
-        differs: impl Fn(&SourceUnitId) -> bool,
+        differs: impl Fn(&SourceUnitId, bool) -> bool,
         stale: &mut BTreeSet<AskerId>,
     ) -> Vec<AskerId> {
         let is_settled = |number: &AskerId| {
@@ -4306,19 +4492,22 @@ impl StaticReplay {
         let (settled, recorded): (Vec<_>, Vec<_>) =
             candidates.difference(stale).copied().partition(is_settled);
         stale.extend(settled.into_iter().filter(|number| {
-            let asker = self.askers.name(*number);
-            let mut questions = asker.iter().flat_map(|asker| self.askers.questions(asker));
-            questions.any(|question| match question.as_ref() {
-                Question::Unit(unit) => differs(unit),
-                _ => false,
-            })
+            let asker = self.askers.name(*number).expect("a settled asker");
+            let pass = self.settled.get(asker).expect("a settled pass");
+            self.askers
+                .questions(asker)
+                .iter()
+                .any(|question| match question.as_ref() {
+                    Question::Unit(unit) => differs(unit, pass.from_overlay),
+                    _ => false,
+                })
         }));
         recorded
     }
 
     /// Keeps in brief what the pass with the result `entry` asked, while everything kept
     /// this way added at most `room` bytes to the charge when it came in.
-    fn settle(&mut self, asker: &Asker, entry: &Entry, room: usize) {
+    fn settle(&mut self, asker: &Asker, entry: &Entry, room: usize, from_overlay: bool) {
         self.forget(asker);
         let before = self.askers.bytes();
         self.askers.register(asker, entry.questions.in_brief());
@@ -4331,7 +4520,14 @@ impl StaticReplay {
         }
         self.settled_bytes = total;
         let next = entry.following_pass();
-        self.settled.insert(asker.clone(), Settled { next, bytes });
+        self.settled.insert(
+            asker.clone(),
+            Settled {
+                next,
+                from_overlay,
+                bytes,
+            },
+        );
     }
 
     /// Takes out what is kept of a pass without a record; whether there was anything. What
@@ -4911,7 +5107,12 @@ impl StaticReplay {
     pub(crate) fn saturate_without(&mut self, path: &str) {
         let path = ProjectPath::new(path).expect("a path");
         let held = self.take(&path, Pass::Primary).expect("a held pass");
-        self.settle(&Pass::Primary.of(&path), held.entry(), RETAINED_BYTES_MAX);
+        self.settle(
+            &Pass::Primary.of(&path),
+            held.entry(),
+            RETAINED_BYTES_MAX,
+            self.is_overlaid(),
+        );
         self.bytes = RETAINED_BYTES_MAX;
     }
 
@@ -4925,7 +5126,7 @@ impl StaticReplay {
                 let entry = HeldPass::Primary(Arc::clone(entry));
                 assert!(held.hold(path, entry), "same graph");
             } else {
-                held.settle(&Pass::Primary.of(path), entry, usize::MAX);
+                held.settle(&Pass::Primary.of(path), entry, usize::MAX, false);
             }
         }
         let (_, _, base) = self.charges();

@@ -33,6 +33,7 @@ struct FileSymbolCounts {
 
 fn credit_text_files(
     index: &WorkspaceIndex,
+    symbols: &BTreeMap<&CoreProjectPath, u64>,
     language_counts: &mut BTreeMap<String, (Language, FileSymbolCounts)>,
     directory_counts: &mut BTreeMap<ProjectPath, FileSymbolCounts>,
     cancelled: &dyn Fn() -> bool,
@@ -65,8 +66,10 @@ fn credit_text_files(
                 .1
                 .files += 1;
         }
+        let declarations = symbols.get(file.path()).copied().unwrap_or_default();
         credit_directories(directory_counts, file.path(), |counts| {
             counts.files += 1;
+            counts.symbols += declarations;
         });
     }
     Some(())
@@ -103,45 +106,37 @@ pub(crate) fn build_workspace_map(
     let records_by_identity = records_by_identity(&records);
     let mut language_counts: BTreeMap<String, (Language, FileSymbolCounts)> = BTreeMap::new();
     let mut directory_counts: BTreeMap<ProjectPath, FileSymbolCounts> = BTreeMap::new();
-    let mut file_languages: BTreeMap<CoreProjectPath, Language> = BTreeMap::new();
-
-    for file in index.files() {
-        if cancelled() {
-            return None;
-        }
-        let language = file.syntax().language().clone();
-        file_languages.insert(file.path().clone(), language.clone());
-        language_counts
-            .entry(language.identity_segment())
-            .or_insert_with(|| (language, FileSymbolCounts::default()))
-            .1
-            .files += 1;
-    }
-    credit_text_files(
-        index,
-        &mut language_counts,
-        &mut directory_counts,
-        cancelled,
-    )?;
-
+    // Each located record has one home in the syntax files. Count it there
+    // before walking the full text catalog, which includes those files.
+    let mut symbols = BTreeMap::<_, u64>::new();
     for record in &records {
         if cancelled() {
             return None;
         }
-        let Some(path) = record.home_path(&unit_paths) else {
-            continue;
-        };
-        credit_directories(&mut directory_counts, path, |counts| {
-            counts.symbols += 1;
-        });
-        if let Some(language) = file_languages.get(path) {
-            language_counts
-                .entry(language.identity_segment())
-                .or_insert_with(|| (language.clone(), FileSymbolCounts::default()))
-                .1
-                .symbols += 1;
+        if let Some(path) = record.home_path(&unit_paths) {
+            *symbols.entry(path).or_default() += 1;
         }
     }
+    for file in index.files() {
+        if cancelled() {
+            return None;
+        }
+        let language = file.syntax().language();
+        let counts = &mut language_counts
+            .entry(language.identity_segment())
+            .or_insert_with(|| (language.clone(), FileSymbolCounts::default()))
+            .1;
+        counts.files += 1;
+        counts.symbols += symbols.get(file.path()).copied().unwrap_or_default();
+    }
+    credit_text_files(
+        index,
+        &symbols,
+        &mut language_counts,
+        &mut directory_counts,
+        cancelled,
+    )?;
+    drop(symbols);
 
     let languages = language_counts
         .into_values()
@@ -481,6 +476,11 @@ fn module_edges(
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    static DIRECTORY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Credits every ancestor directory of `path`, applying `credit` to each ancestor's
 /// accumulated counts. A file directly at the workspace root - no
 /// `/` in its path - credits no directory, matching [`WorkspaceMap::modules`]'s scope.
@@ -489,10 +489,10 @@ fn credit_directories(
     path: &CoreProjectPath,
     credit: impl Fn(&mut FileSymbolCounts),
 ) {
-    let mut segments: Vec<&str> = path.as_str().split('/').collect();
-    segments.pop();
-    for level in 1..=segments.len() {
-        let key = ProjectPath(segments[..level].join("/"));
+    for (end, _) in path.as_str().match_indices('/') {
+        let key = ProjectPath(path.as_str()[..end].to_owned());
+        #[cfg(test)]
+        DIRECTORY_VISITS.set(DIRECTORY_VISITS.get() + 1);
         credit(directory_counts.entry(key).or_default());
     }
 }
@@ -997,6 +997,94 @@ mod tests {
             rift_error::errors::server::read_cancelled::SLUG
         );
         assert!(!service.workspace_map().languages.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn nested_packages_credit_each_parent_once_per_file_with_the_same_totals() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        for (path, contents) in [
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = ['pkg', 'pkg/inner']\n",
+            ),
+            (
+                "pkg/Cargo.toml",
+                "[package]\nname='outer'\nversion='1.0.0'\n",
+            ),
+            ("pkg/src/lib.rs", "pub fn a() {}\npub fn b() {}\n"),
+            (
+                "pkg/inner/Cargo.toml",
+                "[package]\nname='inner'\nversion='1.0.0'\n",
+            ),
+            (
+                "pkg/inner/src/lib.rs",
+                "pub fn c() {}\npub fn d() {}\npub fn e() {}\n",
+            ),
+            ("pkg/inner/src/empty.rs", "// no declarations\n"),
+            ("pkg/inner/docs/guide.md", "Project guide\n"),
+            ("root.py", "def at_root(): pass\n"),
+        ] {
+            let file = directory.path().join(path);
+            fs::create_dir_all(file.parent().ok_or("parent")?)?;
+            fs::write(file, contents)?;
+        }
+        let service = ReadService::build(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+            HistoryConfiguration::default(),
+        )?;
+        let index = service.workspace_index();
+        let layers = index
+            .graph_layers()
+            .map(|layer| {
+                (layer.graph(), move |unit: &SourceUnitId| {
+                    layer.answers(unit)
+                })
+            })
+            .collect::<Vec<_>>();
+        let records = super::tree_records(&layers, &|| false).ok_or("records")?;
+        let paths = super::source_unit_paths(index, &|| false);
+        // Walk each path's parents again for every declaration at its chosen home.
+        let mut counts = BTreeMap::<_, super::FileSymbolCounts>::new();
+        let mut credit = |path: &rift_core::ProjectPath, files, symbols| {
+            let mut rest = path.as_str();
+            while let Some((parent, _)) = rest.rsplit_once('/') {
+                let total = counts.entry(ProjectPath(parent.to_owned())).or_default();
+                total.files += files;
+                total.symbols += symbols;
+                rest = parent;
+            }
+        };
+        let mut languages = BTreeMap::<_, u64>::new();
+        let mut visits = 0;
+        for file in index.text_files() {
+            credit(file.path(), 1u64, 0u64);
+            visits += file.path().as_str().matches('/').count();
+        }
+        for record in &records {
+            if let Some(path) = record.home_path(&paths) {
+                credit(path, 0, 1);
+                let file = index.file(path).ok_or("declaration file")?;
+                *languages
+                    .entry(file.syntax().language().identity_segment())
+                    .or_default() += 1;
+            }
+        }
+        assert!(counts[&ProjectPath("pkg/inner/src".to_owned())].symbols >= 3);
+        super::DIRECTORY_VISITS.set(0);
+        let map = service.workspace_map();
+        assert_eq!(super::DIRECTORY_VISITS.get(), visits);
+        assert_eq!(map.modules, super::module_tree(&counts));
+        for row in map.languages {
+            let symbols = languages
+                .remove(&row.language.identity_segment())
+                .unwrap_or_default();
+            assert_eq!(row.symbols, symbols);
+        }
+        assert!(languages.is_empty());
         Ok(())
     }
 

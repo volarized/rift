@@ -3478,7 +3478,7 @@ impl RiftMcp {
         change: rift_protocol::change::ChangeSelection,
     ) -> Result<Json<SearchResult>, ToolFailure> {
         let deadline = self.request_deadline().await;
-        let (resolved, awaited, others) = self.comparison_workspace(&change, deadline).await?;
+        let (resolved, mut awaited, others) = self.comparison_workspace(&change, deadline).await?;
         // A committed head reads no publication, so only the working tree answers for the
         // publication's lag or a Git workspace's refusal of it.
         if ((change.from.revision.is_none() && !change.from.cached)
@@ -3499,6 +3499,36 @@ impl RiftMcp {
                 .configuration
                 .accepted_for_tool(wire::ErrorPhase::Read)?,
         };
+        if two_commits(&change) {
+            let (pagination, paths) = rift_server::CommitPage::search(&root, &params, rows)
+                .map_err(candidates::read_failure)?;
+            let page = crate::stored_answers::SearchPage {
+                root: root.clone(),
+                paths,
+                files: crate::stored_answers::exact_files(&params),
+                source: params.include.source,
+                answer: SearchResult {
+                    text_revisions: Vec::new(),
+                    view: None,
+                    revision: None,
+                    results: Vec::new(),
+                    pagination,
+                    warnings: Vec::new(),
+                },
+            };
+            if let Some((_, page)) = Box::pin(self.commit_page(
+                (root.clone(), deadline.asked()),
+                change.clone(),
+                current.clone(),
+                &mut awaited,
+                page,
+            ))
+            .await
+            .map_err(candidates::read_failure)?
+            {
+                return Ok(Json(page.answer));
+            }
+        }
         let comparing = match &awaited {
             Some(_) => {
                 let comparing = current.reads.comparing();
@@ -6879,9 +6909,13 @@ impl ServerHandler for RiftMcp {
         let elapsed = rift_tracing::measure_elapsed!("tools/call", {
             let name = request.name.clone();
             let ended = context.ct.clone();
+            let client = comparisons::Client::of(self, &context);
             let answer = request_plan::PACKAGE_CONTEXT_OMITTED
                 .scope(omitted, self.answer_tool(request, context, &operation));
-            let answer = crate::blocking::answering(ended, Box::pin(answer));
+            let answer = crate::blocking::answering(
+                ended,
+                comparisons::CLIENT.scope(client, Box::pin(answer)),
+            );
             let timed = self.timed_request(arrived, &name, answer);
             answered = match Box::pin(span.instrument(timed)).await {
                 Ok(result) => result,
@@ -10496,7 +10530,7 @@ done
         let first = server.comparison(Arc::clone(&key), move |token| async move {
             start.send(token).expect("waiting");
             wait.await.expect("release");
-            Ok(rift_server::CommitComparison::default())
+            Ok(crate::stored_answers::Comparison::default())
         });
         let mut first = Box::pin(crate::blocking::answering(ended.clone(), first));
         let token = tokio::select! { _ = &mut first => panic!("worker ended early"), worker=&mut running=>worker? };
@@ -10562,7 +10596,7 @@ done
 
         let mut retry = Box::pin(server.comparison(key, |token| async move {
             assert!(!token.is_cancelled());
-            Ok(rift_server::CommitComparison::default())
+            Ok(crate::stored_answers::Comparison::default())
         }));
         // Register the retry while the cancelled worker still holds its place.
         assert!(futures_util::poll!(retry.as_mut()).is_pending());
@@ -10618,8 +10652,11 @@ done
         let (release, wait) = tokio::sync::oneshot::channel();
         let mut first = Box::pin(server.comparison(Arc::clone(&key), |_| async move {
             wait.await.expect("release");
-            Ok(rift_server::CommitComparison {
-                complete: true,
+            Ok(crate::stored_answers::Comparison {
+                change: rift_server::CommitComparison {
+                    complete: true,
+                    ..Default::default()
+                },
                 ..Default::default()
             })
         }));
@@ -13109,6 +13146,131 @@ done
             .await??;
         assert!(awaited.is_some(), "the comparison waits for HEAD");
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn stored_answers_keep_search_running_after_the_reply_timeout() -> TestResult {
+        Box::pin(comparison_after_timeout(false)).await
+    }
+
+    #[tokio::test]
+    async fn stored_answers_stop_after_timeout_when_the_proxy_client_leaves() -> TestResult {
+        Box::pin(comparison_after_timeout(true)).await
+    }
+
+    async fn comparison_after_timeout(disconnect: bool) -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = fs::canonicalize(directory.path())?;
+        super::hermetic_workspace(
+            &root,
+            "[server.timeouts]\nchange = '300ms'\nsearch = '300ms'\n",
+        )?;
+        rift_history::fixture::init(&root);
+        for name in ["beacon", "lantern"] {
+            fs::write(root.join("lib.rs"), format!("pub fn {name}() {{}}\n"))?;
+            rift_history::fixture::commit_all(&root, name);
+        }
+        fs::write(root.join("lib.rs"), "pub fn lighthouse() {}\n")?;
+        let assembled = unsupervised_server(&root).await?;
+        let server = &assembled.server;
+        let reads = publish_over_a_new_base(server).await?;
+        let (started, begun) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let held = Arc::clone(&reads);
+        let preparing = tokio::task::spawn_blocking(move || hold_preparation(&held, started, wait));
+        let watchdog = Duration::from_secs(10);
+        tokio::time::timeout(watchdog, begun).await??;
+        let (left, right) = tokio::io::duplex(64 * 1024);
+        let (serving, client) = tokio::join!(
+            Box::pin(server.clone().serve(left)),
+            Box::pin(().serve(right))
+        );
+        let (serving, client) = (serving?, client?);
+        let (mut client, proxy, request) = if disconnect {
+            let (client, proxy) =
+                crate::proxy::proxied_client(&root, server.identity.clone(), client, vec![])
+                    .await
+                    .map_err(|error| error.to_string())?;
+            (
+                client,
+                Some(proxy),
+                CallToolRequestParams::new("change").with_arguments(arguments(&json!({
+                    "from":"revision=HEAD~1", "to":"revision=HEAD"
+                }))?),
+            )
+        } else {
+            (
+                client,
+                None,
+                CallToolRequestParams::new("search_retrieval").with_arguments(arguments(&json!({
+                    "change":{"from":{"revision":"HEAD~1"},"to":{"revision":"HEAD"}}
+                }))?),
+            )
+        };
+
+        // Advance the reply clock only after the comparison has taken its place.
+        tokio::time::pause();
+        let reply = {
+            let mut answer = Box::pin(client.call_tool(request));
+            let until = std::time::Instant::now() + watchdog;
+            while server.validation.comparisons.is_empty() {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "comparison never started"
+                );
+                tokio::select! {
+                    result = &mut answer => panic!("no comparison waiting: {result:?}"),
+                    () = tokio::task::yield_now() => {}
+                }
+            }
+            tokio::time::advance(Duration::from_millis(310)).await;
+            tokio::time::resume();
+            tokio::time::timeout(watchdog, answer).await??
+        };
+        assert_eq!(reply.is_error, Some(true), "{reply:?}");
+        assert!(
+            serde_json::to_string(&reply)?.contains("server.timeouts."),
+            "{reply:?}"
+        );
+        assert!(reads.is_comparison_waiting());
+        if let Some(proxy) = proxy {
+            client.close().await?;
+            tokio::time::timeout(watchdog, proxy).await???;
+            tokio::time::timeout(watchdog, async {
+                while reads.is_comparison_waiting() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+        }
+        release.send(())?;
+        preparing.await??;
+        server.validation.comparisons.close();
+        tokio::time::timeout(watchdog, server.validation.comparisons.wait()).await?;
+        let cache = root.join(".git/.rift/cache");
+        let count: i64 = rusqlite::Connection::open(cache)?.query_row(
+            "SELECT count(*) FROM answers",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(count, i64::from(!disconnect));
+        drop((client, serving));
+        Ok(())
+    }
+
+    fn hold_preparation(
+        reads: &rift_server::ReadService,
+        started: tokio::sync::oneshot::Sender<()>,
+        wait: std::sync::mpsc::Receiver<()>,
+    ) -> Result<(), rift_error::RiftError> {
+        let gate = std::sync::Mutex::new(Some((started, wait)));
+        reads.prepare_commit(&|| {
+            if let Some((started, wait)) = gate.lock().expect("gate").take() {
+                let _ = started.send(());
+                return wait.recv_timeout(Duration::from_secs(30)).is_err();
+            }
+            false
+        })
     }
 
     #[tokio::test]
