@@ -96,6 +96,13 @@ pub trait WorkCapacity: std::fmt::Debug + Send + Sync {
     /// # Errors
     /// Returns an error when the wait is cancelled or no capacity comes back.
     fn take(&self) -> Result<(), RiftError>;
+
+    /// Transfer the current worker and room for one more group to a scoped
+    /// projection. The writer must never wait for either. Dropping the guard
+    /// on the worker gives both back, independently of the database turn.
+    fn lend_projection(&self, _bytes: usize) -> Option<(&rayon::ThreadPool, Box<dyn Send>)> {
+        None
+    }
 }
 
 /// Edits queued behind a staged checkout write.

@@ -2382,6 +2382,141 @@ fn cancellation_before_publication_leaves_the_checkout_unchanged() -> TestResult
     Ok(())
 }
 
+mod overlap {
+    use super::super::{PublicationEdits, WorkCapacity};
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    #[derive(Debug)]
+    struct Overlap {
+        pool: rayon::ThreadPool,
+        gate: Arc<Barrier>,
+        lending: AtomicBool,
+        projected: AtomicBool,
+        files: Arc<crate::FileProgress>,
+        edit: Arc<crate::WorkspaceIndex>,
+        path: ProjectPath,
+    }
+
+    struct Permit(Arc<Barrier>);
+
+    impl Drop for Permit {
+        fn drop(&mut self) {
+            self.0.wait();
+        }
+    }
+
+    impl WorkCapacity for Overlap {
+        fn take(&self) -> Result<(), rift_error::RiftError> {
+            Ok(())
+        }
+
+        fn lend_projection(&self, bytes: usize) -> Option<(&rayon::ThreadPool, Box<dyn Send>)> {
+            assert!(bytes > 1024 * 1024, "reserve the wider encoded rows");
+            let gate = Arc::clone(&self.gate);
+            self.pool.spawn(move || {
+                gate.wait();
+                gate.wait();
+            });
+            self.gate.wait();
+            self.lending.store(true, Ordering::Release);
+            Some((&self.pool, Box::new(Permit(Arc::clone(&self.gate)))))
+        }
+
+        fn give_back(&self) {
+            if self.lending.swap(false, Ordering::AcqRel) {
+                let before = self.files.read().0;
+                self.gate.wait(); // let the worker start the next projection
+                self.gate.wait(); // it has returned its permit
+                assert_eq!(self.files.read().0, before + 1);
+                self.projected.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    impl PublicationEdits for Overlap {
+        fn pending(
+            &self,
+            revision: &crate::WorkspaceRevision,
+        ) -> Option<(Arc<crate::WorkspaceIndex>, BTreeSet<ProjectPath>)> {
+            (self.projected.load(Ordering::Acquire) && revision != self.edit.revision())
+                .then(|| (Arc::clone(&self.edit), BTreeSet::from([self.path.clone()])))
+        }
+    }
+
+    /// Hold the only projection worker until the writer asks for its database turn.
+    /// A projected file counts as an artifact before any of the current rows commit.
+    #[test]
+    fn the_next_search_batch_is_prepared_during_the_write_and_yields_to_a_save() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        init(root);
+        // The source fits one group. Its symbol rows occupy more than a MiB.
+        let mut source = String::new();
+        for n in 0..3_000 {
+            use std::fmt::Write as _;
+            writeln!(
+                source,
+                "fn read_the_next_document_from_the_workspace_{n}() {{}}"
+            )?;
+        }
+        std::fs::write(root.join("a.rs"), source)?;
+        commit_all(root, "first");
+        std::fs::write(root.join("b.rs"), "fn before() {}")?;
+        let pressure = Arc::default();
+        let index = index_with_pressure(root, &pressure)?;
+        let visibility = SourceVisibility::default();
+        let store = view(root, "overlap")?;
+        index.seed_repository_generations(&visibility, 1, &store, &|| false)?;
+        std::fs::write(root.join("b.rs"), "fn close() {}")?;
+        let probe = Arc::new(Overlap {
+            pool: rayon::ThreadPoolBuilder::new().num_threads(1).build()?,
+            gate: Arc::new(Barrier::new(2)),
+            lending: AtomicBool::new(false),
+            projected: AtomicBool::new(false),
+            files: Arc::new(crate::FileProgress::over(8)),
+            edit: Arc::new(index_with_pressure(root, &pressure)?),
+            path: ProjectPath::new("b.rs")?,
+        });
+        let capacity: Arc<dyn WorkCapacity> = Arc::<Overlap>::clone(&probe);
+        let work = crate::repository_generation::PublicationWork {
+            capacity: Some(&capacity),
+            edits: Some(&*probe),
+            transaction: ONE_FILE_PER_TRANSACTION,
+            ..crate::repository_generation::PublicationWork::default()
+        };
+        let bounds = crate::repository_generation::RepositoryLexicalBounds {
+            unit_bytes_max: 65_536,
+        };
+        crate::workspace::RETAINED_BEFORE_EDIT.set(None);
+        let written = index.publish_repository_generation_on(
+            "overlap",
+            (bounds, work),
+            true,
+            None,
+            (&visibility, 1),
+            (&probe.files, &|| false),
+        )?;
+        assert!(probe.projected.load(Ordering::Acquire));
+        assert_eq!(written.as_ref(), Some(probe.edit.revision()));
+        assert_eq!(crate::workspace::RETAINED_BEFORE_EDIT.get(), Some(0));
+        probe.edit.publish_repository_generation_on(
+            "fresh",
+            (
+                bounds,
+                crate::repository_generation::PublicationWork::default(),
+            ),
+            true,
+            None,
+            (&visibility, 1),
+            (&Arc::default(), &|| false),
+        )?;
+        assert_eq!(served(root, "overlap")?, served(root, "fresh")?);
+        Ok(())
+    }
+}
+
 #[test]
 fn the_joined_write_releases_a_replaced_file_before_deriving_it_again() -> TestResult {
     use crate::workspace::RETAINED_BEFORE_EDIT;

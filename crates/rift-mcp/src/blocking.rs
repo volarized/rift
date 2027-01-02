@@ -875,6 +875,23 @@ impl<Kind: LaneKind> std::fmt::Debug for LentPermit<Kind> {
 }
 
 impl<Kind: LaneKind> WorkCapacity for LentPermit<Kind> {
+    fn lend_projection(&self, bytes: usize) -> Option<(&ThreadPool, Box<dyn Send>)> {
+        // A build can be using the entire pool, including the writer's
+        // worker, to parse a different checkout. Never put a speculative
+        // projection behind it and make the write wait for its return.
+        if self.cancellation.is_cancelled()
+            || self.lane.memory.under_pressure()
+            || self.lane.memory.has_competing_work()
+        {
+            return None;
+        }
+        let mut held = self.held();
+        held.as_ref()?;
+        let charge = self.lane.memory.listing();
+        charge(bytes).ok()?;
+        Some((&self.lane.rayon_pool, Box::new((held.take()?, charge))))
+    }
+
     fn give_back(&self) {
         drop(self.held().take());
     }
@@ -2100,6 +2117,48 @@ mod tests {
         tokio::time::timeout(STEP_MAX, lending).await???;
         assert!(finished.load(Ordering::SeqCst));
         assert_eq!(lane.operations.available_permits(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_projection_is_not_queued_behind_a_build_using_the_pool() -> TestResult {
+        let lane = WorkerLanes::isolated(2).collection;
+        let token = tokio_util::sync::CancellationToken::new();
+        let build = lane.admit("initial index preparation", &token).await?;
+        lane.run_lending("publication", token, move |_, _, capacity| {
+            assert!(capacity.lend_projection(1024).is_none());
+            drop(build);
+            assert!(capacity.lend_projection(1024).is_some());
+            Ok(())
+        })
+        .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn projecting_borrows_the_only_worker_and_reserves_only_spare_memory() -> TestResult {
+        let mut lane = WorkerLanes::isolated(1).collection;
+        let limit = rift_search::sparql::COMPUTED_BYTES_MAX as u64 + 1024;
+        lane.memory = Arc::new(crate::memory::MemoryBudget::new(limit).with_usage(|| 0));
+        let permits = Arc::clone(&lane.operations);
+        lane.run_lending(
+            "publication",
+            tokio_util::sync::CancellationToken::new(),
+            move |_, pool, capacity| {
+                assert!(capacity.lend_projection(1025).is_none());
+                let (worker, loan) = capacity.lend_projection(1024).expect("space for one group");
+                assert!(std::ptr::eq(worker, pool));
+                capacity.give_back();
+                assert_eq!(permits.available_permits(), 0);
+                assert!(capacity.lend_projection(1).is_none());
+                drop(loan);
+                assert_eq!(permits.available_permits(), 1);
+                capacity.take()?;
+                assert!(capacity.lend_projection(1024).is_some());
+                Ok(())
+            },
+        )
+        .await?;
         Ok(())
     }
 

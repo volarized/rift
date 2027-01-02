@@ -5119,7 +5119,7 @@ impl LexicalWrite {
     /// Whether this write would leave the stored set exactly as it is, so the store owes
     /// nothing for it and no transaction opens.
     ///
-    /// Only an empty change set reaches this: it shares its predecessor's snapshot, so the
+    /// An empty change set and a build that kept its predecessor's revision reach this: the
     /// stamp already names the tree revision the candidate answers under.
     pub(crate) fn is_empty(&self) -> bool {
         match self {
@@ -5457,8 +5457,12 @@ impl LexicalBacklog {
 
     /// Whether a write of the whole tree runs, is held, or is owed.
     fn whole_unwritten(&self) -> bool {
+        self.whole_owed.is_some() || self.writing_whole()
+    }
+
+    /// A failed write is owed, but has no worker to wait for.
+    fn writing_whole(&self) -> bool {
         self.running_whole
-            || self.whole_owed.is_some()
             || self
                 .held
                 .as_ref()
@@ -5596,6 +5600,8 @@ struct LexicalQueue {
     #[cfg(test)]
     hold_after_edit: SyncMutex<Option<HeldColdBatch>>,
     backlog: SyncMutex<LexicalBacklog>,
+    /// Coalesce saves behind a whole write into one waiter for the latest HEAD.
+    comparison_waiter: Arc<tokio::sync::Mutex<()>>,
     /// Written once before assembly hands the lane a publication.
     counts_target: OnceLock<IndexCountsTarget>,
     /// Requests that can start as soon as the first write lands.
@@ -7252,12 +7258,6 @@ async fn build_initial_workspace(
     turn: CollectionTurn,
 ) -> Result<(RebuildOutcome, usize), RiftError> {
     let batch = InitialWorkspaceBatch {
-        prepare_head: context.lexical.is_some()
-            && context.validation.serves_reads
-            && context
-                .peers
-                .as_ref()
-                .is_none_or(|peers| peers.is_main(&context.root)),
         initial,
         root: context.root.clone(),
         state: Arc::clone(&context.published),
@@ -7276,7 +7276,6 @@ async fn build_initial_workspace(
 }
 
 struct InitialWorkspaceBatch {
-    prepare_head: bool,
     initial: InitialWorkspacePreparation,
     root: PathBuf,
     state: Arc<RwLock<IndexState>>,
@@ -7344,11 +7343,6 @@ fn prepare_initial_batch(
         }
         Err(error) => return error.fail(),
     };
-    if batch.prepare_head
-        && let Some(commit) = batch.validation.compared_commit()
-    {
-        prepare_first_comparison(&candidate, &commit, &cancelled);
-    }
     let selection = finish_initial_capture(
         &batch.root,
         &mut candidate,
@@ -7386,27 +7380,6 @@ fn prepare_initial_batch(
         batch.validation.observe_whole_workspace()?;
     }
     Ok((outcome, from_base))
-}
-
-/// Prepare the main checkout's comparison alongside its other first reads.
-/// The first change request can then use it while the repository is being
-/// written. A failure only affects comparisons, which retry on demand.
-fn prepare_first_comparison(
-    candidate: &PublishedWorkspace,
-    commit: &str,
-    cancelled: &(dyn Fn() -> bool + Sync),
-) {
-    if !candidate.configuration.compares_commits() {
-        return;
-    }
-    candidate.expect_comparison();
-    if let Some(_preparing) = candidate.reads.begin_preparation(commit)
-        && let Err(error) = candidate.reads.try_prepare_commit(cancelled)
-        && !cancelled()
-    {
-        candidate.reads.note_failed_preparation(commit);
-        rift_tracing::warn!(component = "index", operation = "index.prepare_commit", %error, "could not prepare the initial comparison");
-    }
 }
 
 /// Where the complete batch stands against the paths and inclusion rules it captured.
@@ -8036,6 +8009,18 @@ pub(crate) async fn prepare_commit_behind(
     context: &IndexSupervisorContext,
 ) -> Option<JoinHandle<()>> {
     let commit = context.validation.compared_commit()?;
+    // Do not claim the commit while the search rows are being written.
+    // A client calls CommitPreparer::begin directly and can still claim it.
+    if let Some(lane) = &context.lexical {
+        let backlog = lane.queue.locked();
+        if backlog.writing_whole() && !backlog.ended {
+            let waiter = Arc::clone(&lane.queue.comparison_waiter)
+                .try_lock_owned()
+                .ok()?;
+            drop(backlog);
+            return Some(prepare_after_search(context, lane.clone(), waiter));
+        }
+    }
     let preparer = CommitPreparer {
         root: &context.root,
         published: &context.published,
@@ -8044,6 +8029,53 @@ pub(crate) async fn prepare_commit_behind(
         peers: context.peers.as_ref(),
     };
     preparer.begin(&commit).await
+}
+
+/// Wait without holding a worker, a revision, or the supervisor's next turn.
+/// Saves and Git changes during the write can replace both sides of the comparison.
+fn prepare_after_search(
+    context: &IndexSupervisorContext,
+    lane: LexicalLane,
+    waiter: tokio::sync::OwnedMutexGuard<()>,
+) -> JoinHandle<()> {
+    let root = context.root.clone();
+    let published = Arc::clone(&context.published);
+    let validation = Arc::downgrade(&context.validation);
+    let cancellation = context.validation.cancellation.clone();
+    let lanes = context.lanes.clone();
+    let peers = context.peers.clone();
+    tokio::spawn(rift_tracing::Span::current().instrument(async move {
+        loop {
+            let landed = lane.landed();
+            {
+                let backlog = lane.queue.locked();
+                if !backlog.writing_whole() || backlog.ended {
+                    drop(waiter);
+                    break;
+                }
+            }
+            tokio::select! {
+                () = cancellation.cancelled() => return,
+                () = landed => {}
+            }
+        }
+        let Some(validation) = validation.upgrade() else {
+            return;
+        };
+        let preparer = CommitPreparer {
+            root: &root,
+            published: &published,
+            validation: &validation,
+            lanes: &lanes,
+            peers: peers.as_ref(),
+        };
+        if !cancellation.is_cancelled()
+            && let Some(commit) = validation.compared_commit()
+            && let Some(task) = preparer.begin(&commit).await
+        {
+            let _ = task.await;
+        }
+    }))
 }
 
 impl PublishedWorkspace {
@@ -8971,11 +9003,17 @@ pub(crate) fn capture_rebuild_with(
     // The store keeps the rows of one derivation apart from those of another, so the first
     // publication under a new one writes every file.
     let write = if candidate.configuration.index_configuration()
-        == previous.configuration.index_configuration()
+        != previous.configuration.index_configuration()
     {
-        lexical_write(&candidate, &change_set)
-    } else {
         lexical_write(&candidate, &ChangeSet::Full)
+    } else if matches!(change_set, ChangeSet::Incremental(_))
+        && candidate.revision == previous.revision
+    {
+        // A file that keeps changing is left out again. Its rows stand, and a
+        // new write would keep every search waiting.
+        LexicalWrite::Paths(BTreeSet::new())
+    } else {
+        lexical_write(&candidate, &change_set)
     };
     Ok(CapturedRebuild::Candidate {
         published: candidate,
@@ -13972,6 +14010,62 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// Every write makes searches wait, so a file that never stops changing must not owe
+    /// one for each build that leaves it out again.
+    #[test]
+    fn a_file_left_out_again_owes_the_lexical_lane_no_write() -> TestResult {
+        let limits = WorkspaceIndexLimits::default();
+        let path = rift_core::ProjectPath::new("lib.rs")?;
+        for repository in [true, false] {
+            let directory = pinned_workspace()?;
+            let root = directory.path();
+            fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+            fs::write(root.join("other.rs"), "pub fn harbor() {}\n")?;
+            if repository {
+                rift_history::fixture::init(root);
+                rift_history::fixture::commit_all(root, "seed");
+            }
+            let (validation, _receiver) = IndexValidation::new(limits.files_max());
+            let state = RwLock::new(IndexState {
+                current: stable_candidate(root, 0)?,
+                failure: None,
+            });
+            let mut owed = Vec::new();
+            for round in 0..3 {
+                fs::write(
+                    root.join("lib.rs"),
+                    format!("pub fn beacon_{round}() {{}}\n"),
+                )?;
+                validation.observe_named_paths(
+                    [path.clone()],
+                    true,
+                    std::iter::once(path.clone()),
+                )?;
+                let request = validation.take_pending();
+                let capture = super::workspace_capture();
+                let outcome = super::capture_rebuild_with(
+                    root,
+                    limits,
+                    &state,
+                    &validation,
+                    request,
+                    capture,
+                )?;
+                let super::CapturedRebuild::Candidate {
+                    published, write, ..
+                } = outcome
+                else {
+                    return Err("a file left out publishes a candidate".into());
+                };
+                assert!(published.reads.file_warning(&path).is_some());
+                owed.push(!write.is_empty());
+                state.blocking_write().current = published;
+            }
+            assert_eq!(owed, [true, false, false], "repository: {repository}");
+        }
+        Ok(())
+    }
+
     /// Issue #623: an unchanged full observation validates bytes without rebuilding facts.
     #[test]
     fn an_unchanged_whole_observation_shares_complete_published_facts() -> TestResult {
@@ -16616,6 +16710,91 @@ pub(crate) mod tests {
         }
     }
 
+    /// Both workers have started a file. Queue a save on the served checkout,
+    /// then let just one worker go. It must take the save before another file.
+    #[tokio::test]
+    async fn a_save_in_another_worktree_runs_between_source_files() -> TestResult {
+        use futures_util::FutureExt as _;
+        use std::sync::atomic::AtomicUsize;
+
+        let directory = pinned_workspace()?;
+        let root = fs::canonicalize(directory.path())?;
+        rift_history::fixture::init(&root);
+        let path = root.join("lib.rs");
+        fs::write(&path, "pub fn before() {}\n")?;
+        rift_history::fixture::commit_all(&root, "first");
+        let parent = tempfile::tempdir()?;
+        let linked = parent.path().join("linked");
+        rift_history::fixture::git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                linked.to_str().ok_or("linked path")?,
+            ],
+        );
+        let linked = fs::canonicalize(linked)?;
+        let (served, _live) = initial_preparation_context(&root)?;
+        super::prepare_initial_workspace(&served).await?;
+        let (mut cold, _starting) = initial_preparation_context(&linked)?;
+        cold.lanes = served.lanes.clone();
+
+        let started = Arc::new(AtomicUsize::new(0));
+        let (entered, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+        for n in 0..32 {
+            let file = linked.join(format!("file{n}.rs"));
+            fs::write(&file, "fn read() {}\n")?;
+            let count = Arc::clone(&started);
+            let entered = entered.clone();
+            rift_index::on_catalog_read(
+                &file,
+                Box::new(move || {
+                    if count.fetch_add(1, Ordering::SeqCst) < 2 {
+                        let (release, paused) = std::sync::mpsc::channel::<()>();
+                        if entered.send(release).is_ok() {
+                            let _ = paused.recv();
+                        }
+                    }
+                }),
+            );
+        }
+        let preparing = tokio::spawn(async move { super::prepare_initial_workspace(&cold).await });
+        let first = tokio::time::timeout(LANE_WAIT_MAX, arrivals.recv())
+            .await?
+            .ok_or("first read")?;
+        let second = tokio::time::timeout(LANE_WAIT_MAX, arrivals.recv())
+            .await?
+            .ok_or("second read")?;
+        fs::write(&path, "pub fn after_save() {}\n")?;
+        let at_save = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&at_save);
+        rift_index::on_catalog_read(
+            &path,
+            Box::new(move || observed.store(started.load(Ordering::SeqCst), Ordering::SeqCst)),
+        );
+        served
+            .validation
+            .observe_paths([rift_core::ProjectPath::new("lib.rs")?])?;
+        let mut save = std::pin::pin!(super::rebuild_workspace(
+            &served,
+            served.validation.take_pending(),
+            super::workspace_capture(),
+        ));
+        assert!(save.as_mut().now_or_never().is_none());
+        drop(second);
+        let outcome = tokio::time::timeout(LANE_WAIT_MAX, save).await??;
+        assert_eq!(outcome, RebuildOutcome::Published);
+        let published = Arc::clone(&served.published.read().await.current);
+        assert_eq!(declarations_named(&published, "after_save")?, 1);
+        assert_eq!(declarations_named(&published, "before")?, 0);
+        drop(first);
+        preparing.await??;
+        assert_eq!(at_save.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
     /// The build of a checkout whose pages are read ahead of its sources still owns the
     /// selection it prepared: the complete publication owes no whole capture, and the
     /// whole-workspace check that follows finds the tree unchanged, so it shares the
@@ -17390,7 +17569,6 @@ pub(crate) mod tests {
         initial: super::InitialWorkspacePreparation,
     ) -> super::InitialWorkspaceBatch {
         super::InitialWorkspaceBatch {
-            prepare_head: false,
             initial,
             root: context.root.clone(),
             state: Arc::clone(&context.published),
@@ -17436,31 +17614,58 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn the_first_lexical_publication_already_holds_the_compared_commit() -> TestResult {
-        let directory = pinned_workspace()?;
-        let root = fs::canonicalize(directory.path())?;
-        rift_history::fixture::init(&root);
-        fs::write(root.join("lib.rs"), "pub fn before() {}\n")?;
-        rift_history::fixture::commit_all(&root, "add a function");
-        fs::write(root.join("lib.rs"), "pub fn after() {}\n")?;
-        let (mut context, _invalidations) = initial_preparation_context(&root)?;
-        let store = tempfile::tempdir()?;
-        let index = Arc::new(search_index(&store.path().join("search.db")).await?);
-        context.lexical = Some(LexicalLane::spawn(
-            index,
-            context.lanes.collection.clone(),
-            context.validation.cancellation.clone(),
-            Arc::from(super::lexical_double::PRODUCT_VERSION),
-        ));
-        super::prepare_initial_workspace(&context).await?;
-        let commit = context
-            .validation
-            .compared_commit()
-            .ok_or("compared commit")?;
-        let reads = Arc::clone(&context.published.read().await.current.reads);
-        assert!(reads.holds_commit(&commit));
-        compare_with_head(&root, &reads)?;
-        context.validation.cancellation.cancel();
+    async fn the_first_search_write_precedes_background_head_but_not_a_comparison() -> TestResult {
+        for requested in [false, true] {
+            let directory = pinned_workspace()?;
+            let root = fs::canonicalize(directory.path())?;
+            rift_history::fixture::init(&root);
+            fs::write(root.join("lib.rs"), "pub fn before() {}\n")?;
+            rift_history::fixture::commit_all(&root, "add a function");
+            fs::write(root.join("lib.rs"), "pub fn after() {}\n")?;
+            let (mut context, _invalidations) = initial_preparation_context(&root)?;
+            let _cancel = context.validation.cancellation.clone().drop_guard();
+            let store = StoreDouble::new();
+            context.lexical = Some(LexicalLane::spawn_over(
+                Arc::clone(&store),
+                super::lexical_double::UNBOUNDED,
+                context.lanes.collection.clone(),
+                context.validation.cancellation.clone(),
+                Arc::from(super::lexical_double::PRODUCT_VERSION),
+            ));
+            super::prepare_initial_workspace(&context).await?;
+            store.calls_within_bound(1).await?;
+            let commit = context
+                .validation
+                .compared_commit()
+                .ok_or("compared commit")?;
+            let reads = Arc::clone(&context.published.read().await.current.reads);
+            assert!(!reads.holds_commit(&commit));
+            let deferred = super::prepare_commit_behind(&context)
+                .await
+                .ok_or("background preparation")?;
+            assert!(super::prepare_commit_behind(&context).await.is_none());
+            if requested {
+                let _waiting = reads.await_commit();
+                let preparer = super::CommitPreparer {
+                    root: &root,
+                    published: &context.published,
+                    validation: &context.validation,
+                    lanes: &context.lanes,
+                    peers: None,
+                };
+                preparer
+                    .begin(&commit)
+                    .await
+                    .ok_or("the request can start")?
+                    .await?;
+                assert!(reads.holds_commit(&commit));
+                compare_with_head(&root, &reads)?;
+            }
+            store.release_one();
+            deferred.await?;
+            assert!(reads.holds_commit(&commit));
+            compare_with_head(&root, &reads)?;
+        }
         Ok(())
     }
 
