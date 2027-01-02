@@ -208,7 +208,12 @@ fn valid_declarations_keep_ids_beside_parse_errors() {
         let found = prepared(&[(path, text)], &metadata);
         identity(&found, path, "ok");
         identity(&found, path, "Fine");
-        assert!(!found.anchors[path].contains_key("broken"), "{path}");
+        // The name and parameter boundaries survive an error inside a closed list.
+        if matches!(path, "bad.js" | "bad.ts") {
+            identity(&found, path, "broken");
+        } else {
+            assert!(!found.anchors[path].contains_key("broken"), "{path}");
+        }
     }
 }
 

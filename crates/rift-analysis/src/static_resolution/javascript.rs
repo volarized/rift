@@ -865,11 +865,8 @@ impl<'source> Index<'source> {
                 if let Some(target) = self.javascript_checked_member(file, member, role, work) {
                     return Some(target);
                 }
-                if let Some(target) = self
-                    .javascript_generic_chain(file, range, role, work)
-                    .flatten()
-                {
-                    return Some(target);
+                if let Some(target) = self.javascript_generic_chain(file, range, role, work) {
+                    return target;
                 }
                 let chain = file.javascript_member_chain(range, work)?;
                 // An index read starts its own chain and has no name behind it.

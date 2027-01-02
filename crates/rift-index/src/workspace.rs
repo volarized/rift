@@ -3924,6 +3924,8 @@ struct LeftOutReads {
     inventory_partial: OnceLock<bool>,
     /// The files and folders left out for want of permission, with their modules.
     denied_places: OnceLock<Vec<denied_place::DeniedPlace>>,
+    /// Possible crate owners, with the syntax error line or no line for denied files.
+    rust_manifests: OnceLock<BTreeMap<ProjectPath, Option<usize>>>,
 }
 
 type Binding = (ProjectPath, usize);

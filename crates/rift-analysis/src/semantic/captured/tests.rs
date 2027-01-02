@@ -19,6 +19,7 @@ mod python_errors;
 mod python_replay;
 mod rust_errors;
 mod rust_imports;
+mod rust_manifests;
 mod rust_member_types;
 mod rust_rows;
 mod typescript_configurations;

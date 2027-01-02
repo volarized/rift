@@ -21,6 +21,13 @@ use crate::extract::Visited;
 pub(in crate::static_analysis) struct Documentation {
     pending: Option<ByteRange>,
     parser: Option<tree_sitter::Parser>,
+    receivers: std::collections::BTreeMap<ByteRange, Receiver>,
+}
+
+#[derive(Clone, Copy)]
+enum Receiver {
+    Named(ByteRange),
+    Element(ByteRange),
 }
 
 /// One tag that types a value: the tag's kind, the named type and the written name.
@@ -29,6 +36,14 @@ struct Tag<'text> {
     written: Option<ByteRange>,
     name: Option<&'text str>,
     name_after: u64,
+}
+
+impl EcmaScriptDocTag {
+    /// Whether a comment introduces a type of its own.
+    #[must_use]
+    pub fn declares_type_in(comment: &str) -> bool {
+        tags(comment, 0).any(|tag| matches!(tag.kind, Self::Typedef | Self::Callback))
+    }
 }
 
 impl Kinds {
@@ -52,6 +67,7 @@ impl Kinds {
             return Ok(());
         };
         documentation.pending = Some(range);
+        documentation.receivers.clear();
         let program = visited
             .parent()
             .map(Visited::syntax_element)
@@ -106,12 +122,7 @@ impl Kinds {
         }
         for tag in tags(text, range.start) {
             if let Some(written) = tag.written {
-                record_type_references(
-                    source,
-                    written,
-                    documentation.parser.as_mut().expect("documentation parser"),
-                    facts,
-                )?;
+                record_type_references(source, written, documentation, facts)?;
             }
         }
         Ok(())
@@ -165,7 +176,7 @@ impl Kinds {
             if written.next().is_none()
                 && let Some(written) = tag.written
             {
-                record_written(source, byte_range(name)?, written, facts);
+                record_written(documentation, byte_range(name)?, written, facts);
             }
             return Ok(());
         }
@@ -195,7 +206,7 @@ impl Kinds {
             if let (Some(tag), None) = (written.next(), written.next())
                 && let Some(written) = tag.written
             {
-                record_written(source, *range, written, facts);
+                record_written(documentation, *range, written, facts);
             }
         }
         let mut returns = tags.iter().filter(|tag| {
@@ -208,16 +219,18 @@ impl Kinds {
             && let Some(written) = tag.written
             && let Some(owner) = self.function_owner(element)?
         {
-            if let Some(named) = named_type(source, written) {
-                facts.return_types.push((element_range, named));
-                facts.declared_returns.push(StaticDeclaredReturn {
-                    owner,
-                    function: element_range,
-                    member: None,
-                    annotation: named,
-                });
-            } else if let Some(element) = element_type(source, written) {
-                facts.element_returns.push((owner, element));
+            match documentation.receivers.get(&written).copied() {
+                Some(Receiver::Named(named)) => {
+                    facts.return_types.push((element_range, named));
+                    facts.declared_returns.push(StaticDeclaredReturn {
+                        owner,
+                        function: element_range,
+                        member: None,
+                        annotation: named,
+                    });
+                }
+                Some(Receiver::Element(element)) => facts.element_returns.push((owner, element)),
+                None => {}
             }
         }
         Ok(())
@@ -325,13 +338,14 @@ fn template_scope(comment: Node<'_>, text: &str, range: ByteRange) -> Result<Byt
 fn record_type_references(
     source: &str,
     written: ByteRange,
-    parser: &mut tree_sitter::Parser,
+    documentation: &mut Documentation,
     facts: &mut StaticFactsParts,
 ) -> Result<(), RiftError> {
     const PREFIX: &str = "type _ = ";
     let Some(text) = range_text(source, written) else {
         return Ok(());
     };
+    let parser = documentation.parser.as_mut().expect("documentation parser");
     let comparison = format!("{PREFIX}{text};");
     let Some((tree, imports)) = crate::ecmascript::parse_documented_type(parser, &comparison)
     else {
@@ -346,6 +360,14 @@ fn record_type_references(
             end: written.start.checked_add(end)?,
         })
     };
+    if let Some(value) = tree
+        .root_node()
+        .named_child(0)
+        .and_then(|alias| alias.child_by_field_name("value"))
+        && let Some(receiver) = documented_receiver(value, &comparison, original_range)
+    {
+        documentation.receivers.insert(written, receiver);
+    }
     for (module, export) in imports {
         if let Some((module, export)) = original_range(module).zip(original_range(export)) {
             facts.bindings.push(super::super::StaticBinding {
@@ -408,61 +430,75 @@ fn adjacent(source: &str, from: u64, to: u64) -> bool {
     })
 }
 
-/// Records the type a tag writes for `name`: a named type, or an array's element type.
-fn record_written(source: &str, name: ByteRange, written: ByteRange, facts: &mut StaticFactsParts) {
-    if let Some(named) = named_type(source, written) {
-        facts.declared_types.push((name, named));
-    } else if let Some(element) = element_type(source, written) {
-        facts.element_types.push((name, element));
-    }
-}
-
-/// The named element type an array type writes: `T[]`, `Array<T>`, `Array.<T>` or
-/// `ReadonlyArray<T>`, optionally in parentheses and with `null` or `undefined` members.
-fn element_type(source: &str, written: ByteRange) -> Option<ByteRange> {
-    let text = range_text(source, written)?;
+/// Read the same parsed type that supplied the type references. Masked import
+/// prefixes leave the export identifier at its original byte offset.
+fn documented_receiver(
+    value: Node<'_>,
+    source: &str,
+    original: impl Fn(ByteRange) -> Option<ByteRange>,
+) -> Option<Receiver> {
+    use EcmaScriptNodeKind as Kind;
+    let mut pending = vec![(value, false)];
     let mut found = None;
-    let mut offset = 0_usize;
-    for member in text.split('|') {
-        let trimmed = member.trim_matches(|character: char| {
-            character.is_whitespace() || "()?!=".contains(character)
-        });
-        let at = offset + member.find(trimmed)?;
-        offset += member.len() + 1;
-        if EcmaScriptKeyword::Null.matches(trimmed)
-            || EcmaScriptWellKnownName::Undefined.matches(trimmed)
+    while let Some((node, element)) = pending.pop() {
+        let text = source.get(node.byte_range())?;
+        if EcmaScriptKeyword::Null.matches(text) || EcmaScriptWellKnownName::Undefined.matches(text)
         {
             continue;
         }
-        let (inner, inner_at) = if let Some(inner) =
-            trimmed.strip_suffix(EcmaScriptToken::ArraySuffix.as_str())
-        {
-            (inner.trim(), at)
-        } else {
-            let open = trimmed.find('<')?;
-            let head = trimmed[..open].trim_end_matches('.');
-            if !matches!(
-                EcmaScriptWellKnownName::parse(head),
-                Some(EcmaScriptWellKnownName::ArrayType | EcmaScriptWellKnownName::ReadonlyArray)
-            ) {
-                return None;
+        match Kind::parse(node.kind())? {
+            Kind::ParenthesizedType | Kind::UnionType => {
+                for part in node
+                    .named_children(&mut node.walk())
+                    .filter(|part| !part.is_extra())
+                {
+                    pending.push((part, element));
+                }
             }
-            let inner = trimmed[open + 1..].strip_suffix('>')?;
-            (inner.trim(), at + open + 1)
-        };
-        if found.is_some() {
-            return None;
+            Kind::ArrayType if !element => pending.push((node.named_child(0)?, true)),
+            Kind::GenericType if !element => {
+                let name = node.child_by_field_name("name")?;
+                if !matches!(
+                    EcmaScriptWellKnownName::parse(source.get(name.byte_range())?),
+                    Some(
+                        EcmaScriptWellKnownName::ArrayType | EcmaScriptWellKnownName::ReadonlyArray
+                    )
+                ) {
+                    return None;
+                }
+                let arguments = node
+                    .named_children(&mut node.walk())
+                    .find(|part| Kind::TypeArguments.matches(part.kind()))?;
+                if arguments.named_child_count() != 1 {
+                    return None;
+                }
+                pending.push((arguments.named_child(0)?, true));
+            }
+            Kind::TypeIdentifier | Kind::PredefinedType if found.is_none() => {
+                let name = original(byte_range(node).ok()?)?;
+                found = Some(if element {
+                    Receiver::Element(name)
+                } else {
+                    Receiver::Named(name)
+                });
+            }
+            _ => return None,
         }
-        let start = written
-            .start
-            .checked_add(u64::try_from(inner_at + trimmed[inner_at - at..].find(inner)?).ok()?)?;
-        found = Some(ByteRange {
-            start,
-            end: start.checked_add(u64::try_from(inner.len()).ok()?)?,
-        });
     }
-    let found = found?;
-    named_type(source, found).filter(|named| *named == found)
+    found
+}
+
+fn record_written(
+    documentation: &Documentation,
+    name: ByteRange,
+    written: ByteRange,
+    facts: &mut StaticFactsParts,
+) {
+    match documentation.receivers.get(&written).copied() {
+        Some(Receiver::Named(named)) => facts.declared_types.push((name, named)),
+        Some(Receiver::Element(element)) => facts.element_types.push((name, element)),
+        None => {}
+    }
 }
 
 fn range_text(source: &str, range: ByteRange) -> Option<&str> {
@@ -485,7 +521,16 @@ fn name_range(source: &str, comment: ByteRange, name: &str, after: u64) -> Optio
 /// the braces; `name` is the next word, without the brackets of an optional parameter and
 /// its default value.
 fn tags(text: &str, start: u64) -> impl Iterator<Item = Tag<'_>> {
+    let mut next = 0;
     text.match_indices('@').filter_map(move |(at, _)| {
+        if at < next
+            || text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_whitespace() && c != '*')
+        {
+            return None;
+        }
         let rest = &text[at + 1..];
         let tag_length = rest
             .find(|character: char| !character.is_ascii_alphabetic())
@@ -494,7 +539,10 @@ fn tags(text: &str, start: u64) -> impl Iterator<Item = Tag<'_>> {
         let after_tag = &rest[tag_length..];
         let open = after_tag.len() - after_tag.trim_start().len();
         if !after_tag[open..].starts_with('{') {
-            if !matches!(tag, EcmaScriptDocTag::Template | EcmaScriptDocTag::Callback) {
+            if !matches!(
+                tag,
+                EcmaScriptDocTag::Template | EcmaScriptDocTag::Callback | EcmaScriptDocTag::Typedef
+            ) {
                 return None;
             }
             let after = after_tag.trim_start();
@@ -527,6 +575,7 @@ fn tags(text: &str, start: u64) -> impl Iterator<Item = Tag<'_>> {
             }
         }
         let close = close?;
+        next = close + 1;
         let written = Some(ByteRange {
             start: start.checked_add(u64::try_from(body_start).ok()?)?,
             end: start.checked_add(u64::try_from(close).ok()?)?,
@@ -572,45 +621,6 @@ fn declaration_names_length(text: &str) -> usize {
         }
         end += leading + 1;
     }
-}
-
-/// The single named type a written type states: one name, possibly in parentheses, with
-/// `?`, `!` or `=` marks and union members `null` and `undefined`.
-fn named_type(source: &str, written: ByteRange) -> Option<ByteRange> {
-    // The exported name has a type import binding at its place in the comment.
-    if let Some((_, export)) = type_import(source, written) {
-        return Some(export);
-    }
-    let text = range_text(source, written)?;
-    let mut named = None;
-    let mut offset = 0_usize;
-    for member in text.split('|') {
-        let trimmed = member.trim_matches(|character: char| {
-            character.is_whitespace() || "()?!=".contains(character)
-        });
-        let at = offset + member.find(trimmed)?;
-        offset += member.len() + 1;
-        if EcmaScriptKeyword::Null.matches(trimmed)
-            || EcmaScriptWellKnownName::Undefined.matches(trimmed)
-        {
-            continue;
-        }
-        let identifier = trimmed.chars().enumerate().all(|(index, character)| {
-            character == '_'
-                || character == '$'
-                || character.is_alphabetic()
-                || (index > 0 && character.is_alphanumeric())
-        });
-        if named.is_some() || trimmed.is_empty() || !identifier {
-            return None;
-        }
-        let start = written.start.checked_add(u64::try_from(at).ok()?)?;
-        named = Some(ByteRange {
-            start,
-            end: start.checked_add(u64::try_from(trimmed.len()).ok()?)?,
-        });
-    }
-    named
 }
 
 /// The unquoted module and the export a written `import("module").Name` type names.

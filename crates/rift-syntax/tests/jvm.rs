@@ -77,7 +77,7 @@ fn jvm_statement_scopes_and_setter_parameters_retain_their_bindings() {
         assert!(binding.scope.encloses(binding.name));
         assert!(binding.scope.end < source.len() as u64);
         if name == "value" {
-            let rift_syntax::StaticBindingKind::JvmReceiver { target } = binding.kind else {
+            let rift_syntax::StaticBindingKind::JvmReceiver { target, .. } = binding.kind else {
                 panic!("setter type");
             };
             assert_eq!(

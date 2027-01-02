@@ -248,3 +248,71 @@ fn jvm_parameter_edits_replay_applicability_readers() {
     assert!(!next.shares_static_pass_with(&previous, reader.path()));
     assert_eq!(next.graph().records(), cold.graph().records());
 }
+
+#[test]
+fn an_interface_edit_replays_both_inherited_call_targets() {
+    for (extension, a_text, b_text, before, after, use_text) in [
+        (
+            "java",
+            "interface A { String name(); }",
+            "interface B { String name(); }",
+            "interface Both extends A, B {}",
+            "interface Both extends A, B { String name(); }",
+            "class Use { void start(Both value) { value.name(); value.name(); } }",
+        ),
+        (
+            "kt",
+            "interface A { fun name(): String }",
+            "interface B { fun name(): String }",
+            "interface Both : A, B",
+            "interface Both : A, B { override fun name(): String }",
+            "fun start(value: Both) { value.name(); value.name() }",
+        ),
+    ] {
+        let language = if extension == "java" {
+            "java"
+        } else {
+            "kotlin"
+        };
+        let a = document(&format!("A.{extension}"), a_text);
+        let b = document(&format!("B.{extension}"), b_text);
+        let old = document(&format!("Both.{extension}"), before);
+        let edited = document(&format!("Both.{extension}"), after);
+        let reader = document(&format!("Use.{extension}"), use_text);
+        let previous = workspace(&[&a, &b, &old, &reader], 1, None);
+        let next = workspace(&[&a, &b, &edited, &reader], 2, Some(&previous));
+        let cold = workspace(&[&a, &b, &edited, &reader], 2, None);
+        let restored = workspace(&[&a, &b, &old, &reader], 3, Some(&next));
+        for owner in ["A", "B", "Both"] {
+            let target = SymbolAddress::parse(&format!("rift://symbol/{language}#{owner}/name"))
+                .expect("method address");
+            let inherited = usize::from(owner != "Both") * 2;
+            assert_eq!(previous.static_usages(&target).count(), inherited);
+            assert_eq!(restored.static_usages(&target).count(), inherited);
+            assert_eq!(
+                next.static_usages(&target).count(),
+                usize::from(owner == "Both") * 2
+            );
+            assert_eq!(
+                next.static_usages(&target).collect::<Vec<_>>(),
+                cold.static_usages(&target).collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(next.graph().records(), cold.graph().records());
+        assert!(!next.shares_static_pass_with(&previous, reader.path()));
+        assert!(next.shares_static_pass_with(&previous, a.path()));
+        assert!(next.shares_static_pass_with(&previous, b.path()));
+        // One interface loses the method, and gets it again.
+        let empty = document(&format!("B.{extension}"), "interface B {}");
+        let alone = workspace(&[&a, &empty, &old, &reader], 4, Some(&restored));
+        let cold = workspace(&[&a, &empty, &old, &reader], 4, None);
+        let both = workspace(&[&a, &b, &old, &reader], 5, Some(&alone));
+        for (owner, remaining) in [("A", 2), ("B", 0)] {
+            let target = SymbolAddress::parse(&format!("rift://symbol/{language}#{owner}/name"))
+                .expect("method address");
+            assert_eq!(alone.static_usages(&target).count(), remaining);
+            assert_eq!(cold.static_usages(&target).count(), remaining);
+            assert_eq!(both.static_usages(&target).count(), 2);
+        }
+    }
+}

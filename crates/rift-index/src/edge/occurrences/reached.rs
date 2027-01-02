@@ -186,8 +186,12 @@ impl<'index> ReachedMembers<'index> {
             let (uses, read) = bound.get();
             bound.set((uses, read + declared.contributions().count()));
         });
-        self.members.admit(declared.into_contributions(), true)?;
-        self.members.admit(modules.into_contributions(), false)?;
+        self.members.admit(
+            declared.into_contributions(),
+            super::MemberRole::Declaration,
+        )?;
+        self.members
+            .admit_modules(self.index, modules.into_contributions())?;
         self.addresses.extend(addresses);
         Ok(())
     }

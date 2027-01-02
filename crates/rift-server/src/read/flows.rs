@@ -319,16 +319,21 @@ fn walk_endpoints(
     // that symbol exists. A name in a module the project declares is a missing symbol.
     if walked.total == Some(0)
         && let Some(symbol) = end.external.first()
-        && reads.declares_first_module(symbol)?
-        && reads.external_target_owner(symbol).is_none()
+        && !by_name
         && !is_declared(claims, &request.to)
     {
-        return Err(endpoint_error(
-            reads,
-            "to",
-            &request.to,
-            SymbolUnavailableReason::NoResultsFound,
-        ));
+        if reads.declares_first_module(symbol)? {
+            return Err(endpoint_error(
+                reads,
+                "to",
+                &request.to,
+                SymbolUnavailableReason::NoResultsFound,
+            ));
+        }
+        // A missing module can itself be the result of an unreadable manifest.
+        if let Some(error) = unreadable_endpoint(reads, &request.to)? {
+            return Err(error);
+        }
     }
     Ok(walked)
 }
@@ -421,7 +426,8 @@ fn unwalked(
 }
 
 /// The refusal of `endpoint` when it points into a file or folder that this process may not
-/// open: whether it exists is then not known.
+/// open, or can be in a crate whose `Cargo.toml` has a syntax error: whether it exists is then
+/// not known.
 fn unreadable_endpoint(
     reads: &ReadService,
     endpoint: &FlowEndpoint,
@@ -436,11 +442,24 @@ fn unreadable_endpoint(
         }
     };
     Ok(place.map(|place| {
-        errors::server::read_permission_denied()
-            .entry(place.kind.as_str())
-            .path(rift_core::excerpt(&place.path))
-            .reason(UnreadablePlace::REASON)
-            .error()
+        if !place.other_manifests.is_empty() {
+            return errors::server::read_manifest_ambiguous()
+                .detail(place.to_string())
+                .error();
+        }
+        let path = rift_core::excerpt(&place.path);
+        match place.line {
+            Some(line) => errors::server::read_manifest_unreadable()
+                .entry(place.kind.as_str())
+                .path(path)
+                .line(line)
+                .error(),
+            None => errors::server::read_permission_denied()
+                .entry(place.kind.as_str())
+                .path(path)
+                .reason(UnreadablePlace::REASON)
+                .error(),
+        }
     }))
 }
 

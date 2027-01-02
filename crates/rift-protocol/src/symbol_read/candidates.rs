@@ -358,14 +358,22 @@ impl std::fmt::Display for SymbolLibrary {
     }
 }
 
-/// The file or folder a symbol address points into, when Rift has no permission to open it.
+/// The file or folder a symbol address points into, when Rift has no permission to open it, or
+/// the `Cargo.toml` with a syntax error that can hide the name of its crate.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnreadablePlace {
-    /// Whether a file or a whole folder cannot be opened.
+    /// Whether a file or a whole folder cannot be read.
     pub kind: UnreadablePlaceKind,
     /// Its path in the project.
     pub path: String,
+    /// The line of the syntax error in a `Cargo.toml`. Without it, Rift has no permission to open
+    /// the file or folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
+    /// Other unreadable manifests that could name the same crate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_manifests: Vec<String>,
 }
 
 /// What an [`UnreadablePlace`] is.
@@ -390,13 +398,31 @@ impl UnreadablePlaceKind {
 }
 
 impl UnreadablePlace {
-    /// Why the place cannot be opened.
+    /// Why a place without a `line` cannot be opened.
     pub const REASON: &'static str = "permission denied";
 }
 
 impl std::fmt::Display for UnreadablePlace {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (kind, path) = (self.kind.as_str(), &self.path);
+        if !self.other_manifests.is_empty() {
+            write!(
+                formatter,
+                "several unreadable manifests could name the crate: {path}"
+            )?;
+            if let Some(line) = self.line {
+                write!(formatter, " (syntax error at line {line})")?;
+            } else {
+                write!(formatter, " ({})", Self::REASON)?;
+            }
+            for other in &self.other_manifests {
+                write!(formatter, ", {other}")?;
+            }
+            return Ok(());
+        }
+        if let Some(line) = self.line {
+            return write!(formatter, "{kind} {path} has a syntax error at line {line}");
+        }
         write!(
             formatter,
             "{kind} {path} cannot be opened: {}",
@@ -420,13 +446,14 @@ pub struct SymbolCandidatesResult {
     /// Rift does not read that library, so it cannot check whether the symbol exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library: Option<SymbolLibrary>,
-    /// The file or folder the address points into when Rift cannot open it, so it cannot check
-    /// whether the symbol exists.
+    /// What keeps Rift from checking whether the symbol exists: the file or folder the address
+    /// points into, when Rift has no permission to open it, or the `Cargo.toml` with a syntax
+    /// error that can hide the name of its crate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreadable: Option<UnreadablePlace>,
     /// The served symbols whose addresses come closest to a requested address that does not
     /// exist, nearest first. Empty when the address has a candidate, names a library Rift
-    /// does not read, or points into a file or folder Rift cannot open.
+    /// does not read, or has an `unreadable` place.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = SYMBOL_CLOSEST_MAX))]
     pub closest: Vec<SymbolAddress>,

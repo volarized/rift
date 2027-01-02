@@ -82,7 +82,7 @@ pub use spelling::{
     rust_macro_calls, rust_renames, rust_words,
 };
 pub use static_analysis::{
-    HeritageEdge, PythonBranch, PythonClassCheck, PythonDeletion, PythonOperation,
+    HeritageEdge, JvmParameter, PythonBranch, PythonClassCheck, PythonDeletion, PythonOperation,
     PythonOperationKind, PythonPosition, PythonResult, PythonReturn, RustPreludeMacros,
     StaticAssignedCall, StaticAssignedObject, StaticBinding, StaticBindingKind, StaticBodyMember,
     StaticCall, StaticCallLookup, StaticCallMatch, StaticCallee, StaticCommonJsExport,

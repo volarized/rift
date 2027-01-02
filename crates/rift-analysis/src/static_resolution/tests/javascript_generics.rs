@@ -595,3 +595,178 @@ fn written_constructed_arguments_keep_existing_constrained_inference() {
         "{found:?}"
     );
 }
+
+#[test]
+fn constructor_arguments_infer_member_types_after_body_edits() {
+    use super::{parse_sources, resolution_from_parsed, resolve_unshared};
+    let mut previous: Option<std::sync::Arc<crate::static_resolution::StaticReplay>> = None;
+    for kind in ["One", "Base", "Two", "One"] {
+        let source = format!(
+            "import {{ Bag, Base, One, Two }} from './k';
+            export function use() {{ const bag = new Bag(new {kind}()); bag.item.go(); }}"
+        );
+        let sources = [("k.ts", CLASSES), ("use.ts", source.as_str())];
+        let parsed = parse_sources(&sources);
+        let mut cold =
+            resolution_from_parsed("typescript", &sources, &[], &parsed, &resolve_unshared);
+        let mut warm = resolution_from_parsed(
+            "typescript",
+            &sources,
+            &[],
+            &parsed,
+            &|graph, documents, namespace| {
+                crate::static_resolution::resolve_reusing(
+                    graph,
+                    documents,
+                    &[],
+                    namespace,
+                    previous.as_deref(),
+                )
+            },
+        );
+        previous = warm.replay.take();
+        cold.replay = None;
+        assert_eq!(format!("{warm:?}"), format!("{cold:?}"));
+        let found = calls(&warm, "use.ts")
+            .map(target)
+            .filter(|target| target.ends_with("/go"))
+            .collect::<Vec<_>>();
+        assert_eq!(found, [format!("rift://symbol/typescript/k#{kind}/go")]);
+    }
+}
+
+#[test]
+fn constructor_edits_in_the_declaring_file_equal_cold_answers() {
+    use super::{parse_sources, resolution_from_parsed, resolve_unshared};
+    let using = "import { Bag, One } from './k';
+        export function use() { const bag = new Bag(new One()); bag.item.go(); }";
+    let mut previous: Option<std::sync::Arc<crate::static_resolution::StaticReplay>> = None;
+    // The constraint, the type of the parameter, what `Middle` extends, and the called class.
+    // The using file names neither `Middle` nor the constraint.
+    for (constraint, parameter, middle, expected) in [
+        ("Base", "T", "Base", Some("One")),
+        ("Base", "T[]", "Base", None),
+        ("Base", "T", "Base", Some("One")),
+        ("Other", "T", "Base", None),
+        ("Base", "T", "Base", Some("One")),
+        ("Base", "T", "Other", None),
+        ("Base", "T", "Base", Some("One")),
+    ] {
+        let declaring = format!(
+            "export class Base {{ go() {{}} required() {{}} }}
+            export class Other {{ go() {{}} different() {{}} }}
+            export class Middle extends {middle} {{}}
+            export class One extends Middle {{ go() {{}} }}
+            export class Bag<T extends {constraint}> {{
+                item: T; constructor(value: {parameter}) {{}}
+            }}"
+        );
+        let sources = [("k.ts", declaring.as_str()), ("use.ts", using)];
+        let parsed = parse_sources(&sources);
+        let mut cold =
+            resolution_from_parsed("typescript", &sources, &[], &parsed, &resolve_unshared);
+        let mut warm = resolution_from_parsed(
+            "typescript",
+            &sources,
+            &[],
+            &parsed,
+            &|graph, documents, namespace| {
+                crate::static_resolution::resolve_reusing(
+                    graph,
+                    documents,
+                    &[],
+                    namespace,
+                    previous.as_deref(),
+                )
+            },
+        );
+        previous = warm.replay.take();
+        cold.replay = None;
+        assert_eq!(format!("{warm:?}"), format!("{cold:?}"));
+        let found = calls(&warm, "use.ts")
+            .map(target)
+            .filter(|target| target.ends_with("/go"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            found,
+            expected
+                .map(|name| format!("rift://symbol/typescript/k#{name}/go"))
+                .into_iter()
+                .collect::<Vec<_>>(),
+            "{constraint} {parameter} {middle}"
+        );
+    }
+}
+
+#[test]
+fn uncertain_constructor_arguments_do_not_call_the_constraint() {
+    let source = "class Base { go() {} }
+        class One extends Base { go() {} }
+        class Two extends Base { go() {} }
+        class Pair<T extends Base> { item: T; constructor(left: T, right: T) {} }
+        class Wrapped<T extends Base> { item: T; constructor(values: T[]) {} }
+        class Invalid<T extends Base> { item: T; constructor(value: T) {} }
+        class Other { different() {} }
+        export function pair() { const bag = new Pair(new One(), new Two()); bag.item.go(); }
+        export function wrapped(values: One[]) { const bag = new Wrapped(values); bag.item.go(); }
+        export function invalid() { const bag = new Invalid(new Other()); bag.item.go(); }";
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
+    let found = calls(&result, "main.ts")
+        .map(target)
+        .filter(|target| target.ends_with("/go"))
+        .collect::<Vec<_>>();
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn written_constructor_arguments_and_plain_instances_keep_their_answers() {
+    let source = format!("{CLASSES}
+        export function written() {{ const bag = new Bag<Base>(new One()); bag.item.go(); }}
+        export function plain() {{ const one = new One(); one.go(); }}
+        export function same() {{ const one: One = new One(); const bag = new Bag(one); bag.item.go(); }}");
+    let result = resolution("typescript", &[("main.ts", &source)], &[]);
+    let found = calls(&result, "main.ts")
+        .map(target)
+        .filter(|target| target.ends_with("/go"))
+        .collect::<Vec<_>>();
+    // Bag.inside keeps the constraint, then written, plain and inferred receivers.
+    assert_eq!(
+        found,
+        [
+            "rift://symbol/typescript/main#Base/go",
+            "rift://symbol/typescript/main#Base/go",
+            "rift://symbol/typescript/main#One/go",
+            "rift://symbol/typescript/main#One/go"
+        ]
+    );
+}
+
+#[test]
+fn constructor_constraints_use_public_members_and_skip_unrelated_defaults() {
+    for (declaration, expected) in [
+        ("class Item { go() {} value: number; }", Some("Item")),
+        ("class Item { go() {} value: string; }", None),
+        ("class Item { go() {} }", None),
+        ("class Item extends Missing { go() {} }", Some("Base")),
+    ] {
+        let source = format!(
+            "class Base {{ go() {{}} value: number; }}
+            {declaration}
+            class Box<T extends Base> {{ constructor(public item: T, flag = false) {{}} }}
+            export function use() {{ const box = new Box(new Item(), true); box.item.go(); }}"
+        );
+        let answer = resolution("typescript", &[("main.ts", &source)], &[]);
+        let found = calls(&answer, "main.ts")
+            .map(target)
+            .filter(|site| site.ends_with("/go"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            found,
+            expected
+                .map(|name| format!("rift://symbol/typescript/main#{name}/go"))
+                .into_iter()
+                .collect::<Vec<_>>(),
+            "{declaration}"
+        );
+    }
+}

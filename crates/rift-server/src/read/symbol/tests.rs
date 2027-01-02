@@ -8,6 +8,8 @@ use rift_protocol::read::SymbolAddress;
 use rift_protocol::revision::Revision;
 use rift_protocol::symbol_read::{SymbolCandidatesParams, SymbolCandidatesResult};
 
+mod manifests;
+
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const OVERLOADS: &str = "/** First overload. */\nexport declare function open(path: string): void;\n/** Second overload. */\nexport declare function open(path: number): void;\n";
@@ -3251,7 +3253,6 @@ fn built_beside_closed(
 
 /// What `symbols` names as unreadable for `address`. `edges` and `flows` say the same, and none
 /// of the three names a closest symbol beside it.
-#[cfg(unix)]
 fn unreadable(service: &ReadService, address: &str) -> TestResult<Option<String>> {
     use rift_protocol::mcp_edges::EdgesInclude;
     use rift_protocol::read::TraversalDirection::In;
@@ -3278,12 +3279,22 @@ fn unreadable(service: &ReadService, address: &str) -> TestResult<Option<String>
 
     let params = serde_json::from_value(serde_json::json!({"from": address, "to": address}))?;
     let flows = service.flows_in_context(&params, &context, &claims, |record| record, None);
+    let slugs = [
+        errors::server::read_permission_denied::SLUG,
+        errors::server::read_manifest_unreadable::SLUG,
+    ];
     if let Some(place) = &place {
         let error = flows.err().ok_or("a refusal")?;
-        assert_eq!(error.slug(), errors::server::read_permission_denied::SLUG);
+        let entry = read.unreadable.expect("unreadable entry");
+        let expected = if entry.other_manifests.is_empty() {
+            slugs[usize::from(entry.line.is_some())]
+        } else {
+            errors::server::read_manifest_ambiguous::SLUG
+        };
+        assert_eq!(error.slug(), expected);
         assert_eq!(error.message(), place);
     } else if let Err(error) = flows {
-        assert_ne!(error.slug(), errors::server::read_permission_denied::SLUG);
+        assert!(!slugs.contains(&error.slug()), "{error}");
     }
     Ok(place)
 }

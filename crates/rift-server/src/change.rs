@@ -1588,13 +1588,34 @@ fn compare_sides<'a>(
         .map(|side| side.rows(cancelled))
         .transpose()?
         .unwrap_or_default();
-    let changes = compare(
+    let mut changes = compare(
         (&before.rows, &after.rows),
         before_side.is_none_or(|side| side.repository == after_side.repository),
         |row| before_side.is_none_or(|side| side.covers(row.place().0, &before.coverage)),
         |row| after_side.covers(row.place().0, &after.coverage),
         cancelled,
     )?;
+    // Losing the crate name changes the address, even for an untouched declaration.
+    // Keep actual source edits and renames of readable crates.
+    changes.retain(|change| {
+        let (Some(left), Some(right), Some(prior)) = (change.before, change.after, before_side)
+        else {
+            return true;
+        };
+        let (was, now) = (&before.rows[left], &after.rows[right]);
+        if was.place() != now.place() || was.bytes().is_none() || was.bytes() != now.bytes() {
+            return true;
+        }
+        match (was.owner, now.owner) {
+            (Some(id), None) => after_side
+                .index
+                .index()
+                .unnamed_rust_manifests(id)
+                .is_none(),
+            (None, Some(id)) => prior.index.index().unnamed_rust_manifests(id).is_none(),
+            _ => true,
+        }
+    });
     Ok(ComparedRows {
         before,
         after,
@@ -1771,14 +1792,38 @@ pub fn local_change(
     });
     let bytes_max = limits.file_bytes_max();
     let files = files::changed(&compared, (&rows, &names), bytes_max, cancelled)?;
+    let mut warnings = compared
+        .warnings()?
+        .into_iter()
+        .filter(|warning| {
+            matches!(
+                warning,
+                rift_protocol::read::ReadWarning::SourceChanging { .. }
+            )
+        })
+        .collect::<Vec<_>>();
     let files = files
         .iter()
         .map(|(path, change)| ((path, 0), change.clone()));
     let names = names
         .iter()
         .filter_map(|change| Some((change.place()?, change.wire()?)));
+    let changes = files.chain(declarations).chain(names).collect::<Vec<_>>();
+    // A changed TOML table may cover the whole edit. Its path still
+    // needs a warning even when it replaces the separate file entry.
+    let manifests = [&compared.before, &compared.after]
+        .into_iter()
+        .flat_map(|side| side.index.index().rust_manifest_errors())
+        .filter(|(path, _)| changes.iter().any(|((changed, _), _)| changed == path))
+        .collect::<std::collections::BTreeSet<_>>();
+    warnings.extend(manifests.into_iter().map(|(path, line)| {
+        rift_protocol::read::ReadWarning::ManifestSyntax {
+            path: path.as_str().to_owned(),
+            line: line as u64,
+        }
+    }));
     // The entry of a file comes before those of its symbols.
-    let mut changes = in_file_order(files.chain(declarations).chain(names).collect());
+    let mut changes = in_file_order(changes);
     changes.extend(compared.unreadable.changes(&compared, &rows)?);
     changes.extend(submodules::compare(
         &compared.states,
@@ -1789,16 +1834,7 @@ pub fn local_change(
     )?);
     let (changes, pagination) = page(changes, params.page, limit);
     Ok(ChangeResult {
-        warnings: compared
-            .warnings()?
-            .into_iter()
-            .filter(|warning| {
-                matches!(
-                    warning,
-                    rift_protocol::read::ReadWarning::SourceChanging { .. }
-                )
-            })
-            .collect(),
+        warnings,
         from: None,
         to: None,
         changes,

@@ -911,17 +911,35 @@ impl<'source> Index<'source> {
         }
     }
 
-    /// The source of an occurrence written outside every declaration of its file: the
-    /// file's own module. A file can declare into another module (an ambient module
-    /// declaration), so its declarations alone do not always name one module.
+    /// Documentation belongs to the symbol carrying it, when that symbol has an address of
+    /// its own. Other occurrences outside every declaration belong to the file module,
+    /// including files with ambient declarations.
     pub(super) fn javascript_module_from(
         &self,
         file: &File<'source>,
         range: ByteRange,
         work: &mut Work,
     ) -> Option<SymbolAddress> {
+        let documented = file
+            .declarations()
+            .documentation
+            .resolve(range.start, range.end)
+            .map(|&ordinal| Target {
+                file: file.document,
+                symbol: &file.document.facts.symbols()[ordinal],
+            })
+            .filter(|target| !target.is_physical_only_javascript_package_symbol())
+            .and_then(Target::admitted_identity);
+        if documented.is_some() {
+            return documented;
+        }
         let scopes = self.javascript.scopes_of(file)?;
-        if scopes.definition(file, range.start, range.end).is_some() {
+        if let Some(definition) = scopes.definition(file, range.start, range.end)
+            && !definition.documentation_ranges.iter().any(|comment| {
+                comment.encloses(range)
+                    && super::declarations::declares_type(file.document.source, *comment)
+            })
+        {
             return None;
         }
         self.javascript_module_identity(file, work)

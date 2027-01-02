@@ -46,8 +46,9 @@ pub struct SymbolEntry {
     /// here and so cannot check whether the symbol exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library: Option<SymbolLibrary>,
-    /// The file or folder the address points into, when Rift has no permission to open it and
-    /// so cannot check whether the symbol exists.
+    /// What keeps Rift from checking whether the symbol exists: the file or folder the address
+    /// points into, when Rift has no permission to open it, or the `Cargo.toml` with a syntax
+    /// error that can hide the name of its crate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreadable: Option<UnreadablePlace>,
     /// The served symbols closest to an address that does not exist, nearest first.

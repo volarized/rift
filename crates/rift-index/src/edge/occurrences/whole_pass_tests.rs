@@ -575,8 +575,8 @@ fn ecmascript_reads_hold_what_a_pass_over_every_use_gives() {
     assert!(assert_whole(ECMASCRIPT) > 0, "`node:fs` is outside");
 }
 
-/// The declaration in the third file and the module's own file are one member, so every use of
-/// the module has one record.
+/// The declaration is the module's sole target candidate. Its file-local owner adds no
+/// second record for a use of the module.
 #[test]
 fn a_module_another_file_declares_is_one_candidate_of_its_uses() {
     let (index, _root) = indexed(AUGMENTED);
@@ -786,4 +786,82 @@ fn shared_external_calls_have_one_record_per_placement() {
             "rift://symbol/rust/two/support#run",
         ]
     );
+}
+
+fn assert_augmented_file_owner(index: &crate::WorkspaceIndex) {
+    let context = context();
+    let module = SymbolAddress::parse("rift://symbol/typescript/src/index").expect("module");
+    let mut asked = request(&module);
+    let candidates = index.selected_members(&context, &asked).expect("symbols");
+    let file = candidates
+        .iter()
+        .find(|row| {
+            matches!(row.source().uri.target(), rift_protocol::identity::SourceTarget::Path(path)
+            if path == "src/index.ts")
+        })
+        .expect("symbol with its own file as source");
+    asked.source = Some(file.source().uri.clone());
+    assert_eq!(
+        index
+            .selected_members(&context, &asked)
+            .expect("file symbols")
+            .len(),
+        1
+    );
+    let publication = index
+        .occurrence_publication(
+            &context,
+            &asked,
+            &[TraversalDirection::Out],
+            &crate::ProviderClaims::default(),
+        )
+        .expect("file edges");
+    assert!(
+        !publication.records().is_empty(),
+        "the file owns its re-export"
+    );
+    for record in publication.records() {
+        let owner = record.owner.as_ref().expect("module owner");
+        assert_eq!(owner.candidate.owner, module);
+        assert_eq!(Some(&owner.source), asked.source.as_ref());
+    }
+    let all = index.occurrence_records(&context).expect("whole records");
+    assert_eq!(
+        all.iter()
+            .filter(|row| row.target.symbol == module && row.kinds.contains(&EdgeKind::Imports))
+            .count(),
+        1
+    );
+    assert!(assert_reads(index, Some(0)) > 0);
+}
+
+#[test]
+fn augmented_file_owns_its_uses_after_edits_and_in_a_worktree() {
+    let (mut index, root) = indexed(AUGMENTED);
+    assert_augmented_file_owner(&index);
+    for body in ["export {};\n", AUGMENTED[4].1] {
+        std::fs::write(root.path().join("src/adds.ts"), body).expect("augmentation edit");
+        let changes = crate::capture_changes(
+            root.path(),
+            crate::WorkspaceIndexLimits::default(),
+            &rift_core::SourceVisibility::default(),
+            &index,
+        )
+        .expect("capture")
+        .into_changes();
+        index = index.rebuilt(&changes).expect("incremental index");
+        assert_augmented_file_owner(&index);
+        let mut files = AUGMENTED.to_vec();
+        files[4].1 = body;
+        let (cold, _cold_root) = indexed(&files);
+        assert_augmented_file_owner(&cold);
+        let (base, _base_root) = indexed(AUGMENTED);
+        let (delta, _delta_root) = indexed(&[("src/adds.ts", body)]);
+        let base = crate::WorkspaceBase::new(Some(7), std::sync::Arc::new(base));
+        let over = delta
+            .over(base, BTreeSet::new())
+            .resolve_edges()
+            .expect("worktree");
+        assert_augmented_file_owner(&over);
+    }
 }

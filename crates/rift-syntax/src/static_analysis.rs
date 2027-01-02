@@ -434,8 +434,10 @@ pub enum StaticBindingKind {
     },
     /// A receiver with an explicitly written type.
     JvmReceiver {
-        /// The authored type of this binding.
+        /// The authored base type of this binding.
         target: ByteRange,
+        /// Java array dimensions on the type and declarator together.
+        rank: usize,
     },
     /// The name range belongs to a local declaration.
     Local,
@@ -832,8 +834,9 @@ impl StaticBindingKind {
                 star,
                 member,
             },
-            Self::JvmReceiver { target } => Self::JvmReceiver {
+            Self::JvmReceiver { target, rank } => Self::JvmReceiver {
                 target: range(target)?,
+                rank,
             },
             Self::RustUse { .. }
             | Self::RustExternCrate { .. }
@@ -1075,13 +1078,16 @@ pub struct StaticRustGenericReference {
     pub role: ReferenceRole,
 }
 
+/// A JVM parameter's element type and total array rank.
+pub type JvmParameter = (ByteRange, usize);
+
 /// Collections retained by static syntax capture.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct StaticFactsParts {
     /// Authored JVM calls and their argument expressions, ordered by start and end.
     pub jvm_arguments: Vec<(ByteRange, Vec<ByteRange>)>,
-    /// JVM methods and their written parameter types, in source order.
-    pub jvm_methods: Vec<(ByteRange, Vec<ByteRange>)>,
+    /// JVM methods and each parameter's base type and array rank, in source order.
+    pub jvm_methods: Vec<(ByteRange, Vec<JvmParameter>)>,
     /// Whether ECMAScript syntax requires module interpretation without an explicit mode.
     pub javascript_module_syntax: bool,
     /// Assignments to `module.exports` or a computed key of `module` that run while the file
@@ -2993,7 +2999,7 @@ impl StaticFacts {
 
     /// Written parameter types captured for a JVM method with a supported parameter list.
     #[must_use]
-    pub fn jvm_parameter_types(&self, range: ByteRange) -> Option<&[ByteRange]> {
+    pub fn jvm_parameter_types(&self, range: ByteRange) -> Option<&[JvmParameter]> {
         let index = self
             .0
             .jvm_methods
@@ -3144,9 +3150,11 @@ impl StaticFacts {
             })
             && self.0.jvm_methods.iter().all(|(range, parameters)| {
                 valid(*range)
-                    && parameters
-                        .iter()
-                        .all(|parameter| valid(*parameter) && range.encloses(*parameter))
+                    && parameters.iter().all(|&(parameter, rank)| {
+                        valid(parameter)
+                            && range.encloses(parameter)
+                            && rank <= limits.syntax_elements_max()
+                    })
             })
     }
 
@@ -3344,7 +3352,7 @@ impl StaticBinding {
             StaticBindingKind::RustReceiver { type_path } => valid(type_path),
             StaticBindingKind::RustValue { initializer, .. } => valid(initializer),
             StaticBindingKind::JvmImport { target, .. }
-            | StaticBindingKind::JvmReceiver { target } => valid(target),
+            | StaticBindingKind::JvmReceiver { target, .. } => valid(target),
             StaticBindingKind::Local
             | StaticBindingKind::Shadow
             | StaticBindingKind::TypeScriptInference

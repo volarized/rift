@@ -3071,3 +3071,17 @@ async fn candidate_transport_preserves_empty_selections() {
 
 #[path = "tests/stats.rs"]
 mod stats;
+
+#[test]
+fn checked_client_reads_manifest_failures_and_permission_denials() {
+    for line in [None, Some(2_u64)] {
+        let mut value = json!({"kind":"file","path":"Cargo.toml"});
+        if let Some(number) = line {
+            value["line"] = json!(number);
+        }
+        let place: generated::UnreadablePlace =
+            serde_json::from_value(value).expect("client diagnostic");
+        assert_eq!(place.line, line);
+        assert_eq!(place.path, "Cargo.toml");
+    }
+}

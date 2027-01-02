@@ -71,6 +71,14 @@ pub(super) fn answer(out: &mut TextWriter, answer: &ChangeToolResult) -> Result<
             indented(out, 1, &line)?;
         }
     }
+    for warning in &answer.warnings {
+        if let rift_protocol::read::ReadWarning::ManifestSyntax { path, line } = warning {
+            out.raw_line(
+                0,
+                &format!("warning: {path} has a syntax error at line {line}"),
+            )?;
+        }
+    }
     super::moving_sources(out, &answer.warnings)
 }
 

@@ -2007,11 +2007,12 @@ pub struct SymbolCandidatesResult {
     /// The standard library a symbol address belongs to, when Rift does not read that library
     /// in the project.
     pub library: Option<SymbolLibrary>,
-    /// The file or folder a symbol address points into, when Rift has no permission to open it.
+    /// The file or folder a symbol address points into, when Rift has no permission to open it, or
+    /// the `Cargo.toml` with a syntax error that can hide the name of its crate.
     pub unreadable: Option<UnreadablePlace>,
     /// The served symbols whose addresses come closest to a requested address that does not
     /// exist, nearest first. Empty when the address has a candidate, names a library Rift
-    /// does not read, or points into a file or folder Rift cannot open.
+    /// does not read, or has an `unreadable` place.
     pub closest: Option<Vec<String>>,
 }
 /// Language-established contributions belonging to one independent candidate.
@@ -2087,7 +2088,8 @@ pub struct SymbolLibrary {
     /// requirement, such as `~1.98`. Absent when no file states it.
     pub version: Option<String>,
 }
-/// The file or folder a symbol address points into, when Rift has no permission to open it.
+/// The file or folder a symbol address points into, when Rift has no permission to open it, or
+/// the `Cargo.toml` with a syntax error that can hide the name of its crate.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct UnreadablePlace {
@@ -2095,6 +2097,11 @@ pub struct UnreadablePlace {
     pub kind: UnreadablePlaceKind,
     /// Its path in the project.
     pub path: String,
+    /// The line of the syntax error in a `Cargo.toml`. Without it, Rift has no permission to open
+    /// the file or folder.
+    pub line: Option<u64>,
+    /// Other unreadable manifests that could name the same crate.
+    pub other_manifests: Option<Vec<String>>,
 }
 /// What an [`UnreadablePlace`] is.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
@@ -2581,8 +2588,12 @@ pub enum FlowsToolResult {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(default)]
 pub struct ReadWarning {
-    #[default(Some("capability_unavailable".to_string()))]
+    #[default(Some("manifest_syntax".to_string()))]
     pub code: Option<String>,
+    /// The manifest path below the project root.
+    pub path: Option<String>,
+    /// The first line with a syntax error, counted from one.
+    pub line: Option<u64>,
     /// The affected language and cause.
     pub detail: Option<String>,
     /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.

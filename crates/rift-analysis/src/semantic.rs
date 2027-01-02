@@ -1223,6 +1223,17 @@ impl WorkspaceSemantics {
         self.rust_crates.get(unit).map(String::as_str)
     }
 
+    /// Whether a package or registry dependency already names this crate.
+    #[must_use]
+    pub fn knows_rust_crate(&self, name: &str) -> bool {
+        self.cargo_manifests.knows_crate(name)
+    }
+
+    /// Syntax errors in this publication, with the line and whether the name is unknown.
+    pub fn rust_manifest_errors(&self) -> impl Iterator<Item = (&ProjectPath, usize, bool)> {
+        self.cargo_manifests.errors()
+    }
+
     pub(crate) fn unit_module(
         &self,
         unit: &rift_core::SourceUnitId,

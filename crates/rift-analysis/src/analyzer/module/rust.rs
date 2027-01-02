@@ -1977,11 +1977,21 @@ pub(crate) fn cargo_targets<File>(
         let edition_2015 = !package.contains_key("edition") || edition == Some("2015");
         let package_name = package.get("name").and_then(toml::Value::as_str);
         let joined = |relative: &str| target_path(parent, relative);
+        let is_unread = |value: Option<&toml::Value>| value.is_some_and(manifests::is_unread);
         for (section, directory, discovery) in TARGET_KINDS {
             let mut named = std::collections::BTreeSet::new();
             let mut rooted = std::collections::BTreeSet::new();
             let declared = metadata.get(section).and_then(toml::Value::as_array);
+            // A part that cannot be read can name each file that would be discovered.
+            let mut is_known = !is_unread(metadata.get(section))
+                && !is_unread(package.get(discovery))
+                && (declared.is_none() || !is_unread(package.get("edition")));
             for target in declared.into_iter().flatten() {
+                is_known &= !is_unread(target.get("name"));
+                if is_unread(target.get("path")) {
+                    is_known = false;
+                    continue;
+                }
                 let name = target.get("name").and_then(toml::Value::as_str);
                 let root = match target.get("path").and_then(toml::Value::as_str) {
                     Some(path) => joined(path),
@@ -2006,7 +2016,7 @@ pub(crate) fn cargo_targets<File>(
                 .get(discovery)
                 .and_then(toml::Value::as_bool)
                 .unwrap_or(declared.is_none() || !edition_2015);
-            if !discovers {
+            if !(is_known && discovers) {
                 continue;
             }
             let main = (section == "bin")
@@ -2852,7 +2862,7 @@ pub(super) fn build_paths(
     if metadata.text().len() > source_bytes_max {
         return None;
     }
-    let parsed = toml::from_str::<RuntimeCargoMetadata>(metadata.text()).ok()?;
+    let parsed = manifests::metadata_of(metadata.text())?;
     if parsed.lib.is_some() {
         return None;
     }

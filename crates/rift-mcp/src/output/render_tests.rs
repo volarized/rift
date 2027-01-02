@@ -3549,14 +3549,24 @@ fn a_missing_symbol_in_edges_names_the_closest_symbols_in_text() {
     );
 }
 
-/// `symbols` and `edges` name the closed file or folder in place of the closest symbols.
+/// `symbols` and `edges` name the closed file or folder, or the manifest with a syntax error, in
+/// place of the closest symbols.
 #[test]
 fn a_symbol_in_a_closed_place_names_it_in_text() {
     let symbol = "rift://symbol/python/pkg/inner#inner_pkg";
     let context =
         json!({"value": "worktree=.", "worktree": "/work/example-project", "branch": "main"});
-    for (kind, path) in [("file", "pkg/inner.py"), ("folder", "pkg")] {
-        let place = json!({"kind": kind, "path": path});
+    let closed = "cannot be opened: permission denied";
+    for (place, reason) in [
+        (json!({"kind": "file", "path": "pkg/inner.py"}), closed),
+        (json!({"kind": "folder", "path": "pkg"}), closed),
+        (
+            json!({"kind": "file", "path": "kit/Cargo.toml", "line": 2}),
+            "has a syntax error at line 2",
+        ),
+    ] {
+        let named = [&place["kind"], &place["path"]].map(|word| word.as_str().expect("a word"));
+        let [kind, path] = named;
         let symbols: rift_protocol::mcp_symbol::SymbolsResult = serde_json::from_value(json!({
             "context": context,
             "symbols": [{"symbol": symbol, "sources": [], "unreadable": place}],
@@ -3573,8 +3583,7 @@ fn a_symbol_in_a_closed_place_names_it_in_text() {
             }],
         }))
         .expect("an edges answer");
-        let sentence =
-            format!("{symbol} cannot be read: {kind} {path} cannot be opened: permission denied.");
+        let sentence = format!("{symbol} cannot be read: {kind} {path} {reason}.");
         let expected = [sentence.as_str(), "context: worktree=. (main worktree)"];
         golden(&symbols, &expected);
         golden(&edges, &expected);
@@ -4378,6 +4387,35 @@ fn change_answer(
         changes,
         pagination,
     }
+}
+
+#[test]
+fn change_keeps_the_manifest_path_and_line_in_both_answers() {
+    use rift_protocol::{
+        change::ChangeToolResult,
+        read::{Pagination, ReadWarning},
+    };
+    let mut result = change_answer(
+        vec![],
+        Pagination {
+            page: 1,
+            pages: 0,
+            max_results: 10,
+            total: 0,
+        },
+    );
+    result.warnings.push(ReadWarning::ManifestSyntax {
+        path: "kit/Cargo.toml".into(),
+        line: 3,
+    });
+    let mut answer = ChangeToolResult::from(result);
+    super::record_warnings(&mut answer.warnings);
+    assert_eq!(json!(answer)["warnings"][0]["line"], 3);
+    assert!(
+        super::text_of(&answer)
+            .expect("text")
+            .contains("kit/Cargo.toml has a syntax error at line 3")
+    );
 }
 
 #[test]

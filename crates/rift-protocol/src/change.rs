@@ -214,7 +214,7 @@ pub struct ChangeResult {
     /// The second state, as its `to:` line names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<crate::context::AnswerContext>,
-    /// Files the server left out of the comparison because they kept changing.
+    /// Files that kept changing and syntax errors in the compared Cargo manifests.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<crate::read::ReadWarning>,
     /// Shared comparison records in stable order.
@@ -306,7 +306,7 @@ pub struct ChangeToolResult {
     /// The second state, as its `to:` line names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<crate::context::AnswerContext>,
-    /// Files the server left out of the comparison because they kept changing.
+    /// Files that kept changing and syntax errors in the compared Cargo manifests.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<crate::read::ReadWarning>,
     /// The changed symbols, files and submodules of this page, in stable order.

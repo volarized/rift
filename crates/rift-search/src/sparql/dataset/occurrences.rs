@@ -55,7 +55,18 @@ impl GraphDatasetBuilder {
 /// The candidates `record` binds its owner and target to.
 #[must_use]
 pub fn occurrence_candidates(record: &StoredOccurrence) -> BTreeSet<OccurrenceCandidate> {
-    let owner = record.owner.iter().map(|owner| owner.candidate.clone());
+    // An ECMAScript file module is its own member. It owns sites even when another
+    // file declares the address, without competing with that declaration for uses.
+    let owner = record
+        .owner
+        .iter()
+        .map(|owner| &owner.candidate)
+        .filter(|candidate| {
+            candidate.member != candidate.owner.as_str()
+                || !rift_protocol::language::ShippedLanguage::of(&candidate.owner.language())
+                    .is_some_and(rift_protocol::language::ShippedLanguage::is_ecmascript)
+        })
+        .cloned();
     owner.chain([record.target.candidate.clone()]).collect()
 }
 
