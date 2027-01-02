@@ -31,11 +31,39 @@ const SNAPSHOT_DOCUMENTATION: rift_index::SnapshotDocumentation =
 enum MissingSymbols {
     /// Nothing: the reader wants the symbols the project holds.
     Unexplained,
+    /// Retains other places when analysis has no usable declarations for one symbol.
+    Places,
     /// Its library, or the closest symbols of the project.
     Explained,
     /// As [`Self::Explained`], and the candidate the global index holds for an address of the
     /// standard library.
     WithLibraries,
+}
+
+impl MissingSymbols {
+    fn accept(
+        self,
+        fqdn: &SymbolAddress,
+        read: Result<rift_protocol::symbol_read::SymbolCandidatesResult, RiftError>,
+    ) -> Result<Option<rift_protocol::symbol_read::SymbolCandidatesResult>, RiftError> {
+        match read {
+            Ok(read) => Ok(Some(read)),
+            Err(error)
+                if self == Self::Places
+                    && error.slug() == errors::server::read_no_results::SLUG =>
+            {
+                rift_tracing::warn!(
+                    component = "mcp",
+                    operation = "read.edges",
+                    %fqdn,
+                    %error,
+                    "the places of a symbol that edges reach could not be read"
+                );
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
 impl RiftMcp {
@@ -56,8 +84,7 @@ impl RiftMcp {
         &self,
         params: SymbolsRequest,
     ) -> Result<Json<SymbolCandidateReads>, super::ToolFailure> {
-        self.read_symbols_with(params, MissingSymbols::Unexplained)
-            .await
+        self.read_symbols_with(params, MissingSymbols::Places).await
     }
 
     /// Reads symbols like [`Self::read_symbols_with`], and gives an address of the standard library
@@ -1027,15 +1054,21 @@ fn candidate_read(
                 return errors::server::read_cancelled().fail();
             }
             let request = params.candidate(fqdn);
-            match select_source(reads, &served, params.revision.as_ref(), request.clone())? {
-                Ok(request) => reads.held_symbol_candidates(&request, &context),
-                Err(reason) => {
-                    Err(reason.read_error("symbols", &SymbolReadErrorContext::symbol(&request)))
-                }
-            }
+            let read =
+                match select_source(reads, &served, params.revision.as_ref(), request.clone())? {
+                    Ok(request) => reads.held_symbol_candidates(&request, &context),
+                    Err(reason) => {
+                        Err(reason.read_error("symbols", &SymbolReadErrorContext::symbol(&request)))
+                    }
+                };
+            missing.accept(fqdn, read)
         })
+        .filter_map(Result::transpose)
         .collect::<Result<Vec<_>, RiftError>>()?;
-    if missing != MissingSymbols::Unexplained {
+    if matches!(
+        missing,
+        MissingSymbols::Explained | MissingSymbols::WithLibraries
+    ) {
         reads.explain_missing(&mut symbols)?;
     }
     reads.place_sources(&mut symbols);
@@ -2162,6 +2195,71 @@ mod tests {
         Ok(())
     }
 
+    /// Place collection skips a declaration gap and preserves every other failure.
+    #[tokio::test]
+    async fn place_collection_retains_good_candidates_and_refuses_selection_failures() -> TestResult
+    {
+        let (_directory, server) = edge_server(FAN).await?;
+        let reads = Arc::clone(&server.published.read().await.current.reads);
+        let hub = SymbolAddress::parse("rift://symbol/typescript/index#hub")?;
+        let params: SymbolsRequest = serde_json::from_value(json!({"fqdn": hub}))?;
+        let held = candidate_read(
+            &reads,
+            &params,
+            MissingSymbols::Explained,
+            &tokio_util::sync::CancellationToken::new(),
+        )?;
+        let request = params.candidate(&hub);
+        let gap = || {
+            SymbolUnavailableReason::NoResultsFound
+                .read_error("symbols", &SymbolReadErrorContext::symbol(&request))
+        };
+        let collected = [Err(gap()), Ok(held.symbols[0].clone())]
+            .into_iter()
+            .map(|read| MissingSymbols::Places.accept(&hub, read))
+            .filter_map(Result::transpose)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].fqdn, hub);
+        assert_eq!(collected[0].candidates[0].sources[0].line, Some(4));
+        for missing in [
+            MissingSymbols::Unexplained,
+            MissingSymbols::Explained,
+            MissingSymbols::WithLibraries,
+        ] {
+            assert_eq!(
+                missing
+                    .accept(&hub, Err(gap()))
+                    .expect_err("strict read")
+                    .slug(),
+                errors::server::read_no_results::SLUG
+            );
+        }
+        let source = &held.symbols[0].candidates[0].sources[0].uri;
+        let params: SymbolsRequest = serde_json::from_value(json!({
+            "fqdn": ["rift://symbol/typescript/index#a", hub], "source": source,
+        }))?;
+        for missing in [
+            MissingSymbols::Places,
+            MissingSymbols::Unexplained,
+            MissingSymbols::Explained,
+            MissingSymbols::WithLibraries,
+        ] {
+            assert_eq!(
+                candidate_read(
+                    &reads,
+                    &params,
+                    missing,
+                    &tokio_util::sync::CancellationToken::new()
+                )
+                .expect_err("wrong source must fail")
+                .slug(),
+                errors::server::read_selection::SLUG
+            );
+        }
+        Ok(())
+    }
+
     /// A source whose address names a commit or the staged files has its edges placed in these
     /// files, also when the request names no context.
     #[tokio::test]
@@ -2216,25 +2314,56 @@ mod tests {
         Ok(())
     }
 
-    /// The symbols that edges in a submodule reach have no place, not one in the files around
-    /// the submodule.
+    /// Each child state places its symbols in the selected child commit, even when the
+    /// surrounding workspace declares the same address at another line.
     #[tokio::test]
-    async fn a_source_in_a_submodule_places_no_edges() -> TestResult {
-        use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget};
+    async fn a_source_in_a_submodule_places_its_edges_in_the_selected_child() -> TestResult {
+        use rift_history::fixture;
 
-        let (_directory, server) = edge_server("export function hub() {}\n").await?;
-        let hub = serde_json::from_value(json!("rift://symbol/typescript/index#hub"))?;
-        let file = || {
-            let path = SourceTarget::Path("index.ts".to_owned());
-            SourceAddress::builder(SourceNamespace::Local, path)
-        };
-        let around = file().build()?;
-        let inside = file().selector("submodule", "child").build()?;
-        for (source, places) in [(around, 1), (inside, 0)] {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fixture::init(root);
+        crate::server::hermetic_workspace(root, "[global]\nenabled = false\n")?;
+        std::fs::write(root.join("index.ts"), "export function hub() {}\n")?;
+        let child = root.join("child");
+        std::fs::create_dir(&child)?;
+        fixture::init(&child);
+        std::fs::write(child.join("index.ts"), "\n\nexport function hub() {}\n")?;
+        fixture::commit_all(&child, "first child");
+        fixture::git(root, &["add", "index.ts", "rift.toml", "child"]);
+        fixture::git(root, &["commit", "-q", "-m", "record child"]);
+        std::fs::write(child.join("index.ts"), "\n\n\n\nexport function hub() {}\n")?;
+        fixture::commit_all(&child, "next child");
+        let server = RiftMcp::build_settled(root, WorkspaceIndexLimits::default()).await?;
+        let hub = SymbolAddress::parse("rift://symbol/typescript/index#hub")?;
+        for (address, line) in [
+            ("rift://source?namespace=local&path=index.ts", 1),
+            (
+                "rift://source?namespace=local&submodule=child&path=index.ts",
+                5,
+            ),
+            (
+                "rift://source?namespace=local&submodule=child&cached=true&path=index.ts",
+                3,
+            ),
+            (
+                "rift://source?namespace=local&submodule=child&revision=HEAD&path=index.ts",
+                3,
+            ),
+        ] {
+            let source = serde_json::from_value(json!(address))?;
             let found = server
                 .local_sources_of((None, Some(&source)), std::slice::from_ref(&hub))
                 .await?;
-            assert_eq!(found.values().flatten().count(), places, "{source}");
+            let places = found.get(&hub).ok_or("the symbol has a place")?;
+            assert_eq!(places.len(), 1, "{address}");
+            assert_eq!(places[0].line, Some(line), "{address}");
+            let path = if source.selector("submodule").is_some() {
+                "child/index.ts"
+            } else {
+                "index.ts"
+            };
+            assert_eq!(places[0].path, path, "{address}");
         }
         Ok(())
     }

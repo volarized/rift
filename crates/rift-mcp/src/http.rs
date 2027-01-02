@@ -1276,6 +1276,15 @@ pub async fn request_status(
         .timeout(STOP_REQUEST_TIMEOUT)
         .build()
         .ok()?;
+    request_status_with(&client, lock, root).await
+}
+
+/// Reads status using the caller's client, without admitting a workspace.
+pub(crate) async fn request_status_with(
+    client: &reqwest::Client,
+    lock: &ServerLock,
+    root: &Path,
+) -> Option<rift_protocol::lock::ServerStatus> {
     let mut response = crate::served_jobs::for_workspace(
         client.get(format!("http://127.0.0.1:{}{STATUS_PATH}", lock.port)),
         root,

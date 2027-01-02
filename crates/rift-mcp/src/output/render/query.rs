@@ -34,12 +34,22 @@ type Row = BTreeMap<String, RdfTerm>;
 #[serde(default)]
 pub(crate) struct QueryDisplay {
     blank_prefix: usize,
+    pub(crate) contexts: Vec<rift_protocol::query::QueryServiceContext>,
 }
 
 impl QueryDisplay {
+    pub(crate) fn with_contexts(
+        mut self,
+        contexts: Vec<rift_protocol::query::QueryServiceContext>,
+    ) -> Self {
+        self.contexts = contexts;
+        self
+    }
+
     pub(crate) fn for_answer(answer: &QueryAnswer) -> Self {
         Self {
             blank_prefix: blank_prefix(answer),
+            contexts: Vec::new(),
         }
     }
 }
@@ -142,6 +152,7 @@ impl Render for QueryOutput {
             (QueryReadResult::Results(result), QueryToolResult::Page(page)) => {
                 let mut result = result.clone();
                 result.context = page.context;
+                result.contexts = page.contexts;
                 result.answer = page.answer;
                 QueryReadResult::Results(result)
             }
@@ -199,6 +210,13 @@ fn render_result(
         .map_or((rows as u64, 1, 1, 0), |page| {
             (page.total, page.page, page.pages, page.offset())
         });
+    for selected in &result.contexts {
+        super::layout::element(
+            out,
+            &format!("service {}", selected.service),
+            &[(rift_protocol::context::CONTEXT_LABEL, &selected.context)],
+        )?;
+    }
     let context = super::layout::context_label(result.context.as_ref());
     if total == 0 {
         return super::layout::element(
@@ -718,6 +736,7 @@ mod tests {
         let page = |page, value| {
             QueryOutput::new(
                 QueryReadResult::Results(Box::new(QueryResult {
+                    contexts: Vec::new(),
                     context: None,
                     answer: QueryAnswer::Bindings {
                         variables: variables.clone(),

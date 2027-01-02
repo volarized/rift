@@ -240,6 +240,21 @@ impl GraphQuery {
         &self.admission.retrieval
     }
 
+    /// Replaces service contexts with their selected checkouts.
+    #[must_use]
+    pub fn with_retrieval_contexts(
+        mut self,
+        mut selected: impl FnMut(&RetrievalSelection) -> Option<rift_protocol::context::ReadContext>,
+    ) -> Self {
+        for selection in &mut self.admission.retrieval {
+            if let Some(context) = selected(selection) {
+                selection.context = Some(context);
+                selection.context_lacks_worktree = false;
+            }
+        }
+        self
+    }
+
     /// Records whether the search argument needs a worktree and names none, for every service
     /// without its own `:context`. Call it before [`Self::with_default_context`].
     #[must_use]

@@ -702,16 +702,17 @@ fn push_pattern_children<'a>(pattern: &'a mut QueryExpression, pending: &mut Pen
         QueryExpression::Join { left, right } => {
             let with = |bound: SymbolVariables| Rc::new(bound.join(&pending.symbols));
             let (on_right, on_left) = (with(bound_symbols(left)), with(bound_symbols(right)));
-            pending.push_where(Visit::Pattern(left), on_left);
+            // The stack visits the last child first. Number services in query order.
             pending.push_where(Visit::Pattern(right), on_right);
+            pending.push_where(Visit::Pattern(left), on_left);
         }
         QueryExpression::Union { left, right } => {
-            pending.extend([Visit::Pattern(left), Visit::Pattern(right)]);
+            pending.extend([Visit::Pattern(right), Visit::Pattern(left)]);
         }
         QueryExpression::Minus { left, right } => {
             let bound = Rc::new(bound_within(left, &pending.symbols));
-            pending.push(Visit::Pattern(left));
             pending.push_where(Visit::Pattern(right), bound);
+            pending.push(Visit::Pattern(left));
         }
         QueryExpression::LeftJoin {
             left,
@@ -719,11 +720,11 @@ fn push_pattern_children<'a>(pattern: &'a mut QueryExpression, pending: &mut Pen
             expression,
         } => {
             let bound = Rc::new(bound_within(left, &pending.symbols));
-            pending.push(Visit::Pattern(left));
-            pending.push_where(Visit::Pattern(right), Rc::clone(&bound));
             if let Some(expression) = expression {
-                pending.push_where(Visit::Expression(expression), bound);
+                pending.push_where(Visit::Expression(expression), Rc::clone(&bound));
             }
+            pending.push_where(Visit::Pattern(right), bound);
+            pending.push(Visit::Pattern(left));
         }
         QueryExpression::Filter { expr, inner } => {
             let bound = Rc::new(bound_within(inner, &pending.symbols));

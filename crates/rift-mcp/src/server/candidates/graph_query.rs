@@ -315,13 +315,33 @@ impl RiftMcp {
             return Ok(Err(unavailable(SymbolUnavailableReason::Selection)));
         }
         if addresses.is_empty() {
-            return Ok(Ok((resolved, vec![parsed.with_default_context(context)])));
+            return Ok(Ok((
+                resolved,
+                vec![super::super::request_plan::select_service_contexts(
+                    parsed.with_default_context(context),
+                )],
+            )));
         }
+        let queries = self
+            .resolved_symbol_queries(&resolved, addresses, params, context, limits, deadline)
+            .await?;
+        Ok(Ok((resolved, queries)))
+    }
+
+    async fn resolved_symbol_queries(
+        &self,
+        resolved: &super::super::ResolvedWorkspace,
+        addresses: Vec<rift_protocol::identity::SymbolAddress>,
+        params: &QueryParams,
+        context: Option<&rift_protocol::context::ReadContext>,
+        limits: GraphLimits,
+        deadline: RequestDeadline,
+    ) -> Result<Vec<GraphQuery>, ToolFailure> {
         let ReleasedCandidates {
             owners: released,
             refusal,
         } = self
-            .released_graph_candidates(&resolved, addresses, params, deadline)
+            .released_graph_candidates(resolved, addresses, params, deadline)
             .await?;
         let reads = Arc::clone(&resolved.published.reads);
         let requested_revision = params
@@ -365,12 +385,16 @@ impl RiftMcp {
         .await
         .map_err(|late| read_failure(late_failure(late, deadline.budget())))?
         .map_err(read_failure)?;
+        let queries = queries
+            .into_iter()
+            .map(super::super::request_plan::select_service_contexts)
+            .collect::<Vec<_>>();
         if queries.is_empty()
             && let Some(refusal) = refusal
         {
             return Err(refusal);
         }
-        Ok(Ok((resolved, queries)))
+        Ok(queries)
     }
 
     async fn graph_workspace(
@@ -515,7 +539,7 @@ impl RiftMcp {
         let deadline = self.request_deadline().await;
         let mut reread_until = Some(deadline);
         loop {
-            let attempt = self.graph_query_attempt(params.clone(), context.as_ref(), deadline);
+            let attempt = self.planned_graph_attempt(params.clone(), context.as_ref(), deadline);
             let (answer, end) = noting_moved_tree(reread_until, Box::pin(attempt)).await;
             match end {
                 AttemptEnd::Answered => return answer,
@@ -532,6 +556,58 @@ impl RiftMcp {
                 "files moved during a query, which starts over"
             );
         }
+    }
+
+    async fn planned_graph_attempt(
+        &self,
+        params: QueryParams,
+        context: Option<&rift_protocol::context::ReadContext>,
+        deadline: RequestDeadline,
+    ) -> Result<Json<QueryOutput>, ToolFailure> {
+        let Some(context) = context.filter(|context| context.package().is_some()) else {
+            return self
+                .graph_query_services_attempt(params, context, deadline)
+                .await;
+        };
+        let omitted = super::super::request_plan::PACKAGE_CONTEXT_OMITTED
+            .try_with(|omitted| *omitted)
+            .unwrap_or(false);
+        let query =
+            GraphQuery::parse(&params.query, &GraphLimits::default()).map_err(read_failure)?;
+        if omitted && self.package_query_reads_project(query).await? {
+            self.require_package_worktree().await?;
+        }
+        let plan = self
+            .package_request_plan(context, omitted, deadline)
+            .await?;
+        // The selected server serves the profile already.
+        let read = plan.context.clone().without_owner();
+        let Json(mut output) = plan
+            .run(Box::pin(plan.server.graph_query_services_attempt(
+                params,
+                Some(&read),
+                deadline,
+            )))
+            .await?;
+        if let QueryReadResult::Results(result) = &mut output.result {
+            result.context = Some(plan.answer.clone());
+        }
+        Ok(Json(output))
+    }
+
+    async fn graph_query_services_attempt(
+        &self,
+        params: QueryParams,
+        context: Option<&rift_protocol::context::ReadContext>,
+        deadline: RequestDeadline,
+    ) -> Result<Json<QueryOutput>, ToolFailure> {
+        let plans = self.plan_query_services(&params, context, deadline).await?;
+        super::super::request_plan::SERVICE_PLANS
+            .scope(
+                plans,
+                Box::pin(self.graph_query_attempt(params, context, deadline)),
+            )
+            .await
     }
 
     /// The body of [`Self::graph_query_in_context`], over one publication.
@@ -1613,6 +1689,7 @@ struct QueryKey {
     epoch: u64,
     /// Whether the query orders its rows.
     ordered: bool,
+    contexts: Vec<rift_protocol::query::QueryServiceContext>,
 }
 
 /// What a kept answer holds for its pages, with the epoch it was read at.
@@ -1651,7 +1728,8 @@ impl QueryRetention<'_> {
     ) -> Result<QueryOutput, RiftError> {
         static STORING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         if self.paging.0 > 1 {
-            let display = QueryDisplay::for_answer(self.answer);
+            let display =
+                QueryDisplay::for_answer(self.answer).with_contexts(self.key.contexts.clone());
             return unkept_page(self.answer, self.page_options(display));
         }
         let rows = match self.answer {
@@ -1676,13 +1754,14 @@ impl QueryRetention<'_> {
             if let Some((view, (epoch, older, warnings, display))) = &alike
                 && *epoch == self.key.epoch
                 && *warnings == self.warnings
+                && display.contexts == self.key.contexts
             {
                 return query_page(Some(view), older, self.page_options(display.clone()));
             }
             let answer = alike
                 .as_ref()
                 .map_or(self.answer, |(_, (_, older, ..))| older);
-            let display = QueryDisplay::for_answer(answer);
+            let display = QueryDisplay::for_answer(answer).with_contexts(self.key.contexts.clone());
             let kept = (self.key.epoch, answer, &self.warnings, &display);
             let bytes = serde_json::to_vec(&kept).map_err(encoding_failure)?;
             let storing = STORING
@@ -1803,6 +1882,7 @@ fn query_key(
         answer,
         epoch,
         ordered: query.is_ordered(),
+        contexts: super::super::request_plan::service_contexts(),
     })
 }
 
@@ -1863,6 +1943,7 @@ pub(crate) fn query_page(
     let answer = answer.project(options.include);
     let output = QueryOutput::new(
         QueryReadResult::Results(Box::new(QueryResult {
+            contexts: options.display.contexts.clone(),
             context: None,
             answer,
             view: view.cloned(),

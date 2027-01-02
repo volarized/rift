@@ -55,6 +55,11 @@ A branch, a tag or a commit ID is the same in every worktree, so `revision=main`
 `package=` that also reads your project, such as one that lists symbols. Add the worktree there:
 `worktree=agent-a&package=pkg:cargo/serde@1.0.228`.
 
+For a query that reads only a release, or a package service with `:scope "global"`,
+Rift selects the main checkout if it locks that release, otherwise the first loaded
+worktree by name. Add `worktree=` to choose one. Each package service names its selected
+context in the answer; copy that value for later calls.
+
 Context is a string of `key=value` pairs joined by `&`:
 
 | Key | Selects | Example |
@@ -495,9 +500,11 @@ file, line or release.
 The answer repeats `from` and `to` and lists each flow of the page under `flows` with its
 `steps`, `from` first and `to` last. `total` counts the flows in all pages, `page` names
 the page served and `pages` counts them; the text ends with `next page` while one can follow.
-When there are too many flows to count, the answer has no `total` and no `pages`. A page too
-far to reach fails with `limit_exceeded`: choose a `from` and a `to` that are closer together,
-or lower `max_results` or `page`. A walk that
+When there are too many flows to count, the answer has no `total` and no `pages`. At most
+1,024 flows may precede the requested page: `(page - 1) * max_results` must be at most 1,024.
+A page past that bound fails with `invalid_request` and names the largest accepted page.
+With `max_results: 5`, page 205 is accepted and page 206 is refused; lower `page` or
+`max_results` to stay within the bound. A walk that
 finds no flow answers with an empty `flows`, `total` 0 and `pages` 0. A page past the last also
 has an empty `flows`, with the `total` and `pages` of the other pages. The `context` names the
 root read and its Git worktree name; branch and HEAD appear when that root is the checkout root.

@@ -2087,7 +2087,7 @@ impl<'source> Index<'source> {
             .or_else(|| module_file(&self.files, &self.javascript, path, false))
     }
 
-    fn javascript_export(
+    pub(super) fn javascript_export(
         &self,
         from: &File<'source>,
         module: &'source str,

@@ -82,6 +82,7 @@ struct ClientSlot {
 pub(crate) struct ReadContext {
     /// The context under the compiled entry bound, as `ReadService::read_context` answered it.
     context: Arc<DependencyContext>,
+    release: Option<rift_protocol::revision::Revision>,
 }
 
 impl ReadContext {
@@ -120,13 +121,40 @@ impl ReadContext {
         }
         Ok(Self {
             context: reads.read_context(scope, revision, &requested)?,
+            release: revision
+                .filter(|r| *scope == SearchScope::Global && r.release_version().is_some())
+                .cloned(),
         })
+    }
+
+    /// Restrict a package service to the release requested in its chosen checkout.
+    fn selection(
+        &self,
+        configuration: &GlobalConfiguration,
+    ) -> Result<rift_cloud_client::ReadContext, RiftError> {
+        let mut selected = importer_context(&self.context, &configuration.registries)?;
+        if let Some(revision) = &self.release
+            && let rift_protocol::revision::RevisionPoint::Release(
+                rift_protocol::identity::SymbolNamespace::Package { manager, name, .. },
+                version,
+            ) = revision.point()
+        {
+            selected.packages.retain(|entry| {
+                entry.manager == *manager
+                    && entry.name == *name
+                    && entry.version.as_deref() == Some(version)
+            });
+            selected.runtimes.clear();
+            selected.repositories.clear();
+        }
+        Ok(selected)
     }
 
     /// The context a read of `reads` requesting no package sends: the snapshot's own.
     pub(crate) fn snapshot(reads: &ReadService) -> Self {
         Self {
             context: Arc::clone(reads.dependency_context()),
+            release: None,
         }
     }
 }
@@ -356,7 +384,7 @@ impl GlobalState {
                 },
             );
         }
-        let selection = match importer_context(&read.context, &configuration.registries) {
+        let selection = match read.selection(configuration) {
             Ok(selection) => selection,
             Err(error) => return unanswered(&read.context, failure_state(&error)),
         };
@@ -2668,6 +2696,7 @@ mod tests {
     fn read_context(context: &Arc<DependencyContext>) -> super::ReadContext {
         super::ReadContext {
             context: Arc::clone(context),
+            release: None,
         }
     }
 

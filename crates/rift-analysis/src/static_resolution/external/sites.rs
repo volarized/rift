@@ -185,8 +185,8 @@ impl<'source> Index<'source> {
         }
     }
 
-    /// Records the module one reexport is written against and, for a named reexport of a
-    /// dependency or standard-library module, the name it exports.
+    /// Records the module one reexport is written against and, for a named reexport, the
+    /// declaration it exports.
     pub(in crate::static_resolution) fn record_reexport(
         &self,
         file: &File<'source>,
@@ -195,6 +195,38 @@ impl<'source> Index<'source> {
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
+        if export.kind == rift_syntax::SyntaxExportKind::Named
+            && let Some(name) = export.local
+        {
+            let named = (|| {
+                let module = file.text(module)?;
+                let exported = file.text(name)?;
+                let mode = super::super::javascript::ModuleMode::Esm;
+                let target = self
+                    .javascript_export(file, module, exported, mode, ReferenceRole::Type, work)
+                    .or_else(|| {
+                        (!export.type_only)
+                            .then(|| {
+                                self.javascript_export(
+                                    file,
+                                    module,
+                                    exported,
+                                    mode,
+                                    ReferenceRole::Read,
+                                    work,
+                                )
+                            })
+                            .flatten()
+                    })?;
+                let mut named = self.occurrence(file, name, name, ReferenceRole::Import, target)?;
+                named.edge_from = self.javascript_module_identity(file, work);
+                Some(named)
+            })();
+            // An external name is recorded below; only a resolved project name joins here.
+            if let Some(named) = named {
+                result.record(Some(named));
+            }
+        }
         if occurrence.is_none() {
             let external = export.local.and_then(|name| {
                 let import = (file.text(module)?, Some(file.text(name)?));

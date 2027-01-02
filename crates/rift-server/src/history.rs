@@ -1357,6 +1357,10 @@ pub(crate) mod tests {
         let root = directory.path();
         fs::create_dir(root.join("stray"))?;
         fs::write(root.join("stray/broken.rs"), "pub fn broken( {}\n")?;
+        fs::write(
+            root.join("broken.ts"),
+            "export const Broken = { value: (globalThis as any)?.value ?? }\n",
+        )?;
         let service = current(root)?;
         let folder = tempfile::tempdir()?;
         let store = filled_store(root, folder.path(), &HistoryConfiguration::default())?;
@@ -1377,6 +1381,25 @@ pub(crate) mod tests {
             )?;
             Ok(dataset.build().triple_count())
         };
+
+        let names =
+            std::collections::BTreeSet::from(["beacon_one".to_owned(), "Broken".to_owned()]);
+        for selection in [
+            SymbolSelection::All,
+            SymbolSelection::Named("beacon_one"),
+            SymbolSelection::Named("Broken"),
+            SymbolSelection::AnyNamed(&names),
+        ] {
+            let mut dataset = GraphDataset::builder(GraphLimits::default());
+            input.project_history(
+                &service,
+                selection,
+                &mut dataset,
+                &QueryCancellation::new(),
+                std::time::Instant::now() + std::time::Duration::from_secs(60),
+            )?;
+            assert!(dataset.build().triple_count() > 0);
+        }
 
         assert!(triples(id.as_str())? > 0);
         assert_eq!(triples(&absent)?, 0);

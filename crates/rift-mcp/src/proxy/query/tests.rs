@@ -24,6 +24,15 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 /// One tool call an upstream received: the tool, then its arguments.
 type ReceivedCall = (String, Value);
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Retrieval {
+    #[default]
+    Whole,
+    Parts,
+    MovingPages,
+    Staged,
+}
+
 /// An upstream that records every tool call it receives. It answers a pattern search
 /// with one `beacon` hit and a forwarded query with no binding.
 #[derive(Clone, Default)]
@@ -50,6 +59,12 @@ struct RecordingUpstream {
     pinned: bool,
     /// Refuses candidates that do not fit the project budget.
     oversized: bool,
+    retrieval: Retrieval,
+    moving_parts: usize,
+    moving_reason: Option<rift_protocol::symbol_read::SymbolUnavailableReason>,
+    moving_staged: Option<std::path::PathBuf>,
+    staged_moves: usize,
+    selected_context: Option<rift_protocol::context::AnswerContext>,
     source_bytes: usize,
     parts: Option<Parts>,
     part_wait: Option<std::time::Duration>,
@@ -281,6 +296,120 @@ impl RecordingUpstream {
     }
 }
 
+impl RecordingUpstream {
+    fn recorded_retrieval(
+        &self,
+        request: &CallToolRequestParams,
+        mut retrieval: Value,
+        publication: &rift_protocol::context::PublicationAgreement,
+        call: usize,
+    ) -> CallToolResponse {
+        self.hold_query_workers(call);
+        let after = request
+            .arguments
+            .as_ref()
+            .and_then(|args| args.get("after"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let moving_capture = self.recorded_staged_capture(&mut retrieval, call);
+        let stale = moving_capture.as_ref().is_some_and(|current| {
+            request
+                .arguments
+                .as_ref()
+                .and_then(|args| args.get("capture"))
+                .and_then(Value::as_str)
+                .is_some_and(|held| held != current)
+        });
+        if stale || (after > 0 && call < self.moving_parts * 2) {
+            let reason = self
+                .moving_reason
+                .unwrap_or(rift_protocol::symbol_read::SymbolUnavailableReason::ViewContext);
+            let mut result = CallToolResult::structured(json!({
+                "outcome": "unavailable", "reason": reason
+            }));
+            set_retrieval_publication(&mut result, publication, &[]);
+            return result.into();
+        }
+        if self.retrieval == Retrieval::MovingPages {
+            let page = request
+                .arguments
+                .as_ref()
+                .and_then(|args| args.get("page"))
+                .and_then(Value::as_u64)
+                .unwrap_or(1);
+            retrieval["pagination"] =
+                json!({"page": page, "pages": 2, "max_results": 10000, "total": 2});
+            retrieval["revision"] = json!(format!(
+                "0123456789abcdef.{}",
+                if call == 0 { 1 } else { 2 }
+            ));
+        }
+        if self.retrieval == Retrieval::Parts {
+            retrieval["pagination"]["total"] = json!(2);
+            retrieval["results"][0]["hit"]["symbol"]["fqdn"] =
+                json!(format!("rift://symbol/rust/app#part_{after}"));
+        }
+        if matches!(self.retrieval, Retrieval::Staged | Retrieval::MovingPages) {
+            let capture = moving_capture.unwrap_or_else(|| {
+                request
+                    .arguments
+                    .as_ref()
+                    .and_then(|args| args.get("capture"))
+                    .and_then(Value::as_str)
+                    .map_or_else(|| format!("capture.{call}"), str::to_owned)
+            });
+            retrieval["view"] = json!({"id": capture, "expires_at": "2099-01-01T00:00:00Z"});
+        }
+        let text_revision = self.text_revision(&retrieval);
+        let mut result = CallToolResult::structured(retrieval);
+        if let Some(context) = &self.selected_context {
+            result.meta.get_or_insert_default().insert(
+                crate::server::candidates::RETRIEVAL_CONTEXT_KEY.to_owned(),
+                serde_json::to_value(context).expect("selected context"),
+            );
+        }
+
+        if self.retrieval == Retrieval::Parts && after == 0 {
+            result.meta.get_or_insert_default().insert(
+                crate::server::candidates::RETRIEVAL_AFTER_KEY.to_owned(),
+                json!(1),
+            );
+        }
+        set_retrieval_publication(&mut result, publication, &[text_revision]);
+        result.into()
+    }
+
+    fn recorded_staged_capture(&self, retrieval: &mut Value, call: usize) -> Option<String> {
+        self.moving_staged.as_ref().map(|root| {
+            if call % 2 == 1 && call / 2 < self.staged_moves.max(1) {
+                std::fs::write(
+                    root.join("lib.rs"),
+                    format!("pub fn beacon_second() {{}} // {call}\n"),
+                )
+                .expect("new staged file");
+                rift_history::fixture::git(root, &["add", "lib.rs"]);
+            }
+            let file = rift_history::Repository::open(root)
+                .expect("repository")
+                .select_source(rift_history::GitSourceState::Index, None)
+                .expect("staged state")
+                .file("lib.rs")
+                .expect("selected file")
+                .expect("staged file");
+            let capture = format!("capture.{}", file.blob());
+            let source = file.read_bytes(1024).expect("staged source");
+            let name = if source == b"pub fn beacon_first() {}\n" {
+                "beacon_first"
+            } else {
+                "beacon_second"
+            };
+            retrieval["results"][0]["hit"]["symbol"]["fqdn"] =
+                json!(format!("rift://symbol/rust/app#{name}"));
+            capture
+        })
+    }
+}
+
 impl rmcp::ServerHandler for RecordingUpstream {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
@@ -334,11 +463,7 @@ impl rmcp::ServerHandler for RecordingUpstream {
                 Ok(CallToolResult::success(Vec::new()).into())
             }
             "search_retrieval" => {
-                self.hold_query_workers(call);
-                let text_revision = self.text_revision(&retrieval);
-                let mut result = CallToolResult::structured(retrieval);
-                set_retrieval_publication(&mut result, &publication, &[text_revision]);
-                Ok(result.into())
+                Ok(self.recorded_retrieval(&request, retrieval, &publication, call))
             }
             "search_candidates" if self.oversized => self.refused_candidates(),
             "search_candidates" => {
@@ -476,14 +601,18 @@ async fn a_service_context_reads_the_project_and_the_profile_it_names() -> TestR
     };
 
     let project = proxy
-        .query_forward(&pattern_search(":context 'project=api';")?)
+        .query_forward(&pattern_search(
+            ":context 'project=api'; :scope 'local@api';",
+        )?)
         .await??;
     assert_eq!(symbols(project)?, ["rift://symbol/rust/app#project"]);
     assert_eq!(retrieval_scopes(&api), [json!("local")]);
     assert_eq!(tools(&docs), Vec::<String>::new());
 
     let profile = proxy
-        .query_forward(&pattern_search(":context 'project=api&profile=docs';")?)
+        .query_forward(&pattern_search(
+            ":context 'project=api&profile=docs'; :scope 'local@api:docs';",
+        )?)
         .await??;
     assert_eq!(symbols(profile)?, ["rift://symbol/rust/app#profile"]);
     assert_eq!(retrieval_scopes(&docs), [json!("local")]);
@@ -493,6 +622,31 @@ async fn a_service_context_reads_the_project_and_the_profile_it_names() -> TestR
         Vec::<String>::new(),
         "the served project is not read"
     );
+    Ok(())
+}
+
+/// Contradicting project or profile selectors fail before either project is read.
+#[tokio::test]
+async fn a_service_refuses_a_scope_that_conflicts_with_its_context() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api_profile(primary.path(), registered.path())?;
+    let (api, _api) = connect_recording_upstream(&proxy.backends["api"]).await?;
+    for (context, scope) in [
+        ("project=api", "local@web"),
+        ("project=api&profile=docs", "local@api:other"),
+    ] {
+        let request = pattern_search(&format!(":context '{context}'; :scope '{scope}';"))?;
+        let error = proxy
+            .query_forward(&request)
+            .await
+            .err()
+            .ok_or("conflicting selections")?;
+        assert_eq!(error.slug(), rift_error::errors::server::read_invalid::SLUG);
+        assert!(error.message().contains(context), "{error}");
+        assert!(error.message().contains(scope), "{error}");
+    }
+    assert!(api.received().is_empty());
     Ok(())
 }
 
@@ -525,10 +679,7 @@ async fn a_project_context_with_a_package_reads_the_backend_of_the_project() -> 
         let calls = upstream.received();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "search");
-        assert_eq!(
-            calls[0].1["context"],
-            "worktree=.&package=pkg:cargo/serde@1.0.228"
-        );
+        assert_eq!(calls[0].1["context"], "package=pkg:cargo/serde@1.0.228");
     }
     assert_eq!(tools(&local), Vec::<String>::new());
     Ok(())
@@ -907,8 +1058,9 @@ async fn a_service_in_a_project_query_reads_the_checkout_it_names() -> TestResul
         assert_eq!(binding_count(beside)?, 1, "{owner}");
         assert_eq!(
             tools(&upstream),
-            ["search_candidates", "search_retrieval", "search_candidates"]
+            ["search_candidates", "search_retrieval", "search_retrieval"]
         );
+        assert_eq!(upstream.received()[2].1["context"], package, "{owner}");
         let revision = serde_json::to_value(rift_protocol::revision::Revision::staged())?;
         assert_eq!(upstream.received()[1].1["revision"], revision, "{owner}");
 
@@ -1557,6 +1709,7 @@ fn an_answer_too_large_to_keep_is_refused_only_with_later_pages() {
     let limits = rift_server::RetainedViewLimits::new(2, 72);
     let page = |total| {
         rift_protocol::query::QueryReadResult::Results(Box::new(QueryResult {
+            contexts: Vec::new(),
             context: None,
             answer: rift_protocol::query::QueryAnswer::Bindings {
                 variables: Vec::new(),
@@ -2358,5 +2511,373 @@ async fn tree_revision_alone_does_not_invalidate_combined_pages() -> TestResult 
             "{refusal}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn staged_transport_offsets_can_pass_the_logical_page_bound() -> TestResult {
+    let page: rift_protocol::read::SearchResult = serde_json::from_value(json!({
+        "results":[{"hit":{"target":"file","size":1},"path":"lib.rs"}],
+        "pagination":{"page":1,"pages":1,"max_results":u64::MAX,"total":10001}
+    }))?;
+    assert!(super::accept_producer_offset(&page, 10000, Some(10001), true).is_ok());
+    assert!(super::accept_producer_offset(&page, 10000, Some(10001), false).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn retrieval_reads_the_first_unsent_row_before_finishing_a_page() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api(directory.path(), registered.path())?;
+    let upstream = RecordingUpstream {
+        retrieval: Retrieval::Parts,
+        revision: Some("0123456789abcdef.1".to_owned()),
+        ..RecordingUpstream::default()
+    };
+    let (_recording, _connection) = connect_upstream(&proxy, upstream.clone()).await?;
+    let request = serde_json::from_value(json!({"pattern": "beacon", "target": "symbol"}))?;
+    let (answer, _) = proxy
+        .direct_producer(request)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    let super::SearchReadResult::Results(page) = answer else {
+        return Err("rows expected".into());
+    };
+    assert_eq!(page.results.len(), 2);
+    assert_eq!(page.pagination.total, 2);
+    let calls = upstream.received();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].1["after"], json!(1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn moved_retrieval_parts_restart_from_the_first_row_at_most_twice() -> TestResult {
+    for (moves, count, reason) in [
+        (
+            1,
+            4,
+            rift_protocol::symbol_read::SymbolUnavailableReason::ViewContext,
+        ),
+        (
+            1,
+            4,
+            rift_protocol::symbol_read::SymbolUnavailableReason::ViewExpired,
+        ),
+        (
+            3,
+            6,
+            rift_protocol::symbol_read::SymbolUnavailableReason::ViewContext,
+        ),
+    ] {
+        let directory = tempfile::tempdir()?;
+        let registered = tempfile::tempdir()?;
+        let proxy = proxy_with_api(directory.path(), registered.path())?;
+        let upstream = RecordingUpstream {
+            retrieval: Retrieval::Parts,
+            moving_parts: moves,
+            moving_reason: Some(reason),
+            ..RecordingUpstream::default()
+        };
+        let (_, _connection) = connect_upstream(&proxy, upstream.clone()).await?;
+        let request = serde_json::from_value(json!({"pattern": "beacon", "target": "symbol"}))?;
+        let (answer, _) = proxy
+            .direct_producer(request)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        if moves == 1 {
+            let super::SearchReadResult::Results(page) = answer else {
+                return Err("retrieval rows".into());
+            };
+            assert_eq!(page.results.len(), 2);
+        } else {
+            assert!(matches!(answer, super::SearchReadResult::Unavailable(_)));
+        }
+        let calls = upstream.received();
+        assert_eq!(calls.len(), count);
+        for (index, (_, arguments)) in calls.iter().enumerate() {
+            assert_eq!(
+                arguments.get("after").and_then(Value::as_u64).unwrap_or(0),
+                (index % 2) as u64
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn staged_producers_share_one_capture_only_within_the_answer() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api(directory.path(), registered.path())?;
+    let upstream = RecordingUpstream {
+        retrieval: Retrieval::Staged,
+        ..RecordingUpstream::default()
+    };
+    let (_, _connection) = connect_upstream(&proxy, upstream.clone()).await?;
+    let request: super::SearchParams = serde_json::from_value(json!({
+        "query": "beacon", "target": "symbol", "revision": rift_protocol::revision::Revision::staged()
+    }))?;
+    let result = super::STAGED_CAPTURES
+        .scope(std::cell::RefCell::default(), async {
+            proxy.direct_producer(request.clone()).await?;
+            proxy.direct_producer(request.clone()).await
+        })
+        .await;
+    result.map_err(|error| format!("{error:?}"))?;
+    proxy
+        .direct_producer(request)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    let calls = upstream.received();
+    assert!(calls[0].1.get("capture").is_none());
+    assert_eq!(calls[1].1["capture"], json!("capture.0"));
+    assert!(calls[2].1.get("capture").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_combined_search_restarts_after_a_move_between_two_pages() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api(directory.path(), registered.path())?;
+    let upstream = RecordingUpstream {
+        retrieval: Retrieval::MovingPages,
+        ..Default::default()
+    };
+    let (_, _connection) = connect_upstream(&proxy, upstream.clone()).await?;
+    let request = serde_json::from_value(json!({"pattern": "beacon", "target": "symbol"}))?;
+    let answer = crate::server::candidates::collect_retrieval(
+        request,
+        0,
+        super::ProducerFailure::from,
+        |request| proxy.direct_producer(request),
+    )
+    .await
+    .map_err(|error| format!("{error:?}"))?
+    .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(answer.0.results.len(), 2);
+    assert!(answer.0.view.is_none());
+    let pages: Vec<_> = upstream
+        .received()
+        .iter()
+        .map(|(_, arguments)| arguments["page"].as_u64().unwrap_or(1))
+        .collect();
+    assert_eq!(pages, [1, 2, 1, 2]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_changed_index_restarts_both_staged_services_from_the_first() -> TestResult {
+    for moves in [1, 3] {
+        let directory = tempfile::tempdir()?;
+        rift_history::fixture::init(directory.path());
+        std::fs::write(
+            directory.path().join("lib.rs"),
+            "pub fn beacon_first() {}\n",
+        )?;
+        rift_history::fixture::commit_all(directory.path(), "first declaration");
+        let registered = tempfile::tempdir()?;
+        let proxy = proxy_with_api(directory.path(), registered.path())?;
+        let upstream = RecordingUpstream {
+            staged_moves: moves,
+            retrieval: Retrieval::Staged,
+            moving_staged: Some(directory.path().to_path_buf()),
+            ..Default::default()
+        };
+        let (_, _connection) = connect_upstream(&proxy, upstream.clone()).await?;
+        let query = super::GraphQuery::parse(
+            "SELECT ?symbol { \
+            SERVICE :search { ?a :pattern 'first'; :context 'worktree=.&staged=true'; :target 'symbol'; :symbol ?symbol } \
+            SERVICE :search { ?b :pattern 'second'; :context 'worktree=.&staged=true'; :target 'symbol'; :symbol ?symbol } \
+        }",
+            &super::GraphLimits::default(),
+        )?;
+        let rows = proxy.collect_producers(&query).await;
+        if moves == 3 {
+            let error = rows.expect_err("every attempt sees another index");
+            assert!(
+                error
+                    .to_string()
+                    .contains("the staged files kept changing while the search was read")
+            );
+            assert_eq!(upstream.received().len(), 6);
+            continue;
+        }
+        let rows = rows?;
+        let (rows, _) = rows.map_err(|error| format!("{error:?}"))?;
+        assert_eq!(rows.len(), 2);
+        for service in rows {
+            let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &service.results[0].hit
+            else {
+                return Err("staged symbol".into());
+            };
+            assert_eq!(
+                symbol
+                    .fqdn
+                    .as_ref()
+                    .map(rift_protocol::identity::SymbolAddress::as_str),
+                Some("rift://symbol/rust/app#beacon_second")
+            );
+        }
+        let calls = upstream.received();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(
+            calls
+                .iter()
+                .map(|(_, args)| args["pattern"].as_str().unwrap_or_default())
+                .collect::<Vec<_>>(),
+            ["first", "second", "first", "second"]
+        );
+        assert!(calls[0].1.get("capture").is_none());
+        assert!(calls[2].1.get("capture").is_none());
+        assert_ne!(calls[1].1["capture"], calls[3].1["capture"]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn staged_folders_compare_the_same_git_index() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    rift_history::fixture::init(directory.path());
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api_profile(directory.path(), registered.path())?;
+    std::fs::create_dir(directory.path().join("docs"))?;
+    std::fs::write(
+        directory.path().join("lib.rs"),
+        "pub fn beacon_first() {}\n",
+    )?;
+    rift_history::fixture::commit_all(directory.path(), "first declaration");
+    let linked = directory.path().join("agent-a");
+    rift_history::fixture::git(
+        directory.path(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "agent-a",
+            linked.to_str().ok_or("linked path")?,
+            "HEAD",
+        ],
+    );
+    super::STAGED_INDEX_STATES
+        .scope(std::cell::RefCell::default(), async {
+            proxy
+                .accept_staged_index(directory.path())
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            std::fs::write(
+                directory.path().join("lib.rs"),
+                "pub fn beacon_second() {}\n",
+            )?;
+            rift_history::fixture::git(directory.path(), &["add", "lib.rs"]);
+            proxy
+                .accept_staged_index(&linked)
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            assert!(matches!(
+                proxy
+                    .accept_staged_index(&directory.path().join("docs"))
+                    .await,
+                Err(super::ProducerFailure::RestartStaged)
+            ));
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn package_queries_forward_the_written_selection_to_the_repository() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api(directory.path(), registered.path())?;
+    let upstream = RecordingUpstream::default();
+    let (_, _connection) = connect_upstream(&proxy, upstream.clone()).await?;
+    for context in [
+        "package=pkg:cargo/demo@2.0.0",
+        "worktree=.&package=pkg:cargo/demo@2.0.0",
+    ] {
+        let request = CallToolRequestParams::new("search").with_arguments(serde_json::from_value(json!({
+            "query": "SELECT ?to { <rift://symbol/rust/demo#beacon> :calls+ ?to }", "context": context
+        }))?);
+        proxy.query_forward(&request).await??;
+    }
+    let calls = upstream.received();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].1["context"], json!("package=pkg:cargo/demo@2.0.0"));
+    assert_eq!(
+        calls[1].1["context"],
+        json!("worktree=.&package=pkg:cargo/demo@2.0.0")
+    );
+    Ok(())
+}
+
+/// Another project does not know the worktree and the release of a package context, so a
+/// search over all projects asks it without them, and keeps its rows.
+#[tokio::test]
+async fn a_package_search_over_all_projects_reads_each_of_them() -> TestResult {
+    for (field, tool) in [
+        ("pattern", "search_retrieval"),
+        ("query", "search_candidates"),
+    ] {
+        let primary = tempfile::tempdir()?;
+        let registered = tempfile::tempdir()?;
+        let proxy = proxy_with_api(primary.path(), registered.path())?;
+        let upstream = |root: &Path| -> TestResult<RecordingUpstream> {
+            Ok(RecordingUpstream {
+                root: root.canonicalize()?.to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+        };
+        let (_, _connection) = connect_upstream(&proxy, upstream(primary.path())?).await?;
+        let (api, _registered_connection) =
+            connect_upstream(&proxy.backends["api"], upstream(registered.path())?).await?;
+        let request = CallToolRequestParams::new("search").with_arguments(serde_json::from_value(
+            json!({ "query": format!(
+                "SELECT ?symbol {{ SERVICE :search {{ ?hit :{field} 'beacon'; :scope 'all'; :target 'symbol'; :context 'worktree=.&package=pkg:cargo/demo@2.0.0'; :symbol ?symbol }} }}"
+            )}),
+        )?);
+        proxy.query_forward(&request).await??;
+        let calls = api.received();
+        assert_eq!(calls.len(), 1, "{field}: {calls:?}");
+        assert_eq!(calls[0].0, tool);
+        assert_eq!(calls[0].1["context"], Value::Null);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_package_service_keeps_its_context_when_another_project_is_read() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api(primary.path(), registered.path())?;
+    let context = rift_protocol::context::ReadContext::parse("package=pkg:cargo/demo@2.0.0")?;
+    let selected = crate::context::resolve_context(registered.path(), &context)?.answer();
+    let (api, _connection) = connect_upstream(
+        &proxy.backends["api"],
+        RecordingUpstream {
+            selected_context: Some(selected),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let request =
+        pattern_search(":scope 'global'; :context 'project=api&package=pkg:cargo/demo@2.0.0';")?;
+    let response = proxy.query_forward(&request).await??;
+    let CallToolResponse::Complete(result) = response else {
+        return Err("complete answer".into());
+    };
+    let result = result.structured_content.ok_or("query rows")?;
+    let context = result["contexts"][0]["context"]["value"]
+        .as_str()
+        .ok_or("selected service context")?;
+    assert!(context.contains("project=api"));
+    assert!(context.contains("package=pkg:cargo/demo@2.0.0"));
+    let calls = api.received();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1["context"], json!("package=pkg:cargo/demo@2.0.0"));
     Ok(())
 }

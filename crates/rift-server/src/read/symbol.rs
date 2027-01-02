@@ -246,6 +246,26 @@ impl ReadService {
         Ok(answer)
     }
 
+    /// A snapshot of a child checkout indexes paths from the child root. The selector
+    /// identifies that checkout and does not form part of the path inside it.
+    fn symbol_source_path(
+        &self,
+        source: &rift_protocol::identity::SourceAddress,
+    ) -> Option<rift_core::ProjectPath> {
+        use rift_protocol::identity::{SourceNamespace, SourceTarget};
+        let Some(child) = self.source_state.submodule.as_deref() else {
+            return super::source_bytes::publication_path(source).ok();
+        };
+        match (source.namespace(), source.target()) {
+            (SourceNamespace::Local, SourceTarget::Path(path))
+                if source.selector("submodule") == Some(child) =>
+            {
+                rift_core::ProjectPath::new(path.clone()).ok()
+            }
+            _ => None,
+        }
+    }
+
     /// Sets the line where each local source of `answers` begins, read from the served file,
     /// with its line count and the first lines of its code. A source whose file the index does
     /// not hold keeps none of them.
@@ -265,8 +285,7 @@ impl ReadService {
             let Some(range) = source.uri.range() else {
                 continue;
             };
-            let Ok(path) = super::source_bytes::publication_path(&source.uri.without_range())
-            else {
+            let Some(path) = self.symbol_source_path(&source.uri) else {
                 continue;
             };
             if let Some(file) = self.index.file(&path) {

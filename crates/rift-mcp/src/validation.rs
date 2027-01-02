@@ -2,6 +2,8 @@
 //! and atomic publication of the workspace snapshot.
 
 mod background;
+mod map;
+pub(crate) use map::prepare_workspace_map;
 mod checkout;
 mod git_position;
 mod progress_rate;
@@ -454,8 +456,9 @@ pub(crate) struct PublishedWorkspace {
     pub(crate) visible_keys: Arc<WorkspaceFileKeys<rift_core::FileState>>,
     /// Visible files left out by the per-file bound, keyed for observation comparisons.
     visible_refused: Arc<BTreeMap<ProjectPath, rift_index::WorkspaceIndexWarning>>,
-    /// Workspace orientation computed on the first `rift://map` read of this publication.
-    pub(crate) map: Arc<tokio::sync::OnceCell<crate::resource::CachedMap>>,
+    /// Workspace orientation with the settings of this publication.
+    pub(crate) map: Arc<OnceLock<crate::resource::CachedMap>>,
+    pub(crate) map_structure: Arc<map::PreparedMap>,
     pub(crate) epoch: u64,
 }
 
@@ -501,6 +504,7 @@ impl PublishedWorkspace {
         selected.reads = reads;
         selected.engine_inventory = Arc::new(self.engine_inventory.for_snapshot());
         selected.map = Arc::default();
+        selected.map_structure = Arc::default();
         selected.preparation = None;
         selected.source_policy = None;
         selected
@@ -516,16 +520,31 @@ impl PublishedWorkspace {
                 .is_ok_and(|served| served.git_revision().is_some())
     }
 
-    pub(crate) fn workspace_map(
-        &self,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<WorkspaceMap, RiftError> {
-        publication_map(
-            &self.reads,
-            self.preparation.as_ref(),
-            &self.configuration,
-            cancelled,
-        )
+    fn prepare_first_map(&self, cancelled: &dyn Fn() -> bool) -> Result<(), RiftError> {
+        self.map_structure.prepare(&self.reads, cancelled)?;
+        self.workspace_map();
+        Ok(())
+    }
+
+    pub(crate) fn workspace_map(&self) -> &WorkspaceMap {
+        &self.cached_map().map
+    }
+
+    pub(crate) fn cached_map(&self) -> &crate::resource::CachedMap {
+        self.map.get_or_init(|| {
+            let mut cached = self
+                .map_structure
+                .get_or_init(|| self.reads.workspace_map().into())
+                .clone();
+            cached.map.packages = self.reads.workspace_map_packages();
+            update_map_configuration(
+                &mut cached.map,
+                &self.reads,
+                self.preparation.as_ref(),
+                &self.configuration,
+            );
+            cached
+        })
     }
 
     /// Offers the complete startup capture to the first current request alone.
@@ -576,7 +595,7 @@ impl PublishedWorkspace {
                 self.preparation.as_ref(),
                 &configuration,
             );
-            Arc::new(tokio::sync::OnceCell::from(cached))
+            Arc::new(OnceLock::from(cached))
         } else {
             Arc::default()
         };
@@ -595,6 +614,7 @@ impl PublishedWorkspace {
             visible_keys: Arc::clone(&self.visible_keys),
             visible_refused: Arc::clone(&self.visible_refused),
             map,
+            map_structure: Arc::clone(&self.map_structure),
             epoch,
         }
     }
@@ -614,9 +634,14 @@ impl PublishedWorkspace {
             twin.engine_inventory = Arc::default();
         }
         twin.reads = Arc::new(self.reads.with_dependency_context(context));
-        // The map lists the context's packages, so a map built before the context was
-        // known is not shared. The startup capture still waits for its first request.
+        // Refresh packages and settings while retaining the map structure, including a
+        // build still in progress. The startup capture waits for its first request.
         twin.map = Arc::default();
+        // Keep a prepared map ready across a context publication. If the
+        // structure is still being built, its readers join the existing build.
+        if self.map.get().is_some() {
+            twin.workspace_map();
+        }
         twin
     }
 
@@ -864,19 +889,6 @@ impl LocalIndexPreparation {
             edges: self.progress.edges(),
         }
     }
-}
-
-fn publication_map(
-    reads: &ReadService,
-    preparation: Option<&LocalIndexPreparation>,
-    configuration: &ConfigurationState,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<WorkspaceMap, RiftError> {
-    let mut map = rift_tracing::traced!(component = "index", operation = "index.map", {
-        reads.workspace_map_until(cancelled)
-    })?;
-    update_map_configuration(&mut map, reads, preparation, configuration);
-    Ok(map)
 }
 
 /// Adds accepted language settings and advisory observations to the cached index map.
@@ -1335,6 +1347,7 @@ pub(crate) struct IndexValidation {
     /// The task of the last dependency context read started, which a shutdown joins
     /// after the supervisor so that a probe it runs is killed before the server stops.
     dependency_context_task: SyncMutex<Option<JoinHandle<()>>>,
+    map_task: SyncMutex<Option<JoinHandle<()>>>,
     /// The payload of the panic that ended the index supervisor, when one did.
     pub(crate) supervisor_panic: OnceLock<String>,
     /// The engine hold each publication hands its changed files to, set once the server
@@ -1353,6 +1366,7 @@ pub(crate) struct IndexValidation {
     check_requested: Notify,
     /// The server's retained views, notified when a workspace publication becomes current.
     local_views: std::sync::OnceLock<Arc<std::sync::OnceLock<rift_server::LocalSymbolViews>>>,
+    retrieval_views: std::sync::OnceLock<Arc<rift_server::LocalSymbolViews>>,
     /// The watch failures recorded since the last report of their repeats.
     watch_failures: SyncMutex<WatchFailures>,
     /// The rate window over the current preparation's live file count.
@@ -1775,6 +1789,10 @@ impl IndexValidation {
             .get()
             .and_then(|views| views.get())
             .is_some_and(rift_server::LocalSymbolViews::release_oldest)
+            || self
+                .retrieval_views
+                .get()
+                .is_some_and(|views| views.release_oldest())
             || self.commit_snapshots.release_ready()
     }
 
@@ -1809,6 +1827,7 @@ impl IndexValidation {
                 supervisor_running: Arc::new(AtomicBool::new(true)),
                 dependency_context_read: Arc::default(),
                 dependency_context_task: SyncMutex::new(None),
+                map_task: SyncMutex::new(None),
                 supervisor_panic: OnceLock::new(),
                 invalidations,
                 changed: Arc::new(Notify::new()),
@@ -1837,6 +1856,7 @@ impl IndexValidation {
                 server_settings_fed: Notify::new(),
                 check_requested: Notify::new(),
                 local_views: std::sync::OnceLock::new(),
+                retrieval_views: std::sync::OnceLock::new(),
                 watch_failures: SyncMutex::new(WatchFailures::default()),
                 preparation_rate: SyncMutex::new(PreparationSampler::default()),
                 rebase_target: SyncMutex::new(None),
@@ -1908,25 +1928,30 @@ impl IndexValidation {
     pub(crate) fn feed_local_views(
         &self,
         views: Arc<std::sync::OnceLock<rift_server::LocalSymbolViews>>,
+        retrieval: Arc<rift_server::LocalSymbolViews>,
         published: &PublishedWorkspace,
     ) {
+        let _ = self.retrieval_views.set(retrieval);
         if self.local_views.set(views).is_ok() {
             self.bound_local_views(published);
         }
     }
 
     fn bound_local_views(&self, published: &PublishedWorkspace) {
+        let limits = published.configuration.is_accepted().then(|| {
+            let limits = self.server_settings().map_or_else(
+                || published.configuration.server_configuration().limits,
+                |settings| settings.current().limits,
+            );
+            rift_server::RetainedViewLimits::for_server(
+                &published.configuration.search_configuration().query,
+                limits.memory.bytes(),
+            )
+        });
         if let Some(views) = self.local_views.get().and_then(|views| views.get()) {
-            let limits = published.configuration.is_accepted().then(|| {
-                let limits = self.server_settings().map_or_else(
-                    || published.configuration.server_configuration().limits,
-                    |settings| settings.current().limits,
-                );
-                rift_server::RetainedViewLimits::for_server(
-                    &published.configuration.search_configuration().query,
-                    limits.memory.bytes(),
-                )
-            });
+            views.accept_limits(limits);
+        }
+        if let Some(views) = self.retrieval_views.get() {
             views.accept_limits(limits);
         }
     }
@@ -2889,34 +2914,27 @@ impl IndexSupervisor {
     pub(crate) async fn joined_by(&self, deadline: Instant) -> Result<SupervisorJoin, RiftError> {
         self.validation.cancellation.cancel();
         let task = self.validation.task.lock().await.take();
-        let mut supervisor = match task {
+        let supervisor = match task {
             Some(mut task) => Self::joined_task_by(&mut task, deadline).await?,
             None => SupervisorJoin::Joined,
         };
-        let commit = self
-            .validation
-            .commit_task
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(mut commit) = commit
-            && Self::joined_task_by(&mut commit, deadline).await? == SupervisorJoin::Aborted
-        {
-            supervisor = SupervisorJoin::Aborted;
+        let mut outcome = supervisor;
+        for task in [
+            &self.validation.map_task,
+            &self.validation.commit_task,
+            &self.validation.dependency_context_task,
+        ] {
+            let task = task
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(mut task) = task
+                && Self::joined_task_by(&mut task, deadline).await? == SupervisorJoin::Aborted
+            {
+                outcome = SupervisorJoin::Aborted;
+            }
         }
-        let context_read = self
-            .validation
-            .dependency_context_task
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let Some(mut context_read) = context_read else {
-            return Ok(supervisor);
-        };
-        match Self::joined_task_by(&mut context_read, deadline).await? {
-            SupervisorJoin::Joined => Ok(supervisor),
-            SupervisorJoin::Aborted => Ok(SupervisorJoin::Aborted),
-        }
+        Ok(outcome)
     }
 
     /// Joins `task` by `deadline`, aborting it when the deadline passes first.
@@ -3879,6 +3897,7 @@ pub(crate) fn empty_workspace_preparation_with_owner(
         visible_keys: Arc::new(WorkspaceFileKeys::default()),
         visible_refused: Arc::new(BTreeMap::new()),
         map: Arc::default(),
+        map_structure: Arc::default(),
         epoch,
     });
     Ok((published, preparation))
@@ -4645,6 +4664,7 @@ fn whole_workspace_candidate(
         visible_keys: visible_files.file_keys,
         visible_refused: visible_files.refused,
         map: Arc::default(),
+        map_structure: Arc::default(),
         epoch,
     })
 }
@@ -4824,6 +4844,7 @@ fn shared_workspace_candidate(
         visible_keys: visible_files.file_keys,
         visible_refused: visible_files.refused,
         map: Arc::default(),
+        map_structure: Arc::default(),
         epoch,
     })
 }
@@ -6894,6 +6915,9 @@ async fn publish_initial_empty(
                 if token.is_cancelled() {
                     return errors::server::read_cancelled().fail();
                 }
+                if total == 0 && validation.serves_reads {
+                    candidate.prepare_first_map(&cancelled)?;
+                }
                 let lexical = if total == 0 {
                     lexical.map(|lane| LexicalHandoff::new(lane, LexicalWrite::Whole))
                 } else {
@@ -7352,6 +7376,7 @@ fn finish_initial_capture(
         rift_tracing::traced!(component = "index", operation = "index.prepare_reads", {
             candidate.reads.prepare_reads();
         });
+        candidate.prepare_first_map(cancelled)?;
     }
     let discovery_epoch = validation.discovery_epoch();
     let selection = complete_preparation_matches(
@@ -7470,6 +7495,7 @@ fn preparation_publication(
         visible_keys: visible_files.file_keys,
         visible_refused: visible_files.refused,
         map: Arc::default(),
+        map_structure: Arc::default(),
         epoch,
     })
 }
@@ -8090,6 +8116,55 @@ impl EndedPreparation {
     }
 }
 
+/// Stops waiting for map preparation as soon as the checkout stops. Its build thread
+/// belongs to no runtime and observes cancellation between map phases.
+async fn prepare_map_until_stopped(
+    current: Arc<PublishedWorkspace>,
+    lanes: WorkerLanes,
+    validation: Arc<IndexValidation>,
+) {
+    let cancellation = validation.cancellation.clone();
+    tokio::select! {
+        biased;
+        () = cancellation.cancelled() => {}
+        result = prepare_workspace_map(Arc::clone(&current), lanes, Arc::clone(&validation), false) => {
+            if let Err(error) = result {
+                if cancellation.is_cancelled() || validation.current_publication().as_ref()
+                    .is_none_or(|newest| !Arc::ptr_eq(&newest.map_structure, &current.map_structure))
+                {
+                    rift_tracing::debug!(component = "index", "workspace map preparation stopped");
+                } else {
+                    rift_tracing::warn!(component = "index", %error, "workspace map preparation failed");
+                }
+            }
+        }
+    }
+}
+
+/// Starts the map of the first publication on a task of its own, which a shutdown joins.
+async fn begin_workspace_map(context: &IndexSupervisorContext) {
+    if !context.validation.serves_reads {
+        return;
+    }
+    let current = Arc::clone(&read_published(&context.published).await.current);
+    if current.preparation.is_some() || current.map.get().is_some() {
+        return;
+    }
+    let lanes = context.lanes.clone();
+    let owner = Arc::downgrade(&context.validation);
+    let task = tokio::spawn(async move {
+        let Some(validation) = owner.upgrade() else {
+            return;
+        };
+        prepare_map_until_stopped(current, lanes, validation).await;
+    });
+    *context
+        .validation
+        .map_task
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task);
+}
+
 /// The supervisor's work: background preparation, the initial publication, then one
 /// rebuild per coalesced batch of invalidations until cancellation.
 async fn supervise(
@@ -8104,6 +8179,7 @@ async fn supervise(
     };
     prepare_supervised(&context).await;
     drop(prepare_commit_behind(&context).await);
+    begin_workspace_map(&context).await;
     // A closed receiver means the watcher task ended, which needs no start.
     let _ = prepared.send(());
     // Whether the last turn rebuilt named files while Git held its index lock. What waits for
@@ -12823,8 +12899,8 @@ pub(crate) mod tests {
         );
         assert_eq!(published.visible_keys, cold.visible_keys);
         assert_eq!(published.visible_refused, cold.visible_refused);
-        let mut published_map = published.workspace_map(&|| false)?;
-        let cold_map = cold.workspace_map(&|| false)?;
+        let mut published_map = published.workspace_map().clone();
+        let cold_map = cold.workspace_map().clone();
         published_map.revision = cold_map.revision.clone();
         assert_eq!(published_map, cold_map);
         assert_eq!(

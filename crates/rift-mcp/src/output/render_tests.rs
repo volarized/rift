@@ -2621,6 +2621,7 @@ fn syntax_query(fixture: &SyntaxFixture) -> super::QueryOutput {
     );
     assert!(bindings.iter().all(|row| row.contains_key("source")));
     QueryReadResult::Results(Box::new(QueryResult {
+        contexts: Vec::new(),
         context: None,
         answer,
         view: None,
@@ -4304,6 +4305,7 @@ fn every_tool_writes_the_context_line_of_the_mocks_tabs() {
         assert_eq!(rendered(&empty), format!("{no_flow}\n{line}\n"));
 
         let search: crate::output::QueryOutput = QueryReadResult::Results(Box::new(QueryResult {
+            contexts: Vec::new(),
             context: Some(context.clone()),
             answer: QueryAnswer::Boolean { value: true },
             view: None,

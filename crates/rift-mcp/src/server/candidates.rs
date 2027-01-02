@@ -1,8 +1,10 @@
 mod graph_query;
+mod parts;
 pub(crate) use graph_query::{EngineInventoryCache, Installation, KeptAnalyses};
 pub(crate) use graph_query::{
     QueryPageOptions, query_page, retrieval::collect_retrieval, unkept_page,
 };
+pub(crate) use parts::{RETRIEVAL_AFTER_KEY, RETRIEVAL_CONTEXT_KEY};
 mod symbol;
 
 use std::sync::{Arc, Mutex};
