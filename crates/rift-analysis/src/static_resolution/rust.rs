@@ -48,7 +48,7 @@ use rift_syntax::{
     StaticCallMatch, StaticCallee, SyntaxSymbol,
 };
 
-pub(super) use self::receiver_owners::ReceiverOwners;
+pub(super) use self::receiver_owners::{CallOwners, ReceiverOwners};
 use self::receivers::ArgumentSite;
 use super::replay::askers::{Form, Stage};
 use super::replay::changed_rows::ChangedRows;
@@ -1466,6 +1466,7 @@ impl<'source> Namespaces<'source> {
         call: &StaticCall,
         work: &mut Work,
     ) -> Option<Target<'source>> {
+        file.rust_call_owners.join(&mut work.rust_owners);
         self.call_in_crate(file, call, work)
             .map(|(target, _)| target)
     }

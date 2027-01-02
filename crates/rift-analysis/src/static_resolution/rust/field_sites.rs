@@ -61,11 +61,13 @@ impl<'source> Namespaces<'source> {
             if call.callee != StaticCallee::Qualified || call.callee_range != site.owner {
                 return None;
             }
-            self.call(file, call, work).filter(|owner| {
-                RustSymbolKind::Struct.matches(owner.symbol.kind)
-                    || RustSymbolKind::Union.matches(owner.symbol.kind)
-                    || RustSymbolKind::Variant.matches(owner.symbol.kind)
-            })?
+            self.call_in_crate(file, call, work)
+                .map(|(owner, _)| owner)
+                .filter(|owner| {
+                    RustSymbolKind::Struct.matches(owner.symbol.kind)
+                        || RustSymbolKind::Union.matches(owner.symbol.kind)
+                        || RustSymbolKind::Variant.matches(owner.symbol.kind)
+                })?
         } else {
             self.pattern_field_owner(file, site, &parts, work)?
         };

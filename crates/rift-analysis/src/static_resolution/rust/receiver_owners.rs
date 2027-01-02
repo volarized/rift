@@ -5,7 +5,7 @@
 //! kept until the pass ends, so a link asks for the answer of the one before it, and a chain
 //! takes work in proportion to its length.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -30,7 +30,33 @@ const NESTED_MAX: usize = 32;
 type Receiver = (usize, Option<usize>, ByteRange);
 
 /// Each receiver with its owner, or with none when it has no known one.
-type Answers = BTreeMap<Receiver, Option<KeptOwner>>;
+type Answers = HashMap<Receiver, Option<KeptOwner>>;
+type SharedAnswers = Arc<Mutex<Answers>>;
+
+/// The calls of a file share answers even when each lookup has its own work.
+/// Only the primary call pass joins here. A later pass must record its own reads.
+#[derive(Default)]
+pub(in crate::static_resolution) struct CallOwners(Mutex<Option<SharedAnswers>>);
+
+impl CallOwners {
+    pub(super) fn join(&self, owners: &mut ReceiverOwners) {
+        if owners.joined {
+            return;
+        }
+        let mut shared = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(answers) = &*shared {
+            owners.answers = Arc::clone(answers);
+        } else {
+            *shared = Some(Arc::clone(&owners.answers));
+        }
+        owners.joined = true;
+    }
+
+    /// The workers have joined. Only the rest of this pass can still use the answers.
+    pub(in crate::static_resolution) fn finish(&self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+    }
+}
 
 /// Whether a trait method can be called, by the place, its scope and the declaration of the
 /// method, or `None` where that is not known.
@@ -45,8 +71,9 @@ type PreludeNames = BTreeMap<(Receiver, ByteRange, bool, String), PreludeName>;
 /// recorded for the whole pass, so a piece can take the answer of another one.
 #[derive(Debug, Default)]
 pub(in crate::static_resolution) struct ReceiverOwners {
-    answers: Arc<Mutex<Answers>>,
-    callables: Arc<Mutex<Answers>>,
+    answers: SharedAnswers,
+    joined: bool,
+    callables: SharedAnswers,
     trait_scopes: Arc<Mutex<TraitScopes>>,
     iterator_methods: Arc<Mutex<IteratorMethods>>,
     prelude_names: Arc<Mutex<PreludeNames>>,
@@ -98,6 +125,7 @@ impl ReceiverOwners {
     pub(in crate::static_resolution) fn piece(&self) -> Self {
         Self {
             answers: Arc::clone(&self.answers),
+            joined: self.joined,
             callables: Arc::clone(&self.callables),
             trait_scopes: Arc::clone(&self.trait_scopes),
             iterator_methods: Arc::clone(&self.iterator_methods),
@@ -401,16 +429,22 @@ impl<'source> Namespaces<'source> {
     ) -> Option<ReceiverOwner<'source>> {
         let (used, read) = (work.used, work.rust_owners.read);
         let mut open = vec![range];
+        // Index only suspended reads. A short walk needs no set, and a long one
+        // checks for a cycle without walking back over the stack at every link.
+        let mut suspended = HashSet::new();
         let mut owner = None;
         while let Some(&next) = open.last() {
             owner = self.read_owner(file, next, work);
             match work.rust_owners.awaited.take() {
-                Some(awaited) if open.contains(&awaited) => {
+                Some(awaited) if awaited == range || !suspended.insert(awaited) => {
                     self.keep_owner(file, awaited, None, work);
                 }
                 Some(awaited) => open.push(awaited),
                 None => {
                     open.pop();
+                    if next != range {
+                        suspended.remove(&next);
+                    }
                     // An owner that follows from no other one is as fast to read again as to
                     // find among the answers.
                     if work.rust_owners.read > read + 1 {

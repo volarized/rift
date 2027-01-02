@@ -1254,6 +1254,7 @@ struct FileTables<'source> {
     rust_local_count: usize,
     rust_shorthand: bool,
     rust_receivers: Vec<&'source SyntaxSymbol>,
+    rust_call_owners: rust::CallOwners,
     rust_generics: BTreeMap<ByteRange, &'source SyntaxSymbol>,
     rust_library_root: Option<&'source SyntaxSymbol>,
     package_binding_count: usize,
@@ -1497,6 +1498,7 @@ impl<'source> FileTables<'source> {
             rust_local_count: 0,
             rust_shorthand: false,
             rust_receivers: Vec::new(),
+            rust_call_owners: rust::CallOwners::default(),
             rust_generics: BTreeMap::new(),
             rust_library_root: None,
             package_binding_count: 0,
@@ -3549,6 +3551,9 @@ impl<'source> Index<'source> {
             });
             Some((None, Vec::new(), external))
         });
+        if file.language == Some(ShippedLanguage::Rust) {
+            file.rust_call_owners.finish();
+        }
         for (call, found) in calls.iter().zip(found) {
             let Some((occurrence, further, external)) = found else {
                 continue;
