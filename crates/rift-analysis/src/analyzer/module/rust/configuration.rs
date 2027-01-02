@@ -33,14 +33,71 @@ pub(crate) fn valid_flags(flags: &[&str]) -> bool {
     })
 }
 
+/// A condition has to hold in one build throughout the enclosing items.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Admission {
+    pub(crate) normal: Option<bool>,
+    pub(crate) test: Option<bool>,
+}
+
+impl Admission {
+    pub(crate) const fn both(value: Option<bool>) -> Self {
+        Self {
+            normal: value,
+            test: value,
+        }
+    }
+
+    pub(crate) fn inside(self, outer: Self) -> Self {
+        Self {
+            normal: and(self.normal, outer.normal),
+            test: and(self.test, outer.test),
+        }
+    }
+
+    pub(super) fn either(self, other: Self) -> Self {
+        let join = |a: Option<bool>, b: Option<bool>| match (a, b) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => Some(false),
+            _ => None,
+        };
+        Self {
+            normal: join(self.normal, other.normal),
+            test: join(self.test, other.test),
+        }
+    }
+
+    pub(crate) fn admitted(self) -> Option<bool> {
+        if self.test == Some(true) {
+            Some(true)
+        } else {
+            self.normal
+        }
+    }
+
+    pub(crate) fn test_only(self) -> bool {
+        self.normal != Some(true) && self.test == Some(true)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Build {
+    Package,
+    Project,
+    Test,
+}
+
 pub(crate) struct Configurations<'input> {
+    build: Build,
     manifests: Arc<CargoManifests>,
     captured: Option<(&'input str, BTreeSet<&'input str>)>,
     target: Option<RustTarget>,
     depth: usize,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Configuration<'input> {
+    build: Build,
     features: Option<&'input Features>,
     registry_cfg_if: bool,
     standard_crate: bool,
@@ -316,6 +373,11 @@ impl<'input> Configurations<'input> {
             (parent, flags.iter().copied().collect())
         });
         Self {
+            build: if input.namespace().is_local() {
+                Build::Project
+            } else {
+                Build::Package
+            },
             manifests: input.cargo_manifests(),
             captured,
             target: input.rust_target(),
@@ -330,6 +392,7 @@ impl<'input> Configurations<'input> {
             if let Some(configuration) = self.manifests.configurations().get(directory) {
                 let configuration = configuration.as_deref();
                 return Configuration {
+                    build: self.build,
                     features: configuration.map(|configuration| &configuration.features),
                     registry_cfg_if: configuration
                         .is_some_and(|configuration| configuration.registry_cfg_if),
@@ -348,6 +411,7 @@ impl<'input> Configurations<'input> {
             }
             if directory.is_empty() {
                 return Configuration {
+                    build: self.build,
                     features: None,
                     registry_cfg_if: false,
                     standard_crate: false,
@@ -517,23 +581,64 @@ impl Configuration<'_> {
         source: &str,
         range: rift_syntax::ByteRange,
     ) -> Option<bool> {
+        self.admission(facts, source, range).admitted()
+    }
+
+    pub(super) fn admission(
+        &self,
+        facts: &rift_syntax::SyntaxFacts,
+        source: &str,
+        range: ByteRange,
+    ) -> Admission {
         let Some(facts) = facts.static_facts() else {
-            return Some(true);
+            return Admission::both(Some(true));
         };
-        let mut admitted = Some(true);
+        let mut admitted = Admission::both(Some(true));
         for item in facts.conditional_items() {
             if item.range.start < range.end && range.start < item.range.end {
                 let attribute = usize::try_from(item.attribute.start)
                     .ok()
                     .zip(usize::try_from(item.attribute.end).ok())
                     .and_then(|(start, end)| source.get(start..end));
-                admitted = and(
-                    admitted,
-                    attribute.and_then(|attribute| self.attribute(attribute)),
-                );
+                let item = attribute
+                    .map(|text| self.readings(text))
+                    .unwrap_or_default();
+                admitted = item.inside(admitted);
             }
         }
         admitted
+    }
+
+    pub(crate) fn readings(&self, source: &str) -> Admission {
+        let normal = self.attribute(source);
+        if matches!(self.build, Build::Project) && source.contains(RustAttribute::TEST) {
+            let build = Self {
+                build: Build::Test,
+                ..*self
+            };
+            Admission {
+                normal,
+                test: build.attribute(source),
+            }
+        } else {
+            Admission::both(normal)
+        }
+    }
+
+    pub(super) fn conditions(&self, predicate: &[&str]) -> Admission {
+        let normal = self.condition(predicate);
+        if matches!(self.build, Build::Project) && predicate.contains(&RustAttribute::TEST) {
+            let build = Self {
+                build: Build::Test,
+                ..*self
+            };
+            Admission {
+                normal,
+                test: build.condition(predicate),
+            }
+        } else {
+            Admission::both(normal)
+        }
     }
 
     pub(crate) fn attribute(&self, source: &str) -> Option<bool> {
@@ -551,7 +656,7 @@ impl Configuration<'_> {
     }
 
     fn predicate(&self, input: &[&str], depth: usize) -> Option<bool> {
-        // Static collection uses the normal Cargo build, with test code disabled.
+        // Only a project has a second reading with the test predicate set.
         // Complete captured flags decide only the build they were supplied for.
         // Otherwise the selected target decides its own predicates and custom flags
         // remain unknown.
@@ -561,6 +666,9 @@ impl Configuration<'_> {
             depth,
             &|literal| self.features.as_ref()?.contains(literal),
             &|atom| {
+                if matches!(self.build, Build::Test) && atom == [RustAttribute::TEST] {
+                    return Some(true);
+                }
                 if atom.iter().any(|token| token.contains('\\')) {
                     return None;
                 }
@@ -735,6 +843,7 @@ mod tests {
         ]);
         let features = Features::new(declared);
         let configuration = Configuration {
+            build: super::Build::Project,
             features: Some(&features),
             registry_cfg_if: false,
             standard_crate: false,
@@ -743,6 +852,27 @@ mod tests {
             target: Some(crate::RustTarget::PACKAGE),
             depth: 32,
         };
+        let package = Configuration {
+            build: super::Build::Package,
+            ..configuration
+        };
+        let test = configuration.readings("#[cfg(test)]");
+        assert!(test.test_only());
+        assert_eq!(package.readings("#[cfg(test)]").admitted(), Some(false));
+        assert_eq!(
+            test.inside(configuration.readings("#[cfg(not(test))]"))
+                .admitted(),
+            Some(false)
+        );
+        assert_eq!(
+            test.inside(configuration.readings("#[cfg_attr(test, cfg(any()))]"))
+                .admitted(),
+            Some(false)
+        );
+        assert_eq!(
+            configuration.readings("#[cfg(any(test, unknown))]").test,
+            Some(true)
+        );
         for (attribute, expected) in [
             ("#[cfg(feature=\"std\")]", Some(true)),
             ("#[cfg(feature=\"off\")]", Some(false)),

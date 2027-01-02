@@ -26,7 +26,7 @@ pub(super) type LocalDeclaration<'input> = (
 pub(super) struct ExportedRows {
     /// The declarations and the module admission these rows were read with.
     anchors: FileAnchors,
-    admission: Option<bool>,
+    admission: super::configuration::Admission,
     /// The declarations read, implementations and local bindings aside.
     read: usize,
     /// The rows of the declarations at each path that are not known to be inactive.

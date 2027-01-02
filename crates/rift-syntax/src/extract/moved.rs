@@ -313,7 +313,7 @@ moved_kinds! {
         RustReceiver { type_path },
         RustBlockType,
         RustTypeParameter,
-        RustValue { initializer },
+        RustValue { initializer, mutable },
     }
 }
 

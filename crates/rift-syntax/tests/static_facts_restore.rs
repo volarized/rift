@@ -328,7 +328,7 @@ type Pointer = fn(input: u8) -> u8;
         .bindings()
         .iter()
         .find_map(|binding| match binding.kind {
-            StaticBindingKind::RustValue { initializer }
+            StaticBindingKind::RustValue { initializer, .. }
                 if spelled(text, binding.name) == "chosen" =>
             {
                 Some(initializer)
@@ -971,7 +971,7 @@ fn rust_values_outside_an_unread_place_keep_their_initializer() {
         .iter()
         .find(|binding| spelled(text, binding.name) == "value")
         .expect("value binding");
-    let StaticBindingKind::RustValue { initializer } = value.kind else {
+    let StaticBindingKind::RustValue { initializer, .. } = value.kind else {
         panic!("typed value: {:?}", value.kind);
     };
     assert_eq!(spelled(text, initializer), "make()");
@@ -1247,4 +1247,23 @@ fn java_resource_catches_restore_inside_their_own_scope() {
         binding.kind,
         StaticBindingKind::JvmReceiver { .. }
     ));
+}
+
+#[test]
+fn rust_function_values_retain_mutability_across_restore() {
+    let source =
+        "fn free() {} fn run() { let frozen = free; let mut /* retained */ changed = free; }";
+    let document = restored(ShippedLanguage::Rust, source);
+    let facts = statics(&document);
+    for (name, expected) in [("frozen", false), ("changed", true)] {
+        let binding = facts
+            .bindings()
+            .iter()
+            .find(|binding| spelled(source, binding.name) == name)
+            .expect("local value");
+        let StaticBindingKind::RustValue { mutable, .. } = binding.kind else {
+            panic!("function value: {:?}", binding.kind);
+        };
+        assert_eq!(mutable, expected, "{name}");
+    }
 }

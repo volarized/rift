@@ -139,7 +139,7 @@ impl<'source> Namespaces<'source> {
             let binding = file.binding(file.text(value)?, value.start, is_value_binding, work);
             match binding {
                 Binding::Found(StaticBinding {
-                    kind: StaticBindingKind::RustValue { initializer },
+                    kind: StaticBindingKind::RustValue { initializer, .. },
                     ..
                 }) => value = *initializer,
                 _ => return Some((value, is_iterated)),

@@ -677,7 +677,7 @@ pub(super) struct Source {
     /// The work of building the function scopes of an ECMAScript file.
     pub(super) scopes: usize,
     /// What the features, target and flags admit of the conditional items of a Rust file.
-    pub(super) conditions: Box<[(ByteRange, Option<bool>)]>,
+    pub(super) conditions: Box<[(ByteRange, crate::analyzer::module::RustAdmission)]>,
     chain_modules: Box<[(Box<str>, Option<bool>)]>,
     /// The headers of a Rust file, when the publication read them.
     pub(super) headers: Option<Arc<FileHeaders>>,

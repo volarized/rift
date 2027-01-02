@@ -1699,9 +1699,9 @@ fn check_map_example(map: &Value) -> TestResult {
     assert_eq!(
         referenced,
         [
-            json!(["rift://symbol/rust/example_project/config#Config", 4]),
-            json!(["rift://symbol/rust/example_project/error#ConfigError", 4]),
-            json!(["rift://symbol/rust/example_project/error", 2])
+            json!(["rift://symbol/rust/example_project/error#ConfigError", 6]),
+            json!(["rift://symbol/rust/example_project/config#Config", 5]),
+            json!(["rift://symbol/rust/example_project/error", 4])
         ],
         "{map}"
     );

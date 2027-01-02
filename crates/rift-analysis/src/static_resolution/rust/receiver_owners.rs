@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rift_syntax::ByteRange;
 
-use super::Namespaces;
 use super::members::TypePlace;
 use super::references::ReceiverOwner;
+use super::{Namespaces, ReadCrate, record_declaration};
 use crate::static_resolution::{File, Target, Work};
 
 /// How many owners are read inside one another before the next one is read on its own. It
@@ -32,13 +32,14 @@ type Answers = BTreeMap<Receiver, Option<KeptOwner>>;
 
 /// Whether a trait method can be called, by the place, its scope and the declaration of the
 /// method, or `None` where that is not known.
-type TraitScopes = BTreeMap<(Receiver, ByteRange, usize), Option<bool>>;
+type TraitScopes = BTreeMap<(Receiver, ByteRange, usize, bool), Option<bool>>;
 
 /// What one pass has read. The pieces of a pass share the answers: what each reads is
 /// recorded for the whole pass, so a piece can take the answer of another one.
 #[derive(Debug, Default)]
 pub(in crate::static_resolution) struct ReceiverOwners {
     answers: Arc<Mutex<Answers>>,
+    callables: Arc<Mutex<Answers>>,
     trait_scopes: Arc<Mutex<TraitScopes>>,
     import_scopes: Arc<Mutex<BTreeMap<Receiver, Vec<ByteRange>>>>,
     /// How many reads run inside one another.
@@ -69,11 +70,18 @@ enum KeptOwner {
     TypePath(ByteRange),
 }
 
+/// A function value retained for this pass, or one not read yet.
+pub(super) enum Callable<'source> {
+    Unread,
+    Known(Option<(Target<'source>, ReadCrate<'source>)>),
+}
+
 impl ReceiverOwners {
     /// The owners for one piece of the same pass.
     pub(in crate::static_resolution) fn piece(&self) -> Self {
         Self {
             answers: Arc::clone(&self.answers),
+            callables: Arc::clone(&self.callables),
             trait_scopes: Arc::clone(&self.trait_scopes),
             import_scopes: Arc::clone(&self.import_scopes),
             is_cut: Arc::clone(&self.is_cut),
@@ -160,11 +168,13 @@ impl ReceiverOwners {
         scope: ByteRange,
         inner: ByteRange,
         target: Target<'_>,
+        test: bool,
     ) -> Option<Option<bool>> {
         let key = (
             receiver(file, scope),
             inner,
             std::ptr::from_ref(target.symbol).addr(),
+            test,
         );
         self.trait_scopes
             .lock()
@@ -179,12 +189,14 @@ impl ReceiverOwners {
         scope: ByteRange,
         inner: ByteRange,
         target: Target<'_>,
+        test: bool,
         answer: Option<bool>,
     ) {
         let key = (
             receiver(file, scope),
             inner,
             std::ptr::from_ref(target.symbol).addr(),
+            test,
         );
         self.trait_scopes
             .lock()
@@ -198,6 +210,56 @@ impl ReceiverOwners {
 }
 
 impl<'source> Namespaces<'source> {
+    pub(super) fn cached_callable(
+        &self,
+        file: &File<'source>,
+        range: ByteRange,
+        work: &Work,
+    ) -> Callable<'source> {
+        let known = work
+            .rust_owners
+            .callables
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&receiver(file, range))
+            .cloned();
+        let Some(known) = known else {
+            return Callable::Unread;
+        };
+        let found = known.and_then(|known| self.bound_owner(&known));
+        let found = match found {
+            Some(ReceiverOwner::Target(target, declared)) => {
+                record_declaration(target);
+                Some((target, declared))
+            }
+            _ => None,
+        };
+        Callable::Known(found)
+    }
+
+    pub(super) fn keep_callable(
+        &self,
+        file: &File<'source>,
+        ranges: &[ByteRange],
+        found: Option<(Target<'source>, ReadCrate<'source>)>,
+        work: &Work,
+    ) {
+        if work.rust_owners.waits() {
+            return;
+        }
+        let kept = found.and_then(|(target, declared)| {
+            TypePlace::capture((target, Some(declared)), self.sources()).map(KeptOwner::Target)
+        });
+        let mut callables = work
+            .rust_owners
+            .callables
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for &range in ranges {
+            callables.insert(receiver(file, range), kept.clone());
+        }
+    }
+
     /// The owner of the value at `range`, read when the pass has no answer for it yet.
     ///
     /// Inside another read, none also stands for an owner that read has to wait for

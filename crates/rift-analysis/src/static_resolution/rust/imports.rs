@@ -50,7 +50,7 @@ struct FileImports {
     used: usize,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Export {
     pub(super) module: Vec<String>,
     pub(super) target: Vec<String>,
@@ -371,6 +371,37 @@ impl FileImports {
         Some(rows)
     }
 
+    fn external<'source>(
+        namespaces: &Namespaces<'source>,
+        file: &File<'source>,
+        module: &[String],
+        position: u64,
+        parts: &[&str],
+        work: &mut Work,
+    ) -> bool {
+        // A first segment naming no item of the module starts at a dependency
+        // crate, as `std`, `core` and `alloc` do (the extern prelude).
+        parts.first().is_some_and(|head| {
+            matches!(
+                *head,
+                RustStdName::STD | RustStdName::CORE | RustStdName::ALLOC
+            ) || (!(RustKeyword::Crate.matches(head)
+                || RustKeyword::SelfValue.matches(head)
+                || RustKeyword::Super.matches(head))
+                && parts.len() > 1
+                && {
+                    let mut local = module.to_vec();
+                    local.push((*head).to_owned());
+                    !namespaces.has_item(TableName::Types, &local)
+                        && !namespaces.has_item(TableName::Values, &local)
+                        && matches!(
+                            file.binding(head, position, is_type_binding, work),
+                            Binding::Missing
+                        )
+                })
+        })
+    }
+
     /// What the `use` items of `file` give in the crate it is read in.
     fn of<'source>(namespaces: &Namespaces<'source>, file: &File<'source>) -> Option<Self> {
         let work = &mut Work::new();
@@ -396,7 +427,7 @@ impl FileImports {
             let scope = namespace
                 .inline
                 .iter()
-                .find(|inline| inline.path == module)
+                .find(|inline| super::test_build::same_module(&inline.path, &module))
                 .map(|inline| inline.body)
                 .map_or(
                     rift_syntax::ScopeRange::File,
@@ -415,27 +446,14 @@ impl FileImports {
                 continue;
             };
             let parts = parts.iter().map(String::as_str).collect::<Vec<_>>();
-            // A first segment naming no item of the module starts at a dependency
-            // crate, as `std`, `core` and `alloc` do (the extern prelude).
-            let external = parts.first().is_some_and(|head| {
-                matches!(
-                    *head,
-                    RustStdName::STD | RustStdName::CORE | RustStdName::ALLOC
-                ) || (!(RustKeyword::Crate.matches(head)
-                    || RustKeyword::SelfValue.matches(head)
-                    || RustKeyword::Super.matches(head))
-                    && parts.len() > 1
-                    && {
-                        let mut local = module.clone();
-                        local.push((*head).to_owned());
-                        !namespaces.has_item(TableName::Types, &local)
-                            && !namespaces.has_item(TableName::Values, &local)
-                            && matches!(
-                                file.binding(head, imported.range.start, is_type_binding, work),
-                                Binding::Missing
-                            )
-                    })
-            });
+            let external = Self::external(
+                namespaces,
+                file,
+                &module,
+                imported.range.start,
+                &parts,
+                work,
+            );
             let target = if external {
                 parts.iter().map(|part| (*part).to_owned()).collect()
             } else {
@@ -457,6 +475,23 @@ impl FileImports {
                 file: file.document.path.clone(),
                 place,
             };
+            if matches!(
+                file.document.placement.origin().location(),
+                Some(rift_core::SourceLocation::Project { .. })
+            ) && path
+                .first()
+                .is_some_and(|name| !super::test_build::is_test(name))
+                && file.rust_admission(imported.range.start).test == Some(true)
+            {
+                let mut key = path.clone();
+                let mut test = export.clone();
+                super::test_build::in_test(&mut key);
+                super::test_build::in_test(&mut test.module);
+                if !external {
+                    super::test_build::in_test(&mut test.target);
+                }
+                exports.push((PathKey::new(&key), Arc::new(test)));
+            }
             exports.push((PathKey::new(&path), Arc::new(export)));
         }
         Some(Self {

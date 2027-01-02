@@ -17,7 +17,7 @@ pub(super) fn retain(
     input: &ModulePlacementInput<'_>,
     inventory: &BTreeMap<&str, &SelectedFile<'_>>,
     declaring: &BTreeMap<String, Vec<(String, Declaring)>>,
-    admitted: &BTreeMap<String, Option<bool>>,
+    admitted: &super::AdmittedModules,
     prepared: &mut PreparedModule,
 ) {
     if !matches!(input.namespace(), SymbolNamespace::Package { manager, .. } if manager == "cargo")
@@ -26,7 +26,7 @@ pub(super) fn retain(
     }
     let mut per_parent = BTreeMap::<&str, ItemOwners<'_>>::new();
     for (path, module) in &prepared.rust_modules {
-        if admitted.get(path) != Some(&Some(true)) {
+        if admitted.get(path).and_then(|item| item.normal) != Some(true) {
             continue;
         }
         let Some([(parent, Declaring::Item(item, _))]) = declaring.get(path).map(Vec::as_slice)

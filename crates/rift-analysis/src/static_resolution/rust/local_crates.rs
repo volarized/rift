@@ -13,8 +13,7 @@ use crate::ModulePlacementInput;
 use crate::analyzer::module::{CargoTarget, RustConfigurations};
 
 pub(super) struct LocalCrates {
-    /// The crates that link a local crate. A pass asks this first, so a crate without one
-    /// asks for no name.
+    /// Call lookup checks this before reading the written path of a possible local call.
     pub(super) linking: Table<String, ()>,
     /// The local crate a crate links under a name.
     pub(super) dependencies: Table<(String, String), LinkedCrate>,
@@ -252,7 +251,10 @@ impl LocalCrates {
             let table = |key: &str| manifest.get(key).and_then(toml::Value::as_table);
             let dependencies = table("dependencies");
             let development = table("dev-dependencies");
-            for &(owner, root, library, tested) in owners {
+            for (&(owner, root, library, tested), test) in owners
+                .iter()
+                .flat_map(|owner| [(owner, false), (owner, true)])
+            {
                 let file = files.get(root);
                 if file.is_some_and(|file| {
                     file.document
@@ -265,7 +267,7 @@ impl LocalCrates {
                 // Cargo links the dev-dependencies into examples, tests and benchmarks.
                 let declared = dependencies
                     .into_iter()
-                    .chain(development.filter(|_| tested))
+                    .chain(development.filter(|_| tested || test))
                     .flatten()
                     .filter_map(|(name, dependency)| {
                         work.charge();
@@ -285,7 +287,12 @@ impl LocalCrates {
                 }
                 let names = linked_names(&names, file, prelude, work);
                 if !names.is_empty() {
-                    links.entry(owner.to_owned()).or_default().extend(names);
+                    let key = if test {
+                        super::test_build::test_key(owner)
+                    } else {
+                        owner.to_owned()
+                    };
+                    links.entry(key).or_default().extend(names);
                 }
             }
         }
@@ -301,6 +308,43 @@ impl LocalCrates {
 }
 
 impl<'source> Namespaces<'source> {
+    /// A path in a dependency the reader links. A test target still imports
+    /// the ordinary library and its ordinary implementations.
+    pub(super) fn linked_type(
+        &self,
+        file: &File<'source>,
+        position: u64,
+        module: &[String],
+        path: &[String],
+        work: &mut Work,
+    ) -> Option<(Target<'source>, super::ReadCrate<'source>)> {
+        let owner = module.first()?;
+        let (head, tail) = path.strip_prefix(module)?.split_first()?;
+        if tail.is_empty() {
+            return None;
+        }
+        // The type path already names the dependency. Record that name so
+        // linking a different crate leaves this file's answers in place.
+        let key = self
+            .local_crates
+            .dependencies
+            .get(&(owner.clone(), head.clone()))?
+            .target
+            .as_ref()?;
+        if !self.names_no_module(owner, head)
+            || file
+                .document
+                .source
+                .contains(RustAttribute::NoImplicitPrelude.as_str())
+        {
+            return None;
+        }
+        let mut linked = vec![key.clone()];
+        linked.extend_from_slice(tail);
+        let target = self.lookup(file, position, &linked, super::Namespace::Type, work)?;
+        Some((target, self.keyed_crate(target, key)))
+    }
+
     pub(super) fn local_crate_call(
         &self,
         file: &File<'source>,

@@ -363,7 +363,7 @@ impl<'source> Namespaces<'source> {
                 StaticBindingKind::RustReceiver { type_path } => {
                     return Some(((file, type_path), tries));
                 }
-                StaticBindingKind::RustValue { initializer } => value = initializer,
+                StaticBindingKind::RustValue { initializer, .. } => value = initializer,
                 _ => return None,
             }
         }

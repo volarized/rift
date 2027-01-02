@@ -28,7 +28,8 @@ use super::returns::ReadRows;
 use super::stated_rows::{Contributors, PathKey, owned_key};
 
 /// The tables of this module.
-const MEMBERS: [TableName; 7] = [
+const MEMBERS: [TableName; 8] = [
+    TableName::TraitImplementations,
     TableName::Members,
     TableName::Methods,
     TableName::FieldTypes,
@@ -391,6 +392,21 @@ impl Namespaces<'_> {
             reached,
         };
         update.list_members(changed);
+        for (key, file) in &reached.implementations {
+            let cells = |rows: &MemberRows<'_>| {
+                rows.landings
+                    .implementations
+                    .get(key)
+                    .and_then(|rows| rows.get(file))
+                    .map(|row| written_out(&row.to_vec()))
+            };
+            changed.state_cells(
+                TableName::TraitImplementations,
+                Key::Path(key.member(file.as_str()).to_path()),
+                cells(&earlier.rows),
+                cells(&self.member_rows()),
+            );
+        }
         update.list_fields(changed);
         for path in &reached.files {
             update.list_positions(path, changed);
@@ -414,6 +430,16 @@ impl Namespaces<'_> {
             files: files.map(|(path, _)| path.clone()).collect(),
             members: members.flat_map(MemberRows::every_path).collect(),
             associated: reached.associated.clone(),
+            implementations: [earlier.rows.landings, present.landings]
+                .into_iter()
+                .flat_map(|rows| {
+                    rows.implementations.iter().flat_map(|(key, files)| {
+                        files
+                            .iter()
+                            .map(move |(file, _)| (key.clone(), file.clone()))
+                    })
+                })
+                .collect(),
         };
         let mut expected = ChangedRows::default();
         self.list_member_changes(earlier, &every, &mut expected);

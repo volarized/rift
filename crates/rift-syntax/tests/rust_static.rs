@@ -535,7 +535,7 @@ fn test_rust_local_return_facts_keep_authored_initializer_and_return_type() {
             .iter()
             .any(|&(name, result)| text(name) == "copy" && text(result) == "Self")
     );
-    assert!(facts.bindings().iter().any(|binding| matches!(binding.kind, rift_syntax::StaticBindingKind::RustValue { initializer } if text(binding.name) == "copy" && text(initializer) == "self.copy()")));
+    assert!(facts.bindings().iter().any(|binding| matches!(binding.kind, rift_syntax::StaticBindingKind::RustValue { initializer, .. } if text(binding.name) == "copy" && text(initializer) == "self.copy()")));
 }
 
 #[test]

@@ -72,8 +72,24 @@ struct FileModules {
 struct ModuleItem {
     module: Vec<String>,
     /// Whether the configuration can admit the item.
-    active: bool,
+    active: crate::analyzer::module::RustAdmission,
     file: NamedFile,
+}
+
+impl ModuleItem {
+    /// The build of the declaring crate that selects this module.
+    fn key_in(&self, key: &str) -> Option<String> {
+        if self.active.admitted() == Some(false)
+            || (super::test_build::is_test(key) && self.active.test != Some(true))
+        {
+            return None;
+        }
+        Some(if self.active.test_only() {
+            super::test_build::test_key(key)
+        } else {
+            key.to_owned()
+        })
+    }
 }
 
 /// The file a `mod` item names, as far as its own file states it.
@@ -116,7 +132,7 @@ impl FileModules {
                 );
                 Some(ModuleItem {
                     module,
-                    active: !file.inactive(symbol.item_range),
+                    active: file.item_admission(symbol.item_range.start),
                     file: NamedFile::of(file, symbol).unwrap_or(NamedFile::Unknown),
                 })
             })
@@ -159,7 +175,7 @@ fn path_bytes(path: &[String]) -> usize {
 
 impl NamedFile {
     fn of(file: &File<'_>, symbol: &SyntaxSymbol) -> Option<Self> {
-        if file.conditional(symbol.item_range) {
+        if file.item_admission(symbol.item_range.start).admitted() != Some(true) {
             return None;
         }
         let inline = inline_modules(file, symbol)?;
@@ -368,7 +384,7 @@ impl ModuleSelection {
 
     /// The crate key of the module that declares this placement. Below a shared
     /// file, its nearest declaring ancestor with a physical placement supplies it.
-    pub(super) fn projected_key(&self, path: &ProjectPath, module: &[String]) -> Option<&String> {
+    pub(super) fn projected_key(&self, path: &ProjectPath, module: &[String]) -> Option<String> {
         let name = module.first()?;
         for length in (2..=module.len()).rev() {
             let Some(at) = self.modules.get(&module[..length]) else {
@@ -379,25 +395,30 @@ impl ModuleSelection {
             }
             let mut selected = None;
             for parent in &at.declarers {
-                if length == module.len()
-                    && !self.files.get(parent)?.items.iter().any(|item| {
-                        item.active
-                            && item.module == module
-                            && item.file.among(&[path]) == Some(path.as_str())
-                    })
-                {
-                    continue;
-                }
-                let [key] = self.keys.get(parent)?.as_slice() else {
-                    return None;
-                };
-                if !key.strip_prefix(name)?.starts_with('@')
-                    || selected.replace(key).is_some_and(|earlier| earlier != key)
-                {
-                    return None;
+                let items = self.files.get(parent)?.items.iter().filter(|item| {
+                    item.module == module[..length]
+                        && (length < module.len()
+                            || item.file.among(&[path]) == Some(path.as_str()))
+                });
+                for item in items {
+                    let key = match self.keys.get(parent).map(Vec::as_slice) {
+                        None => name,
+                        Some([key]) => key,
+                        Some(_) => return None,
+                    };
+                    let Some(key) = item.key_in(key) else {
+                        continue;
+                    };
+                    if key != *name && !key.strip_prefix(name)?.starts_with('@') {
+                        return None;
+                    }
+                    if selected.as_ref().is_some_and(|earlier| earlier != &key) {
+                        return None;
+                    }
+                    selected = Some(key);
                 }
             }
-            return selected;
+            return selected.filter(|key| key != name);
         }
         None
     }
@@ -594,15 +615,11 @@ impl ModuleSelection {
                 .get(declarer)
                 .filter(|_| !self.left_out.contains(declarer))
                 .map_or_else(|| vec![library.to_owned()], Clone::clone);
-            for item in stated
-                .items
-                .iter()
-                .filter(|item| item.active && item.module == module)
-            {
+            for item in stated.items.iter().filter(|item| item.module == module) {
                 let selected = item.file.among(paths);
-                for key in &reached {
+                for key in reached.iter().filter_map(|key| item.key_in(key)) {
                     let selection = selections
-                        .entry(key.clone())
+                        .entry(key)
                         .or_insert_with(|| Some(BTreeSet::new()));
                     match (selection.as_mut(), selected) {
                         (Some(files), Some(path)) => {
@@ -614,7 +631,9 @@ impl ModuleSelection {
             }
         }
         let mut admitted = BTreeMap::<_, BTreeSet<String>>::new();
-        if let &[path] = paths {
+        if let &[path] = paths
+            && (!selections.is_empty() || declarers.is_empty())
+        {
             // A sole physical file needs no choice to be admitted. A crate can
             // still select a projection of a different file at this module path.
             admitted.insert(path, BTreeSet::new());

@@ -16,23 +16,89 @@ pub(super) struct Visible<'source> {
     /// Whether its trait is known to be in scope, and its implementation to be for the
     /// type the call is written with.
     pub(super) is_known: bool,
+    pub(super) scope_only: bool,
 }
 
-/// The method `select` takes of `candidates`. Where it takes another one of those that
-/// `is_known` holds for alone, the others decide, and there is no answer.
+/// Leaves out the defaults that are not known to apply, where an implementation writes a
+/// method of the name: such a default is not the answer, and it refuses none. `read` gives
+/// whether a method of the package is known to apply, and the method.
+pub(super) fn leave_out_open_defaults<'source, T>(
+    candidates: &mut Vec<T>,
+    read: impl Fn(&T) -> Option<(bool, Method<'source>)>,
+) {
+    let is_written =
+        |candidate: &T| read(candidate).is_some_and(|(_, method)| !method.is_default());
+    if candidates.iter().any(is_written) {
+        candidates.retain(|candidate| {
+            read(candidate).is_none_or(|(is_known, method)| is_known || !method.is_default())
+        });
+    }
+}
+
+/// The method `select` takes of `candidates`. Where it takes another one of those that are
+/// known to apply alone, the others decide, and there is no answer. A default does not
+/// decide so against a method that an implementation writes.
 pub(super) fn settled<'source, T>(
     candidates: &[T],
-    is_known: impl Fn(&T) -> bool,
+    visible: impl Fn(&T) -> &Visible<'source>,
     mut select: impl FnMut(&[&T]) -> Option<Method<'source>>,
 ) -> Option<Method<'source>> {
     let all = candidates.iter().collect::<Vec<_>>();
     let chosen = select(&all)?;
-    let known = candidates.iter().filter(|candidate| is_known(candidate));
-    let known = known.collect::<Vec<_>>();
-    if known.is_empty() || known.len() == all.len() {
+    let known = candidates
+        .iter()
+        .filter(|candidate| visible(candidate).is_known)
+        .collect::<Vec<_>>();
+    let is_open = known
+        .iter()
+        .any(|candidate| chosen.is_default() || !visible(candidate).method.is_default());
+    if !is_open || known.len() == all.len() {
         return Some(chosen);
     }
     select(&known).filter(|method| same_declaration(method.target, chosen.target))
+}
+
+/// Implementations that use the same trait body name one source declaration.
+pub(super) fn distinct_defaults<'source>(
+    methods: impl IntoIterator<Item = Method<'source>>,
+) -> Vec<Method<'source>> {
+    let mut selected = Vec::new();
+    for method in methods {
+        let repeated = method.is_default()
+            && selected.iter().any(|other: &Method<'source>| {
+                other.is_default() && same_declaration(other.target, method.target)
+            });
+        if !repeated {
+            selected.push(method);
+        }
+    }
+    selected
+}
+
+/// An unknown scope cannot displace one known trait at the same receiver form.
+pub(super) fn known_trait_method<'source>(
+    candidates: &[Visible<'source>],
+) -> Option<Method<'source>> {
+    let mut known = candidates
+        .iter()
+        .filter(|candidate| candidate.is_known && !candidate.is_inherent);
+    let chosen = known.next()?;
+    if known.next().is_some() {
+        return None;
+    }
+    let form = super::self_kind(chosen.method.target)?;
+    if matches!(form, super::SelfKind::Other | super::SelfKind::Absent) {
+        return None;
+    }
+    candidates
+        .iter()
+        .filter(|candidate| !candidate.is_known)
+        .all(|candidate| {
+            candidate.scope_only
+                && !candidate.is_inherent
+                && super::self_kind(candidate.method.target) == Some(form)
+        })
+        .then_some(chosen.method)
 }
 
 impl<'source> Namespaces<'source> {
@@ -45,13 +111,27 @@ impl<'source> Namespaces<'source> {
         declared: Target<'source>,
         work: &mut Work,
     ) -> Option<bool> {
-        if !self.available(declared) {
+        let declaring = self.source_files.naming(declared)?;
+        if declaring.inactive(declared.symbol.item_range) {
             return Some(false);
         }
+        let is_admitted = self.available(declared);
         let module = self.module(file, position, work)?;
         let scope = self.module_scope(file, position, work)?;
         let inner = work.rust_owners.import_scope(file, scope, position);
-        if let Some(known) = work.rust_owners.trait_scope(file, scope, inner, declared) {
+        let test = module
+            .first()
+            .is_some_and(|key| super::test_build::is_test(key));
+        if test
+            && self.reader_path(file, position, declared)?.first() == module.first()
+            && !self.in_test_build(declared)
+        {
+            return Some(false);
+        }
+        if let Some(known) = work
+            .rust_owners
+            .trait_scope(file, scope, inner, declared, test)
+        {
             return known;
         }
         let name = declared.symbol.name.as_str();
@@ -61,14 +141,19 @@ impl<'source> Namespaces<'source> {
             .iter()
             .filter(|import| {
                 import.scope.contains(position)
-                    && self.module(file, import.range.start, &mut Work::new()) == Some(module)
+                    && file.visible_from(import.range, position)
+                    && self
+                        .module(file, import.range.start, &mut Work::new())
+                        .is_some_and(|path| super::test_build::same_module(path, module))
             })
             .collect::<Vec<_>>();
         // A file that several crates compile has a module in each, and `file` is read in one.
         let is_beside = if declared.file.path == file.document.path {
-            self.module(file, declared.symbol.item_range.start, work) == Some(module)
+            self.module(file, declared.symbol.item_range.start, work)
+                .is_some_and(|path| super::test_build::same_module(path, module))
         } else {
-            self.module_of(declared, work) == Some(module)
+            self.module_of(declared, work)
+                .is_some_and(|path| super::test_build::same_module(path, module))
         };
         let answer = if is_beside {
             // A trait declared in a body has no path of its module.
@@ -123,8 +208,10 @@ impl<'source> Namespaces<'source> {
                 (false, false) => Some(false),
             }
         };
+        // A trait the configuration leaves open is never certain to be in scope.
+        let answer = answer.filter(|is_in_scope| is_admitted || !is_in_scope);
         work.rust_owners
-            .keep_trait_scope(file, scope, inner, declared, answer);
+            .keep_trait_scope(file, scope, inner, declared, test, answer);
         answer
     }
 
@@ -160,22 +247,32 @@ impl<'source> Namespaces<'source> {
         let mut has_fit = false;
         for method in methods {
             work.charge();
-            let declared = self.source_files.naming(method.target)?;
-            let mut is_known = self.available(method.target);
-            let mut is_inherent = true;
+            let declared = self.method_file(method)?;
+            let mut is_known = self.available(method.target) && !method.conditional;
+            let mut scope_only = false;
+            let otherwise_known = is_known;
+            let implemented = if let Some(trait_) = method.provided {
+                vec![Some(trait_)]
+            } else {
+                self.implemented_traits(&method)?
+                    .map(|edge| {
+                        self.edge_type_target(declared, edge.target, work)
+                            .filter(|target| RustSymbolKind::Trait.matches(target.symbol.kind))
+                    })
+                    .collect()
+            };
+            let is_inherent = implemented.is_empty();
             let mut is_in_scope = true;
-            for edge in self.implemented_traits(&method)? {
-                is_inherent = false;
-                // The scope of a trait that no selected source declares is not read.
-                let implemented = self
-                    .edge_type_target(declared, edge.target, work)
-                    .filter(|target| RustSymbolKind::Trait.matches(target.symbol.kind));
+            let mut identities_known = true;
+            for implemented in implemented {
+                identities_known &= implemented.is_some();
                 let scope = implemented.and_then(|implemented| {
                     if self.is_implemented_around(file, position, implemented, work) {
                         return Some(true);
                     }
                     self.trait_in_scope(file, position, implemented, work)
                 });
+                scope_only |= scope.is_none();
                 is_known &= scope.is_some();
                 is_in_scope &= scope != Some(false);
             }
@@ -193,6 +290,11 @@ impl<'source> Namespaces<'source> {
                 method,
                 is_inherent,
                 is_known: is_known && fit.is_some() && !is_unfit,
+                scope_only: scope_only
+                    && otherwise_known
+                    && identities_known
+                    && fit.is_some()
+                    && !is_unfit,
             });
         }
         // One type can be written in two ways, so different arguments alone refuse no method.
@@ -209,12 +311,18 @@ impl<'source> Namespaces<'source> {
         methods: Vec<Method<'source>>,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        let candidates = self.visible_methods(at, methods, work)?;
-        let is_known = |candidate: &Visible<'source>| candidate.is_known;
-        let method = settled(&candidates, is_known, |candidates| {
-            let candidates = candidates.iter().map(|candidate| **candidate);
-            self.selected_method(at, &candidates.collect::<Vec<_>>(), work)
-        })?;
+        let mut candidates = self.visible_methods(at, methods, work)?;
+        leave_out_open_defaults(&mut candidates, |candidate| {
+            Some((candidate.is_known, candidate.method))
+        });
+        let method = settled(
+            &candidates,
+            |candidate| candidate,
+            |candidates| {
+                let candidates = candidates.iter().map(|candidate| **candidate);
+                self.selected_method(at, &candidates.collect::<Vec<_>>(), work)
+            },
+        )?;
         self.reached(at.0, at.1, method, work)
     }
 
@@ -227,15 +335,18 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<Method<'source>> {
         let of_kind = |is_inherent: bool| {
-            let methods = candidates.iter();
+            let methods = candidates
+                .iter()
+                .filter(|candidate| candidate.is_known)
+                .chain(candidates.iter().filter(|candidate| !candidate.is_known));
             let methods = methods.filter(|candidate| candidate.is_inherent == is_inherent);
-            methods
-                .map(|candidate| candidate.method)
-                .collect::<Vec<_>>()
+            distinct_defaults(methods.map(|candidate| candidate.method))
         };
         match (of_kind(true).as_slice(), of_kind(false).as_slice()) {
             ([method], _) | ([], [method]) => Some(*method),
-            ([], methods) => enclosing_method(at.0, at.1, methods),
+            ([], methods) => {
+                enclosing_method(at.0, at.1, methods).or_else(|| known_trait_method(candidates))
+            }
             (methods, _) => self.method_for_arguments(at, methods, work),
         }
     }
@@ -253,6 +364,6 @@ impl<'source> Namespaces<'source> {
         let visibility = target.symbol.visibility.as_deref();
         let is_visible = visibility.is_none_or(|written| RustKeyword::Pub.matches(written))
             || self.declaration_visible(file, position, target, work);
-        (is_visible && self.available(target)).then_some(target)
+        (is_visible && self.available(target) && !method.conditional).then_some(target)
     }
 }

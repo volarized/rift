@@ -567,7 +567,7 @@ impl Kinds {
         };
         for binding in &mut facts.bindings {
             let typed = match binding.kind {
-                StaticBindingKind::RustValue { initializer } => holds(initializer.start),
+                StaticBindingKind::RustValue { initializer, .. } => holds(initializer.start),
                 StaticBindingKind::RustReceiver { .. } => false,
                 _ => continue,
             };
@@ -806,16 +806,22 @@ impl Kinds {
             .or_else(|| self.struct_value(syntax_element))
             .and_then(|value_type| self.named_type(value_type));
         let value = syntax_element.child_by_field_id(self.value);
+        let mut cursor = syntax_element.walk();
+        let mutable = syntax_element
+            .named_children(&mut cursor)
+            .any(|element| element.kind_id() == self.mutable_specifier);
         let kind = match (value_type, value) {
             (Some(value_type), _) => StaticBindingKind::RustReceiver {
                 type_path: byte_range(value_type)?,
             },
             (None, Some(value)) if value.kind_id() == self.functions[2] => StaticBindingKind::Local,
-            (None, Some(value)) => self
-                .record_initializer(value, facts)?
-                .map_or(StaticBindingKind::Shadow, |initializer| {
-                    StaticBindingKind::RustValue { initializer }
-                }),
+            (None, Some(value)) => self.record_initializer(value, facts)?.map_or(
+                StaticBindingKind::Shadow,
+                |initializer| StaticBindingKind::RustValue {
+                    initializer,
+                    mutable,
+                },
+            ),
             (None, None) => StaticBindingKind::Shadow,
         };
         let available_from = if is_let {

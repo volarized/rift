@@ -14,7 +14,8 @@ use rift_syntax::{ByteRange, RustKeyword, RustStdName, RustSymbolKind, StaticBin
 use super::references::split_top_level;
 use super::{
     Around, Method, Namespace, Namespaces, SelfKind, TableName, inner_value, is_type_binding,
-    is_value_binding, path_segments, receiver_form, reference_operand, self_kind, structural_owner,
+    is_value_binding, path_segments, receiver_form, reference_operand, same_declaration, self_kind,
+    structural_owner,
 };
 use crate::static_resolution::external::{RUST_RUNTIME_CRATES, rust_prelude};
 use crate::static_resolution::{Binding, File, Target, Work};
@@ -212,6 +213,8 @@ struct Comparison<'index, 'source> {
 
 /// A method the probes can take, with the type of its `self`.
 struct Candidate<'source> {
+    is_known: bool,
+    scope_only: bool,
     receiver: Probed,
     inherent: bool,
     /// Absent for a method of the standard library.
@@ -243,7 +246,7 @@ impl<'source> Namespaces<'source> {
         let mut fits = Vec::new();
         for method in methods {
             work.charge();
-            let declared = self.source_files.naming(method.target)?;
+            let declared = self.method_file(*method)?;
             let header = arguments_after(declared, method.implementation.type_path, work)?;
             let fit = self.header_fit(&arguments, (declared, header), work)?;
             fits.push((fit, *method));
@@ -259,7 +262,7 @@ impl<'source> Namespaces<'source> {
         method: Method<'source>,
         work: &mut Work,
     ) -> Option<Fit> {
-        let declared = self.source_files.naming(method.target)?;
+        let declared = self.method_file(method)?;
         let implementation = method.implementation;
         let Some(header) = arguments_after(declared, implementation.type_path, work) else {
             return Some(Fit::FULL);
@@ -710,6 +713,8 @@ impl<'source> Namespaces<'source> {
             for name in &names.names {
                 for references in standard::receivers(name, member) {
                     candidates.push(Candidate {
+                        is_known: true,
+                        scope_only: false,
                         receiver: Probed {
                             references: references.to_vec(),
                             base,
@@ -720,7 +725,7 @@ impl<'source> Namespaces<'source> {
                 }
             }
         }
-        if self.referent(owner).is_none() && candidates.is_empty() {
+        if receiver.is_none() && self.referent(owner).is_none() && candidates.is_empty() {
             return self.inherent_method(file, position, (owner, member), site, work);
         }
         let mut references = Vec::new();
@@ -734,7 +739,11 @@ impl<'source> Namespaces<'source> {
         }
         let written = &bases.first()?.references;
         references.extend(written.iter().copied());
-        self.package_candidates((owner, member), written, &mut candidates)?;
+        let at = (file, position, site);
+        self.package_candidates(at, (owner, member), written, &mut candidates, work)?;
+        super::trait_scope::leave_out_open_defaults(&mut candidates, |candidate| {
+            candidate.method.map(|method| (candidate.is_known, method))
+        });
         let mut probed = Vec::new();
         for (base, declared) in bases.iter().enumerate() {
             let mut references = if base == 0 {
@@ -754,11 +763,8 @@ impl<'source> Namespaces<'source> {
                 references.remove(0);
             }
         }
-        let target = probe(file, position, &probed, &candidates)?.target;
-        (target.symbol.visibility.as_deref() == Some(RustKeyword::Pub.as_str())
-            || self.declaration_visible(file, position, target, work)
-            || target.symbol.visibility.is_none())
-        .then_some(target)
+        let method = probe(file, position, &probed, &candidates)?;
+        self.reached(file, position, method, work)
     }
 
     /// Whether `Self::member` in an implementation for `owner` is an inherent method of the
@@ -783,9 +789,11 @@ impl<'source> Namespaces<'source> {
     /// The package methods `member` of a structural owner, and of its nominal referent.
     fn package_candidates(
         &self,
+        at: CallPlace<'_, 'source>,
         (owner, member): (Target<'source>, &str),
         written: &[Reference],
         candidates: &mut Vec<Candidate<'source>>,
+        work: &mut Work,
     ) -> Option<()> {
         let unique = owner.symbol.name.starts_with("&mut");
         let mut owners = Vec::new();
@@ -808,21 +816,20 @@ impl<'source> Namespaces<'source> {
         }
         let mut visited = std::collections::BTreeSet::new();
         for (owner, is_written) in owners {
-            let Some(mut path) = self.key_path(owner) else {
+            let Some(mut path) = self.reader_path(at.0, at.1, owner) else {
                 continue;
             };
             if !visited.insert(path.clone()) {
                 continue;
             }
             path.push(member.to_owned());
-            for method in self.methods_at(&path) {
-                if !self.available(method.target) {
-                    return None;
-                }
+            for visible in self.visible_methods(at, self.methods_at(&path), work)? {
+                let method = visible.method;
                 let mut references = match self_kind(method.target)? {
                     SelfKind::Value => Vec::new(),
                     SelfKind::Shared => vec![Reference::Shared],
                     SelfKind::Unique => vec![Reference::Unique],
+                    SelfKind::Other if method.is_default() => continue,
                     SelfKind::Other => return None,
                     SelfKind::Absent => continue,
                 };
@@ -830,11 +837,13 @@ impl<'source> Namespaces<'source> {
                     references.extend(written.iter().copied());
                 }
                 candidates.push(Candidate {
+                    is_known: visible.is_known,
+                    scope_only: visible.scope_only,
                     receiver: Probed {
                         references,
                         base: 0,
                     },
-                    inherent: self.implemented_traits(&method)?.next().is_none(),
+                    inherent: visible.is_inherent,
                     method: Some(method),
                 });
             }
@@ -1030,7 +1039,7 @@ fn declared_references(
             return None;
         };
         match binding.kind {
-            StaticBindingKind::RustValue { initializer } => receiver = initializer,
+            StaticBindingKind::RustValue { initializer, .. } => receiver = initializer,
             StaticBindingKind::RustReceiver { .. } if RustKeyword::SelfValue.matches(name) => {
                 return match receiver_form(file.document.source, binding)? {
                     SelfKind::Value => Some(Vec::new()),
@@ -1054,11 +1063,37 @@ fn declared_references(
 }
 
 /// The method the first probe with a candidate takes.
+///
+/// A method that an implementation writes is taken also where the scope of its trait is not
+/// read, before another package method or one of the standard library at a later step. A
+/// default is taken only where the candidates that are certain give it too.
 fn probe<'source>(
     file: &File<'source>,
     position: u64,
     probed: &[Probed],
     candidates: &[Candidate<'source>],
+) -> Option<Method<'source>> {
+    let all = candidates.iter().collect::<Vec<_>>();
+    let chosen = probe_choices(file, position, probed, &all)?;
+    if !chosen.is_default() {
+        return Some(chosen);
+    }
+    let known = candidates
+        .iter()
+        .filter(|candidate| candidate.is_known)
+        .collect::<Vec<_>>();
+    if known.is_empty() || known.len() == all.len() {
+        return Some(chosen);
+    }
+    probe_choices(file, position, probed, &known)
+        .filter(|method| same_declaration(method.target, chosen.target))
+}
+
+fn probe_choices<'source>(
+    file: &File<'source>,
+    position: u64,
+    probed: &[Probed],
+    candidates: &[&Candidate<'source>],
 ) -> Option<Method<'source>> {
     for probed in probed {
         for borrowed in [None, Some(Reference::Shared), Some(Reference::Unique)] {
@@ -1077,17 +1112,30 @@ fn probe<'source>(
                 continue;
             }
             let of = |inherent: bool| {
-                taken
-                    .iter()
-                    .filter(move |candidate| candidate.inherent == inherent)
-                    .filter_map(|candidate| candidate.method)
-                    .collect::<Vec<_>>()
+                super::trait_scope::distinct_defaults(
+                    taken
+                        .iter()
+                        .filter(|candidate| candidate.is_known)
+                        .chain(taken.iter().filter(|candidate| !candidate.is_known))
+                        .filter(move |candidate| candidate.inherent == inherent)
+                        .filter_map(|candidate| candidate.method),
+                )
             };
             let standard = taken.iter().any(|candidate| candidate.method.is_none());
             return match (of(true).as_slice(), of(false).as_slice()) {
                 ([], _) if standard => None,
                 ([method], _) | ([], [method]) => Some(*method),
-                ([], methods) => enclosing_method(file, position, methods),
+                ([], methods) => enclosing_method(file, position, methods).or_else(|| {
+                    let visible = taken.iter().filter_map(|candidate| {
+                        Some(super::trait_scope::Visible {
+                            method: candidate.method?,
+                            is_known: candidate.is_known,
+                            scope_only: candidate.scope_only,
+                            is_inherent: candidate.inherent,
+                        })
+                    });
+                    super::trait_scope::known_trait_method(&visible.collect::<Vec<_>>())
+                }),
                 _ => None,
             };
         }
@@ -1103,7 +1151,7 @@ pub(super) fn enclosing_method<'source>(
     methods: &[Method<'source>],
 ) -> Option<Method<'source>> {
     let mut enclosing = methods.iter().filter(|method| {
-        method.target.file.path == file.document.path
+        method.implementation_file == file.document.path.as_str()
             && method.implementation.range.contains(position)
     });
     let first = enclosing.next()?;

@@ -18,6 +18,7 @@ use rift_syntax::{
 use serde::Deserialize;
 use unicode_normalization::UnicodeNormalization;
 
+use self::configuration::Admission;
 use self::file_rows::FileRows;
 use self::local_declarations::{LocalDeclaration, LocalDeclarations};
 use crate::ModulePlacementInput;
@@ -1150,7 +1151,7 @@ fn place_implementations(
     selected: &[super::SelectedFile<'_>],
     assigned: &BTreeMap<String, Vec<String>>,
     configurations: &configuration::Configurations<'_>,
-    admitted: &BTreeMap<String, Option<bool>>,
+    admitted: &BTreeMap<String, Admission>,
     (shared, kept): (
         &BTreeMap<String, Vec<SharedRustModule>>,
         &std::collections::BTreeSet<String>,
@@ -1407,32 +1408,28 @@ fn module_admission(
     declaring: &BTreeMap<String, Vec<(String, Declaring)>>,
     mixed: &std::collections::BTreeSet<String>,
     depth_max: usize,
-) -> BTreeMap<String, Option<bool>> {
-    let mut admitted = BTreeMap::<String, Option<bool>>::new();
+) -> BTreeMap<String, Admission> {
+    let mut admitted = BTreeMap::<String, Admission>::new();
     // Each pass settles at least one more module depth; module files bound the passes.
     for _ in 0..=depth_max {
         let mut changed = false;
         for (child, items) in declaring {
-            let mut status = Some(false);
+            let mut status = Admission::both(Some(false));
             for (parent, item) in items {
                 let parent_status = if declaring.contains_key(parent) {
                     let Some(parent_status) = admitted.get(parent) else {
-                        status = None;
+                        status = status.either(Admission::default());
                         continue;
                     };
                     *parent_status
                 } else {
-                    Some(true)
+                    Admission::both(Some(true))
                 };
                 let (Declaring::Item(_, item_status) | Declaring::Known(item_status)) = *item;
-                status = match (status, and(parent_status, item_status)) {
-                    (_, Some(true)) | (Some(true), _) => Some(true),
-                    (Some(false), Some(false)) => Some(false),
-                    _ => None,
-                };
+                status = status.either(item_status.inside(parent_status));
             }
             if mixed.contains(child) {
-                status = and(status, None);
+                status = status.inside(Admission::default());
             }
             if admitted.get(child) != Some(&status) {
                 admitted.insert(child.clone(), status);
@@ -1449,16 +1446,8 @@ fn module_admission(
 /// What declares a module file in its parent, with whether the configuration admits it: an
 /// ordinary `mod` item, or a conditional item chain branch.
 enum Declaring {
-    Item(rift_syntax::ByteRange, Option<bool>),
-    Known(Option<bool>),
-}
-
-fn and(left: Option<bool>, right: Option<bool>) -> Option<bool> {
-    match (left, right) {
-        (Some(false), _) | (_, Some(false)) => Some(false),
-        (Some(true), Some(true)) => Some(true),
-        _ => None,
-    }
+    Item(rift_syntax::ByteRange, Admission),
+    Known(Admission),
 }
 
 /// Whether this file leaves no module source hidden from the library walk.
@@ -2968,7 +2957,7 @@ struct CargoLibrary {
 }
 
 type AssignedModules = BTreeMap<String, Vec<String>>;
-type AdmittedModules = BTreeMap<String, Option<bool>>;
+type AdmittedModules = BTreeMap<String, Admission>;
 
 // Resolves only original public bindings against this inventory's admitted declarations.
 #[rift_tracing::timed("analysis.rust_prepare_exports", component = "analysis")]
@@ -3112,7 +3101,7 @@ fn local_exports(
 /// Configuration admission of captured items, including their module file's admission.
 struct Modules<'configuration, 'input> {
     configurations: &'configuration configuration::Configurations<'input>,
-    admitted: &'configuration BTreeMap<String, Option<bool>>,
+    admitted: &'configuration BTreeMap<String, Admission>,
 }
 
 /// The first byte of `range`, which no item inside it starts before.
@@ -3126,26 +3115,16 @@ const fn first(range: rift_syntax::ByteRange) -> rift_syntax::ByteRange {
 impl Modules<'_, '_> {
     /// The admission of the declarations that reach the module file at `path`; a file no
     /// ordinary item declares is admitted.
-    fn reached(&self, path: &str) -> Option<bool> {
-        self.admitted.get(path).copied().unwrap_or(Some(true))
+    fn reached(&self, path: &str) -> Admission {
+        self.admitted
+            .get(path)
+            .copied()
+            .unwrap_or(Admission::both(Some(true)))
     }
 
     /// The admission of a module file itself; a file no ordinary item declares is admitted.
     fn file(&self, file: &super::SelectedFile<'_>) -> Option<bool> {
-        let module = self
-            .admitted
-            .get(file.path.as_str())
-            .copied()
-            .unwrap_or(Some(true));
-        let scope = file_scope(file.source)?;
-        and(
-            module,
-            self.configurations.file(file.path.as_str()).admitted(
-                file.syntax,
-                file.source,
-                first(scope),
-            ),
-        )
+        self.admitted(file, first(file_scope(file.source)?))
     }
 
     /// The admission of a module item: its own attributes and, for an inline module, the
@@ -3155,11 +3134,13 @@ impl Modules<'_, '_> {
         file: &super::SelectedFile<'_>,
         symbol: &rift_syntax::SyntaxSymbol,
     ) -> Option<bool> {
-        let item = self.declared(file, symbol.item_range);
-        match symbol.body_range {
-            Some(body) => and(item, self.declared(file, body)),
-            None => item,
+        let configuration = self.configurations.file(file.path.as_str());
+        let declared = |range| configuration.admission(file.syntax, file.source, first(range));
+        let mut item = declared(symbol.item_range).inside(self.reached(file.path.as_str()));
+        if let Some(body) = symbol.body_range {
+            item = item.inside(declared(body));
         }
+        item.admitted()
     }
 
     /// The admission of a declaration itself, whatever the conditions of its contents.
@@ -3176,17 +3157,11 @@ impl Modules<'_, '_> {
         file: &super::SelectedFile<'_>,
         range: rift_syntax::ByteRange,
     ) -> Option<bool> {
-        let module = self
-            .admitted
-            .get(file.path.as_str())
-            .copied()
-            .unwrap_or(Some(true));
-        and(
-            module,
-            self.configurations
-                .file(file.path.as_str())
-                .admitted(file.syntax, file.source, range),
-        )
+        self.configurations
+            .file(file.path.as_str())
+            .admission(file.syntax, file.source, range)
+            .inside(self.reached(file.path.as_str()))
+            .admitted()
     }
 }
 

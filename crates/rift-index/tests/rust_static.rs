@@ -1771,8 +1771,21 @@ fn test_rust_alternative_path_modules_keep_every_declaration_identity() {
     }
     // Inactive alternatives contribute no resolved facts, and the unrelated `item::Item`
     // keeps its own identity.
+    let mut inactive = vec!["src/other.rs", "src/second.rs"];
     for edge in owned_occurrences(&index) {
         let unit = occurrence_support::binding(&edge.source).unit().to_string();
+        // Each inactive file still states that Item contains value.
+        if let Some(at) = inactive.iter().position(|path| unit.ends_with(path)) {
+            assert_eq!(edge.kinds, [EdgeKind::Contains]);
+            let owner = occurrence_owner(&edge).as_str();
+            assert!(owner.ends_with("#Item"));
+            assert_eq!(
+                edge.target.candidate.owner.as_str(),
+                format!("{owner}/value")
+            );
+            inactive.remove(at);
+            continue;
+        }
         assert!(
             !unit.ends_with("other.rs") && !unit.ends_with("second.rs"),
             "fact from an inactive alternative: {edge:?}"
@@ -1782,6 +1795,7 @@ fn test_rust_alternative_path_modules_keep_every_declaration_identity() {
                 || edge.kinds[0] == EdgeKind::Contains
         );
     }
+    assert!(inactive.is_empty(), "{inactive:?}");
 }
 
 const PLAIN_MANIFEST: &str = "[package]\nname='fixture'\nversion='0.1.0'\n";
@@ -2196,8 +2210,26 @@ fn test_rust_modules_declared_by_a_conditional_chain_keep_identities() {
         "/fixture/group/base#read",
         "/fixture/group/base#Item"
     ));
+    let mut inactive = vec![
+        "src/group/alt.rs",
+        "src/chain/first.rs",
+        "src/chain/second.rs",
+        "src/chain/third.rs",
+    ];
     for edge in owned_occurrences(&index) {
         let unit = occurrence_support::binding(&edge.source).unit().to_string();
+        // Each inactive file still states that Item contains value.
+        if let Some(at) = inactive.iter().position(|path| unit.ends_with(path)) {
+            assert_eq!(edge.kinds, [EdgeKind::Contains]);
+            let owner = occurrence_owner(&edge).as_str();
+            assert!(owner.ends_with("#Item"));
+            assert_eq!(
+                edge.target.candidate.owner.as_str(),
+                format!("{owner}/value")
+            );
+            inactive.remove(at);
+            continue;
+        }
         assert!(
             !unit.ends_with("group/alt.rs") && !unit.contains("src/chain/"),
             "fact from a branch the configuration does not select: {edge:?}"
@@ -2214,6 +2246,7 @@ fn test_rust_modules_declared_by_a_conditional_chain_keep_identities() {
             "endpoint in a branch the configuration does not select: {edge:?}"
         );
     }
+    assert!(inactive.is_empty(), "{inactive:?}");
 }
 
 #[test]
@@ -3001,47 +3034,60 @@ fn test_rust_target_conditions_on_modules_keep_every_row_of_the_active_target() 
     let inline = rows(&format!("pub mod m {{ {module} }}"), "");
     let root = rows(&module, "");
     assert!(!file.is_empty() && !inline.is_empty() && !root.is_empty());
+    let conditioned = |condition: &str| {
+        let each = ITEMS
+            .map(|item| format!("#[cfg({condition})] {item}"))
+            .join("\n");
+        [
+            rows(&format!("#[cfg({condition})] pub mod m;"), &module),
+            rows("pub mod m;", &format!("#![cfg({condition})]\n{module}")),
+            rows(&format!("#[cfg({condition})] pub mod m {{ {module} }}"), ""),
+            rows(&format!("#![cfg({condition})]\n{module}"), ""),
+            rows(&each, ""),
+        ]
+    };
     for condition in [
         host.to_owned(),
         format!("any({host}, custom)"),
         "not(target_arch = \"wasm32\")".to_owned(),
         format!("all(feature = \"std\", {host})"),
     ] {
-        let each = ITEMS
-            .map(|item| format!("#[cfg({condition})] {item}"))
-            .join("\n");
-        for (found, expected) in [
-            (
-                rows(&format!("#[cfg({condition})] pub mod m;"), &module),
-                &file,
-            ),
-            (
-                rows("pub mod m;", &format!("#![cfg({condition})]\n{module}")),
-                &file,
-            ),
-            (
-                rows(&format!("#[cfg({condition})] pub mod m {{ {module} }}"), ""),
-                &inline,
-            ),
-            (rows(&format!("#![cfg({condition})]\n{module}"), ""), &root),
-            (rows(&each, ""), &root),
-        ] {
-            assert_eq!(&found, expected, "{condition}");
+        let active = [&file, &file, &inline, &root, &root];
+        for (found, expected) in conditioned(&condition).iter().zip(active) {
+            assert_eq!(found, expected, "{condition}");
         }
     }
+    // Only physical containment survives. The mod item in another file
+    // and the implementation of Shape both require module resolution.
+    let contains = |module: &str, from: &str, to: &str| {
+        let path = format!("rift://symbol/rust/fixture{module}");
+        (
+            EdgeKind::Contains,
+            format!("{path}{from}"),
+            format!("{path}{to}"),
+        )
+    };
+    let nested = |module: &str| {
+        [
+            contains(module, "#Shape", "#Shape/area"),
+            contains(module, "#Square", "#Square/side"),
+        ]
+    };
+    let [area, side] = nested("/m");
+    let inactive_inline = [
+        contains("/m", "", "#Shape"),
+        area,
+        contains("/m", "", "#Square"),
+        side,
+        contains("/m", "", "#helper"),
+    ];
     for condition in [other.to_owned(), format!("all(feature = \"std\", {other})")] {
-        let each = ITEMS
-            .map(|item| format!("#[cfg({condition})] {item}"))
-            .join("\n");
-        for found in [
-            rows(&format!("#[cfg({condition})] pub mod m;"), &module),
-            rows("pub mod m;", &format!("#![cfg({condition})]\n{module}")),
-            rows(&format!("#[cfg({condition})] pub mod m {{ {module} }}"), ""),
-            rows(&format!("#![cfg({condition})]\n{module}"), ""),
-            rows(&each, ""),
-        ] {
-            assert_eq!(found, Vec::new(), "{condition}");
-        }
+        let [file, inner, inline, root, items] = conditioned(&condition);
+        assert_eq!(file, nested("/m"), "{condition}");
+        assert_eq!(inner, nested("/m"), "{condition}");
+        assert_eq!(inline, inactive_inline, "{condition}");
+        assert_eq!(root, nested(""), "{condition}");
+        assert_eq!(items, nested(""), "{condition}");
     }
 }
 

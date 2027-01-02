@@ -35,6 +35,50 @@ fn unproved_read(file: &File<'_>, read: ByteRange) -> bool {
         || file.document.placement.rust_replaced_scope_encloses(read)
 }
 
+/// The parent written in the same project file. Its containment does not depend on
+/// whether the configuration admits either declaration.
+fn authored_parent<'source>(
+    file: &File<'source>,
+    physical: &OnceLock<crate::EnclosingDefinitions<&'source SyntaxSymbol>>,
+    symbol: &SyntaxSymbol,
+) -> Option<Target<'source>> {
+    if !matches!(
+        file.document.placement.origin().location(),
+        Some(rift_core::SourceLocation::Project { .. })
+    ) || RustSymbolKind::Impl.matches(symbol.kind)
+        || inherent_member(file, symbol).is_some()
+    {
+        return None;
+    }
+    let container = symbol.container.as_deref()?;
+    // Inactive declarations are absent from name lookup. Use physical
+    // nesting so a different branch with the same name cannot own this item.
+    let parent = if file.inactive(symbol.item_range) {
+        let spans = physical.get_or_init(|| {
+            crate::EnclosingDefinitions::new(
+                file.document
+                    .facts
+                    .symbols()
+                    .iter()
+                    .map(|item| (item.item_range.start, item.item_range.end, item)),
+            )
+        });
+        let range = symbol.item_range;
+        let parent = *spans.resolve(range.start.checked_sub(1)?, range.end)?;
+        if parent.qualified_name != container {
+            return None;
+        }
+        Target {
+            file: file.document,
+            symbol: parent,
+        }
+    } else {
+        file.parent_callable(symbol)
+            .or_else(|| file.qualified_target(container))?
+    };
+    (!RustSymbolKind::Impl.matches(parent.symbol.kind)).then_some(parent)
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ReceiverOwner<'source> {
     /// The owner of a value, with the crate that declares it for the value.
@@ -160,6 +204,7 @@ impl<'source> Index<'source> {
         work: &mut Work,
         rows: &mut StaticResolution,
     ) {
+        self.rust().select_build(file);
         let symbols = file.document.facts.symbols().iter();
         let declared = symbols.filter(|symbol| {
             !(symbol.is_rust_local_binding()
@@ -855,6 +900,7 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
     ) {
         let symbols = file.document.facts.symbols();
+        let physical = OnceLock::new();
         let found = each_site(file, symbols.len(), work, |at, work| {
             let symbol = &symbols[at];
             let mut edges = Vec::new();
@@ -862,6 +908,15 @@ impl<'source> Index<'source> {
                 return edges;
             }
             work.charge();
+            let target = Target {
+                file: file.document,
+                symbol,
+            };
+            let range = symbol.name_range.unwrap_or(symbol.item_range);
+            let written = authored_parent(file, &physical, symbol);
+            if let Some(parent) = written {
+                edges.push(self.rust_edge(file, range, EdgeKind::Contains, parent, target));
+            }
             if file.conditional(symbol.item_range)
                 || self
                     .rust()
@@ -870,12 +925,9 @@ impl<'source> Index<'source> {
             {
                 return edges;
             }
-            let target = Target {
-                file: file.document,
-                symbol,
-            };
-            let range = symbol.name_range.unwrap_or(symbol.item_range);
-            if let Some(parent) = self.rust().container(file, symbol, work) {
+            if written.is_none()
+                && let Some(parent) = self.rust().container(file, symbol, work)
+            {
                 edges.push(self.rust_edge(file, range, EdgeKind::Contains, parent, target));
             }
             if symbol.kinds.contains(&SymbolKind::Callable)
@@ -1159,7 +1211,7 @@ impl<'source> Namespaces<'source> {
                     self.behind_alias(found, |_| Some((file, type_path)), work)
                         .map(|(owner, ended)| ReceiverOwner::Target(owner, ended))
                 }
-                StaticBindingKind::RustValue { initializer } => {
+                StaticBindingKind::RustValue { initializer, .. } => {
                     self.receiver_owner(file, initializer, work)
                 }
                 StaticBindingKind::Shadow => self.closure_parameter_owner(file, binding, work),

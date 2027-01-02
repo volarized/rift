@@ -583,6 +583,8 @@ pub enum StaticBindingKind {
     RustValue {
         /// Authored initializer expression.
         initializer: ByteRange,
+        /// Whether the local can be changed through a mutable borrow.
+        mutable: bool,
     },
 }
 
@@ -747,7 +749,7 @@ impl StaticBinding {
         let within = |range: ByteRange| body.start <= range.start && range.end <= body.end;
         let evidence = match self.kind {
             StaticBindingKind::Shadow => true,
-            StaticBindingKind::RustValue { initializer } => within(initializer),
+            StaticBindingKind::RustValue { initializer, .. } => within(initializer),
             _ => false,
         };
         let name = usize::try_from(self.name.start)
@@ -832,16 +834,10 @@ impl StaticBindingKind {
             Self::JvmReceiver { target } => Self::JvmReceiver {
                 target: range(target)?,
             },
-            Self::RustUse { path } => Self::RustUse { path: range(path)? },
-            Self::RustExternCrate { crate_name } => Self::RustExternCrate {
-                crate_name: shift.text(crate_name)?,
-            },
-            Self::RustReceiver { type_path } => Self::RustReceiver {
-                type_path: range(type_path)?,
-            },
-            Self::RustValue { initializer } => Self::RustValue {
-                initializer: range(initializer)?,
-            },
+            Self::RustUse { .. }
+            | Self::RustExternCrate { .. }
+            | Self::RustReceiver { .. }
+            | Self::RustValue { .. } => self.rust_shifted(shift)?,
             Self::Local
             | Self::Shadow
             | Self::TypeScriptInference
@@ -851,6 +847,28 @@ impl StaticBindingKind {
             | Self::PythonNonlocal
             | Self::RustBlockType
             | Self::RustTypeParameter => self,
+        })
+    }
+
+    /// The ranges of a Rust binding moved through `shift`, as [`Self::shifted`] does.
+    fn rust_shifted(self, shift: crate::EditShift) -> Option<Self> {
+        let range = |range: ByteRange| shift.range(range);
+        Some(match self {
+            Self::RustUse { path } => Self::RustUse { path: range(path)? },
+            Self::RustExternCrate { crate_name } => Self::RustExternCrate {
+                crate_name: shift.text(crate_name)?,
+            },
+            Self::RustReceiver { type_path } => Self::RustReceiver {
+                type_path: range(type_path)?,
+            },
+            Self::RustValue {
+                initializer,
+                mutable,
+            } => Self::RustValue {
+                initializer: range(initializer)?,
+                mutable,
+            },
+            _ => return None,
         })
     }
 
@@ -3297,7 +3315,7 @@ impl StaticBinding {
                     && (crate_name == self.name || crate_name.end <= self.name.start)
             }
             StaticBindingKind::RustReceiver { type_path } => valid(type_path),
-            StaticBindingKind::RustValue { initializer } => valid(initializer),
+            StaticBindingKind::RustValue { initializer, .. } => valid(initializer),
             StaticBindingKind::JvmImport { target, .. }
             | StaticBindingKind::JvmReceiver { target } => valid(target),
             StaticBindingKind::Local
