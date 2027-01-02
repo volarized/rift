@@ -1579,6 +1579,39 @@ async fn connect_upstream_for_owner(
     identity: &ProductIdentity,
     executable: &Result<ClientExecutable, RiftError>,
 ) -> Result<RunningService<RoleClient, ()>, RiftError> {
+    connect_upstream_with(root, owner, identity, executable, |spawns, program| {
+        spawn_for_owner(spawns, root, owner, program)
+    })
+    .await
+}
+
+/// Adopts an in-process fixture through the production poll without spawning a child.
+#[cfg(test)]
+pub(crate) async fn connect_serving_for_test(
+    root: &Path,
+    identity: &ProductIdentity,
+) -> Result<RunningService<RoleClient, ()>, RiftError> {
+    tokio::time::timeout(
+        START_WAIT_MAX,
+        connect_upstream_with(
+            root,
+            &SymbolNamespace::Local,
+            identity,
+            &ClientExecutable::current(),
+            |_, _| Ok(()),
+        ),
+    )
+    .await
+    .map_err(|_| start_window_refusal(false))?
+}
+
+async fn connect_upstream_with(
+    root: &Path,
+    owner: &SymbolNamespace,
+    identity: &ProductIdentity,
+    executable: &Result<ClientExecutable, RiftError>,
+    spawn: impl Fn(&mut StartSpawns<StartupCapture>, &ClientExecutable) -> Result<(), RiftError>,
+) -> Result<RunningService<RoleClient, ()>, RiftError> {
     if !matches!(owner, SymbolNamespace::Local) {
         crate::storage::workspace_state_directory(root, owner)?;
     }
@@ -1607,7 +1640,7 @@ async fn connect_upstream_for_owner(
             ServerPresence::Starting
         )
     {
-        spawn_for_owner(&mut spawns, root, owner, executable)?;
+        spawn(&mut spawns, executable)?;
     }
     let mut unpublished = false;
     let mut still_serving = None;
@@ -1629,7 +1662,7 @@ async fn connect_upstream_for_owner(
         // took it: this process starts the server it replaces it with.
         if awaiting_release && !election_held {
             awaiting_release = false;
-            spawn_for_owner(&mut spawns, root, owner, executable)?;
+            spawn(&mut spawns, executable)?;
         }
         let election_blocked = election_held
             || (adopted.is_none()
@@ -1644,7 +1677,7 @@ async fn connect_upstream_for_owner(
                 return Err(server_start_failed(&capture.stderr, capture.reason));
             }
             SpawnPollOutcome::ElectionUnheld => {
-                spawn_for_owner(&mut spawns, root, owner, executable)?;
+                spawn(&mut spawns, executable)?;
             }
             SpawnPollOutcome::Waiting => {}
         }
@@ -2100,7 +2133,7 @@ async fn connect_recorded(
     connect_recorded_with_root(lock, timeout, None).await
 }
 
-pub(crate) async fn connect_recorded_for_root(
+async fn connect_recorded_for_root(
     lock: &ServerLock,
     timeout: Duration,
     root: &Path,

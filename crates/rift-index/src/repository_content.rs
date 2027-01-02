@@ -944,33 +944,34 @@ mod tests {
 
     /// The log is carried over while an edit holds the file's write turn and the database's
     /// write lock. It takes neither, so an edit that arrives meanwhile waits for neither.
-    #[test]
-    fn the_log_is_carried_over_while_an_edit_holds_the_writer() -> TestResult {
+    #[tokio::test]
+    async fn the_log_is_carried_over_while_an_edit_holds_the_writer() -> TestResult {
         let directory = tempfile::tempdir()?;
         let path = directory.path().canonicalize()?.join("index.db");
         let mut writer = payloads(&path)?;
         writer.execute("INSERT INTO payload VALUES(zeroblob(8388608))", [])?;
         let turn = rift_core::write_turn(&path);
-        let held = turn.blocking_lock();
+        let held = turn.lock().await;
         let edit = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
         edit.execute("INSERT INTO payload VALUES(x'01')", [])?;
 
-        let (done, carried_over) = std::sync::mpsc::channel();
-        let carried_path = path.clone();
-        std::thread::spawn(move || done.send(carry_log_over(&carried_path)));
-        carried_over.recv_timeout(Duration::from_secs(10))??;
-
+        // Keep both locks through the copy on a second connection. On this runtime thread
+        // a blocking_lock on the write turn would panic immediately.
         let (pages, carried) = log_pages(&path)?;
-        assert!(pages > 0);
-        assert_eq!(carried, pages);
+        assert!(carried < pages);
+        carry_log_over(&path)?;
+        assert_eq!(log_pages(&path)?, (pages, pages));
+        assert!(turn.try_lock().is_err());
+
         // A checkpoint that wants the write lock and does not get it answers busy, and copies
         // the pages all the same.
+        let probe = open_connection(&path, false)?;
+        probe.busy_timeout(Duration::ZERO)?;
         for (mode, expected) in [("PASSIVE", 0), ("FULL", 1)] {
-            let busy: i64 = open_connection(&path, false)?.query_row(
-                &format!("PRAGMA wal_checkpoint({mode})"),
-                [],
-                |row| row.get(0),
-            )?;
+            let busy: i64 =
+                probe.query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |row| {
+                    row.get(0)
+                })?;
             assert_eq!(busy, expected, "{mode}");
         }
         edit.commit()?;

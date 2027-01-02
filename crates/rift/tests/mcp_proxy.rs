@@ -1699,10 +1699,6 @@ async fn stale_lock_document_yields_a_fresh_election() -> TestResult {
 /// locking it exclusively.
 const ELECTION_FILE_NAME: &str = "server.lock";
 
-/// Polls the proxy's stderr while waiting for a spawned server's refusal,
-/// at [`PRESENCE_POLL_INTERVAL`], inside the proxy's start window.
-const RECORD_READ_ATTEMPT_COUNT: u32 = 50;
-
 /// A claim that meets any lock on the election file loses the start election,
 /// a shared one included. This test keeps a shared lock on the file the way a
 /// probe's lock outlives the probe on Windows, which releases a closed handle's
@@ -1725,33 +1721,26 @@ async fn a_start_lost_to_a_lingering_shared_lock_spawns_again() -> TestResult {
         .open(root.join(".rift").join(ELECTION_FILE_NAME))?;
     lingering.try_lock_shared()?;
 
-    let (client, stderr) = relayed_proxy_client(root).await?;
-    let released = async {
-        let lost = wait_for(
-            RECORD_READ_ATTEMPT_COUNT,
-            "the lost election's stderr refusal",
-            || {
-                let printed = stderr.snapshot();
-                // The startup trace quotes the child's multiline stderr.
-                printed
-                    .contains(r"\n    code: server_already_serving\n")
-                    .then_some(printed)
-            },
-        )
-        .await;
-        for name in ["index", "metrics"] {
-            assert!(
-                !root.join(".rift").join(name).exists(),
-                "a refused child opens no database: {name}"
-            );
+    let (client, mut stderr) = relayed_proxy_client(root).await?;
+    // Keep the lock until the proxy reports the first child's exit. The
+    // lookup already bounds the wait, including a slow child startup.
+    let mut lookup = Box::pin(beacon_lookup(&client));
+    tokio::select! {
+        lost = stderr.wait_for(r"\n    code: server_already_serving\n") => lost?,
+        early = &mut lookup => {
+            early?;
+            return Err("the lookup succeeded while the shared lock was held".into());
         }
-        lingering.unlock()?;
-        drop(lingering);
-        lost.map(|_stderr| ())
-    };
-    let (lookup, lost) = tokio::join!(beacon_lookup(&client), released);
-    lost?;
-    assert_beacon(&lookup?);
+    }
+    for name in ["index", "metrics"] {
+        assert!(
+            !root.join(".rift").join(name).exists(),
+            "a refused child opens no database: {name}"
+        );
+    }
+    lingering.unlock()?;
+    drop(lingering);
+    assert_beacon(&lookup.await?);
     serving_document(root).ok_or("a spawn after the lost election must serve")?;
     client.cancel().await?;
     failure_window.passed();
