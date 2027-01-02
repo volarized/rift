@@ -311,6 +311,222 @@ fn trimming_keeps_filled_declarations_on_the_last_inheriting_commit() -> Result 
     Ok(())
 }
 
+fn count(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<usize> {
+    usize::try_from(row.get::<_, i64>(column)?).map_err(|_| rusqlite::Error::InvalidQuery)
+}
+
+const COMPONENTS: usize = super::SEED_BATCH_FILES + 1;
+
+fn many_templates(root: &Path) -> Result<(WorkspaceIndex, RepositoryView)> {
+    init(root);
+    for id in 0..COMPONENTS {
+        fs::write(
+            root.join(format!("item{id}.ts")),
+            component(&format!("./item{id}.html")),
+        )?;
+        fs::write(root.join(format!("item{id}.html")), HTML)?;
+    }
+    commit_all(root, "components");
+    let index = WorkspaceIndex::build(
+        root,
+        WorkspaceIndexLimits::default(),
+        &SourceVisibility::default(),
+        &TextFileInclusion::default(),
+    )?;
+    let view = index
+        .content_cache()
+        .for_workspace(root)?
+        .repository_view(&SymbolNamespace::Local, "policy")?
+        .ok_or("repository")?;
+    Ok((index, view))
+}
+
+#[test]
+fn template_analysis_gives_saves_turns_after_reading_the_blobs() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let (index, view) = many_templates(tmp.path())?;
+    let revision = Repository::open(tmp.path())?.resolve("HEAD")?;
+    let paths = super::RevisionPaths::build(tmp.path(), &SourceVisibility::default())?;
+    let commits = super::CommitWindow::new(&view);
+    let mut files = super::CommitFiles::default();
+    let mut turns = 0;
+    let templates = loop {
+        if let Some(done) =
+            index.commit_batch(&commits, None, &revision, &paths, &mut files, &|| false)?
+        {
+            break done;
+        }
+        if files.read == 2 * COMPONENTS {
+            turns += 1;
+        }
+    };
+    assert_eq!(templates.components.len(), COMPONENTS);
+    assert_eq!(templates.angular.len(), COMPONENTS);
+    assert!(
+        turns >= 3,
+        "component and target walks took only {turns} breaks"
+    );
+    Ok(())
+}
+
+fn save_and_search(index: &WorkspaceIndex, view: &RepositoryView) -> Result {
+    use crate::repository_generation::{BusyWait, GenerationChange, GenerationFile, LexicalRows};
+
+    let wait = BusyWait::new(&|| false);
+    let mut checkout = view
+        .stage((None, None), ("start", None), 1, &wait)?
+        .ok_or("stage")?;
+    let path = ProjectPath::new("saved.rs")?;
+    let source = "pub fn savedbeacon() {}";
+    let key = crate::test_capture(source);
+    let rows = index.committed_lexical_rows(
+        &[super::CommittedFile {
+            path: &path,
+            source,
+            file_key: key.clone(),
+            angular: false,
+            executable: false,
+        }],
+        65_536,
+        &|| false,
+    )?;
+    let saved = GenerationChange {
+        path: &path,
+        file: Some(GenerationFile {
+            lexical: Some(LexicalRows::Encoded(&rows[&path])),
+            ..GenerationFile::source(source, key, false)
+        }),
+    };
+    assert!(checkout.replace(&[saved], index.revision(), &wait)?);
+    assert!(checkout.expose_edit(&wait)?);
+    let read = view
+        .pin_edit(&index.tree_revision())?
+        .ok_or("visible edit")?;
+    let hits = read.search_lexical(
+        &ParsedQuery::parse("savedbeacon")?,
+        QueryPhase::Precise,
+        None,
+    )?;
+    assert!(!hits.matches().is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_save_is_searchable_while_commit_paths_and_template_links_are_private() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let (index, view) = many_templates(tmp.path())?;
+    let visibility = SourceVisibility::default();
+    let oid = Repository::open(tmp.path())?.resolve("HEAD")?.commit_id();
+    let mut saved = false;
+    let mut linked = false;
+    let mut between = || {
+        assert!(view.commit(&oid)?.is_none());
+        let (id, paths, links) = view.read("observe private commit", |db| {
+            db.query_row(
+                "SELECT coalesce(max(g.id),0),count(p.path),count(t.template)
+                 FROM repo_stages s JOIN repo_generations g ON g.id=s.generation
+                 LEFT JOIN repo_paths p ON p.generation=g.id
+                 LEFT JOIN repo_component_templates t ON t.generation=g.id AND t.path=p.path
+                 WHERE g.git_commit=?1",
+                [&oid],
+                |row| Ok((row.get::<_, i64>(0)?, count(row, 1)?, count(row, 2)?)),
+            )
+        })?;
+        if paths != 0 {
+            assert!(view.inventory(id, 2 * COMPONENTS).is_err());
+        }
+        if paths > 0 && paths < 2 * COMPONENTS && !saved {
+            save_and_search(&index, &view).expect("search while a commit is staged");
+            saved = true;
+            return Ok(true);
+        }
+        if links > 0 && links < COMPONENTS {
+            assert_eq!(paths, 2 * COMPONENTS);
+            linked = true;
+        }
+        Ok(false)
+    };
+    crate::repository_generation::complete(index.seed_in_turns(
+        &visibility,
+        1,
+        &view,
+        || false,
+        &mut between,
+    ))?;
+    assert!(saved, "no save turn between path writes");
+    assert!(linked, "no save turn between template link writes");
+    let head = view.commit(&oid)?.ok_or("published commit")?;
+    assert_eq!(
+        view.inventory(head.id, 2 * COMPONENTS)?.len(),
+        2 * COMPONENTS
+    );
+    let counts = view.read("check all links and targets", |db| {
+        db.query_row(
+            "SELECT (SELECT count(*) FROM repo_component_templates WHERE generation=?1),
+                    (SELECT count(*) FROM repo_paths WHERE generation=?1 AND angular)",
+            [head.id],
+            |row| Ok((count(row, 0)?, count(row, 1)?)),
+        )
+    })?;
+    assert_eq!(counts, (COMPONENTS, COMPONENTS));
+    Ok(())
+}
+
+#[test]
+fn replacing_a_root_can_stop_between_link_removals_and_resume() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let (index, view) = many_templates(tmp.path())?;
+    let visibility = SourceVisibility::default();
+    let seed = || index.seed_repository_generations(&visibility, 1, &view, &|| false);
+    let first = seed()?.ok_or("first root")?;
+    fs::remove_file(tmp.path().join("item0.ts"))?;
+    commit_all(tmp.path(), "remove one owner");
+    let oid = Repository::open(tmp.path())?.resolve("HEAD")?.commit_id();
+    let links = || {
+        view.read("check active template links", |db| {
+            db.query_row(
+                "SELECT count(*) FROM repo_template_links WHERE manifest=''",
+                [],
+                |row| count(row, 0),
+            )
+        })
+    };
+    let stopped = std::cell::Cell::new(false);
+    let interrupted = crate::repository_generation::complete(index.seed_in_turns(
+        &visibility,
+        1,
+        &view,
+        || stopped.get(),
+        &mut || {
+            let remaining = links()?;
+            if remaining > 0 && remaining < COMPONENTS {
+                assert!(view.commit(&oid)?.is_none());
+                assert_eq!(
+                    view.inventory(first.id, 2 * COMPONENTS)?.len(),
+                    2 * COMPONENTS
+                );
+                stopped.set(true);
+            }
+            Ok(false)
+        },
+    ))
+    .expect_err("cancel during the reset");
+    assert_eq!(
+        interrupted.slug(),
+        rift_error::errors::index::workspace_cancelled::SLUG
+    );
+    assert!(stopped.get());
+    assert!(view.commit(&oid)?.is_none());
+    let tip = seed()?.ok_or("new root")?;
+    assert_eq!(view.commit(&oid)?, Some(tip.clone()));
+    assert_eq!(links()?, COMPONENTS - 1);
+    assert_eq!(
+        view.inventory(tip.id, 2 * COMPONENTS)?.len(),
+        2 * COMPONENTS - 1
+    );
+    Ok(())
+}
+
 // Count SQLite instructions on the reader for the actual Git delta. Setup,
 // initial publication, the independent history fill and writes are outside it.
 fn lookup_steps(
@@ -319,7 +535,10 @@ fn lookup_steps(
     previous: super::ResolvedRevision,
 ) -> Result<(usize, super::CommitTemplates)> {
     let head = view.commit(&previous.commit_id())?.ok_or("parent")?;
-    let mut size = view.generation_size(head.id)?;
+    let mut files = super::CommitFiles {
+        admitted: view.generation_size(head.id)?,
+        ..super::CommitFiles::default()
+    };
     let revision = Repository::open(index.root())?.resolve("HEAD")?;
     let paths = super::RevisionPaths::build(index.root(), &SourceVisibility::default())?;
     let steps = Arc::new(AtomicUsize::new(0));
@@ -333,18 +552,25 @@ fn lookup_steps(
             }),
         )
     })?;
-    let delta = index.commit_changes(
-        &super::CommitWindow::new(view),
-        Some(&(previous, head)),
-        &revision,
-        &paths,
-        &mut size,
-        &|| false,
-    );
+    let commits = super::CommitWindow::new(view);
+    let prior = (previous, head);
+    let delta = loop {
+        match index.commit_batch(
+            &commits,
+            Some(&prior),
+            &revision,
+            &paths,
+            &mut files,
+            &|| false,
+        ) {
+            Ok(None) => files.clear_replaced(&commits, &|| false)?,
+            other => break other,
+        }
+    };
     view.read("stop counting instructions", |db| {
         db.progress_handler(0, None::<fn() -> bool>)
     })?;
-    Ok((steps.load(Ordering::Relaxed), delta?.1))
+    Ok((steps.load(Ordering::Relaxed), delta?.ok_or("templates")?))
 }
 
 #[test]
@@ -446,5 +672,130 @@ fn two_kept_commits_bound_lookups_without_compaction() -> Result {
         }
         index.seed_repository_generations(&SourceVisibility::default(), 2, &view, &|| false)?;
     }
+    Ok(())
+}
+
+fn remove_shared_owners(root: &Path) -> Result<(WorkspaceIndex, RepositoryView)> {
+    init(root);
+    fs::write(root.join("shared.html"), HTML)?;
+    for i in 0..COMPONENTS {
+        fs::write(root.join(format!("c{i}.ts")), component("./shared.html"))?;
+    }
+    commit_all(root, "shared template");
+    let index = WorkspaceIndex::build(
+        root,
+        WorkspaceIndexLimits::default(),
+        &SourceVisibility::default(),
+        &TextFileInclusion::default(),
+    )?;
+    let view = index
+        .content_cache()
+        .for_workspace(root)?
+        .repository_view(&SymbolNamespace::Local, "policy")?
+        .ok_or("repository")?;
+    index.seed_repository_generations(&SourceVisibility::default(), 2, &view, &|| false)?;
+    for i in 0..COMPONENTS {
+        fs::remove_file(root.join(format!("c{i}.ts")))?;
+    }
+    commit_all(root, "remove all owners");
+    Ok((index, view))
+}
+
+fn owners(view: &RepositoryView) -> std::result::Result<usize, rift_error::RiftError> {
+    view.read("check shared template owners", |db| {
+        db.query_row(
+            "SELECT count(*) FROM repo_template_links WHERE manifest='' AND template='shared.html'",
+            [],
+            |row| count(row, 0),
+        )
+    })
+}
+
+#[test]
+fn shared_owners_leave_in_turns_before_the_template_lookup() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let (index, view) = remove_shared_owners(tmp.path())?;
+    let oid = Repository::open(tmp.path())?.resolve("HEAD")?.commit_id();
+    let mut before_write = Vec::new();
+    crate::repository_generation::complete(index.seed_in_turns(
+        &SourceVisibility::default(),
+        2,
+        &view,
+        || false,
+        &mut || {
+            let preparing = view.read("check private commit", |db| {
+                db.prepare("SELECT 1 FROM repo_generations WHERE git_commit=?1")?
+                    .exists([&oid])
+            })?;
+            let left = owners(&view)?;
+            if !preparing && before_write.last() != Some(&left) {
+                before_write.push(left);
+                if (1..COMPONENTS).contains(&left) {
+                    save_and_search(&index, &view).expect("search while owners leave");
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        },
+    ))?;
+    assert_eq!(before_write.first(), Some(&COMPONENTS));
+    assert_eq!(before_write.last(), Some(&0));
+    assert!(
+        before_write
+            .windows(2)
+            .all(|pair| pair[0] - pair[1] <= super::SEED_BATCH_FILES)
+    );
+    let tip = view.commit(&oid)?.ok_or("published")?;
+    let angular = view.read("check the inherited page", |db| {
+        db.query_row(
+            "SELECT angular FROM repo_paths WHERE generation=?1 AND path='shared.html'",
+            [tip.id],
+            |row| row.get::<_, bool>(0),
+        )
+    })?;
+    assert!(!angular);
+    Ok(())
+}
+
+#[test]
+fn restoring_pending_owners_yields_to_a_save_and_survives_another_stop() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let (index, view) = remove_shared_owners(tmp.path())?;
+    let visibility = SourceVisibility::default();
+    let stop = std::cell::Cell::new(false);
+    let cancel = || stop.get();
+    crate::repository_generation::complete(index.seed_in_turns(
+        &visibility,
+        2,
+        &view,
+        cancel,
+        &mut || {
+            stop.set(owners(&view)? == 0);
+            Ok(false)
+        },
+    ))
+    .expect_err("stop after removing the links");
+    assert_eq!(owners(&view)?, 0);
+    // Reuse the published parent as the tip, without another removal.
+    rift_history::fixture::git(tmp.path(), &["reset", "--hard", "HEAD^"]);
+    stop.set(false);
+    let retry = crate::repository_generation::complete(index.seed_in_turns(
+        &visibility,
+        2,
+        &view,
+        cancel,
+        &mut || {
+            if owners(&view)? == super::SEED_BATCH_FILES {
+                save_and_search(&index, &view).expect("search during restoration");
+                stop.set(true);
+                return Ok(true);
+            }
+            Ok(false)
+        },
+    ));
+    assert!(stop.get(), "all owners restored in one write turn");
+    retry.expect_err("cancel after the save");
+    index.seed_repository_generations(&visibility, 2, &view, &|| false)?;
+    assert_eq!(owners(&view)?, COMPONENTS);
     Ok(())
 }

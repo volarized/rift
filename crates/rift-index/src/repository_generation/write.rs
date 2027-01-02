@@ -666,22 +666,29 @@ impl RepositoryView {
     /// # Errors
     /// Returns a database error if retention cannot be updated atomically.
     pub fn retain_commits(&self, keep: &BTreeSet<String>) -> Result<usize, RiftError> {
+        let mut between = || Ok(false);
+        let _seed = super::complete(self.claim_seed(|| false, &mut between))?;
+        let tip = self.read("read retained tip", |db| {
+            let mut retained = db.prepare(
+                "SELECT oid,generation FROM repo_commits WHERE scope=?1 AND selection=?2
+                 ORDER BY position DESC",
+            )?;
+            let mut rows = retained.query(params![self.scope, self.selection])?;
+            while let Some(row) = rows.next()? {
+                if keep.contains(&row.get::<_, String>(0)?) {
+                    return row.get(1).map(Some);
+                }
+            }
+            Ok(None)
+        })?;
+        if let Some(tip) = tip {
+            super::complete(CommitWindow::new(self).position_links(tip, &|| false, &mut between))?;
+        }
         self.transaction(
             "retain commit generations",
             &BusyWait::new(&|| false),
             |tx| {
-                let mut retained = tx.prepare(
-                    "SELECT oid,generation FROM repo_commits WHERE scope=?1 AND selection=?2
-                     ORDER BY position DESC",
-                )?;
-                let mut rows = retained.query(params![self.scope, self.selection])?;
-                while let Some(row) = rows.next()? {
-                    if keep.contains(&row.get::<_, String>(0)?) {
-                        self.restore_links(tx, row.get(1)?, &BusyWait::new(&|| false))?;
-                        self.accept_links(tx)?;
-                        break;
-                    }
-                }
+                self.accept_links(tx)?;
                 let count = self.remove_commits(tx, |oid, _, _| keep.contains(oid))?;
                 self.advance_baseline(tx)?;
                 Ok(count)
@@ -981,6 +988,46 @@ impl<'a> CommitWindow<'a> {
         Ok(head)
     }
 
+    /// The first transaction already claimed this generation. The stage
+    /// protects all later batches from readers and compaction until publish.
+    pub(crate) fn append(
+        &self,
+        id: i64,
+        parent: Option<i64>,
+        changes: &[GenerationChange<'_>],
+        templates: &super::CommitTemplates,
+        wait: &BusyWait<'_>,
+    ) -> Result<(), RiftError> {
+        let view = self.view;
+        let delta = Delta::new(view, changes)?;
+        let result = view.transaction("extend private commit generation", wait, |tx| {
+            if !tx
+                .prepare_cached("SELECT 1 FROM repo_stages WHERE generation=?1")?
+                .exists([id])?
+            {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            if !changes.is_empty() {
+                delta.cover();
+                let change = rift_tracing::traced!(
+                    component = "index",
+                    operation = "index.repository_delta_write",
+                    paths = changes.len(),
+                    { delta.write(tx, id, parent, &view.scope, Some(wait)) }
+                )?;
+                if change != 0 {
+                    tx.execute(
+                        "UPDATE repo_generations SET documents=max(0,documents+?2) WHERE id=?1",
+                        params![id, change],
+                    )?;
+                }
+            }
+            templates.write(view, tx, id, parent, wait)
+        });
+        delta.settled();
+        result
+    }
+
     pub(crate) fn publish(
         self,
         mut wanted: BTreeMap<String, (i64, i64)>,
@@ -988,15 +1035,6 @@ impl<'a> CommitWindow<'a> {
     ) -> Result<(), RiftError> {
         let view = self.view;
         view.transaction("publish retained commits", wait, |tx| {
-            let tip = wanted
-                .values()
-                .max_by_key(|(_, position)| position)
-                .map(|(id, _)| *id);
-            if let Some(tip) = tip
-                && self.links_at != Some(tip)
-            {
-                view.restore_links(tx, tip, wait)?;
-            }
             view.accept_links(tx)?;
             // Leave unchanged entries in place. A moved commit takes its new
             // position in the same transaction that removes its old one.

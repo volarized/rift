@@ -50,7 +50,7 @@ pub(crate) type BuildPathStates<'read> = dyn Fn(
     ) -> BTreeMap<rift_protocol::read::ProjectPath, Option<rift_analysis::ArchiveMemberKind>>
     + 'read;
 
-const SEED_BATCH_FILES: usize = 32;
+pub(crate) const SEED_BATCH_FILES: usize = 32;
 
 /// Files one batch reads before several workers parse them. After a batch the workers are free
 /// for other reads, and the build asks whether it stops.
