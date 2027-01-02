@@ -1870,6 +1870,53 @@ mod tests {
         }
     }
 
+    /// The type arguments of a local name and of a call, and those that name no declaration,
+    /// are read in the file alone.
+    #[test]
+    fn type_arguments_in_a_body_are_no_change_for_other_files() {
+        const SOURCE: &str = "export class Bag<T> {}\n\
+            export function use(bag: Bag<string>) {\n  \
+            const held: Bag<string> = bag;\n  make<string>(held);\n  \
+            const cast = bag as Bag<string>;\n  return 1;\n}\n";
+        for edit in [
+            (
+                "return 1;",
+                "const x: Map<string, One> = new Map();\n  return 1;",
+            ),
+            (
+                "return 1;",
+                "const x = new Map<string, One>();\n  return 1;",
+            ),
+            (
+                "return 1;",
+                "const x = one as Map<string, One>;\n  return 1;",
+            ),
+            ("return 1;", "make<string>();\n  return 1;"),
+            ("make<string>(held);", "make<string, number>(held);"),
+            ("make<string>(held);", "make(held);"),
+            ("held: Bag<string>", "held: Bag<number>"),
+            ("as Bag<string>", "as Bag<number>"),
+        ] {
+            assert!(edits_a_body("src/shared.ts", SOURCE, edit), "{edit:?}");
+        }
+        for edit in [
+            ("(bag: Bag<string>)", "(bag: Bag<number>)"),
+            ("held: Bag<string>", "held: Bag<string, number>"),
+            ("held: Bag<string>", "held: Bag<One>"),
+            ("Bag<T>", "Bag<T, U>"),
+        ] {
+            assert!(!edits_a_body("src/shared.ts", SOURCE, edit), "{edit:?}");
+        }
+        // An argument behind a function belongs to the call around it.
+        let edit = ("() => 1", "() => 1, one");
+        for (source, is_body_edit) in [
+            ("export const box = pair(() => 1);\n", false),
+            ("export function use() {\n  pair(() => 1);\n}\n", true),
+        ] {
+            assert_eq!(edits_a_body("src/shared.ts", source, edit), is_body_edit);
+        }
+    }
+
     #[test]
     fn an_edit_of_what_other_files_read_is_no_ecmascript_body_edit() {
         for edit in [

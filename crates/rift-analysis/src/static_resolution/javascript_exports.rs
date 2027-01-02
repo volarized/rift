@@ -243,6 +243,18 @@ impl<'source> Exports<'_, 'source> {
                 work,
             );
         }
+        if loader == Loader::CommonJs
+            && let Some(file) = package_module_file(
+                self.files,
+                self.modes,
+                from,
+                module,
+                ImportKind::Require,
+                work,
+            )
+        {
+            return Some(file);
+        }
         let path = relative_path(from.document.path.as_str(), module, work)?;
         path_file(self.files, self.modes, from, &path, loader, work)
     }
@@ -363,13 +375,34 @@ impl<'source> Exports<'_, 'source> {
         } else {
             self.imported_for(from, module, name, mode, work)?
         };
-        let mode = if mode == ModuleMode::Esm
+        let package_commonjs = mode == ModuleMode::Esm
+            && !module.starts_with(['.', '/', '#'])
+            && self.modes.mode(imported.document.path.as_str(), work) == ModuleMode::CommonJs;
+        let mode = if package_commonjs {
+            // Node exposes the module value as default, and only statically named exports.
+            if name == EcmaScriptKeyword::Default.as_str() {
+                return self.resolve_value(imported, role, work);
+            }
+            if !Self::direct_commonjs_export(imported, name, work) {
+                return None;
+            }
+            ModuleMode::CommonJs
+        } else if mode == ModuleMode::Esm
             && module.starts_with('#')
             && (ShippedLanguage::of(from.document.facts.language())
                 == Some(ShippedLanguage::JavaScript))
             && self.named_private_commonjs_export(imported, module, name, work)
         {
             ModuleMode::CommonJs
+        } else {
+            mode
+        };
+        let mode = if mode == ModuleMode::CommonJs
+            && ShippedLanguage::of(imported.document.facts.language())
+                .is_some_and(ShippedLanguage::is_typescript)
+            && imported.facts.has_javascript_module_syntax()
+        {
+            ModuleMode::Esm
         } else {
             mode
         };
@@ -390,7 +423,12 @@ impl<'source> Exports<'_, 'source> {
         {
             return false;
         }
-        record_file(path);
+        Self::direct_commonjs_export(file, name, work)
+    }
+
+    /// `CommonJS` names that Node can see without evaluating the module.
+    fn direct_commonjs_export(file: &File<'source>, name: &'source str, work: &mut Work) -> bool {
+        record_file(file.document.path.as_str());
         let Some(exports) = file.exports.as_ref() else {
             return false;
         };
@@ -1403,10 +1441,7 @@ pub(super) fn package_module_file<'index, 'source>(
         .is_some_and(ShippedLanguage::is_typescript);
     let reader = kind.reader(modes, current, typescript)?;
     let place = modes.package_place(current, specifier, reader, work)?;
-    if is_declaration_file(current)
-        || (!kind.is_esm_dynamic(modes, current) && super::javascript::typescript_commonjs(current))
-        || kind.is_refused(modes, current, work)
-    {
+    if !typescript && kind.is_refused(modes, current, work) {
         return None;
     }
     let imported = placed_file(files, modes, from, kind, &place, work)?;
@@ -1423,9 +1458,11 @@ pub(super) fn package_module_file<'index, 'source>(
         return None;
     }
     let path = imported.document.path.as_str();
+    let actual = modes.mode(path, work);
     if (!typescript && is_declaration_file(path))
-        || super::javascript::typescript_commonjs(path)
-        || modes.mode(path, work) != ModuleMode::Esm
+        || (!typescript && kind == ImportKind::Require && actual != ModuleMode::CommonJs)
+        || (kind != ImportKind::Require
+            && !matches!(actual, ModuleMode::Esm | ModuleMode::CommonJs))
     {
         return None;
     }
@@ -1446,12 +1483,26 @@ fn placed_file<'index, 'source>(
     let typescript = ShippedLanguage::of(from.document.facts.language())
         .is_some_and(ShippedLanguage::is_typescript);
     match place {
+        PackagePlace::Redirected { paths } => paths.iter().find_map(|path| {
+            files
+                .get(path)
+                .filter(|_| module_extension(path))
+                .or_else(|| declared_file(files, modes, path, Spelling::Relative, Loader::CommonJs))
+        }),
         PackagePlace::Exported { path, .. } => {
             let path = path.as_str();
             // A target names its file exactly, and TypeScript loads the types beside a runtime
             // file before the file itself.
             typescript
-                .then(|| declared_file(files, modes, path, Spelling::PackageTarget, Loader::Module))
+                .then(|| {
+                    declared_file(
+                        files,
+                        modes,
+                        path,
+                        Spelling::PackageTarget,
+                        kind.loader(modes, current),
+                    )
+                })
                 .flatten()
                 .or_else(|| files.get(path))
         }
@@ -1464,10 +1515,6 @@ fn placed_file<'index, 'source>(
             declared_entry(files, directory, entry, loader)
         }
         PackagePlace::Folder { directory, entry } => runtime_entry(files, directory, entry),
-        PackagePlace::Below {
-            has_types_versions: true,
-            ..
-        } if typescript => None,
         PackagePlace::Below { path, .. } => {
             path_file(files, modes, from, path, kind.loader(modes, current), work)
         }
@@ -1476,17 +1523,13 @@ fn placed_file<'index, 'source>(
 
 /// The file TypeScript loads for a package without `exports`, in the order of its
 /// `loadNodeModuleFromDirectoryWorker`: the file the manifest names, then the index, and
-/// JavaScript after both. A named file that is not there can be a build output, so nothing
-/// behind it is taken.
+/// JavaScript after both. A missing named file leaves the index lookup in place.
 fn declared_entry<'index, 'source>(
     files: &'index dyn ExportFiles<'source>,
     directory: &str,
     entry: &PackageEntry,
     loader: Loader,
 ) -> Option<&'index File<'source>> {
-    if entry.has_types_versions {
-        return None;
-    }
     let named = match entry.types.as_ref().or(entry.main.as_ref()) {
         Some(written) => Some(folder_path(directory, written)?).filter(|path| path != directory),
         None => None,
@@ -1499,15 +1542,15 @@ fn declared_entry<'index, 'source>(
         return Some(file);
     }
     let runtime = runtime_entry(files, directory, entry);
-    if named.is_some() && (entry.types.is_some() || runtime.is_none()) {
-        return None;
-    }
     let index = folder_path(directory, "index")?;
     [SOURCES, DECLARATIONS]
         .into_iter()
         .flatten()
         .find_map(|extension| typed_file(files, &format!("{index}{}", extension.as_str())))
         .or(runtime)
+        // TypeScript tries a JavaScript index when the package's named
+        // main and both source and declaration indexes are missing.
+        .or_else(|| files.get(&format!("{index}{}", EcmaScriptExtension::Js.as_str())))
 }
 
 /// The source Node loads for a package without `exports`: the file `main` names, or the index

@@ -234,6 +234,7 @@ text_enum! {
         CallSignature => "call_signature",
         ConstructSignature => "construct_signature",
         ConstructorType => "constructor_type",
+        ExtendsClause => "extends_clause",
         ContinueStatement => "continue_statement",
         DoStatement => "do_statement",
         ForStatement => "for_statement",

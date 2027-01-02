@@ -1033,6 +1033,7 @@ use rift_syntax::DocumentPlacement;
 mod ecmascript_large_files;
 mod external_owners;
 mod javascript_class_checks;
+mod javascript_generics;
 mod javascript_jsx;
 mod javascript_modules;
 mod javascript_packages;
@@ -2735,8 +2736,6 @@ fn javascript_dynamic_imports_apply_static_package_and_workspace_importer_guards
                     && config != Some(r#"{"compilerOptions":{"moduleResolution":"node10"}}"#)
             {
                 expected.push((importer, "'#leaf'", "rift://symbol/javascript/leaf"));
-            }
-            if dynamic_esm {
                 expected.push((
                     importer,
                     "'workspace-leaf'",
@@ -7637,5 +7636,343 @@ fn role_kind_maps_every_reference_role() {
             expected,
             "role {role:?} maps to {expected:?}"
         );
+    }
+}
+
+mod workspace_package_resolution {
+    use super::javascript_packages::{BUNDLER, ROOT, RUN, WEB, targets};
+    use super::{calls, resolution, target};
+    #[test]
+    fn workspace_requires_select_commonjs_conditions_and_keep_module_values() {
+        let manifest = r#"{"name":"@app/tool","exports":{".":{"import":"./esm.js","require":"./cjs.cjs"},"./part":{"require":"./part.cjs"}}}"#;
+        let source = "const { run } = require('@app/tool'); function a() { run(); }\n\
+        const all = require('@app/tool/part'); function b() { all.run(); }";
+        let found = targets(
+            "javascript",
+            &[
+                ("packages/tool/esm.js", RUN),
+                (
+                    "packages/tool/cjs.cjs",
+                    "function run() {} exports.run = run;",
+                ),
+                (
+                    "packages/tool/part.cjs",
+                    "function run() {} module.exports = { run };",
+                ),
+                ("packages/web/main.cjs", source),
+            ],
+            &[
+                ("package.json", ROOT),
+                ("packages/web/package.json", WEB),
+                ("packages/tool/package.json", manifest),
+            ],
+            "packages/web/main.cjs",
+        );
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(
+            found
+                .iter()
+                .any(|name| name.ends_with("/packages/tool/cjs#run"))
+        );
+        assert!(
+            found
+                .iter()
+                .any(|name| name.ends_with("/packages/tool/part#run"))
+        );
+    }
+
+    #[test]
+    fn workspace_commonjs_named_imports_follow_manifest_edits() {
+        use super::{parse_sources, resolution_from_parsed, resolve_unshared};
+        let sources = [
+            (
+                "packages/tool/first.cjs",
+                "function run() {} exports.run = run;",
+            ),
+            (
+                "packages/tool/second.cjs",
+                "function run() {} exports.run = run;",
+            ),
+            (
+                "packages/web/main.js",
+                "import { run } from '@app/tool'; export function start() { run(); }",
+            ),
+        ];
+        let parsed = parse_sources(&sources);
+        let mut previous: Option<std::sync::Arc<crate::static_resolution::StaticReplay>> = None;
+        for entry in ["first", "second", "first"] {
+            let manifest = format!(r#"{{"name":"@app/tool","exports":"./{entry}.cjs"}}"#);
+            let metadata = [
+                ("package.json", ROOT),
+                ("packages/web/package.json", WEB),
+                ("packages/tool/package.json", manifest.as_str()),
+            ];
+            let mut cold = resolution_from_parsed(
+                "javascript",
+                &sources,
+                &metadata,
+                &parsed,
+                &resolve_unshared,
+            );
+            let mut warm = resolution_from_parsed(
+                "javascript",
+                &sources,
+                &metadata,
+                &parsed,
+                &|graph, documents, namespace| {
+                    crate::static_resolution::resolve_reusing(
+                        graph,
+                        documents,
+                        &[],
+                        namespace,
+                        previous.as_deref(),
+                    )
+                },
+            );
+            previous = warm.replay.take();
+            cold.replay = None;
+            assert_eq!(format!("{warm:?}"), format!("{cold:?}"));
+            let found = calls(&warm, "packages/web/main.js")
+                .map(target)
+                .collect::<Vec<_>>();
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].ends_with(&format!("/packages/tool/{entry}#run")));
+        }
+    }
+
+    #[test]
+    fn types_versions_choose_ordered_ranges_paths_and_targets_after_compiler_edits() {
+        use super::{parse_sources, resolution_from_parsed, resolve_unshared};
+        let sources = [
+            ("packages/tool/old/index.d.ts", TYPES_RUN),
+            ("packages/tool/new/index.d.ts", TYPES_RUN),
+            ("packages/tool/new/near.d.ts", TYPES_RUN),
+            (
+                "packages/web/main.ts",
+                "import { run } from '@app/tool'; export function start() { run(); }",
+            ),
+        ];
+        let manifest = r#"{"name":"@app/tool","types":"index.d.ts","typesVersions":{"<6":{"*": ["old/*"]},"*":{"*": ["missing/*", "new/*"]}}}"#;
+        let parsed = parse_sources(&sources);
+        let mut previous: Option<std::sync::Arc<crate::static_resolution::StaticReplay>> = None;
+        for (version, expected) in [
+            ("5.9.3", "old"),
+            ("6.0.3", "new"),
+            ("6.0.0-dev.1", "new"),
+            ("5.9.3", "old"),
+        ] {
+            let root = format!(
+                r#"{{"workspaces":["packages/*"],"devDependencies":{{"typescript":"{version}"}}}}"#
+            );
+            let metadata = [
+                ("package.json", root.as_str()),
+                ("packages/web/package.json", WEB),
+                ("packages/tool/package.json", manifest),
+                ("tsconfig.json", BUNDLER),
+            ];
+            let mut cold = resolution_from_parsed(
+                "typescript",
+                &sources,
+                &metadata,
+                &parsed,
+                &resolve_unshared,
+            );
+            let mut warm = resolution_from_parsed(
+                "typescript",
+                &sources,
+                &metadata,
+                &parsed,
+                &|graph, documents, namespace| {
+                    crate::static_resolution::resolve_reusing(
+                        graph,
+                        documents,
+                        &[],
+                        namespace,
+                        previous.as_deref(),
+                    )
+                },
+            );
+            previous = warm.replay.take();
+            cold.replay = None;
+            assert_eq!(format!("{warm:?}"), format!("{cold:?}"));
+            let found = calls(&warm, "packages/web/main.ts")
+                .map(target)
+                .collect::<Vec<_>>();
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].ends_with(&format!("/packages/tool/{expected}/index#run")));
+        }
+    }
+
+    const TYPES_RUN: &str = "export declare function run(): void;";
+
+    #[test]
+    fn typescript_package_rows_follow_the_compiler() {
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("tests/javascript_package_rows.json"))
+                .expect("package rows");
+        for row in rows {
+            let text = |name| row.get(name).and_then(serde_json::Value::as_str);
+            let id = text("id").expect("case name");
+            let reader = format!("packages/web/{}", text("reader").unwrap_or("main.ts"));
+            let specifier =
+                text("subpath").map_or("@app/tool".to_owned(), |path| format!("@app/tool/{path}"));
+            let source = format!(
+                "import {{ run }} from '{specifier}'; export function start() {{ run(); }}"
+            );
+            let paths = row["files"]
+                .as_array()
+                .expect("files")
+                .iter()
+                .map(|name| format!("packages/tool/{}", name.as_str().expect("file name")))
+                .collect::<Vec<_>>();
+            let mut files = paths
+                .iter()
+                .map(|name| {
+                    (
+                        name.as_str(),
+                        if name.ends_with(".d.ts") {
+                            TYPES_RUN
+                        } else {
+                            RUN
+                        },
+                    )
+                })
+                .collect::<Vec<_>>();
+            files.push((&reader, &source));
+            let manifest = row["manifest"].to_string();
+            let mode = text("mode").unwrap_or("node10");
+            let options = format!(
+                r#"{{"compilerOptions":{{"moduleResolution":"{mode}","module":"{}"}}}}"#,
+                if mode == "node16" { "node16" } else { "esnext" }
+            );
+            let result = resolution(
+                "typescript",
+                &files,
+                &[
+                    ("package.json", ROOT),
+                    ("packages/web/package.json", WEB),
+                    ("packages/tool/package.json", &manifest),
+                    ("tsconfig.json", &options),
+                ],
+            );
+            let found = calls(&result, &reader)
+                .filter_map(|edge| {
+                    edge.target_binding
+                        .as_ref()
+                        .map(|target| target.unit().key().as_str())
+                })
+                .collect::<Vec<_>>();
+            let expected = text("expected").expect("expected file");
+            let expected = if expected == "-" {
+                vec![]
+            } else {
+                vec![format!("packages/tool/{expected}")]
+            };
+            assert_eq!(found, expected, "{id}");
+        }
+    }
+
+    #[test]
+    fn an_installed_compiler_wins_over_a_pin_and_edits_reach_its_readers() {
+        use super::{parse_sources, resolution_from_parsed, resolve_unshared};
+        let sources = [
+            ("packages/tool/old.d.ts", TYPES_RUN),
+            ("packages/tool/new.d.ts", TYPES_RUN),
+            (
+                "packages/web/main.ts",
+                "import { run } from '@app/tool'; export function start() { run(); }",
+            ),
+        ];
+        let parsed = parse_sources(&sources);
+        let manifest = r#"{"name":"@app/tool","types":"index.d.ts","typesVersions":{"5.8.2":{"*": ["old.d.ts"]},"*":{"*":["new.d.ts"]}}}"#;
+        let web = r#"{"name":"@app/web","type":"module","dependencies":{"@app/tool":"workspace:*"},"devDependencies":{"typescript":"5.8.2"}}"#;
+        let mut previous: Option<std::sync::Arc<crate::static_resolution::StaticReplay>> = None;
+        for (installed, expected) in [
+            ("6.0.3", "new.d.ts"),
+            ("5.8.2", "old.d.ts"),
+            ("6.0.3", "new.d.ts"),
+        ] {
+            let compiler = format!(r#"{{"name":"typescript","version":"{installed}"}}"#);
+            let metadata = [
+                ("package.json", ROOT),
+                ("packages/web/package.json", web),
+                ("packages/tool/package.json", manifest),
+                ("node_modules/typescript/package.json", compiler.as_str()),
+                ("tsconfig.json", BUNDLER),
+            ];
+            let mut cold = resolution_from_parsed(
+                "typescript",
+                &sources,
+                &metadata,
+                &parsed,
+                &resolve_unshared,
+            );
+            let mut warm = resolution_from_parsed(
+                "typescript",
+                &sources,
+                &metadata,
+                &parsed,
+                &|graph, documents, namespace| {
+                    crate::static_resolution::resolve_reusing(
+                        graph,
+                        documents,
+                        &[],
+                        namespace,
+                        previous.as_deref(),
+                    )
+                },
+            );
+            previous = warm.replay.take();
+            cold.replay = None;
+            assert_eq!(format!("{warm:?}"), format!("{cold:?}"));
+            let found = calls(&warm, "packages/web/main.ts")
+                .filter_map(|edge| {
+                    edge.target_binding
+                        .as_ref()
+                        .map(|target| target.unit().key().as_str())
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(found, [format!("packages/tool/{expected}")]);
+        }
+    }
+
+    #[test]
+    fn exact_compiler_pins_and_the_newest_default_choose_different_rules() {
+        let manifest = r#"{"name":"@app/tool","types":"index.d.ts","typesVersions":{"5.8.2":{"*":["old.d.ts"]},"*":{"*":["new.d.ts"]}}}"#;
+        for (pin, expected) in [
+            ("5.8.2", "old"),
+            ("^5.8.2", "new"),
+            ("latest", "new"),
+            ("", "new"),
+        ] {
+            let web = format!(
+                r#"{{"name":"@app/web","dependencies":{{"@app/tool":"workspace:*"}},"devDependencies":{{"typescript":"{pin}"}}}}"#
+            );
+            let found = targets(
+                "typescript",
+                &[
+                    ("packages/tool/old.d.ts", TYPES_RUN),
+                    ("packages/tool/new.d.ts", TYPES_RUN),
+                    (
+                        "packages/web/main.ts",
+                        "import { run } from '@app/tool'; export function start() { run(); }",
+                    ),
+                ],
+                &[
+                    ("package.json", ROOT),
+                    ("packages/web/package.json", &web),
+                    ("packages/tool/package.json", manifest),
+                    ("tsconfig.json", BUNDLER),
+                ],
+                "packages/web/main.ts",
+            );
+            assert_eq!(
+                found,
+                [format!(
+                    "rift://symbol/typescript/packages/tool/{expected}#run"
+                )],
+                "{pin}"
+            );
+        }
     }
 }

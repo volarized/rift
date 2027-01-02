@@ -1,6 +1,13 @@
 //! Version ranges as npm, Yarn and Bun read them, which differ from those of Cargo: a bare
 //! version is that version alone, a space joins comparators, and `||` joins ranges.
 
+mod compiler;
+
+/// TypeScript's compiler range rules include prereleases and reject npm-only spellings.
+pub(super) fn typescript_satisfies(version: &str, range: &str) -> bool {
+    compiler::satisfies(version, range)
+}
+
 use semver::{BuildMetadata, Prerelease, Version};
 
 const ALTERNATIVE: &str = "||";

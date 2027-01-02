@@ -20,6 +20,7 @@ use crate::{EcmaScriptKeyword, EcmaScriptNodeKind, EcmaScriptToken};
 mod class_checks;
 mod documentation;
 mod member_callbacks;
+mod written_lists;
 
 pub(super) use documentation::Documentation;
 pub(crate) use documentation::keeps_documentation;
@@ -189,6 +190,10 @@ struct TypeShapeKinds {
     union: u16,
     /// An array type, a `readonly` type operator and a generic's type argument list.
     array: [u16; 3],
+    /// The type parameter list of a declaration.
+    type_parameters: u16,
+    /// The `extends` clause of a class.
+    extends: u16,
 }
 
 impl TypeShapeKinds {
@@ -228,6 +233,8 @@ impl TypeShapeKinds {
                 id(EcmaScriptNodeKind::ReadonlyType.as_str()),
                 id(EcmaScriptNodeKind::TypeArguments.as_str()),
             ],
+            type_parameters: id(EcmaScriptNodeKind::TypeParameters.as_str()),
+            extends: id(EcmaScriptNodeKind::ExtendsClause.as_str()),
         }
     }
 }
@@ -545,6 +552,7 @@ impl Kinds {
         self.record_documented_function(syntax_element, source, documentation, facts)?;
         self.record_object_member(visited, facts)?;
         self.record_body_member(visited, facts)?;
+        self.record_written_list(visited, facts)?;
         self.record_returned_value(visited, facts)?;
         self.record_spread_value(syntax_element, facts)?;
         self.record_constructed_member(visited, facts)?;
@@ -1544,7 +1552,11 @@ impl Kinds {
                 } else {
                     element.named_child(1)
                 };
-                (written, None)
+                // As in an annotation, a generic type is read by its name.
+                (
+                    written.and_then(|written| self.type_or_its_name(written)),
+                    None,
+                )
             }
             Form::Conditional => (
                 element.child_by_field_name("consequence"),

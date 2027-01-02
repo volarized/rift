@@ -88,7 +88,11 @@ impl ImportKind {
         }
         Some(match modes.package_lookup(from) {
             PackageLookup::Node => ModuleReader::TypeScript(self.loader(modes, from)),
-            PackageLookup::Bundler => ModuleReader::Bundler(written),
+            PackageLookup::Bundler => ModuleReader::Bundler(if typescript_commonjs(from) {
+                self.loader(modes, from)
+            } else {
+                written
+            }),
             PackageLookup::Folders => ModuleReader::Folders,
             PackageLookup::Nowhere => return None,
             PackageLookup::Unstated => ModuleReader::Unstated(written),
@@ -854,6 +858,12 @@ impl<'source> Index<'source> {
             let name = file.text(member.member?)?;
             if role != ReferenceRole::Type {
                 if let Some(target) = self.javascript_checked_member(file, member, role, work) {
+                    return Some(target);
+                }
+                if let Some(target) = self
+                    .javascript_generic_chain(file, range, role, work)
+                    .flatten()
+                {
                     return Some(target);
                 }
                 let chain = file.javascript_member_chain(range, work)?;

@@ -22,6 +22,8 @@ use crate::{ByteRange, EcmaScriptKeyword, EcmaScriptToken, EcmaScriptWellKnownNa
 pub(crate) struct WrittenLocals<'facts> {
     /// The edit in this version.
     pub(crate) edited: ByteRange,
+    /// The outermost function around the edit in this version.
+    around: ByteRange,
     /// The declarations, none when the edit writes no local name.
     pub(crate) places: &'facts [ByteRange],
 }
@@ -77,23 +79,30 @@ impl<'source> BodyShift<'source> {
         (gone, came): (&'source [ByteRange], &'source [ByteRange]),
     ) -> Option<Self> {
         let edited = shift.old_inside();
-        let body = functions
+        let functions = functions
             .filter(|body| body.start < edited.start && edited.end <= body.end)
-            .min_by_key(|body| body.end - body.start)?;
-        Some(Self {
+            .collect::<Vec<_>>();
+        let length = |body: &ByteRange| body.end - body.start;
+        let body = functions.iter().copied().min_by_key(length)?;
+        let around = functions.iter().copied().max_by_key(length)?;
+        let mut edit = Self {
             shift,
             body,
             old,
             new,
             gone: WrittenLocals {
                 edited,
+                around,
                 places: gone,
             },
             came: WrittenLocals {
                 edited: shift.new_inside(),
+                around,
                 places: came,
             },
-        })
+        };
+        edit.came.around = edit.place(around)?;
+        Some(edit)
     }
 
     /// The new place of an old range; `None` when an end lies inside the edit. What stands
@@ -475,6 +484,7 @@ impl StaticFacts {
             class_checks: _,
             member_aliases,
             declared_types,
+            written_lists,
             type_signatures,
             parameters,
             callback_pattern_parameters,
@@ -601,6 +611,20 @@ impl StaticFacts {
                     (type_signatures, &now.type_signatures),
                     |locals, row| locals.holds(row.0),
                     |edit, old, new| edit.same(old.0, new.0) && old.1 == new.1,
+                )
+                // No other file reads a call inside a function, and so none reads its list. It
+                // can read one around the function, as `export const box = pair(() => 1, one)`.
+                // The named types of the parts are among the references above.
+                && edit.rows_beside(
+                    (written_lists, &now.written_lists),
+                    |locals, row| {
+                        row.1.is_of_call() && locals.around.encloses(row.0) || locals.holds(row.0)
+                    },
+                    |edit, old, new| {
+                        edit.same(old.0, new.0)
+                            && old.1 == new.1
+                            && edit.all_placed(&old.2, &new.2)
+                    },
                 )
                 && edit.pairs_kept_beside(function_types, &now.function_types)
                 && edit.rows_beside(

@@ -152,6 +152,7 @@ unmoved!(
     rift_core::ProjectPath,
     rift_core::ReferenceRole,
     RustPreludeMacros,
+    crate::StaticListKind,
     crate::StaticValueKind,
     crate::PythonPosition,
     crate::PythonResult,

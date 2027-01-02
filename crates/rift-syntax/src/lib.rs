@@ -86,7 +86,7 @@ pub use static_analysis::{
     StaticAssignedCall, StaticAssignedObject, StaticBinding, StaticBindingKind, StaticBodyMember,
     StaticCall, StaticCallLookup, StaticCallMatch, StaticCallee, StaticCommonJsExport,
     StaticConditionalItem, StaticDeclaredReturn, StaticFacts, StaticFactsParts,
-    StaticFunctionContext, StaticInherentImpl, StaticMember, StaticMemberAlias,
+    StaticFunctionContext, StaticInherentImpl, StaticListKind, StaticMember, StaticMemberAlias,
     StaticMemberCallback, StaticMemberCopy, StaticParameter, StaticPythonInitializer,
     StaticPythonInitializerField, StaticReexport, StaticReference, StaticReturn,
     StaticRustFieldSite, StaticRustGenericReference, StaticRustMacroBarrier, StaticRustMacroCall,

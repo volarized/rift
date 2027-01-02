@@ -190,12 +190,8 @@ fn a_member_assigned_to_a_made_instance_comes_before_those_of_its_class() {
 }
 
 #[test]
-fn a_type_parameter_of_an_element_names_no_class_behind_a_member_or_call() {
-    for (receiver, expected) in [
-        ("bag.items[0]", false),
-        ("all<One>()[0]", false),
-        ("own[0]", true),
-    ] {
+fn a_type_parameter_of_an_element_takes_the_type_written_for_it_behind_a_member_or_call() {
+    for receiver in ["bag.items[0]", "all<One>()[0]", "own[0]"] {
         let source = format!(
             "class Base {{ go() {{}} }} class One extends Base {{ go() {{}} }}
             class Bag<T extends Base> {{ items: T[] = []; }}
@@ -206,8 +202,8 @@ fn a_type_parameter_of_an_element_names_no_class_behind_a_member_or_call() {
         let found = written(&result, "main.ts", &source);
         let call = format!("{receiver}.go()");
         assert_eq!(
-            call_target(&found, &call).is_some(),
-            expected,
+            call_target(&found, &call).as_deref(),
+            Some("rift://symbol/typescript/main#One/go"),
             "{call}: {found:?}"
         );
     }
@@ -401,7 +397,7 @@ fn a_type_parameter_of_a_member_names_its_constraint_only_inside_the_class() {
     let found = written(&result, "main.ts", source);
     for (call, expected) in [
         ("mine.go()", Some("rift://symbol/typescript/main#Base/go")),
-        ("x.go()", None),
+        ("x.go()", Some("rift://symbol/typescript/main#One/go")),
         ("y.go()", Some("rift://symbol/typescript/main#One/go")),
     ] {
         assert_eq!(

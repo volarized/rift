@@ -228,6 +228,34 @@ pub struct StaticMember {
     pub member: Option<ByteRange>,
 }
 
+/// What a list that ECMAScript source writes holds, and what its owner is.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub enum StaticListKind {
+    /// The type arguments behind the name of a type. Behind the name of a type parameter
+    /// stands its written default, or nothing without one.
+    TypeArguments,
+    /// The type arguments that a call, `new` or an element of JSX writes behind its callee.
+    CalledTypeArguments,
+    /// The names of the type parameters behind the name of a declaration.
+    TypeParameters,
+    /// The value arguments of a call or `new`, by the whole call.
+    CallArguments,
+    /// The type that the written construct signature of a parameter gives, by its name.
+    ConstructedType,
+}
+
+impl StaticListKind {
+    /// Whether the list is read only with the call that writes it.
+    pub(crate) const fn is_of_call(self) -> bool {
+        match self {
+            Self::CalledTypeArguments | Self::CallArguments => true,
+            Self::TypeArguments | Self::TypeParameters | Self::ConstructedType => false,
+        }
+    }
+}
+
 /// A value expression whose class follows another written range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticValue {
@@ -1064,6 +1092,8 @@ pub struct StaticFactsParts {
     pub member_aliases: Vec<StaticMemberAlias>,
     /// Declaration names and their explicit named type annotations.
     pub declared_types: Vec<(ByteRange, ByteRange)>,
+    /// The lists ECMAScript source writes, by their owner, each with its parts in order.
+    pub written_lists: Vec<(ByteRange, StaticListKind, Vec<ByteRange>)>,
     /// Type declaration names whose own shape is a signature: a call signature or
     /// function type (`false`), or a construct signature or constructor type (`true`).
     pub type_signatures: Vec<(ByteRange, bool)>,
@@ -1247,6 +1277,7 @@ crate::extract::row_lists! {
         values,
         member_aliases,
         declared_types,
+        written_lists,
         type_signatures,
         parameters,
         callback_pattern_parameters,
@@ -1658,6 +1689,15 @@ impl StaticFacts {
     #[must_use]
     pub fn declared_types(&self) -> &[(ByteRange, ByteRange)] {
         &self.0.declared_types
+    }
+
+    /// The parts of the list of `kind` that ECMAScript source writes for `owner`; `None`
+    /// without such a list.
+    #[must_use]
+    pub fn written_list(&self, owner: ByteRange, kind: StaticListKind) -> Option<&[ByteRange]> {
+        let lists = &self.0.written_lists;
+        let index = lists.binary_search_by_key(&(owner, kind), |row| (row.0, row.1));
+        Some(lists[index.ok()?].2.as_slice())
     }
 
     /// Type declarations whose own shape is a call (`false`) or construct (`true`) signature.
@@ -2366,6 +2406,12 @@ impl StaticFacts {
             .chain(arguments.map(|(_, arguments)| vector_capacity(arguments)))
             .chain(
                 self.0
+                    .written_lists
+                    .iter()
+                    .map(|(_, _, parts)| vector_capacity(parts)),
+            )
+            .chain(
+                self.0
                     .jvm_arguments
                     .iter()
                     .map(|(_, arguments)| vector_capacity(arguments)),
@@ -2391,6 +2437,7 @@ impl StaticFacts {
             vector_capacity(&self.0.values),
             vector_capacity(&self.0.member_aliases),
             vector_capacity(&self.0.declared_types),
+            vector_capacity(&self.0.written_lists),
             vector_capacity(&self.0.type_signatures),
             vector_capacity(&self.0.parameters),
             vector_capacity(&self.0.jvm_arguments),
@@ -2486,6 +2533,7 @@ impl StaticFacts {
             self.values().len(),
             self.member_aliases().len(),
             self.declared_types().len(),
+            self.0.written_lists.len(),
             self.type_signatures().len(),
             self.parameters().len(),
             self.0.jvm_arguments.len(),
@@ -2710,6 +2758,21 @@ impl StaticFacts {
         }
     }
 
+    /// Whether the written lists stand by their owners, each with ordered source ranges.
+    fn written_lists_valid(&self, valid: impl Fn(ByteRange) -> bool + Copy) -> bool {
+        let lists = &self.0.written_lists;
+        lists.is_sorted_by_key(|row| (row.0, row.1))
+            && lists.iter().all(|(owner, kind, parts)| {
+                let is_beside = |part: ByteRange| match kind {
+                    StaticListKind::CallArguments => owner.encloses(part),
+                    _ => owner.end <= part.start,
+                };
+                valid(*owner)
+                    && parts.iter().all(|&part| valid(part) && is_beside(part))
+                    && parts.windows(2).all(|pair| pair[0].end <= pair[1].start)
+            })
+    }
+
     /// Whether the facts that connect function values and bound names to written types
     /// hold source ranges.
     fn typed_values_valid(&self, valid: impl Fn(ByteRange) -> bool + Copy) -> bool {
@@ -2755,6 +2818,7 @@ impl StaticFacts {
                         | StaticFunctionContext::Argument { call: range, .. } => valid(*range),
                     }
             })
+            && self.written_lists_valid(valid)
     }
 
     /// Whether the value expressions hold source ranges.
@@ -3561,6 +3625,7 @@ impl<'source> Capture<'source> {
                 modules.settle(&mut self.facts.0);
                 let skippable = &mut self.facts.0.skippable;
                 skippable.dedup_by(|skipped, last| last.encloses(*skipped));
+                self.facts.0.written_lists.sort_unstable();
                 javascript::settle_class_values(self.source, &mut self.facts.0);
             }
             Grammar::Jvm(_) => self.facts.0.jvm_arguments.sort_unstable_by_key(|row| row.0),
