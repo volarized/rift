@@ -23,7 +23,9 @@ mod namespace;
 mod record;
 mod store;
 
-pub use database::{HeldCommit, StoreFiller, StoreReader, StoreReads, StoredCommit};
+pub use database::{
+    HeldCommit, StoreFiller, StoreReader, StoreReads, StoreSnapshots, StoredCommit,
+};
 pub use record::{AnalysisFailure, CommitRecord, ContributionRecord, UnanalyzedCommit};
 pub use store::{HistoryStore, STORE_FOLDER_NAME, StoreLocation, SweptRevisions};
 

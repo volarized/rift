@@ -27,7 +27,7 @@ use rift_protocol::read::{
 use rift_protocol::revision::{Revision, RevisionPoint};
 use rift_syntax::{ByteRange, SyntaxProvider, registry};
 
-use crate::history::{StoredHistory, SymbolTimelines};
+use crate::history::StoredHistory;
 
 mod adjacent;
 mod canonical;
@@ -2054,24 +2054,6 @@ impl ReadService {
                 .fail();
         }
         Ok(())
-    }
-
-    /// Opens this snapshot's timeline composition, starting at the served
-    /// commit for a revision read and at `HEAD` for a current-tree read, and
-    /// reading the attached history store when there is one.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`] when `[providers.history]` is disabled, the
-    /// workspace's version control cannot serve a start, or the attached
-    /// store cannot be read.
-    pub(crate) fn symbol_timelines(&self) -> Result<SymbolTimelines, RiftError> {
-        SymbolTimelines::open(
-            self.index.root(),
-            self.revision.as_ref(),
-            &self.history,
-            self.stored_history.get(),
-        )
     }
 }
 

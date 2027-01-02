@@ -775,7 +775,11 @@ impl RiftMcp {
         key: QueryKey,
     ) -> Result<QueryOutput, ToolFailure> {
         edges::retained::QuerySources::begin();
-        let prepared = self.prepare_graphs(resolved, queries, limits, deadline, params);
+        let snapshots = Arc::new(rift_history_store::StoreSnapshots::default());
+        let prepared = super::super::GRAPH_HISTORY.scope(
+            Arc::clone(&snapshots),
+            self.prepare_graphs(resolved, queries, limits, deadline, params),
+        );
         let graphs = match Box::pin(prepared).await? {
             Ok(graphs) => graphs,
             Err(reason) => return Ok(QueryReadResult::Unavailable(reason).into()),
@@ -785,7 +789,15 @@ impl RiftMcp {
         let lists_few_hits = lists_few_hits(&graphs);
         let targets = edges::retained::QuerySources::take();
         let evaluate = move |cancellation: &QueryCancellation| {
-            AcquiredGraph::evaluate(graphs, deadline, cancellation, &views, paging, key, targets)
+            AcquiredGraph::evaluate(
+                graphs,
+                (deadline, snapshots),
+                cancellation,
+                &views,
+                paging,
+                key,
+                targets,
+            )
         };
         let answer = async {
             if lists_few_hits {
@@ -1492,6 +1504,7 @@ fn project_inventory(
     dataset: &mut rift_search::sparql::GraphDatasetBuilder,
     cancellation: &QueryCancellation,
     deadline: RequestDeadline,
+    snapshots: &rift_history_store::StoreSnapshots,
 ) -> Result<bool, RiftError> {
     let InventoryProjection {
         query,
@@ -1518,8 +1531,9 @@ fn project_inventory(
         return Ok(false);
     }
     if let Some(selection) = query.history_selection() {
-        input.project_history(
+        input.project_history_with(
             reads,
+            snapshots,
             selection,
             dataset,
             cancellation,
@@ -1573,7 +1587,7 @@ fn constrain_provider_expiry<'view>(
 impl AcquiredGraph {
     fn evaluate(
         graphs: Vec<(GraphQuery, Self)>,
-        deadline: RequestDeadline,
+        (deadline, snapshots): (RequestDeadline, Arc<rift_history_store::StoreSnapshots>),
         cancellation: &QueryCancellation,
         views: &std::sync::OnceLock<rift_server::LocalSymbolViews>,
         paging: (u64, u64, rift_protocol::query::QueryInclude),
@@ -1639,6 +1653,7 @@ impl AcquiredGraph {
                     &mut dataset,
                     cancellation,
                     deadline,
+                    &snapshots,
                 )?;
                 if inventory_read {
                     extend_warnings(&mut warnings, input.warnings()?);
@@ -1652,6 +1667,7 @@ impl AcquiredGraph {
             all_acquired.push(acquired);
             all_retrieved.extend(retrieved);
         }
+        drop(snapshots);
         let dataset = dataset.build_cancellable(cancellation)?;
         let answer = match evaluate_local_graph(&dataset, &query, cancellation)? {
             Ok(answer) => answer,
@@ -2408,7 +2424,7 @@ mod tests {
             .map_err(|reason| format!("{reason:?}"))?;
         let output = AcquiredGraph::evaluate(
             vec![(query, graph)],
-            deadline,
+            (deadline, Arc::default()),
             &QueryCancellation::new(),
             &server.local_views,
             (1, 10, rift_protocol::query::QueryInclude::default()),

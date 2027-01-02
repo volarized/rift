@@ -29,10 +29,21 @@ use crate::record::{AnalysisFailure, CommitRecord, UnanalyzedCommit};
 /// [`rift_core::write_turn`] first and never wait here for each other.
 const BUSY_TIMEOUT: Duration = Duration::from_millis(1_000);
 
+/// A persistent identity across linked checkouts and a generation changed in
+/// the transaction publishing each batch. Independent connections can compare
+/// these values, unlike `SQLite`'s connection-local data version.
+pub(crate) const PUBLICATION_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS @publication(
+         singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+         store TEXT NOT NULL,
+         generation INTEGER NOT NULL
+     );
+     INSERT OR IGNORE INTO @publication VALUES(1, hex(randomblob(16)), 0);";
+
 /// The history tables of one derivation. Each repository scope prefixes their SQL identifiers.
 fn schema() -> String {
     format!(
-        "CREATE TABLE IF NOT EXISTS @commits(
+        "{PUBLICATION_SCHEMA}
+         CREATE TABLE IF NOT EXISTS @commits(
              row INTEGER PRIMARY KEY,
              id TEXT NOT NULL UNIQUE,
              base TEXT,
@@ -212,7 +223,14 @@ pub(crate) fn create_schema(
     })
 }
 
-pub(crate) fn current_schema(db: &Connection, scope: Namespace) -> rusqlite::Result<bool> {
+fn current_schema(db: &Connection, scope: Namespace) -> rusqlite::Result<bool> {
+    Ok(current_tables(db, scope)?
+        && db
+            .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1")?
+            .exists([scope.sql("@publication")])?)
+}
+
+pub(crate) fn current_tables(db: &Connection, scope: Namespace) -> rusqlite::Result<bool> {
     for (table, expected) in [
         (
             "commits",
@@ -729,7 +747,22 @@ fn finish_transaction<Answer>(
         scope,
         statements: Cell::new(0),
     };
-    let answered = timed(operation, || body(&counted));
+    let answered = timed(operation, || {
+        let before = counted.transaction.total_changes();
+        let answer = body(&counted)?;
+        if counted.transaction.total_changes() != before {
+            counted
+                .prepare("UPDATE @publication SET generation=generation+1 WHERE singleton=1")
+                .and_then(|mut statement| statement.execute([]))
+                .map_err(|source| {
+                    errors::history_store::database()
+                        .operation("publish history generation")
+                        .detail(source)
+                        .error()
+                })?;
+        }
+        Ok(answer)
+    });
     TRANSACTION_STATEMENTS
         .labeled([DB_NAMESPACE])
         .record(counted.statements.get());
@@ -1038,8 +1071,11 @@ impl StoreReader {
         }
     }
 
-    /// Opens one read connection. A connection answers one request's reads;
-    /// WAL mode keeps it off the filler's write lock.
+    fn same_store(&self, other: &Self) -> bool {
+        self.database == other.database && self.scope == other.scope
+    }
+
+    /// Opens an autocommit read connection for single queries and polls.
     ///
     /// # Errors
     ///
@@ -1059,6 +1095,107 @@ impl StoreReader {
             scope: self.scope,
             _live: Arc::clone(&self.live),
         })
+    }
+
+    /// Opens a read connection whose first query fixes the view for one answer.
+    /// Dropping the connection ends the transaction and releases the WAL snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] when `SQLite` refuses the connection or transaction.
+    pub fn snapshot(&self) -> Result<StoreReads, RiftError> {
+        let reads = self.connect()?;
+        reads
+            .connection
+            .execute_batch("BEGIN DEFERRED")
+            .map_err(|source| {
+                errors::history_store::database()
+                    .operation("begin history read")
+                    .detail(source)
+                    .error()
+            })?;
+        Ok(reads)
+    }
+}
+
+/// Lazily keeps one snapshot per history store while an answer collects its reads.
+#[derive(Debug, Default)]
+pub struct StoreSnapshots {
+    reads: std::sync::Mutex<Vec<(StoreReader, StoreReads)>>,
+}
+
+impl StoreSnapshots {
+    /// Whether this answer already read the store.
+    #[must_use]
+    pub fn contains(&self, reader: &StoreReader) -> bool {
+        self.reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|(held, _)| held.same_store(reader))
+    }
+
+    /// Identifies the exact snapshot read by a single-store producer, even
+    /// if a writer has since committed another fill or trim.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a missing or ambiguous snapshot or an unreadable generation.
+    pub fn publication(&self) -> Result<(String, u64), RiftError> {
+        let reads = self
+            .reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let [(_, snapshot)] = reads.as_slice() else {
+            return errors::history_store::database()
+                .operation("read history generation")
+                .detail("expected exactly one history snapshot")
+                .fail();
+        };
+        snapshot
+            .scope
+            .prepare(
+                &snapshot.connection,
+                "SELECT store, generation FROM @publication WHERE singleton=1",
+            )
+            .and_then(|mut statement| {
+                statement.query_row([], |row| {
+                    let generation: i64 = row.get(1)?;
+                    let generation = u64::try_from(generation)
+                        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(1, generation))?;
+                    Ok((row.get(0)?, generation))
+                })
+            })
+            .map_err(|source| {
+                errors::history_store::database()
+                    .operation("read history generation")
+                    .detail(source)
+                    .error()
+            })
+    }
+
+    /// Reads from the answer's snapshot. The second argument is true if the
+    /// snapshot is new, before any reads have been accepted from it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the snapshot open error or the error from `answer`.
+    pub fn read<T>(
+        &self,
+        reader: &StoreReader,
+        answer: impl FnOnce(&mut StoreReads, bool) -> Result<T, RiftError>,
+    ) -> Result<T, RiftError> {
+        let mut reads = self
+            .reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, snapshot)) = reads.iter_mut().find(|(held, _)| held.same_store(reader)) {
+            return answer(snapshot, false);
+        }
+        let mut snapshot = reader.snapshot()?;
+        let result = answer(&mut snapshot, true)?;
+        reads.push((reader.clone(), snapshot));
+        Ok(result)
     }
 }
 
@@ -1098,9 +1235,10 @@ impl StoredCommit {
 /// One read connection's queries.
 #[derive(Debug)]
 pub struct StoreReads {
+    // Close SQLite before releasing the file's live lock.
+    connection: Connection,
     scope: Namespace,
     _live: Arc<Held<File>>,
-    connection: Connection,
 }
 
 impl StoreReads {
@@ -1359,7 +1497,7 @@ mod tests {
     use rift_tracing::{MetricSeries, MetricSnapshot, ScopedRecorder, SeriesValue};
     use rusqlite::{Connection, ffi};
 
-    use super::{QUERY_OPERATION, timed};
+    use super::{QUERY_OPERATION, StoreSnapshots, timed};
     use crate::{CommitRecord, HistoryStore, StoreLocation};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1497,6 +1635,99 @@ mod tests {
         }
     }
 
+    #[test]
+    fn adding_history_publications_preserves_existing_commits() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let location = StoreLocation::new(folder.path(), "aa");
+        {
+            let store = HistoryStore::open(&location)?;
+            let mut filler = store.filler()?.ok_or("missing filler")?;
+            filler.write_batch(&[bare_commit("c1")])?;
+            filler
+                .connection()
+                .execute_batch("DROP TABLE publication")?;
+        }
+        let snapshots = StoreSnapshots::default();
+        let store = HistoryStore::open(&location)?;
+        let saved = snapshots.read(&store.reader(), |snapshot, _| snapshot.commit("c1"))?;
+        assert!(saved.is_some());
+        assert_eq!(snapshots.publication()?.1, 0);
+        drop(snapshots);
+        let filler = store.filler()?.ok_or("missing filler")?;
+        filler
+            .connection()
+            .execute_batch("UPDATE publication SET generation=-1")?;
+        let invalid = StoreSnapshots::default();
+        invalid.read(&store.reader(), |snapshot, _| snapshot.commit("c1"))?;
+        assert!(invalid.publication().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn history_publications_follow_the_snapshot_across_fill_and_trim() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let location = StoreLocation::repository(&folder.path().canonicalize()?, "aa");
+        let store = HistoryStore::open(&location)?;
+        let mut filler = store.filler()?.ok_or("missing filler")?;
+        let capture = || -> Result<_, rift_error::RiftError> {
+            let snapshots = StoreSnapshots::default();
+            snapshots.read(&store.reader(), |snapshot, _| snapshot.commit("c1"))?;
+            Ok(snapshots)
+        };
+        let empty = capture()?;
+        filler.write_batch(&[bare_commit("c1")])?;
+        let after_write = capture()?;
+        filler.trim(&BTreeSet::new())?;
+        let trimmed = capture()?;
+        let (id, generation) = empty.publication()?;
+        assert_eq!(after_write.publication()?, (id.clone(), generation + 1));
+        assert_eq!(trimmed.publication()?, (id, generation + 2));
+        Ok(())
+    }
+
+    #[test]
+    fn commit_and_paths_share_the_snapshot_until_the_reader_drops() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let location = StoreLocation::repository(&folder.path().canonicalize()?, "aa");
+        let store = HistoryStore::open(&location)?;
+        let mut filler = store.filler()?.ok_or("missing filler")?;
+        let reader = store.reader();
+        let reads = reader.snapshot()?;
+        let poll = reader.connect()?;
+
+        let mut first = bare_commit("c1");
+        first.paths.push("before.rs".to_owned());
+        filler.write_batch(std::slice::from_ref(&first))?;
+        let saved = reads.commit("c1")?.ok_or("missing commit")?;
+        assert_eq!(poll.commit("c1")?, Some(saved.clone()));
+
+        let mut next = bare_commit("c1");
+        next.message = "New analysis".to_owned();
+        next.paths.push("after.rs".to_owned());
+        filler.write_batch(std::slice::from_ref(&next))?;
+        assert_eq!(reads.changed_paths(&saved)?, first.paths);
+        assert_eq!(reads.commit("c1")?, Some(saved));
+        assert_eq!(
+            poll.commit("c1")?.ok_or("missing replacement")?.message,
+            next.message
+        );
+
+        drop(reads);
+        let failed = StoreSnapshots::default();
+        let error = failed.read(&reader, |snapshot, _| {
+            snapshot.commit("c1")?;
+            snapshot.search_messages("\"")
+        });
+        assert!(error.is_err());
+        let busy = filler
+            .connection()
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                row.get::<_, u32>(0)
+            })?;
+        assert_eq!(busy, 0, "dropping the snapshot lets the WAL reset");
+        Ok(())
+    }
+
     /// The count and sum of the histogram series `name` carries under exactly `labels`, or
     /// zeros when no point reached it.
     fn histogram(metrics: &MetricSnapshot, name: &str, labels: &[(&str, &str)]) -> (u64, f64) {
@@ -1542,19 +1773,19 @@ mod tests {
 
         assert_eq!(
             counted(&written),
-            (1, 4.0),
-            "a held read, a delete, and two inserts"
+            (1, 5.0),
+            "a held read, a delete, two inserts and publication"
         );
         assert_eq!(
             counted(&replaced),
-            (2, 12.0),
-            "a held read, five deletes, and two inserts more"
+            (2, 14.0),
+            "a held read, five deletes, two inserts and publication more"
         );
         assert_eq!(trimmed_count, 1);
         assert_eq!(
             counted(&trimmed),
-            (3, 18.0),
-            "a read of the held, four deletes, and a read of the failures more"
+            (3, 21.0),
+            "two reads, four deletes and publication more"
         );
         assert_eq!(
             operations(&read, "connect"),

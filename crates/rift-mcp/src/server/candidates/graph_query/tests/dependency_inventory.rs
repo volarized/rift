@@ -481,7 +481,7 @@ async fn a_dependency_symbol_without_a_source_costs_no_other_row() -> TestResult
     let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
     let output = AcquiredGraph::evaluate(
         graphs,
-        deadline,
+        (deadline, Arc::default()),
         &QueryCancellation::new(),
         &server.local_views,
         (params.page, params.max_results, params.include.clone()),

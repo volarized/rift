@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 
 use rift_error::errors;
-use rift_history_store::StoreReads;
+use rift_history_store::{StoreReads, StoreSnapshots};
 use rift_protocol::read::{
     CommitHit, ProjectPath, RevisionId, SearchHit, SearchHitTarget, SearchParams,
     SearchParamsTarget, SearchResult, SearchScope,
@@ -100,6 +100,22 @@ impl ReadService {
         params: &SearchParams,
         rows: SearchRows,
     ) -> Result<SearchResult, RiftError> {
+        self.search_commit_snapshot(params, rows, &StoreSnapshots::default(), &|| Ok(()))
+    }
+
+    /// Searches commits within the snapshots shared by one answer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusals of [`Self::search_commits`] or a failure from `check`.
+    pub fn search_commit_snapshot(
+        &self,
+        params: &SearchParams,
+        rows: SearchRows,
+        snapshots: &StoreSnapshots,
+        check: &impl Fn() -> Result<(), RiftError>,
+    ) -> Result<SearchResult, RiftError> {
+        check()?;
         if let Some(conflict) = commit_conflict(params) {
             return conflict.fail();
         }
@@ -108,23 +124,29 @@ impl ReadService {
         let limit = rows.limit(params)?;
         let parsed = parsed_query(query)?;
         let stored = self.commit_store()?;
-        let reads = stored.connect()?;
-        stored.require_ready(&reads, self.index().root())?;
-        let matched = rift_tracing::traced!(component = "search", operation = "search.commits", {
-            matched_commits(&reads, &parsed)
-        })?;
-        let (ids, pagination) = page(matched, params.page, limit);
-        let mut results = Vec::with_capacity(ids.len());
-        for id in &ids {
-            results.extend(commit_hit(&reads, id)?);
-        }
-        Ok(SearchResult {
-            text_revisions: Vec::new(),
-            view: None,
-            revision: Some(self.served_revision()?),
-            results,
-            pagination,
-            warnings: Vec::new(),
+        stored.read_snapshot(snapshots, |reads, first_read| {
+            if first_read {
+                stored.require_ready(reads, self.index().root())?;
+            }
+            let matched =
+                rift_tracing::traced!(component = "search", operation = "search.commits", {
+                    matched_commits(reads, &parsed, check)
+                })?;
+            let (ids, pagination) = page(matched, params.page, limit);
+            let mut results = Vec::with_capacity(ids.len());
+            for id in &ids {
+                check()?;
+                results.extend(commit_hit(reads, id)?);
+            }
+            check()?;
+            Ok(SearchResult {
+                text_revisions: Vec::new(),
+                view: None,
+                revision: Some(self.served_revision()?),
+                results,
+                pagination,
+                warnings: Vec::new(),
+            })
         })
     }
 
@@ -144,7 +166,11 @@ impl ReadService {
 }
 
 /// Every matching commit, precise matches first and then broad matches, each once.
-fn matched_commits(reads: &StoreReads, query: &ParsedQuery) -> Result<Vec<String>, RiftError> {
+fn matched_commits(
+    reads: &StoreReads,
+    query: &ParsedQuery,
+    check: &impl Fn() -> Result<(), RiftError>,
+) -> Result<Vec<String>, RiftError> {
     let precise = query.render(QueryPhase::Precise);
     let broad = query
         .has_broad_phase()
@@ -158,13 +184,13 @@ fn matched_commits(reads: &StoreReads, query: &ParsedQuery) -> Result<Vec<String
                 ids.push(id);
             }
         }
+        check()?;
     }
     Ok(ids)
 }
 
-/// One matched commit as a hit, or `None` when a trim deleted it between the match and
-/// this read.
-pub(super) fn commit_hit(reads: &StoreReads, id: &str) -> Result<Option<SearchHit>, RiftError> {
+/// One held commit as a hit, with its paths from the same snapshot.
+fn commit_hit(reads: &StoreReads, id: &str) -> Result<Option<SearchHit>, RiftError> {
     let Some(commit) = reads.commit(id)? else {
         return Ok(None);
     };

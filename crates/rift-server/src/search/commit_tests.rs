@@ -7,7 +7,7 @@ use std::sync::Arc;
 use rift_core::{LanguageFileSelections, SourceVisibility, TextFileInclusion};
 use rift_error::errors;
 use rift_history::fixture::{commit_all, commit_all_at, git, init};
-use rift_history_store::{HistoryStore, StoreLocation};
+use rift_history_store::{HistoryStore, StoreLocation, StoreSnapshots};
 use rift_index::WorkspaceIndexLimits;
 use rift_protocol::configuration::{HistoryConfiguration, HistoryStrategy};
 use rift_protocol::read::{CommitHit, SearchHitTarget, SearchParams, SearchResult};
@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
 
-use super::commit::{commit_conflict, commit_hit};
+use super::SearchRows;
+use super::commit::commit_conflict;
 use crate::HistoryAnalysis;
 use crate::history::{FillProgress, StoredHistory};
 use crate::read::ReadService;
@@ -294,20 +295,42 @@ fn a_commit_search_keeps_precise_and_broad_matches() -> TestResult {
 }
 
 #[test]
-fn a_commit_trimmed_between_the_match_and_the_read_answers_no_hit() -> TestResult {
+fn commit_search_keeps_a_match_trimmed_before_making_its_hit() -> TestResult {
     let directory = three_commits()?;
     let folder = tempfile::tempdir()?;
     let history = HistoryConfiguration::default();
     let store = filled_store(directory.path(), folder.path(), &history)?;
-    let reads = store.reader().connect()?;
-    let matched = reads.search_messages("release")?;
-    let mut filler = store.filler()?.ok_or("no other filler runs")?;
-    filler.trim(&std::collections::BTreeSet::new())?;
-
-    let hit = commit_hit(&reads, &matched[0])?;
-
-    assert_eq!(matched.len(), 1);
-    assert!(hit.is_none(), "{hit:?}");
+    let service = service(
+        directory.path(),
+        WorkspaceIndexLimits::default(),
+        history,
+        Some(&store),
+    )?;
+    let filler = std::cell::RefCell::new(store.filler()?.ok_or("no other filler runs")?);
+    let checks = std::cell::Cell::new(0);
+    let snapshots = StoreSnapshots::default();
+    let params = commit_search("release")?;
+    let answer = service.search_commit_snapshot(&params, SearchRows::Page, &snapshots, &|| {
+        let checked = checks.get();
+        checks.set(checked + 1);
+        if checked == 1 {
+            filler
+                .borrow_mut()
+                .trim(&std::collections::BTreeSet::new())?;
+        }
+        Ok(())
+    })?;
+    assert_eq!(answer.results.len(), 1);
+    let again =
+        service.search_commit_snapshot(&params, SearchRows::Page, &snapshots, &|| Ok(()))?;
+    assert_eq!(again.results.len(), 1);
+    assert!(
+        store
+            .reader()
+            .connect()?
+            .search_messages("release")?
+            .is_empty()
+    );
     Ok(())
 }
 
