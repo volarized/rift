@@ -8,7 +8,7 @@ use std::fmt;
 use std::iter::Flatten;
 use std::ops::{Index, Range};
 use std::slice;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use get_size2::{GetSize, GetSizeTracker, StandardTracker};
 use rift_protocol::read::EdgeKind;
@@ -101,6 +101,9 @@ pub(crate) struct OccurrenceRows<T = StaticOccurrence> {
 struct Chunk<T> {
     start: usize,
     rows: Arc<Vec<T>>,
+    /// Checked when building the file directory. A complete chunk can
+    /// bring this proof with it, even at another offset in a later batch.
+    one_file: OnceLock<bool>,
 }
 
 impl<T> Default for OccurrenceRows<T> {
@@ -206,7 +209,11 @@ impl<T> OccurrenceRows<T> {
         );
         let start = self.sealed_len;
         self.sealed_len += rows.len();
-        self.chunks.push(Chunk { start, rows });
+        self.chunks.push(Chunk {
+            start,
+            rows,
+            one_file: OnceLock::new(),
+        });
         &mut self.chunks.last_mut().expect("appended chunk").rows
     }
 
@@ -238,7 +245,11 @@ impl<T> OccurrenceRows<T> {
                 let rows = chunk.rows.iter().filter(|row| keep(row));
                 Arc::new(rows.cloned().collect::<Vec<_>>())
             };
-            chunks.push(Chunk { start, rows });
+            chunks.push(Chunk {
+                start,
+                rows,
+                one_file: OnceLock::new(),
+            });
         }
         let (sealed_len, _) = count(&self.open);
         before.push(kept);
@@ -256,6 +267,7 @@ impl<T> OccurrenceRows<T> {
     {
         for chunk in &mut self.chunks {
             if let Some(first) = chunk.rows.iter().position(&selected) {
+                let _ = chunk.one_file.take();
                 let rows = &mut Arc::make_mut(&mut chunk.rows)[first..];
                 rows.iter_mut()
                     .filter(|row| selected(row))
@@ -268,12 +280,39 @@ impl<T> OccurrenceRows<T> {
             .for_each(change);
     }
 
+    /// Cut out the runs of the files left to the base. The file directory
+    /// already gives their positions, so no retained row has to be tested.
+    pub(super) fn omit(&mut self, mut runs: Vec<Range<usize>>, boundaries: &mut [usize])
+    where
+        T: Clone,
+    {
+        if runs.is_empty() {
+            return;
+        }
+        runs.sort_unstable_by_key(|run| run.start);
+        let mut kept = Self::default();
+        let mut start = 0;
+        let mut bounds = boundaries.iter_mut().peekable();
+        for run in runs {
+            while let Some(bound) = bounds.next_if(|bound| **bound <= run.end) {
+                *bound = kept.len() + (*bound).min(run.start) - start;
+            }
+            kept.append_range(self.range(start..run.start), None);
+            start = run.end;
+        }
+        for bound in bounds {
+            *bound = kept.len() + *bound - start;
+        }
+        kept.append_range(self.range(start..self.len()), None);
+        *self = kept;
+    }
+
     /// Reuse every complete chunk that still names the same declarations.
     /// Only a clipped chunk, a changed binding or the open tail needs a copy.
     pub(super) fn append_range(
         &mut self,
         range: OccurrenceRange<'_, T>,
-        replacement: impl Fn(&T) -> Option<T>,
+        replacement: super::Replacement<'_, T>,
     ) where
         T: Clone,
     {
@@ -281,11 +320,18 @@ impl<T> OccurrenceRows<T> {
             return;
         }
         let slices = range.slices();
-        let placed = |row: &T| replacement(row).unwrap_or_else(|| row.clone());
+        let placed = |row: &T| {
+            replacement
+                .and_then(|place| place(row))
+                .unwrap_or_else(|| row.clone())
+        };
         for chunk in slices.chunks.as_slice() {
             let rows = slices.clip(chunk);
-            if rows.len() == chunk.rows.len() && rows.iter().all(|row| replacement(row).is_none()) {
+            if rows.len() == chunk.rows.len()
+                && replacement.is_none_or(|place| rows.iter().all(|row| place(row).is_none()))
+            {
                 self.append_shared(&chunk.rows);
+                self.chunks.last_mut().expect("shared chunk").one_file = chunk.one_file.clone();
             } else {
                 self.extend(rows.iter().map(&placed));
             }
@@ -436,6 +482,29 @@ impl<'rows, T> OccurrenceRange<'rows, T> {
         }
     }
 
+    /// Each source unit with the number of consecutive rows it contributes.
+    /// The caller supplies the unit of the row's binding, never its target.
+    pub(crate) fn file_units(
+        self,
+        unit: impl Fn(&T) -> &rift_core::SourceUnitId + Copy + 'rows,
+    ) -> impl Iterator<Item = (&'rows rift_core::SourceUnitId, usize)> {
+        let slices = self.slices();
+        let tail = slices.open.map(|rows| (rows, false));
+        let chunks = slices.chunks.clone().map(move |chunk| {
+            let rows = slices.clip(chunk);
+            let one = chunk.one_file.get_or_init(|| {
+                let first = unit(&chunk.rows[0]);
+                chunk.rows[1..].iter().all(|row| unit(row) == first)
+            });
+            (rows, *one)
+        });
+        chunks.chain(tail).flat_map(move |(rows, one)| {
+            let width = if one { rows.len().max(1) } else { 1 };
+            rows.chunks(width)
+                .map(move |run| (unit(&run[0]), run.len()))
+        })
+    }
+
     pub(crate) fn iter(self) -> OccurrenceIter<'rows, T> {
         self.slices().flatten()
     }
@@ -527,7 +596,7 @@ mod tests {
             (&base, &[0, 2]),
             std::slice::from_ref(&(0..2)),
             |row| row.binding.unit(),
-            |_| None,
+            None,
         );
         assert_eq!(starts, [0, 3]);
         assert_eq!(after.chunks.len(), 3);
@@ -545,7 +614,7 @@ mod tests {
             (&base, &[0, 2]),
             std::slice::from_ref(&(0..2)),
             |row| row.binding.unit(),
-            |_| None,
+            None,
         );
         assert_eq!(starts, [0, 2]);
         assert_eq!(after.len(), 2);
@@ -593,6 +662,47 @@ mod tests {
             hidden_usage_charge(&rows),
             (1, slots * inline + identity_header)
         );
+    }
+
+    #[test]
+    fn a_reused_chunk_reads_just_one_file_key() {
+        let mut rows = OccurrenceRows::from((0..256).map(occurrence).collect::<Vec<_>>());
+        rows.seal();
+        let reads = std::cell::Cell::new(0);
+        let count = |rows: &OccurrenceRows| {
+            rows.range(0..rows.len())
+                .file_units(|row| {
+                    reads.set(reads.get() + 1);
+                    row.binding.unit()
+                })
+                .map(|(_, width)| width)
+                .sum::<usize>()
+        };
+        assert_eq!(count(&rows), 256);
+        assert!(reads.replace(0) >= 256);
+        let mut later = OccurrenceRows::default();
+        later.append_range(rows.range(0..rows.len()), None);
+        assert_eq!(count(&later), 256);
+        assert_eq!(reads.get(), 1);
+    }
+
+    #[test]
+    fn omitted_runs_update_batch_boundaries_and_keep_untouched_chunks() {
+        let mut rows = OccurrenceRows::default();
+        let whole = Arc::new(vec![occurrence(0), occurrence(1)]);
+        rows.append_chunk(Arc::clone(&whole));
+        rows.append_chunk(Arc::new(vec![occurrence(2), occurrence(3)]));
+        rows.append_chunk(Arc::new(vec![occurrence(4)]));
+        rows.extend([occurrence(5), occurrence(6)]);
+        let mut bounds = [0, 1, 2, 3, 4, 5, 6, 7];
+        rows.omit(vec![4..6, 2..3], &mut bounds);
+        assert_eq!(bounds, [0, 1, 2, 2, 3, 3, 3, 4]);
+        let kept = rows
+            .iter()
+            .map(|row| row.binding.range().start())
+            .collect::<Vec<_>>();
+        assert_eq!(kept, [0, 1, 3, 6]);
+        assert!(Arc::ptr_eq(&rows.chunks[0].rows, &whole));
     }
 
     #[test]

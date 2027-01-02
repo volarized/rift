@@ -247,8 +247,9 @@ struct Rows {
 pub(crate) struct HeldRows {
     files: BTreeMap<String, SourceWitness>,
     manifests: Arc<CargoManifests>,
-    /// Files of other languages a row read the text of.
+    /// Foreign or missing paths a module lookup depended on.
     foreign: BTreeSet<String>,
+    pub(crate) spent: bool,
     rows: Rows,
 }
 
@@ -381,7 +382,7 @@ pub(crate) fn witness(file: &IndexedFile) -> SourceWitness {
 }
 
 impl HeldRows {
-    /// Whether a row read the text of the file at `path`, which is of another language.
+    /// Whether a row sought this foreign or missing file.
     pub(crate) fn reads_foreign(&self, path: &str) -> bool {
         self.foreign.contains(path)
     }
@@ -516,6 +517,7 @@ pub(crate) struct FileRows<'held> {
     replaced_reads: BTreeSet<String>,
     /// The time each kind of row took to read.
     pub(super) times: WalkSteps,
+    pub(super) spent: bool,
 }
 
 impl<'held> FileRows<'held> {
@@ -551,28 +553,30 @@ impl<'held> FileRows<'held> {
             .modules
             .keys()
             .chain(self.made.module_files.keys());
-        let read = self
+        let modules = self.made.module_files.values().flat_map(BTreeMap::values);
+        let mut read = self
             .made
             .modules
             .values()
             .flat_map(|file| file.placed.values())
             .flatten()
-            .flat_map(|rows| &rows.reads.content)
+            .flat_map(|rows| rows.reads.content.iter().chain(&rows.reads.presence))
+            .chain(modules.flat_map(|row| &row.reads.presence))
             .chain(walked)
             .chain(&self.replaced_reads)
+            .map(String::as_str)
             .collect::<BTreeSet<_>>();
-        let foreign = documents
-            .iter()
-            .filter(|file| {
-                ShippedLanguage::of(file.syntax().language()) != Some(ShippedLanguage::Rust)
-            })
-            .map(|file| file.path().as_str().to_owned())
-            .filter(|path| read.contains(path))
-            .collect();
+        for file in documents {
+            if ShippedLanguage::of(file.syntax().language()) == Some(ShippedLanguage::Rust) {
+                read.remove(file.path().as_str());
+            }
+        }
+        let foreign = read.into_iter().map(str::to_owned).collect();
         HeldRows {
             files,
             manifests: Arc::clone(manifests),
             foreign,
+            spent: self.spent,
             rows: self.made,
         }
     }
@@ -746,8 +750,9 @@ impl<'held> FileRows<'held> {
         });
         let file = self.made.modules.entry(path.to_owned()).or_default();
         if let Some(replaced) = place(&mut file.placed, namespace, &rows) {
-            let reads = replaced.reads.content.iter().cloned();
-            self.replaced_reads.extend(reads);
+            let reads = &replaced.reads;
+            self.replaced_reads
+                .extend(reads.content.iter().chain(&reads.presence).cloned());
         }
         file.last = Some(Arc::clone(&rows));
         rows

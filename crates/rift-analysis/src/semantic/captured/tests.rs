@@ -4912,6 +4912,74 @@ fn places_in(
         .collect()
 }
 
+/// The base has no rows for these callers. One keeps its full pass, the
+/// other only its questions. Growing the first function moves the second
+/// without changing what either caller imports.
+fn check_settled_caller(extension: &str, library: &str, calls: &str) {
+    let page = source_file("page.py", "def page():\n    return 0\n");
+    let base = project_with_metadata(&[&page], &[], 1, None);
+    let path = format!("lib.{extension}");
+    let client = format!("client.{extension}");
+    let before = local_file(&path, library);
+    let after = local_file(&path, &library.replacen('1', "100000", 1));
+    let caller = local_file(&client, calls);
+    let other = local_file(
+        &format!("other.{extension}"),
+        &calls.replace("call", "another"),
+    );
+    let mut files = [&before, &caller, &other];
+    let changed = files.iter().map(|file| file.path().clone()).collect();
+    let mut prior = OverlaidProject::build(&files, &[], 2, (&base, None), &changed);
+    let clean = project_with_metadata(&files, &[], 2, None);
+    prior.assert_states_the_tree(&base, &Stated::by(&clean), "initial calls");
+    let first = places_in(&clean, &client, &path);
+    assert!(!first.is_empty());
+    let record = prior
+        .semantics
+        .static_resolution
+        .replay
+        .as_mut()
+        .expect("replay");
+    Arc::get_mut(record)
+        .expect("one publication")
+        .saturate_without(&client);
+
+    files[0] = &after;
+    let warm = OverlaidProject::build(&files, &[], 3, (&base, Some(&prior)), &changed);
+    let cold = project_with_metadata(&files, &[], 3, None);
+    let moved = places_in(&cold, &client, &path);
+    assert_ne!(first, moved);
+    assert_eq!(places_in(&warm.semantics, &client, &path), moved);
+    warm.assert_states_the_tree(&base, &Stated::by(&cold), "moved imports, reads and calls");
+}
+
+fn check_settled_module(extension: &str) {
+    check_settled_caller(
+        extension,
+        "function pad() { console.log(1); }\nexport function read() { return 1; }\n",
+        "import {read} from './lib.js'; export function call() { return read(); }",
+    );
+}
+
+#[test]
+fn a_settled_javascript_caller_follows_a_moved_declaration() {
+    check_settled_module("js");
+}
+
+#[test]
+fn a_settled_typescript_caller_follows_a_moved_declaration() {
+    check_settled_module("ts");
+}
+
+#[test]
+fn a_settled_python_caller_follows_a_moved_declaration() {
+    check_settled_caller(
+        "py",
+        "def pad():\n    print(1)\n\ndef read():\n    return 1\n",
+        "from lib import read\n\ndef call():\n    return read()\n",
+    );
+}
+
 /// These `places` after an edit at the byte `at` that gives a file of the first length the
 /// second one.
 fn behind_edit(

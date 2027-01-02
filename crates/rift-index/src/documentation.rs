@@ -77,7 +77,7 @@ pub(crate) struct AcceptedDeclarations<'source> {
 }
 
 /// Readable declaration identities retained with the source publication that proved them.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct DeclarationFiles(BTreeMap<CoreProjectPath, Arc<FileDeclarations>>);
 
 impl DeclarationFiles {

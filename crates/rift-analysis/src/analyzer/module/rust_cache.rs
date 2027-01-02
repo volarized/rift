@@ -64,6 +64,36 @@ impl RustModuleCache {
         )
     }
 
+    /// An added file must be outside Rust and every path Cargo, modules
+    /// and macros sought. A spent walk can change with the file count.
+    fn keeps_walk(&self, next: &Inventory, input: &ModulePlacementInput<'_>) -> bool {
+        let old = &self.inventory;
+        if self.rows.spent
+            || !old.reads_alike(next)
+            || old.manifests != next.manifests
+            || old.build_paths != next.build_paths
+            || old.documents.len() >= next.documents.len()
+        {
+            return false;
+        }
+        let mut held = old.documents.iter().peekable();
+        let mut added = BTreeMap::new();
+        for entry @ (path, rust) in &next.documents {
+            if held.next_if_eq(&entry).is_none() {
+                let name = path.as_str();
+                let implicit_target = name.strip_suffix(".rs").is_some();
+                if *rust || implicit_target || self.rows.reads_foreign(name) {
+                    return false;
+                }
+                added.insert(name, path);
+            }
+        }
+        let mut roots = next.manifests.iter().filter_map(|m| m.library()?.2);
+        held.next().is_none()
+            && rust::cargo_targets(input, &added).is_empty()
+            && !roots.any(|root| added.contains_key(root.as_str()))
+    }
+
     pub(crate) fn shares_preparation(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.prepared, &other.prepared)
     }
@@ -253,7 +283,7 @@ fn prepare_rust(
     };
     let mut outcome = "initial";
     for held in previous {
-        match reuse_preparation(held, &inventory, documents) {
+        match reuse_preparation(held, &inventory, documents, input) {
             Ok(held) => {
                 #[cfg(test)]
                 assert_eq!(
@@ -333,8 +363,9 @@ fn reuse_preparation(
     previous: &Arc<RustModuleCache>,
     inventory: &Arc<Inventory>,
     documents: &[&IndexedFile],
+    input: &ModulePlacementInput<'_>,
 ) -> Result<Arc<RustModuleCache>, &'static str> {
-    if previous.inventory != *inventory {
+    if previous.inventory != *inventory && !previous.keeps_walk(inventory, input) {
         return Err("inventory");
     }
     let checked = || {

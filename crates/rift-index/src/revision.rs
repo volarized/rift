@@ -43,10 +43,14 @@ type TreeReads<'read> = (
     &'read rift_analysis::FolderNames<'read>,
 );
 
+/// Paths to read from the selected tree. A true value marks a package entry
+/// candidate, including one requested by another manifest as well.
+pub(crate) type SelectedBuildPaths = BTreeMap<rift_protocol::read::ProjectPath, bool>;
+
 /// What a Git tree states of the paths the build manifests request. A path without a state
 /// is unknown.
 pub(crate) type BuildPathStates<'read> = dyn Fn(
-        &BTreeSet<rift_protocol::read::ProjectPath>,
+        &SelectedBuildPaths,
     ) -> BTreeMap<rift_protocol::read::ProjectPath, Option<rift_analysis::ArchiveMemberKind>>
     + 'read;
 
@@ -735,22 +739,27 @@ fn module_context(selected: &BTreeSet<&str>) -> BTreeSet<String> {
 
 /// What `selected` states of `paths`.
 ///
-/// A path is absent where the tree holds the folder around it. A folder the tree does not
-/// hold can be one that a build writes and Git ignores, so what lies in it stays unknown.
+/// Package entries belong to this tree alone, including missing folders.
+/// For Python import roots a missing folder may still be a build output.
 pub(crate) fn selected_path_states(
     selected: &GitSourceSelection,
-    paths: &BTreeSet<rift_protocol::read::ProjectPath>,
+    paths: &SelectedBuildPaths,
 ) -> BTreeMap<rift_protocol::read::ProjectPath, Option<rift_analysis::ArchiveMemberKind>> {
     let holds_folder = |path: &str| {
         let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
         matches!(selected.path_state(folder), Ok(PathState::Directory))
     };
     let mut states = BTreeMap::new();
-    for path in paths {
-        let state = match selected.path_state(&path.0) {
+    for (path, &entry) in paths {
+        let found = if entry {
+            selected.package_path_state(&path.0)
+        } else {
+            selected.path_state(&path.0)
+        };
+        let state = match found {
             Ok(PathState::File) => Some(rift_analysis::ArchiveMemberKind::File),
             Ok(PathState::Directory) => Some(rift_analysis::ArchiveMemberKind::Directory),
-            Ok(PathState::Absent) if holds_folder(&path.0) => None,
+            Ok(PathState::Absent) if entry || holds_folder(&path.0) => None,
             Ok(PathState::Absent) | Err(_) => continue,
         };
         states.insert(path.clone(), state);

@@ -42,6 +42,11 @@ pub(crate) use rust::sorted_map::SortedMap;
 #[cfg(test)]
 pub(crate) use tests::PRIMARY_VISITED;
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static ANSWERING_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 use declarations::Declarations;
 use javascript_parameters::{ParameterReads, ScopedParameterReads};
 use javascript_stages::{EcmaScriptPasses, EcmaScriptStage};
@@ -350,6 +355,9 @@ pub(crate) struct StaticResolution {
     pub(crate) replay: Option<Arc<StaticReplay>>,
     /// The files this pass did not resolve: their rows are the earlier publication's.
     pub(crate) left_to_base: BTreeSet<ProjectPath>,
+    /// Files whose rows were taken from the previous overlay. These must stay
+    /// in this overlay even when they have no rows and the base does.
+    pub(crate) from_overlay: BTreeSet<ProjectPath>,
     /// Those of [`Self::left_to_base`] whose rows name a declaration that moved since.
     pub(crate) placed_again: BTreeSet<ProjectPath>,
     /// The present places of these declarations.
@@ -612,7 +620,8 @@ fn resolve_late<'source>(
     mut resolution: StaticResolution,
 ) -> StaticResolution {
     append_deferred_ecmascript(&mut resolution);
-    if !index.leaves_rust_to_base() {
+    let earlier = index.left_to_base.get().and_then(|left| left.earlier_rust);
+    if earlier.is_none() && !index.leaves_rust_to_base() {
         resolve_rust_late(index, shared, namespace, &mut work, &mut resolution);
     }
     external::admit_declared(&index.owners, &mut resolution.external);
@@ -622,7 +631,23 @@ fn resolve_late<'source>(
         &mut resolution.occurrences,
         &mut resolution.deferred_javascript_callback_patterns,
     );
-    resolve_late_after_rust(index, work, resolution)
+    let mut resolution = resolve_late_after_rust(index, work, resolution);
+    if let Some(left) = index.left_to_base.get()
+        && let Some(overlay) = earlier.or(left.earlier_javascript)
+    {
+        let files = index.files.values().filter(|file| match file.language {
+            Some(ShippedLanguage::Rust) => earlier.is_some(),
+            Some(language) if language.is_ecmascript() => {
+                left.earlier_javascript.is_some()
+                    && !left
+                        .javascript_from_base
+                        .contains(file.document.path.as_str())
+            }
+            _ => false,
+        });
+        overlay.restate_overlay_rows(&mut resolution, files.map(|file| file.document.path));
+    }
+    resolution
 }
 
 /// Adds the late Rust passes of every file, and the uses of the sources several crates
@@ -3018,6 +3043,13 @@ struct LeftToBase<'source> {
     paths: BTreeSet<&'source str>,
     /// Leave shared Rust sources to the base as well.
     all_rust: bool,
+    /// When the Rust inputs match the preceding overlay instead, that overlay
+    /// supplies the files for which it answered, and the base supplies the rest.
+    earlier_rust: Option<&'source crate::WorkspaceSemantics>,
+    /// The overlay that supplied the ECMAScript passes left out of this build.
+    earlier_javascript: Option<&'source crate::WorkspaceSemantics>,
+    /// Settled passes whose positions come from the base, even after an overlay.
+    javascript_from_base: BTreeSet<&'source str>,
 }
 
 /// The Rust namespaces of one preparation, built now or deferred to first use.
@@ -4814,6 +4846,8 @@ pub(crate) struct StaticBatch<'a> {
 
 pub(crate) const STATIC_BATCHES: usize = 72;
 
+type Replacement<'a, T> = Option<&'a dyn Fn(&T) -> Option<T>>;
+
 /// The `own` rows with those of `base` at the positions `taken`, batch by batch, and where
 /// each batch starts then. Rows come with the starts of their batches and the end of the last.
 /// Within a batch the rows are joined in the order of their files; the order inside a file
@@ -4823,7 +4857,7 @@ fn joined<T: Clone, const BOUNDS: usize>(
     (base, base_starts): (&OccurrenceRows<T>, &[usize; BOUNDS]),
     taken: &[Range<usize>],
     unit: impl Fn(&T) -> &rift_core::SourceUnitId,
-    replacement: impl Fn(&T) -> Option<T>,
+    replacement: Replacement<'_, T>,
 ) -> (OccurrenceRows<T>, [usize; BOUNDS]) {
     // Split the borrowed file runs at batch boundaries. Building a second
     // array of every occurrence here held three copies during a comparison.
@@ -4856,10 +4890,10 @@ fn joined<T: Clone, const BOUNDS: usize>(
             {
                 next += 1;
             }
-            rows.append_range(own.range(first..next), |_| None);
-            rows.append_range(base.range(run), &replacement);
+            rows.append_range(own.range(first..next), None);
+            rows.append_range(base.range(run), replacement);
         }
-        rows.append_range(own.range(next..end), |_| None);
+        rows.append_range(own.range(next..end), None);
         rows.seal();
     }
     (rows, starts)
@@ -4887,6 +4921,8 @@ impl BatchBoundaries {
 impl StaticResolution {
     /// Drops the rows of every file `keep` refuses. Each kept row stays in its batch.
     pub(crate) fn retain_units(&mut self, keep: impl Fn(&rift_core::SourceUnitId) -> bool) {
+        #[cfg(test)]
+        ANSWERING_ROWS.set(ANSWERING_ROWS.get() + self.occurrences.len() + self.external.len());
         let boundaries = self.batch_boundaries();
         let internal = self.occurrences.retain(|row| keep(row.binding.unit()));
         let external = self.external.retain(|row| keep(row.binding.unit()));
@@ -4894,6 +4930,14 @@ impl StaticResolution {
             internal: boundaries.internal.map(|position| internal[position]),
             external: boundaries.external.map(|position| external[position]),
         });
+    }
+
+    /// The file directory already names every run to discard.
+    pub(crate) fn omit_runs(&mut self, internal: Vec<Range<usize>>, external: Vec<Range<usize>>) {
+        let mut bounds = self.batch_boundaries();
+        self.occurrences.omit(internal, &mut bounds.internal);
+        self.external.omit(external, &mut bounds.external);
+        self.retained_boundaries = Some(bounds);
     }
 
     /// Adds the rows `base` states of the files `units`, at its positions `internal` and
@@ -4907,12 +4951,18 @@ impl StaticResolution {
     ) {
         let places = std::mem::take(&mut self.places);
         let (own, held) = (self.batch_boundaries(), base.batch_boundaries());
+        let place = |row: &StaticOccurrence| places.replacement(row);
+        let replacements: Replacement<'_, StaticOccurrence> = if places.units().next().is_some() {
+            Some(&place)
+        } else {
+            None
+        };
         let (occurrences, starts) = joined(
             (&self.occurrences, &own.internal),
             (&base.occurrences, &held.internal),
             internal,
             |row| row.binding.unit(),
-            |row| places.replacement(row),
+            replacements,
         );
         let bounds = |boundaries: &BatchBoundaries, end| {
             let [supplemental, alias, qualifier, late] = boundaries.external;
@@ -4923,7 +4973,7 @@ impl StaticResolution {
             (&base.external, &bounds(&held, base.external.len())),
             external,
             |row| row.binding.unit(),
-            |_| None,
+            None,
         );
         let [_, supplemental, alias, qualifier, late, _] = external_starts;
         self.occurrences = occurrences;

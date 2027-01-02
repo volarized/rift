@@ -285,6 +285,25 @@ fn an_edit_builds_the_tables_of_the_files_whose_headers_name_a_type() {
 }
 
 #[test]
+fn adding_unrelated_sources_walks_no_rust_modules() {
+    let mut files = tree(TREE);
+    let first = build(&files, &[APP], 1, None);
+    let mut walks = 0;
+    for name in ["tool.py", "tools/run.py"] {
+        files.push(source_file(name, "def run(): pass\n"));
+        let warm = build(&files, &[APP], 2, Some(&first));
+        walks += usize::from(!warm.shares_rust_modules_with(&first));
+        assert_equals_cold(&warm, &build(&files, &[APP], 2, None), name);
+    }
+    assert_eq!(walks, 0);
+
+    let mut files = tree(&[("src/lib.rs", r#"#[path = "tool.py"] mod tool;"#)]);
+    let first = build(&files, &[APP], 1, None);
+    files.push(source_file("src/tool.py", "def run(): pass\n"));
+    assert!(!build(&files, &[APP], 2, Some(&first)).shares_rust_modules_with(&first));
+}
+
+#[test]
 fn an_edit_in_another_language_prepares_no_rust_file() {
     const OTHERS: [[Text; 3]; 2] = [
         [
@@ -667,6 +686,51 @@ fn an_edit_retries_a_conditional_rust_call_refused_for_memory() {
             1
         );
         overlay.assert_states_the_tree(&base, &Stated::by(&cold), source);
+    }
+}
+
+#[test]
+fn a_commit_keeps_its_own_rust_answers_when_only_python_changes() {
+    use super::{OverlaidProject, Stated};
+
+    let manifest = ProjectPath::new(APP.0).expect("manifest path");
+    let enabled = format!("{}default = ['extra']\n", APP.1);
+    let narrow = [PackageSource::new(&manifest, APP.1)];
+    let wide = [PackageSource::new(&manifest, &enabled)];
+    let lib = source_file(
+        "src/lib.rs",
+        r#"#[cfg(feature = "extra")] fn extra() {}
+           pub fn run() { extra(); }"#,
+    );
+    let page = source_file("web/page.py", "def page():\n    pass\n");
+    for (checkout, committed) in [(&narrow, &wide), (&wide, &narrow)] {
+        let base = project_with_metadata(&[&lib], checkout, 1, None);
+        let mut changed = std::collections::BTreeSet::from([lib.path().clone()]);
+        // The commit has the complete answer, even with no room to record the pass.
+        let built =
+            OverlaidProject::whole(&[&lib], committed, 2, (&base, None), (&changed, Some(0)));
+        let first = OverlaidProject::answering(built, &[&lib], &base, &changed);
+        let files = [&lib, &page];
+        changed.insert(page.path().clone());
+        let next = OverlaidProject::build(&files, committed, 3, (&base, Some(&first)), &changed);
+        let cold = project_with_metadata(&files, committed, 3, None);
+        assert_ne!(configured_calls(&base), configured_calls(&cold));
+        next.assert_states_the_tree(&base, &Stated::by(&cold), "added Python file");
+        let unit = rift_core::SourceUnitId::for_project(lib.path()).expect("library");
+        let coverage = |view: &WorkspaceSemantics| {
+            let calls = &view.static_resolution.edge_calls[&unit];
+            (
+                calls.unavailable,
+                calls.unresolved.clone(),
+                calls.omitted.clone(),
+            )
+        };
+        assert_eq!(coverage(&next.semantics), coverage(&cold));
+        assert_eq!(next.resolved(), (0, 0), "the commit already resolved Rust");
+
+        let back = OverlaidProject::build(&files, checkout, 4, (&base, Some(&next)), &changed);
+        let cold = project_with_metadata(&files, checkout, 4, None);
+        back.assert_states_the_tree(&base, &Stated::by(&cold), "feature changed");
     }
 }
 

@@ -864,16 +864,17 @@ fn saved_identities(
             rift_index::WorkspaceIndexWarning::UnreadableFolder(folder) => Some(folder.clone()),
             _ => None,
         });
+        // A dependency input can be held without being searchable. Omitting its
+        // record here would report a tracked file as deleted on every comparison.
         let paths = index
-            .text_files()
-            .map(|file| file.path().clone())
+            .held_record_paths()
+            .cloned()
             .chain(
                 index
                     .warnings()
                     .iter()
                     .map(|warning| warning.path().clone()),
             )
-            .chain(index.excluded_lockfiles().cloned())
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();

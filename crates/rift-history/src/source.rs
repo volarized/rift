@@ -511,6 +511,19 @@ impl GitSourceSelection {
     /// Refuses invalid paths, unreadable entries, symlinks, gitlinks and conflicts: none of
     /// them states a file, a folder or an absence.
     pub fn path_state(&self, path: &str) -> Result<PathState, RiftError> {
+        self.selected_path_state(path, false)
+    }
+
+    /// The entry visible to a package in this tree. A recorded submodule
+    /// occupies a folder, but its checkout contributes no package files.
+    ///
+    /// # Errors
+    /// Refuses invalid paths, unreadable entries, symlinks and conflicts.
+    pub fn package_path_state(&self, path: &str) -> Result<PathState, RiftError> {
+        self.selected_path_state(path, true)
+    }
+
+    fn selected_path_state(&self, path: &str, package: bool) -> Result<PathState, RiftError> {
         if path.is_empty() {
             return Ok(PathState::Directory);
         }
@@ -519,6 +532,8 @@ impl GitSourceSelection {
             SourceEntry::Missing => Ok(PathState::Absent),
             SourceEntry::File { .. } => Ok(PathState::File),
             SourceEntry::Directory => Ok(PathState::Directory),
+            SourceEntry::Gitlink(_) if package => Ok(PathState::Directory),
+            SourceEntry::BelowGitlink(_, _) if package => Ok(PathState::Absent),
             SourceEntry::Gitlink(_) | SourceEntry::BelowGitlink(_, _) | SourceEntry::Link => {
                 Err(unavailable(path))
             }

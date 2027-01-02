@@ -1955,13 +1955,8 @@ impl IndexContents {
         inputs: &BuildInputs,
         changes: Option<&PathChanges>,
     ) -> Result<(), RiftError> {
-        let paths = self.requested_build_paths(
-            root,
-            limits,
-            (content_cache, cancelled),
-            &|_| true,
-            inputs,
-        )?;
+        let paths =
+            self.requested_build_paths(root, limits, (content_cache, cancelled), None, inputs)?;
         // A named edit carries this checkout's capture. Excluded metadata is
         // watched separately and a changed observation requires a full scan.
         if changes.is_none_or(python_imports::affected) {
@@ -1974,11 +1969,8 @@ impl IndexContents {
         Ok(())
     }
 
-    /// [`Self::capture_build_paths`] for the Python projects of a Git tree, which `states`
-    /// answers for in place of the disk.
-    ///
-    /// What other manifests request stays unknown: the entry of an npm package can be a file
-    /// that a build writes and Git ignores, which the tree cannot tell from an absent one.
+    /// Ask the selected tree about Python import roots and every package entry
+    /// candidate, including those also observed in the checkout.
     pub(crate) fn capture_committed_build_paths(
         &mut self,
         root: &Path,
@@ -1987,27 +1979,32 @@ impl IndexContents {
         states: &crate::revision::BuildPathStates<'_>,
     ) -> Result<(), RiftError> {
         let inputs = self.build_inputs();
+        let mut from_tree = BTreeMap::new();
         let paths = self.requested_build_paths(
             root,
             limits,
             (content_cache, &|| false),
-            &python_imports::is_manifest,
+            Some(&mut from_tree),
             &inputs,
         )?;
         self.python_imports = Arc::default();
-        self.build_paths = states(&paths);
+        // Even when a candidate is unknown (such as a link), the checkout
+        // cannot answer for it. Keep unrelated build observations separate.
+        self.build_paths
+            .retain(|path, _| paths.contains(path) && from_tree.get(path) != Some(&true));
+        self.build_paths.extend(states(&from_tree));
         self.build_path_requests = paths;
         Ok(())
     }
 
-    /// The paths requested by the build manifests that `asks` accepts. A manifest is parsed
-    /// once, and `content_cache` keeps what it requests.
+    /// The paths the manifests request, with the ones Git must answer in
+    /// `from_tree` for a commit. The cache keeps each manifest's request.
     fn requested_build_paths(
         &self,
         root: &Path,
         limits: WorkspaceIndexLimits,
         (content_cache, cancelled): (&WorkspaceContentCache, &(dyn Fn() -> bool + Sync)),
-        asks: &dyn Fn(&ProjectPath) -> bool,
+        mut from_tree: Option<&mut crate::revision::SelectedBuildPaths>,
         inputs: &BuildInputs,
     ) -> Result<BTreeSet<rift_protocol::read::ProjectPath>, RiftError> {
         let mut bytes = 0;
@@ -2026,8 +2023,7 @@ impl IndexContents {
                         .or_else(|| self.text_files.get(path))?
                         .content,
                 ))
-            }))
-            .filter(|(path, _)| asks(path));
+            }));
         let sources = OnceLock::new();
         // The entry paths of a package manifest come last: they fit the remaining bounds or
         // stay unobserved, which leaves the entry unresolved and never refuses the build.
@@ -2069,15 +2065,21 @@ impl IndexContents {
                 "a kept request is what the manifest states"
             );
             if let Some(requested) = requested {
+                let entry = npm_manifest(manifest);
                 let count = inputs.count + paths.len() + requested.len();
                 let length = requested.iter().map(|path| path.0.len()).sum::<usize>();
-                if npm_manifest(manifest)
+                if entry
                     && (count > limits.files_max()
                         || bytes.saturating_add(length) > limits.workspace_bytes_max())
                 {
                     continue;
                 }
                 for path in requested.iter() {
+                    if let Some(selected) = from_tree.as_deref_mut()
+                        && (entry || python_imports::is_manifest(manifest))
+                    {
+                        *selected.entry(path.clone()).or_default() |= entry;
+                    }
                     if !paths.insert(path.clone()) {
                         continue;
                     }
@@ -5163,13 +5165,26 @@ impl WorkspaceIndex {
             cancelled,
         )?;
         let layer = self.layer.reselect_documentation(selection, cancelled)?;
-        Ok(Self {
+        let notebooks = self.notebooks.with_entries(&layer, notebooks);
+        let mut next = self.with_layer(layer, notebooks, declarations.into_filed());
+        next.text_inclusion = text_inclusion;
+        next.documentation = Arc::new(documentation);
+        Ok(next)
+    }
+
+    fn with_layer(
+        &self,
+        layer: IndexLayer,
+        notebooks: LayeredMap<HeldNotebook>,
+        documentation_declarations: DeclarationFiles,
+    ) -> Self {
+        Self {
             files: self.files.with_layer(&layer),
             text_files: self.text_files.with_layer(&layer),
             framework_sources: self.framework_sources.with_layer(&layer),
             raw_syntax: self.raw_syntax.with_layer(&layer),
             left_out: self.left_out.with_layer(&layer),
-            notebooks: self.notebooks.with_entries(&layer, notebooks),
+            notebooks,
             layer,
             root: self.root.clone(),
             owner: self.owner.clone(),
@@ -5183,14 +5198,14 @@ impl WorkspaceIndex {
             frameworks: Arc::clone(&self.frameworks),
             lexical_projection_changes: self.lexical_projection_changes.clone(),
             content_cache: self.content_cache.clone(),
-            text_inclusion,
+            text_inclusion: self.text_inclusion.clone(),
             revision: self.revision,
             text_revision: self.text_revision,
             lineage: self.lineage.clone(),
             read_proof: self.read_proof.clone(),
             semantics: Arc::clone(&self.semantics),
-            documentation: Arc::new(documentation),
-            documentation_declarations: declarations.into_filed(),
+            documentation: Arc::clone(&self.documentation),
+            documentation_declarations,
             documentation_layer: OnceLock::new(),
             symbol_declarations: self.symbol_declarations.clone(),
             symbol_view: self.symbol_view.clone(),
@@ -5200,7 +5215,7 @@ impl WorkspaceIndex {
             split_line_files: self.split_line_files.clone(),
             warnings: self.warnings.clone(),
             leftover: release::Leftover::default(),
-        })
+        }
     }
 
     fn incremental_build_paths(
@@ -5331,7 +5346,7 @@ impl WorkspaceIndex {
             read_again: &touched,
             reads: self.shared_reads(),
             inherits_reads: same_base && self.under().is_none(),
-            resolved: None,
+            declarations_only: false,
         };
         self.incremental_build_paths(&mut contents, &inputs, changes, cancelled)?;
         let mut rebuilt = Self::built_over(
@@ -5937,7 +5952,7 @@ impl WorkspaceIndex {
         &self.python_imports.observed
     }
 
-    /// Paths whose captured entry kinds decide the Python import roots.
+    /// Paths whose captured kinds decide import roots and package entries.
     #[must_use]
     pub const fn build_path_requests(&self) -> &BTreeSet<rift_protocol::read::ProjectPath> {
         &self.build_path_requests
@@ -10931,7 +10946,7 @@ impl WorkspaceIndex {
     }
 
     /// Every path that holds a record a capture compares against, in project-path order.
-    fn held_record_paths(&self) -> impl Iterator<Item = &ProjectPath> {
+    pub fn held_record_paths(&self) -> impl Iterator<Item = &ProjectPath> {
         let mut text = self.text_files.keys().peekable();
         let mut left_out = self.left_out.keys().peekable();
         std::iter::from_fn(move || match (text.peek(), left_out.peek()) {

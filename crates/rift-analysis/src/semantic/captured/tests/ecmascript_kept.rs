@@ -339,3 +339,119 @@ fn an_addition_outside_the_observed_module_paths_keeps_ecmascript_placements() {
         "another module",
     );
 }
+
+/// A commit may contain files the checkout does not. Reusing the checkout
+/// for those files would lose both the calls and their coverage.
+fn committed_modules() -> Vec<IndexedFile> {
+    let mut files = vec![
+        source_file("lib.js", "export function read() { return 1; }"),
+        source_file(
+            "client.js",
+            "import {read} from './lib.js'; export function call() { return read(); }",
+        ),
+    ];
+    for i in 0..32 {
+        let extension = if i % 2 == 0 { "js" } else { "ts" };
+        files.push(source_file(
+            &format!("other{i}.{extension}"),
+            "function local() { return 0; } export function use() { return local(); }",
+        ));
+    }
+    files
+}
+
+#[test]
+fn a_python_commit_visits_no_javascript_or_typescript_even_without_pass_records() {
+    use super::{OverlaidProject, Stated};
+    use crate::static_resolution::PRIMARY_VISITED;
+
+    let old = source_file("page.py", "def page():\n    return 0\n");
+    let new = source_file("page.py", "def page():\n    return 1\n");
+    let base = project_with_metadata(&[&old], &[], 1, None);
+    let modules = committed_modules();
+    let mut files = modules.iter().collect::<Vec<_>>();
+    let mut changed = modules
+        .iter()
+        .map(|file| file.path().clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    files.push(&old);
+    let built = OverlaidProject::whole(&files, &[], 2, (&base, None), (&changed, Some(0)));
+    let prior = OverlaidProject::answering(built, &files, &base, &changed);
+    *files.last_mut().expect("page") = &new;
+    changed.insert(new.path().clone());
+    PRIMARY_VISITED.set(0);
+    let next = OverlaidProject::build(&files, &[], 3, (&base, Some(&prior)), &changed);
+    assert_eq!(PRIMARY_VISITED.get(), 1, "only the Python file");
+    let cold = project_with_metadata(&files, &[], 3, None);
+    next.assert_states_the_tree(&base, &Stated::by(&cold), "changed page");
+    let unit = rift_core::SourceUnitId::for_project(modules[1].path()).expect("caller");
+    let coverage = |view: &WorkspaceSemantics| {
+        let calls = &view.static_resolution.edge_calls[&unit];
+        (
+            calls.unavailable,
+            calls.unresolved.clone(),
+            calls.omitted.clone(),
+        )
+    };
+    assert_eq!(coverage(&next.semantics), coverage(&cold));
+}
+
+#[test]
+fn a_javascript_commit_visits_only_the_export_and_its_reader() {
+    use super::{OverlaidProject, Stated};
+    use crate::static_resolution::PRIMARY_VISITED;
+
+    let page = source_file("page.py", "def page():\n    return 0\n");
+    let base = project_with_metadata(&[&page], &[], 1, None);
+    let modules = committed_modules();
+    let removed = source_file("lib.js", "export function write() { return 2; }");
+    let mut files = modules.iter().collect::<Vec<_>>();
+    let changed = modules
+        .iter()
+        .map(|file| file.path().clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut prior = OverlaidProject::build(&files, &[], 2, (&base, None), &changed);
+    for (revision, lib) in [(3, &removed), (4, &modules[0])] {
+        files[0] = lib;
+        PRIMARY_VISITED.set(0);
+        let next = OverlaidProject::build(&files, &[], revision, (&base, Some(&prior)), &changed);
+        assert_eq!(PRIMARY_VISITED.get(), 2, "one export and its reader");
+        let cold = project_with_metadata(&files, &[], revision, None);
+        next.assert_states_the_tree(&base, &Stated::by(&cold), "changed export");
+        assert_ne!(prior.uses(&base), next.uses(&base));
+        prior = next;
+    }
+}
+
+#[test]
+fn answering_a_commit_does_not_visit_the_previous_modules_rows_again() {
+    use super::{OverlaidProject, Stated};
+    use crate::static_resolution::ANSWERING_ROWS;
+
+    let page = source_file("page.py", "def page():\n    return 0\n");
+    let base = project_with_metadata(&[&page], &[], 1, None);
+    let modules = committed_modules();
+    let mut files = modules.iter().collect::<Vec<_>>();
+    let mut changed = modules
+        .iter()
+        .map(|file| file.path().clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let prior = OverlaidProject::build(&files, &[], 2, (&base, None), &changed);
+    let new = source_file("other.py", "def render():\n    return 1\n");
+    files.push(&new);
+    changed.insert(new.path().clone());
+    let whole = OverlaidProject::whole(&files, &[], 3, (&base, Some(&prior)), (&changed, None));
+    ANSWERING_ROWS.set(0);
+    let next = OverlaidProject::answering(whole, &files, &base, &changed);
+    assert_eq!(
+        ANSWERING_ROWS.get(),
+        0,
+        "no row filtering or target sorting"
+    );
+    let cold = project_with_metadata(&files, &[], 3, None);
+    next.assert_states_the_tree(&base, &Stated::by(&cold), "added page");
+    // A later read by target still sees every use.
+    let counts = |view: &WorkspaceSemantics| view.usage_counts().map(|(_, n)| n).sum::<u64>();
+    assert!(counts(&cold) >= 32);
+    assert_eq!(counts(&next.semantics), counts(&cold));
+}
