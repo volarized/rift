@@ -14,7 +14,6 @@ use std::fs;
 use std::io::{Read, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rift_protocol::error::{ErrorCode, RetryDirective};
@@ -23,6 +22,7 @@ use rmcp::model::{CallToolRequestParams, CallToolResult, ReadResourceResult, Res
 use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::TokioChildProcess;
 use serde_json::json;
+use tokio::sync::watch;
 
 pub(crate) use crate::serving_port::assigned_port;
 use crate::test_case::with_test_case_name;
@@ -1808,7 +1808,7 @@ const RELAYED_STDERR_BYTES_MAX: usize = 1 << 20;
 /// run. The relay writes each read as it lands, through `std::io::stderr`,
 /// which no test harness capture intercepts.
 pub(crate) struct RelayedStderr {
-    bytes: Arc<Mutex<Vec<u8>>>,
+    bytes: watch::Receiver<Vec<u8>>,
     relay: std::thread::JoinHandle<()>,
 }
 
@@ -1820,8 +1820,7 @@ impl RelayedStderr {
     /// joins every blocking thread, so a read parked there would hold the
     /// test's end until the stream closed.
     pub(crate) fn spawn(stream: impl Read + Send + 'static, copy: Option<StderrCopy>) -> Self {
-        let bytes = Arc::new(Mutex::new(Vec::new()));
-        let captured = Arc::clone(&bytes);
+        let (captured, bytes) = watch::channel(Vec::new());
         Self {
             bytes,
             relay: std::thread::spawn(move || relay_until_closed(stream, &captured, copy)),
@@ -1830,11 +1829,16 @@ impl RelayedStderr {
 
     /// Standard error retained so far, before the child closes its stream.
     pub(crate) fn snapshot(&self) -> String {
-        let retained = self
-            .bytes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        String::from_utf8_lossy(&retained).into_owned()
+        String::from_utf8_lossy(&self.bytes.borrow()).into_owned()
+    }
+
+    /// Also sees a marker printed before the wait or split across pipe reads.
+    pub(crate) async fn wait_for(&mut self, marker: &str) -> TestResult {
+        self.bytes
+            .wait_for(|bytes| String::from_utf8_lossy(bytes).contains(marker))
+            .await
+            .map(drop)
+            .map_err(|_| format!("stderr closed before {marker}").into())
     }
 
     /// The relayed text, once every holder of the stream's write end has
@@ -1847,10 +1851,7 @@ impl RelayedStderr {
         tokio::task::spawn_blocking(move || relay.join())
             .await?
             .map_err(|_panic| "the stderr relay panicked")?;
-        let retained = bytes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(String::from_utf8_lossy(&retained).into_owned())
+        Ok(String::from_utf8_lossy(&bytes.borrow()).into_owned())
     }
 }
 
@@ -1862,7 +1863,7 @@ impl RelayedStderr {
 /// `copy` receives every byte read, under its own bound.
 fn relay_until_closed(
     mut stream: impl Read,
-    captured: &Mutex<Vec<u8>>,
+    captured: &watch::Sender<Vec<u8>>,
     mut copy: Option<StderrCopy>,
 ) {
     let mut buffer = [0_u8; rift_core::STREAM_READ_BYTES];
@@ -1875,15 +1876,12 @@ fn relay_until_closed(
         if let Some(copy) = &mut copy {
             copy.write(&buffer[..read_bytes]);
         }
-        let relayed = {
-            let mut retained = captured
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut relayed = &buffer[..read_bytes];
+        captured.send_modify(|retained| {
             let room = RELAYED_STDERR_BYTES_MAX.saturating_sub(retained.len());
-            let relayed = &buffer[..read_bytes.min(room)];
+            relayed = &relayed[..relayed.len().min(room)];
             retained.extend_from_slice(relayed);
-            relayed
-        };
+        });
         let _ = std::io::stderr().write_all(relayed);
         if relayed.len() < read_bytes && !cut_reported {
             cut_reported = true;

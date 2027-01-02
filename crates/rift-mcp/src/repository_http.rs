@@ -3597,13 +3597,15 @@ mod tests {
             .enable_all()
             .build()?;
         let server = runtime.block_on(repository_server(&root))?;
+        let _election = publish_repository_fixture(&server, &root)?;
         let proxy = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         let result: Result<(), Box<dyn std::error::Error + Send + Sync>> = proxy.block_on(async {
-            let upstream = crate::proxy::connect_recorded_for_root(
-                &recorded_lock(&server), STEP_MAX, &root,
-            ).await?;
+            let upstream = tokio::time::timeout(
+                STEP_MAX,
+                crate::proxy::connect_serving_for_test(&root, server.product_identity()),
+            ).await??;
             let (client, connection) = crate::proxy::proxied_client(
                 &root, server.product_identity().clone(), upstream, vec![],
             ).await?;
@@ -3670,6 +3672,17 @@ mod tests {
             root: None,
             namespace: None,
         }
+    }
+
+    /// Lets the proxy adopt a fixture whose repository server runs without background indexing.
+    fn publish_repository_fixture(
+        server: &HttpServer,
+        main: &Path,
+    ) -> Result<crate::ElectionGuard, rift_error::RiftError> {
+        let state = crate::repository::serving_state_directory(main);
+        let election = crate::election::claim_state_directory(&state)?;
+        election.publish(&recorded_lock(server))?;
+        Ok(election)
     }
 
     /// The source of every function the worktree `context` names holds, asked on `client`
@@ -3789,12 +3802,8 @@ mod tests {
         main: &Path,
         address: &str,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        let upstream = crate::proxy::connect_recorded_for_root(
-            &recorded_lock(server),
-            Duration::from_secs(60),
-            main,
-        )
-        .await?;
+        let upstream =
+            crate::proxy::connect_serving_for_test(main, server.product_identity()).await?;
         let (other, other_connection) =
             crate::proxy::proxied_client(main, server.product_identity().clone(), upstream, vec![])
                 .await?;
@@ -3903,9 +3912,8 @@ mod tests {
         let server = repository_server(&main)
             .await
             .map_err(|error| error.to_string())?;
-        let lock = recorded_lock(&server);
-        let connected =
-            || crate::proxy::connect_recorded_for_root(&lock, Duration::from_secs(60), &main);
+        let _election = publish_repository_fixture(&server, &main)?;
+        let connected = || crate::proxy::connect_serving_for_test(&main, server.product_identity());
         let direct = connected().await?;
         let (half, connection) = crate::proxy::proxied_connection(
             &main,
@@ -4025,12 +4033,9 @@ mod tests {
         let server = repository_server(&main)
             .await
             .map_err(|error| error.to_string())?;
-        let upstream = crate::proxy::connect_recorded_for_root(
-            &recorded_lock(&server),
-            Duration::from_secs(60),
-            &main,
-        )
-        .await?;
+        let _election = publish_repository_fixture(&server, &main)?;
+        let upstream =
+            crate::proxy::connect_serving_for_test(&main, server.product_identity()).await?;
         let (client, connection) = crate::proxy::proxied_client(
             &main,
             server.product_identity().clone(),
@@ -4141,15 +4146,12 @@ mod tests {
         let server = repository_server(&main)
             .await
             .map_err(|error| error.to_string())?;
-        let lock = recorded_lock(&server);
+        let _election = publish_repository_fixture(&server, &main)?;
         let upstream =
-            crate::proxy::connect_recorded_for_root(&lock, Duration::from_secs(60), &main).await?;
-        let docs_upstream = crate::proxy::connect_recorded_for_root(
-            &lock,
-            Duration::from_secs(60),
-            &main.join("docs"),
-        )
-        .await?;
+            crate::proxy::connect_serving_for_test(&main, server.product_identity()).await?;
+        let docs_upstream =
+            crate::proxy::connect_serving_for_test(&main.join("docs"), server.product_identity())
+                .await?;
         let (client, connection) = crate::proxy::proxied_client(
             &main,
             server.product_identity().clone(),
@@ -10087,15 +10089,16 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let (_directory, _linked_parent, main, linked) =
             main_and_edited_linked_worktree().map_err(|error| error.to_string())?;
+        // The configuration watch reads this file again on its first turn.
+        let mut configuration = std::fs::read_to_string(main.join("rift.toml"))?;
+        configuration.push_str("\n[server]\ntimeouts.index = \"1s\"\n");
+        std::fs::write(main.join("rift.toml"), configuration)?;
         let server = repository_server(&main)
             .await
             .map_err(|error| error.to_string())?;
-        let upstream = crate::proxy::connect_recorded_for_root(
-            &recorded_lock(&server),
-            Duration::from_secs(60),
-            &main,
-        )
-        .await?;
+        let _election = publish_repository_fixture(&server, &main)?;
+        let upstream =
+            crate::proxy::connect_serving_for_test(&main, server.product_identity()).await?;
         let (client, connection) = crate::proxy::proxied_client(
             &main,
             server.product_identity().clone(),
@@ -10107,9 +10110,6 @@ mod tests {
             .repository_workspaces
             .as_ref()
             .ok_or("workspace registry")?;
-        let mut settings = registry.settings.current();
-        settings.timeouts.index = rift_protocol::configuration::Duration::from_millis(1_000);
-        registry.settings.take_over(&settings);
         let gate = registry.build_gate.lock().await;
         let request = || {
             CallToolRequestParams::new("symbols").with_arguments(

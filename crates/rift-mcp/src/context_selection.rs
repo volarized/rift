@@ -1,7 +1,7 @@
 //! Context selection through one live MCP connection to a repository server.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::{BuildCheckout, ElectedServer, TokenCheck, serve_repository_elected};
@@ -77,13 +77,7 @@ impl Workspace {
             BuildCheckout::Unversioned,
         )
         .await?;
-        // The production transport sends the worktree route on each request.
-        let lock = crate::election::read_serving(&main).ok_or("serving repository")?;
-        let upstream =
-            crate::proxy::connect_recorded_for_root(&lock, Duration::from_secs(30), &main).await?;
-        let identity = crate::identity::product_identity(BuildCheckout::Unversioned).await?;
-        let (client, connection) =
-            crate::proxy::proxied_client(&main, identity, upstream, vec![]).await?;
+        let (client, connection) = connect_proxy(&main).await?;
         Ok(Self {
             _directory: directory,
             main,
@@ -113,6 +107,17 @@ impl Workspace {
         self.call("search", json!({"query": NAMES, "context": context}))
             .await
     }
+}
+
+async fn connect_proxy(
+    root: &Path,
+) -> TestResult<(
+    rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    tokio::task::JoinHandle<Result<(), rift_error::RiftError>>,
+)> {
+    let identity = crate::identity::product_identity(BuildCheckout::Unversioned).await?;
+    let upstream = crate::proxy::connect_serving_for_test(root, &identity).await?;
+    crate::proxy::proxied_client(root, identity, upstream, vec![]).await
 }
 
 async fn call_through(
@@ -547,13 +552,7 @@ async fn round_trip(first: usize, names: &[&str]) -> TestResult {
 #[tokio::test]
 async fn a_change_from_a_linked_worktree_reads_the_main_one() -> TestResult {
     let workspace = Workspace::serve().await?;
-    let lock = crate::election::read_serving(&workspace.main).ok_or("serving repository")?;
-    let upstream =
-        crate::proxy::connect_recorded_for_root(&lock, Duration::from_secs(30), &workspace.agent)
-            .await?;
-    let identity = crate::identity::product_identity(BuildCheckout::Unversioned).await?;
-    let (client, connection) =
-        crate::proxy::proxied_client(&workspace.agent, identity, upstream, vec![]).await?;
+    let (client, connection) = connect_proxy(&workspace.agent).await?;
 
     let changed = call_through(
         &client,
@@ -720,16 +719,9 @@ async fn a_source_of_another_repository_at_head_answers_as_its_commit() -> TestR
             other.main.display()
         ),
     )?;
-    let mut connected = Vec::new();
-    for root in [&workspace.main, &other.main] {
-        let lock = crate::election::read_serving(root).ok_or("serving repository")?;
-        let connecting =
-            crate::proxy::connect_recorded_for_root(&lock, Duration::from_secs(30), root);
-        connected.push(connecting.await?);
-    }
-    let web = connected.pop().ok_or("connection to the project")?;
-    let upstream = connected.pop().ok_or("connection to the repository")?;
     let identity = crate::identity::product_identity(BuildCheckout::Unversioned).await?;
+    let upstream = crate::proxy::connect_serving_for_test(&workspace.main, &identity).await?;
+    let web = crate::proxy::connect_serving_for_test(&other.main, &identity).await?;
     let (client, connection) =
         crate::proxy::proxied_client(&workspace.main, identity, upstream, vec![("web", web)])
             .await?;
@@ -900,13 +892,7 @@ fn every_tool_context_description_matches_tools_list_mock() {
 #[tokio::test]
 async fn a_removed_client_checkout_keeps_other_contexts_readable() -> TestResult {
     let workspace = Workspace::serve().await?;
-    let lock = crate::election::read_serving(&workspace.main).ok_or("serving repository")?;
-    let upstream =
-        crate::proxy::connect_recorded_for_root(&lock, Duration::from_secs(30), &workspace.agent)
-            .await?;
-    let identity = crate::identity::product_identity(BuildCheckout::Unversioned).await?;
-    let (client, connection) =
-        crate::proxy::proxied_client(&workspace.agent, identity, upstream, vec![]).await?;
+    let (client, connection) = connect_proxy(&workspace.agent).await?;
     git(
         &workspace.main,
         &[
@@ -955,13 +941,7 @@ async fn a_proxy_starts_and_reads_beside_a_missing_registered_folder() -> TestRe
         workspace.main.join("rift.toml"),
         "[dependencies]\nresolution = 'static'\n[global]\nenabled = false\n[projects]\nweb = '../web'\n",
     )?;
-    let lock = crate::election::read_serving(&workspace.main).ok_or("serving repository")?;
-    let upstream =
-        crate::proxy::connect_recorded_for_root(&lock, Duration::from_secs(30), &workspace.main)
-            .await?;
-    let identity = crate::identity::product_identity(BuildCheckout::Unversioned).await?;
-    let (client, connection) =
-        crate::proxy::proxied_client(&workspace.main, identity, upstream, vec![]).await?;
+    let (client, connection) = connect_proxy(&workspace.main).await?;
     let answer = call_through(
         &client,
         "search",
