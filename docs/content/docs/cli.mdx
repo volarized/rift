@@ -96,6 +96,7 @@ read in progress stays indexed. Without `--project`, selection starts at the cur
 <CliCommand path="index prune" />
 
 When a server serves the repository, prune runs there and continues if its client leaves.
+In a repository with reftable references, prune leaves the stored Git revisions in place.
 
 `--projects` also prunes every registered project and its profiles:
 

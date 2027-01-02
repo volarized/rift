@@ -11,6 +11,18 @@ error_namespace! {
         },
     }
 
+    object_format {
+        message = "Rift does not read repositories with the SHA-256 object format",
+        action = "omit `revision` to read the live files",
+        fields = {},
+    }
+
+    reference_format {
+        message = "Rift does not read commits in the reftable reference format; migrate references with `git refs migrate --ref-format=files`",
+        action = "read the live files or migrate references",
+        fields = {},
+    }
+
     revision_not_commit {
         message = "revision {rev} resolves to {resolved_kind}, not a commit",
         action = "use a revision that names a commit",

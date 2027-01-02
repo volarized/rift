@@ -148,7 +148,7 @@ fn workspace(
     let root = root.canonicalize().map_err(|error| disk(root, error))?;
     let repository = match Repository::open(&root) {
         Ok(repository) => Some(repository),
-        Err(error) if error.slug() == errors::history::unversioned::SLUG => None,
+        Err(error) if rift_history::is_live_only(&error) => None,
         Err(error) => return Err(error),
     };
     let shared_ready = shared_index_ready(repository.as_ref())?;
@@ -220,7 +220,7 @@ fn project(root: &Path, output: &mut IndexInfo) -> Result<(), RiftError> {
     let root = root.canonicalize().map_err(|error| disk(root, error))?;
     let repository = match Repository::open(&root) {
         Ok(repository) => Some(repository),
-        Err(error) if error.slug() == errors::history::unversioned::SLUG => None,
+        Err(error) if rift_history::is_live_only(&error) => None,
         Err(error) => return Err(error),
     };
     let roots = match repository.as_ref() {

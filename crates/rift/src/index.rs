@@ -1734,12 +1734,23 @@ async fn prune_index(
         }
     };
     progress.finish();
-    pruned.map(|pruned| PruneOutcome {
+    pruned.map(|pruned| prune_outcome(output, pruned))
+}
+
+/// The outcome of `pruned`, after a line on stderr when the history stores were left whole.
+fn prune_outcome(output: &Output, pruned: index_management::Pruned) -> PruneOutcome {
+    if pruned.history_kept {
+        let line = StatusLine::new(Glyph::Warn).text(
+            "Stored Git revisions stay: Rift reads no commits in the reftable reference format.",
+        );
+        progress_line(output, &line);
+    }
+    PruneOutcome {
         revisions: u64::try_from(pruned.revisions).unwrap_or(u64::MAX),
         bytes_before: pruned.bytes_before,
         bytes_after: pruned.bytes_after,
         free_bytes: pruned.free_bytes,
-    })
+    }
 }
 
 async fn prune_target(

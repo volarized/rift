@@ -461,3 +461,31 @@ fn commit_raw_tree(root: &Path, tree: &str, branch: &str) {
     let commit = plumb(root, &["commit-tree", tree, "-m", "raw path"], b"");
     git(root, &["update-ref", branch, &commit]);
 }
+
+/// Initializes reftable storage, skipping only when Git predates its introduction.
+///
+/// # Panics
+/// Panics when Git cannot run, its version cannot be read, or initialization fails.
+#[must_use]
+pub fn init_reftable(root: &Path) -> bool {
+    let version = command(root, &["version"]).output().expect("Git version");
+    assert!(version.status.success(), "Git must report its version");
+    let text = String::from_utf8(version.stdout).expect("Git version text");
+    let number = text.split_whitespace().nth(2).expect("Git version number");
+    let mut parts = number.split('.');
+    let major = parts
+        .next()
+        .and_then(|part| part.parse::<u32>().ok())
+        .expect("major version");
+    let minor = parts
+        .next()
+        .and_then(|part| part.parse::<u32>().ok())
+        .expect("minor version");
+    if (major, minor) < (2, 45) {
+        eprintln!("skipping reftable test: installed Git {number} is older than 2.45");
+        return false;
+    }
+    git(root, &["init", "-q", "-b", "main", "--ref-format=reftable"]);
+    git(root, &["config", "core.autocrlf", "false"]);
+    true
+}

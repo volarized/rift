@@ -459,13 +459,7 @@ impl RiftProxy {
             .query_routes
             .combined_revision(selected.iter().map(|result| result.revision.as_ref()))?;
         served_revision(params.revision.as_ref(), revision.as_ref())?;
-        let key = answer_key(
-            &query,
-            params.language,
-            revision.as_ref(),
-            &context,
-            &selected,
-        )?;
+        let key = answer_key(&query, params.language, &context, &selected)?;
         if let Some(response) = self
             .retained_page(&key, &params, &context, revision.as_ref())
             .await?
@@ -647,6 +641,7 @@ impl RiftProxy {
             // answer of its first page without it.
             if request.revision.as_ref() == Some(&staged) {
                 result.revision = None;
+                result.text_revisions.clear();
             }
             selected.push(*result);
         }
@@ -754,6 +749,7 @@ impl RiftProxy {
         let mut warnings = Vec::new();
         let mut views = Vec::new();
         let mut revisions = Vec::new();
+        let mut text_revisions = Vec::new();
         for (name, backend) in self.candidate_backends(request)? {
             let mut dispatched = request.clone();
             dispatched.max_results = None;
@@ -782,6 +778,7 @@ impl RiftProxy {
             for source in result.results.iter().filter_map(|hit| hit.source.as_ref()) {
                 bounds.retain_source(source.len())?;
             }
+            text_revisions.extend_from_slice(retrieval_revisions(&result));
             results.append(&mut result.results);
             for warning in result.warnings {
                 if !warnings.contains(&warning) {
@@ -799,6 +796,7 @@ impl RiftProxy {
         );
         Ok(Ok((
             Box::new(SearchResult {
+                text_revisions,
                 view: Some(proxy_view(views.iter())?),
                 revision: self
                     .query_routes
@@ -889,7 +887,10 @@ fn producer_result(
     response: Response,
 ) -> Result<(SearchReadResult, PublicationAgreement), ProducerFailure> {
     let result = completed_producer(response)?;
-    let result_value = decode(&result)?;
+    let mut result_value = decode(&result)?;
+    if let SearchReadResult::Results(page) = &mut result_value {
+        page.text_revisions = crate::server::candidates::retrieval_text_revisions(&result)?;
+    }
     let publication = crate::server::candidates::retrieval_publication(&result)?;
     Ok((result_value, publication))
 }
@@ -964,16 +965,12 @@ impl QueryRoutes {
     }
 }
 
-/// Names one combined answer by its normalized statement, language, producer revision, the
-/// context it read, and in service order each retrieval selection with the context it
-/// names and the revision its producer answered at.
-///
-/// The combined revision names a set of producer revisions, so two services that exchange
-/// their contexts keep it; the ordered pairs tell those answers apart.
+/// Names one combined answer by its normalized statement, language and context, with each
+/// retrieval selection and its producer text revisions in service order. Exchanging the
+/// contexts of two services changes the key even when their set of revisions stays the same.
 fn answer_key(
     query: &GraphQuery,
     language: rift_protocol::query::QueryLanguage,
-    revision: Option<&Revision>,
     context: &rift_protocol::context::AnswerContext,
     produced: &[SearchResult],
 ) -> Result<Vec<u8>, RiftError> {
@@ -988,18 +985,21 @@ fn answer_key(
             (
                 &selection.request,
                 selection.context.as_ref(),
-                result.revision.as_ref(),
+                retrieval_revisions(result),
             )
         })
         .collect::<Vec<_>>();
-    serde_json::to_vec(&(
-        query.normalized_text()?,
-        language,
-        revision,
-        selected,
-        context,
-    ))
-    .map_err(encoding_failure)
+    serde_json::to_vec(&(query.normalized_text()?, language, selected, context))
+        .map_err(encoding_failure)
+}
+
+/// Text producers carry their original revisions; history retains its served revision.
+fn retrieval_revisions(result: &SearchResult) -> &[Option<Revision>] {
+    if result.text_revisions.is_empty() {
+        std::slice::from_ref(&result.revision)
+    } else {
+        &result.text_revisions
+    }
 }
 
 fn proxy_view<'a>(

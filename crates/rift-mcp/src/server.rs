@@ -2400,7 +2400,7 @@ impl RiftMcp {
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Submit))
     }
 
-    #[doc = "Lists the symbols and the Git submodules that differ between two states of the repository.\n\n`from` and `to` are contexts, written as in the other tools. Each names its worktree as in the other tools; with one checkout, each defaults to its live files."]
+    #[doc = "Lists the symbols, the files and the Git submodules that differ between two states of the repository. A file has an entry of its own where text outside the listed symbols differs.\n\n`from` and `to` are contexts, written as in the other tools. Each names its worktree as in the other tools; with one checkout, each defaults to its live files."]
     #[tool(title = "Compare two states", annotations(read_only_hint = true))]
     async fn change(
         &self,
@@ -2633,9 +2633,15 @@ impl RiftMcp {
             };
         match self.graph_search(params).await {
             Ok((answer, publication)) => {
+                let text_revisions = match &answer {
+                    rift_protocol::search_read::SearchReadResult::Results(result) => {
+                        result.text_revisions.clone()
+                    }
+                    rift_protocol::search_read::SearchReadResult::Unavailable(_) => Vec::new(),
+                };
                 let mut response = Json(answer).into_call_tool_result()?;
                 if let CallToolResponse::Complete(result) = &mut response {
-                    candidates::set_retrieval_publication(result, &publication);
+                    candidates::set_retrieval_publication(result, &publication, &text_revisions);
                 }
                 Ok(response)
             }

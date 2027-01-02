@@ -672,6 +672,32 @@ mod tests {
     }
 
     #[test]
+    fn long_cells_and_headers_only_extend_their_own_rows() -> Result<(), TextError> {
+        let limit = super::super::layout::COLUMN_WIDTH_MAX;
+        for long in ["x".repeat(4_000), "界".repeat(limit)] {
+            for header in ["value".to_owned(), long.clone()] {
+                let mut out = TextWriter::new();
+                let rows = [Ok(vec![long.clone()]), Ok(vec!["short".to_owned()])];
+                render_table(&mut out, [header.clone()], rows)?;
+                let text = out.finish();
+                let lines = text.lines().collect::<Vec<_>>();
+                assert_eq!(lines.len(), 4);
+                assert_eq!(
+                    lines[0],
+                    format!(
+                        "| {header}{} |",
+                        " ".repeat(limit.saturating_sub(header.width()))
+                    )
+                );
+                assert_eq!(lines[1], format!("| {} |", "-".repeat(limit)));
+                assert_eq!(lines[2], format!("| {long} |"));
+                assert_eq!(lines[3], format!("| short{} |", " ".repeat(limit - 5)));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn blank_labels_keep_a_distinguishing_utf8_prefix_across_pages()
     -> Result<(), Box<dyn std::error::Error>> {
         let first = RdfTerm::BlankNode {

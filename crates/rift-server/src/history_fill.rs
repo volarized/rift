@@ -335,6 +335,7 @@ impl HistoryAnalysis {
         limits: WorkspaceIndexLimits,
     ) -> Result<Self, RiftError> {
         let repository = Repository::open(root)?;
+        repository.require_history()?;
 
         let releases = match history.strategy {
             HistoryStrategy::Everything => None,

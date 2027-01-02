@@ -286,9 +286,12 @@ impl WorkspaceContentCache {
     fn discover(&self, root: &Path) -> Result<Option<AttachedRepository>, RiftError> {
         let repository = match rift_history::Repository::open(root) {
             Ok(repository) => repository,
-            Err(error) if error.slug() == errors::history::unversioned::SLUG => return Ok(None),
+            Err(error) if rift_history::is_live_only(&error) => return Ok(None),
             Err(error) => return Err(error),
         };
+        if repository.require_history().is_err() {
+            return Ok(None);
+        }
         let location = Arc::new(crate::repository_generation::Location::new(&repository));
         let path = RepositoryContent::path(repository.common_directory());
         let mut repositories = self
@@ -381,7 +384,7 @@ impl WorkspaceContentCache {
     pub fn repository_database_path(root: &Path) -> Result<Option<PathBuf>, RiftError> {
         match rift_history::Repository::open(root) {
             Ok(repository) => Ok(Some(Self::index_path_in(&repository))),
-            Err(error) if error.slug() == errors::history::unversioned::SLUG => Ok(None),
+            Err(error) if rift_history::is_live_only(&error) => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -430,7 +433,7 @@ impl WorkspaceContentCache {
     ) -> Result<bool, RiftError> {
         let repository = match rift_history::Repository::open(root) {
             Ok(repository) => repository,
-            Err(error) if error.slug() == errors::history::unversioned::SLUG => return Ok(false),
+            Err(error) if rift_history::is_live_only(&error) => return Ok(false),
             Err(error) => return Err(error),
         };
         let common = repository.common_directory();
@@ -1435,6 +1438,18 @@ mod tests {
                 .is_none(),
             "last cache clone removes its observation"
         );
+        Ok(())
+    }
+    #[test]
+    fn reftable_live_files_need_no_commit_seed_or_shared_store()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        if !rift_history::fixture::init_reftable(directory.path()) {
+            return Ok(());
+        }
+        let cache = WorkspaceContentCache::default();
+        cache.attach_repository(directory.path())?;
+        assert!(!cache.has_repository());
         Ok(())
     }
 }

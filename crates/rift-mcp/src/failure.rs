@@ -232,6 +232,8 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
             Code::CapabilityUnavailable,
             Retry::OperatorAction,
             &[
+                "rift.history.object_format",
+                "rift.history.reference_format",
                 "rift.history.unversioned",
                 "rift.mcp.feedback_intake_unavailable",
                 "rift.server.read_unclaimed_extension",
@@ -305,6 +307,8 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.cli.update_rollback_cleanup_failed",
                 "rift.cli.update_rollback_failed",
                 "rift.cli.update_staging_failed",
+                "rift.mcp.client_executable_changed",
+                "rift.mcp.client_executable_missing",
                 "rift.mcp.feedback_unconfirmed",
                 "rift.mcp.forward_failed",
                 "rift.mcp.server_identity_mismatch",

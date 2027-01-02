@@ -679,6 +679,7 @@ impl ReadService {
         }
         let (results, pagination) = page(results, params.page, limit);
         let mut answer = select(SearchResult {
+            text_revisions: vec![Some(self.text_revision()?)],
             view: None,
             revision: Some(self.served_revision()?),
             results,

@@ -135,7 +135,7 @@ const fn kind(kind: ChangeKind) -> &'static str {
     }
 }
 
-/// The symbol address of a change, or the source of its first side when it has none. A
+/// The symbol address of a change, or the source of its first side when it has none. A file, a
 /// submodule, and a file or folder that cannot be read, are named by their paths.
 fn address(change: &ChangeEntry) -> String {
     if let Some(path) = &change.unreadable_file {
@@ -158,7 +158,10 @@ fn address(change: &ChangeEntry) -> String {
                 .after
                 .as_ref()
                 .or(change.before.as_ref())
-                .map(|side| side.source.to_string())
+                .map(|side| match side.source.range() {
+                    Some(_) => side.source.to_string(),
+                    None => format!("file {}", side.path),
+                })
                 .unwrap_or_default()
         },
         ToString::to_string,

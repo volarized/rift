@@ -42,6 +42,7 @@ pub(crate) fn bounded_hits(
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SavedCandidateBackend {
+    pub(crate) text_revision: Option<rift_protocol::revision::Revision>,
     pub(crate) namespace: Option<rift_protocol::identity::SymbolNamespace>,
     pub(crate) backend: String,
     pub(crate) root: String,
@@ -51,6 +52,7 @@ pub(crate) struct SavedCandidateBackend {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SearchCandidatePool {
+    pub(crate) text_revision: Option<rift_protocol::revision::Revision>,
     pub(crate) namespace: Option<rift_protocol::identity::SymbolNamespace>,
     pub(crate) backend: String,
     pub(crate) root: String,
@@ -101,6 +103,7 @@ pub(crate) fn package_candidate_pool(
             .collect::<Result<Vec<_>, RiftError>>()
     };
     Ok(Some(SearchCandidatePool {
+        text_revision: None,
         backend: "global".to_owned(),
         namespace: None,
         root,
@@ -200,6 +203,7 @@ pub(crate) fn merge_candidate_rows(
         });
     }
     Ok(SearchResult {
+        text_revisions: Vec::new(),
         view: None,
         revision: None,
         results,
@@ -304,6 +308,7 @@ mod tests {
         }))
         .expect("physical captured hit");
         SearchCandidatePool {
+            text_revision: None,
             backend: backend.to_owned(),
             namespace: (backend != "global")
                 .then_some(rift_protocol::identity::SymbolNamespace::Local),

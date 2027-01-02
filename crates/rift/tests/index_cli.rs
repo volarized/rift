@@ -1320,6 +1320,14 @@ fn prune_keeps_only_the_checkouts_unless_told_a_count_and_covers_every_served_in
         "{projects}"
     );
     assert_eq!(projects["failed"], 0, "{projects}");
+
+    // The settings of a repository whose references were migrated to reftable.
+    git(root, &["config", "core.repositoryformatversion", "1"])?;
+    git(root, &["config", "extensions.refStorage", "reftable"])?;
+    let kept = rift(root, home.path(), &["index", "prune"])?;
+    assert!(kept.status.success(), "{kept:?}");
+    let stderr = String::from_utf8(kept.stderr)?;
+    assert!(stderr.contains("Stored Git revisions stay"), "{stderr}");
     Ok(())
 }
 

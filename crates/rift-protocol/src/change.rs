@@ -257,7 +257,8 @@ impl From<&ChangeIdentity> for ChangeSide {
 pub struct ChangeEntry {
     /// How the comparison affected the symbol.
     pub kind: ChangeKind,
-    /// Public address of the symbol, when the selected module establishes one.
+    /// Public address of the symbol, when the selected module establishes one. An entry whose
+    /// sources name no range is about the whole file and has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol: Option<SymbolAddress>,
     /// The symbol before the change.
@@ -294,7 +295,7 @@ impl From<&ContributionChange> for ChangeEntry {
     }
 }
 
-/// The answer of the `change` tool: the two states, the changed symbols and the page counts.
+/// The answer of the `change` tool: the two states, the changes and the page counts.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("examples" = [{"changes":[],"total":0,"page":1,"pages":0}]))]
@@ -308,9 +309,9 @@ pub struct ChangeToolResult {
     /// Files the server left out of the comparison because they kept changing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<crate::read::ReadWarning>,
-    /// The changed symbols of this page, in stable order.
+    /// The changed symbols, files and submodules of this page, in stable order.
     pub changes: Vec<ChangeEntry>,
-    /// Changed symbols in all pages.
+    /// Changes in all pages.
     pub total: u64,
     /// The page this answer serves, from 1.
     pub page: u64,

@@ -542,6 +542,10 @@ fn hops(
     });
     let mut hops = Vec::new();
     for claims in occurrences(owned).into_values() {
+        if library_disagreement(&claims, &reach.end) {
+            reach.stop(visit, claims);
+            continue;
+        }
         match established(&claims) {
             Ok(targets) => {
                 for (kind, target) in targets {
@@ -574,6 +578,46 @@ fn hops(
         }
     }
     sorted(hops)
+}
+
+/// After library aliases have been joined, an engine cannot establish a different
+/// declaration at the same use. Keep the competing claims in the stopped branch.
+fn library_disagreement(claims: &[StoredOccurrence], end: &FlowEnd) -> bool {
+    if claims.len() < 2 {
+        return false;
+    }
+    let named = claims.iter().filter(|claim| {
+        claim.provider == EdgeProvider::Static
+            && claim.derivation == EdgeDerivation::Syntax
+            && claim.target.source.is_none()
+            && (claim.target.revision.is_some() || end.accepts_name(&claim.target))
+            && claim.kinds.iter().any(|kind| {
+                matches!(
+                    kind,
+                    EdgeKind::Calls | EdgeKind::References | EdgeKind::HasType
+                )
+            })
+    });
+    let mut resolved = claims.iter().filter(|claim| {
+        claim.provider != EdgeProvider::Static && claim.derivation == EdgeDerivation::Resolution
+    });
+    let Some(first) = resolved.next() else {
+        return false;
+    };
+    let mut named = named.peekable();
+    if named.peek().is_none() {
+        return false;
+    }
+    named.any(|claim| {
+        claim.target.symbol != first.target.symbol
+            || claim
+                .target
+                .revision
+                .as_ref()
+                .is_some_and(|revision| Some(revision) != first.target.revision.as_ref())
+    }) || resolved.any(|claim| {
+        claim.target.symbol != first.target.symbol || claim.target.revision != first.target.revision
+    })
 }
 
 /// Whether every one of `claims`, those of one physical occurrence, names by syntax the same

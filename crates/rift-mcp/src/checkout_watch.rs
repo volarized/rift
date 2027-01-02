@@ -353,7 +353,7 @@ fn checkout_count(root: &Path, common_directory: Option<&Path>) -> Result<usize,
     }
     match Repository::open(root) {
         Ok(repository) => Repository::checkout_count(repository.common_directory()),
-        Err(error) if error.slug() == errors::history::unversioned::SLUG => Ok(1),
+        Err(error) if rift_history::is_live_only(&error) => Ok(1),
         Err(error) => Err(error),
     }
 }

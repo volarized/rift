@@ -26,6 +26,7 @@ use std::{
     time::SystemTime,
 };
 
+mod files;
 mod reexports;
 mod stored_forms;
 mod submodules;
@@ -267,24 +268,43 @@ impl SelectedSide {
         })
     }
 
-    /// Whether the rules of this checkout leave out the saved file at `path`, or the one with
-    /// the name `other` stores for it. A file that is gone from the checkout is not left out:
-    /// it was removed.
-    fn ignores(&self, path: &str, other: &Self) -> bool {
+    /// A saved file present only under Git's spelling has no live symbol address.
+    /// Its bytes can still be compared if the checkout rules show the composed path.
+    fn omit_symbols(&self, path: &str, other: &Self, omitted: &mut Omitted) -> bool {
         let Some(policy) = &self.policy else {
             return false;
         };
-        !self.identities.contains_key(path)
-            && ignored_saved_file(
-                path,
-                other.stored_name(path),
-                policy.visible(&self.root.join(path)),
-                |name| {
-                    std::fs::symlink_metadata(self.root.join(name))
-                        .ok()
-                        .map(|m| m.file_type())
-                },
-            )
+        if self.identities.contains_key(path) {
+            return false;
+        }
+        let visible = policy.visible(&self.root.join(path));
+        let stored = other.stored_name(path);
+        let ignored = ignored_saved_file(path, stored, visible, |name| {
+            std::fs::symlink_metadata(self.root.join(name))
+                .ok()
+                .map(|m| m.file_type())
+        });
+        if !ignored {
+            return false;
+        }
+        // An alternate spelling cannot bring a file under a link or in a
+        // submodule into the parent repository's file comparison.
+        if stored != path
+            && (submodules::is_below(path, &self.submodules)
+                || stored
+                    .rsplit_once('/')
+                    .is_some_and(|(folder, _)| !rift_history::is_saved_folder(&self.root, folder)))
+        {
+            return true;
+        }
+        if !self.holds_unedited(path, other) {
+            if visible {
+                omitted.files_only.insert(path.to_owned());
+            } else {
+                omitted.ignored.insert(path.to_owned());
+            }
+        }
+        true
     }
 
     /// Whether this side and `other` are the same live files.
@@ -729,12 +749,17 @@ struct WorkingFile {
     ranges: BTreeMap<(u64, u64), (rift_syntax::ByteRange, rift_syntax::ByteRange)>,
 }
 impl WorkingFile {
+    /// The text of `bytes`, with the declarations of `file` where its language is known.
     fn parse(
         index: &WorkspaceIndex,
-        file: &rift_index::IndexedFile,
+        file: Option<&rift_index::IndexedFile>,
         bytes: Vec<u8>,
     ) -> Option<Self> {
         let text = String::from_utf8(bytes).ok()?;
+        let Some(file) = file else {
+            let ranges = BTreeMap::new();
+            return Some(Self { text, ranges });
+        };
         let provider = index
             .language_policy()
             .syntax_provider_for(Path::new(file.path().as_str()))
@@ -1410,7 +1435,15 @@ impl ComparedRows<'_> {
     }
 }
 
+/// Paths left out of the declaration comparison that may have changed.
+#[derive(Default)]
+struct Omitted {
+    ignored: std::collections::BTreeSet<String>,
+    files_only: std::collections::BTreeSet<String>,
+}
+
 struct Comparison<'a> {
+    files_only: std::collections::BTreeSet<String>,
     before: Side<'a>,
     after: Side<'a>,
     /// The two states the sides were read from.
@@ -1448,8 +1481,8 @@ impl<'a> Comparison<'a> {
                     .cloned(),
             );
         }
-        let mut edited = std::collections::BTreeSet::new();
-        leave_out_ignored(&mut paths, (&before, &after), &mut edited);
+        let mut omitted = Omitted::default();
+        leave_out_ignored(&mut paths, (&before, &after), &mut omitted);
         let [left_kept, right_kept] = kept_under_another_name(&paths, (&before, &after))?;
         // A commit in memory is placed by what the checkout holds beside its files, build
         // outputs for one, as saved files are. One built from the repository is not, so two
@@ -1480,7 +1513,7 @@ impl<'a> Comparison<'a> {
             let (is_left_settled, is_right_settled) = (is_settled(&left), is_settled(&right));
             if is_left_settled && is_right_settled {
                 // A compared file can bring in an ignored one that depends on it.
-                leave_out_ignored(&mut left.paths, (&before, &after), &mut edited);
+                leave_out_ignored(&mut left.paths, (&before, &after), &mut omitted);
                 right.paths.clone_from(&left.paths);
                 let unreadable = Unreadable::of(&left.paths, [&before, &after], [&left, &right]);
                 // A folder of files can have become a submodule, or the other way round.
@@ -1492,13 +1525,14 @@ impl<'a> Comparison<'a> {
                 right
                     .paths
                     .retain(|path| !right_kept.contains(path) && !is_left_out(path, &after));
-                warn_ignored(&edited);
+                warn_ignored(&omitted.ignored);
                 if same_repository && selection.from.profile == selection.to.profile {
                     left.leave_out_shared(&mut right);
                 }
                 break Ok(Self {
                     before: left,
                     after: right,
+                    files_only: omitted.files_only,
                     states: [before, after],
                     unreadable,
                 });
@@ -1735,10 +1769,16 @@ pub fn local_change(
         let place = rows.shown(change)?.place();
         Some((place, rows.wire(change)?))
     });
+    let bytes_max = limits.file_bytes_max();
+    let files = files::changed(&compared, (&rows, &names), bytes_max, cancelled)?;
+    let files = files
+        .iter()
+        .map(|(path, change)| ((path, 0), change.clone()));
     let names = names
         .iter()
         .filter_map(|change| Some((change.place()?, change.wire()?)));
-    let mut changes = in_file_order(declarations.chain(names).collect());
+    // The entry of a file comes before those of its symbols.
+    let mut changes = in_file_order(files.chain(declarations).chain(names).collect());
     changes.extend(compared.unreadable.changes(&compared, &rows)?);
     changes.extend(submodules::compare(
         &compared.states,
@@ -1826,6 +1866,7 @@ pub fn search_change(
     });
     let (results, pagination) = page(results, params.page, limit);
     Ok(SearchResult {
+        text_revisions: Vec::new(),
         view: None,
         revision: None,
         results,
@@ -1877,26 +1918,16 @@ fn ignored_saved_file(
     entry(stored).is_some_and(|kind| kind.is_file())
 }
 
-/// Takes out of `paths` what the rules of a checkout ignore: what it has there is not known, so
-/// there is nothing to compare it with. Adds to `edited` the files that are not proven to hold
-/// what the other side holds.
+/// Keep files without a live symbol address out of both sides' declaration rows.
 fn leave_out_ignored(
     paths: &mut std::collections::BTreeSet<String>,
     (before, after): (&SelectedSide, &SelectedSide),
-    edited: &mut std::collections::BTreeSet<String>,
+    omitted: &mut Omitted,
 ) {
     paths.retain(|path| {
-        let (ignoring, other) = if before.ignores(path, after) {
-            (before, after)
-        } else if after.ignores(path, before) {
-            (after, before)
-        } else {
-            return true;
-        };
-        if !ignoring.holds_unedited(path, other) {
-            edited.insert(path.clone());
-        }
-        false
+        !omitted.files_only.contains(path)
+            && !before.omit_symbols(path, after, omitted)
+            && !after.omit_symbols(path, before, omitted)
     });
 }
 

@@ -25,6 +25,22 @@ error_namespace! {
         },
     }
 
+    client_executable_changed {
+        message = "Rift at {path} was updated while this client was connected",
+        action = "reconnect the MCP client (restart `rift mcp`)",
+        fields = {
+            path: required(path),
+        },
+    }
+
+    client_executable_missing {
+        message = "the Rift program file {path} for this connected client is gone",
+        action = "reconnect the MCP client (restart `rift mcp`); if Rift is no longer installed, install it again",
+        fields = {
+            path: required(path),
+        },
+    }
+
     election_already_serving {
         message = "another process already serves this workspace",
         action = "connect to the serving process or stop it before starting another",
@@ -189,7 +205,7 @@ error_namespace! {
 
     server_identity_mismatch {
         message = "workspace server identity differs from this rift process: server pid {pid}, version {server_version}; this process version {version}",
-        action = "run rift server stop, then retry",
+        action = "reconnect the MCP client (restart `rift mcp`); if it is refused again, run `rift server stop`, which ends this project's server for every client; the next client to ask starts a server of its own build, and a client of another build can then be refused",
         fields = {
             pid: required(pid),
 

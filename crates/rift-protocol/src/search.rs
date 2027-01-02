@@ -733,6 +733,9 @@ pub enum SearchParamsTarget {
     }
 ]))]
 pub struct SearchResult {
+    /// Indexed text revisions used by peer retrieval paging; kept out of the public result.
+    #[serde(skip)]
+    pub text_revisions: Vec<Option<crate::revision::Revision>>,
     /// The captured serving context for this result, including an empty page. Each hit
     /// carries the original view of its selected project, package, or runtime.
     /// Absent when the caller selected latest facts without retained serving context.

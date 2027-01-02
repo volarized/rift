@@ -119,6 +119,7 @@ impl ReadService {
             results.extend(commit_hit(&reads, id)?);
         }
         Ok(SearchResult {
+            text_revisions: Vec::new(),
             view: None,
             revision: Some(self.served_revision()?),
             results,

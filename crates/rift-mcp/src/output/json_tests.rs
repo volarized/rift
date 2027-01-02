@@ -13,6 +13,7 @@ use crate::failure::{McpErrorExt as _, WireFailure as _};
 
 fn search_answer() -> SearchResult {
     SearchResult {
+        text_revisions: Vec::new(),
         view: None,
         revision: None,
         results: Vec::new(),

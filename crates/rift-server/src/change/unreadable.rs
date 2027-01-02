@@ -116,7 +116,7 @@ fn folder_record(path: &str) -> ContributionChange {
 }
 
 /// A record of `kind` that names nothing yet.
-const fn record(kind: ChangeKind) -> ContributionChange {
+pub(super) const fn record(kind: ChangeKind) -> ContributionChange {
     ContributionChange {
         kind,
         before: None,

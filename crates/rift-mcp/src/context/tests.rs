@@ -1046,3 +1046,84 @@ fn a_listed_name_can_look_like_a_windows_path() {
     );
     assert!(super::select_worktree(&listed, &Worktree::parse(r"dev\qa&2")).is_err());
 }
+
+#[test]
+fn sha256_live_files_resolve_and_revisions_name_the_object_format() {
+    let directory = tempfile::tempdir().expect("folder");
+    let root = directory.path();
+    git(root, &["init", "-q", "--object-format=sha256"]);
+    fs::write(root.join("lib.rs"), "pub fn beacon() {}\n").expect("source");
+    commit_all(root, "source");
+    let live = resolve_context(root, &ReadContext::default()).expect("live files");
+    assert_eq!(live.reads(), &ContextReads::Live);
+    for value in ["revision=HEAD", "worktree=.&revision=HEAD"] {
+        let context = ReadContext::parse(value).expect("context");
+        let error = resolve_context(root, &context).expect_err("SHA-256 history");
+        assert_eq!(
+            error.slug(),
+            rift_error::errors::history::object_format::SLUG
+        );
+    }
+}
+
+#[test]
+fn reftable_worktrees_select_live_files_and_refuse_commit_contexts() {
+    let directory = tempfile::tempdir().expect("folder");
+    let main = directory.path().join("main");
+    fs::create_dir(&main).expect("main folder");
+    let root = main.as_path();
+    let linked = directory.path().join("linked");
+    if !rift_history::fixture::init_reftable(root) {
+        return;
+    }
+    fs::write(root.join("lib.rs"), "pub fn beacon() {}\n").expect("source");
+    commit_all(root, "source");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "topic",
+            linked.to_str().expect("linked path"),
+        ],
+    );
+    for (context, folder) in [
+        ("worktree=.", root.to_path_buf()),
+        ("worktree=linked", linked.clone()),
+    ] {
+        let parsed = ReadContext::parse(context).expect("context");
+        let live = resolve_context(root, &parsed).expect("live worktree");
+        assert_eq!(live.reads(), &ContextReads::Live);
+        assert_eq!(live.worktree().root(), folder.canonicalize().expect("root"));
+        for revision in ["HEAD", "1111111111111111111111111111111111111111"] {
+            let parsed = ReadContext::parse(&format!("{context}&revision={revision}"))
+                .expect("commit context");
+            let error = resolve_context(root, &parsed).expect_err("reftable commits");
+            assert_eq!(
+                error.slug(),
+                rift_error::errors::history::reference_format::SLUG
+            );
+            assert_eq!(
+                error.message(),
+                "Rift does not read commits in the reftable reference format; migrate references with `git refs migrate --ref-format=files`"
+            );
+        }
+    }
+    for from in ["worktree=.&revision=HEAD", "worktree=linked&revision=HEAD"] {
+        let params = serde_json::from_value(serde_json::json!({"from": from, "to": "worktree=."}))
+            .expect("change");
+        let error = change_selection(root, params).expect_err("reftable change from commit");
+        assert_eq!(
+            error.slug(),
+            rift_error::errors::history::reference_format::SLUG
+        );
+    }
+    let live = resolve_context(
+        &linked,
+        &ReadContext::parse("worktree=linked").expect("context"),
+    )
+    .expect("linked connection");
+    assert_eq!(live.reads(), &ContextReads::Live);
+}

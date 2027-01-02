@@ -89,7 +89,14 @@ When the identities differ, the version decides:
   moves the workspace to the new binary.
 - A server of the same version from another build, or of a newer version, refuses each request,
   so two development builds never displace each other and an older binary never displaces a
-  newer server. Stopping the running server lets the next request start one that matches.
+  newer server. A client that was connected during an update has to reconnect, by restarting
+  `rift mcp`. Where two installed versions or builds share a workspace, stopping the running
+  server lets the next request start one that matches.
+
+When an MCP client connects, the proxy records the path and file metadata of its executable.
+Before adopting, replacing or starting a server, the proxy checks that file again. If it changed
+or is missing, the proxy refuses the request immediately and names the path. Reconnect the MCP
+client by restarting `rift mcp`. A failed launch also ends the request immediately.
 
 A reader that cannot reach the recorded port treats the file as stale. The election lock
 releases with its holder, so a stale file never has a live server behind it, and the next

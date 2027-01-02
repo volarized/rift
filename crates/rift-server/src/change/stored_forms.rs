@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 use rift_core::{FileStat, ProjectPath};
 use rift_error::{RiftError, errors};
 use rift_history::{GitIndexSnapshot, Repository, WorkingForm};
-use rift_index::{WorkspaceIndex, WorkspaceSourcePolicy};
+use rift_index::{TextSourceFile, WorkspaceIndex, WorkspaceSourcePolicy};
 
 use super::WorkingFile;
 
@@ -97,14 +97,15 @@ impl StoredForms {
         let mut converted = Vec::new();
         for path in paths {
             let project_path = ProjectPath::new(path.clone())?;
-            let Some(file) = index.file(&project_path) else {
+            let Some(source) = index.text_file(&project_path).map(TextSourceFile::content) else {
                 continue;
             };
-            let form = forms.repository_form(path, file.source().as_bytes())?;
+            let file = index.file(&project_path);
+            let form = forms.repository_form(path, source.as_bytes())?;
             converted.push((project_path, forms.has_read_index()));
             let working = match form {
                 // The index holds the declarations of these bytes.
-                WorkingForm::Converted(bytes) if bytes == file.source().as_bytes() => continue,
+                WorkingForm::Converted(bytes) if bytes == source.as_bytes() => continue,
                 WorkingForm::Converted(bytes) => WorkingFile::parse(index, file, bytes),
                 WorkingForm::Filtered { .. } | WorkingForm::Encoded { .. } => None,
             };
@@ -158,7 +159,7 @@ fn check(is_same: bool, file: &Path) -> Result<(), RiftError> {
 }
 
 /// The stat record of the file at `path`, and none when no file is found there.
-fn found_stat(path: &Path) -> Option<FileStat> {
+pub(super) fn found_stat(path: &Path) -> Option<FileStat> {
     let metadata = std::fs::metadata(path).ok()?;
     metadata.is_file().then(|| FileStat::of(&metadata))
 }

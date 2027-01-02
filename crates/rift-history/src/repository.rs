@@ -145,7 +145,7 @@ impl Repository {
     ///
     /// Returns [`RiftError`] when no repository versions `root`, or when
     /// the filesystem cannot be read while discovering one. A repository in an
-    /// object format this build does not read, such as SHA-256, versions nothing.
+    /// object format this build does not read, such as SHA-256, returns `object_format`.
     pub fn open(root: &Path) -> Result<Self, RiftError> {
         Self::open_noting(root, log_unread_object_format)
     }
@@ -180,7 +180,7 @@ impl Repository {
                 ) => unversioned(),
                 _ if names_unread_object_format(&error) => {
                     unread(&root, &error);
-                    unversioned()
+                    errors::history::object_format().error()
                 }
                 _ => errors::history::storage()
                     .operation("discover repository")
@@ -241,6 +241,15 @@ impl Repository {
         })
     }
 
+    /// Refuses commit access when Git stores references in an unread format.
+    /// Live files and worktree discovery need no reference reads.
+    ///
+    /// # Errors
+    /// Returns `reference_format` for reftable repositories.
+    pub fn require_history(&self) -> Result<(), RiftError> {
+        crate::reference_format::ReferenceFormat::of(&self.inner).require_history()
+    }
+
     /// Opens the retained object store of a submodule whose checkout is unavailable.
     pub(crate) fn retained_submodule(&self, folder: &str) -> Result<Self, RiftError> {
         let directory = self
@@ -292,13 +301,17 @@ impl Repository {
 
     /// The files where the working tree differs from its `HEAD` commit, with their stat
     /// records, for [`Self::working_tree_matches`] to compare later. `None` when more files
-    /// differ than one stored state holds. Reads no file: one whose stat record does not prove
-    /// it unchanged is among them.
+    /// differ than one stored state holds, or when [`Self::require_history`] refuses the
+    /// commit to compare with. Reads no file: one whose stat record does not prove it
+    /// unchanged is among them.
     ///
     /// # Errors
     ///
     /// Returns [`RiftError`] when the status cannot be read.
     pub fn working_tree_rows(&self) -> Result<Option<WorkingTreeRows>, RiftError> {
+        if self.require_history().is_err() {
+            return Ok(None);
+        }
         let paths = self.changed_paths(RacyFiles::Listed)?;
         let path_bytes = paths.iter().map(|path| path.len()).sum::<usize>();
         if paths.len() > WORKING_TREE_ROWS_MAX || path_bytes > WORKING_TREE_PATH_BYTES_MAX {
@@ -389,6 +402,12 @@ impl Repository {
         &self.worktree_root
     }
 
+    /// The target of a Git file, resolved with the same size check and path rules as discovery.
+    #[must_use]
+    pub fn git_file_target(entry: &Path) -> Option<PathBuf> {
+        gix::discover::path::from_gitdir_file(entry).ok()
+    }
+
     /// Whether `root` itself is a linked Git worktree, excluding submodules.
     ///
     /// Classification examines the root's `.git` entry without discovering a parent.
@@ -457,6 +476,7 @@ impl Repository {
     /// Returns [`RiftError`] when the spelling resolves to nothing, or to
     /// an object that is not a commit.
     pub fn resolve(&self, rev: &str) -> Result<ResolvedRevision, RiftError> {
+        self.require_history()?;
         let unknown = || {
             errors::history::revision_unknown()
                 .rev(rift_core::excerpt(rev))
@@ -1558,9 +1578,9 @@ mod tests {
     }
 
     /// A folder whose repository uses an object format this build does not read counts as
-    /// unversioned, and the log names it once. A repository Git itself refuses stays an error.
+    /// live-only, and the log names it once. A repository Git itself refuses stays an error.
     #[test]
-    fn a_repository_in_an_unread_object_format_leaves_its_folder_unversioned() {
+    fn a_repository_in_an_unread_object_format_names_the_format() {
         let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
             .capture("warn")
             .install()
@@ -1569,7 +1589,17 @@ mod tests {
         git(directory.path(), &["init", "-q", "--object-format=sha256"]);
         for _ in 0..2 {
             let error = Repository::open(directory.path()).expect_err("no SHA-256 reads");
-            assert_eq!(error.slug(), errors::history::unversioned::SLUG, "{error}");
+            assert_eq!(
+                error.slug(),
+                errors::history::object_format::SLUG,
+                "{error}"
+            );
+            assert_eq!(
+                error.message(),
+                "Rift does not read repositories with the SHA-256 object format"
+            );
+            assert_eq!(error.action(), "omit `revision` to read the live files");
+            assert!(crate::is_live_only(&error));
         }
         let records = drain.queued_records();
         assert_eq!(records.len(), 1, "{records:?}");

@@ -561,7 +561,8 @@ impl StandardTargets {
         &self,
         record: &'record StoredOccurrence,
     ) -> Cow<'record, StoredOccurrence> {
-        let is_named = self.accepted(record).is_some() || self.found_for(record).is_some();
+        let is_named = !self.joined.conflicts_with(record)
+            && (self.accepted(record).is_some() || self.found_for(record).is_some());
         if is_named {
             Cow::Owned(self.apply_owned(record.clone()))
         } else {
@@ -569,12 +570,15 @@ impl StandardTargets {
         }
     }
 
-    /// `record` with the accepted declaration as its target, in place. Where a language
-    /// engine found another declaration for the name, the record has that one.
+    /// `record` with the accepted declaration as its target, in place.
+    /// A use whose engine targets exclude the joined declaration keeps its syntax record.
     pub(in crate::server::candidates) fn apply_owned(
         &self,
         mut record: StoredOccurrence,
     ) -> StoredOccurrence {
+        if self.joined.conflicts_with(&record) {
+            return record;
+        }
         let found = self.found_for(&record);
         let accepted = self
             .accepted(&record)
@@ -587,6 +591,7 @@ impl StandardTargets {
             record.target.candidate = candidate;
             record.target.symbol = found.symbol.clone();
             record.target.revision = Some(found.revision.clone());
+            record.target.source.clone_from(&found.source);
             record.derivation = EdgeDerivation::Resolution;
         }
         record
@@ -654,7 +659,10 @@ impl StandardTargets {
         &self,
         asked: &SymbolAddress,
     ) -> Option<&SymbolAddress> {
-        self.declaration_of(asked).map(|target| &target.id)
+        self.joined
+            .declaration_of(asked)
+            .map(|target| &target.symbol)
+            .or_else(|| self.declaration_of(asked).map(|target| &target.id))
     }
 
     fn accepted(&self, record: &StoredOccurrence) -> Option<&StandardTarget> {
@@ -1093,9 +1101,16 @@ impl RiftMcp {
             // The walk reads the same endpoints and names what is wrong with them.
             Err(_) => return Ok(StandardTargets::default()),
         };
+        let engine = EngineTargets::of_flow_records(&records);
         Ok(self
             .standard_targets_of_uses(resolved, &records, &owners, deadline)
-            .await)
+            .await
+            .joined_with(
+                &engine,
+                &records,
+                &owners,
+                resolved.published.reads.dependency_context(),
+            ))
     }
 
     /// The standard library and package targets the global index names for the name-only
@@ -1475,6 +1490,7 @@ impl OpenAsk {
 mod tests {
     use rift_dependency::{DependencyContext, StandardLibraryAnswer};
     use rift_protocol::dependencies::{PackageAvailability, PackageContextEntry, PackageSelector};
+    use rift_protocol::occurrence::OccurrenceTarget;
     use serde_json::json;
 
     use super::*;
@@ -1752,6 +1768,189 @@ mod tests {
             assert_eq!(symbol.as_str(), core, "{defined:?}");
             assert_eq!(place.is_some(), has_place, "{defined:?}");
             assert_eq!(named.apply(&records[0]).target.symbol, address(core));
+            assert_eq!(
+                named.definition_of(&address(READ_TO_STRING)),
+                Some(&address(core)),
+            );
+        }
+    }
+
+    #[test]
+    fn flow_calls_join_engine_references_at_the_same_occurrence() {
+        let core = "rift://symbol/rust/core/fs#read_to_string";
+        let mut written = std_record(READ_TO_STRING);
+        written.key = "10-20".to_owned();
+        let mut engine = record(core, Some(RELEASE), "resolution");
+        engine.provider = rift_protocol::read::EdgeProvider::Engine;
+        engine.kind = rift_protocol::read::ExactKind("references".to_owned());
+        engine.kinds = vec![EdgeKind::References];
+        engine.key = written.key.clone();
+        engine.source = engine
+            .source
+            .with_range(rift_protocol::read::TextRange { start: 10, end: 28 })
+            .expect("whole call");
+        let records = [written, engine];
+        let named = StandardTargets::default().joined_with(
+            &EngineTargets::of_flow_records(&records),
+            &records,
+            &owners(&records),
+            &exact(),
+        );
+        assert_eq!(
+            named.definition_of(&address(READ_TO_STRING)),
+            Some(&address(core))
+        );
+        assert_eq!(named.apply(&records[0]).target.symbol, address(core));
+        let edges = StandardTargets::default().joined_with(
+            &EngineTargets::of_records(&records),
+            &records,
+            &owners(&records),
+            &exact(),
+        );
+        assert!(edges.joins_none());
+    }
+
+    /// Runs the actual flow walk over one occurrence, with no global index.
+    fn walk_occurrence(
+        records: Vec<StoredOccurrence>,
+        target: &OccurrenceTarget,
+    ) -> rift_provider::traversal::FlowWalk {
+        use rift_provider::traversal::{
+            FlowEnd, FlowEvidence, FlowFilter, FlowWalkLimits, VisitClaims,
+        };
+        struct Claims(Option<Vec<StoredOccurrence>>);
+        impl FlowEvidence for Claims {
+            fn claims(
+                &mut self,
+                _visit: &OccurrenceTarget,
+                _: rift_protocol::search::TraversalDirection,
+            ) -> Result<VisitClaims, SymbolUnavailableReason> {
+                Ok(VisitClaims {
+                    records: self.0.take().unwrap_or_default(),
+                    complete: true,
+                    ..VisitClaims::default()
+                })
+            }
+        }
+        let owner = records[0].owner.as_ref().expect("caller");
+        let start = OccurrenceTarget {
+            candidate: owner.candidate.clone(),
+            symbol: owner.symbol.clone(),
+            source: Some(owner.source.clone()),
+            revision: None,
+            scope: None,
+        };
+        let end = FlowEnd {
+            candidates: BTreeSet::from([target.candidate.clone()]),
+            ..FlowEnd::default()
+        };
+        rift_provider::traversal::walk(
+            vec![start],
+            &end,
+            &mut Claims(Some(records)),
+            FlowWalkLimits {
+                flows_max: 10,
+                skip: 0,
+            },
+            &FlowFilter::outgoing(),
+            None,
+        )
+        .expect("flow walk")
+    }
+
+    #[test]
+    fn a_joined_name_stays_unchanged_where_an_engine_found_another_item() {
+        let core = "rift://symbol/rust/core/fs#read_to_string";
+        for other in [
+            "rift://symbol/rust/core/fs#read",
+            "rift://symbol/rust/app/config#read",
+        ] {
+            let mut first = record(core, Some(RELEASE), "resolution");
+            first.provider = rift_protocol::read::EdgeProvider::Engine;
+            let release = if other.contains("/core/") {
+                Some(RELEASE)
+            } else {
+                None
+            };
+            let mut second = record(other, release, "resolution");
+            second.provider = rift_protocol::read::EdgeProvider::Engine;
+            second.key = "use:30".to_owned();
+            let mut written = std_record(READ_TO_STRING);
+            written.key = second.key.clone();
+            let records = [std_record(READ_TO_STRING), first, written, second];
+            let named = StandardTargets::default().joined_with(
+                &EngineTargets::of_records(&records),
+                &records,
+                &owners(&records),
+                &exact(),
+            );
+            assert_eq!(
+                named.definition_of(&address(READ_TO_STRING)),
+                Some(&address(core))
+            );
+            assert_eq!(named.apply(&records[0]).target.symbol, address(core));
+            assert_eq!(named.apply(&records[2]).as_ref(), &records[2]);
+            assert_eq!(named.apply_owned(records[2].clone()), records[2]);
+            assert_eq!(named.apply_owned(records[3].clone()), records[3]);
+            let walked = walk_occurrence(
+                records[2..]
+                    .iter()
+                    .cloned()
+                    .map(|record| named.apply_owned(record))
+                    .collect(),
+                &records[3].target,
+            );
+            assert!(walked.flows.is_empty(), "{walked:?}");
+            assert_eq!(walked.stopped.len(), 1, "{walked:?}");
+            assert_eq!(walked.stopped[0].claims, records[2..]);
+            // A separate occurrence of the engine declaration still answers.
+            let independent = walk_occurrence(vec![records[3].clone()], &records[3].target);
+            assert_eq!(independent.flows.len(), 1, "{independent:?}");
+            assert_eq!(
+                independent.flows[0].last().expect("end").visit,
+                records[3].target
+            );
+            let flow_names = StandardTargets::default().joined_with(
+                &EngineTargets::of_flow_records(&records),
+                &records,
+                &owners(&records),
+                &exact(),
+            );
+            for target in [&records[1].target, &records[2].target, &records[3].target] {
+                let walked = walk_occurrence(
+                    records[2..]
+                        .iter()
+                        .cloned()
+                        .map(|record| flow_names.apply_owned(record))
+                        .collect(),
+                    target,
+                );
+                assert!(walked.flows.is_empty(), "{walked:?}");
+                assert_eq!(walked.stopped.len(), 1, "{walked:?}");
+            }
+            let mut agreeing = records[1].clone();
+            agreeing.key = records[2].key.clone();
+            let records = [records.to_vec(), vec![agreeing]].concat();
+            let mut named = StandardTargets::default().joined_with(
+                &EngineTargets::of_records(&records),
+                &records,
+                &owners(&records),
+                &exact(),
+            );
+            let release = Revision::parse(RELEASE).expect("release");
+            let asked = BTreeSet::from([address(READ_TO_STRING)]);
+            let mut reads = answer(RELEASE, &[(READ_TO_STRING, 1)]);
+            reads.symbols[0].candidates[0].symbol.fqdn = address(core);
+            named.extend(
+                &asked,
+                &release,
+                accepted_targets(reads, &asked, &(release.clone(), None)),
+            );
+            assert_eq!(named.apply(&records[2]).target.symbol, address(core));
+            assert_eq!(
+                named.apply_owned(records[2].clone()).target.symbol,
+                address(core)
+            );
         }
     }
 

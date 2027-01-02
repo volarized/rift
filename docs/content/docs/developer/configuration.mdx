@@ -216,11 +216,12 @@ workspaces = 16
   server leaves the lock in place. Files saved together beside such a lock delay an answer by at most
   this bound.
 - `workspaces` caps the worktrees one repository's server retains, 1 to 64, with a default of 16.
-  The main worktree counts toward the limit and stays indexed. The server indexes the newest
+  The main worktree keeps its place once opened. Set `server.workspaces` to at least 2
+  to read a linked worktree. The server indexes the newest
   linked worktrees in the background, one at a time. When every place is
   taken, a newer or requested worktree takes the place of the oldest linked one with no read in
   progress. A raised limit applies at once; a lowered one applies when the next worktree needs a
-  place. A request is refused only while every other place has a read in progress.
+  place. With at least two places, a request is refused while every linked place has a read in progress.
 
 The server holds main's base index once per repository, and one database pool serves main and
 its worktrees. For worktrees with 10 to 50 changed files, the measured case used 20 changed Rust

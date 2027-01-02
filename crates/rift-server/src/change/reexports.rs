@@ -391,6 +391,14 @@ impl<'a> NameChange<'a> {
             .map(|offered| (offered.file.path(), offered.written.range.start))
     }
 
+    /// The file and the range where each side writes the name.
+    pub(super) fn ranges(&self) -> [Option<(&'a ProjectPath, ByteRange)>; 2] {
+        [&self.before, &self.after].map(|side| {
+            let offered = side.as_ref()?;
+            Some((offered.file.path(), offered.written.range))
+        })
+    }
+
     pub(super) fn wire(&self) -> Option<ContributionChange> {
         Some(ContributionChange {
             submodule: None,

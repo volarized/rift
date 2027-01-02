@@ -432,6 +432,7 @@ impl ReadService {
             }
         }
         Ok(SearchResult {
+            text_revisions: vec![Some(self.text_revision()?)],
             view: None,
             revision: Some(self.served_revision()?),
             results,
