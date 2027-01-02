@@ -205,6 +205,28 @@ impl OccurrencePublication {
         Ok(self)
     }
 
+    /// Retargets while the caller waits, refusing rather than returning a partial publication.
+    ///
+    /// # Errors
+    /// Refuses cancelled work and invalid records.
+    pub fn map_records_cancellable(
+        mut self,
+        mut retarget: impl FnMut(StoredOccurrence) -> StoredOccurrence,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Self, SymbolUnavailableReason> {
+        let mut records = Vec::with_capacity(self.records.len());
+        for row in self.records {
+            if cancelled() {
+                return Err(SymbolUnavailableReason::ReadFailed);
+            }
+            let row = retarget(row);
+            validate(&row)?;
+            records.push(row);
+        }
+        self.records = records;
+        Ok(self)
+    }
+
     /// Original claims, without address projection or span deduplication.
     #[must_use]
     pub fn records(&self) -> &[StoredOccurrence] {

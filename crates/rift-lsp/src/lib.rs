@@ -13,6 +13,7 @@ pub mod correlation;
 pub mod framing;
 mod jvm;
 pub mod position;
+mod process;
 mod rust_declarations;
 pub mod session;
 pub mod uri;

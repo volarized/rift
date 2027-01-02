@@ -59,6 +59,8 @@ pub(crate) const INDEX_SYNC_STATUS_PATH: &str = api_path!("/index/sync/{id}");
 pub(crate) const INDEX_COMPACT_PATH: &str = api_path!("/index/compact");
 /// Path an authorized `GET` reads one index compaction's status through, by its id.
 pub(crate) const INDEX_COMPACT_STATUS_PATH: &str = api_path!("/index/compact/{id}");
+pub(crate) const INDEX_PRUNE_PATH: &str = api_path!("/index/prune");
+pub(crate) const INDEX_PRUNE_STATUS_PATH: &str = api_path!("/index/prune/{id}");
 /// Room for task, memory, and index progress fields at their largest decimal u64 values.
 const STATUS_RESPONSE_BYTES_MAX: usize = 512;
 /// Header selecting one workspace behind a repository server.
@@ -77,11 +79,13 @@ pub(crate) const WORKSPACE_LIMIT_HEADER: &str = "x-rift-workspace-limit";
 pub(crate) const WORKSPACE_HELD_HEADER: &str = "x-rift-workspace-held";
 
 /// Why a repository server refuses to serve the workspace a request names. Every one
-/// answers `409 Conflict`.
+/// answers `409 Conflict`, except preparation, which answers `503 Service Unavailable`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceRefusal {
     /// A removed or replaced workspace is releasing its retained service.
     Changing,
+    /// Opening the workspace has not finished within the MCP request deadline.
+    Preparing,
     /// Another process holds the workspace's lease on `.rift/server.lock`: a command that
     /// works on its databases, or the server of the folder before it became part of the
     /// repository.
@@ -103,17 +107,19 @@ impl WorkspaceRefusal {
     const fn token(self) -> &'static str {
         match self {
             Self::Changing => "changing",
+            Self::Preparing => "preparing",
             Self::Held => "held",
             Self::Outside => "outside",
             Self::Limit { .. } => "limit",
         }
     }
 
-    /// The refusal the headers of a `409 Conflict` answer name.
+    /// The refusal the headers of a workspace answer name.
     pub(crate) fn named_by(headers: &reqwest::header::HeaderMap) -> Option<Self> {
         let count = |name: &str| headers.get(name)?.to_str().ok()?.parse::<usize>().ok();
         match headers.get(WORKSPACE_REFUSAL_HEADER)?.as_bytes() {
             b"changing" => Some(Self::Changing),
+            b"preparing" => Some(Self::Preparing),
             b"held" => Some(Self::Held),
             b"outside" => Some(Self::Outside),
             b"limit" => Some(Self::Limit {
@@ -131,6 +137,11 @@ impl WorkspaceRefusal {
             Self::Changing => "the workspace folder was removed or replaced; \
                 resend the same request after a short delay"
                 .to_owned(),
+            Self::Preparing => {
+                "workspace preparation is still running; resend the same request after a \
+                 short delay"
+                    .to_owned()
+            }
             Self::Held => {
                 "another process holds this worktree's index; a rift server started before \
                  this folder became part of the repository may still serve it and leaves \
@@ -150,12 +161,16 @@ impl WorkspaceRefusal {
         }
     }
 
-    /// The `409 Conflict` answer: the header, and a JSON body naming the refusal and its
+    /// The refusal answer: the header, and a JSON body naming the refusal and its
     /// remedy, with the limit and the held count of a [`Self::Limit`].
     pub(crate) fn response(self) -> Response {
         let mut body = serde_json::json!({ "refusal": self.token(), "detail": self.remedy() });
         let mut answer = (
-            StatusCode::CONFLICT,
+            if self == Self::Preparing {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::CONFLICT
+            },
             [
                 (
                     header::HeaderName::from_static(WORKSPACE_REFUSAL_HEADER),
@@ -970,6 +985,10 @@ fn authenticated_router(
     let syncs = crate::index_sync::ServedSyncs::new(server.clone(), Arc::clone(idle));
     let compactions =
         crate::index_compact::ServedCompactions::new(server.clone(), Arc::clone(idle));
+    let prunes = crate::index_prune::router(crate::index_prune::ServedPrunes::new(
+        server.clone(),
+        Arc::clone(idle),
+    ));
     let status_server = server.clone();
     let status_syncs = syncs.clone();
     let mcp_service = StreamableHttpService::new(
@@ -1025,6 +1044,7 @@ fn authenticated_router(
         .with_state(stop.clone())
         .merge(syncs)
         .merge(compactions)
+        .merge(prunes)
         .layer(middleware::from_fn_with_state(gate, authorize_request))
         .layer(middleware::from_fn(guard_loopback_boundary))
         .layer(middleware::from_fn(problem_details))

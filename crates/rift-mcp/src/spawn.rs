@@ -20,6 +20,68 @@ use rift_core::constants::RIFT_STATE_DIRECTORY;
 use rift_core::{CapturedStream, STREAM_READ_BYTES, STREAM_TOTAL_BYTES_MAX};
 use rift_error::{RiftError, errors};
 
+/// A startup refusal the child can report without disclosing its captured output.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StartupFailure {
+    /// The configured port is occupied.
+    PortInUse {
+        /// The occupied loopback port.
+        port: u16,
+    },
+    /// Every port in the configured range is occupied.
+    PortsExhausted {
+        /// The first configured loopback port.
+        port_min: u16,
+        /// The last configured loopback port.
+        port_max: u16,
+    },
+}
+
+impl StartupFailure {
+    /// Selects the registered startup refusals whose evidence is safe to forward.
+    #[must_use]
+    pub fn of(error: &RiftError) -> Option<Self> {
+        let port = |key| {
+            error
+                .context()
+                .find(|(name, _)| *name == key)?
+                .1
+                .parse()
+                .ok()
+        };
+        if error.slug() == errors::mcp::http_port_in_use::SLUG {
+            Some(Self::PortInUse {
+                port: port("port")?,
+            })
+        } else if error.slug() == errors::mcp::http_ports_exhausted::SLUG {
+            Some(Self::PortsExhausted {
+                port_min: port("port_min")?,
+                port_max: port("port_max")?,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn error(self) -> RiftError {
+        match self {
+            Self::PortInUse { port } => errors::mcp::http_port_in_use().port(port).error(),
+            Self::PortsExhausted { port_min, port_max } => errors::mcp::http_ports_exhausted()
+                .port_min(port_min)
+                .port_max(port_max)
+                .error(),
+        }
+    }
+}
+
+/// The two independent streams retained after a failed captured start.
+#[derive(Debug)]
+pub(crate) struct StartupRefusal {
+    pub(crate) stderr: CapturedStream,
+    pub(crate) reason: Option<StartupFailure>,
+}
+
 /// Bytes of a detached server's startup stderr kept verbatim; the rest is
 /// only counted, the same split [`CapturedStream`] reports for captured streams.
 const STARTUP_STDERR_CAPTURE_BYTES: usize = 8 << 10;
@@ -179,19 +241,23 @@ fn spawn_with_stderr_output(
     let stderr = destination.is_some().then_some(path);
     command.stderr(destination.map_or_else(Stdio::null, Stdio::from));
     let child = spawn_detached(&mut command)?;
-    record_spawn(child.id(), if stderr.is_some() { "file" } else { "null" });
+    record_spawn(
+        child.id(),
+        "null",
+        if stderr.is_some() { "file" } else { "null" },
+    );
     Ok(SpawnedServer { child, stderr })
 }
 
 /// Records one detached server this process spawned: its process identifier and where
 /// each standard stream goes. The child inherits none of this process's streams: stdin
-/// and stdout are null, and stderr is `file`, `piped`, or `null`.
-fn record_spawn(pid: u32, stderr: &'static str) {
+/// is null, stdout is null or piped, and stderr is `file`, `piped`, or `null`.
+fn record_spawn(pid: u32, stdout: &'static str, stderr: &'static str) {
     rift_tracing::info!(
         component = "mcp",
         pid,
         stdin = "null",
-        stdout = "null",
+        stdout,
         stderr,
         "detached server spawned"
     );
@@ -307,9 +373,11 @@ pub(crate) fn spawn_detached_server_with_captured_stderr_and_owner(
 }
 
 fn capture_command(mut command: Command) -> Result<StartupCapture, io::Error> {
+    command.arg("--startup-report");
+    command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
     let mut child = spawn_detached(&mut command)?;
-    record_spawn(child.id(), "piped");
+    record_spawn(child.id(), "piped", "piped");
     let Some(stderr) = child.stderr.take() else {
         return Err(io::Error::other(
             "the spawned server's stderr pipe was not handed over",
@@ -317,6 +385,12 @@ fn capture_command(mut command: Command) -> Result<StartupCapture, io::Error> {
     };
     let mut capture = StartupCapture::spawn(stderr);
     capture.pid = Some(child.id());
+    capture.reason = child.stdout.take().map(|stream| {
+        std::thread::spawn(move || {
+            let report = drain_until_closed(stream, 256);
+            serde_json::from_str(&report.text).ok()
+        })
+    });
     Ok(capture)
 }
 
@@ -342,6 +416,7 @@ fn capture_command(mut command: Command) -> Result<StartupCapture, io::Error> {
 #[derive(Debug)]
 pub(crate) struct StartupCapture {
     drain: Option<std::thread::JoinHandle<CapturedStream>>,
+    reason: Option<std::thread::JoinHandle<Option<StartupFailure>>>,
     /// The spawned server's process identifier, when a spawn started the capture.
     pid: Option<u32>,
 }
@@ -354,6 +429,7 @@ impl StartupCapture {
                 drain_until_closed(stream, STARTUP_STDERR_CAPTURE_BYTES)
             })),
             pid: None,
+            reason: None,
         }
     }
 
@@ -454,13 +530,28 @@ pub trait StartedServer {
 }
 
 impl StartedServer for StartupCapture {
-    type Failure = CapturedStream;
+    type Failure = StartupRefusal;
 
-    /// The capture's end-of-file is the exit: the server closed its stderr.
-    fn observed_exit(&mut self) -> Option<StartExit<CapturedStream>> {
-        let capture = self.exited()?;
+    /// Both streams close before the failed start is classified.
+    fn observed_exit(&mut self) -> Option<StartExit<StartupRefusal>> {
+        if self
+            .reason
+            .as_ref()
+            .is_some_and(|reason| !reason.is_finished())
+        {
+            return None;
+        }
+        let stderr = self.exited()?;
+        let reason = self
+            .reason
+            .take()
+            .and_then(|reason| reason.join().ok())
+            .flatten();
         record_exit(self.pid, None);
-        Some(StartExit::classified(capture.text.clone(), capture))
+        Some(StartExit::classified(
+            stderr.text.clone(),
+            StartupRefusal { stderr, reason },
+        ))
     }
 }
 
@@ -1105,7 +1196,7 @@ mod tests {
         let SpawnPollOutcome::Failed(capture) = spawns.poll::<u32>(None, false) else {
             panic!("an exited spawn under a free election must fail the poll");
         };
-        assert_eq!(capture.text, "listener bind failed: address in use");
+        assert_eq!(capture.stderr.text, "listener bind failed: address in use");
     }
 
     /// A failed spawn under another holder's election waits for that holder, which may

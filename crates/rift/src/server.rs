@@ -137,6 +137,9 @@ pub(super) enum ServerCommand {
         /// Replace a server that restarts itself: end again when a stop was asked meanwhile.
         #[arg(long, hide = true, requires = "foreground")]
         replacement: bool,
+        /// Write a typed startup refusal for the parent proxy on standard output.
+        #[arg(long, hide = true, requires = "foreground")]
+        startup_report: bool,
     },
     /// Stop this workspace's server.
     Stop,
@@ -611,6 +614,7 @@ pub(super) async fn run(
             foreground,
             auth,
             replacement,
+            startup_report,
         } => match start_mode(foreground) {
             StartMode::Detached => {
                 let _spinner = output.spinner(&starting_line());
@@ -628,6 +632,11 @@ pub(super) async fn run(
                 replacement,
             ))
             .await
+            .inspect_err(|error| {
+                if startup_report && let Some(reason) = rift_mcp::StartupFailure::of(error) {
+                    let _ = serde_json::to_writer(std::io::stdout().lock(), &reason);
+                }
+            })
             .map(|()| None),
         },
         ServerCommand::Stop => stop_for_good(root).await.map(Some),
@@ -637,7 +646,12 @@ pub(super) async fn run(
             output.report("server list", &listing);
             Ok(None)
         }
-        ServerCommand::Status => Ok(Some(status(root).await)),
+        ServerCommand::Status => {
+            if let ServerPresence::Serving(lock) = probe(root) {
+                rift_mcp::request_storage_refusal(&lock, root).await?;
+            }
+            Ok(Some(status(root).await))
+        }
         ServerCommand::Logs {
             follow,
             tail,
@@ -669,15 +683,16 @@ pub(super) fn validate_start(root: &Path) -> Result<(), RiftError> {
 /// repository's server, which this process enters, or `root` outside Git.
 ///
 /// One process serves every worktree of a repository, so it must outlive the worktree it
-/// started in: it leaves that folder for the main worktree before it serves.
+/// started in: it enters the main worktree, or the common Git folder of a bare repository.
 fn foreground_root(root: &Path) -> Result<std::path::PathBuf, RiftError> {
     let Some(serving) = rift_mcp::repository::repository_serving(root) else {
         return Ok(root.to_path_buf());
     };
-    std::env::set_current_dir(&serving.authority_root).map_err(|source| {
+    let process_root = serving.process_root();
+    std::env::set_current_dir(process_root).map_err(|source| {
         errors::mcp::election_storage_failed()
-            .operation("enter repository authority root")
-            .path(&serving.authority_root)
+            .operation("enter repository process root")
+            .path(process_root)
             .source(source)
             .error()
     })?;
@@ -803,6 +818,7 @@ async fn start_detached(root: &Path, stop_attempt_count: u32) -> Result<ServerOu
     let leftover = std::fs::read(rift_mcp::document_path(root)).ok();
     let holder_building = match probe(root) {
         ServerPresence::Serving(lock) => {
+            rift_mcp::request_storage_refusal(&lock, root).await?;
             return Ok(ServerOutcome::AlreadyListening {
                 port: lock.port,
                 pid: lock.pid,
@@ -952,6 +968,7 @@ where
                 && rift_mcp::election_claim_blocked(&state));
         match spawns.poll(serving, election_blocked) {
             SpawnPollOutcome::Ready(lock) => {
+                rift_mcp::request_storage_refusal(&lock, root).await?;
                 return Ok(ServerOutcome::Listening {
                     port: lock.port,
                     pid: lock.pid,
@@ -1594,12 +1611,12 @@ async fn cancel_on_interrupt(shutdown: CancellationToken) {
     }
 }
 
-/// Cancels `shutdown` when the foreground server receives Ctrl-C or SIGTERM.
+/// Cancels `shutdown` when the foreground server receives Ctrl-C, SIGTERM or SIGHUP.
 ///
 /// `kill` sends SIGTERM by default, and the signal's default action ends the process at
 /// once: no request drains, the log drain never flushes, `server.json` stays behind, and
 /// the OTLP export never flushes. Handled like Ctrl-C, it runs the same stop under
-/// [`SERVER_STOP_DEADLINE`]. Both handlers install when this is called, not when the
+/// [`SERVER_STOP_DEADLINE`]. The handlers install when this is called, not when the
 /// returned task first runs, so a signal sent once the listening line appears always
 /// reaches them. Tokio keeps an installed handler for the rest of the process, so a second
 /// signal during the stop does not cut it short; the stop's own deadline bounds it.
@@ -1611,10 +1628,12 @@ async fn cancel_on_interrupt(shutdown: CancellationToken) {
 fn cancel_on_stop_signal(shutdown: CancellationToken) -> tokio::task::JoinHandle<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let installed = signal(SignalKind::interrupt()).and_then(|interrupt| {
-        signal(SignalKind::terminate()).map(|terminate| (interrupt, terminate))
+        signal(SignalKind::terminate()).and_then(|terminate| {
+            signal(SignalKind::hangup()).map(|hangup| (interrupt, terminate, hangup))
+        })
     });
     tokio::spawn(async move {
-        let (mut interrupt, mut terminate) = match installed {
+        let (mut interrupt, mut terminate, mut hangup) = match installed {
             Ok(signals) => signals,
             Err(error) => {
                 rift_tracing::warn!(component = "cli", %error, "interrupt listener failed");
@@ -1624,6 +1643,7 @@ fn cancel_on_stop_signal(shutdown: CancellationToken) -> tokio::task::JoinHandle
         tokio::select! {
             _ = interrupt.recv() => {}
             _ = terminate.recv() => {}
+            _ = hangup.recv() => {}
         }
         shutdown.cancel();
     })
@@ -1687,7 +1707,7 @@ async fn stop_for_good(root: &Path) -> Result<ServerOutcome, RiftError> {
     }
     // A stop that failed or was interrupted leaves no mark: its server runs on, and restarts
     // itself as before.
-    mark.finish();
+    mark.finish()?;
     Ok(stopped)
 }
 

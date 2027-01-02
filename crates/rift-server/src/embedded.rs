@@ -581,6 +581,13 @@ fn with_tree<T>(
     })
 }
 
+/// A filesystem path in the spelling ty uses for search paths and file identities.
+fn engine_path(path: &Path) -> Result<SystemPathBuf, PathBuf> {
+    let path = rift_core::without_verbatim_prefix(path).to_path_buf();
+    let path = SystemPathBuf::from_path_buf(path)?;
+    Ok(path.simplified().to_path_buf())
+}
+
 impl TreeDatabase {
     /// Builds a project database for the tree at `root` under `environment`.
     ///
@@ -595,7 +602,7 @@ impl TreeDatabase {
     /// environment around its own executable finds none, since the Rift binary
     /// is named neither `ty` nor a Python interpreter.
     fn built(root: &Path, environment: TreeEnvironment) -> Result<Self, AnswerRefusal> {
-        let system_root = SystemPathBuf::from_path_buf(root.to_path_buf()).map_err(|path| {
+        let system_root = engine_path(root).map_err(|path| {
             AnswerRefusal::Invalid(format!("tree root is not UTF-8: {}", path.display()))
         })?;
         let system = HermeticSystem::new(&system_root);
@@ -712,7 +719,7 @@ fn opened_document(root: &Path, params: &Value) {
         return;
     };
     let path = path.canonicalize().unwrap_or(path);
-    let Ok(system_path) = SystemPathBuf::from_path_buf(path.clone()) else {
+    let Ok(system_path) = engine_path(&path) else {
         return;
     };
     let slot = lock_recovered(databases()).get(&root).map(Arc::clone);
@@ -766,7 +773,7 @@ fn file_at(database: &ProjectDatabase, uri: &Value) -> Result<File, AnswerRefusa
     let path = path
         .canonicalize()
         .map_err(|error| AnswerRefusal::Moved(format!("document {}: {error}", path.display())))?;
-    let system_path = SystemPathBuf::from_path_buf(path).map_err(|path| {
+    let system_path = engine_path(&path).map_err(|path| {
         AnswerRefusal::Invalid(format!("document path is not UTF-8: {}", path.display()))
     })?;
     system_path_to_file(database, &system_path)
@@ -1623,6 +1630,72 @@ mod tests {
         );
     }
 
+    /// Drive paths pass through ty's path type on every host, including Unix test runs.
+    #[test]
+    fn engine_paths_use_one_drive_spelling_in_the_system_path_type() {
+        for (path, expected) in [
+            (r"\\?\C:\work\pkg\core.py", r"C:\work\pkg\core.py"),
+            (r"C:\work\pkg\core.py", r"C:\work\pkg\core.py"),
+            ("/work/pkg/core.py", "/work/pkg/core.py"),
+        ] {
+            let path = SystemPath::new(path);
+            let selected = engine_path(path.as_std_path()).expect("UTF-8 path");
+            assert_eq!(selected.as_path(), SystemPath::new(expected));
+            let repeated = engine_path(selected.as_std_path()).expect("UTF-8 path");
+            assert_eq!(repeated, selected);
+        }
+    }
+
+    #[test]
+    fn relative_imports_inside_installed_and_editable_packages_have_call_edges() {
+        for editable in [false, true] {
+            let directory = tempfile::tempdir().expect("fixture directory");
+            let root = directory.path();
+            let environment = root.join(PROJECT_ENVIRONMENT_DIRECTORY);
+            installed_environment(&environment, "marker");
+            let site_packages = environment.join(SITE_PACKAGES);
+            let package = if editable {
+                let source = root.join("member/src");
+                std::fs::create_dir_all(&source).expect("editable source root");
+                std::fs::write(
+                    site_packages.join("member.pth"),
+                    format!("{}\n", source.display()),
+                )
+                .expect("editable installation");
+                source.join("greeting")
+            } else {
+                site_packages.join("greeting")
+            };
+            std::fs::create_dir_all(&package).expect("package folder");
+            std::fs::write(package.join("core.py"), "def run():\n    return 1\n").expect("callee");
+            std::fs::write(
+                package.join("__init__.py"),
+                "from .core import run\n\ndef greet():\n    return run()\n",
+            )
+            .expect("relative import");
+            let prepare = json!({
+                "jsonrpc": "2.0", "id": 5, "method": "textDocument/prepareCallHierarchy",
+                "params": {
+                    "textDocument": {"uri": uri_of(&package.join("__init__.py"))},
+                    "position": {"line": 2, "character": 4}
+                }
+            });
+            let Handled::Reply(prepared) = handle_message(&prepare, root, &empty_documents())
+            else {
+                panic!("the function prepares");
+            };
+            assert_eq!(prepared["result"][0]["name"], "greet", "{prepared}");
+            let item = &prepared["result"][0];
+            let outgoing = item_request("callHierarchy/outgoingCalls", item, root);
+            let calls = outgoing["result"].as_array().expect("call edges");
+            let reached = calls
+                .iter()
+                .find(|call| call["to"]["name"] == "run")
+                .unwrap_or_else(|| panic!("the relative import resolves: {outgoing}"));
+            assert_eq!(reached["to"]["uri"], uri_of(&package.join("core.py")));
+        }
+    }
+
     /// ty spells a file of the project's environment without the verbatim prefix the
     /// canonical root carries on Windows, and the answer still names it below the root the
     /// session uses. The separators below the root are the host's own, so the paths split
@@ -2139,7 +2212,7 @@ mod tests {
         let (_directory, root) = importing_tree();
         let open = |root: &Path| {
             with_tree(root, |tree, _| {
-                let app = SystemPathBuf::from_path_buf(root.join("app.py")).expect("UTF-8 path");
+                let app = engine_path(&root.join("app.py")).expect("UTF-8 path");
                 Ok(tree
                     .database
                     .files()

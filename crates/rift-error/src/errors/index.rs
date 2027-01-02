@@ -11,6 +11,12 @@ error_namespace! {
         },
     }
 
+    history_writer_held {
+        message = "index history cannot be pruned while another process holds its writer",
+        action = "run `rift server stop`, then run `rift index prune` again",
+        fields = {},
+    }
+
     lexical_document_location_unsupported {
         message = "lexical index cannot store this document location",
         action = "store package documents in the global index",

@@ -185,6 +185,39 @@ A probe counts a server as serving
 only when its election is held and its recorded port accepts a connect. `--foreground` keeps
 the cycle in the calling process, where Ctrl-C stops it.
 
+Each external language engine owns a process tree. On macOS and Linux, the engine
+starts in a separate process group. Rift observes its exit without reaping the leader,
+ends the group, then reaps the leader. On Windows, the engine joins a kill-on-close
+job at creation; its standard streams use asynchronous pipes.
+If the Unix leader has moved out of its group, Rift also signals the unreaped
+leader by its own process number under the same ownership guard.
+If observing the leader fails, Rift logs the error and stops signaling that owner.
+The kernel may have already reaped the leader, so its number can no longer safely
+identify the owned group.
+
+Windows `.cmd` and `.bat` launchers run through `COMSPEC`, inside the job from
+creation. Arguments follow the standard library's `cmd.exe` quoting rules;
+arguments that cannot be quoted safely are refused with the program's name.
+A launcher named without a folder is searched in the absolute folders of `PATH`,
+never in the workspace.
+
+Session shutdown sends `shutdown` and `exit` under a shared five-second protocol
+bound. An end after a protocol failure shares 250 ms across the same stages.
+Dropping a session ends its group synchronously. An engine that moves a child into another Unix group
+or session leaves it outside Rift's group. Rust-analyzer's check on save has its
+own session; the group signal does not reach it. It ends when rust-analyzer handles
+`exit`. A crashed engine cannot perform that cleanup.
+
+A foreground server handles `SIGHUP` through the same orderly stop as `SIGTERM`.
+The locked signal APIs do not offer a safe query for inherited signal handling,
+so this also handles `SIGHUP` when a shell started Rift under `nohup`. Use the
+normal detached server when the server must outlive a closed terminal.
+
+If the Rift server receives `SIGKILL` on macOS, its engines and their descendants
+can remain running: the kernel does not end a process group when its owner dies,
+and `SIGKILL` prevents Rift's cleanup from running. Linux has the same limitation.
+Windows closes the server's job handles when it exits, which ends the job's processes.
+
 <VersionBadge version="v0.0.33" />
 
 `--auth skip` serves every request that clears the loopback boundary without the bearer check.
@@ -2011,3 +2044,9 @@ remains visible in the operations in flight.
 is exported beside the MCP surface as [`rift.schema.json`](https://volar.sh/rift/rift.schema.json).
 A quantity value carries its unit: `timeouts.command = "120s"`.
 The [configuration](/docs/developer/configuration) page states the keys and defaults.
+
+In a bare repository, the server enters the common Git folder so removing
+the starting worktree leaves repository operations available. The starting
+worktree still supplies server settings. If its removal changes a server-start
+setting from its accepted value, the settings watch ends that server; the next
+client starts its replacement from a remaining worktree.

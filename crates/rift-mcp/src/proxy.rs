@@ -669,6 +669,13 @@ impl UpstreamSlot {
         }
     }
 
+    /// Whether a sibling removed or replaced the connection this send used.
+    fn retired(&self, generation: u64) -> bool {
+        self.connected
+            .as_ref()
+            .is_none_or(|current| current.generation != generation)
+    }
+
     fn begin_connection(&mut self) -> (Arc<ConnectAttempt>, bool) {
         if let Some(attempt) = &self.connecting {
             return (Arc::clone(attempt), false);
@@ -1334,7 +1341,10 @@ impl RiftProxy {
                 Ok(result) => return answered_as(self.named(result), answer).map(Ok),
                 Err(error) => error,
             };
-            if !resends.follow(&failure) {
+            // A sibling may have dropped this generation to reconnect. Its close did not
+            // establish that this request reached another server.
+            let retired = self.upstream.lock().await.retired(generation);
+            if !resends.follow(&failure, retired) {
                 return forwarded_error(failure).map(Err);
             }
             rift_tracing::info!(
@@ -1608,7 +1618,9 @@ async fn connect_upstream_for_owner(
                 closing.record_answered(started.elapsed());
                 return Ok(running);
             }
-            SpawnPollOutcome::Failed(capture) => return Err(server_start_failed(&capture)),
+            SpawnPollOutcome::Failed(capture) => {
+                return Err(server_start_failed(&capture.stderr, capture.reason));
+            }
             SpawnPollOutcome::ElectionUnheld => spawn_for_owner(&mut spawns, root, owner)?,
             SpawnPollOutcome::Waiting => {}
         }
@@ -1678,6 +1690,14 @@ async fn adopt_presence_for_owner(
     replacement: &mut Replacement,
 ) -> Result<Option<RunningService<RoleClient, ()>>, RiftError> {
     if let ServerPresence::Serving(lock) = &presence {
+        if matches!(owner, SymbolNamespace::Local)
+            && let Some(recorded) = &lock.root
+            && tokio::fs::canonicalize(root)
+                .await
+                .is_ok_and(|canonical| &canonical != recorded)
+        {
+            return Ok(None);
+        }
         crate::election::validate_workspace_lock(root, owner, lock)?;
     }
     adopt_presence(root, presence, identity, replacement).await
@@ -1741,10 +1761,15 @@ fn start_window_refusal(unpublished: bool) -> RiftError {
 /// The refusal a request gets when the spawned server exited before it
 /// published a live connection.
 ///
-/// Names what the server printed to its own standard error. The caller
-/// has no shell channel of its own, so it learns what actually failed
-/// instead of being pointed at a command it cannot run.
-fn server_start_failed(capture: &CapturedStream) -> RiftError {
+/// A recognized structured startup reason retains its registered message and action.
+/// Other failures keep the existing summary, with captured standard error redacted.
+fn server_start_failed(
+    capture: &CapturedStream,
+    reason: Option<crate::StartupFailure>,
+) -> RiftError {
+    if let Some(reason) = reason {
+        return reason.error();
+    }
     if capture.text.is_empty() {
         errors::mcp::spawn_no_output().error()
     } else {
@@ -1874,6 +1899,7 @@ async fn adopt_presence(
             Ok(Some(running))
         }
         Err(failure) => {
+            crate::request_storage_refusal(&lock, root).await?;
             rift_tracing::info!(
                 component = "mcp",
                 failure = %failure,
@@ -2057,14 +2083,14 @@ pub(crate) async fn connect_recorded_for_root(
 }
 
 /// A client of a proxy for `root` that forwards over `upstream`, and through the backend of
-/// each profile `profiles` names over that profile's connection, served on one in-memory
-/// connection by the returned task.
+/// each registered project or profile `backends` names over its own connection, served on one
+/// in-memory connection by the returned task.
 #[cfg(test)]
 pub(crate) async fn proxied_client(
     root: &Path,
     product: ProductIdentity,
     upstream: RunningService<RoleClient, ()>,
-    profiles: Vec<(&str, RunningService<RoleClient, ()>)>,
+    backends: Vec<(&str, RunningService<RoleClient, ()>)>,
 ) -> Result<
     (
         RunningService<RoleClient, ()>,
@@ -2072,7 +2098,7 @@ pub(crate) async fn proxied_client(
     ),
     Box<dyn std::error::Error + Send + Sync>,
 > {
-    let (client_half, connection) = proxied_connection(root, product, upstream, profiles).await?;
+    let (client_half, connection) = proxied_connection(root, product, upstream, backends).await?;
     Ok((Box::pin(().serve(client_half)).await?, connection))
 }
 
@@ -2083,7 +2109,7 @@ pub(crate) async fn proxied_connection(
     root: &Path,
     product: ProductIdentity,
     upstream: RunningService<RoleClient, ()>,
-    profiles: Vec<(&str, RunningService<RoleClient, ()>)>,
+    backends: Vec<(&str, RunningService<RoleClient, ()>)>,
 ) -> Result<
     (
         tokio::io::DuplexStream,
@@ -2109,11 +2135,12 @@ pub(crate) async fn proxied_connection(
         served_registrations(root, None)?,
     );
     connected(&proxy, upstream).await;
-    for (name, running) in profiles {
+    for (name, running) in backends {
         let backend = proxy
             .backends
-            .get(&identity::profile_key(name))
-            .ok_or("the configuration names the profile")?;
+            .get(name)
+            .or_else(|| proxy.backends.get(&identity::profile_key(name)))
+            .ok_or("the configuration names the project or profile")?;
         connected(backend, running).await;
     }
     let (proxy_half, client_half) = tokio::io::duplex(64 * 1024);
@@ -2228,10 +2255,10 @@ fn never_taken(error: &ServiceError) -> bool {
 
 /// How often one forwarded request was sent, and whether a server took it.
 ///
-/// A request that a server took goes out once more, since that server may have ended while it
-/// answered; a second server that takes it and fails is reported. A send that no server took
-/// leaves that repeat alone: the connection was held to a server already replaced. No request
-/// goes out more than [`FORWARD_SENDS_MAX`] times.
+/// A request that may have reached a server gets one resend. A sibling that retires its
+/// connection can close the send before it reaches that server, so such a close keeps the
+/// resend. That can mean three sends, each of which can end a server if the request makes
+/// it crash. [`FORWARD_SENDS_MAX`] bounds every path, including repeated sibling closes.
 #[derive(Debug, Default)]
 struct Resends {
     sends: u32,
@@ -2240,12 +2267,14 @@ struct Resends {
 
 impl Resends {
     /// Counts the send that ended with `failure`; whether the request is sent again.
-    fn follow(&mut self, failure: &ServiceError) -> bool {
+    fn follow(&mut self, failure: &ServiceError, retired: bool) -> bool {
         self.sends += 1;
         if !transport_failed(failure) || self.sends >= FORWARD_SENDS_MAX {
             return false;
         }
-        never_taken(failure) || !std::mem::replace(&mut self.taken, true)
+        never_taken(failure)
+            || (retired && matches!(failure, ServiceError::TransportClosed))
+            || !std::mem::replace(&mut self.taken, true)
     }
 }
 
@@ -3146,8 +3175,34 @@ mod tests {
     }
 
     #[test]
+    fn server_start_failed_preserves_registered_port_reasons() {
+        let capture = CapturedStream {
+            text: "startup output must stay private".to_owned(),
+            ..CapturedStream::default()
+        };
+        let reasons = [
+            errors::mcp::http_port_in_use().port(39123_u16).error(),
+            errors::mcp::http_ports_exhausted()
+                .port_min(39123_u16)
+                .port_max(39124_u16)
+                .error(),
+        ];
+        for original in reasons {
+            let reason = crate::StartupFailure::of(&original).expect("registered startup reason");
+            let encoded = serde_json::to_string(&reason).expect("structured reason");
+            let decoded = serde_json::from_str(&encoded).expect("typed reason");
+            let reported = server_start_failed(&capture, Some(decoded));
+            assert_eq!(reported.slug(), original.slug());
+            assert_eq!(reported.message(), original.message());
+            assert_eq!(reported.action(), original.action());
+            assert!(!reported.to_string().contains(&capture.text));
+        }
+        assert!(crate::StartupFailure::of(&errors::mcp::spawn_no_output().error()).is_none());
+    }
+
+    #[test]
     fn server_start_failed_names_empty_standard_error() {
-        let refusal = server_start_failed(&CapturedStream::default())
+        let refusal = server_start_failed(&CapturedStream::default(), None)
             .mcp()
             .tool_error(wire::ErrorPhase::Read);
         assert!(
@@ -3187,7 +3242,7 @@ mod tests {
             registered.to_string().contains("[redacted]")
                 && !registered.to_string().contains(&capture.text)
         );
-        let refusal = server_start_failed(&capture)
+        let refusal = server_start_failed(&capture, None)
             .mcp()
             .tool_error(wire::ErrorPhase::Read);
         assert!(
@@ -3220,7 +3275,7 @@ mod tests {
             total_bytes: 9_000,
             truncated: true,
         };
-        let refusal = server_start_failed(&capture)
+        let refusal = server_start_failed(&capture, None)
             .mcp()
             .tool_error(wire::ErrorPhase::Read);
         assert!(
@@ -5225,8 +5280,114 @@ mod tests {
         assert!(!never_taken(&ServiceError::TransportClosed));
 
         let mut resends = Resends::default();
-        let sent = [&refused, &ended, &refused].map(|failure| resends.follow(failure));
+        let sent = [&refused, &ended, &refused].map(|failure| resends.follow(failure, false));
         assert_eq!(sent, [true, true, false], "three sends at most");
+        Ok(())
+    }
+
+    /// A sibling's retirement of a shared connection does not spend the one resend of a
+    /// request that may already have reached a server.
+    #[test]
+    fn a_retired_connection_close_keeps_the_resend_for_the_next_server() {
+        let closed = ServiceError::TransportClosed;
+        let mut resends = Resends::default();
+        assert!(resends.follow(&closed, false));
+        assert!(resends.follow(&closed, true));
+        assert!(!resends.follow(&closed, false));
+        let mut resends = Resends::default();
+        for _send in 1..super::FORWARD_SENDS_MAX {
+            assert!(resends.follow(&closed, true));
+        }
+        assert!(!resends.follow(&closed, true));
+    }
+
+    /// The resend decision reads retirement from the shared slot, both while the sibling
+    /// reconnects and after its successor is installed.
+    #[tokio::test]
+    async fn a_siblings_connection_change_is_found_in_the_shared_slot() {
+        let mut slot = super::UpstreamSlot::empty();
+        let (running, _first) = direct_upstream();
+        slot.connected = Some(Upstream {
+            running,
+            generation: 0,
+        });
+        assert!(!slot.retired(0));
+        let mut resends = Resends::default();
+        assert!(resends.follow(&ServiceError::TransportClosed, slot.retired(0)));
+        drop(slot.connected.take());
+        assert!(slot.retired(0));
+        let (running, _second) = direct_upstream();
+        slot.connected = Some(Upstream {
+            running,
+            generation: 1,
+        });
+        assert!(slot.retired(0));
+        assert!(!slot.retired(1));
+        assert!(resends.follow(&ServiceError::TransportClosed, slot.retired(0)));
+        assert!(!resends.follow(&ServiceError::TransportClosed, slot.retired(1)));
+    }
+
+    /// Siblings replace two connections while the same forwarded call is waiting on them.
+    /// The call itself finds those generations retired and reaches the installed successor.
+    #[tokio::test]
+    async fn a_forward_finds_both_connections_retired_by_its_siblings() -> TestResult {
+        use tokio::io::AsyncWriteExt as _;
+        let directory = tempfile::tempdir()?;
+        let proxy = RiftProxy::new(directory.path(), test_identity(), OutputPolicy::default());
+        let (first, mut first_half) = direct_upstream();
+        let (second, mut second_half) = direct_upstream();
+        let (third, mut third_half) = direct_upstream();
+        {
+            let mut slot = proxy.upstream.lock().await;
+            slot.connected = Some(Upstream {
+                running: first,
+                generation: 0,
+            });
+            slot.generation_next = 3;
+        }
+        let forwarded = async {
+            list_forwarded(&proxy)
+                .await
+                .map_err(|error| -> Box<dyn std::error::Error> { error.to_string().into() })
+        };
+        let replaced = async {
+            for (half, running, generation) in
+                [(&mut first_half, second, 1), (&mut second_half, third, 2)]
+            {
+                let mut line = String::new();
+                tokio::io::BufReader::new(&mut *half)
+                    .read_line(&mut line)
+                    .await?;
+                let request: serde_json::Value = serde_json::from_str(&line)?;
+                assert_eq!(request["method"], "tools/list");
+                let old = proxy.upstream.lock().await.connected.replace(Upstream {
+                    running,
+                    generation,
+                });
+                drop(old);
+                half.shutdown().await?;
+            }
+            let mut line = String::new();
+            tokio::io::BufReader::new(&mut third_half)
+                .read_line(&mut line)
+                .await?;
+            let request: serde_json::Value = serde_json::from_str(&line)?;
+            assert_eq!(request["method"], "tools/list");
+            let response = json!({
+                "jsonrpc": "2.0", "id": request["id"], "result": {"tools": []}
+            });
+            third_half
+                .write_all(response.to_string().as_bytes())
+                .await?;
+            third_half.write_all(b"\n").await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        // If a retired close spends the resend, try_join returns that refusal immediately
+        // while the third transport is still waiting for its request.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::try_join!(forwarded, replaced)
+        })
+        .await??;
         Ok(())
     }
 
@@ -5543,6 +5704,71 @@ mod tests {
             "{}",
             refusal.message
         );
+        Ok(())
+    }
+
+    /// #2066: adoption returns the first terminal storage failure without a startup poll.
+    #[tokio::test]
+    async fn adoption_returns_a_storage_refusal_after_one_connection() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&posts);
+        let response = || async {
+            use axum::response::IntoResponse as _;
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                [(crate::storage::refusal::STORAGE_REFUSAL_HEADER, "database")],
+                json!({"database": "metrics", "path": "metrics", "cause": "access denied"})
+                    .to_string(),
+            )
+                .into_response()
+        };
+        let router = axum::Router::new()
+            .route(
+                crate::http::MCP_PATH,
+                axum::routing::post(move || {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    response()
+                }),
+            )
+            .route(crate::http::STATUS_PATH, axum::routing::get(response));
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let lock = recorded_lock(listener.local_addr()?.port());
+        let task = tokio::spawn(async move { axum::serve(listener, router).await });
+        let result = super::adopt_presence(
+            directory.path(),
+            crate::election::ServerPresence::Serving(Box::new(lock)),
+            &test_identity(),
+            &mut super::Replacement::default(),
+        )
+        .await;
+        task.abort();
+        let error = result.err().ok_or("a terminal storage refusal")?;
+        assert_eq!(error.slug(), errors::index::database_failed::SLUG);
+        assert!(
+            rift_error::causes(&error)
+                .iter()
+                .any(|cause| cause.contains("access denied"))
+        );
+        assert_eq!(posts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_moved_local_root_is_adopted_as_absent() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let mut lock = recorded_lock(12000);
+        lock.root = Some(directory.path().join("previous"));
+        lock.namespace = Some(rift_protocol::identity::SymbolNamespace::Local);
+        let adopted = super::adopt_presence_for_owner(
+            directory.path(),
+            &rift_protocol::identity::SymbolNamespace::Local,
+            ServerPresence::Serving(Box::new(lock)),
+            &test_identity(),
+            &mut super::Replacement::default(),
+        )
+        .await?;
+        assert!(adopted.is_none());
         Ok(())
     }
 

@@ -406,11 +406,26 @@ pub fn profile_roots(
 /// file is served once. A registration whose path does not resolve holds no folder
 /// below the root; the proxy refuses it when it registers the connection.
 fn nested_project_folders(root: &Path, configuration: &WorkspaceConfiguration) -> Vec<String> {
+    let checkout = std::cell::OnceCell::new();
     configuration
         .projects
         .values()
         .filter_map(|saved| {
             let canonical = crate::recommendations::registered_project_root(root, saved).ok()?;
+            let canonical = if canonical.starts_with(root) {
+                canonical
+            } else {
+                // An absolute registration in another checkout of this repository names
+                // the same project folder in the checkout being served.
+                let checkout = checkout.get_or_init(|| rift_history::Repository::open(root).ok());
+                let checkout = checkout.as_ref()?;
+                let registered = rift_history::Repository::open(&canonical).ok()?;
+                if registered.common_directory() != checkout.common_directory() {
+                    return None;
+                }
+                let relative = canonical.strip_prefix(registered.worktree_root()).ok()?;
+                std::fs::canonicalize(checkout.worktree_root().join(relative)).ok()?
+            };
             let relative = canonical.strip_prefix(root).ok()?;
             let folder = relative
                 .components()
@@ -475,11 +490,32 @@ fn slashed(relative: &Path) -> String {
         .join("/")
 }
 
+/// Open a configuration document for reading or stat capture. Keep following
+/// configuration symlinks, but never wait for a writer if the target is a pipe.
+///
+/// # Errors
+/// Returns the open or metadata error, or refuses a non-regular file.
+pub fn open_configuration_file(path: &Path) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(nix::libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok((file, metadata))
+}
+
 /// The file's text, or `None` when the workspace has no `rift.toml`; `named`
 /// is how a refusal names the file.
 fn read_document(root: &Path, named: &str) -> Result<Option<String>, RiftError> {
     let path = root.join(WORKSPACE_CONFIGURATION_FILE);
-    match std::fs::read_to_string(&path) {
+    match open_configuration_file(&path).and_then(|(file, _)| std::io::read_to_string(file)) {
         Ok(raw) => Ok(Some(raw)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) if path.is_dir() => errors::core::configuration_is_directory()
@@ -1294,6 +1330,53 @@ mod profile_tests {
         assert_eq!(excluded, ["vendor/app/**"]);
         let nested = load_configuration(&root.join("vendor/app"))?;
         assert!(nested.source.exclude.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn absolute_nested_registrations_leave_the_same_folder_out_in_each_checkout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let main = directory.path().join("main");
+        std::fs::create_dir_all(main.join("packages/web"))?;
+        std::fs::write(main.join("packages/web/lib.rs"), "pub fn beacon() {}\n")?;
+        rift_history::fixture::init(&main);
+        let web = main.join("packages/web").canonicalize()?;
+        std::fs::write(
+            main.join("rift.toml"),
+            format!("[projects]\nweb = '{}'\n", web.display()),
+        )?;
+        rift_history::fixture::commit_all(&main, "register nested project");
+        let linked = directory.path().join("linked");
+        rift_history::fixture::git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                linked.to_str().ok_or("UTF-8 worktree path")?,
+                "HEAD",
+            ],
+        );
+        for root in [&main, &linked] {
+            let configuration = load_configuration(root)?;
+            let visibility = rift_core::SourceVisibility::from(&configuration.source);
+            let index = rift_index::WorkspaceIndex::build(
+                root,
+                rift_index::WorkspaceIndexLimits::default(),
+                &visibility,
+                &rift_core::TextFileInclusion::default(),
+            )?;
+            // The primary contributes no copy of this file; its project contributes one.
+            assert!(index.symbols("beacon")?.is_empty());
+            let project = rift_index::WorkspaceIndex::build(
+                &root.join("packages/web"),
+                rift_index::WorkspaceIndexLimits::default(),
+                &rift_core::SourceVisibility::default(),
+                &rift_core::TextFileInclusion::default(),
+            )?;
+            assert_eq!(project.symbols("beacon")?.len(), 1);
+        }
         Ok(())
     }
 

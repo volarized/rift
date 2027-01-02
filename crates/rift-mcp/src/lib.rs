@@ -27,6 +27,7 @@ mod http;
 mod identity;
 mod index_compact;
 pub mod index_management;
+mod index_prune;
 mod index_sync;
 pub mod logs;
 mod metrics;
@@ -67,6 +68,7 @@ pub use http::{
 };
 pub use identity::{BuildCheckout, product_identity_of};
 pub use index_compact::{read_index_compact, request_index_compact};
+pub use index_prune::{PruneStatus, read_index_prune, request_index_prune, request_project_prune};
 pub use index_sync::{read_index_sync, request_index_sync};
 pub use logs::logs_configuration;
 pub use output::OutputPolicy;
@@ -77,9 +79,10 @@ pub use server::RiftMcp;
 pub use spawn::{
     ExitedServer, PRESENCE_POLL_INTERVAL, SERVER_STDERR_FILE_NAME, START_POLL_ATTEMPT_COUNT,
     START_SPAWN_COUNT_MAX, START_WAIT_MAX, SpawnPollOutcome, SpawnedServer, StartExit, StartSpawns,
-    StartedServer, spawn_detached_server, spawn_detached_server_with_owner,
+    StartedServer, StartupFailure, spawn_detached_server, spawn_detached_server_with_owner,
     spawn_replacement_server, stderr_file_path,
 };
+pub use storage::request_storage_refusal;
 pub use storage::{WorkspaceStorage, workspace_state_directory};
 
 /// Compile-time marker for MCP-layer ownership.

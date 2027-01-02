@@ -665,3 +665,34 @@ async fn workspace_replacement_is_temporarily_unavailable() -> TestResult {
     assert_eq!(served.received.lock().expect("requests").len(), 1);
     Ok(())
 }
+
+/// #2066: each MCP request receives the storage error after one HTTP response.
+#[tokio::test]
+async fn a_storage_refusal_is_a_terminal_mcp_error() -> TestResult {
+    let body = serde_json::to_string(&json!({
+        "database": "metrics", "path": "metrics", "cause": "access denied"
+    }))?;
+    let fixture = fixture(
+        StatusCode::SERVICE_UNAVAILABLE,
+        &body,
+        &[(crate::storage::refusal::STORAGE_REFUSAL_HEADER, "database")],
+    )
+    .await?;
+    let answer = client()
+        .post_message(
+            Arc::clone(&fixture.uri),
+            request(),
+            None,
+            None,
+            HashMap::new(),
+        )
+        .await?;
+    let StreamableHttpPostResponse::Json(JsonRpcMessage::Error(error), _) = answer else {
+        return Err("a terminal JSON-RPC error".into());
+    };
+    assert!(error.error.message.contains("metrics"));
+    let data = serde_json::to_string(&error.error.data)?;
+    assert!(data.contains("access denied"), "{data}");
+    assert_eq!(fixture.received.lock().expect("requests").len(), 1);
+    Ok(())
+}

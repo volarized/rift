@@ -1275,6 +1275,9 @@ pub(crate) struct IndexValidation {
     pub(crate) observed_epoch: Arc<AtomicU64>,
     /// Last observation that can change the selected path set.
     discovery_epoch: AtomicU64,
+    pub(crate) commit_policy: Arc<AtomicU64>,
+    pub(crate) commit_snapshots: Arc<crate::server::CommitSnapshots>,
+    pub(crate) commit_task: SyncMutex<Option<JoinHandle<()>>>,
     pub(crate) watch_failed: Arc<AtomicBool>,
     pub(crate) invalidations: mpsc::Sender<()>,
     pub(crate) changed: Arc<Notify>,
@@ -1738,15 +1741,9 @@ pub(crate) enum ConfigurationFileState {
 /// The current `rift.toml` file state. Acceptance reads bytes only when this state changes.
 pub(crate) fn configuration_file_state(root: &Path) -> ConfigurationFileState {
     let path = rift_server::configuration_file(root);
-    let Ok(file) = std::fs::File::open(&path) else {
+    let Ok((_, metadata)) = rift_server::open_configuration_file(&path) else {
         return ConfigurationFileState::MissingOrUnreadable;
     };
-    let Ok(metadata) = file.metadata() else {
-        return ConfigurationFileState::MissingOrUnreadable;
-    };
-    if !metadata.is_file() {
-        return ConfigurationFileState::MissingOrUnreadable;
-    }
     ConfigurationFileState::Captured {
         path,
         stat: rift_protocol::file_identity::FileStat::of(&metadata),
@@ -1778,6 +1775,7 @@ impl IndexValidation {
             .get()
             .and_then(|views| views.get())
             .is_some_and(rift_server::LocalSymbolViews::release_oldest)
+            || self.commit_snapshots.release_ready()
     }
 
     pub(crate) async fn stop_idle_engines(&self) {
@@ -1804,6 +1802,9 @@ impl IndexValidation {
             Arc::new(Self {
                 observed_epoch: Arc::new(AtomicU64::new(0)),
                 discovery_epoch: AtomicU64::new(0),
+                commit_policy: Arc::default(),
+                commit_snapshots: Arc::default(),
+                commit_task: SyncMutex::default(),
                 watch_failed: Arc::new(AtomicBool::new(false)),
                 supervisor_running: Arc::new(AtomicBool::new(true)),
                 dependency_context_read: Arc::default(),
@@ -2142,6 +2143,9 @@ impl IndexValidation {
         let mut discovery_required = false;
         publication.retain(
             paths.into_iter().inspect(|path| {
+                if Self::commit_policy_path(path) {
+                    self.commit_policy.fetch_add(1, Ordering::SeqCst);
+                }
                 discovery_required |= Self::path_requires_discovery(current.as_deref(), path);
                 named_by_read |= requested_by_read;
             }),
@@ -2416,6 +2420,10 @@ impl IndexValidation {
             .store(self.observed_epoch().saturating_add(1), Ordering::SeqCst);
     }
 
+    fn commit_policy_path(path: &ProjectPath) -> bool {
+        path.as_str() == WORKSPACE_CONFIGURATION_FILE
+    }
+
     /// Whether an event at `path` asks the next request to walk the workspace.
     ///
     /// A new file beside held ones asks for none: it moved the metadata of its folder, and
@@ -2649,6 +2657,9 @@ impl IndexValidation {
                 }
             }
             WatchImpact::Paths(paths) => {
+                if paths.iter().any(Self::commit_policy_path) {
+                    self.commit_policy.fetch_add(1, Ordering::SeqCst);
+                }
                 let current = self.current_publication();
                 let discovery_required = paths
                     .iter()
@@ -2878,10 +2889,21 @@ impl IndexSupervisor {
     pub(crate) async fn joined_by(&self, deadline: Instant) -> Result<SupervisorJoin, RiftError> {
         self.validation.cancellation.cancel();
         let task = self.validation.task.lock().await.take();
-        let supervisor = match task {
+        let mut supervisor = match task {
             Some(mut task) => Self::joined_task_by(&mut task, deadline).await?,
             None => SupervisorJoin::Joined,
         };
+        let commit = self
+            .validation
+            .commit_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(mut commit) = commit
+            && Self::joined_task_by(&mut commit, deadline).await? == SupervisorJoin::Aborted
+        {
+            supervisor = SupervisorJoin::Aborted;
+        }
         let context_read = self
             .validation
             .dependency_context_task
@@ -9748,6 +9770,18 @@ pub(crate) mod tests {
     };
 
     type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+    #[test]
+    fn commit_preparation_policy_ignores_new_working_files() -> TestResult {
+        let (validation, _events) = IndexValidation::new(16);
+        validation.observe_paths([rift_core::ProjectPath::new("new/source.rs")?])?;
+        assert_eq!(validation.commit_policy.load(Ordering::SeqCst), 0);
+        validation.observe_paths([rift_core::ProjectPath::new(
+            rift_core::constants::WORKSPACE_CONFIGURATION_FILE,
+        )?])?;
+        assert_eq!(validation.commit_policy.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
 
     #[test]
     fn global_configuration_accessor_keeps_defaults_when_acceptance_fails() -> TestResult {

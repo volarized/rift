@@ -764,6 +764,27 @@ impl RiftMcp {
         })?
     }
 
+    /// Prunes history through each scope's existing writer task.
+    pub(crate) async fn prune_served(
+        &self,
+        job: crate::index_prune::PruneJob,
+    ) -> Result<
+        (
+            crate::index_management::Pruned,
+            crate::index_prune::PruneJob,
+        ),
+        RiftError,
+    > {
+        self.prepared("prune index").await?;
+        crate::index_management::prune_served(
+            &self.lanes.read,
+            self.root.clone(),
+            self.validation.cancellation.clone(),
+            job,
+        )
+        .await
+    }
+
     /// Compacts the shared repository index and this server's workspace index once the
     /// preparation finished. A publication interrupts a running merge. Maintenance
     /// resumes from the committed rows once the writer has finished.

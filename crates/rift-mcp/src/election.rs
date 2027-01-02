@@ -640,7 +640,9 @@ const STOP_MARK_PAUSE: Duration = Duration::from_millis(10);
 /// that fails, or whose process is ended, releases the lock and leaves no mark.
 #[derive(Debug)]
 pub struct StopMark {
+    path: PathBuf,
     file: Option<std::fs::File>,
+    locked: bool,
 }
 
 /// Marks in `state_directory` that a stop of its server is in progress, best effort.
@@ -652,20 +654,29 @@ pub struct StopMark {
 /// after the stop.
 #[must_use]
 pub fn mark_stop(state_directory: &Path) -> StopMark {
-    match lock_stop_mark(&state_directory.join(STOP_MARK_FILE_NAME)) {
-        Ok(file) => StopMark { file },
+    let path = state_directory.join(STOP_MARK_FILE_NAME);
+    match lock_stop_mark(&path) {
+        Ok((file, locked)) => StopMark {
+            path,
+            file: Some(file),
+            locked,
+        },
         Err(error) => {
             // Without the directory no server ever served here.
             if error.kind() != io::ErrorKind::NotFound {
                 warn_unmarked_stop(&error);
             }
-            StopMark { file: None }
+            StopMark {
+                path,
+                file: None,
+                locked: false,
+            }
         }
     }
 }
 
-/// Opens and locks the mark at `path`; `None` while another stop holds it.
-fn lock_stop_mark(path: &Path) -> io::Result<Option<std::fs::File>> {
+/// Opens the mark at `path` and keeps that file even while another stop holds its lock.
+fn lock_stop_mark(path: &Path) -> io::Result<(std::fs::File, bool)> {
     // Opening for writing would follow a link planted at the path.
     if std::fs::symlink_metadata(path).is_ok_and(|held| !held.is_file()) {
         return Err(io::Error::other("the stop mark is not a regular file"));
@@ -675,14 +686,20 @@ fn lock_stop_mark(path: &Path) -> io::Result<Option<std::fs::File>> {
         .create(true)
         .truncate(false)
         .open(path)?;
+    let locked = try_lock_stop_mark(&file)?;
+    Ok((file, locked))
+}
+
+/// Tries the same open file again; an asked start may have removed it from the directory.
+fn try_lock_stop_mark(file: &std::fs::File) -> io::Result<bool> {
     for _ in 0..STOP_MARK_ATTEMPTS_MAX {
         match file.try_lock() {
-            Ok(()) => return Ok(Some(file)),
+            Ok(()) => return Ok(true),
             Err(TryLockError::WouldBlock) => std::thread::sleep(STOP_MARK_PAUSE),
             Err(TryLockError::Error(error)) => return Err(error),
         }
     }
-    Ok(None)
+    Ok(false)
 }
 
 fn warn_unmarked_stop(error: &io::Error) {
@@ -695,14 +712,28 @@ fn warn_unmarked_stop(error: &io::Error) {
 }
 
 impl StopMark {
-    /// Keeps the mark until the next asked start: the stop is done, and a replacement still on
-    /// its way must not serve.
-    pub fn finish(self) {
-        if let Some(mut file) = self.file
-            && let Err(error) = file.write_all(STOP_MARK_FINISHED)
-        {
-            warn_unmarked_stop(&error);
+    /// Keeps the mark until the next asked start, so a replacement must not serve.
+    ///
+    /// # Errors
+    ///
+    /// Returns `election_storage_failed` for a lock or write error. If another stop still
+    /// holds the lock, its mark serves both stops; this stop warns and succeeds.
+    pub fn finish(self) -> Result<(), RiftError> {
+        let failure = |source| {
+            errors::mcp::election_storage_failed()
+                .operation("finish stop mark")
+                .path(&self.path)
+                .source(source)
+                .error()
+        };
+        let Some(mut file) = self.file else {
+            return Ok(());
+        };
+        if !self.locked && !try_lock_stop_mark(&file).map_err(&failure)? {
+            warn_unmarked_stop(&io::Error::from(io::ErrorKind::WouldBlock));
+            return Ok(());
         }
+        file.write_all(STOP_MARK_FINISHED).map_err(failure)
     }
 }
 
@@ -1524,7 +1555,7 @@ pub async fn serve_repository_elected(
     checkout: BuildCheckout,
 ) -> Result<ElectedServer, RiftError> {
     let state_directory = serving.common_directory.join(RIFT_STATE_DIRECTORY);
-    let root = serving.authority_root.clone();
+    let root = serving.process_root().to_path_buf();
     let guard = Arc::new(claim_repository_election(&state_directory, &shutdown).await?);
     let serving_stop = shutdown.child_token();
     let server =
@@ -1689,13 +1720,13 @@ async fn elect_and_serve_with_owner(
         server.server_configuration(),
     );
     let local = matches!(owner, rift_protocol::identity::SymbolNamespace::Local);
-    document.root = Some(canonical_root);
+    document.root = Some(canonical_root.clone());
     document.namespace = Some(owner);
     match guard.publish(&document) {
         Ok(()) => {
             follow_settings(&server, &guard, document);
             if local {
-                follow_election(root.to_path_buf(), &server, &guard);
+                follow_election(canonical_root, &server, &guard);
             }
             Ok(ElectedServer { server, guard })
         }
@@ -1753,6 +1784,7 @@ const ELECTION_LOOK_INTERVAL: Duration = if cfg!(test) {
 /// The looks of one server at whether its clients still find it, see [`follow_election`].
 struct ElectionLooks {
     root: PathBuf,
+    missing_before: bool,
     guard: std::sync::Weak<ElectionGuard>,
     token: String,
     /// The server's stop. The document of a server that stops is not written again.
@@ -1772,11 +1804,21 @@ impl ElectionLooks {
     /// a missing one back.
     fn look(&mut self) -> Option<bool> {
         let guard = self.guard.upgrade()?;
+        let observed = std::fs::metadata(&self.root).map(drop);
+        if self.root_missing_twice(observed) {
+            self.stop.cancel();
+            return Some(false);
+        }
         let moved = self.root.is_dir() && !guard.found_by_clients(&self.root, &self.token);
         if !moved {
             self.restore_document(&guard);
         }
         Some(std::mem::replace(&mut self.moved_before, moved) && moved)
+    }
+
+    fn root_missing_twice(&mut self, observed: io::Result<()>) -> bool {
+        let missing = matches!(observed, Err(error) if error.kind() == io::ErrorKind::NotFound);
+        std::mem::replace(&mut self.missing_before, missing) && missing
     }
 
     /// Writes the document of `guard` again when it is gone or changed, and records it.
@@ -1815,8 +1857,8 @@ impl ElectionLooks {
 ///
 /// Each look compares with the election chosen at the start, so a change while the server
 /// started counts too. Two looks in a row must agree, so a folder that is being replaced
-/// restarts nothing. Nothing starts in a `root` that is gone, so its server goes on until it
-/// is idle.
+/// restarts nothing. A root missing on two consecutive looks ends its server without restarting.
+/// Other file errors leave the server running.
 ///
 /// While clients still look here, each look also puts back a `server.json` that is gone: no
 /// client can find the server without it.
@@ -1824,6 +1866,7 @@ fn follow_election(root: PathBuf, server: &HttpServer, guard: &Arc<ElectionGuard
     let (stop, restart) = (server.stop.clone(), server.restart());
     let mut looks = ElectionLooks {
         root: root.clone(),
+        missing_before: false,
         guard: Arc::downgrade(guard),
         token: server.token().to_owned(),
         stop: stop.clone(),
@@ -2030,10 +2073,69 @@ mod tests {
         drop(interrupted);
         assert!(!super::stop_marked(state), "a stop that broke off is not");
 
-        super::mark_stop(state).finish();
+        super::mark_stop(state).finish()?;
         assert!(super::stop_marked(state), "a finished stop stays marked");
         super::clear_stop_mark(state);
         assert!(!super::stop_marked(state));
+        Ok(())
+    }
+
+    #[test]
+    fn a_second_stop_keeps_its_mark_when_the_first_stop_is_interrupted() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let first = super::mark_stop(directory.path());
+        let second = super::mark_stop(directory.path());
+        assert!(second.file.is_some(), "the second stop keeps its open file");
+        assert!(!second.locked, "the first stop holds the lock");
+        drop(first);
+        assert!(
+            !super::stop_marked(directory.path()),
+            "the first stop never finished"
+        );
+        second.finish()?;
+        assert!(
+            super::stop_marked(directory.path()),
+            "the second stop finished"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn two_stops_succeed_when_the_first_still_holds_the_mark() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let first = super::mark_stop(directory.path());
+        let second = super::mark_stop(directory.path());
+        second.finish()?;
+        assert!(
+            super::stop_marked(directory.path()),
+            "the first stop still holds the mark"
+        );
+        first.finish()?;
+        assert!(super::stop_marked(directory.path()), "both stops finished");
+        Ok(())
+    }
+
+    #[test]
+    fn a_late_stop_finishes_only_the_file_it_opened() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let first = super::mark_stop(directory.path());
+        let late = super::mark_stop(directory.path());
+        drop(first);
+        super::clear_stop_mark(directory.path());
+        // A later start can use a new file at the same path. Finishing the earlier
+        // stop must leave the later server's mark unchanged.
+        let later = super::mark_stop(directory.path());
+        drop(later);
+        late.finish()?;
+        assert!(
+            !super::stop_marked(directory.path()),
+            "the later start stays unmarked"
+        );
+        super::mark_stop(directory.path()).finish()?;
+        assert!(
+            super::stop_marked(directory.path()),
+            "a later stop marks its own file"
+        );
         Ok(())
     }
 
@@ -3488,6 +3590,7 @@ mod tests {
         let guard = Arc::new(claim(root)?);
         let mut looks = super::ElectionLooks {
             root: root.to_path_buf(),
+            missing_before: false,
             guard: Arc::downgrade(&guard),
             token: valid_document().token,
             stop: CancellationToken::new(),
@@ -3519,6 +3622,7 @@ mod tests {
         let published = fs::read(path)?;
         let mut looks = super::ElectionLooks {
             root: root.to_path_buf(),
+            missing_before: false,
             guard: Arc::downgrade(&guard),
             token: valid_document().token,
             stop: CancellationToken::new(),
@@ -3612,6 +3716,50 @@ mod tests {
         let (guard, _deadline, stopped) = elected.stopped(STOP_MAX).await;
         stopped?;
         drop(guard);
+        Ok(())
+    }
+
+    /// #2083: accepted election following also covers a repository's shared state folder.
+    #[cfg(unix)]
+    #[test]
+    fn replacing_repository_state_retires_only_the_previous_election() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let canonical = fs::canonicalize(directory.path())?;
+        let root = canonical.as_path();
+        rift_history::fixture::init(root);
+        let state = crate::repository::serving_state_directory(root);
+        assert_eq!(state, root.join(".git/.rift"));
+        let earlier = Arc::new(super::claim_state_directory(&state)?);
+        earlier.publish(&valid_document())?;
+        let mut looks = super::ElectionLooks {
+            root: root.to_path_buf(),
+            missing_before: false,
+            guard: Arc::downgrade(&earlier),
+            token: valid_document().token,
+            stop: CancellationToken::new(),
+            moved_before: false,
+            write_failed: false,
+        };
+        fs::rename(&state, root.join("retired-state"))?;
+        assert_eq!(looks.look(), Some(false));
+        // Every later client looks at the replacement election, also before the old stop.
+        for _ in 0..3 {
+            assert!(matches!(probe(root), ServerPresence::Absent));
+        }
+        let later = super::claim_state_directory(&state)?;
+        let mut document = valid_document();
+        document.token = "b".repeat(document.token.len());
+        let (_listener, port) = answering_port()?;
+        document.port = port;
+        later.publish(&document)?;
+        assert_eq!(looks.look(), Some(true));
+        assert!(super::claim_state_directory(&state).is_err());
+        drop(looks);
+        drop(earlier);
+        assert_eq!(
+            super::published_document_in(&state).map_err(|_| "document")?,
+            document
+        );
         Ok(())
     }
 
@@ -3727,6 +3875,63 @@ mod tests {
         );
         assert!(fields.get("election_call").is_none(), "{fields}");
         assert_eq!(records[1].fields(), record.fields());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod moved_root_tests {
+    use super::*;
+
+    /// #2079: two missing looks end a server outside Git, including a relative start.
+    #[cfg(unix)]
+    #[test]
+    fn a_moved_root_ends_its_server_after_two_missing_looks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("project");
+        std::fs::create_dir(&root)?;
+        let guard = Arc::new(claim(&root)?);
+        let stop = CancellationToken::new();
+        let mut looks = ElectionLooks {
+            root: root.canonicalize()?,
+            missing_before: false,
+            guard: Arc::downgrade(&guard),
+            token: String::new(),
+            stop: stop.clone(),
+            moved_before: false,
+            write_failed: false,
+        };
+        assert_eq!(looks.look(), Some(false));
+        std::fs::rename(&root, directory.path().join("moved"))?;
+        assert_eq!(looks.look(), Some(false));
+        assert!(!stop.is_cancelled());
+        assert_eq!(looks.look(), Some(false));
+        assert!(stop.is_cancelled());
+        Ok(())
+    }
+
+    #[test]
+    fn root_errors_interrupt_the_missing_sequence() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let guard = Arc::new(claim(directory.path())?);
+        let mut looks = ElectionLooks {
+            root: directory.path().to_path_buf(),
+            missing_before: false,
+            guard: Arc::downgrade(&guard),
+            token: String::new(),
+            stop: CancellationToken::new(),
+            moved_before: false,
+            write_failed: false,
+        };
+        for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::Other] {
+            assert!(!looks.root_missing_twice(Err(io::ErrorKind::NotFound.into())));
+            assert!(!looks.root_missing_twice(Err(kind.into())));
+            assert!(!looks.root_missing_twice(Err(io::ErrorKind::NotFound.into())));
+            assert!(!looks.root_missing_twice(Ok(())));
+        }
+        assert!(!looks.root_missing_twice(Err(io::ErrorKind::NotFound.into())));
+        assert!(looks.root_missing_twice(Err(io::ErrorKind::NotFound.into())));
         Ok(())
     }
 }

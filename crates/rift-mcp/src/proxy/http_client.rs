@@ -257,6 +257,34 @@ async fn decode_response(
     ) {
         return Ok(StreamableHttpPostResponse::Accepted);
     }
+    if status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+        && response
+            .headers()
+            .contains_key(crate::storage::refusal::STORAGE_REFUSAL_HEADER)
+        && let ClientJsonRpcMessage::Request(request) = message
+    {
+        use crate::failure::{McpErrorExt as _, WireFailure as _};
+        let body = read_response(response, limit).await?;
+        let refusal: crate::storage::refusal::StorageRefusal =
+            serde_json::from_slice(&body).map_err(StreamableHttpError::Deserialize)?;
+        return Ok(StreamableHttpPostResponse::Json(
+            ServerJsonRpcMessage::error(
+                refusal
+                    .error()
+                    .mcp()
+                    .tool_error(rift_protocol::error::ErrorPhase::Read),
+                Some(request.id.clone()),
+            ),
+            None,
+        ));
+    }
+    if status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+        && crate::http::WorkspaceRefusal::named_by(response.headers())
+            == Some(crate::http::WorkspaceRefusal::Preparing)
+        && let ClientJsonRpcMessage::Request(request) = message
+    {
+        return Ok(preparation_answer(request.id.clone()));
+    }
     if status == reqwest::StatusCode::CONFLICT
         && let Some(refusal) = crate::http::WorkspaceRefusal::named_by(response.headers())
     {
@@ -273,6 +301,16 @@ async fn decode_response(
         }
         return Err(StreamableHttpError::SessionExpired);
     }
+    decode_body_response(response, message, limit, max_sse_event_size).await
+}
+
+async fn decode_body_response(
+    response: reqwest::Response,
+    message: &ClientJsonRpcMessage,
+    limit: usize,
+    max_sse_event_size: usize,
+) -> Result<StreamableHttpPostResponse, StreamableHttpError<reqwest::Error>> {
+    let status = response.status();
     let session = response
         .headers()
         .get(HEADER_SESSION_ID)
@@ -319,6 +357,18 @@ async fn decode_response(
             format!("HTTP {status}: invalid JSON-RPC response"),
         ))),
     }
+}
+
+/// The answer to a request that arrives while the server prepares its workspace.
+fn preparation_answer(id: rmcp::model::RequestId) -> StreamableHttpPostResponse {
+    use crate::failure::{McpErrorExt as _, WireFailure as _};
+    let failure = errors::server::read_unavailable()
+        .operation("workspace preparation")
+        .detail(crate::http::WorkspaceRefusal::Preparing.remedy())
+        .error()
+        .mcp()
+        .tool_error(rift_protocol::error::ErrorPhase::Read);
+    StreamableHttpPostResponse::Json(ServerJsonRpcMessage::error(failure, Some(id)), None)
 }
 
 /// A replacement answers a typed read refusal without discarding the connection.

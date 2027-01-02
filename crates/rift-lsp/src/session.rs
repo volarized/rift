@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::time::Duration;
 
+use crate::process::ProcessTree;
 use lsp_types::error_codes::{CONTENT_MODIFIED, SERVER_CANCELLED};
 use lsp_types::notification::{
     Cancel, DidChangeWatchedFiles, DidCloseTextDocument, DidOpenTextDocument, Exit, Initialized,
@@ -40,12 +41,10 @@ use lsp_types::{
     TextDocumentPositionParams, WatchKind, WorkDoneProgress, WorkDoneProgressCreateParams,
     WorkDoneProgressParams, WorkspaceFolder,
 };
-use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use rift_core::{CapturedStream, ProjectPath, STREAM_READ_BYTES, STREAM_TOTAL_BYTES_MAX};
 use rift_error::{RiftError, errors};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::process::Command;
 use tokio::time::Instant;
 
 use crate::capabilities::{Capabilities, glob_matches, offered};
@@ -53,14 +52,14 @@ use crate::capabilities::{Capabilities, glob_matches, offered};
 mod batch;
 pub use batch::BatchAnswer;
 mod edges;
+mod ending;
 mod rust_declarations;
 mod rust_macro_expansion;
+mod stderr;
 use crate::correlation::{self, Correlation, METHOD_NOT_FOUND_CODE};
 use crate::framing::{FRAME_BYTES_MIN, Framing, HEADER_BYTES_MAX, MESSAGE_BYTES_MAX};
 use crate::uri::TreeRoot;
 pub use rust_macro_expansion::RustMacroExpansion;
-
-type Child = Box<dyn ChildWrapper>;
 
 /// Time shared by the shutdown request, exit notification and exit wait.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -478,11 +477,11 @@ impl EmptyAnswers {
 
 /// The engine's writable half: a real child's stdin, or a test transport's
 /// own write half.
-type EngineWriter = Box<dyn AsyncWrite + Send + Unpin>;
+pub(crate) type EngineWriter = Box<dyn AsyncWrite + Send + Unpin>;
 
 /// The engine's readable half: a real child's stdout, or a test transport's
 /// own read half.
-type EngineReader = Box<dyn AsyncRead + Send + Unpin>;
+pub(crate) type EngineReader = Box<dyn AsyncRead + Send + Unpin>;
 
 impl std::ops::Deref for PulledDiagnostics {
     type Target = [Diagnostic];
@@ -498,11 +497,11 @@ impl std::ops::Deref for PulledDiagnostics {
 /// over an already-connected transport; `EngineSession::end` and
 /// [`EngineSession::shutdown`] only wait on and kill a process that exists.
 pub struct EngineSession {
-    child: Option<Child>,
+    child: Option<ProcessTree>,
     _process: Option<rift_tracing::EngineProcess>,
     stdin: EngineWriter,
     stdout: EngineReader,
-    stderr_drain: tokio::task::JoinHandle<CapturedStream>,
+    stderr_drain: stderr::StderrDrain,
     framing: Framing,
     correlation: Correlation,
     queue: VecDeque<Vec<u8>>,
@@ -529,10 +528,7 @@ impl std::fmt::Debug for EngineSession {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("EngineSession")
-            .field(
-                "child_pid",
-                &self.child.as_ref().and_then(|child| child.id()),
-            )
+            .field("child_pid", &self.child.as_ref().and_then(ProcessTree::id))
             .field("capabilities", &self.capabilities)
             .field("root", &self.root)
             .field("document_version", &self.document_version)
@@ -555,29 +551,17 @@ impl EngineSession {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future mid-handshake drops the child with kill-on-drop
-    /// armed: the runtime kills and reaps it in the background.
+    /// Dropping the future mid-handshake ends the process tree. The runtime
+    /// reaps its leader in the background.
     pub async fn start(launch: EngineLaunch, workspace_root: &Path) -> Result<Self, RiftError> {
         refuse_program(&launch.program)?;
-        let mut command = Command::new(&launch.program);
-        command
-            .args(&launch.arguments)
-            .envs(&launch.environment)
-            .current_dir(workspace_root)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        let mut command = CommandWrap::from(command);
-        command.wrap(KillOnDrop);
-        #[cfg(unix)]
-        command.wrap(process_wrap::tokio::ProcessGroup::leader());
+        #[cfg(not(windows))]
+        let spawned = ProcessTree::spawn(&launch, workspace_root);
         #[cfg(windows)]
-        command.wrap(process_wrap::tokio::JobObject);
-        let mut child = rift_tracing::traced!(
+        let spawned = ProcessTree::spawn(&launch, workspace_root).await;
+        let (child, stdin, stdout, stderr) = rift_tracing::traced!(
             "EngineSession::start",
-            command
-                .spawn()
-                .map_err(|source| errors::lsp::engine_launch_failed().source(source).error())
+            spawned.map_err(|source| errors::lsp::engine_launch_failed().source(source).error())
         )?;
         rift_tracing::info!(
             component = "engine",
@@ -587,21 +571,11 @@ impl EngineSession {
             stderr = "piped",
             "engine child spawned"
         );
-        let (Some(stdin), Some(stdout), Some(stderr)) = (
-            child.stdin().take(),
-            child.stdout().take(),
-            child.stderr().take(),
-        ) else {
-            kill_child(&mut child).await;
-            return errors::lsp::engine_launch_failed()
-                .source(std::io::Error::other("child pipes were not handed over"))
-                .fail();
-        };
-        let stderr_drain = tokio::spawn(drain(stderr, launch.stderr_capture_bytes));
+        let stderr_drain = stderr::StderrDrain::start(stderr, launch.stderr_capture_bytes);
         Self::assembled(
             Some(child),
-            Box::new(stdin),
-            Box::new(stdout),
+            stdin,
+            stdout,
             stderr_drain,
             workspace_root,
             launch,
@@ -631,7 +605,7 @@ impl EngineSession {
         stderr: impl AsyncRead + Send + Unpin + 'static,
     ) -> Result<Self, RiftError> {
         let (read_half, write_half) = tokio::io::split(transport);
-        let stderr_drain = tokio::spawn(drain(stderr, launch.stderr_capture_bytes));
+        let stderr_drain = stderr::StderrDrain::start(stderr, launch.stderr_capture_bytes);
         Self::assembled(
             None,
             Box::new(write_half),
@@ -648,10 +622,10 @@ impl EngineSession {
     /// fails. Shared by [`EngineSession::start`] and
     /// [`EngineSession::start_over_transport`], the only two constructors.
     async fn assembled(
-        child: Option<Child>,
+        child: Option<ProcessTree>,
         stdin: EngineWriter,
         stdout: EngineReader,
-        stderr_drain: tokio::task::JoinHandle<CapturedStream>,
+        stderr_drain: stderr::StderrDrain,
         workspace_root: &Path,
         launch: EngineLaunch,
     ) -> Result<Self, RiftError> {
@@ -659,7 +633,7 @@ impl EngineSession {
         let mut session = Self {
             _process: child
                 .as_ref()
-                .and_then(|child| child.id())
+                .and_then(ProcessTree::id)
                 .map(rift_tracing::EngineProcess::register),
             child,
             stdin,
@@ -1329,10 +1303,15 @@ impl EngineSession {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future drops the child with kill-on-drop armed: the
-    /// runtime kills and reaps it in the background.
+    /// Dropping the future ends the process tree. The runtime reaps its leader
+    /// in the background.
     pub async fn shutdown(mut self) -> CapturedStream {
         self.deadline = None;
+        if self.child.is_some() {
+            self.ended = true;
+            self.end_tree(SHUTDOWN_TIMEOUT).await;
+            return self.stderr_drain.finish().await;
+        }
         // The exit notification can block on stdin too. Give the handshake
         // and the child's exit one deadline, then terminate the whole group.
         let end = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
@@ -1346,25 +1325,8 @@ impl EngineSession {
                 let _ = self.notify::<Exit>(&()).await;
             }
         };
-        let answered = tokio::time::timeout_at(end, graceful).await.is_ok();
-        if !self.ended
-            && let Some(child) = self.child.as_mut()
-        {
-            if answered {
-                wait_child(child, end).await;
-            }
-            // The leader may already have exited while a descendant still
-            // owns a pipe. The wrapper retains the group or Windows job.
-            kill_child(child).await;
-        }
-        if let Ok(captured) =
-            tokio::time::timeout(Duration::from_millis(250), &mut self.stderr_drain).await
-        {
-            captured.unwrap_or_default()
-        } else {
-            self.stderr_drain.abort();
-            CapturedStream::default()
-        }
+        let _ = tokio::time::timeout_at(end, graceful).await;
+        self.stderr_drain.finish().await
     }
 
     /// Completes initialize and initialized under the startup timeout.
@@ -1825,11 +1787,7 @@ impl EngineSession {
             return;
         }
         self.ended = true;
-        if let Some(child) = self.child.as_mut() {
-            // A kill on an already-exited child only re-observes it; the
-            // result carries nothing actionable beyond the error in flight.
-            kill_child(child).await;
-        }
+        self.end_tree(Duration::from_millis(250)).await;
     }
 }
 
@@ -1920,12 +1878,20 @@ fn answer_server_request(method: &str, id: &Value, params: Option<Value>) -> Vec
 /// returns at least one byte, so the loop iterates at most
 /// [`STREAM_TOTAL_BYTES_MAX`] times before end-of-file, an error, or the
 /// ceiling stops it.
-async fn drain(mut stream: impl AsyncRead + Unpin, capture_bytes: usize) -> CapturedStream {
+async fn drain_with_stop(
+    mut stream: impl AsyncRead + Unpin,
+    capture_bytes: usize,
+    mut stopped: tokio::sync::oneshot::Receiver<()>,
+) -> CapturedStream {
     let mut kept: Vec<u8> = Vec::with_capacity(capture_bytes.min(STREAM_READ_BYTES));
     let mut total_bytes: u64 = 0;
     let mut buffer = [0_u8; STREAM_READ_BYTES];
     while total_bytes < STREAM_TOTAL_BYTES_MAX {
-        match stream.read(&mut buffer).await {
+        let read = tokio::select! {
+            _ = &mut stopped => break,
+            read = stream.read(&mut buffer) => read,
+        };
+        match read {
             Ok(0) | Err(_) => break,
             Ok(read_bytes) => {
                 total_bytes = STREAM_TOTAL_BYTES_MAX.min(total_bytes + read_bytes as u64);
@@ -1944,8 +1910,14 @@ async fn drain(mut stream: impl AsyncRead + Unpin, capture_bytes: usize) -> Capt
     }
 }
 
-/// Waits for the engine's exit until the shutdown deadline.
-async fn wait_child(child: &mut Child, end: tokio::time::Instant) {
+#[cfg(test)]
+async fn drain(stream: impl AsyncRead + Unpin, capture_bytes: usize) -> CapturedStream {
+    let (_stop, stopped) = tokio::sync::oneshot::channel();
+    drain_with_stop(stream, capture_bytes, stopped).await
+}
+
+/// Waits for the engine's exit under the shutdown timeout, then kills and reaps it.
+async fn wait_child(child: &mut ProcessTree, end: tokio::time::Instant) {
     let pid = child.id();
     rift_tracing::traced!(
         component = "engine",
@@ -1976,6 +1948,7 @@ async fn wait_child(child: &mut Child, end: tokio::time::Instant) {
                         "refused"
                     };
                     rift_tracing::Span::current().record("error.type", outcome);
+                    kill_child(child).await;
                 }
             }
         }
@@ -1984,7 +1957,7 @@ async fn wait_child(child: &mut Child, end: tokio::time::Instant) {
 }
 
 /// Kills and reaps the child; the exit record retains the pid read before the kill.
-async fn kill_child(child: &mut Child) {
+async fn kill_child(child: &mut ProcessTree) {
     let pid = child.id();
     rift_tracing::traced!(
         component = "engine",
@@ -1995,7 +1968,7 @@ async fn kill_child(child: &mut Child) {
         stdout = "piped",
         stderr = "piped",
         async {
-            match tokio::time::timeout(Duration::from_secs(1), Box::into_pin(child.kill())).await {
+            match tokio::time::timeout(Duration::from_secs(1), child.kill()).await {
                 Err(_) => rift_tracing::warn!(component = "engine", pid, "engine reap timed out"),
                 Ok(Ok(())) => {
                     rift_tracing::info!(component = "engine", pid, stdin = "piped", stdout = "piped", stderr = "piped", "engine child exited");
@@ -2012,7 +1985,20 @@ async fn kill_child(child: &mut Child) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CONFIGURATION_ITEMS_MAX, EmptyAnswers, EngineReadiness, PROGRESS_TOKENS_MAX, WorkProgress,
+        answer_server_request, drain, ends_session, is_flycheck, refuse_program, retain_published,
+    };
+    use crate::correlation::METHOD_NOT_FOUND_CODE;
+    use lsp_types::error_codes::{CONTENT_MODIFIED, SERVER_CANCELLED};
+    use lsp_types::request::{RegisterCapability, Request as _, WorkspaceConfiguration};
+    use lsp_types::{Diagnostic, ProgressToken};
+    use rift_core::{ProjectPath, STREAM_TOTAL_BYTES_MAX};
+    use rift_error::errors;
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+    use tokio::time::Instant;
 
     #[tokio::test]
     async fn drain_stops_counting_at_the_stream_ceiling() {

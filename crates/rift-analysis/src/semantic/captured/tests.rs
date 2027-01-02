@@ -6272,15 +6272,58 @@ fn an_edit_takes_the_rows_of_a_prepared_publication_from_its_tables() {
     assert_eq!(base.get_heap_size(), held, "a read made a table");
 }
 
+#[test]
+fn shutdown_cancels_a_waiter_while_the_shared_builder_is_still_running() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Barrier, mpsc};
+
+    let (base, _) = layered_projects();
+    let paused = Barrier::new(2);
+    let release = Barrier::new(2);
+    let checks = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let builder = scope.spawn(|| {
+            base.prepare_uses_cancellable(&|| {
+                if checks.fetch_add(1, Ordering::Relaxed) == 1 {
+                    paused.wait();
+                    release.wait();
+                }
+                false
+            })
+        });
+        paused.wait();
+        let (send, receive) = mpsc::channel();
+        let view = &base;
+        scope.spawn(move || {
+            let polls = AtomicUsize::new(0);
+            let result =
+                view.prepare_uses_cancellable(&|| polls.fetch_add(1, Ordering::Relaxed) > 0);
+            let _ = send.send(result);
+        });
+        let result = receive.recv_timeout(std::time::Duration::from_secs(5));
+        release.wait();
+        assert_eq!(result, Ok(false));
+        assert!(builder.join().expect("shared builder"));
+    });
+    assert!(base.uses_prepared());
+}
+
 /// The use directory is built once: a read of a prepared publication builds none.
 #[test]
 fn a_read_of_a_prepared_publication_builds_no_use_directory() {
     let (base, _) = layered_projects();
     assert!(!base.uses_prepared(), "a build leaves it to a reader");
+    let looks = std::sync::atomic::AtomicUsize::new(0);
+    let cancelled = || looks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 2;
+    assert!(!base.prepare_uses_cancellable(&cancelled));
+    assert!(
+        !base.uses_prepared(),
+        "cancelled preparation holds no partial directory"
+    );
     let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
         .install()
         .expect("recorder");
-    base.prepare_uses();
+    assert!(base.prepare_uses_cancellable(&|| false));
     let built = drain.queued_records();
     assert!(base.uses_prepared());
     let _ = base.use_units();

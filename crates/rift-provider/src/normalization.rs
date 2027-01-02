@@ -615,6 +615,26 @@ impl NormalizedGraph {
             .get_or_init(|| FileRuns::of(self.edges.iter().map(|edge| self.edge_unit(edge))))
     }
 
+    /// Prepares edge-file runs unless the caller stops waiting; partial runs are never held.
+    pub fn prepare_edge_files_cancellable(&self, cancelled: &(dyn Fn() -> bool + Sync)) -> bool {
+        if cancelled() {
+            return false;
+        }
+        if self.edge_files.get().is_none() {
+            let runs = FileRuns::of(
+                self.edges
+                    .iter()
+                    .take_while(|_| !cancelled())
+                    .map(|edge| self.edge_unit(edge)),
+            );
+            if cancelled() {
+                return false;
+            }
+            let _ = self.edge_files.set(runs);
+        }
+        true
+    }
+
     fn edge_unit<'a>(&'a self, edge: &'a NormalizedEdge) -> Option<&'a SourceUnitId> {
         edge.occurrence
             .as_ref()

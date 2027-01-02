@@ -2081,6 +2081,7 @@ mod status_terminal_tests {
                     foreground: false,
                     auth: AuthMode::Token,
                     replacement: false,
+                    startup_report: false,
                 },
             },
         ] {

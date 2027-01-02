@@ -1,6 +1,6 @@
 //! Workspace index operations used by the CLI.
 
-mod history;
+pub(crate) mod history;
 mod state;
 mod worktree_state;
 
@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 pub use history::PruneRun;
 pub(crate) use state::write_counts;
 pub use state::{IndexInfo, SharedIndex, WorkspaceIndexInfo, current_info, info, served_info};
+pub(crate) use worktree_state::project_root;
 pub use worktree_state::{
     MeasuredWorktree, SyncStart, WorktreeEntry, WorktreeRecord, WorktreeState, leaving_worktrees,
     prune_removed_worktrees, record_worktree_synced, set_worktree_activity, set_worktree_state,
@@ -141,9 +142,7 @@ pub fn submodule_paths(root: &Path) -> Result<Vec<std::path::PathBuf>, RiftError
     }
 }
 
-/// The folder of the worktree `value` names in the repository that holds `start`: the
-/// value a `worktree=` context takes, `.` for the main worktree, a Git worktree name, or a
-/// folder inside a worktree.
+/// The root of the worktree that `value` selects from `start`.
 ///
 /// # Errors
 /// Reports a value the repository holds no worktree for, naming the worktrees it holds.
@@ -155,6 +154,18 @@ pub fn worktree_folder(start: &Path, value: &str) -> Result<std::path::PathBuf, 
         crate::repository::other_than_worktree_root(start).unwrap_or_else(|| start.to_path_buf());
     let resolved = crate::context::resolve_context(&start, &context)?;
     Ok(resolved.worktree().root().to_path_buf())
+}
+
+/// The project folder selected in the named checkout.
+///
+/// # Errors
+/// Reports an invalid worktree value, an unknown worktree, or a missing project folder.
+pub fn project_worktree_folder(start: &Path, value: &str) -> Result<std::path::PathBuf, RiftError> {
+    use rift_protocol::context::{ReadContext, Worktree};
+    let context = ReadContext::default().with_worktree(Worktree::parse(value));
+    Ok(crate::context::resolve_context(start, &context)?
+        .folder()
+        .to_path_buf())
 }
 
 /// Which persisted rows an index sync refreshes.
@@ -434,7 +445,7 @@ pub(crate) fn claim_sync(root: &Path) -> Result<state::SyncLock, RiftError> {
 }
 
 /// What a prune removed, and the size of the repository index before and after.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Pruned {
     /// Git revisions removed.
     pub revisions: usize,
@@ -479,6 +490,69 @@ pub async fn log_prune_skips(
         store.append(batch, retention).await?;
     }
     Ok(())
+}
+
+pub(crate) fn prune_stopped() -> RiftError {
+    unavailable(
+        "prune index history",
+        "the server stopped before the prune ran",
+    )
+}
+
+pub(crate) async fn prune_served(
+    lane: &crate::blocking::ReadLane,
+    root: PathBuf,
+    stop: CancellationToken,
+    mut job: crate::index_prune::PruneJob,
+) -> Result<(Pruned, crate::index_prune::PruneJob), RiftError> {
+    let runtime = tokio::runtime::Handle::current();
+    lane.run_lending(
+        "prune index history",
+        stop.clone(),
+        move |stop, _, capacity| {
+            if stop.is_cancelled() {
+                return Err(prune_stopped());
+            }
+            let status = Arc::clone(&job.status);
+            let report = |action: &str, counts| {
+                crate::served_jobs::locked(&status).progress = Some((action.to_owned(), counts));
+            };
+            let target = job.target(&root)?;
+            let pruned = job.run.prune_with(
+                &target,
+                &|visited, total| report("checking worktree history", Some((visited, total))),
+                &|action, counts| report(action, counts),
+                stop,
+                &|location, scope| {
+                    let status = Arc::clone(&status);
+                    let keep: history::KeptCommits = Box::new(move |writer| {
+                        scope.keep(writer, &|action| {
+                            crate::served_jobs::locked(&status).progress = Some((action.to_owned(), None));
+                        })
+                    });
+                    capacity.give_back();
+                    let result = runtime.block_on(async {
+                        tokio::select! {
+                            () = stop.cancelled() => Err(prune_stopped()),
+                            pruned = crate::history::prune_store(location, keep, stop.clone()) => pruned,
+                        }
+                    });
+                    capacity.take()?;
+                    Ok(result?.revisions)
+                },
+            )?;
+            Ok((pruned, job))
+        },
+    )
+    .await
+    .map_err(|error| {
+        // Cancellation can reach the admission queue before the worker starts.
+        if stop.is_cancelled() && error.slug() == errors::server::read_cancelled::SLUG {
+            prune_stopped()
+        } else {
+            error
+        }
+    })
 }
 
 /// Removes stored Git revisions of the repository at `root` and its worktrees, and the

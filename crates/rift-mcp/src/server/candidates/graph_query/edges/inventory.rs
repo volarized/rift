@@ -711,9 +711,13 @@ impl RiftMcp {
             return Ok(());
         }
         let (assembling, capture) = (Arc::clone(reads), Arc::clone(reads));
-        let prepare = move || {
+        let prepare = move |token: &tokio_util::sync::CancellationToken| {
+            if token.is_cancelled() {
+                return rift_error::errors::server::read_cancelled().fail();
+            }
             // A failure is not held, and the read below reports it.
             let _ = assembling.edges();
+            Ok(())
         };
         self.lanes
             .read
@@ -771,15 +775,7 @@ impl RiftMcp {
                 Ok((files, sources))
             })
             .await?;
-        let capture = Arc::clone(&reads);
-        let engine_capture = Arc::clone(engines);
-        let roots = self
-            .lanes
-            .read
-            .run("engine inventory package roots", move || {
-                Ok(rift_server::CalleeRoots::read(&capture, &engine_capture))
-            })
-            .await?;
+        let roots = self.engine_package_roots(&reads, engines).await?;
         let asked = (selection, &sources, &roots);
         let mut read = self
             .ask_files((&reads, engines), files, asked, answers, end)
@@ -895,6 +891,22 @@ impl RiftMcp {
         }
         coverage.finish(&mut read);
         Ok(read)
+    }
+
+    /// The folders of the packages the engines find declarations in.
+    async fn engine_package_roots(
+        &self,
+        reads: &Arc<rift_server::ReadService>,
+        engines: &Arc<rift_server::EnginePool>,
+    ) -> Result<rift_server::CalleeRoots, RiftError> {
+        let capture = Arc::clone(reads);
+        let engine_capture = Arc::clone(engines);
+        self.lanes
+            .read
+            .run("engine inventory package roots", move || {
+                Ok(rift_server::CalleeRoots::read(&capture, &engine_capture))
+            })
+            .await
     }
 
     async fn name_inventory_targets(

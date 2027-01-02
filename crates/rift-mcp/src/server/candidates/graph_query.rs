@@ -385,9 +385,20 @@ impl RiftMcp {
         if files.is_none() {
             note_later_comparison();
         }
-        let resolved = self
-            .published_workspace(super::super::wire::ErrorPhase::Read, deadline, read)
-            .await?;
+        let phase = super::super::wire::ErrorPhase::Read;
+        let resolved = if files.is_some() {
+            // Commit searches read their own snapshot; history still awaits its store.
+            let stored = if read == StoreRead::History {
+                StoreRead::History
+            } else if read.code_only() {
+                StoreRead::Code
+            } else {
+                StoreRead::Unread
+            };
+            self.published_for_answer(phase, deadline, stored).await?
+        } else {
+            self.published_workspace(phase, deadline, read).await?
+        };
         // A staged ranking cannot answer even with a known dependency context.
         // Leave global searches and patterns independent of the local ranking.
         if resolved.staged_search_rows

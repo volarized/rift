@@ -1437,6 +1437,7 @@ impl ReadService {
             (text_inclusion, languages),
             history,
             (cache, rift_index::SnapshotDocumentation::Collected),
+            (&|| false, &|| {}),
         )
     }
 
@@ -1455,6 +1456,10 @@ impl ReadService {
     /// # Errors
     /// Returns an error for an invalid owner or revision, an unavailable submodule, or a
     /// state that cannot be indexed within bounds.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "One Git snapshot and its preparation"
+    )]
     pub fn at_source_state(
         (root, owner): (&Path, rift_protocol::identity::SymbolNamespace),
         selection: &SourceStateSelection,
@@ -1463,6 +1468,7 @@ impl ReadService {
         (text_inclusion, languages): (&TextFileInclusion, &LanguageFileSelections),
         history: HistoryConfiguration,
         (cache, documentation): (WorkspaceContentCache, rift_index::SnapshotDocumentation),
+        (cancelled, file_read): (&(dyn Fn() -> bool + Sync), &(dyn Fn() + Sync)),
     ) -> Result<Self, RiftError> {
         rift_index::validate_project_owner(&owner)?;
         let repository = Repository::open(root)?;
@@ -1483,6 +1489,7 @@ impl ReadService {
                     (&visible, limits, text_inclusion, languages),
                     history,
                     (cache, documentation),
+                    (cancelled, file_read),
                 );
             }
             Some(rev) => {
@@ -1503,6 +1510,7 @@ impl ReadService {
             (&visible, limits, text_inclusion, languages),
             history,
             (cache, documentation),
+            (cancelled, file_read),
         )
     }
 
@@ -1533,6 +1541,7 @@ impl ReadService {
         ),
         history: HistoryConfiguration,
         (cache, documentation): (WorkspaceContentCache, rift_index::SnapshotDocumentation),
+        (cancelled, file_read): (&(dyn Fn() -> bool + Sync), &(dyn Fn() + Sync)),
     ) -> Result<Self, RiftError> {
         let index = WorkspaceIndex::at_revision_with_owner_and_cache(
             (repository, owner),
@@ -1541,8 +1550,13 @@ impl ReadService {
             visible,
             (text_inclusion, languages),
             &|_| true,
-            &mut |file, bytes_max| repository.blob_bytes(file, bytes_max).map(Some),
+            &mut |file, bytes_max| {
+                let bytes = repository.blob_bytes(file, bytes_max)?;
+                file_read();
+                Ok(Some(bytes))
+            },
             (cache, documentation),
+            (cancelled, cancelled),
         )?;
         let tree_revision = index.tree_revision();
         Ok(Self {

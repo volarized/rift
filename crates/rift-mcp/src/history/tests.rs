@@ -2139,3 +2139,50 @@ fn releases_past_the_bound_warn_once_for_each_count() -> TestResult {
     assert_eq!(counts, [r#""1""#, r#""2""#], "{records:?}");
     Ok(())
 }
+
+/// #2080: a prune waits behind the lent filler and then receives that same writer.
+#[tokio::test]
+async fn a_prune_uses_the_writer_returned_by_the_fill() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let location = StoreLocation::new(directory.path(), "fixture");
+    fs::create_dir_all(location.folder())?;
+    let store = Arc::new(off_the_runtime(|| HistoryStore::open(&location))?);
+    let mut filler = off_the_runtime(|| store.filler())?.ok_or("one writer")?;
+    off_the_runtime(|| filler.write_batch(&[unselected_commit()]))?;
+    let (passes, mut received) = tokio::sync::mpsc::channel(1);
+    let (grant, granted) = tokio::sync::oneshot::channel();
+    let waiting = std::sync::atomic::AtomicBool::new(false);
+    let mut lending = Box::pin(super::lend(
+        Some(filler),
+        super::FillRequest { grant },
+        &mut received,
+        &waiting,
+    ));
+    assert!(futures_util::poll!(lending.as_mut()).is_pending());
+    let mut turn = granted.await?;
+    let (answer, mut answered) = tokio::sync::oneshot::channel();
+    passes
+        .send(super::StoreRequest::Prune {
+            store: Arc::clone(&store),
+            keep: Box::new(|_| Ok(Some(std::collections::BTreeSet::new()))),
+            stop: CancellationToken::new(),
+            answer,
+        })
+        .await
+        .map_err(|_| "writer request")?;
+    assert!(futures_util::poll!(lending.as_mut()).is_pending());
+    assert!(waiting.load(std::sync::atomic::Ordering::Acquire));
+    assert!(matches!(
+        answered.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    turn.back
+        .send(turn.filler.take())
+        .map_err(|_| "return filler")?;
+    let (held, request) = lending.await;
+    let held = super::run_store_request(held, request.ok_or("waiting prune")?).await;
+    assert_eq!(answered.await??.revisions, 1);
+    assert!(held.is_some());
+    assert!(off_the_runtime(|| store.filler())?.is_none());
+    Ok(())
+}

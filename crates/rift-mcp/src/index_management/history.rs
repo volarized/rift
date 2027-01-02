@@ -12,7 +12,7 @@ use rift_server::HistoryAnalysis;
 use tokio_util::sync::CancellationToken;
 
 use super::{SyncMode, state, unavailable};
-use crate::validation::ConfigurationState;
+use crate::validation::{ConfigurationFileState, ConfigurationState, configuration_file_state};
 
 pub(super) fn sync(
     root: &Path,
@@ -77,9 +77,47 @@ pub(super) fn sync(
 /// The linked checkouts and repositories already visited by one prune across profiles.
 #[derive(Default)]
 pub struct PruneRun {
-    configurations: BTreeMap<PathBuf, Result<WorkspaceConfiguration, String>>,
+    configurations: BTreeMap<PathBuf, LinkedConfiguration>,
     skipped: BTreeMap<PathBuf, String>,
     cleaned: BTreeSet<PathBuf>,
+}
+
+struct LinkedConfiguration {
+    state: ConfigurationFileState,
+    loaded: Result<WorkspaceConfiguration, String>,
+}
+
+/// A writer can be busy while prune selects the widest window. Check metadata
+/// before deleting rows so a checkout or settings change cannot narrow that
+/// window without a fresh plan. Never parse an unchanged file again.
+struct PruneInputs {
+    common: PathBuf,
+    registrations: Option<rift_protocol::file_identity::FileStat>,
+    settings: BTreeMap<PathBuf, ConfigurationFileState>,
+}
+
+impl PruneInputs {
+    fn registrations(common: &Path) -> Option<rift_protocol::file_identity::FileStat> {
+        std::fs::metadata(common.join("worktrees"))
+            .ok()
+            .map(|metadata| rift_protocol::file_identity::FileStat::of(&metadata))
+    }
+
+    fn check(&self, repository: &Repository) -> Result<(), RiftError> {
+        if self.common != repository.common_directory()
+            || self.registrations != Self::registrations(&self.common)
+            || self
+                .settings
+                .iter()
+                .any(|(path, state)| !path.is_dir() || configuration_file_state(path) != *state)
+        {
+            return Err(unavailable(
+                "prune index history",
+                "worktrees or history settings changed while waiting for the writer, retry the prune",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl PruneRun {
@@ -99,6 +137,28 @@ impl PruneRun {
         progress: &dyn Fn(usize, usize),
         action: &dyn Fn(&'static str, Option<(usize, usize)>),
     ) -> Result<super::Pruned, RiftError> {
+        self.prune_with(
+            root,
+            progress,
+            action,
+            &CancellationToken::new(),
+            &|location, scope| {
+                let store = HistoryStore::open(&location)?;
+                let mut writer = prune_writer(&store)?;
+                let keep = scope.keep(&writer, &|step| action(step, None))?;
+                Ok(trim_with_writer(keep.as_ref(), &mut writer)?.revisions)
+            },
+        )
+    }
+
+    pub(super) fn prune_with(
+        &mut self,
+        root: &Path,
+        progress: &dyn Fn(usize, usize),
+        action: &dyn Fn(&'static str, Option<(usize, usize)>),
+        stop: &CancellationToken,
+        trim: &dyn Fn(StoreLocation, PruneScope) -> Result<usize, RiftError>,
+    ) -> Result<super::Pruned, RiftError> {
         self.skipped.clear();
         let repository = match Repository::open(root) {
             Ok(repository) => repository,
@@ -107,6 +167,11 @@ impl PruneRun {
                 return Ok(super::Pruned::default());
             }
             Err(error) => return Err(error),
+        };
+        let mut inputs = PruneInputs {
+            common: repository.common_directory().to_owned(),
+            registrations: PruneInputs::registrations(repository.common_directory()),
+            settings: BTreeMap::new(),
         };
         let (roots, offline) = repository.registered_worktree_roots()?;
         for path in offline {
@@ -124,11 +189,15 @@ impl PruneRun {
             progress(visited + 1, total);
             let worktree = checkout.join(relative);
             let configuration = if checkout == repository.worktree_root() {
+                inputs.settings.insert(checkout, current.file_state.clone());
                 current.clone()
-            } else if let Some(configuration) = self.linked(&checkout, &worktree) {
-                configuration
             } else {
-                continue;
+                let state = configuration_file_state(&checkout);
+                inputs.settings.insert(checkout.clone(), state.clone());
+                let Some(configuration) = self.linked(&checkout, &worktree, state) else {
+                    continue;
+                };
+                configuration
             };
             // One scope has one strategy and release list. Its widest window includes
             // every narrower window, and the plan already visits all live heads.
@@ -141,23 +210,44 @@ impl PruneRun {
             }
         }
         // A locked checkout must still name a readable commit even when its folder is offline.
-        let heads = repository.checkouts()?;
+        let inputs = std::sync::Arc::new(inputs);
+        if !self.skipped.is_empty() {
+            repository.checkouts()?;
+        }
         let path = rift_index::WorkspaceContentCache::index_path_in(&repository);
         let before = state::index_file_bytes(&path)?;
         // A window length is not part of the scope key. An unreadable checkout
         // could share any of these stores, so none of them can be shortened safely.
-        let revisions = if self.skipped.is_empty() {
-            let checkouts = heads
-                .iter()
-                .map(rift_history::ResolvedRevision::commit_id)
-                .collect();
-            trim_stores(&repository, stores, &checkouts, &|step| action(step, None))?
-        } else {
-            0
-        };
+        let mut revisions = 0_usize;
+        if self.skipped.is_empty() {
+            let mut visited = false;
+            for (revision, configuration) in stores {
+                let location = StoreLocation::repository(repository.common_directory(), &revision);
+                state::ensure_directory(location.folder())?;
+                if !state::regular_file(&location.database())? || !location.has_scope()? {
+                    continue;
+                }
+                visited = true;
+                let scope = PruneScope {
+                    inputs: std::sync::Arc::clone(&inputs),
+                    root: repository.root().to_owned(),
+                    configuration,
+                };
+                revisions = revisions.saturating_add(trim(location, scope)?);
+            }
+            if !visited {
+                repository.checkouts()?;
+            }
+        }
+        if stop.is_cancelled() {
+            return Err(super::prune_stopped());
+        }
         let first = !self.cleaned.contains(repository.common_directory());
         if first {
             super::prune_removed_worktrees(root)?;
+            if stop.is_cancelled() {
+                return Err(super::prune_stopped());
+            }
             rift_index::WorkspaceContentCache::prune_checkouts(&repository, action)?;
             self.cleaned
                 .insert(repository.common_directory().to_path_buf());
@@ -174,14 +264,25 @@ impl PruneRun {
         })
     }
 
-    fn linked(&mut self, root: &Path, workspace: &Path) -> Option<ConfigurationState> {
-        let loaded = self
+    fn linked(
+        &mut self,
+        root: &Path,
+        workspace: &Path,
+        state: ConfigurationFileState,
+    ) -> Option<ConfigurationState> {
+        let load = || LinkedConfiguration {
+            state: state.clone(),
+            loaded: rift_server::load_history_configuration(root)
+                .map_err(|error| error.to_string()),
+        };
+        let cached = self
             .configurations
             .entry(root.to_owned())
-            .or_insert_with(|| {
-                rift_server::load_history_configuration(root).map_err(|error| error.to_string())
-            });
-        let configuration = match loaded {
+            .or_insert_with(load);
+        if cached.state != state {
+            *cached = load();
+        }
+        let configuration = match &cached.loaded {
             Ok(configuration) => configuration,
             Err(error) => {
                 self.skipped.insert(root.to_owned(), error.clone());
@@ -207,45 +308,64 @@ impl PruneRun {
         Some(ConfigurationState {
             path_rules: std::sync::Arc::default(),
             accepted: Ok(selected),
-            file_state: crate::validation::configuration_file_state(workspace),
+            file_state: state,
         })
     }
 }
 
-/// Plan once per stored scope. A store holding only checkouts needs no Git walk.
-fn trim_stores(
-    repository: &Repository,
-    stores: BTreeMap<String, ConfigurationState>,
-    checkouts: &BTreeSet<String>,
-    action: &dyn Fn(&'static str),
-) -> Result<usize, RiftError> {
-    let mut revisions = 0_usize;
-    for (revision, configuration) in stores {
-        let location = StoreLocation::repository(repository.common_directory(), &revision);
-        state::ensure_directory(location.folder())?;
-        if !state::regular_file(&location.database())? || !location.has_scope()? {
-            continue;
-        }
-        let store = HistoryStore::open(&location)?;
-        let mut writer = filler(&store, "prune index history")?;
+/// The widest window for one scope. Read HEADs only after the writer is available,
+/// since a waiting prune may follow a fill of a newly checked out commit.
+pub(super) struct PruneScope {
+    inputs: std::sync::Arc<PruneInputs>,
+    root: PathBuf,
+    configuration: ConfigurationState,
+}
+
+pub(crate) type KeptCommits =
+    Box<dyn FnOnce(&StoreFiller) -> Result<Option<BTreeSet<String>>, RiftError> + Send>;
+
+impl PruneScope {
+    pub(super) fn keep(
+        self,
+        writer: &StoreFiller,
+        action: &dyn Fn(&'static str),
+    ) -> Result<Option<BTreeSet<String>>, RiftError> {
+        let repository = Repository::open(&self.root)?;
+        let mut keep = repository
+            .checkouts()?
+            .iter()
+            .map(rift_history::ResolvedRevision::commit_id)
+            .collect::<BTreeSet<_>>();
         let held = writer.held()?;
-        if held.keys().any(|id| !checkouts.contains(id)) {
-            action("selecting Git revisions to keep");
-            let history = configuration.history_configuration();
-            let plan = analysis(repository.root(), &configuration, &history)?.plan(&held)?;
-            let keep = plan
-                .keep()
-                .union(checkouts)
-                .cloned()
-                .collect::<BTreeSet<_>>();
-            if held.keys().any(|id| !keep.contains(id)) {
-                action("trimming old Git revisions");
-                revisions = revisions.saturating_add(writer.trim(&keep)?);
-                writer.checkpoint()?;
-            }
+        if held.keys().all(|id| keep.contains(id)) {
+            return Ok(None);
         }
+        action("selecting Git revisions to keep");
+        let history = self.configuration.history_configuration();
+        let plan = analysis(&self.root, &self.configuration, &history)?.plan(&held)?;
+        keep.extend(plan.keep().iter().cloned());
+        if held.keys().all(|id| keep.contains(id)) {
+            return Ok(None);
+        }
+        self.inputs.check(&repository)?;
+        action("trimming old Git revisions");
+        Ok(Some(keep))
     }
-    Ok(revisions)
+}
+
+pub(crate) fn trim_with_writer(
+    keep: Option<&BTreeSet<String>>,
+    writer: &mut StoreFiller,
+) -> Result<super::Pruned, RiftError> {
+    let Some(keep) = keep else {
+        return Ok(super::Pruned::default());
+    };
+    let revisions = writer.trim(keep)?;
+    writer.checkpoint()?;
+    Ok(super::Pruned {
+        revisions,
+        ..super::Pruned::default()
+    })
 }
 
 fn workspace_prefix(repository: &Repository) -> &Path {
@@ -306,4 +426,31 @@ fn filler(store: &HistoryStore, operation: &'static str) -> Result<StoreFiller, 
     store
         .filler()?
         .ok_or_else(|| unavailable(operation, "another process holds the history writer"))
+}
+
+pub(crate) fn prune_writer(store: &HistoryStore) -> Result<StoreFiller, RiftError> {
+    store
+        .filler()?
+        .ok_or_else(|| errors::index::history_writer_held().error())
+}
+
+#[cfg(test)]
+mod prune_writer_tests {
+    use super::*;
+
+    /// #2080: the writer remains held while the server is idle; waiting cannot help.
+    #[test]
+    fn a_held_prune_writer_names_the_stop_command() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let location = StoreLocation::repository(directory.path(), "fixture");
+        std::fs::create_dir_all(location.folder())?;
+        let store = HistoryStore::open(&location)?;
+        let writer = store.filler()?.ok_or("the first writer")?;
+        let error = prune_writer(&store).err().ok_or("the writer is held")?;
+        assert_eq!(error.slug(), errors::index::history_writer_held::SLUG);
+        assert!(error.action().contains("rift server stop"));
+        drop(writer);
+        assert!(prune_writer(&store).is_ok());
+        Ok(())
+    }
 }

@@ -318,6 +318,7 @@ impl WorkspaceIndex {
                 crate::WorkspaceContentCache::default(),
                 crate::SnapshotDocumentation::Collected,
             ),
+            (&|| false, &|| false),
         )
     }
 
@@ -344,7 +345,9 @@ impl WorkspaceIndex {
         selection: &dyn Fn(&str) -> bool,
         read: &mut CommittedBytes<'_>,
         (cache, documentation): (crate::WorkspaceContentCache, crate::SnapshotDocumentation),
+        signals: BuildSignals<'_>,
     ) -> Result<Self, RiftError> {
+        refuse_cancelled(signals.0)?;
         let selected = Repository::open(repository.root())?.select_source(state.clone(), None)?;
         let listed = selected.files(&|path| visible.includes(path))?;
         Self::from_git_files(
@@ -354,7 +357,7 @@ impl WorkspaceIndex {
             (&listed, None, None, false),
             limits,
             (text_inclusion, languages),
-            (selection, (&|| false, &|| false)),
+            (selection, signals),
             read,
             (cache, documentation),
         )
@@ -937,6 +940,50 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn revision_preparation_counts_files_and_observes_its_signals()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        init(root);
+        fs::write(root.join("a.ts"), "export function amber() {}")?;
+        fs::write(root.join("b.ts"), "export function beacon() {}")?;
+        commit_all(root, "two files");
+        let repository = Repository::open(root)?;
+        let state = rift_history::GitSourceState::Commit(repository.resolve("HEAD")?);
+        let visible = RevisionPaths::build(root, &SourceVisibility::default())?;
+        let read = AtomicUsize::new(0);
+        let cancelled = || read.load(Ordering::Relaxed) == 1;
+        let built = WorkspaceIndex::at_revision_with_owner_and_cache(
+            (&repository, rift_protocol::identity::SymbolNamespace::Local),
+            &state,
+            WorkspaceIndexLimits::default(),
+            &visible,
+            (
+                &rift_core::TextFileInclusion::default(),
+                &rift_core::LanguageFileSelections::default(),
+            ),
+            &|_| true,
+            &mut |file, limit| {
+                let bytes = repository.blob_bytes(file, limit)?;
+                read.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(bytes))
+            },
+            (
+                crate::WorkspaceContentCache::default(),
+                crate::SnapshotDocumentation::LeftOut,
+            ),
+            (&cancelled, &cancelled),
+        );
+        assert_eq!(
+            built.expect_err("one file cancels the build").slug(),
+            errors::index::workspace_cancelled::SLUG
+        );
+        assert_eq!(read.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
     /// A commit read for its symbols collects no documentation, and holds the files,
     /// declarations and edges the index with documentation holds.
     #[test]
@@ -975,6 +1022,7 @@ mod tests {
                 &|_| true,
                 &mut |file, bytes_max| repository.blob_bytes(file, bytes_max).map(Some),
                 (crate::WorkspaceContentCache::default(), documentation),
+                (&|| false, &|| false),
             )
         };
         let whole = built(SnapshotDocumentation::Collected)?;
