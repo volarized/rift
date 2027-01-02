@@ -62,7 +62,7 @@ pub type BuildSignals<'a> = (&'a dyn Fn() -> bool, &'a (dyn Fn() -> bool + Sync)
 
 mod generations;
 
-pub use generations::HistoryFill;
+pub use generations::{HistoryFill, HistoryFillWait};
 
 impl WorkspaceIndex {
     /// Saves provider facts at the default branch tip and for blobs changed in its

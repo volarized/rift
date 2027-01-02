@@ -27,7 +27,7 @@ pub(crate) use stage::{BusyWait, StagedGeneration};
 
 /// The longest wait on another process that seeds commits or writes between two
 /// transactions of a staged generation.
-const LOCK_WAIT_MAX: Duration = Duration::from_secs(60);
+pub(crate) const LOCK_WAIT_MAX: Duration = Duration::from_secs(60);
 /// The pause between two attempts of such a wait.
 const POLL: Duration = Duration::from_millis(20);
 

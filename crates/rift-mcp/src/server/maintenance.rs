@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rift_error::RiftError;
-use rift_index::{FileProgress, WorkspaceIndexLimits};
+use rift_index::{FileProgress, HistoryFillWait, WorkspaceIndexLimits};
 use rift_protocol::identity::SymbolNamespace;
 
 use tokio::sync::RwLock;
@@ -433,7 +433,7 @@ pub(crate) async fn sync_workspace(
     root: &Path,
     storage: WorkspaceStorage,
     checkout: BuildCheckout,
-    (mode, max_revisions): (SyncMode, Option<u64>),
+    ((mode, max_revisions), history_wait): ((SyncMode, Option<u64>), Duration),
     run: &mut RunState,
     progress: &(impl Fn(IndexProgress) + Sync),
 ) -> Result<(IndexCounts, u64, Vec<SyncWarning>), RiftError> {
@@ -484,7 +484,7 @@ pub(crate) async fn sync_workspace(
                 assembled.context.validation.cancellation.clone(),
             ),
             (&lane, &index, &files),
-            (mode, max_revisions),
+            ((mode, max_revisions), history_wait),
             None,
             (&pages, &report),
             None,
@@ -557,7 +557,8 @@ impl RiftMcp {
             tokio::task::spawn_blocking(move || crate::index_management::claim_sync(&root))
                 .await
                 .map_err(|error| unavailable("prepare index sync", error))??;
-        let cancellation = self.validation.cancellation.clone();
+        let cancellation = self.validation.cancellation.child_token();
+        let _cancel = cancellation.clone().drop_guard();
         let lane = &self.lexical;
         let writing = OnceLock::new();
         let pages = PagesReport::default();
@@ -591,7 +592,7 @@ impl RiftMcp {
                     &published,
                     (&self.lanes, cancellation),
                     (lane, &index, &files),
-                    (mode, max_revisions),
+                    ((mode, max_revisions), HistoryFillWait::DEFAULT_BUDGET),
                     Some(&*self.published),
                     (&pages, progress),
                     Some(&mut admission),
@@ -837,7 +838,7 @@ async fn write_publication(
         &Arc<rift_search::SearchIndex>,
         &Arc<FileProgress>,
     ),
-    (mode, max_revisions): (SyncMode, Option<u64>),
+    ((mode, max_revisions), history_wait): ((SyncMode, Option<u64>), Duration),
     current: Option<&RwLock<IndexState>>,
     (pages, progress): (&PagesReport, &(impl Fn(IndexProgress) + Sync)),
     mut admission: Option<&mut Admission<'_>>,
@@ -903,7 +904,6 @@ async fn write_publication(
     let unit_bytes_max =
         crate::validation::LexicalLaneBounds::of(index.lexical_limits()).unit_bytes_max;
     let fill_cache = content_cache.clone();
-    let fill_cancellation = cancellation.clone();
     let syntax_files = Arc::clone(files);
     let turn = match admission {
         Some(admission) => Some(admission.admit().await?),
@@ -913,7 +913,7 @@ async fn write_publication(
         .collection
         .run_with_cancellation(
             "write repository syntax facts",
-            cancellation,
+            cancellation.clone(),
             move |token| {
                 content_cache.flush_repository()?;
                 reads.seed_repository_syntax(
@@ -934,9 +934,13 @@ async fn write_publication(
         &published.reads,
         lanes,
         ((fill_visibility, fill_policy), unit_bytes_max, fill_cache),
-        fill_cancellation,
+        (history_wait, progress),
+        &cancellation,
     )
     .await;
+    if cancellation.is_cancelled() {
+        return Err(stopped());
+    }
     Ok((published, warnings))
 }
 
@@ -976,24 +980,40 @@ async fn fill_history(
         usize,
         rift_index::WorkspaceContentCache,
     ),
-    cancellation: CancellationToken,
+    (budget, progress): (Duration, &(impl Fn(IndexProgress) + Sync)),
+    cancellation: &CancellationToken,
 ) -> Vec<SyncWarning> {
     let reads = Arc::clone(reads);
-    let fill = lanes
-        .collection
-        .run_on_blocking_thread(
-            "fill repository history rows",
-            cancellation,
-            move |token, workers| {
-                reads.fill_commit_history(
-                    (&visibility, &policy),
-                    (unit_bytes_max, Some(workers)),
-                    &cache,
-                    &|| token.is_cancelled(),
-                )
-            },
-        )
-        .await;
+    let cancellation = cancellation.child_token();
+    let _cancel = cancellation.clone().drop_guard();
+    let (notice, mut waiting) = tokio::sync::mpsc::unbounded_channel();
+    let fill = lanes.collection.run_on_blocking_thread(
+        "fill repository history rows",
+        cancellation,
+        move |token, workers| {
+            reads.fill_commit_history_with_wait(
+                (&visibility, &policy),
+                (unit_bytes_max, Some(workers)),
+                &cache,
+                HistoryFillWait {
+                    budget,
+                    waiting: &|active| {
+                        let _ = notice.send(if active {
+                            IndexProgress::WaitingForIndexWriter
+                        } else {
+                            IndexProgress::IndexWriterWaitEnded
+                        });
+                    },
+                },
+                &|| token.is_cancelled(),
+            )
+        },
+    );
+    let (fill, ()) = tokio::join!(fill, async {
+        while let Some(event) = waiting.recv().await {
+            progress(event);
+        }
+    });
     match fill {
         Ok(fill) => {
             rift_tracing::debug!(

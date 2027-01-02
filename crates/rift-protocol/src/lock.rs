@@ -79,7 +79,7 @@ pub struct ServerIndexStatus {
     pub prepared: Option<u64>,
     /// Selected files, once discovery has finished.
     pub total: Option<u64>,
-    /// Last completed step of an explicit sync, while it runs.
+    /// Latest progress event of an explicit sync, while it runs.
     pub step: Option<IndexSyncStep>,
     /// What the index work does now, while it runs.
     pub phase: Option<IndexPhase>,
@@ -129,6 +129,8 @@ impl ServerIndexStatus {
                     IndexSyncStep::SourcePrepared => "source prepared",
                     IndexSyncStep::DocumentationWritten => "documentation written",
                     IndexSyncStep::SourceIndexed => "source indexed",
+                    IndexSyncStep::WaitingForIndexWriter => INDEX_WRITER_WAIT_MESSAGE,
+                    IndexSyncStep::IndexWriterWaitEnded => INDEX_WRITER_WAIT_ENDED,
                 }
                 .to_owned(),
             );
@@ -223,7 +225,7 @@ impl IndexJobState {
     }
 }
 
-/// One step a server's index sync has passed, in the order the sync passes them.
+/// One progress event from a server's index sync.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IndexSyncStep {
@@ -233,7 +235,16 @@ pub enum IndexSyncStep {
     DocumentationWritten,
     /// The source text index caught up to the published file rows.
     SourceIndexed,
+    /// The history fill waits for another process that writes the index.
+    WaitingForIndexWriter,
+    /// The history fill finished waiting for the index writer.
+    IndexWriterWaitEnded,
 }
+
+/// The progress line for a sync waiting on another writer.
+pub const INDEX_WRITER_WAIT_MESSAGE: &str = "waiting for another process that writes the index";
+/// The progress line when a sync stops waiting for another writer.
+pub const INDEX_WRITER_WAIT_ENDED: &str = "index writer wait ended";
 
 /// Why a server's index job failed, as the error registry names it.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
@@ -361,7 +372,7 @@ pub struct IndexSyncStatus {
     /// next one, present exactly when `state` is `queued`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<u64>,
-    /// The steps the sync has passed, in order.
+    /// The progress events reported by the sync, in order.
     pub reached: Vec<IndexSyncStep>,
     /// Files the running source step finished: files prepared before `source_prepared`,
     /// then files whose rows are written. The server **MAY** answer a value up to one

@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Duration;
 
 use rift_core::{FileIdentity, FileKey, ProjectPath, SourceVisibility};
 use rift_error::{RiftError, errors};
@@ -10,7 +11,8 @@ use rift_protocol::source::{SOURCE_FILES_FIELD, SOURCE_WORKSPACE_SIZE_FIELD};
 
 use super::{RevisionPaths, directory_depth};
 use crate::repository_generation::{
-    BusyWait, GenerationChange, GenerationFile, GenerationHead, RepositoryView, StoredFile,
+    BusyWait, GenerationChange, GenerationFile, GenerationHead, LOCK_WAIT_MAX, RepositoryView,
+    StoredFile,
 };
 use crate::workspace::{CommittedFile, WorkspaceIndex};
 
@@ -151,7 +153,8 @@ impl WorkspaceIndex {
     /// paths that took rows.
     ///
     /// A batch whose rows cannot be derived or written is logged, its paths are named in
-    /// [`HistoryFill::unfilled`], and the pass goes on; the next pass reads them again.
+    /// [`HistoryFill::unfilled`]. If the store still holds the write lock after the pass's
+    /// wait budget, the remaining paths join that list. The next pass reads them again.
     ///
     /// # Errors
     /// Returns a storage or cancellation error. Batches written before it stay written.
@@ -159,10 +162,32 @@ impl WorkspaceIndex {
         &self,
         visibility: &SourceVisibility,
         view: &RepositoryView,
+        derive: (usize, Option<&rayon::ThreadPool>),
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<HistoryFill, RiftError> {
+        self.fill_commit_history_with_wait(
+            visibility,
+            view,
+            derive,
+            HistoryFillWait::default(),
+            cancelled,
+        )
+    }
+
+    /// Fills history with the supplied wait budget and reports when each lock wait starts and ends.
+    ///
+    /// # Errors
+    /// As [`Self::fill_commit_history`].
+    pub fn fill_commit_history_with_wait(
+        &self,
+        visibility: &SourceVisibility,
+        view: &RepositoryView,
         (unit_bytes_max, pool): (usize, Option<&rayon::ThreadPool>),
+        wait: HistoryFillWait<'_>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<HistoryFill, RiftError> {
         let view = &view.selecting(visibility);
+        let wait = BusyWait::for_history(wait.budget, cancelled, wait.waiting);
         let mut fill = HistoryFill::default();
         let Some(served) = view.head()? else {
             return Ok(fill);
@@ -198,11 +223,14 @@ impl WorkspaceIndex {
             let mut filled = 0;
             for paths in batches {
                 check_cancelled(cancelled)?;
+                if wait.exhausted() {
+                    fill.unfilled.extend(paths);
+                    continue;
+                }
                 let written = self
                     .history_rows(view, generation, &paths, (unit_bytes_max, pool), cancelled)
                     .and_then(|rows| {
                         check_cancelled(cancelled)?;
-                        let wait = BusyWait::new(cancelled);
                         view.fill_history_with_wait(generation, &rows, &wait)
                     });
                 match written {
@@ -330,6 +358,29 @@ impl WorkspaceIndex {
 /// file alone is larger.
 pub(crate) const HISTORY_FILL_BATCH_BYTES: usize = 4 << 20;
 
+/// The pause budget and wait notifications for one history fill.
+#[derive(Clone, Copy)]
+pub struct HistoryFillWait<'a> {
+    /// Time the pass can spend waiting for the repository's write lock.
+    pub budget: Duration,
+    /// Called with true when a batch starts waiting for the write lock and false when it stops.
+    pub waiting: &'a dyn Fn(bool),
+}
+
+impl HistoryFillWait<'_> {
+    /// The default pause budget of a history fill.
+    pub const DEFAULT_BUDGET: Duration = LOCK_WAIT_MAX;
+}
+
+impl Default for HistoryFillWait<'_> {
+    fn default() -> Self {
+        Self {
+            budget: Self::DEFAULT_BUDGET,
+            waiting: &|_| {},
+        }
+    }
+}
+
 /// What one history fill wrote.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HistoryFill {
@@ -380,6 +431,110 @@ mod tests {
                 .open(root.join(file))?
                 .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn history_fill_has_one_wait_budget_for_multiple_commits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::cell::Cell;
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        init(root);
+        for (path, previous) in [
+            ("first.rs", None),
+            ("second.rs", Some("first.rs")),
+            ("current.rs", Some("second.rs")),
+        ] {
+            if let Some(previous) = previous {
+                std::fs::remove_file(root.join(previous))?;
+            }
+            std::fs::write(root.join(path), "pub fn beacon() {}\n")?;
+            settle(root, &[path])?;
+            commit_all(root, path);
+        }
+        let visibility = SourceVisibility::default();
+        let index = WorkspaceIndex::build(
+            root,
+            WorkspaceIndexLimits::default(),
+            &visibility,
+            &rift_core::TextFileInclusion::default(),
+        )?;
+        let bounds = crate::repository_generation::RepositoryLexicalBounds {
+            unit_bytes_max: 65_536,
+        };
+        assert!(index.publish_repository_generation(
+            "policy",
+            bounds,
+            false,
+            None,
+            (&visibility, 3),
+            &|| false
+        )?);
+        let view = WorkspaceContentCache::default()
+            .for_workspace(root)?
+            .repository_view(&SymbolNamespace::Local, "policy")?
+            .ok_or("repository view")?;
+        let database =
+            WorkspaceContentCache::repository_database_path(root)?.ok_or("repository database")?;
+        let lock = rusqlite::Connection::open(database)?;
+        lock.execute_batch("BEGIN IMMEDIATE")?;
+
+        let unlock = || {
+            lock.execute_batch("COMMIT")
+                .expect("release the write lock");
+        };
+        let waits = Cell::new(0);
+        let release = || {
+            waits.set(waits.get() + 1);
+            // A second wait would give this commit a chance to write its rows.
+            if waits.get() == 2 {
+                unlock();
+            }
+        };
+        let fill = |waiting: &dyn Fn(), cancelled: &(dyn Fn() -> bool + Sync)| {
+            index.fill_commit_history_with_wait(
+                &visibility,
+                &view,
+                (bounds.unit_bytes_max, None),
+                HistoryFillWait {
+                    budget: Duration::from_millis(80),
+                    waiting: &|active| {
+                        if active {
+                            waiting();
+                        }
+                    },
+                },
+                cancelled,
+            )
+        };
+        assert_eq!(
+            fill(&release, &|| false)?,
+            HistoryFill {
+                commits: 0,
+                paths: 0,
+                unfilled: vec!["first.rs".to_owned(), "second.rs".to_owned()],
+            },
+            "both owed transactions share one wait budget"
+        );
+        assert_eq!(waits.get(), 1);
+        let ended = std::sync::atomic::AtomicBool::new(false);
+        let cancelled_at = Cell::new(None);
+        let error = fill(
+            &|| {
+                cancelled_at.set(Some(std::time::Instant::now()));
+                ended.store(true, std::sync::atomic::Ordering::Relaxed);
+            },
+            &|| ended.load(std::sync::atomic::Ordering::Relaxed),
+        )
+        .expect_err("cancellation ends the lock wait");
+        assert_eq!(error.slug(), errors::index::workspace_cancelled::SLUG);
+        assert!(cancelled_at.get().ok_or("the fill waited")?.elapsed() < Duration::from_secs(1));
+
+        let filled = fill(&unlock, &|| false)?;
+        assert_eq!(filled.paths, 2);
+        assert!(filled.unfilled.is_empty());
         Ok(())
     }
 

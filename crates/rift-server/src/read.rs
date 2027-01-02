@@ -1646,10 +1646,31 @@ impl ReadService {
         cache: &WorkspaceContentCache,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<rift_index::HistoryFill, RiftError> {
+        self.fill_commit_history_with_wait(
+            (visibility, policy),
+            derive,
+            cache,
+            rift_index::HistoryFillWait::default(),
+            cancelled,
+        )
+    }
+
+    /// Fills history with the supplied wait budget and reports when each lock wait starts and ends.
+    ///
+    /// # Errors
+    /// As [`Self::fill_commit_history`].
+    pub fn fill_commit_history_with_wait(
+        &self,
+        (visibility, policy): (&SourceVisibility, &str),
+        derive: (usize, Option<&rayon::ThreadPool>),
+        cache: &WorkspaceContentCache,
+        wait: rift_index::HistoryFillWait<'_>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<rift_index::HistoryFill, RiftError> {
         match cache.repository_view(self.index.namespace(), policy)? {
             Some(view) => self
                 .index
-                .fill_commit_history(visibility, &view, derive, cancelled),
+                .fill_commit_history_with_wait(visibility, &view, derive, wait, cancelled),
             None => Ok(rift_index::HistoryFill::default()),
         }
     }

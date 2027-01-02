@@ -614,7 +614,7 @@ impl RepositoryView {
         rows: &BTreeMap<rift_core::ProjectPath, Vec<u8>>,
         wait: &BusyWait<'_>,
     ) -> Result<usize, RiftError> {
-        self.transaction("fill history rows", wait, |tx| {
+        let result = self.transaction("fill history rows", wait, |tx| {
             self.require_scope(tx, generation)?;
             let mut writer = crate::repository_lexical::HistoryWriter::new(tx)?;
             let mut held = tx.prepare_cached(
@@ -630,7 +630,10 @@ impl RepositoryView {
                 }
             }
             Ok(filled)
-        })
+        });
+        // A refusal or cancellation can also end a wait without taking the lock.
+        wait.report_wait(false);
+        result
     }
 
     /// Releases commits outside the retained set for this project, policy and source
@@ -689,7 +692,16 @@ impl RepositoryView {
         loop {
             // No busy timeout: it would pass inside the write turn, where the other
             // writers of this process wait behind it.
-            match self.attempt(&mut write) {
+            let result = {
+                let _turn = rift_tracing::traced!(
+                    component = "index",
+                    operation = "index.repository_writer_wait",
+                    { self.write_turn() }
+                );
+                wait.check_cancelled()?;
+                self.attempt(&mut write, wait)
+            };
+            match result {
                 Err(error) if write.is_some() && busy(&error) => {
                     if !wait.pause()? {
                         return Err(self.refusal(operation, error));
@@ -705,19 +717,19 @@ impl RepositoryView {
 
     /// Runs `write` as one transaction inside the write turn. `write` is left in place when
     /// the transaction did not begin.
-    fn attempt<T, Write>(&self, write: &mut Option<Write>) -> rusqlite::Result<T>
+    fn attempt<T, Write>(
+        &self,
+        write: &mut Option<Write>,
+        wait: &BusyWait<'_>,
+    ) -> rusqlite::Result<T>
     where
         Write: FnOnce(&Transaction<'_>) -> rusqlite::Result<T>,
     {
         const WRITE_CACHE_KIB: i64 = 24 * 1024;
-        let _turn = rift_tracing::traced!(
-            component = "index",
-            operation = "index.repository_writer_wait",
-            { self.write_turn() }
-        );
         let mut db = open_connection_with_wait(&self.store.path, false, Duration::ZERO)?;
         db.pragma_update(None, "cache_size", -WRITE_CACHE_KIB)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        wait.report_wait(false);
         // The transaction holds the database's write lock from here on.
         let write = write.take().expect("a transaction begins once");
         rift_tracing::traced!(

@@ -50,7 +50,7 @@ pub use producer::{
     ExtractionInput, FactExtractor, PublicationSyntax, accept_extracted_facts,
     accept_producer_facts,
 };
-pub use revision::{BuildSignals, HistoryFill, RevisionPaths};
+pub use revision::{BuildSignals, HistoryFill, HistoryFillWait, RevisionPaths};
 pub use rift_analysis::documentation::{DocumentationCollection, documentation_context};
 pub use rift_analysis::documentation::{
     DocumentationLayer, DocumentationProjection, DocumentationProjectionTarget,

@@ -207,6 +207,10 @@ pub enum IndexProgress {
     },
     /// The source text trigram index caught up to the published file rows.
     SourceIndexed,
+    /// Another process holds the repository index's write lock while history rows wait.
+    WaitingForIndexWriter,
+    /// The history fill finished waiting for the repository index's write lock.
+    IndexWriterWaitEnded,
     /// The files the running source step finished, of the files it covers: files prepared
     /// before [`Self::SourcePrepared`], files written after it. A sync reports them at
     /// every reading while the source step runs.
@@ -297,9 +301,16 @@ pub struct SyncResult {
 /// takes the index the main worktree's own sync left, or builds it once when at least two
 /// linked worktrees of the repository are still to sync. One linked worktree alone builds
 /// its whole index.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SyncRun {
     pub(crate) state: tokio::sync::Mutex<crate::server::maintenance::RunState>,
+    history_wait: Duration,
+}
+
+impl Default for SyncRun {
+    fn default() -> Self {
+        Self::over(Vec::new())
+    }
 }
 
 impl SyncRun {
@@ -308,6 +319,7 @@ impl SyncRun {
     pub fn over(roots: Vec<PathBuf>) -> Self {
         Self {
             state: tokio::sync::Mutex::new(crate::server::maintenance::RunState::over(roots)),
+            history_wait: rift_index::HistoryFillWait::DEFAULT_BUDGET,
         }
     }
 }
@@ -379,7 +391,7 @@ pub async fn sync_in(
             root,
             storage.clone(),
             checkout,
-            (mode, max_revisions),
+            ((mode, max_revisions), run.history_wait),
             &mut state,
             progress
         ),

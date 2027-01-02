@@ -9,7 +9,7 @@
 use std::cell::Cell;
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rift_error::RiftError;
 use rusqlite::{OptionalExtension as _, Transaction, params};
@@ -17,13 +17,22 @@ use rusqlite::{OptionalExtension as _, Transaction, params};
 use super::write::Delta;
 use super::{GenerationChange, GenerationHead, LOCK_WAIT_MAX, POLL, PublishResult, RepositoryView};
 
-/// The time a transaction may spend waiting for another process to release the write lock.
+enum WaitScope<'a> {
+    Transaction,
+    History(&'a dyn Fn(bool)),
+}
+
+/// The time a writer may spend waiting for another process to release the write lock.
 /// A pause holds neither the write turn nor any worker capacity lent to the view.
 pub(crate) struct BusyWait<'a> {
     cancelled: &'a dyn Fn() -> bool,
     #[cfg(test)]
     pub(super) on_pause: Option<&'a dyn Fn()>,
+    budget: Duration,
+    scope: WaitScope<'a>,
     pub(super) left: Cell<Duration>,
+    exhausted: Cell<bool>,
+    waiting: Cell<bool>,
 }
 
 impl<'a> BusyWait<'a> {
@@ -32,23 +41,63 @@ impl<'a> BusyWait<'a> {
             cancelled,
             #[cfg(test)]
             on_pause: None,
+            budget: LOCK_WAIT_MAX,
+            scope: WaitScope::Transaction,
             left: Cell::new(LOCK_WAIT_MAX),
+            waiting: Cell::new(false),
+            exhausted: Cell::new(false),
         }
     }
 
     /// Abort the transaction with the same error as a cancelled wait.
     /// The view recovers this error after the transaction rolls back.
     pub(super) fn check(&self) -> rusqlite::Result<()> {
+        self.check_cancelled()
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+    }
+
+    /// Shares the pause budget across a history fill and reports when each wait starts and ends.
+    pub(crate) const fn for_history(
+        budget: Duration,
+        cancelled: &'a dyn Fn() -> bool,
+        waiting: &'a dyn Fn(bool),
+    ) -> Self {
+        Self {
+            cancelled,
+            #[cfg(test)]
+            on_pause: None,
+            budget,
+            scope: WaitScope::History(waiting),
+            left: Cell::new(budget),
+            waiting: Cell::new(false),
+            exhausted: Cell::new(false),
+        }
+    }
+
+    /// Gives the next transaction the whole time again when it has its own budget.
+    pub(super) fn passed(&self) {
+        if matches!(self.scope, WaitScope::Transaction) {
+            self.left.set(self.budget);
+        }
+    }
+
+    pub(super) fn check_cancelled(&self) -> Result<(), RiftError> {
         if (self.cancelled)() {
-            let error = rift_error::errors::index::workspace_cancelled().error();
-            return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(error)));
+            return rift_error::errors::index::workspace_cancelled().fail();
         }
         Ok(())
     }
 
-    /// Gives the next transaction the whole time again once this attempt finishes.
-    pub(super) fn passed(&self) {
-        self.left.set(LOCK_WAIT_MAX);
+    pub(super) fn report_wait(&self, waiting: bool) {
+        if let WaitScope::History(report) = self.scope
+            && self.waiting.replace(waiting) != waiting
+        {
+            report(waiting);
+        }
+    }
+
+    pub(crate) fn exhausted(&self) -> bool {
+        self.exhausted.get()
     }
 
     /// Pauses before the next attempt. Answers `false` once the time is used up.
@@ -57,22 +106,25 @@ impl<'a> BusyWait<'a> {
         if let Some(on_pause) = self.on_pause {
             on_pause();
         }
-        if (self.cancelled)() {
-            return rift_error::errors::index::workspace_cancelled().fail();
-        }
+        self.check_cancelled()?;
         let left = self.left.get();
         if left.is_zero() {
+            self.exhausted.set(true);
             return Ok(false);
         }
-        if left == LOCK_WAIT_MAX {
+        let started = Instant::now();
+        self.report_wait(true);
+        if left == self.budget {
             rift_tracing::debug!(
                 component = "index",
                 operation = "index.repository_commit",
                 "a write waits for another process that writes the repository index"
             );
         }
-        std::thread::sleep(POLL.min(left));
-        self.left.set(left.saturating_sub(POLL));
+        let delay = left.saturating_sub(started.elapsed()).min(POLL);
+        std::thread::sleep(delay);
+        self.left.set(left.saturating_sub(started.elapsed()));
+        self.check_cancelled()?;
         Ok(true)
     }
 }
@@ -222,9 +274,7 @@ impl RepositoryView {
     fn release_projections(&self, wait: &BusyWait<'_>) -> Result<(), RiftError> {
         const PROJECTIONS_PER_TRANSACTION: usize = 512;
         loop {
-            if (wait.cancelled)() {
-                return rift_error::errors::index::workspace_cancelled().fail();
-            }
+            wait.check_cancelled()?;
             let released = self.transaction("release staged lexical rows", wait, |tx| {
                 crate::repository_lexical::release_projections(tx, PROJECTIONS_PER_TRANSACTION)
             })?;
