@@ -1082,3 +1082,39 @@ fn test_rust_pattern_reads_in_refutable_positions_and_plain_lets() {
         assert_eq!(actual, expected, "{source}");
     }
 }
+
+#[test]
+fn trait_object_and_opaque_receivers_keep_their_bound_ranges() {
+    let key = rift_core::FileKey::released(
+        module_path!().to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+    let path = ProjectPath::new("src/lib.rs").expect("path");
+    let source = "fn a(x: &dyn Go) {} fn b(x: impl Go + Other) {} fn c(x: Box<dyn Go>) {}";
+    let document = RustSyntaxProvider::default()
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text: source,
+                identity: Some(&key),
+            },
+            SyntaxLimits::default(),
+        )
+        .expect("syntax");
+    let facts = document.facts().static_facts().expect("static facts");
+    let written = facts
+        .bindings()
+        .iter()
+        .filter_map(|binding| {
+            let rift_syntax::StaticBindingKind::RustReceiver { type_path } = binding.kind else {
+                return None;
+            };
+            Some(
+                &source[usize::try_from(type_path.start).expect("start")
+                    ..usize::try_from(type_path.end).expect("end")],
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(written, ["dyn Go", "impl Go + Other", "Box"]);
+}

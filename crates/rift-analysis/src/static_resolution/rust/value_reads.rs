@@ -230,6 +230,63 @@ impl<'source> Index<'source> {
 }
 
 impl<'source> Namespaces<'source> {
+    pub(super) fn pattern_is_value(
+        &self,
+        file: &File<'source>,
+        name: ByteRange,
+        work: &mut Work,
+    ) -> bool {
+        let Some(read) = file.rust_pattern_read(name) else {
+            return false;
+        };
+        if self.imported_pattern(file, name, work) {
+            return true;
+        }
+        let Some(text) = file.text(name) else {
+            return true;
+        };
+        let (outer, _, _) = file.rust_pattern_value_binding(self, text, name.start, true, work);
+        match outer {
+            Binding::Blocked => true,
+            Binding::Found(binding) if binding.kind == StaticBindingKind::Local => {
+                file.target_at(binding.name).is_some_and(|target| {
+                    RustSymbolKind::Constant.matches(target.symbol.kind)
+                        || ((RustSymbolKind::Variant.matches(target.symbol.kind)
+                            || RustSymbolKind::Struct.matches(target.symbol.kind))
+                            && target.symbol.body_range.is_none())
+                })
+            }
+            Binding::Missing => {
+                if self.glob_value_read(file, read, &[text], work).is_some() {
+                    return true;
+                }
+                let mut gives =
+                    |source: &File<'source>, import: &rift_syntax::StaticRustUse, _: &mut Work| {
+                        import.glob
+                            || source
+                                .rust_imports()
+                                .binding(import.range)
+                                .and_then(|binding| source.text(binding.name))
+                                .is_none_or(|bound| bound == text)
+                    };
+                let module = self.module(file, name.start, work);
+                file.facts.rust_uses().iter().any(|import| {
+                    import.glob
+                        && import.scope.contains(name.start)
+                        && file.visible_from(import.range, name.start)
+                        && self
+                            .module(file, import.range.start, work)
+                            .zip(module)
+                            .is_some_and(|(path, module)| {
+                                super::test_build::same_module(path, module)
+                            })
+                        && self.glob_can_give(file, name.start, import, text, &mut gives, work)
+                })
+            }
+            Binding::Found(_) => false,
+        }
+    }
+
     /// A retained identifier pattern is a local unless its visible import names a
     /// constant or unit constructor. Unknown imports stay opaque in refutable patterns.
     pub(super) fn imported_pattern(
@@ -315,7 +372,10 @@ impl<'source> Namespaces<'source> {
                 let import = &file.facts.rust_uses()[at];
                 import.scope.contains(position)
                     && !file.conditional(import.range)
-                    && self.module(file, import.range.start, &mut Work::new()) == Some(scope)
+                    && file.visible_from(import.range, position)
+                    && self
+                        .module(file, import.range.start, &mut Work::new())
+                        .is_some_and(|path| super::test_build::same_module(path, scope))
             })
             .count();
         if relevant > GLOBS_READ_MAX {

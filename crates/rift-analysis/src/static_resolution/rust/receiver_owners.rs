@@ -16,9 +16,11 @@ use super::references::ReceiverOwner;
 use super::{Namespaces, ReadCrate, record_declaration};
 use crate::static_resolution::{File, Target, Work};
 
-/// How many owners are read inside one another before the next one is read on its own. It
-/// bounds the stack and not the chain: the reads that wait for that owner run again once it
-/// is known.
+/// Suspend an owner lookup before its method and pointer probes consume the worker
+/// stack. The outer loop resumes each suspended lookup once the next owner is known.
+const OWNERS_PER_BATCH: usize = 4;
+
+/// How many nested reads can contribute references to one method selection.
 const NESTED_MAX: usize = 32;
 
 /// A receiver: its source and crate context, and its range.
@@ -34,6 +36,11 @@ type Answers = BTreeMap<Receiver, Option<KeptOwner>>;
 /// method, or `None` where that is not known.
 type TraitScopes = BTreeMap<(Receiver, ByteRange, usize, bool), Option<bool>>;
 
+/// Whether a project trait supplies the iterator method in this import scope.
+type IteratorMethods = BTreeMap<(Receiver, ByteRange, bool, &'static str), bool>;
+
+type PreludeNames = BTreeMap<(Receiver, ByteRange, bool, String), PreludeName>;
+
 /// What one pass has read. The pieces of a pass share the answers: what each reads is
 /// recorded for the whole pass, so a piece can take the answer of another one.
 #[derive(Debug, Default)]
@@ -41,6 +48,8 @@ pub(in crate::static_resolution) struct ReceiverOwners {
     answers: Arc<Mutex<Answers>>,
     callables: Arc<Mutex<Answers>>,
     trait_scopes: Arc<Mutex<TraitScopes>>,
+    iterator_methods: Arc<Mutex<IteratorMethods>>,
+    prelude_names: Arc<Mutex<PreludeNames>>,
     import_scopes: Arc<Mutex<BTreeMap<Receiver, Vec<ByteRange>>>>,
     /// How many reads run inside one another.
     nested: usize,
@@ -76,6 +85,14 @@ pub(super) enum Callable<'source> {
     Known(Option<(Target<'source>, ReadCrate<'source>)>),
 }
 
+/// A name's precedence over the standard prelude in one import scope.
+#[derive(Clone, Debug)]
+pub(super) enum PreludeName {
+    Clear,
+    Path(Vec<String>),
+    Unknown,
+}
+
 impl ReceiverOwners {
     /// The owners for one piece of the same pass.
     pub(in crate::static_resolution) fn piece(&self) -> Self {
@@ -83,7 +100,9 @@ impl ReceiverOwners {
             answers: Arc::clone(&self.answers),
             callables: Arc::clone(&self.callables),
             trait_scopes: Arc::clone(&self.trait_scopes),
+            iterator_methods: Arc::clone(&self.iterator_methods),
             import_scopes: Arc::clone(&self.import_scopes),
+            prelude_names: Arc::clone(&self.prelude_names),
             is_cut: Arc::clone(&self.is_cut),
             ..Self::default()
         }
@@ -92,6 +111,11 @@ impl ReceiverOwners {
     /// Whether the read that runs has to end, since it waits for another owner.
     pub(super) const fn waits(&self) -> bool {
         self.awaited.is_some()
+    }
+
+    /// A nested read already reached the end of this reference walk.
+    pub(super) const fn references_cut(&self) -> bool {
+        self.references.is_cut
     }
 
     /// Starts to read the references of one more value. False past [`NESTED_MAX`] reads
@@ -204,12 +228,77 @@ impl ReceiverOwners {
             .insert(key, answer);
     }
 
+    pub(super) fn prelude_name(
+        &self,
+        file: &File<'_>,
+        scope: ByteRange,
+        inner: ByteRange,
+        test: bool,
+        name: &str,
+    ) -> Option<PreludeName> {
+        self.prelude_names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(receiver(file, scope), inner, test, name.to_owned()))
+            .cloned()
+    }
+
+    pub(super) fn keep_prelude_name(
+        &self,
+        file: &File<'_>,
+        scope: ByteRange,
+        inner: ByteRange,
+        test: bool,
+        name: &str,
+        answer: PreludeName,
+    ) {
+        self.prelude_names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                (receiver(file, scope), inner, test, name.to_owned()),
+                answer,
+            );
+    }
+
+    fn iterator_methods(&self) -> MutexGuard<'_, IteratorMethods> {
+        self.iterator_methods
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn answers(&self) -> MutexGuard<'_, Answers> {
         self.answers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl<'source> Namespaces<'source> {
+    /// One visibility decision per import scope and build, shared by every
+    /// chain using this method. The trait lookups belong to the same file pass.
+    pub(super) fn project_iterator_method(
+        &self,
+        file: &File<'source>,
+        position: u64,
+        method: rift_syntax::RustIteratorMethod,
+        work: &mut Work,
+    ) -> bool {
+        let key = self.module_scope(file, position, work).map(|scope| {
+            let inner = work.rust_owners.import_scope(file, scope, position);
+            let test = self.reader_test_crate(file, position).is_some();
+            (receiver(file, scope), inner, test, method.as_str())
+        });
+        if let Some(key) = key
+            && let Some(&known) = work.rust_owners.iterator_methods().get(&key)
+        {
+            return known;
+        }
+        let answer = self.additional_project_method(file, position, method.as_str(), work);
+        if let Some(key) = key {
+            work.rust_owners.iterator_methods().insert(key, answer);
+        }
+        answer
+    }
+
     pub(super) fn cached_callable(
         &self,
         file: &File<'source>,
@@ -288,7 +377,7 @@ impl<'source> Namespaces<'source> {
         if is_outermost {
             return self.outermost_owner(file, range, work);
         }
-        if work.rust_owners.nested >= NESTED_MAX {
+        if work.rust_owners.nested >= OWNERS_PER_BATCH {
             work.rust_owners.awaited = Some(range);
             return None;
         }

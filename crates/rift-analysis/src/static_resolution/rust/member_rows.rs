@@ -25,7 +25,7 @@ use super::stated_rows::{
     Contributor, Contributors, PathKey, STATED, StatedRows, address, second_address,
 };
 use super::trait_implementations::Implementation;
-use super::{Method, Namespaces, Target, record_declaration};
+use super::{Method, Namespaces, Row, Target, record_declaration};
 
 /// The tables whose rows come to the path of the type.
 const MEMBER_TABLES: [TableName; 2] = [TableName::Members, TableName::Methods];
@@ -42,6 +42,18 @@ pub(super) struct PlacedMember {
     implementation: usize,
 }
 
+/// Counts of applicable implementations, updated by each reached file alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct AdditionalTraits {
+    pub(super) foreign: [usize; 2],
+}
+
+impl Row for AdditionalTraits {
+    fn cells(&self, cells: &mut Vec<Cell>) {
+        cells.extend(self.foreign.map(Cell::Count));
+    }
+}
+
 /// The members that belong to a type at another path than the one they are stated at.
 #[derive(Clone, Debug, Default)]
 pub(in crate::static_resolution) struct Landings {
@@ -50,6 +62,8 @@ pub(in crate::static_resolution) struct Landings {
     /// The methods of other placements at a path, in order. No file states these.
     placed: SortedMap<PathKey, Arc<[PlacedMember]>>,
     pub(super) implementations: SortedMap<PathKey, SortedMap<ProjectPath, Arc<[Implementation]>>>,
+    pub(super) additional_traits: SortedMap<PathKey, AdditionalTraits>,
+    pub(super) pointer_traits: SortedMap<PathKey, ()>,
     /// The type behind each path of an associated type that an implementation is written
     /// for. A path without an entry leads to no type.
     associated: SortedMap<PathKey, PathKey>,
@@ -195,6 +209,46 @@ impl Landings {
         }
     }
 
+    fn replace_additional_traits(
+        &mut self,
+        earlier: &[(PathKey, [bool; 2])],
+        now: &[(PathKey, [bool; 2])],
+    ) {
+        for (path, item) in earlier {
+            self.change_additional_trait(path, *item, false);
+        }
+        for (path, item) in now {
+            self.change_additional_trait(path, *item, true);
+        }
+    }
+
+    fn change_additional_trait(&mut self, path: &PathKey, builds: [bool; 2], added: bool) {
+        let earlier = self.additional_traits.get(path).copied();
+        let mut counts = earlier.unwrap_or_default();
+        for (count, active) in counts.foreign.iter_mut().zip(builds) {
+            if active {
+                *count = if added {
+                    count.checked_add(1).expect("implementation count")
+                } else {
+                    count.checked_sub(1).expect("retained implementation")
+                };
+            }
+        }
+        let present = counts.foreign != [0; 2];
+        let bytes = size_of::<(PathKey, AdditionalTraits)>().saturating_add(path.bytes());
+        if present {
+            self.additional_traits.insert(path.clone(), counts);
+            if earlier.is_none() {
+                self.bytes = self.bytes.saturating_add(bytes);
+            }
+        } else {
+            self.additional_traits.remove(path);
+            if earlier.is_some() {
+                self.bytes = self.bytes.saturating_sub(bytes);
+            }
+        }
+    }
+
     /// The bytes a publication is charged for the lists.
     pub(in crate::static_resolution) fn bytes(&self) -> usize {
         let associated = self.associated.iter().map(|(path, owner)| {
@@ -237,6 +291,12 @@ impl Landings {
                     });
                     (list.saturating_add(path.bytes()), tracker)
                 });
+        let (traits, tracker) = self
+            .additional_traits
+            .retained_size(tracker, |path, _, tracker| (path.bytes(), tracker));
+        let (pointers, tracker) = self
+            .pointer_traits
+            .retained_size(tracker, |path, (), tracker| (path.bytes(), tracker));
         let associated = |path: &PathKey, owner: &PathKey, tracker| {
             (path.bytes().saturating_add(owner.bytes()), tracker)
         };
@@ -244,7 +304,9 @@ impl Landings {
         let bytes = moved
             .saturating_add(placed)
             .saturating_add(associated)
-            .saturating_add(implementations);
+            .saturating_add(implementations)
+            .saturating_add(traits)
+            .saturating_add(pointers);
         (bytes, tracker)
     }
 
@@ -264,6 +326,8 @@ impl Landings {
             placed(fresh),
             "the methods of other placements"
         );
+        assert_eq!(self.additional_traits, fresh.additional_traits);
+        assert_eq!(self.pointer_traits, fresh.pointer_traits);
         assert_eq!(
             self.implementations, fresh.implementations,
             "implemented traits"
@@ -339,6 +403,24 @@ impl<'rows> Belonging<'rows> {
                     kept.implementation.clone(),
                 ))
             })
+            .collect()
+    }
+
+    fn pointers(self, path: &ProjectPath) -> BTreeSet<PathKey> {
+        self.types
+            .owners(path.as_str())
+            .into_iter()
+            .flat_map(|owners| owners.provided.iter())
+            .flat_map(|kept| kept.pointers.iter().cloned())
+            .collect()
+    }
+
+    fn additional_traits(self, path: &ProjectPath) -> Vec<(PathKey, [bool; 2])> {
+        self.types
+            .owners(path.as_str())
+            .into_iter()
+            .flat_map(|owners| owners.provided.iter())
+            .flat_map(|kept| kept.additional.iter().cloned())
             .collect()
     }
 
@@ -526,6 +608,8 @@ pub(super) struct Reached {
     /// The paths where an associated type differs.
     pub(super) associated: BTreeSet<PathKey>,
     pub(super) implementations: BTreeSet<(PathKey, ProjectPath)>,
+    pub(super) additional_traits: BTreeSet<PathKey>,
+    pub(super) pointer_traits: BTreeSet<PathKey>,
 }
 
 /// An associated type written out, with whether the configuration leaves it open.
@@ -814,6 +898,27 @@ impl<'source> Namespaces<'source> {
             &current,
             &mut found.implementations,
         );
+        let earlier = before.map_or_else(Vec::new, |before| before.additional_traits(path));
+        let current = now.additional_traits(path);
+        found
+            .additional_traits
+            .extend(earlier.iter().chain(&current).map(|(path, _)| path.clone()));
+        let old = before.map_or_else(BTreeSet::new, |rows| rows.pointers(path));
+        let new = now.pointers(path);
+        for key in old.symmetric_difference(&new) {
+            found.pointer_traits.insert(key.clone());
+            let rows = self.landings_mut();
+            let bytes = size_of::<PathKey>().saturating_add(key.bytes());
+            if new.contains(key) {
+                rows.pointer_traits.insert(key.clone(), ());
+                rows.bytes = rows.bytes.saturating_add(bytes);
+            } else {
+                rows.pointer_traits.remove(key);
+                rows.bytes = rows.bytes.saturating_sub(bytes);
+            }
+        }
+        self.landings_mut()
+            .replace_additional_traits(&earlier, &current);
     }
 
     fn landings_mut(&mut self) -> &mut Landings {

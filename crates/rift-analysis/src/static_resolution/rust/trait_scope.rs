@@ -176,7 +176,7 @@ impl<'source> Namespaces<'source> {
                 }
                 work.charge();
                 let mut is_open = false;
-                let mut gives = |import: &StaticRustUse, work: &mut Work| {
+                let mut gives = |file: &File<'source>, import: &StaticRustUse, work: &mut Work| {
                     let path = if file.conditional(import.range) {
                         file.use_parts(import.range, work)
                     } else {
@@ -196,9 +196,10 @@ impl<'source> Namespaces<'source> {
                 };
                 if import.glob && !file.conditional(import.range) {
                     // What a module imports for itself is not told from what it gives.
-                    is_unknown |= self.glob_can_give(file, import, &mut gives, work);
+                    is_unknown |=
+                        self.glob_can_give(file, position, import, name, &mut gives, work);
                 } else {
-                    is_found = gives(import, work);
+                    is_found = gives(file, import, work);
                 }
                 is_unknown |= is_open;
             }

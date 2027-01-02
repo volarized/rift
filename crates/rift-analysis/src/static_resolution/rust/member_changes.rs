@@ -28,8 +28,10 @@ use super::returns::ReadRows;
 use super::stated_rows::{Contributors, PathKey, owned_key};
 
 /// The tables of this module.
-const MEMBERS: [TableName; 8] = [
+const MEMBERS: [TableName; 10] = [
     TableName::TraitImplementations,
+    TableName::AdditionalTraits,
+    TableName::PointerTraits,
     TableName::Members,
     TableName::Methods,
     TableName::FieldTypes,
@@ -39,13 +41,11 @@ const MEMBERS: [TableName; 8] = [
     TableName::ContextReturnOwners,
 ];
 
-/// The tables with one row for a reference type or a wrapper, and the one of the traits with
-/// methods of iterators.
-const WRAPPERS: [TableName; 4] = [
+/// The tables with one row for a reference type or a wrapper.
+const WRAPPERS: [TableName; 3] = [
     TableName::LocalDeref,
     TableName::Referents,
     TableName::ReferenceOwners,
-    TableName::IteratorTraits,
 ];
 
 /// Whether `rows` names every differing row of the tables that follow from the types the
@@ -407,6 +407,31 @@ impl Namespaces<'_> {
                 cells(&self.member_rows()),
             );
         }
+        for key in &reached.additional_traits {
+            let cells = |rows: &MemberRows<'_>| {
+                rows.landings
+                    .additional_traits
+                    .get(key)
+                    .filter(|row| row.foreign != [0; 2])
+                    .map(written_out)
+            };
+            changed.state_cells(
+                TableName::AdditionalTraits,
+                Key::Path(key.to_path()),
+                cells(&earlier.rows),
+                cells(&self.member_rows()),
+            );
+        }
+        for key in &reached.pointer_traits {
+            let cells =
+                |rows: &MemberRows<'_>| rows.landings.pointer_traits.get(key).map(written_out);
+            changed.state_cells(
+                TableName::PointerTraits,
+                Key::Path(key.to_path()),
+                cells(&earlier.rows),
+                cells(&self.member_rows()),
+            );
+        }
         update.list_fields(changed);
         for path in &reached.files {
             update.list_positions(path, changed);
@@ -430,6 +455,14 @@ impl Namespaces<'_> {
             files: files.map(|(path, _)| path.clone()).collect(),
             members: members.flat_map(MemberRows::every_path).collect(),
             associated: reached.associated.clone(),
+            pointer_traits: [earlier.rows.landings, present.landings]
+                .into_iter()
+                .flat_map(|rows| rows.pointer_traits.iter().map(|(key, ())| key.clone()))
+                .collect(),
+            additional_traits: [earlier.rows.landings, present.landings]
+                .into_iter()
+                .flat_map(|rows| rows.additional_traits.iter().map(|(key, _)| key.clone()))
+                .collect(),
             implementations: [earlier.rows.landings, present.landings]
                 .into_iter()
                 .flat_map(|rows| {
@@ -475,11 +508,6 @@ impl WrapperRows {
         for (key, row) in namespaces.reference_owners.prepared_rows() {
             let rows = files.entry(key.0.into()).or_default();
             rows.push((TableName::ReferenceOwners, key.key(), written_out(row)));
-        }
-        // Traits of several files can share a row, which stands for no file.
-        for (key, row) in namespaces.iterator_traits.prepared_rows() {
-            let rows = files.entry("".into()).or_default();
-            rows.push((TableName::IteratorTraits, key.key(), written_out(row)));
         }
         Self(files)
     }

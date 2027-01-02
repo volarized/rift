@@ -142,6 +142,88 @@ fn a_glob_of_a_module_leaves_the_names_of_the_prelude_it_does_not_give() {
 }
 
 #[test]
+fn invisible_methods_do_not_exhaust_the_visible_traits_of_an_iterator() {
+    use std::fmt::Write as _;
+    let mut traits = String::from("mod other {\n");
+    for n in 0..80 {
+        writeln!(
+            traits,
+            "pub trait Each{n} {{ fn for_each(self); }}
+             impl<T> Each{n} for T {{ fn for_each(self) {{}} }}"
+        )
+        .expect("blanket trait");
+    }
+    traits.push_str("}\n");
+    let chain = "items.iter().for_each(|item| item.go());";
+    let expression = format!("{chain} {{ use other::Each0; {chain} }} {chain}");
+    let found = item_calls(&traits, "Vec<K>", &expression);
+    assert_eq!(found, [format!("{ROOT}#K/go"), format!("{ROOT}#K/go")]);
+}
+
+#[test]
+fn iterator_replay_reads_only_the_methods_of_the_chain() {
+    use super::{parse_sources, resolve_rust_shared};
+    use crate::static_resolution::replay::{
+        changed_rows::ChangedRows,
+        lookups::{Key, TableName},
+    };
+    let body = "items.iter().for_each(|item| item.go());".repeat(12);
+    let source = format!(
+        "pub struct K; impl K {{ pub fn go(&self) {{}} }}
+         pub fn run(items: Vec<K>) {{ {body} }}"
+    );
+    let parsed = parse_sources(&[("src/lib.rs", &source)]);
+    let (_, result) = resolve_rust_shared(
+        &[("src/lib.rs", std::sync::Arc::new(source))],
+        &parsed,
+        (
+            "Cargo.toml",
+            "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
+        ),
+        None,
+    );
+    assert_eq!(
+        super::calls(&result, "src/lib.rs")
+            .filter(|edge| super::target(edge).ends_with("#K/go"))
+            .count(),
+        12
+    );
+    let replay = result.replay.expect("iterator reader");
+    let reached = |member: &str| {
+        let mut rows = ChangedRows::default();
+        let key = [member, "fixture", "fixture", "Each"].map(str::to_owned);
+        rows.state_cells(
+            TableName::AdditionalTraits,
+            Key::Path(key.to_vec()),
+            None,
+            Some(Box::default()),
+        );
+        !replay.askers.of_rows(&rows, |_, _| None).is_empty()
+    };
+    assert!(reached("iter"));
+    assert!(reached("for_each"));
+    assert!(!reached("map"));
+}
+
+#[test]
+fn changing_cfg_on_an_iterator_implementation_reopens_its_callers() {
+    let library = "mod own; use own::Each; pub struct K; impl K { pub fn go(&self) {} }\n\
+                   pub fn run(items: Vec<K>) { items.iter().for_each(|item| item.go()); }";
+    let sources = |own| [("src/lib.rs", library), ("src/own.rs", own)];
+    let [first, second] = after_an_edit(
+        &sources(
+            "pub trait Each { fn for_each(self); } #[cfg(test)] impl<T> Each for T { fn for_each(self) {} }",
+        ),
+        &sources(
+            "pub trait Each { fn for_each(self); } impl<T> Each for T { fn for_each(self) {} }",
+        ),
+        "item.go()",
+    );
+    assert_eq!(first, [format!("{ROOT}#K/go")]);
+    assert!(second.is_empty());
+}
+
+#[test]
 fn a_method_added_to_a_trait_in_scope_asks_again_for_the_closures() {
     let library = "mod own; use own::Each; pub struct K; impl K { pub fn go(&self) {} }\n\
                    pub fn run(items: Vec<K>) { items.iter().for_each(|item| item.go()); }";

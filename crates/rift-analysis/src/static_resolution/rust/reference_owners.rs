@@ -9,8 +9,8 @@
 use std::collections::BTreeMap;
 
 use rift_syntax::{
-    ByteRange, RustKeyword, RustSymbolKind, StaticBinding, StaticBindingKind, StaticCall,
-    StaticCallMatch, StaticCallee,
+    ByteRange, RustKeyword, RustStdName, RustSymbolKind, StaticBinding, StaticBindingKind,
+    StaticCall, StaticCallMatch, StaticCallee,
 };
 
 use super::receivers::{ArgumentSite, CallPlace, Reference, split_references, subrange};
@@ -104,11 +104,19 @@ impl<'source> Namespaces<'source> {
             return self.inherent_method(file, position, (owner, member), site, work);
         };
         let at = (file, position, site);
-        let mut choices = self.own_methods(at, (owner, member), work)?;
-        choices.extend(self.reference_methods(at, (owner, member), work)?);
-        super::trait_scope::leave_out_open_defaults(&mut choices, |choice| {
-            Some((choice.visible.is_known, choice.visible.method))
-        });
+        // A typed self binding names the implementation owner. Probe its written
+        // wrapper before looking for methods of the pointee.
+        if file
+            .text(receiver)
+            .is_some_and(|text| RustKeyword::SelfValue.matches(text))
+            && let Some(method) = file.enclosing_callable(receiver)
+            && let Some(pointer) = self.typed_pointer(method, work)
+            && let std::ops::ControlFlow::Break(selected) =
+                self.typed_pointer_method(at, (owner, member), pointer, work)?
+        {
+            return Some(selected);
+        }
+        let choices = self.method_choices(at, (owner, member), work)?;
         // Inherent methods of one type differ in its arguments, not in its references.
         let is_free_of_references = choices.iter().all(|choice| choice.visible.is_inherent)
             || choices
@@ -162,6 +170,37 @@ impl<'source> Namespaces<'source> {
             },
         )?;
         self.reached(file, position, method, work)
+    }
+
+    /// Selects at a dereferenced type, whose references follow from its written target.
+    pub(super) fn method_at_references(
+        &self,
+        at: CallPlace<'_, 'source>,
+        owner: (Target<'source>, &str),
+        references: &[Reference],
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let choices = self.method_choices(at, owner, work)?;
+        let chosen = settled(
+            &choices,
+            |choice| &choice.visible,
+            |choices| self.taken_method(at, references, choices, work),
+        )?;
+        self.reached(at.0, at.1, chosen, work)
+    }
+
+    fn method_choices(
+        &self,
+        at: CallPlace<'_, 'source>,
+        owner: (Target<'source>, &str),
+        work: &mut Work,
+    ) -> Option<Vec<Choice<'source>>> {
+        let mut choices = self.own_methods(at, owner, work)?;
+        choices.extend(self.reference_methods(at, owner, work)?);
+        super::trait_scope::leave_out_open_defaults(&mut choices, |choice| {
+            Some((choice.visible.is_known, choice.visible.method))
+        });
+        Some(choices)
     }
 
     /// The method of `choices` that comes first for a value with `references` in front of
@@ -280,6 +319,65 @@ impl<'source> Namespaces<'source> {
         }
     }
 
+    /// Methods on the pointee whose explicit receiver is the wrapper itself.
+    /// No match permits autoderef. Ambiguity at this probe stops the search.
+    pub(super) fn typed_pointer_method(
+        &self,
+        at: CallPlace<'_, 'source>,
+        (owner, member): (Target<'source>, &str),
+        pointer: RustStdName,
+        work: &mut Work,
+    ) -> Option<std::ops::ControlFlow<Target<'source>>> {
+        let mut path = self.reader_path(at.0, at.1, owner)?;
+        path.push(member.to_owned());
+        let mut candidates = self.visible_methods(at, self.methods_at(&path), work)?;
+        candidates
+            .retain(|candidate| self.typed_pointer(candidate.method.target, work) == Some(pointer));
+        if candidates.is_empty() {
+            return Some(std::ops::ControlFlow::Continue(()));
+        }
+        if candidates.iter().any(|candidate| !candidate.is_known) {
+            return None;
+        }
+        let method = self.selected_method(at, &candidates, work)?;
+        Some(std::ops::ControlFlow::Break(
+            self.reached(at.0, at.1, method, work)?,
+        ))
+    }
+
+    fn typed_pointer(&self, method: Target<'source>, work: &mut Work) -> Option<RustStdName> {
+        let file = self.source_files.of(method)?;
+        let item = method.symbol.item_range;
+        let Binding::Found(binding) = file.binding_where(
+            RustKeyword::SelfValue.as_str(),
+            item.end.checked_sub(1)?,
+            |binding| {
+                matches!(binding.kind, StaticBindingKind::RustReceiver { .. })
+                    && item.encloses(binding.scope)
+            },
+            work,
+        ) else {
+            return None;
+        };
+        let tail = ByteRange {
+            start: binding.name.end,
+            end: item.end,
+        };
+        let written = file
+            .text(tail)?
+            .trim_start()
+            .strip_prefix(':')?
+            .split([',', ')'])
+            .next()?
+            .trim();
+        let (wrapper, arg) = written.strip_suffix('>')?.split_once('<')?;
+        if !RustKeyword::SelfType.matches(arg.trim()) {
+            return None;
+        }
+        let range = subrange(file, tail, wrapper.trim())?;
+        self.pointer_kind((file, range), work)
+    }
+
     /// The methods `member` of `owner` itself.
     fn own_methods(
         &self,
@@ -306,7 +404,9 @@ impl<'source> Namespaces<'source> {
     ) -> Option<Choice<'source>> {
         let kind = self.written_self(visible.method.target, work);
         if kind == Some(SelfKind::Absent)
-            || (visible.method.is_default() && kind == Some(SelfKind::Other))
+            || (kind == Some(SelfKind::Other)
+                && (visible.method.is_default()
+                    || self.typed_pointer(visible.method.target, work).is_some()))
         {
             return None;
         }
@@ -389,6 +489,12 @@ impl<'source> Namespaces<'source> {
         match file.binding(name, value.start, is_value_binding, work) {
             Binding::Found(binding) => match binding.kind {
                 StaticBindingKind::RustValue { initializer, .. } => Some(Step::Next(initializer)),
+                StaticBindingKind::Shadow => {
+                    let selected = self.pattern_type(file, binding, work)?;
+                    read.references.extend(selected.references);
+                    read.is_held = self.type_behind(selected.written, work)?.named.is_none();
+                    Some(Step::Settled)
+                }
                 StaticBindingKind::RustReceiver { type_path } => {
                     self.bound_step((file, type_path), binding, read, work)
                 }
@@ -513,7 +619,7 @@ impl<'source> Namespaces<'source> {
 
 /// The references a receiver has in front of `Self`; `None` for one of another type, such as
 /// `self: Box<Self>`.
-fn form_references(form: SelfKind) -> Option<Vec<Reference>> {
+pub(super) fn form_references(form: SelfKind) -> Option<Vec<Reference>> {
     match form {
         SelfKind::Value => Some(Vec::new()),
         SelfKind::Shared => Some(vec![Reference::Shared]),

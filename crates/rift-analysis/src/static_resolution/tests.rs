@@ -1067,9 +1067,11 @@ mod rust_iterated;
 mod rust_module_paths;
 mod rust_operators;
 mod rust_passes_ahead;
+mod rust_patterns;
 mod rust_read_values;
 mod rust_source_shapes;
 mod rust_test_build;
+mod rust_trait_objects;
 mod static_lookup_shapes;
 mod typescript_paths;
 

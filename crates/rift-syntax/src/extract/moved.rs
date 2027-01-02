@@ -240,6 +240,7 @@ moved_rows! {
     StaticRustMacroCall { range, name }
     StaticRustMacroDefinition { name, item, scope }
     StaticRustOperator { token, left, right }
+    StaticRustPatternBinding { name, is_pattern, source, steps }
     StaticRustUse { range, path, scope, glob, visibility }
     StaticRustValueRead { range, pattern, plain_let }
     StaticTypeUnionBranch { owner, union, branch }

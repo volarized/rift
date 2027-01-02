@@ -6,6 +6,7 @@ mod heritage_edges;
 mod javascript;
 mod python_edges;
 mod rust;
+pub use rust::{StaticRustPatternBinding, StaticRustPatternSource, StaticRustPatternStep};
 
 pub(crate) use body_shift::{BodyShift, text as text_at};
 pub use call_positions::{StaticCallLookup, StaticCallMatch};
@@ -1282,6 +1283,8 @@ pub struct StaticFactsParts {
     pub rust_branch_values: Vec<(ByteRange, Vec<ByteRange>)>,
     /// Rust operators with a readable left operand that is no literal.
     pub rust_operators: Vec<StaticRustOperator>,
+    /// Rust pattern paths and complete annotations, retained before releasing the tree.
+    pub rust_pattern_bindings: Vec<StaticRustPatternBinding>,
 }
 
 crate::extract::row_lists! {
@@ -1372,6 +1375,7 @@ crate::extract::row_lists! {
         closure_calls,
         rust_branch_values,
         rust_operators,
+        rust_pattern_bindings,
     } values {
         javascript_module_syntax,
         javascript_module_statement,
@@ -2015,6 +2019,15 @@ impl StaticFacts {
         &self.0.rust_operators
     }
 
+    /// All paths to the canonical pattern binding named at `name`.
+    #[must_use]
+    pub fn rust_pattern_bindings(&self, name: ByteRange) -> &[StaticRustPatternBinding] {
+        let rows = &self.0.rust_pattern_bindings;
+        let begin = rows.partition_point(|row| row.name < name);
+        let end = rows.partition_point(|row| row.name <= name);
+        &rows[begin..end]
+    }
+
     /// Rust use paths with their captured group components.
     #[must_use]
     pub fn rust_uses(&self) -> &[StaticRustUse] {
@@ -2434,6 +2447,12 @@ impl StaticFacts {
             )
             .chain(
                 self.0
+                    .rust_pattern_bindings
+                    .iter()
+                    .map(|row| vector_capacity(&row.steps)),
+            )
+            .chain(
+                self.0
                     .jvm_arguments
                     .iter()
                     .map(|(_, arguments)| vector_capacity(arguments)),
@@ -2536,6 +2555,7 @@ impl StaticFacts {
             vector_capacity(&self.0.closure_calls),
             vector_capacity(&self.0.rust_branch_values),
             vector_capacity(&self.0.rust_operators),
+            vector_capacity(&self.0.rust_pattern_bindings),
         ]
         .into_iter()
         .fold(0, usize::saturating_add)
@@ -2632,6 +2652,7 @@ impl StaticFacts {
             self.closure_calls().len(),
             self.0.rust_branch_values.len(),
             self.rust_operators().len(),
+            self.0.rust_pattern_bindings.len(),
         ];
         if lengths
             .into_iter()
@@ -2724,6 +2745,12 @@ impl StaticFacts {
                 .all(valid)
             && self.rust_macro_ranges_valid(valid)
             && self.rust_operators_valid(valid)
+            && self.0.rust_pattern_bindings.is_sorted()
+            && self
+                .0
+                .rust_pattern_bindings
+                .iter()
+                .all(|row| row.valid(valid, limits.syntax_elements_max()))
             && self.rust_field_sites().iter().all(|site| {
                 valid(site.owner)
                     && valid(site.field)
@@ -3648,6 +3675,7 @@ impl<'source> Capture<'source> {
         match self.grammar {
             Grammar::Rust(_, _, unread, macros) => {
                 rust::Kinds::close_unread(unread, &mut self.facts.0);
+                self.facts.0.rust_pattern_bindings.sort_unstable();
                 self.facts.0.rust_file_prelude = macros.shadowed();
                 self.facts.0.rust_crate_prelude = macros.crate_shadowed();
             }

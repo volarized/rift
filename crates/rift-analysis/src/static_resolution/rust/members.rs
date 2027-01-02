@@ -15,7 +15,7 @@ use std::sync::Arc;
 use get_size2::GetSizeTracker;
 use rift_core::ProjectPath;
 use rift_protocol::retained_arc_material;
-use rift_syntax::{RustSymbolKind, StaticInherentImpl};
+use rift_syntax::StaticInherentImpl;
 
 use super::super::replay::askers::Form;
 use super::edited_bodies::EditedBodies;
@@ -239,10 +239,19 @@ impl FileOwners {
         let provided = self.provided.iter().map(|kept| {
             size_of::<Kept>()
                 .saturating_add(kept.owner.heap_bytes())
+                .saturating_add(kept.implementation.bytes())
+                .saturating_add(size_of_val(kept.additional.as_slice()))
                 .saturating_add(
-                    kept.implementation
-                        .bytes()
-                        .saturating_sub(size_of::<super::trait_implementations::Implementation>()),
+                    kept.additional
+                        .iter()
+                        .map(|(key, _)| key.bytes())
+                        .sum::<usize>(),
+                )
+                .saturating_add(
+                    kept.pointers
+                        .iter()
+                        .map(|key| key.bytes() + size_of::<PathKey>())
+                        .sum::<usize>(),
                 )
         });
         implementations
@@ -255,8 +264,6 @@ impl FileOwners {
 /// The types the fields and callables of one file name, by the places of its declarations.
 #[derive(Clone, Debug, Default)]
 pub(super) struct TypeRows {
-    /// Applicable traits of implementations for types outside the project.
-    pub(super) iterator_traits: Box<[TypePlace]>,
     /// The fields and callables, read in the own crate of the file.
     pub(super) own: ReadRows,
     /// The same in each other crate that compiles the file, by its position among the crate
@@ -299,26 +306,6 @@ impl Named {
         for place in places.collect::<BTreeSet<_>>() {
             implementations[place] = namespaces.implemented_type(file, &written[place], &mut work);
         }
-        let mut iterator_traits = Vec::new();
-        for implementation in written {
-            if file.conditional(implementation.type_path)
-                || namespaces
-                    .type_behind((file, implementation.type_path), &mut work)
-                    .and_then(|behind| behind.named)
-                    .is_some()
-            {
-                continue;
-            }
-            for edge in file.heritage_from(implementation.type_path) {
-                if let Some(target) = namespaces
-                    .edge_type_target(file, edge.target, &mut work)
-                    .filter(|target| RustSymbolKind::Trait.matches(target.symbol.kind))
-                    && let Some(place) = TypePlace::capture((target, None), namespaces.sources())
-                {
-                    iterator_traits.push(place);
-                }
-            }
-        }
         let own = ReadRows::of(namespaces, file, &mut work);
         let contexts = context_rows(namespaces, file, opening, &mut work);
         let others = namespaces.placed.get(file.document.path.as_str());
@@ -337,7 +324,6 @@ impl Named {
                 placed: methods.into(),
             },
             rows: TypeRows {
-                iterator_traits: iterator_traits.into(),
                 own,
                 contexts,
                 placed: read.into(),
@@ -374,7 +360,6 @@ impl TypeRows {
     fn has_moved(&self, bodies: &EditedBodies) -> bool {
         self.owners()
             .filter_map(TypeOwner::place)
-            .chain(self.iterator_traits.iter())
             .any(|place| bodies.place(place.file.as_str(), place.ordinal) != Some(place.ordinal))
     }
 
@@ -388,9 +373,6 @@ impl TypeRows {
                 place.ordinal = bodies.place(place.file.as_str(), place.ordinal)?;
             }
         }
-        for place in &mut rows.iterator_traits {
-            place.ordinal = bodies.place(place.file.as_str(), place.ordinal)?;
-        }
         Some(rows)
     }
 
@@ -401,13 +383,6 @@ impl TypeRows {
             .fold(self.own.heap_bytes(), usize::saturating_add)
             .saturating_add(size_of_val(self.contexts.as_ref()))
             .saturating_add(size_of_val(self.placed.as_ref()))
-            .saturating_add(size_of_val(self.iterator_traits.as_ref()))
-            .saturating_add(
-                self.iterator_traits
-                    .iter()
-                    .map(TypePlace::bytes)
-                    .sum::<usize>(),
-            )
     }
 }
 

@@ -4,7 +4,9 @@ mod imports;
 pub(super) use imports::IMPORT_STEPS;
 mod macro_scopes;
 mod macros;
+mod patterns;
 mod references;
+pub use patterns::{StaticRustPatternBinding, StaticRustPatternSource, StaticRustPatternStep};
 mod values;
 
 pub(crate) use macros::holds_binding_macro;
@@ -39,6 +41,7 @@ pub(super) struct Kinds {
     generic_type: u16,
     reference_type: u16,
     tuple_type: u16,
+    trait_types: [u16; 3],
     unit_type: u16,
     self_parameter: u16,
     self_value: u16,
@@ -50,6 +53,7 @@ pub(super) struct Kinds {
     field_declaration: u16,
     value_items: [u16; 2],
     struct_item: u16,
+    enum_item: u16,
     tuple_fields: u16,
     foreign_item: u16,
     function_type: u16,
@@ -230,6 +234,7 @@ fn resolve_kinds() -> Kinds {
         generic_type: id(K::GenericType),
         reference_type: id(K::ReferenceType),
         tuple_type: id(K::TupleType),
+        trait_types: [id(K::AbstractType), id(K::DynamicType), id(K::BoundedType)],
         unit_type: id(K::UnitType),
         self_parameter: id(K::SelfParameter),
         self_value: id(K::SelfValue),
@@ -241,6 +246,7 @@ fn resolve_kinds() -> Kinds {
         field_declaration: id(K::FieldDeclaration),
         value_items: [id(K::ConstItem), id(K::StaticItem)],
         struct_item: id(K::StructItem),
+        enum_item: id(K::EnumItem),
         tuple_fields: id(K::OrderedFieldDeclarationList),
         foreign_item: id(K::ForeignModItem),
         function_type: id(K::FunctionType),
@@ -366,6 +372,7 @@ impl Kinds {
         macros: &mut Macros<'source>,
     ) -> Result<(), RiftError> {
         let syntax_element = visited.syntax_element();
+        let bindings_start = facts.bindings.len();
         let id = syntax_element.kind_id();
         if id == self.macro_definition {
             self.record_macro_definition(visited, source, macros)?;
@@ -404,6 +411,8 @@ impl Kinds {
                 .is_some_and(|parent| parent.syntax_element().kind_id() == self.closure_parameters)
         {
             self.record_closure_argument(visited, facts)?;
+        } else if id == self.trait_item {
+            self.record_supertraits(syntax_element, source, facts)?;
         } else if id == self.functions[0] {
             self.record_item_binding(syntax_element, visited, facts)?;
             self.record_return(syntax_element, facts)?;
@@ -448,6 +457,7 @@ impl Kinds {
         } else if id == self.parameters || id == self.closure_parameters {
             self.record_patterns(visited, facts)?;
         }
+        self.record_pattern_values(syntax_element, source, bindings_start, facts)?;
         Ok(())
     }
 
@@ -970,6 +980,8 @@ impl Kinds {
                     self.functions[1],
                     self.impl_item,
                     self.trait_item,
+                    self.struct_item,
+                    self.enum_item,
                     self.type_item,
                 ],
             )
@@ -1014,6 +1026,51 @@ impl Kinds {
         Ok(())
     }
 
+    /// Keeps the bounds at a trait's name for method lookup through its supertraits.
+    fn record_supertraits(
+        &self,
+        element: Node<'_>,
+        source: &str,
+        facts: &mut StaticFactsParts,
+    ) -> Result<(), RiftError> {
+        let Some(name) = element.child_by_field_id(self.name) else {
+            return Ok(());
+        };
+        let mut lists = element
+            .child_by_field_id(self.bounds)
+            .into_iter()
+            .collect::<Vec<_>>();
+        let mut cursor = element.walk();
+        for clause in element.named_children(&mut cursor) {
+            if clause.kind_id() != K::WhereClause.id() {
+                continue;
+            }
+            let mut cursor = clause.walk();
+            for predicate in clause.named_children(&mut cursor) {
+                let left = predicate.child_by_field_id(self.left);
+                if left
+                    .and_then(|left| source.get(left.byte_range()))
+                    .is_some_and(|left| RustKeyword::SelfType.matches(left))
+                {
+                    lists.extend(predicate.child_by_field_id(self.bounds));
+                }
+            }
+        }
+        for bounds in lists {
+            let mut cursor = bounds.walk();
+            for bound in bounds.named_children(&mut cursor) {
+                if !self.non_method_bounds.contains(&bound.kind_id()) && !bound.is_extra() {
+                    facts.heritage_edges.push(super::HeritageEdge {
+                        from: byte_range(name)?,
+                        target: byte_range(bound)?,
+                        kind: rift_protocol::read::EdgeKind::Extends,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn named_type<'tree>(&self, mut element: Node<'tree>) -> Option<Node<'tree>> {
         element = crate::rust::implemented_type(element);
         // Each step follows one grammar child, bounded by the captured syntax depth.
@@ -1027,7 +1084,9 @@ impl Kinds {
                 self.tuple_type,
                 self.unit_type,
             ]
-            .contains(&element.kind_id()))
+            .into_iter()
+            .chain(self.trait_types)
+            .any(|kind| kind == element.kind_id()))
         .then_some(element)
     }
 

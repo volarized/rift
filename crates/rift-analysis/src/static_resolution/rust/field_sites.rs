@@ -34,7 +34,7 @@ impl<'source> Index<'source> {
 }
 
 impl<'source> Namespaces<'source> {
-    fn field_site_target(
+    pub(super) fn field_site_target(
         &self,
         file: &File<'source>,
         site: StaticRustFieldSite,
@@ -95,7 +95,7 @@ impl<'source> Namespaces<'source> {
             })
     }
 
-    fn pattern_field_owner(
+    pub(super) fn pattern_field_owner(
         &self,
         file: &File<'source>,
         site: StaticRustFieldSite,
@@ -114,7 +114,7 @@ impl<'source> Namespaces<'source> {
         let enumeration = self
             .lookup(file, position, parent, Namespace::Type, work)
             .filter(|target| RustSymbolKind::Enum.matches(target.symbol.kind))?;
-        let mut variant = self.key_path(enumeration)?;
+        let mut variant = self.reader_path(file, position, enumeration)?;
         variant.push(name.clone());
         self.item(TableName::Values, &variant)
             .target()

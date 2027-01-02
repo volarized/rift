@@ -14,12 +14,15 @@ mod iterated;
 mod late;
 mod local_crates;
 mod macro_calls;
+mod trait_objects;
 pub(super) use macro_calls::admit_macro_imports;
 mod member_changes;
 mod member_rows;
 mod members;
 mod module_selection;
 mod operators;
+mod patterns;
+mod pointer_methods;
 mod receiver_owners;
 mod receivers;
 mod reference_owners;
@@ -166,8 +169,6 @@ pub(super) struct Namespaces<'source> {
     /// The implementation owners `&T` and `&mut T` of each nominal type `T`, one for each
     /// path their methods lie at.
     reference_owners: Table<DeclarationKey<'source>, Vec<Target<'source>>>,
-    /// The traits that declare a method with the name of a [`rift_syntax::RustIteratorMethod`].
-    iterator_traits: Table<String, Vec<Target<'source>>>,
     /// The crate root of each crate name and each target crate key: `None` when library
     /// roots of several packages share the name.
     crate_roots: BTreeMap<String, Option<&'source str>>,
@@ -217,7 +218,6 @@ impl Default for Namespaces<'_> {
             local_deref: Table::new(TableName::LocalDeref),
             referents: Table::new(TableName::Referents),
             reference_owners: Table::new(TableName::ReferenceOwners),
-            iterator_traits: Table::new(TableName::IteratorTraits),
             crate_roots: BTreeMap::new(),
             single_roots: Table::new(TableName::CrateRoots),
             crate_keys: Table::new(TableName::CrateKeys),
@@ -347,15 +347,18 @@ impl<'source> GlobTarget<'source> {
     }
 }
 
+/// The path in the reader's build, and the head a glob already resolved.
+type ResolvedPath<'source> = (Vec<String>, Option<(Target<'source>, ReadCrate<'source>)>);
+
 /// A declaration found below a glob-imported head, in the crate that glob import ends in
 /// unless the rest of the path leaves the crate `reader` that reads it.
 fn ended_through<'source>(
     reader: ReadCrate<'source>,
-    imported: Option<ReadCrate<'source>>,
+    imported: Option<(Target<'source>, ReadCrate<'source>)>,
     (target, ended): (Target<'source>, ReadCrate<'source>),
 ) -> (Target<'source>, ReadCrate<'source>) {
     let ended = match imported {
-        Some(imported) if ended == reader => imported,
+        Some((_, imported)) if ended == reader => imported,
         _ => ended,
     };
     (target, ended)
@@ -401,7 +404,6 @@ impl<'source> Namespaces<'source> {
             TableName::LocalDeref => &self.local_deref,
             TableName::Referents => &self.referents,
             TableName::ReferenceOwners => &self.reference_owners,
-            TableName::IteratorTraits => &self.iterator_traits,
             TableName::Imports => &*self.imports,
             TableName::CrateRoots => &self.single_roots,
             TableName::CrateKeys => &self.crate_keys,
@@ -526,6 +528,13 @@ impl<'source> Namespaces<'source> {
             return self.available(target).then_some(read(target));
         }
         let (path, imported) = self.resolved_path_in_crate(file, range.start, &parts, work)?;
+        // A public re-export can name a type in a private module. The glob
+        // has already checked its visibility at the import.
+        if parts.len() == 1
+            && let Some((target, ended)) = imported
+        {
+            return Some(NamedType::Item(target, ended));
+        }
         let found = self.lookup_in_crate(file, range.start, &path, Namespace::Type, work);
         Some(match found {
             Some(found) => {
@@ -1200,8 +1209,6 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<()> {
         let mut owners = reference_owners::OwnersByPath::new();
-        let mut iterator_implementations = BTreeSet::new();
-        let mut iterator_traits: BTreeMap<String, Vec<Target<'source>>> = BTreeMap::new();
         for (&path, file) in files
             .iter()
             .filter(|(_, file)| file.language == Some(ShippedLanguage::Rust))
@@ -1213,25 +1220,6 @@ impl<'source> Namespaces<'source> {
                 for implementation in file.facts.inherent_impls() {
                     self.index_local_deref(file, implementation, &traits, work);
                 }
-            }
-            if let Some(rows) = self.types.rows(path) {
-                for place in &rows.iterator_traits {
-                    if let Some(bound) = place.bind(self.sources()) {
-                        let declared = bound.owner;
-                        iterator_implementations.insert(declaration_key(
-                            declared.file.path.as_str(),
-                            declared.symbol,
-                        ));
-                    }
-                }
-            }
-            for &(method, ordinal) in &headers.iterator_methods {
-                let declaring = Target {
-                    file: file.document,
-                    symbol: &file.document.facts.symbols()[ordinal],
-                };
-                let traits = iterator_traits.entry(method.as_str().to_owned());
-                traits.or_default().push(declaring);
             }
             for reference in &headers.reference_owners {
                 let owner = Target {
@@ -1257,15 +1245,6 @@ impl<'source> Namespaces<'source> {
                 }
             }
         }
-        for traits in iterator_traits.values_mut() {
-            traits.retain(|declared| {
-                iterator_implementations.contains(&declaration_key(
-                    declared.file.path.as_str(),
-                    declared.symbol,
-                ))
-            });
-        }
-        self.iterator_traits.set_rows(iterator_traits);
         self.set_reference_owners(owners);
         Some(())
     }
@@ -1925,7 +1904,7 @@ impl<'source> Namespaces<'source> {
             && binding.kind == StaticBindingKind::RustTypeParameter
         {
             return self
-                .bound_member(file, position, binding, member, work)
+                .bound_member(file, (position, None), binding, member, work)
                 .map(read);
         }
         let (path, imported) = self.resolved_path_in_crate(file, position, &parts, work)?;
@@ -2563,7 +2542,7 @@ impl<'source> Namespaces<'source> {
         position: u64,
         parts: &[&str],
         work: &mut Work,
-    ) -> Option<(Vec<String>, Option<ReadCrate<'source>>)> {
+    ) -> Option<ResolvedPath<'source>> {
         let read = |path| Some((path, None));
         let (head, tail) = parts.split_first()?;
         if RustKeyword::SelfType.matches(head) {
@@ -2606,9 +2585,9 @@ impl<'source> Namespaces<'source> {
         let module = self.module(file, position, work)?;
         let mut local = module.to_vec();
         local.push((*head).to_owned());
-        if let Some(target) = self.item(TableName::Types, &local).target()
+        if let Binding::Found(imported) = binding
+            && let Some(target) = self.item(TableName::Types, &local).target()
             && self.reader_path(file, position, target).as_deref() == Some(local.as_slice())
-            && let Binding::Found(imported) = binding
         {
             let namespace = self.file_module_paths(file)?;
             let scope = namespace
@@ -2642,8 +2621,8 @@ impl<'source> Namespaces<'source> {
                 _ => None,
             },
             Binding::Missing => {
-                let mut path = self.module(file, position, work)?.to_vec();
-                path.extend(parts.iter().map(|part| (*part).to_owned()));
+                let mut path = local;
+                path.extend(tail.iter().map(|part| (*part).to_owned()));
                 if !self.has_item(TableName::Types, &path)
                     && !self.has_item(TableName::Values, &path)
                     && let Some((target, ended)) = self
@@ -2652,7 +2631,7 @@ impl<'source> Namespaces<'source> {
                 {
                     let mut path = self.reader_path(file, position, target)?;
                     path.extend(tail.iter().map(|part| (*part).to_owned()));
-                    return Some((path, Some(ended)));
+                    return Some((path, Some((target, ended))));
                 }
                 read(path)
             }
@@ -2800,6 +2779,8 @@ impl<'source> Namespaces<'source> {
 
     /// A declaration's qualified path under its file's own crate key.
     fn key_path(&self, target: Target<'source>) -> Option<Vec<String>> {
+        #[cfg(test)]
+        call_admission_tests::KEY_PATHS.set(call_admission_tests::KEY_PATHS.get() + 1);
         let source = target.file.path.as_str();
         let mut path = target.admitted_path()?;
         let key = match self.shared_module(target) {
@@ -3594,6 +3575,65 @@ mod call_admission_tests {
 
     std::thread_local! {
         pub(super) static PREFIXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static KEY_PATHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static TYPE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn with_crate(source: &str, check: impl for<'a> Fn(&Namespaces<'a>, &super::File<'a>)) {
+        use crate::static_resolution::{resolve_by, tests::resolution_by};
+
+        let manifest = ("Cargo.toml", "[package]\nname='app'\nversion='0.1.0'\n");
+        resolution_by(
+            "rust",
+            &[("src/lib.rs", source)],
+            &[manifest],
+            &|graph, documents, input| {
+                resolve_by(graph, (documents, &[]), input, |index, _, _| {
+                    check(
+                        index.rust(),
+                        index.files.get("src/lib.rs").expect("crate root"),
+                    );
+                })
+            },
+        );
+    }
+
+    #[test]
+    fn pointer_lookup_reads_the_wrapper_once() {
+        let source = "use std::sync::Arc as Shared; struct Item; impl Item { fn go(&self) {} }
+                      fn run(a: Shared<Item>, b: Vec<Item>) { a.go(); b.go(); }";
+        with_crate(source, |namespaces, file| {
+            let calls = file.facts.calls();
+            assert_eq!(calls.len(), 2);
+            for call in calls {
+                let StaticCallee::Member { receiver, .. } = call.callee else {
+                    panic!("member call");
+                };
+                TYPE_READS.set(0);
+                let found = namespaces.pointer_method(file, receiver, "go", &mut Work::new());
+                let expected = (file.text(receiver) == Some("a")).then_some("go");
+                assert_eq!(
+                    found.map(|(method, _)| method.symbol.name.as_str()),
+                    expected
+                );
+                assert_eq!(TYPE_READS.get(), 1);
+            }
+        });
+    }
+
+    #[test]
+    fn a_local_path_without_an_import_reads_no_competing_declaration() {
+        let source = "struct Item; fn run() { Item::go(); }";
+        with_crate(source, |namespaces, file| {
+            let position = file.facts.calls()[0].range.start;
+            KEY_PATHS.set(0);
+            let (path, imported) = namespaces
+                .resolved_path_in_crate(file, position, &["Item", "go"], &mut Work::new())
+                .expect("local path");
+            assert!(path.ends_with(&["Item".to_owned(), "go".to_owned()]));
+            assert!(imported.is_none());
+            assert_eq!(KEY_PATHS.get(), 0);
+        });
     }
 
     #[test]

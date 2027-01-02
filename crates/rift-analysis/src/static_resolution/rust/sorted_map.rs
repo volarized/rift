@@ -126,6 +126,14 @@ impl<K: Ord, V> SortedMap<K, V> {
             .saturating_sub(1)
     }
 
+    /// Starts at the first key at or after the lower bound.
+    pub(super) fn starting_at<'a>(&'a self, key: &'a K) -> impl Iterator<Item = &'a (K, V)> {
+        self.chunks[self.chunk_of(key)..]
+            .iter()
+            .flat_map(|chunk| chunk.iter())
+            .skip_while(move |(held, _)| held < key)
+    }
+
     pub(crate) fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,

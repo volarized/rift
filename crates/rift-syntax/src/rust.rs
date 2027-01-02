@@ -21,7 +21,7 @@ mod keywords;
 pub(crate) mod local_bindings;
 mod outside_body;
 pub use keywords::{
-    RustAttribute, RustIteratorMethod, RustKeyword, RustMacroName, RustOperator,
+    RustAttribute, RustIteratorMethod, RustKeyword, RustMacroName, RustOperator, RustPointerMethod,
     RustStandardDerive, RustStandardMacro, RustStdName, RustToolNamespace,
 };
 pub(crate) use outside_body::is_same_outside_body;
@@ -312,6 +312,12 @@ macro_rules! grammar_kinds {
 }
 
 grammar_kinds! {
+    /// A wildcard pattern.
+    Wildcard => "_",
+    /// A binding by reference.
+    RefToken => "ref",
+    /// Fields omitted by a pattern.
+    RemainingFieldPattern => "remaining_field_pattern",
     /// A pattern with an authored binding name.
     CapturedPattern(CAPTURED_PATTERN) => "captured_pattern",
     /// A destructuring slice pattern.
@@ -550,6 +556,10 @@ grammar_kinds! {
     TraitBounds => "trait_bounds",
     /// Grammar node `bounded_type`.
     BoundedType => "bounded_type",
+    /// A type declared through trait bounds.
+    AbstractType => "abstract_type",
+    /// A trait object type.
+    DynamicType => "dynamic_type",
     /// Grammar node `for_lifetimes`.
     ForLifetimes => "for_lifetimes",
     /// Grammar node `higher_ranked_trait_bound`.
@@ -667,6 +677,8 @@ fn grammar_kind_ids() -> &'static (Vec<u16>, Vec<Option<RustGrammarSyntaxKind>>)
                     !matches!(
                         kind,
                         RustGrammarSyntaxKind::Equals
+                            | RustGrammarSyntaxKind::Wildcard
+                            | RustGrammarSyntaxKind::RefToken
                             | RustGrammarSyntaxKind::Semicolon
                             | RustGrammarSyntaxKind::Comma
                             | RustGrammarSyntaxKind::OpenParen

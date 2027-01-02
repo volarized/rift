@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 
 use rift_syntax::{ByteRange, RustStdName, RustSymbolKind, StaticBindingKind, StaticRustUse};
 
+use super::receiver_owners::PreludeName;
 use super::receivers::{
     Reference, UndeclaredType, argument_ranges, arguments_after, split_references, subrange,
 };
@@ -45,6 +46,13 @@ const TRIED: [RustStdName; 3] = [
 /// A type where it is written.
 pub(super) type Written<'index, 'source> = (&'index File<'source>, ByteRange);
 
+/// Which operation follows a value's written type.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WrittenUse {
+    Try,
+    Method,
+}
+
 /// What a type names, with the crate its path ends in; `None` where no selected source
 /// declares it.
 type Named<'source> = Option<(Target<'source>, ReadCrate<'source>)>;
@@ -70,8 +78,8 @@ struct AliasUse<'index, 'source> {
 
 /// A written type, with the uses of the aliases it is written in, the innermost last.
 #[derive(Clone)]
-struct BehindAliases<'index, 'source> {
-    written: Written<'index, 'source>,
+pub(super) struct BehindAliases<'index, 'source> {
+    pub(super) written: Written<'index, 'source>,
     aliases: Vec<AliasUse<'index, 'source>>,
     /// The places of these uses.
     open: BTreeSet<(&'index str, ByteRange)>,
@@ -82,7 +90,7 @@ fn place<'index>((file, range): Written<'index, '_>) -> (&'index str, ByteRange)
 }
 
 impl<'index, 'source> BehindAliases<'index, 'source> {
-    const fn new(written: Written<'index, 'source>) -> Self {
+    pub(super) const fn new(written: Written<'index, 'source>) -> Self {
         Self {
             written,
             aliases: Vec::new(),
@@ -92,18 +100,27 @@ impl<'index, 'source> BehindAliases<'index, 'source> {
 
     /// Goes on with the argument where the type is a parameter of the innermost alias, and
     /// tells whether it is one. `None` for a parameter whose argument is not known.
-    fn take_argument(&mut self) -> Option<bool> {
+    fn take_argument(&mut self, work: &mut Work) -> Option<bool> {
         let (file, range) = self.written;
         let name = file.text(range)?;
         let Some(alias) = self.aliases.last_mut() else {
             return Some(false);
         };
         let declared = alias.declared;
-        let mut parameters = alias.parameters.iter();
-        let Some(position) = parameters.position(|parameter| {
-            let written = declared.text(*parameter);
-            written.is_some_and(|written| parameter_name(written) == name)
-        }) else {
+        if file.document.path != declared.document.path || alias.parameters.is_empty() {
+            return Some(false);
+        }
+        let Binding::Found(binding) = file.binding(name, range.start, is_type_binding, work) else {
+            return Some(false);
+        };
+        if binding.kind != StaticBindingKind::RustTypeParameter {
+            return Some(false);
+        }
+        let Some(position) = alias
+            .parameters
+            .iter()
+            .position(|parameter| parameter.encloses(binding.name))
+        else {
             return Some(false);
         };
         let used = alias.used?;
@@ -143,6 +160,13 @@ impl<'index, 'source> BehindAliases<'index, 'source> {
         Some(())
     }
 
+    fn take_first_argument(&mut self, work: &mut Work) -> Option<()> {
+        let (file, range) = self.written;
+        let arguments = argument_ranges(file, arguments_after(file, range, work)?)?;
+        self.written = (file, *arguments.first()?);
+        Some(())
+    }
+
     /// Goes on with the element type of a slice or an array, and tells whether it is one.
     fn enter_elements(&mut self) -> bool {
         let (file, range) = self.written;
@@ -156,6 +180,149 @@ impl<'index, 'source> BehindAliases<'index, 'source> {
 }
 
 impl<'source> Namespaces<'source> {
+    /// The first package method reached through a resolved standard pointer type.
+    pub(super) fn pointer_method(
+        &self,
+        file: &File<'source>,
+        receiver: ByteRange,
+        member: &str,
+        work: &mut Work,
+    ) -> Option<(Target<'source>, ReadCrate<'source>)> {
+        let (written, tries) = self.written_type(file, receiver, WrittenUse::Method, work)?;
+        let mut behind = BehindAliases::new(written);
+        for _ in 1..tries {
+            self.take_tried(&mut behind, work)?;
+        }
+        let mut crossed = false;
+        for _ in 0..ALIASES_FOLLOWED_MAX {
+            work.charge();
+            let (references, named) = self.follow_aliases(&mut behind, work)?;
+            if let Some((owner, declared)) = named {
+                if crossed && !structural_owner(owner) {
+                    let site = if behind.written.0.document.path == file.document.path {
+                        super::receivers::ArgumentSite::Owner(behind.written.1)
+                    } else {
+                        super::receivers::ArgumentSite::Unknown
+                    };
+                    return self
+                        .method_at_references(
+                            (file, receiver.start, site),
+                            (owner, member),
+                            &references,
+                            work,
+                        )
+                        .map(|method| (method, declared));
+                }
+                // A wrapper's project methods already participated in the first lookup.
+                let mut path = self.reader_path(file, receiver.start, owner)?;
+                path.push(member.to_owned());
+                if !self.methods_at(&path).is_empty() || !structural_owner(owner) {
+                    return None;
+                }
+            }
+            if Self::has_written_trait_bounds(behind.written) {
+                let read = (!crossed).then(|| self.value_references(file, receiver, work));
+                let forms = read
+                    .as_ref()
+                    .and_then(super::reference_owners::ValueReferences::known)
+                    .unwrap_or(&references);
+                return self.pointer_trait_method(file, receiver, member, &behind, forms, work);
+            }
+            let pointer = self.pointer_kind(behind.written, work)?;
+            behind.take_first_argument(work)?;
+            let mut target_type = behind.clone();
+            let (inner, named) = self.follow_aliases(&mut target_type, work)?;
+            let target = named.map(|(owner, _)| owner);
+            let at = (file, receiver.start);
+            if self.pointer_project_method(at, pointer, member, target, work) {
+                return None;
+            }
+            if let Some((owner, ended)) = named
+                && inner.is_empty()
+                && !structural_owner(owner)
+            {
+                let site = if target_type.written.0.document.path == file.document.path {
+                    super::receivers::ArgumentSite::Owner(target_type.written.1)
+                } else {
+                    super::receivers::ArgumentSite::Unknown
+                };
+                if let std::ops::ControlFlow::Break(method) = self.typed_pointer_method(
+                    (file, receiver.start, site),
+                    (owner, member),
+                    pointer,
+                    work,
+                )? {
+                    // A borrowed wrapper may have an earlier match of its own.
+                    if !references.is_empty()
+                        && self.pointer_standard_method(at, pointer, member, target, work)
+                    {
+                        return None;
+                    }
+                    return Some((method, ended));
+                }
+            }
+            if !boxed_object_clone(pointer, member, &inner, target_type.written)?
+                && self.pointer_standard_method(
+                    (file, receiver.start),
+                    pointer,
+                    member,
+                    target,
+                    work,
+                )
+            {
+                return None;
+            }
+            crossed = true;
+        }
+        work.rust_owners.end_walk(file, "pointer types");
+        None
+    }
+
+    /// Resolve the wrapper once. A glob must name the same pointer as the written path.
+    pub(super) fn pointer_kind(
+        &self,
+        (file, range): Written<'_, 'source>,
+        work: &mut Work,
+    ) -> Option<RustStdName> {
+        let UndeclaredType::Path(path) = self.undeclared_type(file, range, work)? else {
+            return None;
+        };
+        let pointer = [
+            RustStdName::BoxPath,
+            RustStdName::RcPath,
+            RustStdName::ArcPath,
+        ]
+        .into_iter()
+        .find(|name| is_standard_path(&path, name.as_str()))?;
+        self.keeps_prelude_name((file, range), |given| given == path, work)
+            .then_some(pointer)
+    }
+
+    fn pointer_trait_method(
+        &self,
+        file: &File<'source>,
+        receiver: ByteRange,
+        member: &str,
+        behind: &BehindAliases<'_, 'source>,
+        references: &[Reference],
+        work: &mut Work,
+    ) -> Option<(Target<'source>, ReadCrate<'source>)> {
+        if !behind.aliases.is_empty()
+            && super::trait_objects::is_object_type(behind.written.0.text(behind.written.1)?)
+        {
+            // Inherent methods written on object aliases are not indexed.
+            return None;
+        }
+        self.written_trait_method(
+            (file, receiver.start),
+            behind.written,
+            member,
+            references,
+            work,
+        )
+        .map(|method| (method, ReadCrate::reader(file)))
+    }
+
     /// The owner of `tried?`.
     pub(super) fn tried_owner(
         &self,
@@ -163,7 +330,7 @@ impl<'source> Namespaces<'source> {
         tried: ByteRange,
         work: &mut Work,
     ) -> Option<ReceiverOwner<'source>> {
-        let (written, count) = self.written_type(file, tried, work)?;
+        let (written, count) = self.written_type(file, tried, WrittenUse::Try, work)?;
         let mut taken = BehindAliases::new(written);
         for _ in 0..count {
             self.take_tried(&mut taken, work)?;
@@ -254,18 +421,32 @@ impl<'source> Namespaces<'source> {
                 ..behind.clone()
             };
             // Each step leaves an alias or one of its parameters behind.
-            while argument.take_argument()? {}
+            while argument.take_argument(work)? {}
             let (declared, written) = argument.written;
             let text = declared.text(written)?;
-            if argument.aliases.iter().any(|alias| {
-                alias.parameters.iter().any(|&parameter| {
-                    declared.text(parameter).is_some_and(|parameter| {
-                        let parameter = parameter_name(parameter);
-                        text.split(|c: char| !c.is_alphanumeric() && c != '_')
-                            .any(|word| word == parameter)
-                    })
+            let mut words = text
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .filter(|word| !word.is_empty());
+            if !argument.aliases.is_empty()
+                && words.any(|word| {
+                    let Some(range) = subrange(declared, written, word) else {
+                        return true;
+                    };
+                    let Binding::Found(binding) =
+                        declared.binding(word, range.start, is_type_binding, work)
+                    else {
+                        return false;
+                    };
+                    binding.kind == StaticBindingKind::RustTypeParameter
+                        && argument.aliases.iter().any(|alias| {
+                            alias.declared.document.path == declared.document.path
+                                && alias
+                                    .parameters
+                                    .iter()
+                                    .any(|parameter| parameter.encloses(binding.name))
+                        })
                 })
-            }) {
+            {
                 work.rust_owners.end_walk(declared, "alias arguments");
                 return None;
             }
@@ -286,7 +467,7 @@ impl<'source> Namespaces<'source> {
         for _ in 0..ALIASES_FOLLOWED_MAX {
             work.charge();
             references.extend(behind.split_references()?);
-            if behind.take_argument()? {
+            if behind.take_argument(work)? {
                 continue;
             }
             let (file, range) = behind.written;
@@ -303,6 +484,46 @@ impl<'source> Namespaces<'source> {
         }
         work.rust_owners.end_walk(behind.written.0, "aliases");
         None
+    }
+
+    /// Keep the aliases enclosing a field until its pattern selects a parameter.
+    pub(super) fn pattern_references<'index>(
+        &'index self,
+        behind: &mut BehindAliases<'index, 'source>,
+        work: &mut Work,
+    ) -> Option<Vec<Reference>> {
+        Some(self.follow_aliases(behind, work)?.0)
+    }
+
+    /// Like an alias, a constructor declares its parameters in one file and
+    /// receives its arguments where the matching value's type is written.
+    pub(super) fn enter_constructor<'index>(
+        &'index self,
+        behind: &mut BehindAliases<'index, 'source>,
+        mut owner: Target<'source>,
+        work: &mut Work,
+    ) -> Option<()> {
+        let declared = self.source_files.naming(owner)?;
+        if RustSymbolKind::Variant.matches(owner.symbol.kind) {
+            owner = declared.qualified_target(owner.symbol.container.as_deref()?)?;
+            self.source_files.naming(owner)?;
+        }
+        let parameters = arguments_after(declared, owner.symbol.name_range?, work)
+            .and_then(|range| argument_ranges(declared, range))
+            .unwrap_or_default();
+        // A nongeneric constructor also starts a scope. Its fields
+        // cannot refer to a type parameter of the enclosing pattern.
+        let (file, range) = behind.written;
+        let arguments = arguments_after(file, range, work)
+            .and_then(|range| argument_ranges(file, range))
+            .unwrap_or_default();
+        behind.aliases.push(AliasUse {
+            used: Some(behind.written),
+            arguments,
+            declared,
+            parameters,
+        });
+        Some(())
     }
 
     /// The type `alias` stands for, with its use at `used`.
@@ -335,6 +556,7 @@ impl<'source> Namespaces<'source> {
         &'index self,
         file: &'index File<'source>,
         mut value: ByteRange,
+        purpose: WrittenUse,
         work: &mut Work,
     ) -> Option<(Written<'index, 'source>, usize)> {
         let mut tries = 1;
@@ -347,12 +569,17 @@ impl<'source> Namespaces<'source> {
             }
             if let Some((around, inner)) = inner_value(file, value) {
                 match around {
-                    Around::Reference(_) => return None,
-                    Around::Parentheses => {}
+                    Around::Reference(_) if purpose == WrittenUse::Try => return None,
+                    Around::Reference(_) | Around::Parentheses => {}
                     Around::Try => tries += 1,
                 }
                 value = inner;
                 continue;
+            }
+            if purpose == WrittenUse::Method
+                && let Some(field) = self.field_read(file, value, work)
+            {
+                return Some((self.field_type_text(field)?, tries));
             }
             let name = file.text(value)?;
             let Binding::Found(binding) = file.binding(name, value.start, is_value_binding, work)
@@ -364,6 +591,9 @@ impl<'source> Namespaces<'source> {
                     return Some(((file, type_path), tries));
                 }
                 StaticBindingKind::RustValue { initializer, .. } => value = initializer,
+                StaticBindingKind::Shadow => {
+                    return Some((self.pattern_type(file, binding, work)?.written, tries));
+                }
                 _ => return None,
             }
         }
@@ -456,13 +686,11 @@ impl<'source> Namespaces<'source> {
         if !self.is_among(file, range, among, work) {
             return None;
         }
-        let arguments = argument_ranges(file, arguments_after(file, range, work)?)?;
-        behind.written = (file, *arguments.first()?);
-        Some(())
+        behind.take_first_argument(work)
     }
 
     /// Whether the type at `range`, which no selected source declares, is one of `among`.
-    fn is_among(
+    pub(super) fn is_among(
         &self,
         file: &File<'source>,
         range: ByteRange,
@@ -497,13 +725,45 @@ impl<'source> Namespaces<'source> {
         let [name] = parts.as_slice() else {
             return true;
         };
-        // An item under a condition also has the name, but no row of the module.
-        if file.named(name).len() != 0 {
+        let Some(scope) = self.module_scope(file, position, work) else {
             return false;
+        };
+        let inner = work.rust_owners.import_scope(file, scope, position);
+        let test = file.rust_admission(position).test_only();
+        let known = work
+            .rust_owners
+            .prelude_name(file, scope, inner, test, name);
+        let answer = known.unwrap_or_else(|| {
+            let answer = self.read_prelude_name(file, position, name, work);
+            work.rust_owners
+                .keep_prelude_name(file, scope, inner, test, name, answer.clone());
+            answer
+        });
+        match answer {
+            PreludeName::Clear => true,
+            PreludeName::Path(path) => accepts(&path),
+            PreludeName::Unknown => false,
+        }
+    }
+
+    fn read_prelude_name(
+        &self,
+        file: &File<'source>,
+        position: u64,
+        name: &str,
+        work: &mut Work,
+    ) -> PreludeName {
+        // An item under a condition also has the name, but no row of the module.
+        if file.named(name).any(|symbol| {
+            type_name(symbol)
+                && file.visible_from(symbol.item_range, position)
+                && !file.inactive(symbol.item_range)
+        }) {
+            return PreludeName::Unknown;
         }
         let imported = file.binding(name, position, is_type_binding, work);
         if matches!(imported, Binding::Found(_)) {
-            return true;
+            return PreludeName::Clear;
         }
         let module = self.module(file, position, work);
         let imports = file
@@ -513,56 +773,149 @@ impl<'source> Namespaces<'source> {
             .filter(|import| {
                 import.scope.contains(position)
                     && !file.conditional(import.range)
-                    && self.module(file, import.range.start, &mut Work::new()) == module
+                    && file.visible_from(import.range, position)
+                    && self
+                        .module(file, import.range.start, &mut Work::new())
+                        .zip(module)
+                        .is_some_and(|(path, module)| super::test_build::same_module(path, module))
             })
             .collect::<Vec<_>>();
         if imports.len() > IMPORTS_READ_MAX {
             work.rust_owners.end_walk(file, "imports");
-            return false;
+            return PreludeName::Unknown;
         }
-        let mut gives = |import: &StaticRustUse, _: &mut Work| {
+        let mut gives = |file: &File<'source>, import: &StaticRustUse, work: &mut Work| {
             // Which names a glob of the standard library has is not known here.
             let binding = file.rust_imports().binding(import.range);
             let bound = binding.and_then(|binding| file.text(binding.name));
-            import.glob || bound.is_none_or(|bound| bound == *name)
+            if import.glob {
+                return true;
+            }
+            if bound.is_some_and(|bound| bound != name) {
+                return false;
+            }
+            let Some(path) = self.import_path(file, import.range, work) else {
+                return true;
+            };
+            // Re-exporting a function does not import a type of that name.
+            self.lookup(
+                file,
+                import.range.start,
+                &path,
+                super::Namespace::Type,
+                work,
+            )
+            .is_some()
+                || self
+                    .lookup(
+                        file,
+                        import.range.start,
+                        &path,
+                        super::Namespace::Value,
+                        work,
+                    )
+                    .is_none()
         };
         let mut globs = imports.iter().filter(|import| import.glob);
         let can_give = globs.any(|import| {
-            import.scope.contains(position) && self.glob_can_give(file, import, &mut gives, work)
+            import.scope.contains(position)
+                && self.glob_can_give(file, position, import, name, &mut gives, work)
         });
         if !can_give {
-            return true;
+            return PreludeName::Clear;
         }
-        matches!(
-            self.glob_type(file, position, name, work),
-            Some(UndeclaredType::Path(path)) if accepts(&path)
-        )
+        match self.glob_type(file, position, name, work) {
+            Some(UndeclaredType::Path(path)) => PreludeName::Path(path),
+            _ => PreludeName::Unknown,
+        }
+    }
+
+    fn glob_source<'index>(
+        &'index self,
+        file: &'index File<'source>,
+        module: &[String],
+    ) -> Option<&'index File<'source>> {
+        if self.has_module(file, module) {
+            return Some(file);
+        }
+        let other = self.glob_module_file(module)?;
+        self.has_module(other, module).then_some(other)
     }
 
     /// Whether the glob `import` can give what `gives` tells of an import. It is asked for
-    /// each import of a module of `file`, as the one around `mod tests { use super::*; }`,
-    /// and for a glob of the standard library. The items the module declares are left to the
-    /// caller. Any other module can give anything.
+    /// each import of a selected module, including a module in another source file.
+    /// Runtime modules without selected source remain unknown.
     pub(super) fn glob_can_give(
         &self,
         file: &File<'source>,
+        position: u64,
         import: &StaticRustUse,
-        gives: &mut dyn FnMut(&StaticRustUse, &mut Work) -> bool,
+        name: &str,
+        gives: &mut dyn FnMut(&File<'source>, &StaticRustUse, &mut Work) -> bool,
         work: &mut Work,
     ) -> bool {
         let mut read = BTreeSet::new();
-        let mut open = vec![import];
-        while let Some(import) = open.pop() {
+        let test = file.rust_admission(position).test_only();
+        let visible = |file: &File<'source>, range: ByteRange| {
+            let item = file.rust_admission(range.start);
+            if test {
+                item.test != Some(false)
+            } else {
+                item.normal != Some(false)
+            }
+        };
+        let Some(reader) = self.module(file, position, work) else {
+            return true;
+        };
+        let mut open = vec![(file, import)];
+        while let Some((file, import)) = open.pop() {
             if is_of_runtime(file, import) {
-                if gives(import, work) {
+                if gives(file, import, work) {
                     return true;
                 }
                 continue;
             }
-            let module = self.import_path(file, import.range, work);
-            let Some(module) = module.filter(|module| self.has_module(file, module)) else {
+            let Some(mut module) = self.import_path(file, import.range, work) else {
                 return true;
             };
+            if test {
+                super::test_build::in_test(&mut module);
+            }
+            if self
+                .lookup(
+                    file,
+                    import.range.start,
+                    &module,
+                    super::Namespace::Type,
+                    work,
+                )
+                .is_some_and(|target| RustSymbolKind::Enum.matches(target.symbol.kind))
+            {
+                continue;
+            }
+            let Some(module_file) = self.glob_source(file, &module) else {
+                return true;
+            };
+            let Some(paths) = self.file_module_paths(module_file) else {
+                return true;
+            };
+            let base = if test { &paths.test_base } else { &paths.base };
+            let Some(inline) = module.strip_prefix(base.as_slice()) else {
+                return true;
+            };
+            let qualified = inline
+                .iter()
+                .map(String::as_str)
+                .chain([name])
+                .collect::<Vec<_>>()
+                .join("::");
+            if module_file.named(&qualified).any(|symbol| {
+                type_name(symbol)
+                    && visible(module_file, symbol.item_range)
+                    && super::namespace_visible(reader, &module, symbol.visibility.as_deref())
+            }) {
+                return true;
+            }
             if read.contains(&module) {
                 continue;
             }
@@ -570,14 +923,27 @@ impl<'source> Namespaces<'source> {
                 work.rust_owners.end_walk(file, "glob imports");
                 return true;
             }
-            for import in file.facts.rust_uses() {
+            if module_file.facts.rust_uses().len() > IMPORTS_READ_MAX {
+                work.rust_owners.end_walk(module_file, "imports");
+                return true;
+            }
+            for import in module_file.facts.rust_uses() {
                 work.charge();
-                if self.module(file, import.range.start, work) != Some(module.as_slice()) {
+                if !visible(module_file, import.range)
+                    || !super::namespace_visible(
+                        reader,
+                        &module,
+                        import.visibility.and_then(|range| module_file.text(range)),
+                    )
+                    || !self
+                        .module(module_file, import.range.start, work)
+                        .is_some_and(|path| super::test_build::same_module(path, &module))
+                {
                     continue;
                 }
                 if import.glob {
-                    open.push(import);
-                } else if gives(import, work) {
+                    open.push((module_file, import));
+                } else if gives(module_file, import, work) {
                     return true;
                 }
             }
@@ -586,13 +952,73 @@ impl<'source> Namespaces<'source> {
         false
     }
 
+    /// The source selected at a module base, with missing and changed rows recorded.
+    fn glob_module_file(&self, module: &[String]) -> Option<&File<'source>> {
+        let row = self.stated.row(super::TableName::Bases, module);
+        super::super::replay::lookups::record_row(
+            super::TableName::Bases.into(),
+            module,
+            row.map(super::stated_rows::address),
+            |state| {
+                for by in row.into_iter().flat_map(|(_, by)| by.as_slice()) {
+                    state(by.path.as_str());
+                }
+            },
+        );
+        if let Some((_, by)) = row {
+            let by = by.named()?;
+            return self.source_files.names(by.path.as_str());
+        }
+        if let Some(plain) = super::test_build::normal(module)
+            && let Some(file) = self.glob_module_file(&plain)
+        {
+            return Some(file);
+        }
+        let target = self.item(super::TableName::Types, module).target()?;
+        (RustSymbolKind::Module.matches(target.symbol.kind) && target.symbol.body_range.is_some())
+            .then(|| self.source_files.names(target.file.path.as_str()))
+            .flatten()
+    }
+
     /// Whether the items of `module` are written in `file`.
     fn has_module(&self, file: &File<'source>, module: &[String]) -> bool {
         self.file_module_paths(file).is_some_and(|modules| {
             let mut inline = modules.inline.iter();
-            modules.base == module || inline.any(|inline| inline.path == module)
+            super::test_build::same_module(&modules.base, module)
+                || inline.any(|inline| super::test_build::same_module(&inline.path, module))
         })
     }
+}
+
+fn boxed_object_clone(
+    pointer: RustStdName,
+    member: &str,
+    inner: &[Reference],
+    written: Written<'_, '_>,
+) -> Option<bool> {
+    // Clone requires Sized. An unsized trait object cannot satisfy
+    // the target obligation for Box's Clone implementation.
+    Some(
+        pointer == RustStdName::BoxPath
+            && inner.is_empty()
+            && matches!(
+                rift_syntax::RustPointerMethod::parse(member),
+                Some(
+                    rift_syntax::RustPointerMethod::Clone
+                        | rift_syntax::RustPointerMethod::CloneFrom
+                        | rift_syntax::RustPointerMethod::CloneInto
+                        | rift_syntax::RustPointerMethod::ToOwned
+                )
+            )
+            && super::trait_objects::is_object_type(written.0.text(written.1)?),
+    )
+}
+
+fn type_name(symbol: &rift_syntax::SyntaxSymbol) -> bool {
+    symbol
+        .kinds
+        .contains(&rift_protocol::read::SymbolKind::Type)
+        || RustSymbolKind::Module.matches(symbol.kind)
 }
 
 /// Whether `path` is the one of `below` in the standard library.
@@ -622,9 +1048,4 @@ fn element_type(written: &str) -> Option<&str> {
         }
     }
     Some(inner.trim())
-}
-
-/// The name of a written type parameter, without its bounds and default.
-fn parameter_name(written: &str) -> &str {
-    written.split([':', '=']).next().unwrap_or(written).trim()
 }

@@ -3,14 +3,10 @@
 //! did not change takes them over from the earlier publication, so these steps read the lookup
 //! tables of few files after an edit.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rift_protocol::read::SymbolKind;
-use rift_syntax::{
-    ByteRange, RustIteratorMethod, RustKeyword, RustSymbolKind, StaticBindingKind,
-    StaticInherentImpl, SyntaxSymbol,
-};
+use rift_syntax::{ByteRange, RustKeyword, RustSymbolKind, StaticBindingKind, StaticInherentImpl};
 
 use super::{Binding, File, Target, Work, deref, is_type_binding, structural_owner};
 
@@ -29,9 +25,6 @@ pub(in crate::static_resolution) struct FileHeaders {
     /// The name of a type parameter with a type it is bound by, for each bound.
     pub(super) bounds: Box<[(ByteRange, ByteRange)]>,
     pub(super) reference_owners: Box<[ReferenceOwner]>,
-    /// The methods of the traits in the file that have the name of one of an iterator, each
-    /// with the place of the trait among the declarations.
-    pub(super) iterator_methods: Box<[(RustIteratorMethod, usize)]>,
     /// Whether an implementation of `Deref` or `DerefMut` can be in the file.
     pub(super) has_deref: bool,
     /// The work of reading these, which an update counts as a complete build does.
@@ -69,7 +62,6 @@ impl FileHeaders {
         Some(Self {
             bounds: bounds.into(),
             reference_owners: reference_owners.into(),
-            iterator_methods: iterator_methods(file.document.facts.symbols()),
             has_deref,
             used: work.used,
         })
@@ -86,20 +78,7 @@ impl FileHeaders {
         size_of::<Self>()
             .saturating_add(size_of_val(self.bounds.as_ref()))
             .saturating_add(size_of_val(self.reference_owners.as_ref()))
-            .saturating_add(size_of_val(self.iterator_methods.as_ref()))
     }
-}
-
-fn iterator_methods(symbols: &[SyntaxSymbol]) -> Box<[(RustIteratorMethod, usize)]> {
-    let traits = symbols.iter().enumerate();
-    let traits = traits.filter(|(_, symbol)| RustSymbolKind::Trait.matches(symbol.kind));
-    let traits = traits.map(|(ordinal, symbol)| (symbol.qualified_name.as_str(), ordinal));
-    let traits = traits.collect::<BTreeMap<_, _>>();
-    let declared = symbols.iter().filter_map(|symbol| {
-        let ordinal = traits.get(symbol.container.as_deref()?)?;
-        Some((RustIteratorMethod::parse(&symbol.name)?, *ordinal))
-    });
-    declared.collect()
 }
 
 impl ReferenceOwner {
