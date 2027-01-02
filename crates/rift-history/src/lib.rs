@@ -31,7 +31,7 @@ pub use repository::{RecordedSubmodules, Repository, ResolvedRevision, TreeFile,
 pub use spelling::served_form;
 pub use status::saved_bytes;
 pub use working::{WorkingForm, WorkingForms};
-pub use worktrees::{GitWorktree, NamedRevision};
+pub use worktrees::{GitWorktree, NamedRevision, RevisionNames};
 
 /// Whether `error` leaves the live files readable without Git history: no repository, or
 /// one in a format whose commits this build does not read. A damaged one is none of these.

@@ -171,7 +171,7 @@ pub(crate) struct HistoryLane {
 /// process fills it, the lane's selected history, and the lane's stop.
 #[derive(Clone)]
 struct PassWork {
-    pool: Arc<rayon::ThreadPool>,
+    pool: Arc<crate::blocking::BuildPool>,
     store: Arc<HistoryStore>,
     open: AnalysisFactory,
     stop: CancellationToken,
@@ -626,7 +626,10 @@ async fn run_pass(
         let _ = answer.send(Err("the history lane stopped".to_owned()));
         return Some(filler);
     };
-    let done = crate::blocking::on_pool(&pool, move || {
+    let done = crate::blocking::on_build(&pool, move || {
+        if stop.is_cancelled() {
+            return (filler, Err("the history lane stopped".to_owned()));
+        }
         let mut filler = filler;
         let outcome = write_pass(&mut turn, &mut filler, &*open, (revisions, full), &|| {
             stop.is_cancelled()
@@ -1527,12 +1530,14 @@ impl HistoryTask {
         }) else {
             return TriedCommit::Ended;
         };
-        let tried = crate::blocking::on_pool(&pool, move || {
+        let tried = crate::blocking::on_build(&pool, move || {
+            if pause.cancellation.is_cancelled() {
+                return Ok(TriedCommit::Ended);
+            }
             if let Some(gate) = gate {
                 gate();
             }
-            // A worker waiting for another branch of a capture can take this
-            // analysis. The capture cannot finish until we return to it.
+            // A capture can start after this pass enters the queue.
             // Never start beside a conflicting reservation. Once started,
             // a read can only interrupt this commit while its wait remains.
             if pause.builds.memory.blocks_history() {

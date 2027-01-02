@@ -166,7 +166,9 @@ pub(crate) fn compact(
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     retire(&tx)?;
     release_removed_checkouts(&tx, common_directory)?;
-    super::stage::release_abandoned(&tx, database)?;
+    for id in super::stage::abandoned(&tx, database)?.into_iter().rev() {
+        tx.execute("DELETE FROM repo_generations WHERE id=?1", [id])?;
+    }
     release_unreachable(&tx)?;
     fold(&tx, None)?;
     tx.execute("UPDATE repo_views SET depth=0,dead=0", [])?;

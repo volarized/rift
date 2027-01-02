@@ -1206,7 +1206,10 @@ impl WorkspaceSourcePolicy {
         project: impl Fn(FileState) -> K,
     ) -> Result<WorkspaceFileKeys<K>, RiftError> {
         let mut file_keys = Vec::new();
-        for path in self.walk_visible(cancelled)?.0 {
+        for (position, path) in self.walk_visible(cancelled)?.0.into_iter().enumerate() {
+            if position.is_multiple_of(64) {
+                crate::read_turn();
+            }
             check_cancelled(cancelled)?;
             let absolute = self.root.join(path.stored_name());
             match self.capture_file_state(&absolute) {
@@ -3472,7 +3475,9 @@ impl IndexContents {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), RiftError> {
         let context = (limits.syntax(), limits.files_max());
+        let turn = crate::content_cache::file_turn();
         let parse = |(at, (text_file, path, provider)): (usize, UnparsedSource)| {
+            turn();
             let parsed =
                 ParsedSource::parse(text_file, &path, provider, context, None, cache, cancelled);
             (at, parsed)
@@ -3599,7 +3604,9 @@ impl IndexContents {
         };
         let left = bytes_left(*workspace_bytes, limits);
         let ahead = read.ahead(left);
+        let turn = crate::content_cache::file_turn();
         let parse_ahead = |path: &Path, provider: &dyn SyntaxProvider| {
+            turn();
             check_cancelled(cancelled)?;
             let result = parse(path, provider, &ahead);
             progress.found_file();
@@ -3734,9 +3741,11 @@ impl IndexContents {
                 .map(|file| file.map(|file| read.share_with_base(file)))
         };
         let ahead = read.ahead(bytes_left(*workspace_bytes, limits));
+        let turn = crate::content_cache::file_turn();
         let files: Vec<Result<IndexRead<TextSourceFile>, RiftError>> = texts
             .par_iter()
             .map(|path| {
+                turn();
                 check_cancelled(cancelled)?;
                 let file = catalog(path, &ahead);
                 progress.found_file();
@@ -3801,8 +3810,11 @@ impl IndexContents {
         (previous, content_cache): (Option<&WorkspaceIndex>, &WorkspaceContentCache),
         (progress, cancelled): (&PreparationProgress, &(dyn Fn() -> bool + Sync)),
     ) -> PreparedBatch {
-        let mut completed = 0;
+        let mut completed = 0_usize;
         for path in lockfiles {
+            if completed > 0 && completed.is_multiple_of(8) {
+                crate::read_turn();
+            }
             progress.found_file();
             if let Err(error) = check_cancelled(cancelled) {
                 return Err((completed, error));
@@ -4719,6 +4731,7 @@ impl WorkspaceIndex {
             (content_cache, &lineage, &read),
             cancelled,
         )?;
+        crate::read_turn();
         let (declarations, canonical_examples) = accepted_declarations(
             &built.files,
             &built.semantics,
@@ -5461,6 +5474,7 @@ impl WorkspaceIndex {
             contents.leave_out(WorkspaceIndexWarning::Rewritten(path.clone()));
         }
         let mut folders = WalkedFolders::below(&self.root);
+        let turn = crate::content_cache::file_turn();
         let paths: Vec<_> = changes
             .indexed()
             .filter(|path| !folders.link_above(&self.root.join(path.stored_name())))
@@ -5470,6 +5484,7 @@ impl WorkspaceIndex {
             let files = batch
                 .par_iter()
                 .map(|path| {
+                    turn();
                     check_cancelled(cancelled)?;
                     self.read_changed_path(path, &ahead, cancelled)
                 })
@@ -5749,6 +5764,7 @@ impl WorkspaceIndex {
             (&content_cache, cancelled),
         )?;
         check_cancelled(cancelled)?;
+        crate::read_turn();
         let (declarations, canonical_examples) = accepted_declarations(
             &built.files,
             &built.semantics,
@@ -5757,6 +5773,7 @@ impl WorkspaceIndex {
             previous.map(|index| &index.documentation_declarations),
         );
         check_cancelled(cancelled)?;
+        crate::read_turn();
         let selection = documentation_selection(&text_inclusion)?;
         let chunk_bytes_max = checked_chunk_bytes_max(text_inclusion.chunk_bytes_max());
         let (documentation, notebooks) = match held {
@@ -5949,6 +5966,7 @@ impl WorkspaceIndex {
     /// symbol. Leave at least half the server budget for publication, edits and
     /// queries. A read assembles any object we leave out, once, on demand.
     pub fn prepare_reads(&self) {
+        let turn = crate::content_cache::file_turn();
         self.content_cache.on_workers(|| {
             rayon::join(
                 || {
@@ -5959,12 +5977,15 @@ impl WorkspaceIndex {
                 || {
                     // Finish the shared directories before a first publication can race
                     // a read of an edited symbol. Later overlays use the same base.
+                    turn();
                     if self.base().is_none() {
                         self.prepare_edits();
                     }
+                    turn();
                     self.prepare_uses();
                 },
             );
+            turn();
             rayon::join(
                 || {
                     if let Ok(view) = self.symbol_view()
@@ -6642,6 +6663,7 @@ impl WorkspaceIndex {
                     })
                     .map(|result| matches!(result, PublishResult::Published(_)).then_some(latest));
             }
+            let opening = staged.is_none();
             let stage = if let Some(stage) = &mut staged {
                 stage
             } else {
@@ -6664,6 +6686,8 @@ impl WorkspaceIndex {
                 self.seed_in_turns(visibility, limit, seed_view, cancelled, &mut save)
                     .await?;
                 next_turn(&mut save).await?;
+            } else if opening {
+                view.reap_abandoned(cancelled, &mut save).await?;
             }
             let next = groups.peek().filter(|_| !gather);
             if !save.write_batches(self, batches, next, &mut ready).await? {
@@ -9618,6 +9642,7 @@ fn finish_placement(
     count: usize,
 ) -> Result<ProjectSemanticsAdmission, RiftError> {
     check_cancelled(cancelled)?;
+    crate::read_turn();
     if !prepared.admitted_all() {
         return Ok(ProjectSemanticsAdmission::Omitted {
             refused_contributions: prepared.take_refused_contributions(),
@@ -9757,6 +9782,7 @@ fn built_contents_resolving(
         files = contents.files.len(),
         {
             loop {
+                crate::read_turn();
                 check_cancelled(capture.1)?;
                 let built = captured_project_semantics(
                     owner, &contents, limits, previous, capture, resolution,
@@ -10898,11 +10924,15 @@ impl WorkspaceIndex {
         let (paths, _) = policy.walk_visible(cancelled)?;
         let mut file_keys = Vec::with_capacity(paths.len());
         let mut refused = BTreeMap::new();
+        let turn = crate::content_cache::file_turn();
         for batch in paths.chunks(self.content_cache.batch_size(SOURCE_BATCH_FILES)) {
             check_cancelled(cancelled)?;
             let records = batch
                 .par_iter()
-                .map(|path| self.observed_record(policy, path))
+                .map(|path| {
+                    turn();
+                    self.observed_record(policy, path)
+                })
                 .collect::<Vec<_>>();
             for (path, record) in batch.iter().zip(records) {
                 match record? {
@@ -11470,6 +11500,7 @@ fn recorded_capture_visible_attempt(
                 policy.walk_visible(cancelled)
             })?
             .0;
+        let turn = crate::content_cache::file_turn();
         let mut visible = Vec::with_capacity(paths.len());
         rift_tracing::traced!(
             component = "index",
@@ -11480,6 +11511,7 @@ fn recorded_capture_visible_attempt(
                     check_cancelled(cancelled)?;
                     let keyed: Vec<Result<Option<FileState>, RiftError>> =
                         capture_batch(batch, |path| {
+                            turn();
                             check_cancelled(cancelled)?;
                             if published.held_record(path).is_some()
                                 || indexed.get(path) == Some(PathChange::Rewritten)
@@ -12104,7 +12136,9 @@ impl PathCapture<'_> {
             trusts_records: self.proof.2,
         };
         let root = self.root;
+        let turn = crate::content_cache::file_turn();
         let read = capture_batch(paths, |path| {
+            turn();
             check_cancelled(cancelled)?;
             let project = match last.project_path(root, path) {
                 Some(project) => Arc::clone(project),
@@ -14086,7 +14120,7 @@ mod tests {
         let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build()?);
         let pressure = Arc::new(AtomicUsize::new(0));
         let cache = WorkspaceContentCache::default().with_workers(
-            Arc::clone(&pool),
+            Arc::<rayon::ThreadPool>::clone(&pool),
             u64::MAX,
             Arc::clone(&pressure),
             |_| Some(Box::new(())),

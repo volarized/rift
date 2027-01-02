@@ -627,11 +627,7 @@ impl RiftMcp {
     ) -> Result<Json<EdgesResult>, super::ToolFailure> {
         let deadline = self.request_deadline().await;
         let resolved = self
-            .published_for_answer(
-                super::wire::ErrorPhase::Read,
-                deadline,
-                crate::server::StoreRead::Unread,
-            )
+            .workspace_for_files(&selection, deadline, crate::server::StoreRead::Unread)
             .await?;
         let answer = crate::server::SOURCE_STATE.try_with(Arc::clone).ok();
         let mut held = match &answer {
@@ -644,6 +640,7 @@ impl RiftMcp {
             .filter(|state| {
                 state.root == self.root
                     && state.selection == selection
+                    && state.snapshot.configuration == resolved.published.configuration.file_state
                     && state.snapshot.documentation.serves(SNAPSHOT_DOCUMENTATION)
             })
         {
@@ -689,7 +686,7 @@ impl RiftMcp {
         selection: rift_server::SourceStateSelection,
     ) -> Result<Arc<crate::server::CommitSnapshot>, super::ToolFailure> {
         self.revision_read(&resolved.published)?;
-        let (selection, source_key) = self.edge_selection_key(selection).await?;
+        let (selection, source_key) = self.resolve_source_state(selection).await?;
         let snapshot = crate::server::CommitSnapshot {
             selection,
             source_key,
@@ -707,31 +704,6 @@ impl RiftMcp {
             started: std::sync::atomic::AtomicBool::new(false),
         };
         self.commit_snapshots.shared(self, resolved, snapshot)
-    }
-
-    async fn edge_selection_key(
-        &self,
-        mut selection: rift_server::SourceStateSelection,
-    ) -> Result<
-        (
-            rift_server::SourceStateSelection,
-            crate::server::commit_reads::SourceStateKey,
-        ),
-        super::ToolFailure,
-    > {
-        let root = self.root.clone();
-        self.lanes
-            .read
-            .run_while_awaited("edge revision", move |_| {
-                if let Some(revision) = selection.revision.take() {
-                    selection.revision =
-                        Some(rift_server::ReadService::commit_of(&root, &revision)?);
-                }
-                let key = crate::server::commit_reads::source_key(&root, &selection);
-                Ok((selection, key))
-            })
-            .await
-            .map_err(read_failure)
     }
 
     /// Builds the evidence a read of the local edges `params` and `cut` name serves: the
@@ -4934,7 +4906,7 @@ mod tests {
                 cached,
                 submodule: (!cached).then(|| "child".to_owned()),
             };
-            let mut reading = Box::pin(server.edge_selection_key(selection));
+            let mut reading = Box::pin(server.resolve_source_state(selection));
             assert!(futures_util::poll!(reading.as_mut()).is_pending());
         }
         drop(held);
@@ -4943,7 +4915,7 @@ mod tests {
             cached: true,
             submodule: None,
         };
-        let (_, key) = server.edge_selection_key(selection).await?;
+        let (_, key) = server.resolve_source_state(selection).await?;
         assert!(matches!(
             key,
             crate::server::commit_reads::SourceStateKey::Index(_)

@@ -172,6 +172,19 @@ impl Drop for RetrievalLease {
     }
 }
 
+/// Complete the page key on the worker that looks up a retained comparison.
+fn comparison_key(
+    root: &std::path::Path,
+    change: &rift_protocol::change::ChangeSelection,
+    mut key: Vec<u8>,
+) -> Result<Vec<u8>, RiftError> {
+    for (folder, settings) in rift_server::comparison_settings(root, change)? {
+        serde_json::to_writer(&mut key, &(folder.as_os_str().as_encoded_bytes(), settings))
+            .map_err(|error| errors::mcp::answer_structure_failed().source(error).error())?;
+    }
+    Ok(key)
+}
+
 impl RiftMcp {
     async fn retrieval_workspace(
         &self,
@@ -183,13 +196,49 @@ impl RiftMcp {
         let phase = wire::ErrorPhase::Read;
         let read = super::super::StoreRead::Unread;
         if params.target == rift_protocol::read::SearchParamsTarget::Commit {
+            rift_server::ReadService::check_commit_selectors(params).map_err(read_failure)?;
             self.commit_workspace().await
-        } else if params.change.is_some() && params.view.is_none() {
+        } else if super::super::searches_commits(params, None) {
+            if params.view.is_some() || params.change.is_some() {
+                self.revision_workspace(deadline, read).await
+            } else {
+                self.revision_for_snapshot(deadline, read).await
+            }
+        } else if let Some(change) = params.change.clone() {
+            let root = self.root.clone();
+            self.lanes
+                .read
+                .run("comparison settings", move || {
+                    rift_server::comparison_settings(&root, &change).map(|_| ())
+                })
+                .await
+                .map_err(read_failure)?;
+            if params.view.is_some() {
+                return self.published_for_answer(phase, deadline, read).await;
+            }
             // The comparison starts the tool clock once both checkouts are ready.
             self.wait_for_publication(phase, deadline, read).await
         } else {
             self.published_for_answer(phase, deadline, read).await
         }
+    }
+
+    async fn initial_retrieval_key(
+        &self,
+        params: &SearchParams,
+        key: Vec<u8>,
+    ) -> Result<Vec<u8>, ToolFailure> {
+        let Some(change) = params.change.clone() else {
+            return Ok(key);
+        };
+        let root = self.root.clone();
+        self.lanes
+            .read
+            .run("comparison page settings", move || {
+                comparison_key(&root, &change, key)
+            })
+            .await
+            .map_err(read_failure)
     }
 
     /// Reads one encoded part of a page, keeping transport captures separate from user views.
@@ -205,6 +254,7 @@ impl RiftMcp {
             id: params.view.clone().or_else(|| capture.clone()),
         };
         let resolved = self.retrieval_workspace(&params).await?;
+
         let owner = resolved
             .published
             .reads
@@ -226,10 +276,11 @@ impl RiftMcp {
             return retrieval_part(&answer, &publication, 0, limit).map_err(read_failure);
         }
         let selected = params.view.take();
-        let key = serde_json::to_vec(&params).map_err(transport_failure)?;
+        let settings = resolved.published.configuration.accepted.as_ref().ok();
+        let key = serde_json::to_vec(&(&params, settings)).map_err(transport_failure)?;
         if let Some(selected) = selected {
             let (result, next) = self
-                .retained_retrieval_part(selected, owner, key, after, limit)
+                .retained_retrieval_part(selected, owner, key, params.change, after, limit)
                 .await?;
             return retained.finish(Ok(result), next).map_err(read_failure);
         }
@@ -239,6 +290,7 @@ impl RiftMcp {
             );
             return retrieval_part(&answer, &publication, 0, limit).map_err(read_failure);
         }
+        let key = self.initial_retrieval_key(&params, key).await?;
         let history = (resolved.read == super::super::StoreRead::Commits)
             .then(|| Arc::new(rift_history_store::StoreSnapshots::default()));
         let (answer, publication) = if let Some(history) = &history {
@@ -302,6 +354,7 @@ impl RiftMcp {
         selected: rift_protocol::symbol_read::CapturedViewId,
         owner: rift_protocol::identity::SymbolNamespace,
         key: Vec<u8>,
+        change: Option<rift_protocol::change::ChangeSelection>,
         after: u64,
         limit: usize,
     ) -> Result<(CallToolResult, Option<u64>), ToolFailure> {
@@ -310,6 +363,10 @@ impl RiftMcp {
         self.lanes
             .read
             .run("retained retrieval part", move || {
+                let key = match change {
+                    Some(change) => comparison_key(&root, &change, key)?,
+                    None => key,
+                };
                 let (view, bytes, range) =
                     match views.query_part_in_view(&selected, &root, &owner, &key, after) {
                         Ok(part) => part,
@@ -397,10 +454,7 @@ impl RiftMcp {
     ) -> Result<rift_server::StagedSourceState, ToolFailure> {
         Ok(rift_server::StagedSourceState {
             index: self.staged_index_stat().await?,
-            configuration: match &resolved.published.configuration.file_state {
-                crate::validation::ConfigurationFileState::Captured { stat, .. } => Some(*stat),
-                crate::validation::ConfigurationFileState::MissingOrUnreadable => None,
-            },
+            configuration: resolved.published.configuration.file_state.stat(),
         })
     }
 
@@ -704,6 +758,165 @@ mod tests {
             page.text_revisions = text_revisions;
         }
         Ok((answer, next))
+    }
+
+    async fn comparison_checkouts() -> Result<
+        (tempfile::TempDir, RiftMcp, std::path::PathBuf),
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let main = root.join("main");
+        let linked = root.join("agent-a");
+        std::fs::create_dir(&main)?;
+        crate::server::hermetic_workspace(&main, "[global]\nenabled = false\n")?;
+        rift_history::fixture::init(&main);
+        std::fs::write(main.join("lib.rs"), beacon_functions(1))?;
+        rift_history::fixture::commit_all(&main, "first function");
+        std::fs::write(main.join("lib.rs"), beacon_functions(32))?;
+        rift_history::fixture::commit_all(&main, "more functions");
+        rift_history::fixture::git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                linked.to_str().ok_or("linked folder")?,
+                "HEAD",
+            ],
+        );
+        let server =
+            RiftMcp::build_settled_unwatched(&main, rift_index::WorkspaceIndexLimits::default())
+                .await?;
+        Ok((directory, server, linked))
+    }
+
+    #[tokio::test]
+    async fn a_retained_change_page_tracks_the_linked_checkout_settings()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let (_directory, server, linked) = comparison_checkouts().await?;
+        let mut request: SearchParams = serde_json::from_value(serde_json::json!({
+            "change": {
+                "from": {"revision": "HEAD~1"},
+                "to": {"worktree": linked, "revision": "HEAD"}
+            },
+            "max_results": 100
+        }))?;
+        let (first, next) = read_part(&server, request.clone(), None, 0, 4096).await?;
+        let SearchReadResult::Results(first) = first else {
+            return Err("expected the first part of the comparison".into());
+        };
+        request.view = Some(first.view.as_ref().ok_or("retained page")?.id.clone());
+        crate::server::hermetic_workspace(&linked, "[source]\nexclude = ['lib.rs']\n")?;
+        let (answer, _) = read_part(&server, request, None, next.ok_or("next part")?, 4096).await?;
+        assert!(matches!(answer, SearchReadResult::Unavailable(_)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn change_checks_history_in_each_selected_checkout()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use crate::server::Parameters;
+        use serde_json::json;
+
+        let (_directory, server, linked) = comparison_checkouts().await?;
+        let main = "worktree=.&revision=HEAD~1";
+        let other = "worktree=agent-a&revision=HEAD";
+        let request =
+            |from: &str, to: &str| serde_json::from_value(json!({"from": from, "to": to}));
+        let first = server.change(Parameters(request(main, other)?)).await?.0;
+        assert!(!first.changes.is_empty());
+        crate::server::hermetic_workspace(&linked, "[providers.history]\nenabled = false\n")?;
+        for (from, to) in [
+            ("worktree=.&revision=missing", other),
+            (main, other),
+            (other, main),
+            (main, "worktree=agent-a&revision=missing"),
+            ("worktree=agent-a", main),
+            (main, "worktree=agent-a&staged=true"),
+        ] {
+            let result = server.change(Parameters(request(from, to)?)).await;
+            let Err(ToolFailure::Registered(failure, _)) = result else {
+                return Err(format!("expected the history setting for {from} and {to}").into());
+            };
+            assert_eq!(
+                failure.registered().slug(),
+                errors::server::read_unsupported::SLUG
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn committed_sources_check_history_in_the_selected_worktree()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use crate::server::Parameters;
+        use serde_json::json;
+
+        let (_directory, server, linked) = comparison_checkouts().await?;
+        let source = "rift://source?namespace=local&revision=HEAD&path=lib.rs";
+        let request = |context: &str, source: &str| {
+            serde_json::from_value(json!({"context": context, "source": source}))
+        };
+        let other = "worktree=agent-a";
+        server.sources(Parameters(request(other, source)?)).await?;
+        crate::server::hermetic_workspace(&linked, "[providers.history]\nenabled = false\n")?;
+        let explicit = rift_protocol::identity::SourceAddress::parse(source)?
+            .with_selector("worktree", linked.to_str().ok_or("linked folder")?)?;
+        for (context, address) in [
+            (other, source),
+            ("worktree=.", explicit.as_str()),
+            ("worktree=agent-a&revision=missing", source),
+        ] {
+            let result = server.sources(Parameters(request(context, address)?)).await;
+            let Err(ToolFailure::Registered(failure, _)) = result else {
+                return Err(format!("expected the history setting for {context}").into());
+            };
+            assert_eq!(
+                failure.registered().slug(),
+                errors::server::read_unsupported::SLUG
+            );
+        }
+        server
+            .sources(Parameters(request("worktree=.", source)?))
+            .await?;
+        server
+            .sources(Parameters(request(
+                other,
+                "rift://source?namespace=local&path=lib.rs",
+            )?))
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_retained_change_page_checks_both_history_settings()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let (_directory, server, linked) = comparison_checkouts().await?;
+        let mut request: SearchParams = serde_json::from_value(serde_json::json!({
+            "change": {
+                "from": {"revision": "HEAD~1"},
+                "to": {"worktree": linked, "revision": "HEAD"}
+            },
+            "max_results": 100
+        }))?;
+        let (first, next) = read_part(&server, request.clone(), None, 0, 4096).await?;
+        let SearchReadResult::Results(first) = first else {
+            return Err("expected the first part of the comparison".into());
+        };
+        request.view = Some(first.view.as_ref().ok_or("retained page")?.id.clone());
+        crate::server::hermetic_workspace(&linked, "[providers.history]\nenabled = false\n")?;
+        let answer = server
+            .retrieval_response(request, None, next.ok_or("next part")?, 4096)
+            .await;
+        let Err(ToolFailure::Registered(failure, _)) = answer else {
+            return Err("expected the linked checkout's history setting".into());
+        };
+        assert_eq!(
+            failure.registered().slug(),
+            errors::server::read_unsupported::SLUG
+        );
+        Ok(())
     }
 
     #[tokio::test]

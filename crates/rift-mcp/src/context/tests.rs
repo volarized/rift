@@ -543,6 +543,34 @@ fn a_folder_below_the_configuration_has_only_the_profile_it_is_the_root_of() {
     }
 }
 
+#[tokio::test]
+async fn a_change_keeps_the_selected_head_on_both_sides() {
+    let fixture = Fixture::new();
+    let root = &fixture.root;
+    let context = ReadContext::parse("worktree=.&revision=HEAD").expect("context");
+    super::QueryRevisions::scope(async {
+        let first = super::QueryRevisions::current()
+            .resolve(root, &context)
+            .expect("first selection");
+        fs::write(root.join("lib.rs"), "pub fn replacement() {}\n").expect("edit");
+        // Only stage the file in the main worktree.
+        git(root, &["add", "lib.rs"]);
+        git(root, &["commit", "-m", "replacement"]);
+        let next = resolve_context(root, &context).expect("new HEAD").answer();
+        assert_ne!(first.answer().commit, next.commit);
+        let params = rift_protocol::change::ChangeParams {
+            from: Some(context.clone()),
+            to: Some(context),
+            ..Default::default()
+        };
+        let (selection, from, to) = change_selection(root, params).expect("comparison");
+        assert_eq!(from.commit, first.answer().commit);
+        assert_eq!(from.commit, to.commit);
+        assert_eq!(selection.from.revision, selection.to.revision);
+    })
+    .await;
+}
+
 /// A change started in a linked worktree hands on the folder of the main one, for its live and
 /// staged files and for a profile. Started in the main worktree, that side needs no folder.
 #[test]

@@ -13,6 +13,7 @@ use crate::repository_content::{WRITE_WAIT, storage_error};
 #[derive(Debug, Clone)]
 pub struct RepositoryRead {
     generation: i64,
+    pinned_edit: bool,
     selection: Arc<str>,
     path: PathBuf,
     reader: Arc<Mutex<Connection>>,
@@ -42,19 +43,27 @@ impl RepositoryRead {
 
     /// Opens a second read transaction on the same generation, with its own connection.
     /// One request can then read on both at once. The two snapshots serve the same tree.
-    /// History rows written between them may show in one only. `None` when the store no
-    /// longer holds the generation.
+    /// History rows written between them may show in one only. Returns `None` for a
+    /// pinned edit or when the store no longer holds the generation.
     ///
     /// # Errors
     /// Returns a storage error when the snapshot cannot be opened.
     pub fn second(&self) -> Result<Option<Self>, RiftError> {
+        // A stage can publish a later edit under the very same id.
+        if self.pinned_edit {
+            return Ok(None);
+        }
         let open = || -> rusqlite::Result<Option<Self>> {
             let db = snapshot(&self.path)?;
             let held = db
-                .prepare("SELECT 1 FROM repo_generations WHERE id=?1")?
+                .prepare(
+                    "SELECT 1 FROM repo_generations WHERE id=?1
+                     AND NOT EXISTS(SELECT 1 FROM repo_stages WHERE generation=?1)",
+                )?
                 .exists([self.generation])?;
             Ok(held.then(|| Self {
                 generation: self.generation,
+                pinned_edit: false,
                 selection: Arc::clone(&self.selection),
                 path: self.path.clone(),
                 reader: Arc::new(Mutex::new(db)),
@@ -83,7 +92,7 @@ impl RepositoryView {
         &self,
         expected_revision: &str,
     ) -> Result<Option<RepositoryRead>, RiftError> {
-        self.pin(|db| {
+        self.pin(false, |db| {
             db.query_row(
                 "SELECT g.id FROM repo_views v JOIN repo_generations g ON g.id=v.generation
              WHERE v.scope=?1 AND v.registration=?2 AND g.revision=?3",
@@ -97,7 +106,7 @@ impl RepositoryView {
     /// An edit is searchable before the cold batches finish. Only this
     /// checkout, its policy and its exact edited revision may read it.
     pub(crate) fn pin_edit(&self, revision: &str) -> Result<Option<RepositoryRead>, RiftError> {
-        self.pin(|db| {
+        self.pin(true, |db| {
             db.query_row(
                 "SELECT s.generation FROM repo_stages s JOIN repo_generations g ON g.id=s.generation
                  WHERE g.scope=?1 AND s.registration=?2 AND s.edited=?3",
@@ -109,7 +118,7 @@ impl RepositoryView {
     }
 
     pub(crate) fn pin_generation(&self, id: i64) -> Result<RepositoryRead, RiftError> {
-        self.pin(|db| {
+        self.pin(false, |db| {
             self.require_scope(db, id)?;
             Ok(Some(id))
         })?
@@ -118,6 +127,7 @@ impl RepositoryView {
 
     fn pin(
         &self,
+        pinned_edit: bool,
         select: impl FnOnce(&Connection) -> rusqlite::Result<Option<i64>>,
     ) -> Result<Option<RepositoryRead>, RiftError> {
         let path = &self.store.path;
@@ -125,6 +135,7 @@ impl RepositoryView {
             let db = snapshot(path)?;
             Ok(select(&db)?.map(|generation| RepositoryRead {
                 generation,
+                pinned_edit,
                 selection: Arc::clone(&self.selection),
                 path: path.clone(),
                 reader: Arc::new(Mutex::new(db)),

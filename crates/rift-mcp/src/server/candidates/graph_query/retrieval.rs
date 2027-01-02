@@ -37,25 +37,35 @@ impl RiftMcp {
             let mut selected = selection.clone();
             selected.context = Some(plan.context.clone().without_owner());
             return plan
-                .run(plan.server.query_retrieval_selected(&selected, None))
+                .run(
+                    plan.server
+                        .query_retrieval_selected(&selected, None, Some(&plan)),
+                )
                 .await;
         }
-        self.query_retrieval_selected(selection, compared).await
+        self.query_retrieval_selected(selection, compared, None)
+            .await
     }
 
     async fn query_retrieval_selected(
         &self,
         selection: &RetrievalSelection,
         compared: Option<&ResolvedWorkspace>,
+        planned: Option<&crate::server::request_plan::RepositoryRequestPlan>,
     ) -> Result<Result<(Box<SearchResult>, PublicationAgreement), SearchUnavailable>, ToolFailure>
     {
         let mut request = selection.request.clone();
         if let Some(context) = &selection.context {
             rift_protocol::identity::candidate_context(Some(context)).map_err(read_failure)?;
-            let (commit, _) = self
-                .call_context(Some(context))
-                .await
-                .map_err(read_failure)?;
+            let commit = match planned {
+                Some(plan) => plan.revision()?,
+                None => {
+                    self.call_context(Some(context))
+                        .await
+                        .map_err(read_failure)?
+                        .0
+                }
+            };
             // A release names no tree of the project, so a search under a package context
             // reads the served files; the query checks the release against the recorded one.
             request.revision = if request.scope == rift_protocol::read::SearchScope::Global

@@ -67,6 +67,52 @@ struct BuildPathRequests {
     insertions_since_prune: usize,
 }
 
+type Turn = Arc<dyn Fn() + Send + Sync>;
+
+thread_local! {
+    static READ_TURN: std::cell::RefCell<Option<Turn>> = const { std::cell::RefCell::new(None) };
+}
+
+struct RestoreTurn(Option<Turn>);
+
+impl Drop for RestoreTurn {
+    fn drop(&mut self) {
+        READ_TURN.replace(self.0.take());
+    }
+}
+
+/// Let the calling worker answer one queued read between build batches.
+/// A read itself runs without this callback, including on unwind.
+pub fn with_read_turns<T>(turn: Option<Turn>, work: impl FnOnce() -> T) -> T {
+    let _restore = RestoreTurn(READ_TURN.replace(turn));
+    work()
+}
+
+/// Capture the build's callback once, before Rayon divides the files.
+/// A worker that takes a branch can offer a turn between files too.
+pub(crate) fn file_turn() -> impl Fn() + Sync {
+    let turn = READ_TURN.with_borrow(Clone::clone);
+    move || {
+        if let Some(run) = &turn {
+            run();
+        }
+    }
+}
+
+/// Offer a turn between phases, once the previous phase has released its locks.
+pub fn read_turn() {
+    file_turn()();
+}
+
+/// The server's CPU workers and the queue for building a published index's tables.
+pub trait WorkspaceWorkers: std::fmt::Debug + Send + Sync {
+    /// Workers shared by the index and its readers.
+    fn pool(&self) -> &rayon::ThreadPool;
+
+    /// Starts a whole preparation when a worker is free.
+    fn submit(&self, build: Box<dyn FnOnce() + Send>);
+}
+
 /// Source content and syntax facts shared by workspace builds and byte reads.
 ///
 /// Syntax entries hold weak references and release files with their workspace snapshots.
@@ -76,7 +122,7 @@ struct BuildPathRequests {
 pub struct WorkspaceContentCache {
     pub(crate) path_rules: Arc<crate::WorkspacePathRules>,
     state: Arc<RwLock<ContentCacheState>>,
-    workers: Option<Arc<rayon::ThreadPool>>,
+    workers: Option<Arc<dyn WorkspaceWorkers>>,
     pub(crate) memory_limit: Option<u64>,
     pub(crate) syntax_memory: crate::syntax_memory::SyntaxMemory,
     pressure: Arc<std::sync::atomic::AtomicUsize>,
@@ -161,7 +207,7 @@ impl WorkspaceContentCache {
     #[must_use]
     pub fn with_workers(
         mut self,
-        workers: Arc<rayon::ThreadPool>,
+        workers: Arc<dyn WorkspaceWorkers>,
         memory_limit: u64,
         pressure: Arc<std::sync::atomic::AtomicUsize>,
         reserve: impl Fn(u64) -> Option<Box<dyn Send>> + Send + Sync + 'static,
@@ -198,10 +244,16 @@ impl WorkspaceContentCache {
         if self.under_pressure() { 1 } else { usual }
     }
 
+    /// The workers that prepare tables after publication, absent for standalone indexes.
+    #[must_use]
+    pub fn workers(&self) -> Option<&dyn WorkspaceWorkers> {
+        self.workers.as_deref()
+    }
+
     /// Runs on the attached server pool, or on the caller for standalone indexes.
     pub fn on_workers<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
         match &self.workers {
-            Some(pool) => pool.install(work),
+            Some(workers) => workers.pool().install(work),
             None => work(),
         }
     }

@@ -193,6 +193,18 @@ fn facts_refused(error: &RiftError) -> bool {
 }
 
 impl FrameworkContext {
+    /// Files that can determine ownership of an edited template in a partial tree.
+    /// Package boundaries matter even when the component itself did not change.
+    pub fn template_inputs<'a>(
+        mut changed: impl Iterator<Item = &'a str>,
+        files: impl Iterator<Item = &'a str>,
+    ) -> impl Iterator<Item = &'a str> {
+        let needed = changed.any(template_path);
+        files.take_while(move |_| needed).filter(|path| {
+            component_path(path) || path.rsplit('/').next() == Some(PACKAGE_MANIFEST)
+        })
+    }
+
     /// Resolves Angular component ownership and explicit framework selections.
     ///
     /// # Errors
@@ -322,7 +334,9 @@ impl FrameworkContext {
         stated: &mut StatedFramework,
     ) -> Result<(), RiftError> {
         let path = source.path();
-        let Some(provider) = rift_syntax::registry::provider_for_extension(extension(path)) else {
+        let Some(provider) =
+            rift_syntax::registry::provider_for_extension(extension(path.as_str()))
+        else {
             return Ok(());
         };
         let source = SyntaxSource {
@@ -554,8 +568,8 @@ fn file_name(path: &ProjectPath) -> &str {
     path.as_str().rsplit('/').next().unwrap_or_default()
 }
 
-fn extension(path: &ProjectPath) -> &str {
-    Path::new(path.as_str())
+fn extension(path: &str) -> &str {
+    Path::new(path)
         .extension()
         .and_then(std::ffi::OsStr::to_str)
         .unwrap_or_default()
@@ -563,6 +577,10 @@ fn extension(path: &ProjectPath) -> &str {
 
 /// Whether an Angular component can own `path` as its external template.
 fn is_template(path: &ProjectPath) -> bool {
+    template_path(path.as_str())
+}
+
+fn template_path(path: &str) -> bool {
     ["html", "htm"]
         .iter()
         .any(|claimed| claimed.eq_ignore_ascii_case(extension(path)))
@@ -579,17 +597,22 @@ fn framework_source(path: &ProjectPath) -> bool {
         rift_syntax::ShippedLanguage::Svelte,
     ]
     .iter()
-    .any(|language| rift_syntax::language::definition(*language).matches_extension(extension(path)))
+    .any(|language| {
+        rift_syntax::language::definition(*language).matches_extension(extension(path.as_str()))
+    })
 }
 
 fn component_source(path: &ProjectPath, text: &str) -> bool {
+    component_path(path.as_str()) && text.contains("@angular/core")
+}
+
+fn component_path(path: &str) -> bool {
     [
         rift_syntax::ShippedLanguage::TypeScript,
         rift_syntax::ShippedLanguage::TypeScriptTsx,
     ]
     .iter()
     .any(|language| rift_syntax::language::definition(*language).matches_extension(extension(path)))
-        && text.contains("@angular/core")
 }
 
 /// The template file `authored` names from `component`, when the tree holds it in the

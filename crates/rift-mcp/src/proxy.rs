@@ -197,7 +197,8 @@ async fn context_route(
     start: &Path,
     context: rift_protocol::context::ReadContext,
 ) -> Result<(WorktreeRoute, Option<String>), RiftError> {
-    context_routes(start, context, Vec::new())
+    let defer_revision = context.revision().is_some();
+    context_routes(start, context, Vec::new(), defer_revision)
         .await
         .map(|(call, profile)| (call.route, profile))
 }
@@ -221,10 +222,11 @@ async fn context_routes(
     start: &Path,
     context: rift_protocol::context::ReadContext,
     registered: Vec<RegisteredFolder>,
+    defer_revision: bool,
 ) -> Result<(CallRoute, Option<String>), RiftError> {
     let start = start.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let resolved = crate::context::resolve_context(&start, &context)?;
+        let resolved = crate::context::route_context(&start, &context, defer_revision)?;
         let (route, profile) = match resolved.profile() {
             Some(profile) => (
                 WorktreeRoute::for_root(&profile.root)?,
@@ -232,7 +234,7 @@ async fn context_routes(
             ),
             None => (WorktreeRoute::for_root(resolved.folder())?, None),
         };
-        let commit = matches!(resolved.reads(), crate::context::ContextReads::Commit(_));
+        let commit = context.revision().is_some();
         let projects = registered
             .into_iter()
             .filter_map(|folder| {
@@ -870,8 +872,18 @@ impl RiftProxy {
         };
         let start = self.context_start(&context).await?;
         let project = context.project().map(str::to_owned);
-        let (mut call, profile) =
-            context_routes(&start, context.without_project(), self.registered_folders()).await?;
+        let defer_revision = request.name == "change"
+            || (matches!(
+                request.name.as_ref(),
+                "search" | "search_retrieval" | "sources"
+            ) && context.revision().is_some());
+        let (mut call, profile) = context_routes(
+            &start,
+            context.without_project(),
+            self.registered_folders(),
+            defer_revision,
+        )
+        .await?;
         let key = match (project, profile) {
             (None, None) => None,
             (None, Some(name)) => Some(identity::profile_key(&name)),

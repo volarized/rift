@@ -36,6 +36,77 @@ mod unreadable;
 use reexports::{NameAddresses, NameChange};
 use unreadable::Unreadable;
 
+/// Checks the history setting for a revision read or a side of a comparison.
+///
+/// # Errors
+/// Returns `read_unsupported` when the selected checkout has history disabled.
+pub fn require_history(configuration: &WorkspaceConfiguration) -> Result<(), RiftError> {
+    if !configuration.providers.history.enabled {
+        return errors::server::read_unsupported()
+            .capability("revision reads (providers.history disabled)")
+            .fail();
+    }
+    Ok(())
+}
+
+/// Accepts the settings of each checkout a comparison selects, in side order.
+///
+/// # Errors
+/// Returns the refusal of either selector or configuration.
+pub fn comparison_settings(
+    root: &Path,
+    change: &ChangeSelection,
+) -> Result<[(PathBuf, WorkspaceConfiguration); 2], RiftError> {
+    let mut configurations = BTreeMap::new();
+    let mut configured = |folder: &Path| {
+        configurations
+            .entry(folder.to_path_buf())
+            .or_insert_with(|| crate::load_configuration(folder))
+            .clone()
+    };
+    captured_settings(root, change, &mut configured)
+}
+
+fn captured_settings(
+    root: &Path,
+    change: &ChangeSelection,
+    configured: &mut dyn FnMut(&Path) -> Result<WorkspaceConfiguration, RiftError>,
+) -> Result<[(PathBuf, WorkspaceConfiguration); 2], RiftError> {
+    crate::search::validate_change_sides(change)?;
+    let mut select = |side: &LocalState| {
+        let selected = crate::configuration::captured_source_root(root, side, configured)?;
+        require_history(&selected.1)?;
+        Ok::<_, RiftError>(selected)
+    };
+    Ok([select(&change.from)?, select(&change.to)?])
+}
+
+/// Pins the raw revision selectors of a comparison before discovery or a retry.
+///
+/// # Errors
+/// Returns the refusal of either selection or revision.
+pub fn pin_comparison(root: &Path, change: &mut ChangeSelection) -> Result<(), RiftError> {
+    let settings = comparison_settings(root, change)?;
+    pin_sides(change, &settings)
+}
+
+fn pin_sides(
+    change: &mut ChangeSelection,
+    settings: &[(PathBuf, WorkspaceConfiguration); 2],
+) -> Result<(), RiftError> {
+    let names = rift_history::RevisionNames::default();
+    for (side, (folder, _)) in [&mut change.from, &mut change.to].into_iter().zip(settings) {
+        if let Some(name) = &mut side.revision {
+            let repository = Repository::open(folder)?;
+            *name = names
+                .resolve(folder, &repository, name)?
+                .revision()
+                .commit_id();
+        }
+    }
+    Ok(())
+}
+
 /// The state one checkout published, and the configuration it was captured under.
 #[derive(Clone, Debug)]
 pub struct ComparedCheckout {
@@ -199,33 +270,6 @@ struct SelectedSide {
 }
 
 impl SelectedSide {
-    #[rift_tracing::timed("change.select", component = "change")]
-    fn resolve(
-        root: &Path,
-        selector: &LocalState,
-        reads: ComparedReads<'_>,
-        limits: WorkspaceIndexLimits,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Self, RiftError> {
-        selector.source("selection")?;
-        let mut captured = |root: &Path| {
-            reads
-                .configuration(root)
-                .map_or_else(|| crate::load_configuration(root), Ok)
-        };
-        let (root, configuration) =
-            crate::configuration::captured_source_root(root, selector, &mut captured)?;
-        Self::configured(
-            root,
-            &configuration,
-            selector,
-            reads,
-            limits,
-            None,
-            cancelled,
-        )
-    }
-
     fn visibility(
         root: &Path,
         configuration: &WorkspaceConfiguration,
@@ -241,6 +285,7 @@ impl SelectedSide {
         Ok(visibility)
     }
 
+    #[rift_tracing::timed("change.select", component = "change")]
     fn configured(
         root: PathBuf,
         configuration: &WorkspaceConfiguration,
@@ -251,6 +296,7 @@ impl SelectedSide {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, RiftError> {
         go_on(cancelled)?;
+        require_history(configuration)?;
         let visibility = Self::visibility(&root, configuration, selector)?;
         let inclusion = TextFileInclusion::from(configuration);
         let languages = LanguageFileSelections::from(configuration);
@@ -514,18 +560,29 @@ impl SelectedSide {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Side<'a>, RiftError> {
         let visible = rift_index::RevisionPaths::build(&self.root, &self.visibility)?;
-        // A template is read under the component that names it. The published index names the
-        // component that no edit touched: it is read with the compared files, and since it is
-        // the same on both sides, it is not compared itself.
+        // A checkout can be empty or have entirely different component owners.
+        // On a committed side of a Git comparison discover owners in that tree.
+        // Only the changed paths themselves enter the comparison.
+        let committed = repository_form && self.selector.revision.is_some();
+        let published = published.filter(|_| !committed);
         let mut asked = paths.clone();
-        asked.extend(
-            published
-                .into_iter()
-                .flat_map(WorkspaceIndex::component_templates)
-                .filter(|(_, template)| paths.contains(template.as_str()))
-                .map(|(component, _)| component.as_str().to_owned())
-                .filter(|component| visible.includes(component)),
-        );
+        if committed && self.held.is_none() {
+            asked.extend(
+                rift_analysis::FrameworkContext::template_inputs(
+                    paths.iter().map(String::as_str),
+                    self.files.keys().map(String::as_str),
+                )
+                .map(str::to_owned),
+            );
+        } else if let Some(index) = published {
+            asked.extend(
+                index
+                    .component_templates()
+                    .filter(|(_, template)| paths.contains(template.as_str()))
+                    .map(|(component, _)| component.as_str().to_owned())
+                    .filter(|component| visible.includes(component)),
+            );
+        }
         let forms = (repository_form && self.selected.is_none())
             .then(|| {
                 stored_forms::StoredForms::of(
@@ -1611,9 +1668,25 @@ impl<'a> Comparison<'a> {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
         go_on(cancelled)?;
-        let before = SelectedSide::resolve(root, &selection.from, reads, limits, cancelled)?;
-        go_on(cancelled)?;
-        let after = SelectedSide::resolve(root, &selection.to, reads, limits, cancelled)?;
+        let settings = captured_settings(root, selection, &mut |folder| {
+            reads
+                .configuration(folder)
+                .map_or_else(|| crate::load_configuration(folder), Ok)
+        })?;
+        let mut selection = selection.clone();
+        pin_sides(&mut selection, &settings)?;
+        let [(first, from), (second, to)] = settings;
+        let before = SelectedSide::configured(
+            first,
+            &from,
+            &selection.from,
+            reads,
+            limits,
+            None,
+            cancelled,
+        )?;
+        let after =
+            SelectedSide::configured(second, &to, &selection.to, reads, limits, None, cancelled)?;
         Self::compare([before, after], reads, limits, cancelled)
     }
 

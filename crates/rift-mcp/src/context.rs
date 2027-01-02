@@ -111,17 +111,17 @@ pub(crate) struct ContextProfile {
 
 /// A context argument resolved against the repository.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ResolvedContext {
+pub(crate) struct ResolvedContext<R = ContextReads> {
     context: ReadContext,
     worktree: ContextWorktree,
     folder: PathBuf,
-    reads: ContextReads,
+    reads: R,
     profile: Option<ContextProfile>,
     /// Every checkout of the repository, by its canonical root folder.
     worktrees: Vec<ContextWorktree>,
 }
 
-impl ResolvedContext {
+impl<R> ResolvedContext<R> {
     /// Reuse this call's listing for addresses read from the resolved checkout. A project
     /// below it may be a separate repository, so it needs its own lookup.
     pub(crate) fn into_checkouts(self) -> ListedCheckouts {
@@ -181,11 +181,6 @@ impl ResolvedContext {
         }
     }
 
-    /// The files the context reads.
-    pub(crate) const fn reads(&self) -> &ContextReads {
-        &self.reads
-    }
-
     /// The release of a dependency the context names. Absent, the locked version.
     pub(crate) fn package(&self) -> Option<&PackageUrl> {
         self.context.package()
@@ -194,6 +189,13 @@ impl ResolvedContext {
     /// The profile the context names.
     pub(crate) const fn profile(&self) -> Option<&ContextProfile> {
         self.profile.as_ref()
+    }
+}
+
+impl ResolvedContext {
+    /// The files the context reads.
+    pub(crate) const fn reads(&self) -> &ContextReads {
+        &self.reads
     }
 
     /// The context as an answer names it: its value, the worktree folder, and the branch
@@ -664,6 +666,90 @@ impl ListedCheckouts {
     }
 }
 
+/// Each query keeps the first meaning of a name in a project and checkout.
+/// Only the revision is shared. Each service still selects its own profile and files.
+#[derive(Clone, Default)]
+pub(crate) struct QueryRevisions(pub(crate) rift_history::RevisionNames);
+
+tokio::task_local! {
+    static QUERY_REVISIONS: QueryRevisions;
+}
+
+impl QueryRevisions {
+    pub(crate) async fn scope<T>(query: impl Future<Output = T>) -> T {
+        QUERY_REVISIONS.scope(Self::default(), query).await
+    }
+
+    /// Capture before dispatching to a worker, which has no task-local state.
+    pub(crate) fn current() -> Self {
+        QUERY_REVISIONS.try_with(Clone::clone).unwrap_or_default()
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        start: &Path,
+        context: &ReadContext,
+    ) -> Result<ResolvedContext, RiftError> {
+        self.resolve_in(&Checkouts::of(start)?, context)
+    }
+
+    pub(crate) fn resolve_in(
+        &self,
+        checkouts: &Checkouts,
+        context: &ReadContext,
+    ) -> Result<ResolvedContext, RiftError> {
+        resolve_with(checkouts, context, |folder, root| {
+            self.reads(folder, root, context)
+        })
+    }
+
+    pub(crate) fn resolve_sources(
+        &self,
+        start: &Path,
+        context: &ReadContext,
+    ) -> Result<ResolvedContext, RiftError> {
+        resolve_with(&Checkouts::of(start)?, context, |folder, root| {
+            if context.revision().is_some() {
+                rift_server::require_history(&rift_server::load_configuration(folder)?)?;
+            }
+            self.reads(folder, root, context)
+        })
+    }
+
+    fn reads(
+        &self,
+        folder: &Path,
+        root: &Path,
+        context: &ReadContext,
+    ) -> Result<ContextReads, RiftError> {
+        match (context.revision(), context.staged()) {
+            (None, false) => Ok(ContextReads::Live),
+            (None, true) => Ok(ContextReads::Staged {
+                index: Repository::open(root)?.index_path(),
+            }),
+            (Some(name), _) => self
+                .0
+                .resolve(folder, &Repository::open(root)?, name)
+                .map(ContextReads::Commit),
+        }
+    }
+}
+
+/// A query can be forwarded to one server or run here across several.
+/// Leave revision selection to the one that plans its services.
+pub(crate) fn route_context(
+    start: &Path,
+    context: &ReadContext,
+    defer_revision: bool,
+) -> Result<ResolvedContext<()>, RiftError> {
+    resolve_with(&Checkouts::of(start)?, context, |folder, root| {
+        if !defer_revision {
+            QueryRevisions::default().reads(folder, root, context)?;
+        }
+        Ok(())
+    })
+}
+
 /// Resolves `context` in the repository that holds `start`.
 ///
 /// The worktree is found by its Git worktree name, by `.` for the main worktree, or by an
@@ -693,6 +779,14 @@ pub(crate) fn resolve_context_in(
     checkouts: &Checkouts,
     context: &ReadContext,
 ) -> Result<ResolvedContext, RiftError> {
+    QueryRevisions::default().resolve_in(checkouts, context)
+}
+
+fn resolve_with<R>(
+    checkouts: &Checkouts,
+    context: &ReadContext,
+    read: impl FnOnce(&Path, &Path) -> Result<R, RiftError>,
+) -> Result<ResolvedContext<R>, RiftError> {
     if context.project().is_some() {
         return errors::server::context_invalid()
             .key("project")
@@ -726,15 +820,7 @@ pub(crate) fn resolve_context_in(
         context.worktree()
     };
     let (worktree, folder) = checkouts.checkout(wanted)?;
-    let reads = match (context.revision(), context.staged()) {
-        (None, false) => ContextReads::Live,
-        (None, true) => ContextReads::Staged {
-            index: Repository::open(worktree.root())?.index_path(),
-        },
-        (Some(revision), _) => {
-            ContextReads::Commit(Repository::open(worktree.root())?.resolve_named(revision)?)
-        }
-    };
+    let reads = read(&folder, worktree.root())?;
     let profile = context
         .profile()
         .map(|name| resolve_profile(&folder, name))
@@ -749,7 +835,7 @@ pub(crate) fn resolve_context_in(
     })
 }
 
-/// Resolves the two contexts of a change call, each on its own, to the Source selectors
+/// Checks both contexts before resolving either revision to the Source selectors
 /// one comparison reads and the `from` and `to` contexts its answer names.
 ///
 /// # Errors
@@ -766,8 +852,9 @@ pub(crate) fn change_selection(
     ),
     RiftError,
 > {
-    let worktrees = AddressWorktrees::of(start);
-    let side = |field: &str, context: Option<ReadContext>| {
+    let checkouts = Checkouts::of(start)?;
+    let names = QueryRevisions::current();
+    let select = |field: &str, context: Option<ReadContext>| {
         let context = context.unwrap_or_default();
         if context.package().is_some() {
             return errors::server::read_invalid()
@@ -775,41 +862,62 @@ pub(crate) fn change_selection(
                 .violation("a change compares states of the repository, not a package release")
                 .fail();
         }
-        let resolved = resolve_context(start, &context)?;
-        let mut state = rift_protocol::change::LocalState {
-            profile: resolved.profile().map(|profile| profile.name.clone()),
-            ..rift_protocol::change::LocalState::default()
-        };
-        // Without a folder the comparison reads the worktree that holds `start`.
-        let elsewhere = worktrees
-            .as_ref()
-            .is_some_and(|worktrees| worktrees.served() != resolved.worktree().worktree());
-        if elsewhere || !context.reads_main_worktree() {
-            state.worktree = Some(
-                resolved
-                    .worktree()
-                    .root()
-                    .to_str()
-                    .ok_or_else(|| {
-                        errors::server::read_invalid()
-                            .field(field)
-                            .violation("the worktree folder is not UTF-8")
-                            .error()
-                    })?
-                    .to_owned(),
-            );
-        }
-        match resolved.reads() {
-            ContextReads::Live => {}
-            ContextReads::Staged { .. } => state.cached = true,
-            ContextReads::Commit(named) => {
-                state.revision = Some(named.revision().commit_id());
-            }
-        }
-        Ok((state, resolved.answer()))
+        let selected = resolve_with(&checkouts, &context, |folder, _| {
+            rift_server::require_history(&rift_server::load_configuration(folder)?)
+        })?;
+        Ok((selected, context.reads_main_worktree()))
     };
-    let (from, from_context) = side("from", params.from)?;
-    let (to, to_context) = side("to", params.to)?;
+    let from = select("from", params.from)?;
+    let to = select("to", params.to)?;
+    let side =
+        |field: &str, (selected, main): (ResolvedContext<()>, bool)| -> Result<_, RiftError> {
+            let reads = names.reads(
+                selected.folder(),
+                selected.worktree().root(),
+                selected.context(),
+            )?;
+            let resolved = ResolvedContext {
+                reads,
+                context: selected.context,
+                worktree: selected.worktree,
+                folder: selected.folder,
+                profile: selected.profile,
+                worktrees: selected.worktrees,
+            };
+            let mut state = rift_protocol::change::LocalState {
+                profile: resolved.profile().map(|profile| profile.name.clone()),
+                ..rift_protocol::change::LocalState::default()
+            };
+            // Without a folder the comparison reads the worktree that holds `start`.
+            let elsewhere = checkouts
+                .served()
+                .is_some_and(|served| served != resolved.worktree().worktree());
+            if elsewhere || !main {
+                state.worktree = Some(
+                    resolved
+                        .worktree()
+                        .root()
+                        .to_str()
+                        .ok_or_else(|| {
+                            errors::server::read_invalid()
+                                .field(field)
+                                .violation("the worktree folder is not UTF-8")
+                                .error()
+                        })?
+                        .to_owned(),
+                );
+            }
+            match resolved.reads() {
+                ContextReads::Live => {}
+                ContextReads::Staged { .. } => state.cached = true,
+                ContextReads::Commit(commit) => {
+                    state.revision = Some(commit.revision().commit_id());
+                }
+            }
+            Ok((state, resolved.answer()))
+        };
+    let (from, from_context) = side("from", from)?;
+    let (to, to_context) = side("to", to)?;
     let selection = rift_protocol::change::ChangeSelection {
         from,
         to,

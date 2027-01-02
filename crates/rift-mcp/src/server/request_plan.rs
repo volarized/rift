@@ -78,7 +78,48 @@ pub(super) fn select_service_contexts(
     })
 }
 
+/// A service can read a different checkout with its own accepted settings.
+pub(super) fn append_service_settings(key: &mut Vec<u8>) -> Result<(), serde_json::Error> {
+    SERVICE_PLANS
+        .try_with(|plans| {
+            let mut seen = std::collections::BTreeSet::new();
+            for service in plans {
+                let plan = &service.plan;
+                if seen.insert(&plan.server.root) {
+                    let settings = plan
+                        .publication
+                        .published
+                        .configuration
+                        .accepted
+                        .as_ref()
+                        .ok();
+                    serde_json::to_writer(&mut *key, &(service.service, settings))?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap_or(Ok(()))
+}
+
 impl RepositoryRequestPlan {
+    /// The answer already names the selected commit. Resolving a branch
+    /// again could read a later commit under the original label.
+    pub(super) fn revision(
+        &self,
+    ) -> Result<Option<rift_protocol::revision::Revision>, ToolFailure> {
+        use rift_protocol::revision::Revision;
+
+        if self.context.staged() {
+            return Ok(Some(Revision::staged()));
+        }
+        self.answer
+            .commit
+            .as_deref()
+            .map(Revision::commit)
+            .transpose()
+            .map_err(candidates::read_failure)
+    }
+
     pub(super) async fn run<T>(&self, answer: impl std::future::Future<Output = T>) -> T {
         PACKAGE_CONTEXT_OMITTED
             .scope(
@@ -117,6 +158,7 @@ impl RiftMcp {
         let planned = |selection: &rift_search::sparql::RetrievalSelection| {
             selection.context.as_ref().is_some_and(|context| {
                 context.package().is_some()
+                    || context.revision().is_some()
                     || selection.flow_from.is_some()
                     || selection.flow_to.is_some()
             })
@@ -124,16 +166,27 @@ impl RiftMcp {
         if !query.retrieval_requests().iter().any(planned) {
             return Ok(Vec::new());
         }
-        let publication = self
-            .published_for_answer(wire::ErrorPhase::Read, deadline, StoreRead::Unread)
-            .await?;
-        let query = query.with_default_scope(
-            &publication
-                .published
-                .configuration
-                .search_configuration()
-                .default_scope,
-        );
+        // Only a package needs the configured scope to choose its checkout.
+        // A directed flow always reads its selected files locally.
+        let query = if query.retrieval_requests().iter().any(|selection| {
+            selection
+                .context
+                .as_ref()
+                .is_some_and(|context| context.package().is_some())
+        }) {
+            let publication = self
+                .published_for_answer(wire::ErrorPhase::Read, deadline, StoreRead::Unread)
+                .await?;
+            query.with_default_scope(
+                &publication
+                    .published
+                    .configuration
+                    .search_configuration()
+                    .default_scope,
+            )
+        } else {
+            query
+        };
         let mut plans = Vec::new();
         for (service, selection) in query.retrieval_requests().iter().enumerate() {
             let Some(context) = selection.context.as_ref().filter(|_| planned(selection)) else {
@@ -228,11 +281,12 @@ impl RiftMcp {
             let selected = context.clone().with_worktree(name);
             let checkouts = Arc::clone(&listed);
             let requested = selected.clone();
+            let revisions = crate::context::QueryRevisions::current();
             let candidate = self
                 .lanes
                 .read
                 .run("package checkout", move || {
-                    crate::context::resolve_context_in(&checkouts, &requested)
+                    revisions.resolve_in(&checkouts, &requested)
                 })
                 .await;
             let candidate = match candidate {
@@ -314,25 +368,45 @@ impl RiftMcp {
                     ));
                 }
             }
+        } else if self.repository.get().is_none()
+            && resolved.package().is_none()
+            && resolved.profile().is_none()
+            && matches!(resolved.reads(), crate::context::ContextReads::Commit(_))
+        {
+            // A standalone server shares Git objects with the other checkouts.
+            // Resolution already pinned the commit in the requested worktree.
+            (self.clone(), None)
         } else {
             return Ok(None);
         };
-        let publication = ANSWER_READS
-            .scope(
-                AnswerReads::default(),
-                server.published_for_answer(wire::ErrorPhase::Read, deadline, StoreRead::Unread),
-            )
-            .await?;
-        publication
-            .published
-            .configuration
-            .accepted_for_tool(wire::ErrorPhase::Read)?;
-        if let Some(refusal) = &publication.current_tree_refusal {
-            return Err(candidates::read_failure(refusal.as_ref().clone()));
-        }
-        let publication = server
-            .with_known_dependency_context(publication, deadline)
-            .await?;
+        let publication = if resolved.package().is_none()
+            && matches!(resolved.reads(), crate::context::ContextReads::Commit(_))
+        {
+            server
+                .revision_for_snapshot(deadline, StoreRead::Unread)
+                .await?
+        } else {
+            let publication = ANSWER_READS
+                .scope(
+                    AnswerReads::default(),
+                    server.published_for_answer(
+                        wire::ErrorPhase::Read,
+                        deadline,
+                        StoreRead::Unread,
+                    ),
+                )
+                .await?;
+            publication
+                .published
+                .configuration
+                .accepted_for_tool(wire::ErrorPhase::Read)?;
+            if let Some(refusal) = &publication.current_tree_refusal {
+                return Err(candidates::read_failure(refusal.as_ref().clone()));
+            }
+            server
+                .with_known_dependency_context(publication, deadline)
+                .await?
+        };
         Ok(Some(RepositoryRequestPlan {
             server,
             context: resolved.context().clone(),
@@ -438,6 +512,40 @@ mod tests {
             ),
         )?;
         Ok(RiftMcp::build_settled(root, WorkspaceIndexLimits::default()).await?)
+    }
+
+    #[tokio::test]
+    async fn search_and_flow_plans_keep_the_head_of_the_query() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        rift_history::fixture::init(root);
+        crate::server::hermetic_workspace(root, "[global]\nenabled = false\n")?;
+        std::fs::write(root.join("lib.rs"), "pub fn lantern() {}\n")?;
+        rift_history::fixture::commit_all(root, "add lantern");
+        let server =
+            RiftMcp::build_settled_unwatched(root, WorkspaceIndexLimits::default()).await?;
+        let context = ToolContext::parse("worktree=.&revision=HEAD")?;
+        let params = rift_protocol::query::QueryParams {
+            query: "SELECT ?symbol { SERVICE :search { ?hit :pattern 'lantern'; \
+                    :target 'symbol'; :symbol ?symbol } SERVICE :flows { ?flow :context 'revision=HEAD'; \
+                    :from <rift://symbol/rust/app#lantern>; :steps ?step . ?step :value ?symbol } }"
+                .to_owned(),
+            ..Default::default()
+        };
+        crate::context::QueryRevisions::scope(async {
+            let (_, answer) = server.call_context(Some(&context)).await?;
+            std::fs::write(root.join("lib.rs"), "pub fn harbor() {}\n")?;
+            rift_history::fixture::commit_all(root, "rename lantern to harbor");
+            let plans = server
+                .plan_query_services(&params, Some(&context), server.request_deadline().await)
+                .await?;
+            assert_eq!(plans.len(), 2);
+            for service in plans {
+                assert_eq!(service.plan.answer.commit, answer.commit);
+            }
+            Ok(())
+        })
+        .await
     }
 
     #[tokio::test]

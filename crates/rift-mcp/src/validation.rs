@@ -1390,6 +1390,9 @@ pub(crate) struct IndexValidation {
     /// The epoch assigned by the native watcher to a path a test is waiting for.
     #[cfg(test)]
     watched_path: OnceLock<(ProjectPath, mpsc::Sender<u64>)>,
+    /// Signals the claim before a commit gives way to a build outside the pool.
+    #[cfg(test)]
+    watched_preparation: OnceLock<(String, Notify)>,
     paths_max: usize,
     /// Whether this validation serves reads. A one-shot sync serves none: it prepares no
     /// read and starts no dependency context read, whose probes nothing would wait for.
@@ -1823,8 +1826,10 @@ impl ConfigurationState {
 /// Captured stat identity of the configuration policy source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConfigurationFileState {
-    /// No readable configuration file exists.
-    MissingOrUnreadable,
+    /// There is no configuration file. Defaults apply.
+    Missing,
+    /// The file could not be opened or is not a regular file.
+    Unreadable,
     /// The selected readable file and its captured stat.
     Captured {
         path: PathBuf,
@@ -1835,8 +1840,12 @@ pub(crate) enum ConfigurationFileState {
 /// The current `rift.toml` file state. Acceptance reads bytes only when this state changes.
 pub(crate) fn configuration_file_state(root: &Path) -> ConfigurationFileState {
     let path = rift_server::configuration_file(root);
-    let Ok((_, metadata)) = rift_server::open_configuration_file(&path) else {
-        return ConfigurationFileState::MissingOrUnreadable;
+    let metadata = match rift_server::open_configuration_file(&path) {
+        Ok((_, metadata)) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ConfigurationFileState::Missing;
+        }
+        Err(_) => return ConfigurationFileState::Unreadable,
     };
     ConfigurationFileState::Captured {
         path,
@@ -1845,6 +1854,13 @@ pub(crate) fn configuration_file_state(root: &Path) -> ConfigurationFileState {
 }
 
 impl ConfigurationFileState {
+    pub(crate) fn stat(&self) -> Option<rift_protocol::file_identity::FileStat> {
+        match self {
+            Self::Captured { stat, .. } => Some(*stat),
+            Self::Missing | Self::Unreadable => None,
+        }
+    }
+
     /// Whether the file exists and holds at least one byte.
     pub(crate) fn holds_text(&self) -> bool {
         matches!(self, Self::Captured { stat, .. } if stat.length > 0)
@@ -1931,6 +1947,8 @@ impl IndexValidation {
                 check_context_locks: OnceLock::new(),
                 #[cfg(test)]
                 watched_path: OnceLock::new(),
+                #[cfg(test)]
+                watched_preparation: OnceLock::new(),
                 paths_max,
                 serves_reads,
                 initial_preparation: SyncMutex::new(None),
@@ -5096,7 +5114,7 @@ pub(crate) fn populate_search(published: &PublishedWorkspace, serves_reads: bool
     }
 }
 
-/// Builds what the next query and the next edit over `published` ask for, on the blocking pool,
+/// Builds what the next query and the next edit over `published` ask for, on the index workers,
 /// so neither waits for it.
 ///
 /// The query reads the symbol view. An edit replaces it, so none is built once `observed`, the
@@ -5119,23 +5137,19 @@ async fn prepare_behind(
     drop(published);
     if !(whole.edits_prepared() && whole.uses_prepared() && whole.counts_prepared()) {
         let span = rift_tracing::Span::current();
-        drop(tokio::task::spawn_blocking(move || {
-            whole
-                .content_cache()
-                .on_workers(|| span.in_scope(|| prepare_tables(&whole)));
+        drop(crate::blocking::prepare_index(&whole, move |whole| {
+            span.in_scope(|| prepare_tables(whole));
         }));
     }
     if index.view_prepared() {
         return;
     }
     let span = rift_tracing::Span::current();
-    let _ = tokio::task::spawn_blocking(move || {
-        index.content_cache().on_workers(|| {
-            span.in_scope(|| {
-                rift_tracing::traced!(component = "index", operation = "index.prepare_view", {
-                    index.prepare_view(&|| {
-                        observed.load(Ordering::SeqCst) > epoch || retired.strong_count() == 0
-                    });
+    let _ = crate::blocking::prepare_index(&index, move |index| {
+        span.in_scope(|| {
+            rift_tracing::traced!(component = "index", operation = "index.prepare_view", {
+                index.prepare_view(&|| {
+                    observed.load(Ordering::SeqCst) > epoch || retired.strong_count() == 0
                 });
             });
         });
@@ -7531,6 +7545,7 @@ fn prepare_initial_batch(
         total,
     } = batch.initial;
     let mut index = preparation.advance_to(total, &cancelled)?;
+    rift_index::read_turn();
     let (captured, mut last) =
         preparation.capture_prepared_paths(&index, &LastCapture::default(), &cancelled)?;
     let changes = captured.into_changes();
@@ -7647,6 +7662,7 @@ fn finish_initial_capture(
         rift_tracing::traced!(component = "index", operation = "index.prepare_reads", {
             candidate.reads.prepare_reads();
         });
+        rift_index::read_turn();
         candidate.prepare_first_map(cancelled)?;
     }
     let discovery_epoch = validation.discovery_epoch();
@@ -8361,6 +8377,12 @@ impl CommitPreparer<'_> {
             current.expect_comparison();
         }
         let taken = current.reads.begin_preparation(commit)?;
+        #[cfg(test)]
+        if let Some((wanted, claimed)) = self.validation.watched_preparation.get()
+            && wanted == commit
+        {
+            claimed.notify_one();
+        }
         let validation = Arc::downgrade(self.validation);
         let found = whole_index_beneath(&current);
         let work = crate::peers::Yielding {
@@ -8981,8 +9003,7 @@ async fn rebuild_on_turn<Capture: CaptureWorkspace + Send + 'static>(
         () = context.validation.cancellation.cancelled() => {
             return Ok(RebuildAttempt::Ended(RebuildOutcome::Cancelled));
         }
-        captured = context.lanes.collection.run("filesystem index rebuild", move || {
-            let _turn = capture_turn;
+        captured = context.lanes.collection.run_rebuild("filesystem index rebuild", capture_turn, move || {
             // Read HEAD on the edit worker, just before capturing files. The first
             // publication can still be using every Tokio blocking thread.
             let captured_at = crate::peers::main_head(&root).map(|head| {
@@ -9107,21 +9128,21 @@ async fn publish_captured(
     let root = context.root.clone();
     let published = Arc::clone(&context.published);
     let validation = Arc::clone(&context.validation);
-    let publication = context
-        .lanes
-        .collection
-        .run("filesystem index publication", move || {
-            let _turn = turn;
-            Ok(finish_rebuild(
-                &root,
-                &published,
-                &validation,
-                &candidate,
-                &change_set,
-                work,
-                lexical,
-            ))
-        });
+    let publication =
+        context
+            .lanes
+            .collection
+            .run_rebuild("filesystem index publication", turn, move || {
+                Ok(finish_rebuild(
+                    &root,
+                    &published,
+                    &validation,
+                    &candidate,
+                    &change_set,
+                    work,
+                    lexical,
+                ))
+            });
     tokio::select! {
         () = context.validation.cancellation.cancelled() => Ok(RebuildOutcome::Cancelled),
         outcome = publication => outcome,
@@ -10087,7 +10108,7 @@ impl ConfigurationState {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::ConfigurationState;
+    use super::{ConfigurationFileState, ConfigurationState};
     use crate::failure::{McpErrorExt as _, WireFailure as _};
     use rift_core::{ProjectPath, SourceVisibility};
     use rift_error::errors;
@@ -10214,12 +10235,11 @@ pub(crate) mod tests {
         LANE_ATTEMPTS_MAX, LANE_WAIT_MAX, StoreDouble, wait_for_lane_poll,
     };
     use super::{
-        ChangeSet, ConfigurationFileState, IndexState, IndexValidation, LEXICAL_COMMIT_TIMEOUT,
-        LEXICAL_COMMIT_TIMEOUT_MAX, LEXICAL_HELD_PATHS_MAX, LEXICAL_HELD_REVISIONS_MAX,
-        LEXICAL_UNIT_COMMIT_BUDGET, LexicalCommitState, LexicalLane, LexicalWrite, PathChanges,
-        PublishedWorkspace, RebuildOutcome, RebuildRequest, WorkerLanes, WorkspaceCandidate,
-        build_workspace_candidate, commit_deadline, publish_rebuild, publish_rebuild_after,
-        record_rebuild_failure, unwatched,
+        ChangeSet, IndexState, IndexValidation, LEXICAL_COMMIT_TIMEOUT, LEXICAL_COMMIT_TIMEOUT_MAX,
+        LEXICAL_HELD_PATHS_MAX, LEXICAL_HELD_REVISIONS_MAX, LEXICAL_UNIT_COMMIT_BUDGET,
+        LexicalCommitState, LexicalLane, LexicalWrite, PathChanges, PublishedWorkspace,
+        RebuildOutcome, RebuildRequest, WorkerLanes, WorkspaceCandidate, build_workspace_candidate,
+        commit_deadline, publish_rebuild, publish_rebuild_after, record_rebuild_failure, unwatched,
     };
 
     type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -15501,26 +15521,51 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn an_unreadable_configuration_reads_as_missing() -> TestResult {
+    fn an_unreadable_configuration_differs_from_an_absent_one() -> TestResult {
         use std::os::unix::fs::PermissionsExt as _;
         let directory = tempfile::tempdir()?;
+        let missing = super::configuration_file_state(directory.path());
         let path = directory.path().join("rift.toml");
         fs::write(&path, "[providers.history]\nenabled = true\n")?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o000))?;
+        let opened = rift_server::open_configuration_file(&path);
         let file_state = super::configuration_file_state(directory.path());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
-        assert_eq!(file_state, ConfigurationFileState::MissingOrUnreadable);
+        assert_eq!(missing, ConfigurationFileState::Missing);
+        match opened {
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                assert_eq!(file_state, ConfigurationFileState::Unreadable);
+            }
+            // A privileged account can read mode 000. Also exercise the
+            // refusal with a path that no account can open as a file.
+            Ok(_) => {
+                assert!(matches!(
+                    file_state,
+                    ConfigurationFileState::Captured { .. }
+                ));
+                fs::remove_file(&path)?;
+                fs::create_dir(&path)?;
+                assert_eq!(
+                    super::configuration_file_state(directory.path()),
+                    ConfigurationFileState::Unreadable
+                );
+            }
+            Err(error) => return Err(error.into()),
+        }
         Ok(())
     }
 
     #[cfg(unix)]
     #[test]
-    fn unreadable_configuration_bytes_read_as_missing() -> TestResult {
+    fn a_directory_cannot_supply_default_settings() -> TestResult {
         let directory = tempfile::tempdir()?;
+        let missing = super::configuration_file_state(directory.path());
         fs::create_dir(directory.path().join("rift.toml"))?;
-        assert_eq!(
-            super::configuration_file_state(directory.path()),
-            ConfigurationFileState::MissingOrUnreadable
+        assert_ne!(super::configuration_file_state(directory.path()), missing);
+        assert!(
+            super::ConfigurationState::accept(directory.path())
+                .accepted
+                .is_err()
         );
         Ok(())
     }
@@ -20306,12 +20351,17 @@ pub(crate) mod tests {
         let path = rift_index::WorkspaceContentCache::repository_database_path(root)?
             .ok_or("repository")?;
         let db = rusqlite::Connection::open(path)?;
-        let (commits, staged): (i64, i64) = db.query_row(
-            "SELECT (SELECT count(*) FROM repo_commits), count(*)
-             FROM repo_paths JOIN repo_stages USING(generation)",
+        // A commit has its Git id as its revision. Its files are durable
+        // between turns, but the retained set changes only after both commits.
+        let (published, commits, staged): (i64, i64, i64) = db.query_row(
+            "SELECT (SELECT count(*) FROM repo_commits),
+                    (SELECT count(*) FROM repo_generations WHERE revision=git_commit), count(*)
+             FROM repo_paths p JOIN repo_stages s USING(generation)
+             JOIN repo_generations g ON g.id=p.generation WHERE g.revision IS NOT g.git_commit",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
+        assert_eq!(published, 0);
         assert_eq!(commits, i64::try_from(expected.unwrap_or_default())?);
         assert_eq!(
             staged,
@@ -21668,11 +21718,66 @@ pub(crate) mod tests {
             release_receiver
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .recv()
+                .recv_timeout(std::time::Duration::from_secs(120))
                 .expect("the test releases the held capture");
             scan(root, limits, request)
         };
         (capture, started_receiver, release)
+    }
+
+    #[tokio::test]
+    async fn a_saved_edit_finishes_its_capture_before_a_queued_read() -> TestResult {
+        use std::sync::atomic::AtomicBool;
+        use tokio::time::timeout;
+
+        const WATCHDOG: Duration = Duration::from_secs(60);
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub fn first() {}")?;
+        let (validation, _events) =
+            IndexValidation::new(WorkspaceIndexLimits::default().files_max());
+        let published = Arc::new(RwLock::new(IndexState {
+            current: stable_candidate(root, 0)?,
+            failure: None,
+        }));
+        let lanes = WorkerLanes::isolated(1);
+        let context = cancellation_context(root, &validation, &published, &lanes);
+        fs::write(root.join("lib.rs"), "pub fn edited() {}")?;
+        validation.observe_paths([rift_core::ProjectPath::new("lib.rs")?])?;
+        let finished = Arc::new(AtomicBool::new(false));
+        let ended = Arc::clone(&finished);
+        let (scan, mut started, release) = held_capture();
+        let capture = move |root: &std::path::Path, limits, request: &RebuildRequest| {
+            let result = scan(root, limits, request)?;
+            rift_index::read_turn();
+            let _ = rayon::yield_now();
+            ended.store(true, Ordering::Release);
+            Ok(result)
+        };
+        let mut edit = Box::pin(super::rebuild_workspace(
+            &context,
+            validation.take_pending(),
+            capture,
+        ));
+        tokio::select! {
+            result = &mut edit => return Err(format!("edit ended before capture: {result:?}").into()),
+            signal = timeout(WATCHDOG, started.recv()) => signal?.ok_or("capture closed")?,
+        }
+        let mut read = Box::pin(
+            lanes
+                .read
+                .run("queued read", move || Ok(finished.load(Ordering::Acquire))),
+        );
+        tokio::select! {
+            biased;
+            result = &mut read => return Err(format!("edit holds the only worker: {result:?}").into()),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(lanes.read.operations.available_permits(), 0);
+        release.send(())?;
+        assert!(timeout(WATCHDOG, read).await??, "read interrupted the save");
+        assert_eq!(timeout(WATCHDOG, edit).await??, RebuildOutcome::Published);
+        Ok(())
     }
 
     #[tokio::test]

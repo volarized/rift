@@ -164,7 +164,7 @@ impl<'request> FlowAcquisition<'request> {
                 .filter(|address| !acquired.contains(*address))
                 .cloned()
                 .collect::<BTreeSet<_>>();
-            if addresses.is_empty() {
+            if addresses.is_empty() || self.resolved.published.serves_git_files() {
                 break traversal;
             }
             acquired.extend(addresses.iter().cloned());

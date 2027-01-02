@@ -815,9 +815,7 @@ impl Yielding {
             .gate
             .pool()
             .ok_or_else(|| failed("no worker pool".to_owned()))?;
-        // A worker waiting for the parallel part of a read can take this job
-        // itself. Waiting for that read inside the pool then waits for the
-        // worker's own return. Give way before submitting the job, until a
+        // Wait outside the pool so workers remain free for reads until a
         // comparison asks for this very commit.
         {
             let free = self.gate.give_way(&self.reads, &self.cancellation);
@@ -829,7 +827,7 @@ impl Yielding {
                 }
             }
         }
-        crate::blocking::on_pool(&pool, move || {
+        pool.writer_cpu("index fold", self.cancellation.clone(), move || {
             let gives_way = || {
                 let ends = || self.cancellation.is_cancelled() || is_awaited();
                 self.gate.help_while_busy(&self.reads, &ends);
@@ -838,7 +836,6 @@ impl Yielding {
             work(&gives_way)
         })
         .await
-        .map_err(|_| failed("the fold ended without an answer".to_owned()))?
     }
 }
 
@@ -850,8 +847,7 @@ async fn prepare_pinned_reads(index: &Arc<rift_index::WorkspaceIndex>) {
     if index.reads_prepared() {
         return;
     }
-    let held = Arc::clone(index);
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = crate::blocking::prepare_index(index, |held| {
         rift_tracing::traced!(
             component = "index",
             operation = "index.prepare_pinned_reads",
@@ -2799,7 +2795,7 @@ mod tests {
         .await;
         validation.cancellation.cancel();
         release.send(())?;
-        supervisor.await?;
+        tokio::time::timeout(COMMIT_READ_MAX, supervisor).await??;
         read.map_err(|_| "the commit is read before the save is built")?;
         Ok(())
     }

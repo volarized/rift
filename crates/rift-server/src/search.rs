@@ -1042,6 +1042,13 @@ fn validate_change(
             .violation(LOCAL_SCOPE_NEEDED)
             .fail();
     }
+    validate_change_sides(change)
+}
+
+/// Both request planning and execution report the offending side of a comparison.
+pub(crate) fn validate_change_sides(
+    change: &rift_protocol::change::ChangeSelection,
+) -> Result<(), RiftError> {
     for (field, state) in [("change.from", &change.from), ("change.to", &change.to)] {
         state.source("selection").map_err(|error| {
             errors::server::read_invalid()
