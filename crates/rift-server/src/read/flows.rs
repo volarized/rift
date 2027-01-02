@@ -12,7 +12,7 @@ use rift_protocol::{
         SeveralTargets,
     },
     occurrence::{OccurrenceTarget, StoredOccurrence},
-    read::ReadWarning,
+    read::{ReadWarning, TraversalDirection},
     symbol_read::{
         SymbolBinding, SymbolCandidatesParams, SymbolReadErrorContext, SymbolUnavailableReason,
         UnreadablePlace,
@@ -45,7 +45,7 @@ impl ReadService {
         let context = self
             .local_context()
             .map_err(|_| SymbolUnavailableReason::ReadFailed)?;
-        let mut evidence = flow_evidence(self.index(), &context, claims, ends_at)?;
+        let mut evidence = flow_evidence(self.index(), &context, ends_at)?.with_claims(claims)?;
         flow_reach(&mut evidence, request).map(|(addresses, _)| addresses)
     }
 
@@ -64,6 +64,27 @@ impl ReadService {
         claims: &ProviderClaims,
         ends_at: Option<Instant>,
     ) -> Result<Vec<StoredOccurrence>, SymbolUnavailableReason> {
+        self.flow_uses_for(
+            request,
+            claims,
+            ends_at,
+            None,
+            traversal::FlowBudget::default(),
+        )
+    }
+
+    /// The outside names of a tool walk or a service walk with an open endpoint.
+    ///
+    /// # Errors
+    /// Returns unreadable evidence or the request bound.
+    pub fn flow_uses_for(
+        &self,
+        request: &FlowsToolParams,
+        claims: &ProviderClaims,
+        ends_at: Option<Instant>,
+        open: Option<TraversalDirection>,
+        budget: traversal::FlowBudget,
+    ) -> Result<Vec<StoredOccurrence>, SymbolUnavailableReason> {
         let Some(end) = outside_symbol(&request.to) else {
             return Ok(Vec::new());
         };
@@ -71,10 +92,29 @@ impl ReadService {
             .local_context()
             .map_err(|_| SymbolUnavailableReason::ReadFailed)?;
         let selected = endpoint_selection(request, end.clone(), None, None);
+        let checks = budget.clone();
+        let stopped = || checks.charge(0).is_err();
+        let read = || {
+            flow_evidence(self.index(), &context, ends_at)?
+                .guarded(budget, &stopped)
+                .with_claims(claims)
+        };
+        if open == Some(TraversalDirection::Out) {
+            return flow_reach(&mut read()?, request).map(|(_, uses)| uses);
+        }
+        if open == Some(TraversalDirection::In) {
+            use traversal::FlowEvidence as _;
+            let mut evidence = read()?;
+            let mut records = Vec::new();
+            for visit in evidence.outside_visits(end)? {
+                records.extend(evidence.claims(&visit, TraversalDirection::In)?.records);
+            }
+            return Ok(records);
+        }
         match OccurrenceFlowEvidence::selected_visits(self.index(), &context, &selected) {
             Ok(visits) if !visits.is_empty() => Ok(Vec::new()),
             Ok(_) | Err(SymbolUnavailableReason::NoResultsFound) => {
-                let mut evidence = flow_evidence(self.index(), &context, claims, ends_at)?;
+                let mut evidence = read()?;
                 flow_reach(&mut evidence, request).map(|(_, uses)| uses)
             }
             Err(reason) => Err(reason),
@@ -100,27 +140,10 @@ impl ReadService {
         retarget: impl Fn(StoredOccurrence) -> StoredOccurrence,
         ends_at: Option<Instant>,
     ) -> Result<FlowsToolResult, RiftError> {
-        rift_protocol::mcp_flows::accept_flows_page(request.page, request.max_results)?;
-        let served = self.served_revision()?;
-        self.accept_revision(request.revision.as_ref())?;
-        self.require_endpoint_syntax(&request.from)?;
-        self.require_endpoint_syntax(&request.to)?;
-        if let rift_protocol::revision::RevisionPoint::Commit(commit) = served.point()
-            && context.source().selector("revision") != Some(commit)
-        {
-            return Err(rift_error::errors::server::read_invalid()
-                .field("context")
-                .violation(format!(
-                    "context source {} has revision {}; the served revision is {served}",
-                    context.source(),
-                    context
-                        .source()
-                        .selector("revision")
-                        .unwrap_or("live files")
-                ))
-                .error());
-        }
-        let mut evidence = match flow_evidence(self.index(), context, claims, ends_at) {
+        self.accept_flow_request(request, context)?;
+        let evidence = flow_evidence(self.index(), context, ends_at)
+            .and_then(|evidence| evidence.with_claims(claims));
+        let mut evidence = match evidence {
             Ok(evidence) => evidence.with_retarget(&retarget),
             Err(reason) => return unwalked(request, reason),
         };
@@ -184,19 +207,15 @@ impl ReadService {
     }
 }
 
-/// The evidence of one walk: the captured uses of the project and the supplied `claims`, read
-/// until `ends_at`.
+/// The captured uses of the project for one walk, read until `ends_at`.
 fn flow_evidence<'index>(
     index: &'index rift_index::WorkspaceIndex,
     context: &'index LocalContext,
-    claims: &ProviderClaims,
     ends_at: Option<Instant>,
 ) -> Result<OccurrenceFlowEvidence<'index>, SymbolUnavailableReason> {
     #[cfg(test)]
     EVIDENCE_BUILDS.set(EVIDENCE_BUILDS.get() + 1);
-    OccurrenceFlowEvidence::new(index, context)?
-        .ending_at(ends_at)
-        .with_claims(claims)
+    Ok(OccurrenceFlowEvidence::new(index, context)?.ending_at(ends_at))
 }
 
 /// The symbol addresses the start of a flow reaches, and the claims owned on the way.
@@ -256,21 +275,28 @@ fn is_declared(claims: &ProviderClaims, endpoint: &FlowEndpoint) -> bool {
     })
 }
 
-/// Selects both endpoints, then walks between them.
-fn walk_endpoints(
+fn select_endpoints(
     reads: &ReadService,
     evidence: &mut OccurrenceFlowEvidence<'_>,
     request: &FlowsToolParams,
     claims: &ProviderClaims,
-    ends_at: Option<Instant>,
-) -> Result<FlowWalk, RiftError> {
-    let starts = match endpoint_visits(evidence, &request.from, request) {
-        Ok(starts) => starts,
-        Err(SymbolUnavailableReason::NoResultsFound) if is_declared(claims, &request.from) => {
-            Vec::new()
+    open: Option<TraversalDirection>,
+) -> Result<(Vec<OccurrenceTarget>, FlowEnd), RiftError> {
+    let incoming = open == Some(TraversalDirection::In);
+    let mut starts = if incoming {
+        Vec::new()
+    } else {
+        match endpoint_visits(evidence, &request.from, request) {
+            Ok(starts) => starts,
+            Err(SymbolUnavailableReason::NoResultsFound) if is_declared(claims, &request.from) => {
+                Vec::new()
+            }
+            Err(reason) => return Err(endpoint_error(reads, "from", &request.from, reason)),
         }
-        Err(reason) => return Err(endpoint_error(reads, "from", &request.from, reason)),
     };
+    if open == Some(TraversalDirection::Out) {
+        return Ok((starts, FlowEnd::default()));
+    }
     let ends = match endpoint_visits(evidence, &request.to, request) {
         Ok(ends) => ends,
         Err(SymbolUnavailableReason::NoResultsFound)
@@ -296,6 +322,108 @@ fn walk_endpoints(
         external,
         by_name,
     };
+    if incoming {
+        starts = if let Some(address) = end.external.first() {
+            evidence
+                .outside_visits(address)
+                .map_err(|reason| endpoint_error(reads, "to", &request.to, reason))?
+        } else {
+            ends
+        };
+    }
+    Ok((starts, end))
+}
+
+impl ReadService {
+    fn accept_flow_request(
+        &self,
+        request: &FlowsToolParams,
+        context: &LocalContext,
+    ) -> Result<(), RiftError> {
+        rift_protocol::mcp_flows::accept_flows_page(request.page, request.max_results)?;
+        let served = self.served_revision()?;
+        self.accept_revision(request.revision.as_ref())?;
+        self.require_endpoint_syntax(&request.from)?;
+        self.require_endpoint_syntax(&request.to)?;
+        if let rift_protocol::revision::RevisionPoint::Commit(commit) = served.point()
+            && context.source().selector("revision") != Some(commit)
+        {
+            return Err(rift_error::errors::server::read_invalid()
+                .field("context")
+                .violation(format!(
+                    "context source {} has revision {}; the served revision is {served}",
+                    context.source(),
+                    context
+                        .source()
+                        .selector("revision")
+                        .unwrap_or("live files")
+                ))
+                .error());
+        }
+        Ok(())
+    }
+
+    /// Reads the tool's selected endpoints with the original claims for graph projection.
+    ///
+    /// # Errors
+    /// Returns the endpoint selection error or the reason traversal stopped.
+    pub fn directed_flows(
+        &self,
+        request: &FlowsToolParams,
+        claims: &ProviderClaims,
+        retarget: impl Fn(StoredOccurrence) -> StoredOccurrence,
+        ends_at: Option<Instant>,
+        (open, written): (
+            Option<TraversalDirection>,
+            Option<rift_protocol::identity::SymbolAddress>,
+        ),
+        budget: traversal::FlowBudget,
+    ) -> Result<traversal::RankedFlows, RiftError> {
+        let context = self.local_context()?;
+        let failure = |reason| walk_error(request, ends_at, reason);
+        self.accept_flow_request(request, &context)?;
+        let checks = budget.clone();
+        let cancelled = || checks.charge(0).is_err();
+        let mut evidence = flow_evidence(self.index(), &context, ends_at)
+            .map_err(failure)?
+            .guarded(budget, &cancelled)
+            .with_claims(claims)
+            .map_err(failure)?
+            .with_outside_name(written)
+            .with_retarget(&retarget);
+        let (starts, end) = select_endpoints(self, &mut evidence, request, claims, open)?;
+        let flows_max = usize::try_from(request.max_results).unwrap_or(usize::MAX);
+        let skip = usize::try_from(request.page.saturating_sub(1))
+            .unwrap_or(usize::MAX)
+            .saturating_mul(flows_max);
+        let filter = traversal::FlowFilter {
+            direction: open.unwrap_or(TraversalDirection::Out),
+            kinds: BTreeSet::from([rift_protocol::read::EdgeKind::Calls]),
+        };
+        let page = traversal::DirectedTraversal::read(
+            starts,
+            open.is_none().then_some(&end),
+            &mut evidence,
+            &filter,
+        )
+        .and_then(|walk| walk.page(FlowWalkLimits { flows_max, skip }, ends_at))
+        .map_err(failure)?;
+        if page.paths.is_empty() && !page.more && skip == 0 {
+            accept_empty_end(self, request, claims, &end)?;
+        }
+        Ok(page)
+    }
+}
+
+/// Selects both endpoints, then walks between them.
+fn walk_endpoints(
+    reads: &ReadService,
+    evidence: &mut OccurrenceFlowEvidence<'_>,
+    request: &FlowsToolParams,
+    claims: &ProviderClaims,
+    ends_at: Option<Instant>,
+) -> Result<FlowWalk, RiftError> {
+    let (starts, end) = select_endpoints(reads, evidence, request, claims, None)?;
     let flows_max = usize::try_from(request.max_results).unwrap_or(usize::MAX);
     let limits = FlowWalkLimits {
         flows_max,
@@ -315,11 +443,22 @@ fn walk_endpoints(
     if walked.total.is_none() {
         log_walk_end(request, ends_at);
     }
+    if walked.total == Some(0) {
+        accept_empty_end(reads, request, claims, &end)?;
+    }
+    Ok(walked)
+}
+
+fn accept_empty_end(
+    reads: &ReadService,
+    request: &FlowsToolParams,
+    claims: &ProviderClaims,
+    end: &FlowEnd,
+) -> Result<(), RiftError> {
     // No flow into a symbol outside the project is an answer: the project cannot tell whether
     // that symbol exists. A name in a module the project declares is a missing symbol.
-    if walked.total == Some(0)
-        && let Some(symbol) = end.external.first()
-        && !by_name
+    if let Some(symbol) = end.external.first()
+        && !end.by_name
         && !is_declared(claims, &request.to)
     {
         if reads.declares_first_module(symbol)? {
@@ -335,7 +474,7 @@ fn walk_endpoints(
             return Err(error);
         }
     }
-    Ok(walked)
+    Ok(())
 }
 
 /// The place a flow to `ends` stops at, when `request.to` names a source. An end that its

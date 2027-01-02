@@ -20,7 +20,8 @@ use crate::working::repository_path;
 ///
 /// A few single characters stand for an ASCII one. A name that holds one is no spelling of the
 /// ASCII name: it stays as it is, and no project path spells it.
-pub(crate) fn served_form(stored: &str) -> Option<String> {
+#[must_use]
+pub fn served_form(stored: &str) -> Option<String> {
     composed(stored).filter(|served| {
         let mut names = served.split('/').zip(stored.split('/'));
         names.all(|(served, stored)| served == stored || !served.is_ascii())

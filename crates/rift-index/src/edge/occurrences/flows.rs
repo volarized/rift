@@ -21,7 +21,7 @@ use rift_protocol::{
 };
 use rift_provider::{
     CandidateContribution,
-    traversal::{FlowEvidence, VisitClaims},
+    traversal::{FlowBudget, FlowEvidence, VisitClaims},
 };
 use rift_syntax::ShippedLanguage;
 
@@ -75,6 +75,8 @@ pub struct OccurrenceFlowEvidence<'index> {
     ends_at: Option<Instant>,
     /// Records passed since the last look at the clock.
     unlooked: usize,
+    budget: FlowBudget,
+    cancelled: &'index (dyn Fn() -> bool + Sync),
     /// Declarations read so far, by language family.
     members: BTreeMap<String, ReachedMembers<'index>>,
     /// Uses of language engine and server claims by the file that holds them.
@@ -84,6 +86,7 @@ pub struct OccurrenceFlowEvidence<'index> {
     units: BTreeMap<FamilyUnit, UnitClaims>,
     /// Names the accepted target of a record that the project knows by name only.
     retarget: Option<Retarget<'index>>,
+    written: Option<SymbolAddress>,
 }
 
 /// Rewrites one record as it enters the claims of a walk.
@@ -117,11 +120,14 @@ impl<'index> OccurrenceFlowEvidence<'index> {
             syntax,
             ends_at: None,
             unlooked: 0,
+            budget: FlowBudget::default(),
+            cancelled: &|| false,
             members: BTreeMap::new(),
             claimed: BTreeMap::new(),
             claimants: BTreeMap::new(),
             units: BTreeMap::new(),
             retarget: None,
+            written: None,
         })
     }
 
@@ -131,6 +137,26 @@ impl<'index> OccurrenceFlowEvidence<'index> {
     #[must_use]
     pub const fn ending_at(mut self, ends_at: Option<Instant>) -> Self {
         self.ends_at = ends_at;
+        self
+    }
+
+    /// Checks the caller while reading a file and shares its allowance with traversal.
+    #[must_use]
+    pub fn guarded(
+        mut self,
+        budget: FlowBudget,
+        cancelled: &'index (dyn Fn() -> bool + Sync),
+    ) -> Self {
+        self.budget = budget;
+        self.cancelled = cancelled;
+        self
+    }
+
+    /// Includes uses of the selected outside name when the defining
+    /// declaration belongs to a different module.
+    #[must_use]
+    pub fn with_outside_name(mut self, written: Option<SymbolAddress>) -> Self {
+        self.written = written;
         self
     }
 
@@ -156,6 +182,7 @@ impl<'index> OccurrenceFlowEvidence<'index> {
     ) -> Result<Self, SymbolUnavailableReason> {
         let mut families = BTreeMap::<String, (Language, Vec<_>)>::new();
         for row in &claims.rows {
+            self.budget.charge(std::mem::size_of::<Use>())?;
             if row.provider != EdgeProvider::Static {
                 let language = row.from.language();
                 let (_, rows) = families
@@ -217,7 +244,7 @@ impl<'index> OccurrenceFlowEvidence<'index> {
             Entry::Vacant(free) => {
                 let language = crate::WorkspaceIndex::occurrence_language(language);
                 let members = ReachedMembers::new(self.index, &language, self.context)?;
-                Ok(free.insert(members.ending_at(self.ends_at)))
+                Ok(free.insert(members.cancelled_by(self.cancelled).ending_at(self.ends_at)))
             }
         }
     }
@@ -225,6 +252,7 @@ impl<'index> OccurrenceFlowEvidence<'index> {
     /// Counts `records` the walk passes, and looks at the clock after every
     /// [`USES_PER_LOOK`] of them.
     fn pass(&mut self, records: usize) -> Result<(), SymbolUnavailableReason> {
+        self.budget.charge(0)?;
         self.unlooked = self.unlooked.saturating_add(records);
         if self.unlooked < USES_PER_LOOK {
             return Ok(());
@@ -256,12 +284,14 @@ impl<'index> OccurrenceFlowEvidence<'index> {
             return Ok(());
         }
         self.pass(FILE_WORK)?;
+        let budget = self.budget.clone();
+        budget.charge(std::mem::size_of::<UnitClaims>())?;
         let members = self
             .members
             .get_mut(family)
             .ok_or(SymbolUnavailableReason::ReadFailed)?;
         let read = BTreeSet::from([unit.clone()]);
-        let uses = ReachedUses::read(self.index, &read, self.syntax.clone())
+        let uses = ReachedUses::read_for_flow(self.index, &read, self.syntax.clone(), &budget)?
             .every(members)
             .map_err(PublicationEnd::reason)?;
         let mut claims = UnitClaims::default();
@@ -272,7 +302,18 @@ impl<'index> OccurrenceFlowEvidence<'index> {
             if found.targets.is_empty() {
                 claims.gaps.extend(&found.owners);
             }
+            budget.charge(
+                found
+                    .owners
+                    .len()
+                    .max(1)
+                    .saturating_mul(found.targets.len().max(1))
+                    .saturating_mul(std::mem::size_of::<StoredOccurrence>()),
+            )?;
             let records = members.members().records(found, self.provider_revision);
+            for row in &records {
+                budget.record(row)?;
+            }
             claims.records.extend(match &self.retarget {
                 Some(retarget) => records.into_iter().map(retarget).collect(),
                 None => records,
@@ -357,6 +398,75 @@ impl<'index> OccurrenceFlowEvidence<'index> {
             .map_err(|_| SymbolUnavailableReason::Selection)?;
         let selected = catalog.selected_contributions(request)?;
         Ok(selected.into_iter().map(visit).collect())
+    }
+
+    /// Outside targets reached by uses of this address, even without a local declaration.
+    ///
+    /// # Errors
+    /// Returns unreadable evidence or the request bound.
+    pub fn outside_visits(
+        &mut self,
+        symbol: &SymbolAddress,
+    ) -> Result<Vec<OccurrenceTarget>, SymbolUnavailableReason> {
+        let claims = self.outside_claims(symbol)?;
+        let mut visits = Vec::new();
+        let mut seen = BTreeSet::new();
+        for row in claims.records {
+            self.budget.charge(0)?;
+            if row.target.symbol == *symbol
+                && seen.insert((
+                    row.target.candidate.clone(),
+                    row.target.source.as_ref().map(ToString::to_string),
+                    row.target.scope.as_ref().map(ToString::to_string),
+                    row.target.revision.clone(),
+                ))
+            {
+                visits.push(row.target);
+            }
+        }
+        Ok(visits)
+    }
+
+    fn outside_claims(
+        &mut self,
+        symbol: &SymbolAddress,
+    ) -> Result<VisitClaims, SymbolUnavailableReason> {
+        let language = symbol.language();
+        self.members(&language)?;
+        let family = family(&language);
+        let mut units = self.index.units_of_uses(&|directory, units| {
+            units.extend(directory.naming(symbol).cloned());
+            if let Some(written) = &self.written {
+                units.extend(directory.naming(written).cloned());
+            }
+        });
+        units.extend(
+            self.claimed
+                .keys()
+                .filter(|(name, _)| name == &family)
+                .map(|(_, unit)| unit.clone()),
+        );
+        let mut claims = VisitClaims {
+            complete: true,
+            ..VisitClaims::default()
+        };
+        let budget = self.budget.clone();
+        for unit in units {
+            let records = &self.unit_records(&family, &unit)?.records;
+            let keys = records
+                .iter()
+                .filter(|row| row.target.symbol == *symbol)
+                .map(|row| &row.key)
+                .collect::<BTreeSet<_>>();
+            for row in records {
+                budget.charge(0)?;
+                if keys.contains(&row.key) {
+                    budget.record(row)?;
+                    claims.records.push(row.clone());
+                }
+            }
+        }
+        Ok(claims)
     }
 
     /// The visits of every admitted contribution whose candidate owner is `fqdn`.
@@ -496,11 +606,19 @@ fn family(language: &Language) -> String {
 }
 
 impl FlowEvidence for OccurrenceFlowEvidence<'_> {
+    fn budget(&self) -> FlowBudget {
+        self.budget.clone()
+    }
+    fn outside(&self, address: &SymbolAddress) -> bool {
+        self.index.external_target_owner(address).is_some()
+    }
+
     fn claims(
         &mut self,
         visit: &OccurrenceTarget,
         direction: TraversalDirection,
     ) -> Result<VisitClaims, SymbolUnavailableReason> {
+        self.budget.charge(0)?;
         let language = visit.symbol.language();
         let owner = &visit.candidate.owner;
         let members = self.members(&language)?;
@@ -515,6 +633,9 @@ impl FlowEvidence for OccurrenceFlowEvidence<'_> {
             })
             .copied()
             .collect::<Vec<_>>();
+        if positions.is_empty() && direction == TraversalDirection::In {
+            return self.outside_claims(&visit.symbol);
+        }
         let family = family(&language);
         let mut claims = VisitClaims {
             complete: produces_calls(&language)
@@ -578,14 +699,17 @@ impl OccurrenceFlowEvidence<'_> {
             units.extend(directory.supplied_by(member).cloned());
         });
         units.insert(coordinate.0.clone());
+        let budget = self.budget.clone();
         for unit in units {
             let unit = self.unit_records(family, &unit)?;
             claims.complete &= !unit.gaps.contains(&position);
             for record in &unit.records {
+                budget.charge(0)?;
                 let owned = record.owner.as_ref().is_some_and(|owner| {
                     owner.candidate == visit.candidate && &owner.source == source
                 });
                 if owned {
+                    budget.record(record)?;
                     claims.records.push(record.clone());
                 }
                 let scope = record.target.scope.as_ref().filter(|scope| {
@@ -623,6 +747,7 @@ impl OccurrenceFlowEvidence<'_> {
                 .flatten()
                 .cloned(),
         );
+        let budget = self.budget.clone();
         for unit in units {
             let unit = self.unit_records(family, &unit)?;
             claims.complete &= unit.gaps.is_empty();
@@ -636,7 +761,9 @@ impl OccurrenceFlowEvidence<'_> {
                 .map(|record| &record.key)
                 .collect::<BTreeSet<_>>();
             for record in &unit.records {
+                budget.charge(0)?;
                 if entering.contains(&record.key) {
+                    budget.record(record)?;
                     claims.records.push(record.clone());
                 }
                 let scope = record

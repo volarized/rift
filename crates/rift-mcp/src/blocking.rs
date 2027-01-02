@@ -37,6 +37,34 @@ pub(crate) async fn on_pool<T: Send + 'static>(
 /// committed only as touched.
 pub(crate) const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
+pub(crate) fn flow_token() -> CancellationToken {
+    REQUEST_ENDED
+        .try_with(CancellationToken::child_token)
+        .unwrap_or_default()
+}
+
+/// A request may abandon cold directory preparation as well as a running walk.
+pub(crate) fn flow_uses(
+    index: Arc<rift_index::WorkspaceIndex>,
+    end: std::time::Instant,
+    request: &rift_protocol::mcp_flows::FlowsToolParams,
+) -> impl FnOnce(&CancellationToken) -> Result<(), RiftError> + Send + 'static {
+    let request = request.clone();
+    move |token| {
+        if index.uses_prepared()
+            || index.prepare_uses_cancellable(&|| {
+                token.is_cancelled() || std::time::Instant::now() >= end
+            })
+        {
+            Ok(())
+        } else if token.is_cancelled() {
+            errors::server::read_cancelled().fail()
+        } else {
+            Err(rift_server::ReadService::flow_bound(&request, Some(end)))
+        }
+    }
+}
+
 /// One publication's shared directory build, ended only by server shutdown.
 /// The lane bounds concurrent builders; the publication serializes competing readers.
 pub(crate) fn shared_uses(

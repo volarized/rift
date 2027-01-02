@@ -41,7 +41,7 @@ pub fn served_name<'name>(folder: &Path, name: &'name [u8]) -> Option<&'name str
 
 /// Names in the log, once, the file stored as `name` below `folder`: another file is served
 /// under the path of both.
-pub(crate) fn log_second_spelling(folder: &Path, name: &str) {
+pub fn log_second_spelling(folder: &Path, name: &str) {
     let folder = folder.display();
     if LEFT_OUT.first(&format!("{folder}/{name}")) {
         rift_tracing::warn!(

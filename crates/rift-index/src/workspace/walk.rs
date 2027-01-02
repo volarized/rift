@@ -5,7 +5,6 @@ use rift_error::{RiftError, errors};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use super::names::into_served_path;
 use super::{SOURCE_FILES_FIELD, check_cancelled, denied_below, walked_entry};
 
 const SCOPE: rift_tracing::InstrumentScope =
@@ -17,7 +16,7 @@ static DIRECTORY_WALKS: rift_tracing::Counter<0> =
 /// the folders this process has no permission to list to `denied`.
 ///
 /// The walk runs on its calling worker and sorts accepted paths before publication.
-/// Each selected path is the one that serves its file.
+/// Keep the stored path for reads alongside the projected value.
 pub(super) fn selected_walk<T: Send>(
     root: &Path,
     builder: &WalkBuilder,
@@ -71,7 +70,8 @@ fn walk<Selected: Send, Value: Send>(
 ) -> Result<Vec<(PathBuf, Value)>, RiftError> {
     check_cancelled(cancelled)?;
     DIRECTORY_WALKS.add(1);
-    let mut selected = Vec::new();
+    let mut spellings = std::collections::BTreeMap::<PathBuf, usize>::new();
+    let mut selected: Vec<(PathBuf, Selected)> = Vec::new();
     for entry in builder.build() {
         check_cancelled(cancelled)?;
         if let Some(path) = entry
@@ -88,6 +88,11 @@ fn walk<Selected: Send, Value: Send>(
         let Some(value) = select(&entry)? else {
             continue;
         };
+        if entry.file_type().is_some_and(|kind| kind.is_file())
+            && competing_file(root, entry.path(), &mut spellings, &mut selected)
+        {
+            continue;
+        }
         if selected.len() >= files_max.saturating_sub(held) {
             return errors::index::workspace_too_many_files()
                 .path(entry.path())
@@ -96,15 +101,58 @@ fn walk<Selected: Send, Value: Send>(
                 .maximum(files_max)
                 .fail();
         }
-        let path = into_served_path(root, entry);
-        let value = project(&path, value)?;
-        selected.push((path, value));
+        selected.push((entry.into_path(), value));
     }
     check_cancelled(cancelled)?;
-    Ok(in_path_order(selected))
+    selected
+        .into_iter()
+        .map(|(path, value)| {
+            check_cancelled(cancelled)?;
+            let value = project(&path, value)?;
+            Ok((path, value))
+        })
+        .collect::<Result<Vec<_>, RiftError>>()
+        .map(in_path_order)
 }
 
-/// `selected` sorted by path. Two hard links whose names have one NFC form are one path.
+/// Only complete file paths compete. Projection is by served address, so when
+/// a better spelling arrives only the path to open changes. Neither consumes
+/// a second file slot. Directories always retain their own ignore files.
+pub(super) fn competing_file<T>(
+    root: &Path,
+    candidate: &Path,
+    spellings: &mut std::collections::BTreeMap<PathBuf, usize>,
+    selected: &mut [(PathBuf, T)],
+) -> bool {
+    if candidate
+        .strip_prefix(root)
+        .unwrap_or(candidate)
+        .as_os_str()
+        .as_encoded_bytes()
+        .is_ascii()
+    {
+        return false;
+    }
+    let served = super::composed_below(root, candidate);
+    let Some(&slot) = spellings.get(served.as_ref()) else {
+        spellings.insert(served.into_owned(), selected.len());
+        return false;
+    };
+    let kept = &mut selected[slot].0;
+    let loser = if candidate == served.as_ref()
+        || (kept.as_path() != served.as_ref() && candidate < kept.as_path())
+    {
+        std::mem::replace(kept, candidate.to_path_buf())
+    } else {
+        candidate.to_path_buf()
+    };
+    if let Ok(name) = loser.strip_prefix(root) {
+        rift_history::log_second_spelling(root, &name.to_string_lossy());
+    }
+    true
+}
+
+/// `selected` sorted by path. The walk has already removed competing spellings.
 fn in_path_order<Value>(mut selected: Vec<(PathBuf, Value)>) -> Vec<(PathBuf, Value)> {
     selected.sort_by(|left, right| left.0.cmp(&right.0));
     selected.dedup_by(|next, kept| next.0 == kept.0);
@@ -159,7 +207,7 @@ fn serial_projected_walk<Selected, Value>(
                 .maximum(files_max)
                 .fail();
         }
-        let path = into_served_path(root, entry);
+        let path = entry.into_path();
         let value = project(&path, value)?;
         selected.push((path, value));
     }
@@ -177,6 +225,30 @@ mod tests {
     use rift_error::errors;
     use std::path::{Path, PathBuf};
     use std::{collections::BTreeSet, fs, sync::Arc};
+
+    #[test]
+    fn only_complete_paths_compete_in_either_listing_order() {
+        let root = Path::new("/work/example-project");
+        for (first, second) in [("café", "cafe\u{301}"), ("cafe\u{301}", "café")] {
+            let mut selected = Vec::new();
+            let mut spellings = std::collections::BTreeMap::new();
+            for (folder, file) in [
+                (first, "one.rs"),
+                (second, "two.rs"),
+                (first, "both.rs"),
+                (second, "both.rs"),
+            ] {
+                let path = root.join(folder).join(file);
+                if !super::competing_file(root, &path, &mut spellings, &mut selected) {
+                    selected.push((path, ()));
+                }
+            }
+            assert_eq!(selected.len(), 3);
+            assert_eq!(selected[0].0, root.join(first).join("one.rs"));
+            assert_eq!(selected[1].0, root.join(second).join("two.rs"));
+            assert_eq!(selected[2].0, root.join("café/both.rs"));
+        }
+    }
 
     fn fixture() -> tempfile::TempDir {
         let directory = tempfile::tempdir().expect("workspace");

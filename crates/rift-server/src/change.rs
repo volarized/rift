@@ -170,6 +170,8 @@ struct Side<'a> {
 }
 
 struct SelectedSide {
+    /// Saved files whose directory entry differs from the served address.
+    saved_names: BTreeMap<String, String>,
     root: PathBuf,
     selector: LocalState,
     selected: Option<std::rc::Rc<GitSourceSelection>>,
@@ -282,6 +284,7 @@ impl SelectedSide {
         let repository = Repository::open(&root)?;
         let repository_id = repository.common_directory().to_path_buf();
         let visible = rift_index::RevisionPaths::build(&root, &visibility)?;
+        let mut saved_names = BTreeMap::new();
         let mut identities = BTreeMap::new();
         let mut closed = std::collections::BTreeSet::new();
         let mut files = BTreeMap::new();
@@ -313,7 +316,13 @@ impl SelectedSide {
             snapshot =
                 rift_history::GitIndexSource::open(&root).and_then(|source| source.snapshot());
             submodules = repository.live_submodules(snapshot.as_ref());
-            (identities, closed) = saved_identities(&root, published, &policy, snapshot.as_ref())?;
+            (identities, closed) = saved_identities(
+                &root,
+                published,
+                &policy,
+                snapshot.as_ref(),
+                &mut saved_names,
+            )?;
             if !submodules.is_empty() {
                 (inside, identities) = identities
                     .into_iter()
@@ -323,6 +332,7 @@ impl SelectedSide {
             Some(policy)
         };
         Ok(Self {
+            saved_names,
             root,
             selector,
             selected: selected.map(std::rc::Rc::new),
@@ -403,7 +413,10 @@ impl SelectedSide {
     /// The name this side stores the file at `path` under.
     fn stored_name<'path>(&'path self, path: &'path str) -> &'path str {
         let file = self.files.get(path);
-        file.map_or(path, rift_history::TreeFile::stored_path)
+        file.map_or_else(
+            || self.saved_names.get(path).map_or(path, String::as_str),
+            rift_history::TreeFile::stored_path,
+        )
     }
 
     /// Whether this side holds a file stored as `name` that is another one than its file at
@@ -412,8 +425,9 @@ impl SelectedSide {
         if let Some(selected) = &self.selected {
             return selected.holds(name);
         }
-        let found = |name: &str| std::fs::canonicalize(self.root.join(name)).ok();
-        Ok(found(name).is_some_and(|file| found(path) != Some(file)))
+        let served = self.root.join(self.stored_name(path));
+        Ok(std::fs::canonicalize(self.root.join(name))
+            .is_ok_and(|file| std::fs::canonicalize(served).ok() != Some(file)))
     }
 
     /// Whether the saved file at `path` holds what `other` holds there. Git's index tells that
@@ -423,7 +437,7 @@ impl SelectedSide {
             return false;
         };
         let name = other.stored_name(path);
-        std::fs::File::open(self.root.join(name))
+        std::fs::File::open(self.root.join(self.stored_name(path)))
             .ok()
             .and_then(|file| snapshot.blob(name, &file))
             .is_some_and(|proven| other.identities.get(path) == Some(&Stamp::from(proven)))
@@ -513,7 +527,12 @@ impl SelectedSide {
                 .filter(|component| visible.includes(component)),
         );
         let forms = (repository_form && self.selected.is_none())
-            .then(|| stored_forms::StoredForms::of((&self.root, self.asked), paths))
+            .then(|| {
+                stored_forms::StoredForms::of(
+                    (&self.root, self.asked),
+                    paths.iter().map(|path| self.stored_name(path)),
+                )
+            })
             .transpose()?;
         let index = if let Some(held) = &self.held {
             SideIndex::Held(std::sync::Arc::clone(held))
@@ -640,8 +659,10 @@ impl SelectedSide {
             let requested = index.selected_module_sources(
                 &selected,
                 (
-                    &|path| visible.includes(path) && self.root.join(path).is_file(),
-                    &|folder| saved_names(&self.root, folder),
+                    &|path| {
+                        visible.includes(path) && self.root.join(self.stored_name(path)).is_file()
+                    },
+                    &|folder| saved_names(self, folder, cancelled),
                 ),
             )?;
             let previous = includes.len();
@@ -656,7 +677,11 @@ impl SelectedSide {
 /// Names of the files and folders directly in `folder` below `root`: none when no folder is
 /// there. A folder closed to this process has none either: an index of `root` holds none of its
 /// files, and its warning names the folder.
-fn saved_names(root: &Path, folder: &str) -> Result<Vec<String>, RiftError> {
+fn saved_names(
+    side: &SelectedSide,
+    folder: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<String>, RiftError> {
     use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
     let unread = |error: std::io::Error| {
         errors::server::read_storage()
@@ -665,16 +690,45 @@ fn saved_names(root: &Path, folder: &str) -> Result<Vec<String>, RiftError> {
             .io(error)
             .error()
     };
-    let entries = match std::fs::read_dir(root.join(folder)) {
-        Ok(entries) => entries,
-        Err(error) if matches!(error.kind(), NotFound | NotADirectory | PermissionDenied) => {
-            return Ok(Vec::new());
+    let mut folders = std::collections::BTreeSet::from([folder]);
+    if !folder.is_ascii() {
+        let prefix = format!("{folder}/");
+        for (path, stored) in side
+            .saved_names
+            .range(prefix.clone()..)
+            .take_while(|(path, _)| path.starts_with(&prefix))
+        {
+            if cancelled() {
+                return errors::server::read_cancelled().fail();
+            }
+            let depth = path[folder.len()..].matches('/').count();
+            if let Some((parent, _)) = stored.rsplit_once('/') {
+                folders.insert(stored.rsplitn(depth + 1, '/').last().unwrap_or(parent));
+            }
         }
-        Err(error) => return Err(unread(error)),
-    };
+    }
     let mut names = Vec::new();
-    for entry in entries {
-        names.extend(entry.map_err(unread)?.file_name().into_string().ok());
+    for stored in folders {
+        let entries = match std::fs::read_dir(side.root.join(stored)) {
+            Ok(entries) => entries,
+            Err(error) if matches!(error.kind(), NotFound | NotADirectory | PermissionDenied) => {
+                continue;
+            }
+            Err(error) => return Err(unread(error)),
+        };
+        for entry in entries {
+            if cancelled() {
+                return errors::server::read_cancelled().fail();
+            }
+            names.extend(
+                entry
+                    .map_err(unread)?
+                    .file_name()
+                    .into_string()
+                    .ok()
+                    .map(|name| rift_history::served_form(&name).unwrap_or(name)),
+            );
+        }
     }
     Ok(names)
 }
@@ -742,6 +796,7 @@ fn saved_identities(
     published: Option<&ReadService>,
     policy: &rift_index::WorkspaceSourcePolicy,
     snapshot: Option<&rift_history::GitIndexSnapshot>,
+    saved_names: &mut BTreeMap<String, String>,
 ) -> Result<(BTreeMap<String, Stamp>, std::collections::BTreeSet<String>), RiftError> {
     let mut identities = BTreeMap::new();
     let index = published.map(ReadService::index);
@@ -769,25 +824,30 @@ fn saved_identities(
     };
     let mut closed = folders
         .iter()
-        .map(ProjectPath::as_str)
-        .map(|folder| closed_folder_of(root, folder).unwrap_or_else(|| folder.to_owned()))
+        .map(|folder| {
+            closed_folder_of(root, folder.stored_name())
+                .unwrap_or_else(|| folder.as_str().to_owned())
+        })
         .collect::<std::collections::BTreeSet<_>>();
     for project_path in paths {
         let path = project_path.as_str().to_owned();
         let held = index.and_then(|index| index.captured_file_identity(&project_path));
         // Captured files already passed this publication's source policy.
-        if held.is_none() && !policy.visible(&root.join(&path)) {
+        if held.is_none() && !policy.visible(&root.join(project_path.stored_name())) {
             continue;
         }
         let stamp = match held {
             Some(identity) => Some(Stamp::from(identity)),
-            None => saved_stamp(root, &path, snapshot),
+            None => saved_stamp(root, project_path.stored_name(), snapshot),
         };
         match stamp {
             Some(stamp) => {
+                if path != project_path.stored_name() {
+                    saved_names.insert(path.clone(), project_path.stored_name().to_owned());
+                }
                 identities.insert(path, stamp);
             }
-            None => closed.extend(closed_folder_of(root, &path)),
+            None => closed.extend(closed_folder_of(root, project_path.stored_name())),
         }
     }
     Ok((identities, closed))
@@ -807,7 +867,7 @@ fn closed_folder_of(root: &Path, path: &str) -> Option<String> {
         closed = Some(folder);
         entry = folder;
     }
-    closed.map(str::to_owned)
+    closed.map(|name| rift_history::served_form(name).unwrap_or_else(|| name.to_owned()))
 }
 
 /// The stamp of the saved file at `path`, and none when no file is found there. Nothing is
@@ -938,7 +998,9 @@ impl Side<'_> {
     fn leaves_out(&self, path: &ProjectPath) -> bool {
         !self.visible.includes(path.as_str())
             || self.policy.as_ref().is_some_and(|policy| {
-                let file = self.index.index().root().join(path.as_str());
+                let index = self.index.index();
+                let path = index.text_file(path).map_or(path, |file| file.path());
+                let file = index.root().join(path.stored_name());
                 !policy.visible(&file)
             })
     }
@@ -1828,6 +1890,7 @@ pub(crate) fn committed_changes(
             .map(|file| file.map(|file| (file.path().to_owned(), file)))
             .collect::<Result<BTreeMap<_, _>, _>>()?;
         Ok(SelectedSide {
+            saved_names: BTreeMap::new(),
             root: selected.repository().root().to_path_buf(),
             selected: Some(std::rc::Rc::new(selected)),
             repository: repository_id,

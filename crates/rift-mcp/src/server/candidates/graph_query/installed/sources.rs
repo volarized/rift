@@ -636,6 +636,34 @@ mod tests {
     }
 
     #[test]
+    fn one_installed_symbol_keeps_declarations_across_units() {
+        let location = SourceLocation::Dependency { package: package() };
+        let mut sources = installed(
+            package().namespace().expect("owner"),
+            location,
+            RustTarget::host(),
+        );
+        let root = ProjectPath::new("src/lib.rs").expect("root");
+        sources.files.insert(
+            root.clone(),
+            Arc::new("pub struct Version; mod extra;".to_owned()),
+        );
+        sources.files.insert(
+            ProjectPath::new("src/extra.rs").expect("module"),
+            Arc::new("use crate::Version; impl Version { pub fn major(&self) {} }".to_owned()),
+        );
+        let analysis = analyzed(&sources);
+        let held = CapturedAnalysis::of(sources, None, analysis, &root).expect("capture");
+        let units = held
+            .declarations
+            .iter()
+            .filter(|item| item.symbol.as_str().ends_with("#Version"))
+            .map(|item| &item.unit)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(units.len(), 2);
+    }
+
+    #[test]
     fn the_size_of_an_analysis_counts_the_texts_it_holds() {
         const TEXT_BYTES: usize = 10_000;
 

@@ -20,6 +20,7 @@ pub struct UseUnits {
     units: Vec<SourceUnitId>,
     reaching: Units<SourceUnitId>,
     symbols: Units<SymbolAddress>,
+    external: BTreeMap<String, BTreeSet<SymbolAddress>>,
     contributions: Units<ContributionReference>,
     owners: Units<SymbolAddress>,
     sources: Units<ContributionReference>,
@@ -129,6 +130,16 @@ impl UseUnits {
         for row in uses {
             let unit = directory.position(&mut positions, row.source.unit());
             directory.place(&row.target, row.target_source, unit);
+            if let NormalizedTarget::Symbol(address) = &row.target
+                && row.target_owner.is_some_and(|owner| !owner.is_local())
+                && let Some(name) = address.path().as_components().last()
+            {
+                directory
+                    .external
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(address.clone());
+            }
             if let Some(owner) = row.owner {
                 hold(&mut directory.owners, owner, unit);
             }
@@ -195,6 +206,11 @@ impl UseUnits {
         self.files(&self.reaching, unit)
     }
 
+    /// External targets named by a use in this layer.
+    pub fn external_named(&self, name: &str) -> impl Iterator<Item = &SymbolAddress> {
+        self.external.get(name).into_iter().flatten()
+    }
+
     /// Files with a use that names `target` and no project file that declares it.
     pub fn naming(&self, target: &SymbolAddress) -> impl Iterator<Item = &SourceUnitId> {
         self.files(&self.symbols, target)
@@ -244,6 +260,15 @@ impl UseUnits {
             .saturating_mul(std::mem::size_of::<SourceUnitId>())
             .saturating_add(bytes(&self.reaching))
             .saturating_add(bytes(&self.symbols))
+            .saturating_add(rift_protocol::btree_material_bytes::<
+                String,
+                BTreeSet<SymbolAddress>,
+            >(self.external.len()))
+            .saturating_add(self.external.iter().fold(0usize, |bytes, (name, targets)| {
+                bytes.saturating_add(name.capacity()).saturating_add(
+                    rift_protocol::btree_material_bytes::<SymbolAddress, ()>(targets.len()),
+                )
+            }))
             .saturating_add(bytes(&self.contributions))
             .saturating_add(bytes(&self.owners))
             .saturating_add(bytes(&self.sources))

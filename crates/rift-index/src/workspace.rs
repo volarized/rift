@@ -13,8 +13,8 @@ mod widen;
 pub use committed::EarlierTree;
 use ignore_rules::{compiled_gitignore, ignore_files, project_rules};
 pub use layers::GraphLayer;
-pub use names::composed_below;
-use names::{is_representable, is_served, served_path};
+pub use names::{StoredNames, composed_below};
+use names::{is_representable, is_served};
 pub use overlay::WorkspaceBase;
 #[cfg(any(test, feature = "fixtures"))]
 pub use overlay::objects_assembled;
@@ -596,6 +596,7 @@ impl std::error::Error for ReadableSymbolMissing {}
 /// Compiled source visibility used by filesystem event inclusion.
 #[derive(Debug)]
 pub struct WorkspaceSourcePolicy {
+    pub(crate) spellings: Mutex<StoredNames>,
     selected_source: Option<PathBuf>,
     /// The first folder on the way to the selected source that this process may not look into.
     pub(crate) closed_folder: Option<crate::source_bytes::ClosedFolder>,
@@ -808,6 +809,7 @@ impl WorkspaceSourcePolicy {
         rules: &SelectionRules,
     ) -> Self {
         Self {
+            spellings: Mutex::default(),
             selected_source: None,
             closed_folder: None,
             source_root_identity,
@@ -916,7 +918,12 @@ impl WorkspaceSourcePolicy {
         }
         if self.gitignore.is_none() || self.selected_source.is_none() {
             let ignore_files = self.gitignore.as_deref();
-            return Ok(selection_includes(&self.matcher, ignore_files, &absolute));
+            return Ok(selection_includes(
+                &self.matcher,
+                ignore_files,
+                &composed_below(&self.root, &absolute),
+                &absolute,
+            ));
         }
         let mut held = self
             .recorded_ignore_files
@@ -927,7 +934,12 @@ impl WorkspaceSourcePolicy {
             None => GitignoreChain::for_root(&self.root, self.limits)?,
         };
         ignore_files.read_ancestors(&absolute, self.limits)?;
-        let served = selection_includes(&self.matcher, Some(&ignore_files), &absolute);
+        let served = selection_includes(
+            &self.matcher,
+            Some(&ignore_files),
+            &composed_below(&self.root, &absolute),
+            &absolute,
+        );
         *held = Some(ignore_files);
         Ok(served)
     }
@@ -947,7 +959,8 @@ impl WorkspaceSourcePolicy {
         if !self.visible_normalized(path.as_ref()) {
             return Ok(None);
         }
-        self.language.language_for_path(path.as_ref())
+        self.language
+            .language_for_path(&composed_below(&self.root, path.as_ref()))
     }
 
     /// Effective language entries and text selection used by this policy.
@@ -1017,7 +1030,7 @@ impl WorkspaceSourcePolicy {
                 let Some(path) = walked_file(&self.root, entry, depth_max)? else {
                     return Ok(None);
                 };
-                let selected = self.visible_selection(&path) && is_served(&self.root, &path);
+                let selected = self.visible_selection(entry.path()) && is_served(&self.root, &path);
                 Ok(selected.then_some(()))
             },
             |path, ()| project_path_below(&self.root, path),
@@ -1026,9 +1039,11 @@ impl WorkspaceSourcePolicy {
         paths.sort();
         let closed = denied
             .iter()
-            .map(|folder| served_path(&self.root, folder))
-            .filter(|folder| self.may_include_descendant(folder) && is_served(&self.root, folder))
-            .map(|folder| project_path_below(&self.root, &folder))
+            .filter(|folder| {
+                self.may_include_descendant(folder)
+                    && is_served(&self.root, &composed_below(&self.root, folder))
+            })
+            .map(|folder| project_path_below(&self.root, folder))
             .collect::<Result<Vec<_>, _>>()?;
         Ok((paths, closed))
     }
@@ -1072,6 +1087,11 @@ impl WorkspaceSourcePolicy {
     }
 
     fn capture_file_state(&self, path: &Path) -> Result<Option<FileState>, RiftError> {
+        let Some(project) = self.project_path(path) else {
+            return Ok(None);
+        };
+        let stored = self.root.join(project.stored_name());
+        let path = stored.as_path();
         match self.visible_stat(path)? {
             Some(stat) => self.unheld_key(path, stat),
             None => Ok(None),
@@ -1088,7 +1108,7 @@ impl WorkspaceSourcePolicy {
         let mut folders = WalkedFolders::below(&self.root);
         paths
             .into_iter()
-            .filter(|path| folders.link_above(&self.root.join(path.as_str())))
+            .filter(|path| folders.link_above(&self.root.join(path.stored_name())))
             .collect()
     }
 
@@ -1170,7 +1190,7 @@ impl WorkspaceSourcePolicy {
         let mut file_keys = Vec::new();
         for path in self.walk_visible(cancelled)?.0 {
             check_cancelled(cancelled)?;
-            let absolute = self.root.join(path.as_str());
+            let absolute = self.root.join(path.stored_name());
             match self.capture_file_state(&absolute) {
                 Ok(Some(state)) => file_keys.push((path, project(state))),
                 Ok(None) => {}
@@ -1210,7 +1230,7 @@ impl WorkspaceSourcePolicy {
         if self
             .selected_source
             .as_ref()
-            .is_some_and(|selected| selected != path)
+            .is_some_and(|selected| selected != composed_below(&self.root, path).as_ref())
         {
             return false;
         }
@@ -1218,12 +1238,18 @@ impl WorkspaceSourcePolicy {
         if !above_hard_floor {
             return false;
         }
-        self.visible_selection(path) && is_representable(&self.root, path)
+        self.visible_selection(path)
+            && is_representable(&self.root, &composed_below(&self.root, path))
     }
 
     /// Applies source selection to a path whose traversal already checked the hard floor.
     fn visible_selection(&self, path: &Path) -> bool {
-        selection_includes(&self.matcher, self.gitignore.as_deref(), path)
+        selection_includes(
+            &self.matcher,
+            self.gitignore.as_deref(),
+            &composed_below(&self.root, path),
+            path,
+        )
     }
 
     /// Returns whether one directory can contain visible Rust source.
@@ -1234,13 +1260,19 @@ impl WorkspaceSourcePolicy {
         };
         let path = path.as_ref();
         let above_hard_floor = hard_floor_includes_path(&self.root, path);
-        if !above_hard_floor || !is_representable(&self.root, path) {
+        if !above_hard_floor || !is_representable(&self.root, &composed_below(&self.root, path)) {
             return false;
         }
-        if !self.matcher.may_include_descendant(path) {
+        if !self
+            .matcher
+            .may_include_descendant(&composed_below(&self.root, path))
+        {
             return false;
         }
-        if self.matcher.force_include_reaches(path) {
+        if self
+            .matcher
+            .force_include_reaches(&composed_below(&self.root, path))
+        {
             return true;
         }
         self.gitignore
@@ -1295,17 +1327,17 @@ impl WorkspaceSourcePolicy {
         })
     }
 
-    /// Maps watched spelling onto canonical root, in the spelling a project path has,
+    /// Maps watched spelling onto the canonical root,
     /// without touching event path.
     fn normalized_path<'a>(&self, path: &'a Path) -> Option<Cow<'a, Path>> {
         if path.strip_prefix(&self.root).is_ok() {
-            return Some(composed_below(&self.root, path));
+            return Some(Cow::Borrowed(path));
         }
         let relative = path.strip_prefix(&self.watched_root).ok().or_else(|| {
             (!path.is_absolute() && !self.watched_root.is_absolute()).then_some(path)
         })?;
         let path = self.root.join(relative);
-        Some(Cow::Owned(composed_below(&self.root, &path).into_owned()))
+        Some(Cow::Owned(path))
     }
 }
 
@@ -1874,7 +1906,7 @@ impl IndexContents {
             &|_| true,
             inputs,
         )?;
-        self.build_paths = observed_build_paths(root, &paths, cancelled)?;
+        self.build_paths = observed_build_paths(root, &paths, limits, cancelled)?;
         self.build_path_requests = paths;
         Ok(())
     }
@@ -2829,7 +2861,7 @@ impl WorkspaceIndexPreparation {
             captured
                 .changes()
                 .rewritten()
-                .map(|path| self.root.join(path.as_str())),
+                .map(|path| self.root.join(path.stored_name())),
         );
         for path in self.pending_paths()? {
             captured.forget(&path);
@@ -3795,9 +3827,8 @@ impl IndexContents {
         denied: &BTreeSet<PathBuf>,
     ) -> Result<(), RiftError> {
         for folder in denied {
-            let folder = served_path(root, folder);
-            if is_served(root, &folder) {
-                let folder = project_path_below(root, &folder)?;
+            if is_served(root, &composed_below(root, folder)) {
+                let folder = project_path_below(root, folder)?;
                 self.leave_out(WorkspaceIndexWarning::UnreadableFolder(folder));
             }
         }
@@ -4776,6 +4807,9 @@ impl WorkspaceIndex {
     /// the same path, when there is one.
     fn parsed_as(&self, text_file: &TextSourceFile) -> Option<Arc<IndexedFile>> {
         let held = self.files.get(text_file.path())?;
+        if held.path().stored_name() != text_file.path().stored_name() {
+            return None;
+        }
         let same_capture = text_file.capture_identity.is_some()
             && held.capture_identity() == text_file.capture_identity;
         let same_content = Arc::ptr_eq(held.source_content(), &text_file.content);
@@ -5292,7 +5326,7 @@ impl WorkspaceIndex {
         let mut folders = WalkedFolders::below(&self.root);
         let paths: Vec<_> = changes
             .indexed()
-            .filter(|path| !folders.link_above(&self.root.join(path.as_str())))
+            .filter(|path| !folders.link_above(&self.root.join(path.stored_name())))
             .collect();
         for batch in paths.chunks(self.content_cache.batch_size(SOURCE_BATCH_FILES)) {
             let ahead = read.ahead(bytes_left(workspace_bytes, self.limits));
@@ -5379,7 +5413,7 @@ impl WorkspaceIndex {
         read: &BuildRead,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Option<IndexRead<ChangedFile>>, RiftError> {
-        let absolute = self.root.join(path.as_str());
+        let absolute = self.root.join(path.stored_name());
         let closed = match fs::symlink_metadata(&absolute) {
             Ok(metadata) if metadata.is_file() => false,
             Ok(_) if closed_folder(&absolute) => {
@@ -5390,7 +5424,7 @@ impl WorkspaceIndex {
             Err(_) if in_closed_folder(&absolute) => true,
             _ => return Ok(None),
         };
-        let Some(class) = self.language.classifies(&absolute)? else {
+        let Some(class) = self.language.classifies(&self.root.join(path.as_str()))? else {
             return Ok(None);
         };
         if closed {
@@ -5441,7 +5475,10 @@ impl WorkspaceIndex {
     /// Shares the retained file under the same proven identity, or when a fresh read at
     /// the same stat matches its retained bytes. Records the new read and executable bit.
     fn reread(&self, file: TextSourceFile) -> TextSourceFile {
-        match self.held_text(file.path()) {
+        match self
+            .held_text(file.path())
+            .filter(|held| held.path().stored_name() == file.path().stored_name())
+        {
             Some(held)
                 if (held.capture_identity.is_some()
                     && held.capture_identity == file.capture_identity
@@ -7271,7 +7308,7 @@ impl WorkspaceIndex {
     #[must_use]
     pub fn opened_at_or_below(&self, path: &ProjectPath) -> bool {
         self.any_denied_from(path, |denied| {
-            !closed_on_disk(&self.root.join(denied.as_str()))
+            !closed_on_disk(&self.root.join(denied.stored_name()))
         })
     }
 
@@ -7613,6 +7650,27 @@ impl WorkspaceIndex {
             );
         }
         units
+    }
+
+    /// External names from the use directories of the visible layers. An edit
+    /// that removes the last use of a name hides that name from the base.
+    #[must_use]
+    pub fn external_named(
+        &self,
+        names: &BTreeSet<String>,
+    ) -> BTreeSet<rift_protocol::identity::SymbolAddress> {
+        let mut targets = BTreeSet::new();
+        let mut layer = self;
+        loop {
+            let directory = layer.stated_uses().use_units();
+            for name in names {
+                targets.extend(directory.external_named(name).cloned());
+            }
+            let Some(base) = layer.base() else { break };
+            layer = base.index();
+        }
+        targets.retain(|address| self.external_target_owner(address).is_some());
+        targets
     }
 
     /// The package or runtime that owns `target`, which a use names outside the project.
@@ -8429,6 +8487,8 @@ impl WorkspaceIndex {
         let matcher = PathMatcher::build(&self.root, force_include, &[])?;
         let mut extra_bytes = 0_usize;
         let mut files = Vec::new();
+        let mut spellings = BTreeMap::new();
+        let mut selected = Vec::new();
         let walker = source_walk(&self.root, self.limits.directory_depth_max, None);
         for entry in walker {
             let Some(entry) = walked_entry(&self.root, entry)? else {
@@ -8449,7 +8509,7 @@ impl WorkspaceIndex {
             if !file_type.is_some_and(|file_type| file_type.is_file()) {
                 continue;
             }
-            let path = served_path(&self.root, entry.path());
+            let path = composed_below(&self.root, entry.path());
             let path = path.as_ref();
             if !matcher.includes(path) {
                 continue;
@@ -8464,17 +8524,23 @@ impl WorkspaceIndex {
             if self.file(&project_path).is_some() {
                 continue;
             }
-            if files.len() >= files_max {
+            if walk::competing_file(&self.root, entry.path(), &mut spellings, &mut selected) {
+                continue;
+            }
+            if selected.len() >= files_max {
                 return errors::index::workspace_too_many_files()
                     .path(path)
                     .field(SOURCE_FILES_FIELD)
-                    .observed(files.len().saturating_add(1) as u64)
+                    .observed(selected.len().saturating_add(1) as u64)
                     .maximum(files_max as u64)
                     .fail();
             }
+            selected.push((entry.into_path(), provider));
+        }
+        for (path, provider) in selected {
             let file = read_file(
                 &self.root,
-                path,
+                &path,
                 provider,
                 self.limits,
                 &mut extra_bytes,
@@ -8505,6 +8571,8 @@ impl WorkspaceIndex {
         let mut contents = IndexContents::default();
         let mut match_count = 0_usize;
         let mut first_excess: Option<PathBuf> = None;
+        let mut spellings = BTreeMap::new();
+        let mut selected = Vec::new();
         let walker = source_walk(&self.root, self.limits.directory_depth_max, None);
         for entry in walker {
             let Some(entry) = walked_entry(&self.root, entry)? else {
@@ -8525,7 +8593,7 @@ impl WorkspaceIndex {
             if !file_type.is_some_and(|file_type| file_type.is_file()) {
                 continue;
             }
-            let path = served_path(&self.root, entry.path());
+            let path = composed_below(&self.root, entry.path());
             let path = path.as_ref();
             if !matcher.includes(path) || !is_served(&self.root, path) {
                 continue;
@@ -8534,12 +8602,20 @@ impl WorkspaceIndex {
             if self.text_file(&project_path).is_some() {
                 continue;
             }
+            if first_excess.is_none()
+                && walk::competing_file(&self.root, entry.path(), &mut spellings, &mut selected)
+            {
+                continue;
+            }
             match_count += 1;
             if match_count > files_max {
                 first_excess.get_or_insert_with(|| path.to_path_buf());
                 continue;
             }
-            match read_catalog_file(&self.root, path, self.limits, &mut extra_bytes)? {
+            selected.push((entry.into_path(), ()));
+        }
+        for (path, ()) in selected {
+            match read_catalog_file(&self.root, &path, self.limits, &mut extra_bytes)? {
                 IndexRead::Included(file) => contents.hold_text_file(file),
                 IndexRead::Skipped(warning) => contents.leave_out(warning),
             }
@@ -9002,15 +9078,23 @@ enum ProjectSemanticsAdmission {
 fn observed_build_paths(
     root: &Path,
     paths: &BTreeSet<rift_protocol::read::ProjectPath>,
+    limits: WorkspaceIndexLimits,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<
     BTreeMap<rift_protocol::read::ProjectPath, Option<rift_analysis::ArchiveMemberKind>>,
     RiftError,
 > {
     let mut observed = BTreeMap::new();
+    let mut names = StoredNames::default();
     for path in paths {
         check_cancelled(cancelled)?;
-        let kind = match fs::symlink_metadata(root.join(path.0.as_str())) {
+        let mut metadata = fs::symlink_metadata(root.join(&path.0));
+        if metadata.is_err()
+            && let Some(file) = names.alternative(root, &path.0, limits.files_max(), cancelled)?
+        {
+            metadata = fs::symlink_metadata(file);
+        }
+        let kind = match metadata {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 Some(rift_analysis::ArchiveMemberKind::Link)
             }
@@ -9778,12 +9862,12 @@ fn discover_matching(
     );
     let select = |entry: &DirEntry| {
         if ignore_chain.is_none() && entry.file_type().is_some_and(|kind| kind.is_dir()) {
-            directory_inputs.directory(&served_path(root, entry.path()));
+            directory_inputs.directory(entry.path());
         }
         let Some(path) = walked_file(root, entry, limits.directory_depth_max)? else {
             return Ok(None);
         };
-        if !selection_includes(matcher, ignore_chain.as_deref(), &path) {
+        if !selection_includes(matcher, ignore_chain.as_deref(), &path, entry.path()) {
             return Ok(None);
         }
         let class = served_class(root, &path, language)?;
@@ -9808,7 +9892,7 @@ fn discover_matching(
     // A closed folder that can hold no selected file costs none.
     discovered
         .denied
-        .retain(|folder| matcher.may_include_descendant(folder));
+        .retain(|folder| matcher.may_include_descendant(&composed_below(root, folder)));
     discovered.inputs = match ignore_chain {
         Some(chain) => chain.observations.as_ref().map(Arc::clone),
         None => directory_inputs.finish(),
@@ -9846,9 +9930,10 @@ fn discover_forced(
     let recorded: HashSet<PathBuf> = discovered
         .source
         .iter()
-        .map(|(path, _)| path.clone())
-        .chain(discovered.text.iter().cloned())
-        .chain(discovered.lockfiles.iter().cloned())
+        .map(|(path, _)| path)
+        .chain(discovered.text.iter())
+        .chain(discovered.lockfiles.iter())
+        .map(|path| composed_below(root, path).into_owned())
         .collect();
     let held = discovered.source.len() + discovered.text.len() + discovered.lockfiles.len();
     let selected = selected_walk(
@@ -9897,7 +9982,7 @@ pub(crate) fn check_cancelled(cancelled: &(dyn Fn() -> bool + Sync)) -> Result<(
 /// The file one walked entry names: `None` for a directory within `directory_depth_max` and
 /// for an entry that is neither file nor directory, and a [`errors::index::workspace_too_deep::SLUG`]
 /// refusal for a directory past that bound. Both walks report the bound the same way. The
-/// file is named by its [`served_path`] below `root`.
+/// file is named by its [`composed_below`] below `root`.
 fn walked_file<'entry>(
     root: &Path,
     entry: &'entry DirEntry,
@@ -9918,7 +10003,7 @@ fn walked_file<'entry>(
     if !file_type.is_some_and(|file_type| file_type.is_file()) {
         return Ok(None);
     }
-    Ok(Some(served_path(root, entry.path())))
+    Ok(Some(composed_below(root, entry.path())))
 }
 
 type IgnoreLayers = BTreeMap<PathBuf, Vec<(PathBuf, Arc<Gitignore>)>>;
@@ -10108,10 +10193,10 @@ impl GitignoreChain {
                 if !entry.file_type().is_some_and(|kind| kind.is_dir()) {
                     return Ok(None);
                 }
-                let folder = served_path(root, entry.path());
-                observations.ignore_directory(&folder);
+                let folder = entry.path();
+                observations.ignore_directory(folder);
                 // The repository exclusion file was read and counted above.
-                let files: Vec<_> = ignore_files(&folder)
+                let files: Vec<_> = ignore_files(folder)
                     .filter(|path| !inputs.contains_key(path))
                     .collect();
                 Ok((!files.is_empty()).then_some(files))
@@ -10324,10 +10409,35 @@ impl WorkspaceIndex {
         let Some(boundary) = self.read_proof.boundary else {
             return false;
         };
-        let absolute = self.root.join(path.as_str());
-        let Ok(metadata) = fs::symlink_metadata(&absolute) else {
-            return false;
+        let mut absolute = self.root.join(path.stored_name());
+        // A decomposed report can describe a composed folder. If discovery
+        // saw the two spellings separately, never substitute one for the other.
+        let alternate = path.stored_name() != path.as_str()
+            && self
+                .read_proof
+                .discovery
+                .as_deref()
+                .is_some_and(|(_, seen)| {
+                    !seen.observes(&absolute) && seen.walked(&self.root.join(path.as_str()))
+                });
+        let metadata = match fs::symlink_metadata(&absolute) {
+            Ok(metadata) => metadata,
+            Err(error) if alternate && error.kind() == std::io::ErrorKind::NotFound => {
+                let Ok(metadata) = fs::symlink_metadata(self.root.join(path.as_str())) else {
+                    return false;
+                };
+                if !metadata.is_dir() {
+                    return false;
+                }
+                metadata
+            }
+            Err(_) => return false,
         };
+        // On a normalizing file system the first lookup can succeed. Check
+        // that very entry against the spelling and identity read by discovery.
+        if alternate && metadata.is_dir() {
+            absolute = self.root.join(path.as_str());
+        }
         let stat = FileStat::of(&metadata);
         if let Some(discovery) = &self.read_proof.discovery
             && discovery.0.proves_old_file(stat)
@@ -10409,7 +10519,7 @@ impl WorkspaceIndex {
             )
             .chain(overlay::paths_below(visible.as_map(), &prefix));
         for path in files {
-            let absolute = self.root.join(path.as_str());
+            let absolute = self.root.join(path.stored_name());
             let Ok(metadata) = fs::symlink_metadata(&absolute) else {
                 return false;
             };
@@ -10429,7 +10539,7 @@ impl WorkspaceIndex {
             .take_while(|path| path.0.starts_with(&prefix))
             .cloned()
             .collect::<BTreeSet<_>>();
-        observed_build_paths(&self.root, &requests, &|| false).is_ok_and(|observed| {
+        observed_build_paths(&self.root, &requests, self.limits, &|| false).is_ok_and(|observed| {
             observed.len() == requests.len()
                 && observed
                     .iter()
@@ -10476,7 +10586,7 @@ impl WorkspaceIndex {
     /// Below a closed folder nothing tells a folder from a file, so an entry this index
     /// holds as a folder stays one there.
     fn denied_warning(&self, path: &ProjectPath) -> WorkspaceIndexWarning {
-        let absolute = self.root.join(path.as_str());
+        let absolute = self.root.join(path.stored_name());
         let held_as_folder = || {
             matches!(
                 self.record(path),
@@ -10511,7 +10621,8 @@ impl WorkspaceIndex {
         policy: &WorkspaceSourcePolicy,
         path: &ProjectPath,
     ) -> Result<Option<FileRecord>, RiftError> {
-        let absolute = self.root.join(path.as_str());
+        let path = self.text_file(path).map_or(path, TextSourceFile::path);
+        let absolute = self.root.join(path.stored_name());
         let denied = || FileRecord::LeftOut(self.denied_warning(path));
         // The rules read a folder otherwise than a file of its name: `src/**/*.rs` includes no
         // file `src/gen`, and `gen/` hides none.
@@ -10801,7 +10912,11 @@ fn recorded_capture_path_lists(
                 held_seen += usize::from(record.is_some());
                 let change = match (captured.verdict(), record) {
                     (Verdict::Held, Some(record))
-                        if captured.compared() == Some(record.state.clone()) =>
+                        if captured.compared() == Some(record.state.clone())
+                            && (project.as_str().is_ascii()
+                                || published.text_file(&project).is_none_or(|file| {
+                                    file.path().stored_name() == project.stored_name()
+                                })) =>
                     {
                         None
                     }
@@ -10840,7 +10955,9 @@ impl LastCapture {
     ) {
         for warning in published.warnings() {
             if let WorkspaceIndexWarning::Rewritten(path) = warning
-                && self.project_path(root, &root.join(path.as_str())).is_none()
+                && self
+                    .project_path(root, &root.join(path.stored_name()))
+                    .is_none()
             {
                 tree.record(path.clone(), PathChange::Removed, None);
             }
@@ -11158,7 +11275,7 @@ fn recorded_capture_visible_attempt(
                             {
                                 return Ok(None);
                             }
-                            let absolute = root.join(path.as_str());
+                            let absolute = root.join(path.stored_name());
                             if let Some(captured) = next.captured(&absolute) {
                                 let stat = captured.stat();
                                 if stat.length > limits.file_bytes_max() as u64 {
@@ -11330,15 +11447,13 @@ impl SelectionRules {
         files_max: usize,
     ) -> Option<()> {
         let mut met = 0;
-        // Two hard links can have spellings that serve the same project
-        // path. Remember only selected files, bounded by the file limit.
+        // Count each listed file once, even if the directory repeats an entry.
         let mut seen = HashSet::new();
         for entry in entries {
             let entry = entry.ok()?;
             let kind = entry.file_type().ok()?;
             let (name, listed) = (entry.file_name(), entry.path());
-            let path = served_path(root, &listed);
-            let path = path.as_ref();
+            let path = listed.as_path();
             let policy = name == VCS_IGNORE_FILE || name == ".git";
             if policy && self.ignore_chain.is_some() && !inputs.observes(path) {
                 return None;
@@ -11357,16 +11472,41 @@ impl SelectionRules {
                     continue;
                 }
             }
-            match EntryReach::of(path, &name, Some(kind), Some(&self.matcher)) {
+            let composed = composed_below(root, path);
+            match EntryReach::of(&composed, path, &name, Some(kind), Some(&self.matcher)) {
                 EntryReach::LeftOut => {}
                 EntryReach::LinkedWorktree if inputs.observes(&path.join(".git")) => {}
                 EntryReach::LinkedWorktree => return None,
                 EntryReach::Taken if kind.is_dir() => return None,
                 EntryReach::Taken => {
                     if kind.is_file()
-                        && selection_includes(&self.matcher, self.ignore_chain.as_deref(), path)
-                        && let Some(class) = served_class(root, path, &self.language).ok()?
+                        && selection_includes(
+                            &self.matcher,
+                            self.ignore_chain.as_deref(),
+                            &composed,
+                            path,
+                        )
+                        && let Some(class) = served_class(root, &composed, &self.language).ok()?
                     {
+                        // A retained exact spelling wins in either listing order.
+                        // If it disappeared, relisted_selection checks for other spellings.
+                        if composed.parent() == path.parent()
+                            && (selected.contains(composed.as_ref())
+                                || seen.contains(composed.file_name()?))
+                        {
+                            continue;
+                        }
+                        // A new spelling can compete with a kept name for the same
+                        // composed path. Let the walk select the stored entry in that case.
+                        if !path
+                            .strip_prefix(root)
+                            .ok()?
+                            .as_os_str()
+                            .as_encoded_bytes()
+                            .is_ascii()
+                        {
+                            return None;
+                        }
                         added
                             .admit_classified(files_max, path, class, &self.language)
                             .ok()?;
@@ -11384,11 +11524,12 @@ fn selection_includes(
     matcher: &PathMatcher,
     ignore_chain: Option<&GitignoreChain>,
     path: &Path,
+    stored: &Path,
 ) -> bool {
     match matcher.verdict(path) {
         PathVerdict::Excluded | PathVerdict::NotIncluded => false,
         PathVerdict::ForceIncluded => true,
-        PathVerdict::Included => ignore_chain.is_none_or(|chain| !chain.excludes(path, false)),
+        PathVerdict::Included => ignore_chain.is_none_or(|chain| !chain.excludes(stored, false)),
     }
 }
 
@@ -11442,15 +11583,33 @@ fn relisted_selection(
             files_max,
         )?;
     }
-    // A symlink, another entry kind or a racing replacement is not a deletion.
-    if added.source.len() + added.text.len() + added.lockfiles.len() > remaining + selected.len()
-        || selected.iter().any(|path| {
-            cancelled()
-                || !fs::symlink_metadata(path)
-                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        })
-    {
+    if added.source.len() + added.text.len() + added.lockfiles.len() > remaining + selected.len() {
         return None;
+    }
+    let mut names = StoredNames::default();
+    for &path in &selected {
+        // A symlink, another entry kind or a racing replacement is not a deletion.
+        if cancelled()
+            || !fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return None;
+        }
+        // Removing the preferred spelling can reveal a file in an unchanged folder.
+        let relative = path.strip_prefix(&selection.root).ok()?;
+        if !relative.as_os_str().as_encoded_bytes().is_ascii()
+            && names
+                .alternative(
+                    &selection.root,
+                    relative_path(relative).ok()?.as_str(),
+                    files_max,
+                    cancelled,
+                )
+                .ok()?
+                .is_some()
+        {
+            return None;
+        }
     }
     let mut next = selection.clone();
     if !selected.is_empty() {
@@ -11616,11 +11775,11 @@ pub fn capture_selected_paths_cancellable(
     }
     let source = source
         .iter()
-        .map(|path| root.join(path.as_str()))
+        .map(|path| root.join(path.stored_name()))
         .collect::<Vec<_>>();
     let other = other
         .iter()
-        .map(|path| root.join(path.as_str()))
+        .map(|path| root.join(path.stored_name()))
         .collect::<Vec<_>>();
     let boundary = published
         .lineage
@@ -11826,19 +11985,17 @@ fn source_walk_builder(
         .sort_by_file_name(OsStr::cmp)
         .filter_entry(move |entry| {
             source_walk_includes(&root, entry, matcher.as_deref(), inputs.as_deref())
-                && !ignored_folder(&root, entry, ignore_chain.as_deref())
+                && !ignored_folder(entry, ignore_chain.as_deref())
         });
     builder
 }
 
 /// Whether `entry` is a folder `ignore_chain` excludes. The walk enters no folder below an
 /// excluded one, so the entry alone decides.
-fn ignored_folder(root: &Path, entry: &DirEntry, ignore_chain: Option<&GitignoreChain>) -> bool {
+fn ignored_folder(entry: &DirEntry, ignore_chain: Option<&GitignoreChain>) -> bool {
     let is_folder = entry.file_type().is_some_and(|kind| kind.is_dir());
     ignore_chain.is_some_and(|chain| {
-        entry.depth() > 0
-            && is_folder
-            && chain.excludes_entry(&served_path(root, entry.path()), true)
+        entry.depth() > 0 && is_folder && chain.excludes_entry(entry.path(), true)
     })
 }
 
@@ -11853,12 +12010,18 @@ fn source_walk_includes(
     if entry.depth() == 0 {
         return true;
     }
-    let path = served_path(root, entry.path());
-    let reach = EntryReach::of(&path, entry.file_name(), entry.file_type(), matcher);
+    let path = composed_below(root, entry.path());
+    let reach = EntryReach::of(
+        &path,
+        entry.path(),
+        entry.file_name(),
+        entry.file_type(),
+        matcher,
+    );
     if reach == EntryReach::LinkedWorktree
         && let Some(inputs) = inputs
     {
-        inputs.linked_worktree(&path);
+        inputs.linked_worktree(entry.path());
     }
     reach == EntryReach::Taken
 }
@@ -11883,7 +12046,7 @@ fn forced_walk(
         .sort_by_file_name(OsStr::cmp)
         .filter_entry(move |entry| {
             source_walk_includes(&root, entry, Some(matcher.as_ref()), None)
-                && reach.reaches(&served_path(&root, entry.path()))
+                && reach.reaches(&composed_below(&root, entry.path()))
         })
         .git_ignore(false);
     builder
@@ -11913,6 +12076,7 @@ impl EntryReach {
     /// whole build instead of simply staying invisible.
     fn of(
         path: &Path,
+        stored: &Path,
         name: &OsStr,
         kind: Option<fs::FileType>,
         matcher: Option<&PathMatcher>,
@@ -11927,7 +12091,7 @@ impl EntryReach {
         if matcher.is_some_and(|matcher| matcher.excludes_descendants(path)) {
             return Self::LeftOut;
         }
-        if rift_history::Repository::is_linked_worktree(path) {
+        if rift_history::Repository::is_linked_worktree(stored) {
             return Self::LinkedWorktree;
         }
         Self::Taken
@@ -11942,7 +12106,10 @@ fn hard_floor_includes_path(root: &Path, path: &Path) -> bool {
     let allowed_names = !relative
         .components()
         .any(|component| rift_core::is_ignored_workspace_name(component.as_os_str()));
-    allowed_names && linked_worktree_above(root, path).is_none()
+    if !allowed_names {
+        return false;
+    }
+    linked_worktree_above(root, path).is_none()
 }
 
 /// The first name in the root-relative `path` that the hard floor keeps out.
@@ -12606,6 +12773,7 @@ fn catalog_file(
             .fail();
     }
     let project_path = project_path_below(root, path)?;
+    let name = project_path.stored_name();
     let previous = previous.filter(|index| index.root() == root);
     let held_record = previous.and_then(|index| index.held_record(&project_path));
     let held = held_record
@@ -12616,7 +12784,9 @@ fn catalog_file(
     // A watcher names a path, but only a stable read can restore its bytes.
     let restoring = held_record.is_none()
         && previous.is_some_and(|index| index.omitted_while_changing(&project_path));
-    if !restoring && let Some(file) = read.take_from_base(&project_path, &handle, &metadata, held) {
+    if !restoring
+        && let Some(file) = read.take_from_base((&project_path, name), &handle, &metadata, held)
+    {
         return Ok(IndexRead::Included(file));
     }
     let taken = read.take_bytes(path, metadata.len())?;
@@ -12671,7 +12841,7 @@ fn catalog_file(
     let record = if rewritten.is_some() {
         ReadRecord::unproven(before)
     } else {
-        read.record(&project_path, &handle, before, FileStat::of(&after), held)
+        read.record(name, &handle, before, FileStat::of(&after), held)
     };
     let mut file = TextSourceFile::from_identity(
         path,
@@ -12795,7 +12965,7 @@ pub fn relative_path(path: &Path) -> Result<ProjectPath, RiftError> {
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| errors::index::workspace_invalid_path().path(path).error())?
         .join("/");
-    ProjectPath::new(value).map_err(|error| {
+    ProjectPath::from_stored(value).map_err(|error| {
         errors::index::workspace_invalid_path()
             .path(path)
             .cause(error)
@@ -17464,7 +17634,7 @@ mod tests {
         let decomposed = directory.path().join("src/cafe\u{301}.rs");
         fs::write(&decomposed, "fn accent() {}").expect("decomposed source");
         let limits = WorkspaceIndexLimits::default();
-        let path_error = read_file(
+        let accent = read_file(
             directory.path(),
             &decomposed,
             &parser,
@@ -17472,7 +17642,19 @@ mod tests {
             &mut bytes,
             &SyntaxMemory::default(),
         )
-        .expect_err("non-NFC project path");
+        .expect("stored name");
+        assert_eq!(accent.path().as_str(), "src/caf\u{e9}.rs");
+        let invalid = directory.path().join("src/\u{212a}.rs");
+        fs::write(&invalid, "fn invalid() {}").expect("ASCII alias");
+        let path_error = read_file(
+            directory.path(),
+            &invalid,
+            &parser,
+            limits,
+            &mut bytes,
+            &SyntaxMemory::default(),
+        )
+        .expect_err("non-NFC ASCII alias");
         assert_eq!(
             path_error.slug(),
             errors::index::workspace_invalid_path::SLUG
@@ -22430,6 +22612,37 @@ mod tests {
         assert_eq!(selected, HashSet::from([gone.as_path()]));
         assert_eq!(added.source.len(), 1);
         assert_eq!(added.source[0].0, root.join("new.rs"));
+    }
+
+    #[test]
+    fn removing_the_preferred_spelling_checks_the_other_folder() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path().canonicalize().expect("workspace root");
+        let left = root.join("cafe\u{301}");
+        let right = root.join("caf\u{e9}");
+        fs::create_dir(&left).expect("stored folder");
+        fs::create_dir_all(&right).expect("composed folder");
+        let other = left.join("both.rs");
+        let preferred = right.join("both.rs");
+        fs::write(&other, "pub fn other() {}").expect("stored source");
+        fs::write(&preferred, "pub fn preferred() {}").expect("preferred source");
+        advance_capture_clock(&root, &[root.clone(), left, right, preferred.clone()]);
+        let (_, last) = captured_after(&root, &LastCapture::default());
+        fs::remove_file(preferred).expect("remove preferred source");
+        let selected = last
+            .recapture_selected_cancellable(
+                &root,
+                WorkspaceIndexLimits::default(),
+                empty_publication(),
+                &|| false,
+            )
+            .expect("metadata capture");
+        let cold = captured_after(&root, &LastCapture::default()).0;
+        if let Some((tree, _)) = selected {
+            assert_eq!(tree, cold);
+        }
+        let path = ProjectPath::new("caf\u{e9}/both.rs").expect("served name");
+        assert_eq!(cold.get(&path).is_some(), other.is_file());
     }
 
     #[test]

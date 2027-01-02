@@ -275,7 +275,7 @@ pub(in crate::server::candidates::graph_query) fn recorded_rust_workspace(
 
 #[cfg(unix)]
 #[tokio::test]
-async fn rust_inventory_uses_the_engines_accepted_cache_and_keeps_static_targets() -> TestResult {
+async fn rust_inventory_uses_the_definition_for_both_call_providers() -> TestResult {
     let directory = tempfile::tempdir()?;
     let cache = tempfile::tempdir()?;
     let root = directory.path().canonicalize()?;
@@ -292,7 +292,7 @@ async fn rust_inventory_uses_the_engines_accepted_cache_and_keeps_static_targets
     );
     let spelled = targets(&server, "calls", "static").await?;
     assert!(
-        spelled.contains("rift://symbol/rust/serde_json#to_string"),
+        spelled.contains("rift://symbol/rust/serde_json/ser#to_string"),
         "{spelled:?}"
     );
     server.engine_pool().await.shutdown().await;
@@ -351,16 +351,26 @@ async fn seeded_call_walk_reads_the_installed_source_of_a_dependency_target() ->
         )),
         "the installed callee's own callee: {bindings:?}"
     );
-    // The re-exported path has no installed source of its own: its calls stay out with a
-    // warning naming calls.
     assert!(
-        result.warnings.iter().any(|warning| matches!(
-            warning,
-            ReadWarning::EdgeCoverageMissing { kinds, .. }
+        !result.warnings.iter().any(|warning| matches!(
+            warning, ReadWarning::EdgeCoverageMissing { kinds, .. }
                 if kinds.contains(&rift_protocol::read::EdgeKind::Calls)
         )),
         "{:?}",
         result.warnings
+    );
+    let direct = query(
+        &server,
+        "SELECT DISTINCT ?target { <rift://symbol/rust/fixture#encode> :calls ?target }".to_owned(),
+    )
+    .await?;
+    let QueryAnswer::Bindings { bindings, .. } = direct.answer else {
+        return Err("direct calls".into());
+    };
+    assert_eq!(
+        bindings.len(),
+        2,
+        "one local and one dependency call: {bindings:?}"
     );
     server.engine_pool().await.shutdown().await;
     Ok(())

@@ -591,8 +591,9 @@ mod publication_tests {
                 "pagination":{"page":1,"pages":usize::from(!empty),"max_results":10,"total":usize::from(!empty)}
             })).expect("complete retrieval");
             let retrieved = AcquiredRetrieval {
-                result: Box::new(result),
+                result: Some(Box::new(result)),
                 flows: None,
+                flow_view: None,
                 publication: publication("corpus-v1"),
             };
             let mut acquired = AcquiredAdjacency::default();

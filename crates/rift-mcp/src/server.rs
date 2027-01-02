@@ -1490,6 +1490,11 @@ impl RequestDeadline {
         self.at() - floor.max(check).min(self.budget())
     }
 
+    /// The last instant for accepting engine answers, including their tree check.
+    fn graph_check_end(self) -> tokio::time::Instant {
+        self.at() - self.budget() / WALK_BUDGET_RESERVE_DIVISOR
+    }
+
     /// Ends graph engine waits before their cleanup, tree revalidation, and graph evaluation
     /// spend the rest of the same request budget.
     fn graph_walk_end(self, capture_elapsed: Duration) -> tokio::time::Instant {
@@ -10091,6 +10096,7 @@ done
         let cleanup = engine_read + super::ENGINE_READ_GRACE;
         let revalidation = cleanup + capture * super::WALK_CAPTURE_RESERVE_FACTOR;
         assert_eq!(engine_read - started, Duration::from_millis(690));
+        assert_eq!(deadline.graph_check_end(), revalidation);
         assert_eq!(deadline.at() - revalidation, Duration::from_millis(100));
         assert_eq!(deadline.at() - started, budget);
         assert_eq!(deadline.graph_walk_end(budget), started);
@@ -10855,7 +10861,8 @@ done
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn inventory_revalidation_past_the_deadline_names_the_unfinished_read() -> TestResult {
+    async fn late_inventory_revalidation_keeps_captured_calls_with_an_engine_warning() -> TestResult
+    {
         use rift_protocol::query::{QueryParams, QueryReadResult};
 
         let engine = tempfile::tempdir()?;
@@ -10896,25 +10903,29 @@ done
             return Err("the warming query must answer rows".into());
         };
         assert!(
-            matches!(warm.answer, rift_protocol::query::QueryAnswer::Bindings { bindings, .. } if bindings.len() == 1)
+            matches!(&warm.answer, rift_protocol::query::QueryAnswer::Bindings { bindings, .. } if bindings.len() == 1)
         );
         // The dependency context may have been published since: clear the cache it serves.
         let current = Arc::clone(&server.published.read().await.current);
         current.engine_inventory.clear().await;
         delay_inventory_revalidation(server, directory.path().canonicalize()?);
-        let Err(crate::output::ToolFailure::Registered(failure, _)) =
-            server.graph_query(calls()).await
+        let QueryReadResult::Results(captured) = server
+            .graph_query(calls())
+            .await
+            .map_err(|failure| format!("captured calls must answer: {failure:?}"))?
+            .0
+            .result
         else {
-            return Err("inventory validation must finish before the readiness deadline".into());
+            return Err("expected captured calls".into());
         };
-        let failure = failure.registered();
-        assert_eq!(failure.slug(), errors::server::read_unavailable::SLUG);
-        // The index has no work left, so no progress of it can be the reason.
+        assert_eq!(captured.answer, warm.answer);
         assert!(
-            failure
-                .detail()
-                .contains("reading the edges did not finish within 3000ms"),
-            "{failure}"
+            captured.warnings.iter().any(|warning| matches!(
+                warning,
+                rift_protocol::read::ReadWarning::EngineAnalysisUnavailable { .. }
+            )),
+            "{:?}",
+            captured.warnings
         );
         server.engine_pool().await.shutdown().await;
         Ok(())

@@ -108,6 +108,17 @@ impl Fixture {
             .expect("ping foreign");
         heartbeat(&mut self.foreign_stream).await;
         assert!(self.foreign.try_wait().expect("foreign status").is_none());
+        self.finish_foreign().await;
+    }
+
+    // The foreign child inherits the test's output pipes. Wait for it to close them.
+    async fn finish_foreign(&mut self) {
+        self.foreign_stream
+            .write_all(b"q")
+            .await
+            .expect("release foreign child");
+        let status = bounded(self.foreign.wait()).await.expect("foreign exit");
+        assert!(status.success(), "foreign exit: {status}");
     }
 }
 
@@ -182,6 +193,7 @@ async fn exercise(ending: End) {
         End::CancelStart => {
             start.abort();
             assert!(start.await.expect_err("cancelled start").is_cancelled());
+            ended(&mut leader).await;
             None
         }
         _ => {
@@ -250,6 +262,7 @@ async fn end_session(
                     .expect_err("cancelled shutdown")
                     .is_cancelled()
             );
+            ended(leader).await;
         }
         End::RequestTimeout => {
             request_timeout(&mut session, leader).await;
@@ -357,4 +370,5 @@ async fn batch_name_without_a_folder_is_not_taken_from_the_workspace() {
     std::fs::write(fixture.workspace.path().join(name), "@python %*\r\n").expect("batch script");
     fixture.launch.program = name.to_owned();
     assert!(bounded(fixture.start()).await.expect("start task").is_err());
+    fixture.finish_foreign().await;
 }

@@ -1668,16 +1668,16 @@ mod tests {
         let folder = tempfile::tempdir()?;
         let location = StoreLocation::repository(&folder.path().canonicalize()?, "aa");
         let store = HistoryStore::open(&location)?;
-        let mut filler = store.filler()?.ok_or("missing filler")?;
+        let mut writer = store.filler()?.ok_or("missing filler")?;
         let capture = || -> Result<_, rift_error::RiftError> {
             let snapshots = StoreSnapshots::default();
             snapshots.read(&store.reader(), |snapshot, _| snapshot.commit("c1"))?;
             Ok(snapshots)
         };
         let empty = capture()?;
-        filler.write_batch(&[bare_commit("c1")])?;
+        writer.write_batch(&[bare_commit("c1")])?;
         let after_write = capture()?;
-        filler.trim(&BTreeSet::new())?;
+        writer.trim(&BTreeSet::new())?;
         let trimmed = capture()?;
         let (id, generation) = empty.publication()?;
         assert_eq!(after_write.publication()?, (id.clone(), generation + 1));

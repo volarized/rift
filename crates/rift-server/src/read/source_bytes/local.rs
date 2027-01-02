@@ -219,7 +219,9 @@ fn selected_file(
     let submodule = address.selector("submodule");
     let relative = relative_path(address, path);
     let absolute = root.join(&relative);
-    if !policy.visible(&absolute) {
+    if (address.selector("revision").is_some() || address.selector("cached").is_some())
+        && !policy.visible(&absolute)
+    {
         return Err(source_refusal(address, policy.hidden_refusal(&relative)));
     }
     // The rules for files show a folder that those for folders hide: it answers as a missing one.
@@ -264,7 +266,9 @@ fn selected_file(
         }
         None => {
             policy.check_folders().map_err(|error| {
-                if error.slug() == errors::server::read_not_found::SLUG {
+                if !policy.visible(&absolute) {
+                    source_refusal(address, policy.hidden_refusal(&relative))
+                } else if error.slug() == errors::server::read_not_found::SLUG {
                     not_found(address)
                 } else {
                     error
@@ -276,7 +280,9 @@ fn selected_file(
             let end = address.range().map_or(0, |range| range.end);
             let read = policy.settled_source_bytes(&relative, end, pauses, cancelled);
             let (bytes, stat) = read.map_err(|error| {
-                if absent(&absolute) || hides_folder && !absolute.is_file() {
+                if (error.slug() == errors::server::read_storage::SLUG && absent(&absolute))
+                    || (hides_folder && absolute.is_dir())
+                {
                     not_found(address)
                 } else {
                     source_refusal(address, error)

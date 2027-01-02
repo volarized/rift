@@ -224,7 +224,7 @@ impl<'a> Held<'a> {
         let Stamp::Stat(stat) = stamp else {
             return false;
         };
-        !is_held && found_stat(&self.state.root.join(name)) != Some(stat)
+        !is_held && found_stat(&self.state.root.join(self.state.stored_name(name))) != Some(stat)
     }
 
     /// The compared text of the file at `path`, in the form Git stores where the other side is
@@ -304,7 +304,7 @@ impl SavedBytes<'_> {
             Some(committed) => self.differs_from(committed)?,
             None => self.saved_differ(sides, path.as_str()),
         };
-        let name = committed.map_or(path.as_str(), TreeFile::stored_path);
+        let name = path.as_str();
         let mut stamped = sides.into_iter().zip([was, is]);
         let has_moved = stamped.any(|(side, stamp)| side.has_moved(path, name, stamp));
         Ok(if has_moved { Some(true) } else { differs })
@@ -315,7 +315,7 @@ impl SavedBytes<'_> {
         let Some((state, repository)) = self.saved else {
             return Ok(None);
         };
-        let name = committed.stored_path();
+        let name = state.stored_name(committed.path());
         let file = state.root.join(name);
         let compared = (name, committed);
         let differs = repository.saved_file_differs(compared, self.bytes_max, &mut self.forms)?;
@@ -328,7 +328,7 @@ impl SavedBytes<'_> {
 
     /// Whether the files that two checkouts hold at `path` differ.
     fn saved_differ(&self, sides: [&Held<'_>; 2], path: &str) -> Option<bool> {
-        let [before, after] = sides.map(|side| side.state.root.join(path));
+        let [before, after] = sides.map(|side| side.state.root.join(side.state.stored_name(path)));
         let length = std::fs::metadata(&before).ok()?.len();
         if length != std::fs::metadata(&after).ok()?.len() {
             return Some(true);

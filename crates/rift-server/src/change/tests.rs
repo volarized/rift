@@ -828,7 +828,10 @@ fn rules_that_move_during_the_conversions_end_a_comparison() -> TestResult {
     let current = published(&root)?;
     let policy = current.source_policy_handle().ok_or("the source policy")?;
     let paths = std::collections::BTreeSet::from(["src/lib.rs".to_owned()]);
-    let forms = stored_forms::StoredForms::of((&root, SystemTime::now()), &paths)?;
+    let forms = stored_forms::StoredForms::of(
+        (&root, SystemTime::now()),
+        paths.iter().map(String::as_str),
+    )?;
     let read = || -> Result<Vec<String>, RiftError> {
         let saved = stored_forms::SavedFiles {
             index: current.index(),
@@ -1542,7 +1545,7 @@ fn a_stored_name_is_ignored_only_while_the_unserved_file_is_there() -> TestResul
 }
 
 /// Linux and Windows keep the two Unicode forms of a name apart and do not serve the decomposed
-/// one from a working tree. An unedited file with such a name is no change there either.
+/// spelling on an exact lookup of the composed one. An unedited file is still no change.
 #[test]
 fn change_finds_no_change_in_a_clean_checkout_with_a_decomposed_name() -> TestResult {
     let fixture = Fixture::baseline(&[("src/lib.rs", "pub fn kept() {}\n")])?;
@@ -6603,6 +6606,31 @@ fn a_binary_file_saved_during_a_comparison_has_an_entry() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn change_reads_an_edit_of_a_decomposed_source_under_the_composed_path() -> TestResult {
+    let fixture = Fixture::baseline(&[("src/lib.rs", "pub fn kept() {}\n")])?;
+    let root = fixture.directory.path();
+    git(root, &["config", "core.precomposeUnicode", "false"]);
+    let stored = root.join("cafe\u{301}.rs");
+    fs::write(&stored, "pub fn beacon() -> u8 { 1 }\n")?;
+    commit_all(root, "add source");
+    fs::write(&stored, "pub fn beacon() -> u8 { 123 }\n")?;
+    let answer = fixture.search(&json!({
+        "change": {"from": {"revision": "HEAD"}, "to": {}}
+    }))?;
+    let path = "caf\u{e9}.rs".to_owned();
+    assert_eq!(
+        changes(&answer),
+        [(
+            "beacon".to_owned(),
+            "modified".to_owned(),
+            Some(path.clone()),
+            Some(path)
+        )]
+    );
+    Ok(())
+}
+
 /// Where a file system keeps a name in decomposed Unicode, the file is found by that name alone.
 #[test]
 fn a_binary_file_with_a_decomposed_name_is_compared() -> TestResult {
@@ -6771,5 +6799,36 @@ fn stored_answers_pin_names_and_preserve_the_change_page() -> TestResult {
     checkout.configuration.source.respect_gitignore =
         !checkout.configuration.source.respect_gitignore;
     assert_ne!(pair.key, capture(checkout)?.key);
+    Ok(())
+}
+
+#[test]
+fn change_compares_the_surviving_stored_file_with_its_own_name() -> TestResult {
+    let fixture = Fixture::baseline(&[("lib.rs", "pub fn kept() {}\n")])?;
+    let root = fixture.directory.path();
+    let stored = "cafe\u{301}.rs";
+    let kept = "pub fn beacon() {}\n";
+    fs::write(root.join(stored), kept)?;
+    rift_history::fixture::commit_raw_paths(
+        root,
+        &[
+            (b"lib.rs".as_slice(), "pub fn kept() {}\n"),
+            (stored.as_bytes(), kept),
+            ("café.rs".as_bytes(), "pub fn maple() {}\n"),
+        ],
+        "refs/heads/both",
+    );
+    for (from, to, kind) in [
+        (json!({"revision":"both"}), json!({}), "removed"),
+        (json!({}), json!({"revision":"both"}), "added"),
+    ] {
+        let answer = fixture.search(&json!({"change":{"from":from,"to":to}}))?;
+        let changes = changes(&answer);
+        let names: Vec<_> = changes
+            .iter()
+            .map(|change| (&*change.0, &*change.1))
+            .collect();
+        assert_eq!(names, [("maple", kind)]);
+    }
     Ok(())
 }

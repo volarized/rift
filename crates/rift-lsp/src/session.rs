@@ -509,7 +509,7 @@ pub struct EngineSession {
     root: TreeRoot,
     request_timeout: Duration,
     settle_delay: Duration,
-    published: BTreeMap<ProjectPath, PublishedReport>,
+    published: BTreeMap<String, PublishedReport>,
     progress: WorkProgress,
     diagnostic_refresh_revision: u64,
     empty_answers: EmptyAnswers,
@@ -561,7 +561,11 @@ impl EngineSession {
         let spawned = ProcessTree::spawn(&launch, workspace_root).await;
         let (child, stdin, stdout, stderr) = rift_tracing::traced!(
             "EngineSession::start",
-            spawned.map_err(|source| errors::lsp::engine_launch_failed().source(source).error())
+            spawned.map_err(|source| errors::lsp::engine_launch_failed()
+                .program(launch.program.as_str())
+                .reason(source.to_string())
+                .source(source)
+                .error())
         )?;
         rift_tracing::info!(
             component = "engine",
@@ -1221,7 +1225,7 @@ impl EngineSession {
     #[must_use]
     pub fn published_diagnostics(&self, path: &ProjectPath) -> Option<&[Diagnostic]> {
         self.published
-            .get(path)
+            .get(path.stored_name())
             .map(|report| report.diagnostics.as_slice())
     }
 
@@ -1235,7 +1239,7 @@ impl EngineSession {
     /// never read `None` as proof the document is current.
     #[must_use]
     pub fn published_diagnostics_version(&self, path: &ProjectPath) -> Option<i32> {
-        self.published.get(path)?.version
+        self.published.get(path.stored_name())?.version
     }
 
     /// Sends one classified `workspace/didChangeWatchedFiles` batch.
@@ -1292,7 +1296,7 @@ impl EngineSession {
         };
         self.watched_file_watchers.iter().any(|watcher| {
             watcher.kind.is_none_or(|watched| watched.contains(kind))
-                && glob_pattern_matches(&watcher.glob_pattern, path.as_str())
+                && glob_pattern_matches(&watcher.glob_pattern, path.stored_name())
         })
     }
 
@@ -1661,7 +1665,7 @@ impl EngineSession {
         };
         retain_published(
             &mut self.published,
-            path,
+            &path,
             published.diagnostics,
             published.version,
         );
@@ -1794,13 +1798,13 @@ impl EngineSession {
 /// Retains every document's published diagnostics and named version.
 /// A publish replaces the document's earlier entry, version included.
 fn retain_published(
-    record: &mut BTreeMap<ProjectPath, PublishedReport>,
-    path: ProjectPath,
+    record: &mut BTreeMap<String, PublishedReport>,
+    path: &ProjectPath,
     diagnostics: Vec<Diagnostic>,
     version: Option<i32>,
 ) {
     record.insert(
-        path,
+        path.stored_name().to_owned(),
         PublishedReport {
             diagnostics,
             version,
@@ -2054,6 +2058,8 @@ mod tests {
     #[test]
     fn engine_errors_keep_registered_identity_and_sources() {
         let launch = errors::lsp::engine_launch_failed()
+            .program("example-server")
+            .reason("spawn torn down")
             .source(std::io::Error::other("spawn torn down"))
             .error();
         assert_eq!(launch.slug(), errors::lsp::engine_launch_failed::SLUG);
@@ -2114,22 +2120,36 @@ mod tests {
             |index: usize| ProjectPath::new(format!("src/file_{index}.rs")).expect("fixture path");
         let item = Diagnostic::default();
         for index in 0..64 {
-            retain_published(&mut record, path(index), vec![item.clone()], None);
+            retain_published(&mut record, &path(index), vec![item.clone()], None);
         }
         assert_eq!(record.len(), 64);
-        retain_published(&mut record, path(64), vec![item.clone()], None);
+        retain_published(&mut record, &path(64), vec![item.clone()], None);
         assert_eq!(record.len(), 65, "every new document is retained");
-        retain_published(&mut record, path(0), vec![item.clone(); 266], Some(3));
+        retain_published(&mut record, &path(0), vec![item.clone(); 266], Some(3));
         assert_eq!(
-            record.get(&path(0)).map(|report| report.diagnostics.len()),
+            record
+                .get(path(0).stored_name())
+                .map(|report| report.diagnostics.len()),
             Some(266),
             "a retained document is replaced with every diagnostic"
         );
         assert_eq!(
-            record.get(&path(0)).and_then(|report| report.version),
+            record
+                .get(path(0).stored_name())
+                .and_then(|report| report.version),
             Some(3),
             "a retained document keeps the version its publish named"
         );
+        for (stored, version) in [("café.rs", 1), ("cafe\u{301}.rs", 2)] {
+            retain_published(
+                &mut record,
+                &ProjectPath::from_stored(stored).expect("stored path"),
+                Vec::new(),
+                Some(version),
+            );
+        }
+        assert_eq!(record["café.rs"].version, Some(1));
+        assert_eq!(record["cafe\u{301}.rs"].version, Some(2));
     }
 
     /// The settle delay every record test in this module reads against.

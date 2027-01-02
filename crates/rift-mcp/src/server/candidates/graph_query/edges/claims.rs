@@ -22,6 +22,28 @@ tokio::task_local! {
     static INPUT_WALKS: Arc<std::sync::atomic::AtomicUsize>;
 }
 
+/// Queue only new addresses on the far side of this batch of engine claims.
+fn flow_neighbors<'a>(
+    edges: impl IntoIterator<Item = (&'a SymbolAddress, &'a SymbolAddress)>,
+    direction: TraversalDirection,
+    acquired: &BTreeSet<SymbolAddress>,
+    budget: &rift_provider::traversal::FlowBudget,
+) -> Result<BTreeSet<SymbolAddress>, SymbolUnavailableReason> {
+    let mut pending = BTreeSet::new();
+    for (from, to) in edges {
+        budget.charge(0)?;
+        let address = match direction {
+            TraversalDirection::Out => to,
+            TraversalDirection::In => from,
+        };
+        if !acquired.contains(address) && !pending.contains(address) {
+            budget.charge(4 * std::mem::size_of::<SymbolAddress>() + address.as_str().len())?;
+            pending.insert(address.clone());
+        }
+    }
+    Ok(pending)
+}
+
 impl RiftMcp {
     /// Acquires engine claims of every input reachable from a flow's start. New engine
     /// targets join the next round; each address is acquired once. Where no engine can be
@@ -32,6 +54,8 @@ impl RiftMcp {
         resolved: &ResolvedWorkspace,
         request: &rift_protocol::mcp_flows::FlowsToolParams,
         deadline: RequestDeadline,
+        direction: TraversalDirection,
+        budget: rift_provider::traversal::FlowBudget,
     ) -> Result<ProviderClaims, RiftError> {
         let inputs_end = deadline.walk_end(resolved.capture_elapsed).into_std();
         let mut claims = self.retained_flow_claims(resolved, request).await?;
@@ -42,68 +66,180 @@ impl RiftMcp {
         {
             return Ok(claims);
         }
-        let mut acquired = std::collections::BTreeSet::new();
-        loop {
+        let mut acquired = BTreeSet::new();
+        let (seeds, held) = self
+            .flow_seeds(resolved, request, inputs_end, direction, claims)
+            .await?;
+        claims = held;
+        let Some(mut pending) = seeds else {
+            return Ok(claims);
+        };
+        budget
+            .charge(rift_protocol::retained_bytes(&claims.rows))
+            .map_err(|_| rift_server::ReadService::flow_bound(request, Some(inputs_end)))?;
+        let bound = |_| rift_server::ReadService::flow_bound(request, Some(inputs_end));
+        pending.extend(
+            flow_neighbors(
+                claims.rows.iter().map(|edge| (&edge.from, &edge.to)),
+                direction,
+                &acquired,
+                &budget,
+            )
+            .map_err(bound)?,
+        );
+        while !pending.is_empty() {
             #[cfg(test)]
             let _ = INPUT_WALKS
                 .try_with(|walks| walks.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-            let request = request.clone();
-            let supplied = claims.clone();
-            let reads = std::sync::Arc::clone(&resolved.published.reads);
-            let index = reads.workspace_index_handle();
-            let prepare = crate::blocking::shared_uses(index, self.validation.cancellation.clone());
-            let inputs = self
-                .lanes
-                .read
-                .run_prepared_while_awaited("flow inputs", prepare, move |_| {
-                    Ok(reads.flow_inputs(&request, &supplied, Some(inputs_end)))
-                })
+            let (addresses, seen) = self
+                .flow_addresses(
+                    resolved,
+                    request,
+                    inputs_end,
+                    direction,
+                    budget.clone(),
+                    (pending, acquired),
+                )
                 .await?;
-            let inputs = match inputs {
-                Ok(inputs) => inputs,
-                Err(
-                    SymbolUnavailableReason::NoResultsFound
-                    | SymbolUnavailableReason::Selection
-                    | SymbolUnavailableReason::ResultBound,
-                ) => break,
-                Err(reason) => {
-                    return Err(reason.read_error(
-                        "flows",
-                        &rift_protocol::symbol_read::SymbolReadErrorContext::new(
-                            "reachable flow occurrence claims",
-                        ),
-                    ));
-                }
-            };
-            let addresses = inputs.difference(&acquired).cloned().collect::<Vec<_>>();
-            if addresses.is_empty() {
-                break;
-            }
-            acquired.extend(addresses.iter().cloned());
-            let requests = addresses
-                .iter()
-                .cloned()
-                .map(flow_request)
-                .collect::<Vec<_>>();
+            acquired = seen;
+            let requests = addresses.into_iter().map(flow_request).collect::<Vec<_>>();
             let next = self
                 .provider_claims_by(
                     resolved,
                     &requests,
-                    &[rift_protocol::read::TraversalDirection::Out],
-                    deadline.at(),
+                    &[direction],
+                    tokio::time::Instant::from_std(inputs_end),
                 )
                 .await?;
-            let added = !next.rows.is_empty();
+            budget
+                .charge(rift_protocol::retained_bytes(next.rows.iter()))
+                .map_err(|_| rift_server::ReadService::flow_bound(request, Some(inputs_end)))?;
+            pending = flow_neighbors(
+                next.rows.iter().map(|edge| (&edge.from, &edge.to)),
+                direction,
+                &acquired,
+                &budget,
+            )
+            .map_err(bound)?;
+            claims.declared.extend(next.declared);
             claims.refusals.extend(next.refusals);
             claims.rows.extend(next.rows);
             for (provider, covered) in next.coverage {
                 *claims.coverage.entry(provider).or_insert(true) &= covered;
             }
-            if !added {
-                break;
-            }
         }
         Ok(claims)
+    }
+
+    async fn flow_addresses(
+        &self,
+        resolved: &ResolvedWorkspace,
+        request: &rift_protocol::mcp_flows::FlowsToolParams,
+        inputs_end: std::time::Instant,
+        direction: TraversalDirection,
+        allowance: rift_provider::traversal::FlowBudget,
+        (mut pending, mut acquired): (BTreeSet<SymbolAddress>, BTreeSet<SymbolAddress>),
+    ) -> Result<(Vec<SymbolAddress>, BTreeSet<SymbolAddress>), RiftError> {
+        let reads = Arc::clone(&resolved.published.reads);
+        let prepare =
+            crate::blocking::flow_uses(reads.workspace_index_handle(), inputs_end, request);
+
+        let params = request.clone();
+        self.lanes
+            .read
+            .run_prepared_while_awaited("flow inputs", prepare, move |token| {
+                use rift_provider::traversal::FlowEvidence as _;
+                let mut addresses = Vec::new();
+                let bound = |_| rift_server::ReadService::flow_bound(&params, Some(inputs_end));
+                let context = reads.local_context()?;
+                let cancelled = || token.is_cancelled() || std::time::Instant::now() >= inputs_end;
+                let mut evidence =
+                    rift_index::OccurrenceFlowEvidence::new(reads.workspace_index(), &context)
+                        .map_err(bound)?
+                        .ending_at(Some(inputs_end))
+                        .guarded(allowance.clone(), &cancelled);
+
+                while let Some(address) = pending.pop_first() {
+                    if acquired.contains(&address) {
+                        continue;
+                    }
+                    allowance
+                        .charge(4 * std::mem::size_of::<SymbolAddress>() + address.as_str().len())
+                        .map_err(bound)?;
+                    acquired.insert(address.clone());
+                    let mut visits = evidence.fqdn_visits(&address).map_err(bound)?;
+                    if visits.is_empty() && direction == TraversalDirection::In {
+                        visits = evidence.outside_visits(&address).map_err(bound)?;
+                    }
+                    addresses.push(address);
+                    for visit in visits {
+                        for row in evidence.claims(&visit, direction).map_err(bound)?.records {
+                            let next = match direction {
+                                TraversalDirection::Out => row.target.symbol,
+                                TraversalDirection::In => {
+                                    let Some(owner) = row.owner else { continue };
+                                    owner.symbol
+                                }
+                            };
+                            if !acquired.contains(&next) {
+                                pending.insert(next);
+                            }
+                        }
+                    }
+                }
+                Ok((addresses, acquired))
+            })
+            .await
+    }
+
+    async fn flow_seeds(
+        &self,
+        resolved: &ResolvedWorkspace,
+        request: &rift_protocol::mcp_flows::FlowsToolParams,
+        inputs_end: std::time::Instant,
+        direction: TraversalDirection,
+        mut claims: ProviderClaims,
+    ) -> Result<(Option<BTreeSet<SymbolAddress>>, ProviderClaims), RiftError> {
+        let start = match direction {
+            TraversalDirection::Out => &request.from,
+            TraversalDirection::In => &request.to,
+        };
+        let pending = match start {
+            rift_protocol::mcp_flows::FlowEndpoint::Symbol(symbol) => {
+                BTreeSet::from([symbol.clone()])
+            }
+            rift_protocol::mcp_flows::FlowEndpoint::Selection(selected) => {
+                BTreeSet::from([selected.fqdn.clone()])
+            }
+            rift_protocol::mcp_flows::FlowEndpoint::Source(_) => {
+                let reads = Arc::clone(&resolved.published.reads);
+                let params = request.clone();
+                let prepare =
+                    crate::blocking::flow_uses(reads.workspace_index_handle(), inputs_end, request);
+                let (inputs, held) = self
+                    .lanes
+                    .read
+                    .run_prepared_while_awaited("flow source", prepare, move |_| {
+                        Ok((
+                            reads.flow_inputs(&params, &claims, Some(inputs_end)),
+                            claims,
+                        ))
+                    })
+                    .await?;
+                claims = held;
+                match inputs {
+                    Ok(inputs) => inputs,
+                    Err(SymbolUnavailableReason::ResultBound) => {
+                        return Err(rift_server::ReadService::flow_bound(
+                            request,
+                            Some(inputs_end),
+                        ));
+                    }
+                    Err(_) => return Ok((None, claims)),
+                }
+            }
+        };
+        Ok((Some(pending), claims))
     }
 
     /// [`Self::provider_claims`], ended at `end`: the engines stop there on their own, but the
@@ -382,6 +518,32 @@ mod tests {
     use rift_protocol::mcp_flows::FlowsToolResult;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    #[test]
+    fn engine_rounds_queue_only_unseen_neighbors_in_the_selected_direction() {
+        use rift_provider::traversal::FlowBudget;
+        let [a, b, c] = ["a", "b", "c"].map(|name| {
+            SymbolAddress::parse(&format!("rift://symbol/rust/kit#{name}")).expect("address")
+        });
+        let edges = [(&a, &b), (&b, &c), (&b, &c), (&b, &b)];
+        let seen = BTreeSet::from([b.clone()]);
+        for (direction, expected) in [(TraversalDirection::Out, &c), (TraversalDirection::In, &a)] {
+            let bytes = 4 * std::mem::size_of::<SymbolAddress>() + expected.as_str().len();
+            let budget = FlowBudget::new(bytes, || false);
+            let fresh = flow_neighbors(edges, direction, &seen, &budget).expect("one new address");
+            assert_eq!(fresh, BTreeSet::from([expected.clone()]));
+            let visited = seen.union(&fresh).cloned().collect();
+            assert!(
+                flow_neighbors(edges, direction, &visited, &budget)
+                    .expect("no new addresses")
+                    .is_empty()
+            );
+            assert!(matches!(
+                flow_neighbors(edges, direction, &seen, &budget),
+                Err(SymbolUnavailableReason::ResultBound)
+            ));
+        }
+    }
 
     /// The steps of each flow from `main` to `leaf` under the settings `configuration` adds,
     /// and the walks made for engine inputs.

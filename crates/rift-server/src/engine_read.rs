@@ -793,9 +793,10 @@ impl EngineFile {
     /// percent-encoded `@` or `(`, or a drive letter in lower case. The decoded project paths
     /// are compared, so an address outside both roots names no file.
     fn is_named_by(&self, uri: &Uri) -> bool {
-        self.roots
-            .iter()
-            .any(|root| root.project_path(uri).is_ok_and(|named| named == self.path))
+        self.roots.iter().any(|root| {
+            root.project_path(uri)
+                .is_ok_and(|named| named.stored_name() == self.path.stored_name())
+        })
     }
 
     /// Whether `uri` names no file of the project.
@@ -1484,7 +1485,7 @@ fn map_graph_calls(
         let (source, unit, incoming_file) = match (&neighbor, held.direction) {
             (_, TraversalDirection::Out) => (held.source, held.unit.clone(), None),
             (CalleeFile::Project(path), TraversalDirection::In) => {
-                let Some(file) = reads.index().file(path) else {
+                let Some(file) = engine_file(reads, path) else {
                     result.complete = false;
                     continue;
                 };
@@ -2012,7 +2013,10 @@ impl DocumentSources {
     }
 
     fn file(&self, path: &ProjectPath) -> Option<&IndexedFile> {
-        self.0.get(path).map(AsRef::as_ref)
+        self.0
+            .get(path)
+            .map(AsRef::as_ref)
+            .filter(|file| file.path().stored_name() == path.stored_name())
     }
 }
 
@@ -2438,7 +2442,7 @@ fn map_inventory_references_with_mapping(
             Err(error) if error.slug() == errors::lsp::uri_outside_root::SLUG => continue,
             Err(error) => return Err(error),
         };
-        let Some(file) = reads.index().file(&path) else {
+        let Some(file) = engine_file(reads, &path) else {
             continue;
         };
         let (start, end) = mapping.range(file, location.range)?;
@@ -2600,7 +2604,7 @@ impl<'a> ReferenceMapping<'a> {
             .or_else(|_| self.roots[1].project_path(&location.uri));
         let mut symbol = None;
         if let Ok(path) = path
-            && let Some(file) = self.reads.index().file(&path)
+            && let Some(file) = engine_file(self.reads, &path)
         {
             let (start, end) = self.range(file, location.range)?;
             symbol = project_definition_at(self.reads, file, (start as u64, end as u64), false)?;
@@ -2760,6 +2764,15 @@ fn project_declaration(
     Ok(project_declaration_at(reads, path, selection, operation)?.map(|(symbol, _)| symbol))
 }
 
+/// A URI names the directory entry the engine read. A second spelling can
+/// contain unrelated declarations even though it has the same project address.
+fn engine_file<'a>(reads: &'a ReadService, path: &ProjectPath) -> Option<&'a IndexedFile> {
+    reads
+        .index()
+        .file(path)
+        .filter(|file| file.path().stored_name() == path.stored_name())
+}
+
 /// [`project_declaration`] with the byte range `range` spans in that file.
 fn project_declaration_at(
     reads: &ReadService,
@@ -2767,7 +2780,7 @@ fn project_declaration_at(
     (range, encoding): (Range, PositionEncoding),
     operation: &'static str,
 ) -> Result<Option<(SymbolAddress, TextRange)>, RiftError> {
-    let Some(file) = reads.index().file(path) else {
+    let Some(file) = engine_file(reads, path) else {
         return Ok(None);
     };
     let index = LineIndex::new(file.source());
@@ -2812,7 +2825,7 @@ fn project_definition_target(
     (range, encoding): (Range, PositionEncoding),
     require_type: bool,
 ) -> Result<Option<(SymbolAddress, SourceUnitSpan)>, RiftError> {
-    let Some(file) = reads.index().file(path) else {
+    let Some(file) = engine_file(reads, path) else {
         return Ok(None);
     };
     let lines = LineIndex::new(file.source());
@@ -3683,6 +3696,26 @@ pub fn unlocated() {}
                 );
             }
         }
+    }
+
+    #[test]
+    fn engine_uris_select_only_the_indexed_spelling() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub fn kept() {}")?;
+        fs::write(root.join("cafe\u{301}.ts"), "export function beacon() {}")?;
+        let reads = reads(root)?;
+        let served = ProjectPath::new("café.ts")?;
+        let file = reads.index().file(&served).ok_or("indexed file")?;
+        let tree = TreeRoot::new(root)?;
+        let uri = tree.document_uri(file.path())?;
+        assert!(uri.as_str().ends_with("/cafe%CC%81.ts"));
+        let named = tree.project_path(&uri)?;
+        assert_eq!(named, served);
+        assert!(super::engine_file(&reads, &named).is_some());
+        let other = tree.project_path(&tree.document_uri(&served)?)?;
+        assert!(super::engine_file(&reads, &other).is_none());
+        Ok(())
     }
 
     fn reads(root: &std::path::Path) -> Result<ReadService, crate::RiftError> {

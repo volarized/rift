@@ -313,6 +313,85 @@ impl AcquiredAdjacency {
         Ok(self)
     }
 
+    /// Projects library names without inventing a declaration kind or revision.
+    /// Use the same target as the relation, including any resolved re-export.
+    pub(super) fn project_endpoint_names(
+        &mut self,
+        reads: &rift_server::ReadService,
+        dataset: &mut GraphDatasetBuilder,
+        cancellation: &rift_search::sparql::QueryCancellation,
+    ) -> Result<BTreeSet<EdgeKind>, RiftError> {
+        if let Some(required) = self.captured_inventory
+            && self.captured_records.is_none()
+        {
+            self.captured_records = Some(Arc::new(captured_records(reads, required, &|| {
+                cancellation.is_cancelled()
+            })?));
+        }
+        let mut missing = BTreeSet::new();
+        let mut named = BTreeSet::new();
+        let mut project =
+            |symbol: &SymbolAddress, kinds: &[EdgeKind], external: bool| -> Result<(), RiftError> {
+                if cancellation.is_cancelled() {
+                    return errors::search::query_cancelled().fail();
+                }
+                if named.contains(symbol)
+                    || !external
+                        && self
+                            .owner(symbol)
+                            .or_else(|| reads.external_target_owner(symbol))
+                            .is_none_or(|owner| owner.is_local())
+                {
+                    return Ok(());
+                }
+                let path = symbol.path();
+                let name = self
+                    .named_package_symbols
+                    .get(symbol)
+                    .map(|(symbol, _)| &symbol.name)
+                    .or_else(|| path.declarations().last())
+                    .or_else(|| path.module().last());
+                if let Some(name) = name.filter(|name| rift_core::is_portable_name(name)) {
+                    dataset.insert(GraphFact::SymbolName { symbol, name })?;
+                    named.insert(symbol.clone());
+                } else {
+                    missing.extend(kinds.iter().copied());
+                }
+                Ok(())
+            };
+        let records = self.records.iter().map(|(record, _)| record).chain(
+            self.captured_records
+                .iter()
+                .flat_map(|records| records.iter()),
+        );
+        for record in records {
+            let shown = self.standard_targets.apply(record);
+            let target = &shown.target;
+            project(
+                &target.candidate.owner,
+                &shown.kinds,
+                target
+                    .revision
+                    .as_ref()
+                    .is_some_and(|revision| revision.release_version().is_some()),
+            )?;
+            if let Some(owner) = &shown.owner {
+                project(&owner.candidate.owner, &shown.kinds, false)?;
+            }
+        }
+        for edge in &self.edge_facts {
+            project(&edge.from, &edge.kinds, false)?;
+            project(
+                &edge.to,
+                &edge.kinds,
+                edge.target_revision
+                    .as_ref()
+                    .is_some_and(|revision| revision.release_version().is_some()),
+            )?;
+        }
+        Ok(missing)
+    }
+
     pub(super) fn local_endpoints(&self) -> BTreeSet<&SymbolAddress> {
         let records = self.records.iter().flat_map(|(record, _)| {
             let owner = record.owner.iter().map(|owner| &owner.candidate.owner);
@@ -478,10 +557,7 @@ impl AcquiredAdjacency {
                 .as_ref()
                 .and_then(|id| self.installed.get(id))
             {
-                if installed.unit != *unit {
-                    return Err(coverage_failure());
-                }
-                source_slice(&installed.source, range)?
+                source_slice(installed.unit_text(unit)?, range)?
             } else {
                 input
                     .occurrence_source(&occurrence.source)
@@ -538,14 +614,13 @@ impl AcquiredAdjacency {
         let mut captured = BTreeSet::new();
         let mut unsourced = BTreeSet::new();
         for (&id, item) in &symbols {
-            let released = item
-                .declarations
-                .iter()
-                .filter_map(|declaration| {
+            let released = (0_u64..)
+                .zip(&item.declarations)
+                .filter_map(|(index, declaration)| {
                     let unit = declaration.unit.as_ref()?;
                     let text = texts.get(unit).copied()?;
                     let excerpt = source_slice(text, &declaration.range).ok()?;
-                    Some((unit, &declaration.range, excerpt))
+                    Some((index, unit, &declaration.range, excerpt))
                 })
                 .collect::<Vec<_>>();
             let synthetic =
@@ -564,11 +639,12 @@ impl AcquiredAdjacency {
                 unsourced.insert(id);
             }
             let revision = &self.remote_revision(id)?.iri;
-            for (unit, range, excerpt) in released {
+            for (index, unit, range, excerpt) in released {
                 dataset.insert_contribution_excerpt(
                     id,
                     revision,
                     SyntaxLocation { unit, range },
+                    index,
                     syntax_elements.source.then_some(excerpt),
                 )?;
             }
@@ -917,17 +993,7 @@ impl RiftMcp {
             }
             depth = depth.checked_add(1).ok_or_else(coverage_failure)?;
         }
-        walk.acquired.log_steps_left_out();
-        if walk.local.is_some() {
-            self.accept_unmoved_tree(resolved).await?;
-        }
-        if (walk.local.is_some() || walk.local_reverse.is_some())
-            && let Some(warning) = resolved.published.reads.edge_identity_warning()
-        {
-            walk.acquired.warnings.push(warning);
-            walk.acquired.partial = true;
-        }
-        walk.verify_installed().await?;
+        self.verify_walk(resolved, &mut walk).await?;
         let reads = &resolved.published.reads;
         let endpoints = walk.acquired.local_endpoints();
         let endpoints = endpoints.into_iter().cloned().collect::<Vec<_>>();
@@ -947,13 +1013,34 @@ impl RiftMcp {
             )
             .await
             .joined_with(
-                &joined::EngineTargets::of_edges(&walk.acquired.edge_facts),
+                &joined::EngineTargets::of_edges(
+                    &walk.acquired.edge_facts,
+                    &walk.acquired.installed,
+                ),
                 walk.acquired.records.iter().map(|(record, _)| record),
                 &owners,
                 reads.dependency_context(),
             );
         walk.acquired.warn_of_standard_deadline();
         Ok(Ok(walk.acquired))
+    }
+
+    async fn verify_walk(
+        &self,
+        resolved: &ResolvedWorkspace,
+        walk: &mut AdjacencyWalk<'_>,
+    ) -> Result<(), RiftError> {
+        walk.acquired.log_steps_left_out();
+        if walk.local.is_some() {
+            self.accept_unmoved_tree(resolved).await?;
+        }
+        if (walk.local.is_some() || walk.local_reverse.is_some())
+            && let Some(warning) = resolved.published.reads.edge_identity_warning()
+        {
+            walk.acquired.warnings.push(warning);
+            walk.acquired.partial = true;
+        }
+        walk.verify_installed().await
     }
 }
 
@@ -1137,6 +1224,8 @@ impl<'request> AdjacencyWalk<'request> {
     ) -> Result<(), RiftError> {
         self.ensure_local().await?;
         let direction = self.step.direction;
+        let first_record = self.acquired.records.len();
+        let first_edge = self.acquired.edge_facts.len();
         self.edge_static_step(seed, self.step.kind, frontier)
             .await?;
         match (direction, self.step.kind) {
@@ -1147,13 +1236,68 @@ impl<'request> AdjacencyWalk<'request> {
                 self.outgoing_references(seed, frontier).await?;
             }
             (_, EdgeKind::HasType) => self.type_step(seed, frontier).await?,
-            (_, EdgeKind::Calls) => self.edge_call_step(seed, frontier).await?,
+            (_, EdgeKind::Calls) => {
+                self.edge_call_step(seed, frontier).await?;
+                if direction == TraversalDirection::Out {
+                    self.follow_definitions(first_record, first_edge, frontier);
+                }
+            }
             (_, kind @ (EdgeKind::Extends | EdgeKind::Implements)) => {
                 self.heritage_step(seed, kind, frontier).await?;
             }
             _ => {}
         }
         Ok(())
+    }
+
+    /// Join before choosing the next seeds. Waiting until RDF projection would
+    /// ask for another step from a re-export that has no body of its own.
+    fn follow_definitions(
+        &self,
+        first_record: usize,
+        first_edge: usize,
+        frontier: &mut BTreeSet<SymbolAddress>,
+    ) {
+        let edges = &self.acquired.edge_facts[first_edge..];
+        let records = &self.acquired.records[first_record..];
+        if records.is_empty() || edges.is_empty() {
+            return;
+        }
+        let reads = &self.resolved.published.reads;
+        let uses = || records.iter().map(|(record, _)| record);
+        let owners = reads.external_target_owners_of(uses());
+        let joined = joined::JoinedUses::of(
+            uses(),
+            &joined::EngineTargets::of_edges(edges, &self.acquired.installed),
+            &owners,
+            reads.dependency_context(),
+        );
+        if joined.is_empty() {
+            return;
+        }
+        let mut keep = BTreeSet::new();
+        for record in uses() {
+            if !targets::is_name_only(record) || joined.conflicts_with(record) {
+                keep.insert(&record.target.candidate.owner);
+            }
+        }
+        frontier.retain(|name| {
+            keep.contains(name)
+                || joined
+                    .declaration_of(name)
+                    .is_none_or(|target| target.symbol == *name)
+        });
+        // The engine declaration is itself a neighbor, including when a second
+        // authored name points to it.
+        frontier.extend(
+            edges
+                .iter()
+                .filter(|edge| {
+                    edge.provider != rift_protocol::read::EdgeProvider::Static
+                        && edge.kinds.contains(&EdgeKind::Calls)
+                })
+                .map(|edge| edge.to.clone()),
+        );
     }
 
     async fn heritage_step(

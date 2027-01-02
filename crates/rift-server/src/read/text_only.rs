@@ -78,7 +78,11 @@ impl ReadService {
         Ok(())
     }
 
-    pub(super) fn require_endpoint_syntax(&self, endpoint: &FlowEndpoint) -> Result<(), RiftError> {
+    /// Checks a flow endpoint before the walk asks a language server for claims.
+    ///
+    /// # Errors
+    /// Refuses a configured language served as text or an ambiguous file selection.
+    pub fn require_endpoint_syntax(&self, endpoint: &FlowEndpoint) -> Result<(), RiftError> {
         match endpoint {
             FlowEndpoint::Symbol(symbol) => self.require_syntax(Some(symbol), None),
             FlowEndpoint::Selection(selected) => {

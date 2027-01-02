@@ -1552,3 +1552,18 @@ done
     task.await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn a_calls_query_keeps_the_language_server_start_refusal() -> TestResult {
+    use crate::engine_facts::{missing_server, start_refusal};
+
+    let (_directory, client, task) = missing_server().await?;
+    let main = captured_seed(&client, "main", "index.ts").await?;
+    let query = json!({"query": format!("SELECT ?target {{ <{main}> :calls ?target }}")});
+    let failure = start_refusal(&client, "search", &query).await?;
+    let edges = json!({"symbol": main, "direction": "out"});
+    assert_eq!(start_refusal(&client, "edges", &edges).await?, failure);
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}

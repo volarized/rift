@@ -244,22 +244,26 @@ async fn engine_inventory_keeps_inferred_types_and_declared_heritage() -> TestRe
         json!({"result":"boolean", "value":true}),
         "{incoming}"
     );
-    let heritage = statement(
-        &client,
-        "SELECT ?from ?to { ?s :extends ?t . ?s :name ?from . ?t :name ?to }",
-    )
-    .await?;
-    assert!(
-        named_pairs(&heritage, "from", "to")?.contains(&("Child", "Parent")),
-        "{heritage}"
+    let params = QueryParams {
+        query:
+            "SELECT ?from ?to { ?s :extends ?t . ?s :name ?from . ?t :name ?to } ORDER BY ?from ?to"
+                .to_owned(),
+        max_results: 2,
+        ..Default::default()
+    };
+    let first = query_after_population(&client, &params).await?;
+    assert_eq!(first["total"], 3, "{first}");
+    assert_eq!(first["pages"], 2, "{first}");
+    let second = query_after_population(&client, &query::result_page(&params, 2)).await?;
+    assert_eq!(
+        named_pairs(&first, "from", "to")?,
+        BTreeSet::from([("Child", "Parent"), ("Grandchild", "Child")]),
+        "{first}"
     );
-    assert!(
-        !named_pairs(&heritage, "from", "to")?.contains(&("Grandchild", "Parent")),
-        "{heritage}"
-    );
-    assert!(
-        !named_pairs(&heritage, "from", "to")?.contains(&("value", "Parent")),
-        "{heritage}"
+    assert_eq!(
+        named_pairs(&second, "from", "to")?,
+        BTreeSet::from([("Parent", "object")]),
+        "{second}"
     );
     let value = identity(&client, "value").await?;
     let parent = identity(&client, "Parent").await?;

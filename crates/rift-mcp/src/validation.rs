@@ -411,10 +411,14 @@ fn observed_record(
     reads: &ReadService,
     path: &ProjectPath,
 ) -> Result<Option<FileRecord>, RiftError> {
+    let path = reads
+        .workspace_index()
+        .text_file(path)
+        .map_or(path, |file| file.path());
     match reads.workspace_index().observed_record(policy, path) {
         Ok(Some(_)) if !spelled_as_on_disk(root, path) => Ok(None),
         Ok(record) => Ok(record),
-        Err(_) if root.join(path.as_str()).is_dir() => Ok(None),
+        Err(_) if root.join(path.stored_name()).is_dir() => Ok(None),
         Err(error) => error.fail(),
     }
 }
@@ -425,8 +429,9 @@ fn observed_record(
 /// under its old name too. A whole scan lists the name on disk alone, so the other spelling
 /// is a path that is gone. An entry that cannot be resolved keeps the record it was read as.
 fn spelled_as_on_disk(root: &Path, path: &ProjectPath) -> bool {
-    std::fs::canonicalize(root.join(path.as_str()))
-        .map_or(true, |found| found.ends_with(path.as_str()))
+    std::fs::canonicalize(root.join(path.stored_name())).map_or(true, |found| {
+        rift_index::composed_below(root, &found).ends_with(path.as_str())
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -833,7 +838,7 @@ impl PublishedWorkspace {
     fn holds_files_below_a_gone_path(&self, root: &Path, paths: &BTreeSet<ProjectPath>) -> bool {
         paths.iter().any(|path| {
             self.reads.holds_files_below(path)
-                && !std::fs::symlink_metadata(root.join(path.as_str()))
+                && !std::fs::symlink_metadata(root.join(path.stored_name()))
                     .is_ok_and(|metadata| metadata.is_dir())
         })
     }
@@ -845,9 +850,9 @@ impl PublishedWorkspace {
     /// only a scan of the whole workspace reads them. A folder that is still closed asks for
     /// none.
     fn names_an_opened_folder(&self, root: &Path, paths: &BTreeSet<ProjectPath>) -> bool {
-        paths
-            .iter()
-            .any(|path| self.reads.opened_at_or_below(path) && root.join(path.as_str()).is_dir())
+        paths.iter().any(|path| {
+            self.reads.opened_at_or_below(path) && root.join(path.stored_name()).is_dir()
+        })
     }
 }
 
@@ -3075,15 +3080,14 @@ impl WatchRoots {
         rift_index::relative_path(self.relative(path)?).ok()
     }
 
-    /// `path` under the canonical root, in the spelling a project path has, or nothing when
-    /// it lies under neither spelling.
+    /// Keep the event's spelling below the canonical root for disk probes. The policy
+    /// composes it when looking up a project path.
     fn placed<'a>(&self, path: &'a Path) -> Option<std::borrow::Cow<'a, Path>> {
-        if path.strip_prefix(&self.canonical).is_ok() {
-            return Some(rift_index::composed_below(&self.canonical, path));
+        if path.starts_with(&self.canonical) {
+            return Some(std::borrow::Cow::Borrowed(path));
         }
         let path = self.canonical.join(path.strip_prefix(&self.watched).ok()?);
-        let placed = rift_index::composed_below(&self.canonical, &path).into_owned();
-        Some(std::borrow::Cow::Owned(placed))
+        Some(std::borrow::Cow::Owned(path))
     }
 }
 
@@ -3863,11 +3867,23 @@ pub(crate) fn watch_path_impact(
     if !opened && !validation.source_path_is_relevant(path) {
         return WatchImpact::None;
     }
-    validation
-        .source_project_path(roots, path)
-        .map_or(WatchImpact::WholeWorkspace, |path| {
-            WatchImpact::Paths(vec![path])
-        })
+    let Some(project) = validation.source_project_path(roots, path) else {
+        return WatchImpact::WholeWorkspace;
+    };
+    // A rename or removal can expose another spelling of this file. Re-select
+    // complete paths before committing the change to the publication.
+    if !modified
+        && (project.stored_name() != project.as_str()
+            || rift_core::decomposed(project.as_str()).is_some())
+    {
+        return WatchImpact::WholeWorkspace;
+    }
+    let current = validation.current_publication();
+    let selected = current
+        .as_ref()
+        .and_then(|published| published.reads.workspace_index().text_file(&project));
+    let path = selected.map_or(project, |file| file.path().clone());
+    WatchImpact::Paths(vec![path])
 }
 
 /// Whether one event path names a directory the index can hold files under: a path the
@@ -3990,11 +4006,23 @@ pub(crate) fn captured_build_paths_match(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<bool, RiftError> {
     let mut observed = BTreeMap::new();
+    let mut names = rift_index::StoredNames::default();
     for path in reads.build_path_requests() {
         if cancelled() {
             return errors::server::read_cancelled().fail();
         }
-        let kind = match std::fs::symlink_metadata(root.join(path.0.as_str())) {
+        let mut metadata = std::fs::symlink_metadata(root.join(&path.0));
+        if metadata.is_err()
+            && let Some(file) = names.alternative(
+                root,
+                &path.0,
+                reads.workspace_limits().files_max(),
+                cancelled,
+            )?
+        {
+            metadata = std::fs::symlink_metadata(file);
+        }
+        let kind = match metadata {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 Some(rift_index::ArchiveMemberKind::Link)
             }
@@ -12701,9 +12729,8 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// Folder names a directory event carries: one plain, and one with a dot the way a file
-    /// name's extension has one.
-    const FOLDER_SPELLINGS: [&str; 2] = ["pkg", "pkg.v2"];
+    /// Folder names a directory event carries, including a dot and a decomposed accent.
+    const FOLDER_SPELLINGS: [&str; 3] = ["pkg", "pkg.v2", "cafe\u{301}"];
 
     /// A directory moved into the workspace reaches the watcher as one `Create(Any)` on
     /// Windows, with no event for the files it carries. It names a directory on disk, so

@@ -114,12 +114,14 @@ impl RiftMcp {
         .map_err(candidates::read_failure)?
         .with_default_lacking_worktree(omitted)
         .with_default_context(context);
-        if !query.retrieval_requests().iter().any(|selection| {
-            selection
-                .context
-                .as_ref()
-                .is_some_and(|context| context.package().is_some())
-        }) {
+        let planned = |selection: &rift_search::sparql::RetrievalSelection| {
+            selection.context.as_ref().is_some_and(|context| {
+                context.package().is_some()
+                    || selection.flow_from.is_some()
+                    || selection.flow_to.is_some()
+            })
+        };
+        if !query.retrieval_requests().iter().any(planned) {
             return Ok(Vec::new());
         }
         let publication = self
@@ -134,18 +136,21 @@ impl RiftMcp {
         );
         let mut plans = Vec::new();
         for (service, selection) in query.retrieval_requests().iter().enumerate() {
-            let Some(context) = selection
-                .context
-                .as_ref()
-                .filter(|context| context.package().is_some())
-            else {
+            let Some(context) = selection.context.as_ref().filter(|_| planned(selection)) else {
                 continue;
             };
-            if selection.context_lacks_worktree && selection.request.scope != SearchScope::Global {
+            if context.package().is_some()
+                && selection.context_lacks_worktree
+                && selection.request.scope != SearchScope::Global
+            {
                 self.require_package_worktree().await?;
             }
             let plan = self
-                .package_request_plan(context, selection.context_lacks_worktree, deadline)
+                .package_request_plan(
+                    context,
+                    context.package().is_some() && selection.context_lacks_worktree,
+                    deadline,
+                )
                 .await?;
             plans.push(ServiceRequestPlan {
                 selection: selection.clone(),

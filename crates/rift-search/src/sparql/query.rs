@@ -324,6 +324,15 @@ impl GraphQuery {
             && self.admission.semantics == Some(super::SemanticInventory::default())
     }
 
+    /// Whether a pattern outside the retrieval services can inspect a symbol name.
+    #[must_use]
+    pub fn reads_names(&self) -> bool {
+        self.admission
+            .predicates
+            .as_ref()
+            .is_none_or(|read| read.contains(&super::VocabularyProperty::Name.iri()))
+    }
+
     /// What keeps the project's facts from answering a query that no selection covers, as a
     /// refusal names it.
     #[must_use]

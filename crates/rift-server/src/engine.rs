@@ -199,6 +199,7 @@ impl EnginePool {
                         configuration,
                         workspace_root: workspace_root.to_path_buf(),
                         state: Mutex::new(SlotState::default()),
+                        last_start_failure: std::sync::Mutex::default(),
                         owed: std::sync::Mutex::new(OwedChanges::default()),
                         reported_state,
                     })
@@ -369,6 +370,8 @@ pub struct EngineSlot {
     configuration: LspConfiguration,
     workspace_root: PathBuf,
     state: Mutex<SlotState>,
+    /// Readable at the deadline even while another request holds the slot for a restart.
+    last_start_failure: std::sync::Mutex<Option<RiftError>>,
     /// Changed files the live session was not told of yet. A std lock, taken
     /// only for a push or a take and never across an await, so a publication
     /// records changes without waiting for a request that holds `state`.
@@ -852,21 +855,29 @@ enum Answer<T> {
     Retry(Transient<T>),
 }
 
+/// The sources of a start failure, joined for the log record.
+fn start_cause(failure: &RiftError) -> String {
+    rift_error::causes(failure).join(": ")
+}
+
+/// A failure before the session is ready belongs to startup, including a failed
+/// write of `initialized`. Keep specific configuration refusals and spawn errors.
+fn launch_failure(program: &str, failure: RiftError) -> RiftError {
+    if failure.slug() == errors::lsp::engine_launch_failed::SLUG || !restart_may_help(&failure) {
+        return failure;
+    }
+    errors::lsp::engine_launch_failed()
+        .program(program)
+        .reason(failure.detail())
+        .source(failure)
+        .error()
+}
+
 /// Whether restarting the engine could change this failure's answer.
 ///
 /// A configuration error - an empty program, an absolute one - answers the
 /// same way every time, so it surfaces at once instead of spending the
 /// restart budget on a start that cannot succeed.
-/// The causes under one start failure, joined for a record.
-///
-/// An engine failure renders its registry text, which names the error and the
-/// caller's next step. The operating error behind it - the missing program, the
-/// refused permission - lives in the source chain alone, and that is what an
-/// operator reading `rift server logs` needs.
-fn start_cause(failure: &RiftError) -> String {
-    rift_error::causes(failure).join(": ")
-}
-
 fn restart_may_help(error: &RiftError) -> bool {
     error.slug() != errors::lsp::engine_program_empty::SLUG
         && error.slug() != errors::lsp::engine_program_absolute::SLUG
@@ -911,6 +922,25 @@ impl EngineSlot {
             .await
     }
 
+    fn admission_failure(&self) -> RiftError {
+        self.last_start_failure()
+            .unwrap_or_else(|| errors::lsp::engine_analyzing().attempts(0_u64).error())
+    }
+
+    fn last_start_failure(&self) -> Option<RiftError> {
+        self.last_start_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn remember_start(&self, failure: Option<RiftError>) {
+        *self
+            .last_start_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = failure;
+    }
+
     async fn hold_for_walk(
         &self,
         deadline: EngineWalkDeadline,
@@ -919,12 +949,12 @@ impl EngineSlot {
             return Ok(self.hold().await);
         };
         if Instant::now() >= cutoff {
-            return errors::lsp::engine_analyzing().attempts(0_u64).fail();
+            return Err(self.admission_failure());
         }
         // A timeout polls the lock first, so also check the clock after acquisition.
         match tokio::time::timeout_at(cutoff, self.hold()).await {
             Ok(held) if Instant::now() < cutoff => Ok(held),
-            _ => errors::lsp::engine_analyzing().attempts(0_u64).fail(),
+            _ => Err(self.admission_failure()),
         }
     }
 
@@ -1127,6 +1157,9 @@ impl EngineSlot {
     }
 
     fn readiness_failure(&self, cause: Option<&RiftError>) -> RiftError {
+        if let Some(known) = self.last_start_failure() {
+            return known;
+        }
         let state = *self.reported_state.borrow();
         let attempts = cause
             .and_then(|failure| {
@@ -1388,7 +1421,7 @@ impl EngineSlot {
                     // A replacement opens nothing on its own, so `begin` runs on it
                     // again, even when the session it replaces was still live.
                     exchange_started = false;
-                    Box::pin(self.start_replacement(state, dead, reported.take())).await?
+                    Box::pin(self.start_replacement(state, dead, reported.take(), deadline)).await?
                 }
             };
             session.set_deadline(Some(deadline));
@@ -1521,26 +1554,32 @@ impl EngineSlot {
     /// running, and the next request waits for that start instead of claiming
     /// another. After the start it may find in flight, the loop claims at most
     /// `restart.attempts` + 1 starts, and a refused claim ends it. A refused claim
-    /// surfaces `reported` - the failure that sent the caller back here -
-    /// or an ended error when this call has no failure of its own
-    /// to report, which is the honest answer for a budget an earlier
-    /// request already spent.
-    ///
-    /// Every start that fails is recorded before this returns, cause included.
-    /// The refusal reaches the caller, and `rift server logs` is where the agent
-    /// holding that refusal looks for the program that could not run.
+    /// surfaces the last failed start, including one an earlier request waited for.
+    /// A session that started and then died keeps its own exchange error.
     async fn start_within_budget(
         &self,
         state: &mut SlotState,
-        mut reported: Option<RiftError>,
+        reported: Option<RiftError>,
+        deadline: Instant,
     ) -> Result<EngineSession, RiftError> {
         loop {
             if let Some(start) = state.starting.as_mut() {
-                let started = joined_start(start.await);
+                // The slot owns the restart. A caller whose deadline expires first
+                // can still report the last completed attempt and leave the task running.
+                let joined = if let Some(known) = self.last_start_failure() {
+                    match tokio::time::timeout_at(deadline, start).await {
+                        Ok(joined) => joined,
+                        Err(_) => return Err(known),
+                    }
+                } else {
+                    start.await
+                };
+                let started = joined_start(joined);
                 state.starting = None;
-                match self.settled_start(started) {
-                    ControlFlow::Break(outcome) => return outcome,
-                    ControlFlow::Continue(failure) => reported = Some(failure),
+                let started = started.map_err(|failure| self.start_failure(failure));
+                self.remember_start(started.as_ref().err().cloned());
+                if let ControlFlow::Break(outcome) = self.settled_start(started) {
+                    return outcome;
                 }
             }
             let now = Instant::now();
@@ -1552,6 +1591,7 @@ impl EngineSlot {
             if !discarded && !state.restarts.claim(&self.configuration.restart, now) {
                 self.report_state(LspState::Failed);
                 let engine = self.name();
+                let reported = self.last_start_failure().or(reported);
                 let surfaced = reported
                     .as_ref()
                     .map_or_else(String::new, ToString::to_string);
@@ -1560,7 +1600,7 @@ impl EngineSlot {
                     rift_tracing::warn!(
                         component = "engine",
                         engine,
-                        program = self.program(),
+                        program = self.start_program(reported.as_ref()),
                         attempts = self.configuration.restart.attempts,
                         error = surfaced,
                         cause,
@@ -1582,10 +1622,33 @@ impl EngineSlot {
         rift_tracing::info!(
             component = "engine",
             engine = self.name(),
-            program = self.program(),
+            program = self.start_program(self.last_start_failure().as_ref()),
             requests,
             "language engine requests refused by the restart budget"
         );
+    }
+
+    /// A failed handshake prevents the whole session from starting. Preserve the cause
+    /// and identify the configuration without printing arguments or environment entries.
+    fn start_failure(&self, failure: RiftError) -> RiftError {
+        let setting = match &self.key {
+            LspProcessKey::Named(name) => format!("[lsp.{name}]"),
+            LspProcessKey::Inline(language) if language.contains(':') => {
+                format!("[languages.\"{language}\".lsp]")
+            }
+            LspProcessKey::Inline(language) => format!("[languages.{language}.lsp]"),
+        };
+        // A silent retry adds no diagnosis to the preceding concrete refusal.
+        if failure.slug() == errors::lsp::engine_timed_out::SLUG
+            && let Some(known) = self.last_start_failure()
+        {
+            return known;
+        }
+        let failure = launch_failure(self.program(), failure);
+        failure.with(rift_error::ErrorContext::new(
+            "setting",
+            format!("{setting} in `rift.toml`"),
+        ))
     }
 
     /// Settles what one start ended with: a session, or a failure no restart can fix,
@@ -1593,7 +1656,7 @@ impl EngineSlot {
     fn settled_start(
         &self,
         started: Result<EngineSession, RiftError>,
-    ) -> ControlFlow<Result<EngineSession, RiftError>, RiftError> {
+    ) -> ControlFlow<Result<EngineSession, RiftError>> {
         match started {
             Ok(session) => {
                 self.report_readiness(session.readiness());
@@ -1606,7 +1669,7 @@ impl EngineSlot {
             }
             Err(failure) => {
                 self.record_start_failure(&failure, true);
-                ControlFlow::Continue(failure)
+                ControlFlow::Continue(())
             }
         }
     }
@@ -1660,6 +1723,7 @@ impl EngineSlot {
                     .package_manager
                     .expect("acceptance requires one engine selector");
                 let launch = self.package_manager_launch(manager);
+                let preserve_cause = self.last_start_failure().is_some();
                 let program_name = launch
                     .as_ref()
                     .map(|launch| launch.program.clone())
@@ -1671,7 +1735,18 @@ impl EngineSlot {
                         operation = "engine.start",
                         engine = engine_name,
                         program = program_name,
-                        async move { Box::pin(EngineSession::start(launch?, &root)).await }
+                        async move {
+                            let launch = launch?;
+                            let program = launch.program.clone();
+                            Box::pin(EngineSession::start(launch, &root)).await
+                                .map_err(|failure| {
+                                    if preserve_cause && failure.slug() == errors::lsp::engine_timed_out::SLUG {
+                                        failure
+                                    } else {
+                                        launch_failure(&program, failure)
+                                    }
+                                })
+                        }
                     )
                     .await
                 })
@@ -1679,7 +1754,14 @@ impl EngineSlot {
         }
     }
 
-    /// Configured executable or package manager named in start failure records.
+    /// A resolved package server can have a different name from its selector.
+    fn start_program(&self, failure: Option<&RiftError>) -> String {
+        failure
+            .and_then(|error| error.context().find(|(key, _)| *key == "program"))
+            .map_or_else(|| self.program().to_owned(), |(_, program)| program)
+    }
+
+    /// Configured executable or package manager before resolution.
     /// The start span records the installed executable selected for a package manager.
     fn program(&self) -> &str {
         match (
@@ -1706,7 +1788,7 @@ impl EngineSlot {
         rift_tracing::warn!(
             component = "engine",
             engine = self.name(),
-            program = self.program(),
+            program = self.start_program(Some(failure)),
             retrying,
             error = %failure,
             cause = start_cause(failure),
@@ -1732,14 +1814,14 @@ impl EngineSlot {
             search.as_deref(),
         )
         .ok_or_else(|| {
+            let reason = format!(
+                "installed language server for package manager {} is unavailable",
+                manager.as_str()
+            );
             errors::lsp::engine_launch_failed()
-                .source(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!(
-                        "installed language server for package manager {} is unavailable",
-                        manager.as_str()
-                    ),
-                ))
+                .program(manager.as_str())
+                .reason(reason.as_str())
+                .source(std::io::Error::new(std::io::ErrorKind::NotFound, reason))
                 .error()
         })?;
         let mut launch = self.launch(&command);
@@ -1808,13 +1890,14 @@ impl EngineSlot {
         state: &'state mut SlotState,
         replaced: Option<EngineSession>,
         reported: Option<RiftError>,
+        deadline: Instant,
     ) -> Result<&'state mut EngineSession, RiftError> {
         if let Some(replaced) = replaced {
             // Boxed: a reap awaits the session's shutdown request.
             Box::pin(self.reap(replaced)).await;
         }
         // Boxed: a start's wait and its failure records stay out of every exchange's future.
-        let started = Box::pin(self.start_within_budget(state, reported)).await?;
+        let started = Box::pin(self.start_within_budget(state, reported, deadline)).await?;
         Ok(state.session.insert(started))
     }
 
@@ -2045,15 +2128,58 @@ mod tests {
             BTreeMap::from([(key.clone(), configuration)]),
             BTreeMap::from([("typescript".to_owned(), key.clone())]),
         );
-        let version = pool
+        let slot = pool.engine_by_key(&key).ok_or("missing slot")?;
+        slot.remember_start(Some(
+            slot.start_failure(errors::lsp::engine_ended().error()),
+        ));
+        let version = slot
+            .request(
+                |session| Box::pin(async move { Ok(session.document_version()) }),
+                read_deadline(),
+            )
+            .await?;
+        assert!(slot.last_start_failure().is_none());
+        assert_eq!(version, 0);
+        pool.shutdown().await;
+        let refusal =
+            r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32603,"message":"toolchain unavailable"}}"#;
+        std::fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\nprintf 'Content-Length: {}\\r\\n\\r\\n%s' '{}'\nsleep 0.2\n",
+                refusal.len(),
+                refusal
+            ),
+        )?;
+        let mut broken = table("server");
+        broken.command = None;
+        broken.package_manager = Some(LspPackageManager::Npm);
+        broken.restart.attempts = 0;
+        let pool = EnginePool::new(
+            directory.path(),
+            BTreeMap::from([(key.clone(), broken)]),
+            BTreeMap::from([("typescript".to_owned(), key.clone())]),
+        );
+        let error = pool
             .engine_by_key(&key)
             .ok_or("missing slot")?
             .request(
                 |session| Box::pin(async move { Ok(session.document_version()) }),
                 read_deadline(),
             )
-            .await?;
-        assert_eq!(version, 0);
+            .await
+            .expect_err("the installed server refused initialize");
+        assert_eq!(
+            error.detail().matches("typescript-language-server").count(),
+            1,
+            "{error}"
+        );
+        let slot = pool.engine_by_key(&key).ok_or("missing slot")?;
+        assert!(
+            slot.start_program(Some(&error))
+                .ends_with("typescript-language-server")
+        );
+        assert!(error.detail().contains("toolchain unavailable"), "{error}");
         pool.shutdown().await;
         Ok(())
     }
@@ -2616,6 +2742,60 @@ done
         let state = slot.state.lock().await;
         assert!(state.starting.is_none(), "the shutdown took the start");
         assert!(state.session.is_none(), "no session outlives the shutdown");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_restart_reports_its_own_previous_failure_at_the_deadline() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let key = LspProcessKey::named("rust");
+        let pool = EnginePool::new(
+            directory.path(),
+            BTreeMap::from([(key.clone(), table("server"))]),
+            BTreeMap::from([("rust".to_owned(), key.clone())]),
+        );
+        let slot = pool.engine_by_key(&key).expect("engine");
+        let mut state = SlotState::default();
+        for method in ["initialize", "initialized"] {
+            let timeout = errors::lsp::engine_timed_out()
+                .method(method)
+                .timeout_ms(500_u64)
+                .error();
+            let refused = slot.start_failure(timeout);
+            assert_eq!(refused.slug(), errors::lsp::engine_launch_failed::SLUG);
+            assert!(refused.detail().contains(method));
+        }
+        let failure = slot.start_failure(
+            errors::lsp::engine_refused_terminal()
+                .method("initialize")
+                .code(-32603_i64)
+                .message("toolchain unavailable")
+                .error(),
+        );
+        slot.remember_start(Some(failure.clone()));
+        let later = slot.start_failure(
+            errors::lsp::engine_timed_out()
+                .method("initialize")
+                .timeout_ms(500_u64)
+                .error(),
+        );
+        assert_eq!(later.to_string(), failure.to_string());
+        assert_eq!(slot.admission_failure().to_string(), failure.to_string());
+        state.starting = Some(tokio::spawn(std::future::pending()));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let Err(refused) = slot.start_within_budget(&mut state, None, deadline).await else {
+            panic!("a pending start has no session");
+        };
+        assert_eq!(Instant::now(), deadline);
+        assert_eq!(refused.to_string(), failure.to_string());
+        assert!(refused.detail().contains("toolchain unavailable"));
+        assert!(refused.detail().contains("[lsp.rust]"));
+        let start = state
+            .starting
+            .take()
+            .expect("the next caller still owns the start");
+        assert!(!start.is_finished());
+        start.abort();
+        pool.shutdown().await;
     }
 
     fn table(program: &str) -> LspConfiguration {

@@ -1514,3 +1514,88 @@ fn ranked_pages_walk_a_branching_graph_without_listing_every_path() -> TestResul
     assert!(page.more);
     Ok(())
 }
+
+#[test]
+fn an_open_walk_returns_to_the_start_just_as_a_selected_pair_does() -> TestResult {
+    let a = visit("start", "src/a.ts", 0, 40)?;
+    let b = visit("next", "src/b.ts", 0, 40)?;
+    let mut claims = Claims {
+        records: vec![call(&a, (10, 17), &b)?, call(&b, (12, 19), &a)?],
+        ..Claims::default()
+    };
+    let pair = run(&mut claims, &a, &end(&[&a]), LIMITS)?;
+    let open = super::DirectedTraversal::read(vec![a], None, &mut claims, &FlowFilter::outgoing())
+        .expect("reach")
+        .page(LIMITS, None)
+        .expect("paths");
+    assert_eq!(open.paths.len(), 1);
+    assert_eq!(open.paths[0].steps, pair.flows[0]);
+    Ok(())
+}
+
+#[test]
+fn evidence_and_paths_share_the_same_cancellable_allowance() {
+    let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watch = std::sync::Arc::clone(&stopped);
+    let budget =
+        super::FlowBudget::new(8, move || watch.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(budget.clone().charge(7).is_ok());
+    assert_eq!(budget.charge(2), Err(SymbolUnavailableReason::ResultBound));
+    assert!(budget.charge(1).is_ok());
+    stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(budget.charge(0), Err(SymbolUnavailableReason::ResultBound));
+}
+
+#[test]
+fn an_open_walk_checks_its_reservation_during_expansion_and_again_on_the_page() -> TestResult {
+    struct Guarded(Claims, super::FlowBudget);
+    impl FlowEvidence for Guarded {
+        fn budget(&self) -> super::FlowBudget {
+            self.1.clone()
+        }
+        fn claims(
+            &mut self,
+            visit: &OccurrenceTarget,
+            direction: TraversalDirection,
+        ) -> Result<VisitClaims, SymbolUnavailableReason> {
+            self.0.claims(visit, direction)
+        }
+    }
+    let a = visit("start", "src/a.ts", 0, 40)?;
+    let b = visit("next", "src/b.ts", 0, 40)?;
+    let make = |budget| -> Result<Guarded, Box<dyn std::error::Error>> {
+        Ok(Guarded(
+            Claims {
+                records: vec![call(&a, (10, 17), &b)?],
+                ..Claims::default()
+            },
+            budget,
+        ))
+    };
+    let read = |claims: &mut Guarded| {
+        super::DirectedTraversal::read(vec![a.clone()], None, claims, &FlowFilter::outgoing())
+    };
+    let mut small = make(super::FlowBudget::new(1, || false))?;
+    assert!(matches!(
+        read(&mut small),
+        Err(SymbolUnavailableReason::ResultBound)
+    ));
+    let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watch = std::sync::Arc::clone(&stopped);
+    let mut complete = make(super::FlowBudget::new(1 << 20, move || {
+        watch.load(std::sync::atomic::Ordering::Relaxed)
+    }))?;
+    let graph = read(&mut complete).expect("complete reach");
+    stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(matches!(
+        graph.page(LIMITS, None),
+        Err(SymbolUnavailableReason::ResultBound)
+    ));
+    let mut complete = make(super::FlowBudget::new(1 << 20, || false))?;
+    let paths = read(&mut complete)
+        .expect("reach")
+        .page(LIMITS, None)
+        .expect("complete page");
+    assert_eq!(paths.paths[0].steps.last().expect("end").visit, b);
+    Ok(())
+}
