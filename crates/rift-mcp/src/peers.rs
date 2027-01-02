@@ -207,16 +207,15 @@ impl PeerIndexes {
         Some(registry.indexed_places().await)
     }
 
-    /// Worktrees whose complete index this serving process holds now.
+    /// Worktrees whose complete index this serving process holds now, as served.
+    /// The map resolves these paths on the same worker that lists worktrees.
     pub(crate) async fn indexed_roots(&self) -> std::collections::BTreeSet<PathBuf> {
         let mut indexed = std::collections::BTreeSet::new();
         for (root, served) in self.served() {
             let Some(state) = served.state.upgrade() else {
                 continue;
             };
-            if state.read().await.current.preparation.is_none()
-                && let Ok(root) = tokio::fs::canonicalize(root).await
-            {
+            if state.read().await.current.preparation.is_none() {
                 indexed.insert(root);
             }
         }
