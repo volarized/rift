@@ -56,6 +56,9 @@ text_enum! {
     /// Python keywords and recognized language terms.
     PythonKeyword, parse, python_keywords_round_trip {
         Star => "*",
+        Divide => "/",
+        Power => "**",
+        MatrixMultiply => "@",
         Literal => "Literal",
         And => "and",
         Or => "or",
@@ -539,6 +542,9 @@ text_enum! {
     /// Tree-sitter Python node kinds used by resolution.
     PythonNodeKind, from_kind, python_node_kinds_round_trip {
         Star => "*",
+        Divide => "/",
+        Power => "**",
+        MatrixMultiply => "@",
         AliasedImport => "aliased_import",
         And => "and",
         ArgumentList => "argument_list",

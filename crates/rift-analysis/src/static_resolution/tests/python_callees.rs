@@ -48,6 +48,32 @@ fn python_stub_only_callable_does_not_establish_a_runtime_call() {
     }));
 }
 
+/// A stub states what a function gives, also where the module does not declare it.
+#[test]
+fn test_python_names_hold_what_a_function_of_a_stub_gives() {
+    const SOURCE: &str = "from mod import made, rows\ndef one():\n    item = made()\n    \
+                          item.read()\ndef each():\n    items = rows()\n    \
+                          for item in items:\n        item.read()\n";
+    let result = resolution(
+        "python",
+        &[
+            ("main.py", SOURCE),
+            ("item.py", "class Item:\n    def read(self): pass\n"),
+            ("mod.py", "present = 1\n"),
+            (
+                "mod.pyi",
+                "from item import Item\ndef made() -> Item: ...\ndef rows() -> list[Item]: ...\n",
+            ),
+        ],
+        &[],
+    );
+    let read = calls(&result, "main.py")
+        .filter(|edge| source_of(edge, SOURCE) == "item.read()")
+        .map(target)
+        .collect::<Vec<_>>();
+    assert_eq!(read, ["rift://symbol/python/item#Item/read"; 2]);
+}
+
 #[test]
 fn test_python_established_member_callees_are_calls_alone() {
     let result = resolution(

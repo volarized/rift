@@ -97,7 +97,7 @@ impl<'source> Index<'source> {
             return Value::Instance(checked);
         };
         let (class, mut known) = match self.python_receiver(value.clone(), work) {
-            None => return Value::Instance(checked),
+            None | Some(Value::NoClass) => return Value::Instance(checked),
             Some(Value::Instance(class)) => (class, Vec::new()),
             Some(Value::Checked { class, checked }) => (class, checked),
             Some(Value::Symbol(_) | Value::Member { .. } | Value::Module(_)) => return value,

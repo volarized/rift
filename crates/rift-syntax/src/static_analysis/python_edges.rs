@@ -631,7 +631,9 @@ impl EdgePythonKinds {
                 && !is_decorated
                 && syntax_element.kind_id() == self.definitions[0]
             {
-                self.returns.record(syntax_element, name, source, facts)?;
+                let is_method = scope.kind_id() == self.definitions[1];
+                self.returns
+                    .record(syntax_element, name, is_method, source, facts)?;
             }
             let kind = match annotation {
                 Some(annotation) if syntax_element.kind_id() == self.definitions[0] => {

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_error::RiftError;
+use rift_error::{RiftError, errors};
 use rift_protocol::occurrence::OccurrenceCandidate;
 use rift_protocol::read::{Language, SymbolAddress};
 use rift_protocol::symbol_read::{SymbolBinding, SymbolUnavailableReason};
@@ -10,6 +10,7 @@ use super::super::{
     RevisionIri, SolutionTable, SymbolNode, SymbolRelation,
 };
 use super::agree;
+use crate::sparql::evaluation::matches_by_row;
 
 const PARSER: &str = "rift://symbol/java/com/acme/util#Parser";
 const PARSE: &str = "rift://symbol/java/com/acme/util#Parser/parse";
@@ -78,7 +79,11 @@ fn modules() -> Result<GraphDataset, RiftError> {
 
 fn outcome(dataset: &GraphDataset, text: &str) -> Result<Outcome, RiftError> {
     let query = GraphQuery::parse(text, dataset.limits())?;
-    dataset.evaluate(&query, &QueryCancellation::new())
+    let outcome = dataset.evaluate(&query, &QueryCancellation::new())?;
+    if let Ok(answer) = &outcome {
+        matches_by_row(dataset, &query, answer)?;
+    }
+    Ok(outcome)
 }
 
 /// The rows of a `SELECT` in answer order, with the modules each row holds under.
@@ -290,27 +295,36 @@ fn settled_symbol_answers_before_ambiguous_resolutions() -> Result<(), RiftError
         let dataset = graph.build();
         let ask = "ASK { ?s a :Symbol }";
         let first = "SELECT ?s { ?s a :Symbol } LIMIT 1";
+        let refused_match = |text| {
+            let error = outcome(&dataset, text).expect_err("the match exceeds the choice bound");
+            assert_eq!(error.slug(), errors::search::query_combination_limit::SLUG);
+            assert!(error.to_string().contains(PARSER), "{error}");
+        };
         if plain {
             assert_eq!(outcome(&dataset, ask)?, Ok(GraphAnswer::Boolean(true)));
-            assert_eq!(rows(&dataset, first)?, [row(&[WRITER], &[])]);
-        } else {
-            for query in [ask, first] {
-                assert_eq!(
-                    outcome(&dataset, query)?,
-                    Err(SymbolUnavailableReason::ResultBound)
-                );
-            }
-        }
-        for query in [
-            "SELECT ?s { ?s a :Symbol } OFFSET 1 LIMIT 1",
-            "SELECT ?s { ?s a :Symbol } ORDER BY ?s LIMIT 1",
-            "SELECT (COUNT(?s) AS ?count) { ?s a :Symbol }",
-        ] {
+            // The default graph fills the slice before any ambiguous match is read.
+            let query = GraphQuery::parse(first, dataset.limits())?;
             assert_eq!(
-                outcome(&dataset, query)?,
+                dataset.evaluate(&query, &QueryCancellation::new())?,
+                Ok(GraphAnswer::Solutions(SolutionTable {
+                    variables: vec!["s".to_owned()],
+                    rows: vec![vec![Some(GraphTerm::Iri(WRITER.to_owned()))]],
+                    candidates: BTreeMap::new(),
+                }))
+            );
+        } else {
+            assert_eq!(
+                outcome(&dataset, ask)?,
                 Err(SymbolUnavailableReason::ResultBound)
             );
+            refused_match(first);
         }
+        refused_match("SELECT ?s { ?s a :Symbol } OFFSET 1 LIMIT 1");
+        refused_match("SELECT ?s { ?s a :Symbol } ORDER BY ?s LIMIT 1");
+        assert_eq!(
+            outcome(&dataset, "SELECT (COUNT(?s) AS ?count) { ?s a :Symbol }")?,
+            Err(SymbolUnavailableReason::ResultBound)
+        );
     }
     Ok(())
 }

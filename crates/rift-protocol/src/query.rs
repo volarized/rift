@@ -405,8 +405,11 @@ pub struct QueryConfiguration {
     /// the bound releases the least recently used one.
     #[schemars(range(min = 1, max = QUERY_RETAINED_VIEWS_MAX))]
     pub retained_views: u64,
-    /// Most candidate resolutions one graph query evaluates, 1 to 4096. A query whose symbols
-    /// have more is refused with `result_bound`; no answer comes from a subset of them.
+    /// Most combinations of definitions one graph query evaluates, 1 to 4096, for symbols with
+    /// several independent definitions. When the project has more, a `SELECT` of plain patterns
+    /// is answered row by row, and the number applies to each match of its patterns. A match
+    /// that needs more refuses the query and names its symbols. Every other query is refused with
+    /// `result_bound`. No answer comes from a subset of the combinations.
     #[schemars(range(min = 1, max = QUERY_RESOLUTIONS_MAX))]
     pub resolutions: u64,
 }

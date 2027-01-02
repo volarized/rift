@@ -977,31 +977,38 @@ impl Work {
         result
     }
 
-    /// Reads a value that a Python method states: by written types alone, with the receiver of
-    /// the class that declares the method, or else with what functions return and with the
-    /// receiver `called`. So a class below that replaces a method without a written type
-    /// decides, and what a written type tells stays.
+    /// Reads the object's result before falling back to the declaring class's written type.
+    /// A known refusal never takes that fallback.
     fn python_written_first<T>(
         &mut self,
         called: Option<python_edges::lookups::Receiver>,
-        lookup: impl Fn(&mut Self) -> Option<T>,
-    ) -> Option<T> {
-        let stated = self.python_written_only(&lookup);
-        if stated.is_some() || self.python_written || self.python_reads.waits() {
-            return stated;
-        }
+        lookup: impl Fn(&mut Self) -> python_edges::Lookup<T>,
+    ) -> python_edges::Lookup<T> {
+        use python_edges::Lookup;
         let around = std::mem::replace(&mut self.python_called, called);
-        let found = lookup(self);
+        let stated = self.python_written_only(&lookup);
+        let found = match stated {
+            Lookup::Unknown if !self.python_written && !self.python_reads.waits() => lookup(self),
+            stated => stated,
+        };
+        let found = if matches!(found, Lookup::Unknown)
+            && !self.python_written
+            && !self.python_reads.waits()
+        {
+            self.python_called = None;
+            self.python_written_only(&lookup)
+        } else {
+            found
+        };
         self.python_called = around;
         found
     }
 
-    /// Reads a value by written types alone.
-    fn python_written_only<T>(&mut self, lookup: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
-        let around = (self.python_called, self.python_written);
-        (self.python_called, self.python_written) = (None, true);
+    /// Reads a value by written types alone, retaining the object of the method.
+    fn python_written_only<T>(&mut self, lookup: impl FnOnce(&mut Self) -> T) -> T {
+        let around = std::mem::replace(&mut self.python_written, true);
         let stated = lookup(self);
-        (self.python_called, self.python_written) = around;
+        self.python_written = around;
         stated
     }
 

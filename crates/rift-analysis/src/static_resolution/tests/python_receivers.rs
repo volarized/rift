@@ -499,8 +499,8 @@ fn made_reader(base: &str, before: &str, called: &str) -> Vec<String> {
         .collect()
 }
 
-/// The class an attribute is read from decides which method made its value, unless a written
-/// type tells the class.
+/// The class an attribute is read from decides which method supplies its value and return
+/// annotation.
 #[test]
 fn test_python_attributes_hold_what_the_class_they_are_read_from_makes() {
     for init in [
@@ -523,7 +523,7 @@ fn test_python_attributes_hold_what_the_class_they_are_read_from_makes() {
             let inferred = made_reader(&base(""), "", called);
             assert_eq!(inferred, [expected], "{init}, {called}");
             let written = made_reader(&base(" -> One"), "", called);
-            assert_eq!(written, ["One/read"], "{init}, {called}");
+            assert_eq!(written, [expected], "{init}, {called}");
         }
         assert!(
             made_reader(&base(""), "", "Child.part").is_empty(),
@@ -536,6 +536,162 @@ fn test_python_attributes_hold_what_the_class_they_are_read_from_makes() {
     for (value, expected) in [("child", "Two/read"), ("base", "One/read")] {
         let before = format!("count, part = {value}.pair\n    ");
         assert_eq!(made_reader(base, &before, "part"), [expected], "{value}");
+    }
+}
+
+/// An assignment of a value without a class leaves the one class an attribute holds.
+#[test]
+fn test_python_attributes_keep_their_class_beside_a_value_without_one() {
+    for (method, expected) in [
+        ("def close(self): return None", vec!["One/read"]),
+        ("def close(self): return 1", vec!["One/read"]),
+        ("def close(self) -> None: pass", vec!["One/read"]),
+        ("def close(self): return Two()", vec![]),
+    ] {
+        let base = format!(
+            "def __init__(self): self.part = self.make()\n    \
+             def make(self): return One()\n    \
+             def stop(self): self.part = self.close()\n    {method}"
+        );
+        assert_eq!(made_reader(&base, "", "base.part"), expected, "{method}");
+    }
+}
+
+/// A number beside an instance leaves the one class an attribute holds.
+#[test]
+fn test_python_attributes_keep_their_class_beside_a_number() {
+    for number in ["0", "-1", "1 + 2"] {
+        let base = format!(
+            "def __init__(self): self.part = One()\n    def stop(self): self.part = {number}"
+        );
+        assert_eq!(
+            made_reader(&base, "", "base.part"),
+            ["One/read"],
+            "{number}"
+        );
+    }
+}
+
+/// A class below can give an instance where the method that is known gives none.
+#[test]
+fn test_python_checks_tell_the_class_of_a_value_without_one() {
+    let base = "def find(self): return None";
+    let before = "part = base.find()\n    if isinstance(part, One): ";
+    assert_eq!(made_reader(base, before, "part"), ["One/read"]);
+    assert!(made_reader(base, "part = base.find()\n    ", "part").is_empty());
+}
+
+/// Where the methods of the object give an attribute different classes, what the base states
+/// still counts (#2075).
+#[test]
+fn test_python_attributes_of_several_classes_keep_the_written_type() {
+    let base = "def __init__(self): self.part = self.make()\n    \
+                def make(self) -> One: return One()\n    \
+                def stop(self): self.part = self.close()\n    \
+                def close(self): return One()";
+    assert_eq!(made_reader(base, "", "child.part"), ["One/read"]);
+    let single = base.replace("self.part = self.close()", "self.close()");
+    assert_eq!(made_reader(&single, "", "child.part"), ["Two/read"]);
+}
+
+/// A method that gives no instance decides alone only where no other assignment of the
+/// attribute can give one (#2075).
+#[test]
+fn test_python_attributes_with_another_instance_keep_the_written_type() {
+    for result in ["(self): return None", "(self) -> None: pass"] {
+        for (other, expected) in [
+            ("One()", vec!["One/read"]),
+            ("self.other()", vec!["One/read"]),
+            ("self.held", vec!["One/read"]),
+            ("self.none()", vec![]),
+        ] {
+            for (before, called) in [
+                ("", "lazy.part"),
+                ("part = lazy.part\n    ", "part"),
+                ("", "lazy.again"),
+            ] {
+                let source = format!(
+                    "class One:\n    def read(self) -> int: return 1\n\
+                     class Base:\n    def __init__(self):\n        self.part = self.make()\n        \
+                     self.held = One()\n        self.again = self.part\n    \
+                     def make(self) -> One: return One()\n    \
+                     def connect(self): self.part = {other}\n    \
+                     def other(self): return One()\n    def none(self): return None\n\
+                     class Lazy(Base):\n    def make{result}\n\
+                     def use(lazy: Lazy):\n    {before}{called}.read()\n"
+                );
+                let result = resolution("python", &[("main.py", &source)], &[]);
+                let site = format!("{called}.read()");
+                let read = calls(&result, "main.py")
+                    .filter(|edge| source_of(edge, &source) == site)
+                    .map(|edge| target(edge).replace("rift://symbol/python/main#", ""))
+                    .collect::<Vec<_>>();
+                assert_eq!(read, expected, "{source}");
+            }
+        }
+    }
+}
+
+/// The same holds for each attribute on the way to the method that gives no instance, and for
+/// the elements an attribute holds.
+#[test]
+fn test_python_attributes_that_pass_a_value_on_keep_the_written_type() {
+    const AGAIN: &str = "self.again = self.part\n    def connect(self): self.again = {}";
+    const PAIRS: &str = "pairs = []\n        pairs.append((1, self.make()))\n        \
+                         for pair in pairs: self.pair = pair\n    \
+                         def connect(self):\n        pairs = []\n        \
+                         pairs.append((1, {}))\n        for pair in pairs: self.pair = pair";
+    const ITEMS: &str = "self.items = self.rows()\n    def connect(self): self.items = {}";
+    for (held, other, before, called, expected) in [
+        (AGAIN, "One()", "", "lazy.again", vec!["One/read"]),
+        (
+            AGAIN,
+            "One()",
+            "part = lazy.again\n    ",
+            "part",
+            vec!["One/read"],
+        ),
+        (AGAIN, "self.none()", "", "lazy.again", vec![]),
+        (
+            PAIRS,
+            "One()",
+            "count, part = lazy.pair\n    ",
+            "part",
+            vec!["One/read"],
+        ),
+        (
+            ITEMS,
+            "self.more()",
+            "for item in lazy.items: ",
+            "item",
+            vec!["One/read"],
+        ),
+        (
+            ITEMS,
+            "self.none()",
+            "for item in lazy.items: ",
+            "item",
+            vec![],
+        ),
+    ] {
+        let held = held.replace("{}", other);
+        let source = format!(
+            "class One:\n    def read(self) -> int: return 1\n\
+             class Base:\n    def __init__(self):\n        self.part = self.make()\n        \
+             {held}\n    def make(self) -> One: return One()\n    \
+             def rows(self) -> list[One]: return []\n    \
+             def more(self) -> list[One]: return []\n    def none(self) -> None: pass\n\
+             class Lazy(Base):\n    def make(self): return None\n    \
+             def rows(self) -> None: pass\n\
+             def use(lazy: Lazy):\n    {before}{called}.read()\n"
+        );
+        let result = resolution("python", &[("main.py", &source)], &[]);
+        let site = format!("{called}.read()");
+        let read = calls(&result, "main.py")
+            .filter(|edge| source_of(edge, &source) == site)
+            .map(|edge| target(edge).replace("rift://symbol/python/main#", ""))
+            .collect::<Vec<_>>();
+        assert_eq!(read, expected, "{source}");
     }
 }
 
@@ -571,7 +727,7 @@ fn test_python_names_hold_what_the_attribute_they_are_assigned_holds() {
         let before = link - 1;
         writeln!(chain, "        self.part_{link} = self.part_{before}").expect("source");
     }
-    for (written, child) in [("", "Two/read"), (" -> One", "One/read")] {
+    for (written, child) in [("", "Two/read"), (" -> One", "Two/read")] {
         let base = format!("{chain}    def make(self){written}:\n        return One()");
         for (value, expected) in [("child", child), ("base", "One/read")] {
             let before = format!("part = {value}.part_99\n    ");
@@ -581,5 +737,189 @@ fn test_python_names_hold_what_the_attribute_they_are_assigned_holds() {
                 "{written}, {value}"
             );
         }
+    }
+}
+
+/// An inherited assignment calls the method found in the object's C3 order (#2075).
+#[test]
+fn test_python_inherited_attributes_use_the_object_order_for_written_results() {
+    for annotation in ["", " -> One"] {
+        let source = format!(
+            "class One:\n    def read(self): pass\nclass Two:\n    def read(self): pass\n\
+             class Root:\n    def make(self){annotation}: return One()\n\
+             class Left(Root):\n    def __init__(self):\n        self.part = self.make()\n\
+             class Right(Root):\n    def make(self) -> Two: return Two()\n\
+             class Child(Left, Right):\n    def use(self): self.part.read()\n\
+             def use():\n    Child().part.read()\n    Left().part.read()\n"
+        );
+        let result = resolution("python", &[("main.py", &source)], &[]);
+        let observed = calls(&result, "main.py")
+            .filter(|edge| source_of(edge, &source).ends_with(".part.read()"))
+            .map(|edge| target(edge).replace("rift://symbol/python/main#", ""))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            observed,
+            ["Two/read", "Two/read", "One/read"],
+            "{annotation}"
+        );
+    }
+}
+
+/// An annotation on the attribute itself still states its class.
+#[test]
+fn test_python_attribute_annotations_keep_their_declared_class() {
+    let base = "part: One\n    def __init__(self):\n        self.part = self.make()\n    \
+                def make(self) -> One: return One()";
+    for called in ["child.part", "plain.part", "base.part"] {
+        assert_eq!(made_reader(base, "", called), ["One/read"], "{called}");
+    }
+}
+
+/// Unknown overrides retain the written base type; a known refusal does not (#2075).
+#[test]
+fn test_python_attribute_results_distinguish_unknown_from_no_class() {
+    for (body, expected) in [
+        ("return registry[0]()", vec!["One/read"]),
+        ("return Two()", vec!["Two/read"]),
+        (
+            "if flag:\n            return One()\n        return Two()",
+            vec!["One/read"],
+        ),
+        (
+            "if flag:\n            return One()\n        return More()",
+            vec!["One/read"],
+        ),
+        (
+            "if flag:\n            return One()\n        return False",
+            vec!["One/read"],
+        ),
+        (
+            "if flag:\n            return self.none()\n        return Two()",
+            vec!["One/read"],
+        ),
+        ("raise NotImplementedError", vec!["One/read"]),
+        ("...", vec!["One/read"]),
+        ("return self.none()", vec![]),
+        ("value = flag + 1\n        return value", vec!["One/read"]),
+        ("return None", vec![]),
+        ("return 1", vec![]),
+        ("pass", vec![]),
+    ] {
+        let base = "def __init__(self):\n        self.part = self.make()\n    \
+                    def make(self) -> One: return One()";
+        let source = format!(
+            "class One:\n    def read(self): pass\nclass Two:\n    def read(self): pass\n\
+             class More(One): pass\n\
+             class Base:\n    {base}\n    def none(self): return None\n\
+             class Child(Base):\n    def make(self):\n        {body}\n\
+             def use():\n    Child().part.read()\n"
+        );
+        let result = resolution("python", &[("main.py", &source)], &[]);
+        let observed = calls(&result, "main.py")
+            .filter(|edge| source_of(edge, &source) == "Child().part.read()")
+            .map(|edge| target(edge).replace("rift://symbol/python/main#", ""))
+            .collect::<Vec<_>>();
+        assert_eq!(observed, expected, "{body}");
+    }
+}
+
+/// A written builtin result has no class of the project. `object` tells nothing about the class,
+/// so the type that the base states stays (#2075).
+#[test]
+fn test_python_written_builtin_results_stand_before_the_type_of_the_base() {
+    for (result, expected) in [
+        ("int", vec![]),
+        ("None", vec![]),
+        ("builtins.int", vec![]),
+        ("Number", vec![]),
+        ("object", vec!["One/read"]),
+        ("builtins.object", vec!["One/read"]),
+        ("Two", vec!["Two/read"]),
+    ] {
+        let source = format!(
+            "import builtins\nfrom builtins import int as Number\n\
+             class One:\n    def read(self): pass\nclass Two:\n    def read(self): pass\n\
+             class Base:\n    def __init__(self): self.part = self.make()\n    \
+             def make(self) -> One: return One()\nclass Child(Base):\n    \
+             def make(self) -> {result}: return made()\ndef use(): Child().part.read()\n"
+        );
+        let result = resolution("python", &[("main.py", &source)], &[]);
+        let observed = calls(&result, "main.py")
+            .filter(|edge| source_of(edge, &source) == "Child().part.read()")
+            .map(|edge| target(edge).replace("rift://symbol/python/main#", ""))
+            .collect::<Vec<_>>();
+        assert_eq!(observed, expected, "{source}");
+    }
+}
+
+/// A stored call follows the order of the object, and gives nothing where the call of the
+/// method does not tell the object.
+#[test]
+fn test_python_stored_super_results_follow_the_receiver_order() {
+    for (store, read) in [
+        ("value = super().new()", "value"),
+        ("self.value = super().new()", "self.value"),
+        (
+            "owner = self\n        self.value = super().new()",
+            "owner.value",
+        ),
+    ] {
+        let source = format!(
+            "class One:\n    def read(self): pass\nclass Two:\n    def read(self): pass\n\
+             class Root:\n    def new(self) -> One: return One()\n\
+             class Left(Root):\n    def make(self):\n        {store}\n        return {read}\n\
+             class Right(Root):\n    def new(self) -> Two: return Two()\n\
+             class Child(Left, Right): pass\nclass Other(Left, Unknown): pass\n\
+             def use():\n    Child().make().read()\n    Left().make().read()\n    \
+             Left.make(Child()).read()\n"
+        );
+        let result = resolution("python", &[("main.py", &source)], &[]);
+        for (site, expected) in [
+            ("Child().make().read()", vec!["Two/read"]),
+            ("Left().make().read()", vec!["One/read"]),
+            ("Left.make(Child()).read()", vec![]),
+        ] {
+            let observed = calls(&result, "main.py")
+                .filter(|edge| source_of(edge, &source) == site)
+                .map(|edge| target(edge).replace("rift://symbol/python/main#", ""))
+                .collect::<Vec<_>>();
+            assert_eq!(observed, expected, "{store}, {site}");
+        }
+    }
+}
+
+/// Returning self preserves the object, and the final method decides the edge.
+#[test]
+fn test_python_super_returning_self_reaches_the_final_method() {
+    let source = "class Root:\n    def identity(self): return self\n    def read(self): pass\n\
+                  class Left(Root):\n    def make(self):\n        value = super().identity()\n        return value\n\
+                  class Plain(Left): pass\nclass Child(Left):\n    def read(self): pass\n\
+                  def use():\n    Left().make().read()\n    Plain().make().read()\n    Child().make().read()\n";
+    let result = resolution("python", &[("main.py", source)], &[]);
+    let observed = calls(&result, "main.py")
+        .filter(|edge| source_of(edge, source).ends_with(".make().read()"))
+        .map(|edge| target(edge).replace("rift://symbol/python/main#", ""))
+        .collect::<Vec<_>>();
+    assert_eq!(observed, ["Root/read", "Root/read", "Child/read"]);
+}
+
+/// A stored super call also retains a written container type.
+#[test]
+fn test_python_stored_super_container_results_keep_their_type() {
+    for (store, iterable) in [
+        ("values = super().rows()", "values"),
+        ("self.values = super().rows()", "self.values"),
+    ] {
+        let source = format!(
+            "class One:\n    def read(self): pass\nclass Base:\n    \
+            def rows(self) -> list[One]: return []\nclass Child(Base):\n    \
+            def use(self):\n        {store}\n        for value in {iterable}:\n            value.read()\n"
+        );
+        let result = resolution("python", &[("main.py", &source)], &[]);
+        let observed = calls(&result, "main.py")
+            .filter(|edge| source_of(edge, &source) == "value.read()")
+            .map(|edge| target(edge).replace("rift://symbol/python/main#", ""))
+            .collect::<Vec<_>>();
+        assert_eq!(observed, ["One/read"], "{store}");
     }
 }

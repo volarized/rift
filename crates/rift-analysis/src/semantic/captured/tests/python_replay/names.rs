@@ -663,3 +663,129 @@ fn a_returned_value_at_the_end_of_a_chain_reaches_the_reader() {
         Some("use.py"),
     );
 }
+
+/// Changing an override's return annotation changes an inherited attribute (#2075).
+#[test]
+fn an_edit_of_an_override_reaches_the_readers_of_inherited_attributes() {
+    const APP: &str = "from .base import Base, Leaf\n\nclass Maker:\n    \
+                       def __init__(self): self.part = self.make()\n    \
+                       def make(self) -> Base: return Base()\n\n\
+                       class Child(Maker):\n    def make(self) -> Leaf: return Leaf()\n";
+    let files = [
+        ("app/__init__.py", APP),
+        ("app/base.py", BASES),
+        (
+            "use.py",
+            "from app import Child\n\ndef run():\n    Child().part.leaf()\n",
+        ),
+    ];
+    let first = Tree::of(&files).publish(1, None);
+    assert!(
+        used_by(&first, "use.py")
+            .iter()
+            .any(|used| used.contains("#Leaf/leaf"))
+    );
+    let other = APP.replacen("make(self) -> Leaf", "make(self) -> Base", 1);
+    assert_edits(
+        &files,
+        &[("app/__init__.py", Some(other.leak()))],
+        Some("use.py"),
+    );
+}
+
+/// Another value without a class in the body of an override leaves its readers as they are.
+#[test]
+fn an_edit_of_a_number_in_an_override_equals_a_cold_build() {
+    const APP: &str = "from .base import Base\n\nclass Maker:\n    \
+                       def __init__(self): self.part = self.make()\n    \
+                       def make(self) -> Base: return Base()\n\n\
+                       class Child(Maker):\n    def make(self):\n        done = 1\n        \
+                       return done\n";
+    let files = [
+        ("app/__init__.py", APP),
+        ("app/base.py", BASES),
+        (
+            "use.py",
+            "from app import Child\n\ndef run():\n    Child().part.area()\n",
+        ),
+    ];
+    for value in ["'a'", "1 + 2", "Base()"] {
+        let other = APP.replace("done = 1", &format!("done = {value}"));
+        assert_edits(&files, &[("app/__init__.py", Some(other.leak()))], None);
+    }
+}
+
+/// Changing or removing a class updates stored super results in readers.
+#[test]
+fn edits_of_super_bases_names_and_files_reach_readers() {
+    const APP: &str = "from .base import Base, Leaf\n\nclass Root:\n    \
+        def new(self): return Base()\nclass Left(Root):\n    \
+        def __init__(self): self.part = super().new()\nclass Right(Root):\n    \
+        def new(self): return Leaf()\nclass Child(Left, Right): pass\n";
+    let files = [
+        ("app/__init__.py", APP),
+        ("app/base.py", BASES),
+        (
+            "use.py",
+            "from app import Child\n\ndef run(): Child().part.leaf()\n",
+        ),
+    ];
+    let first = Tree::of(&files).publish(1, None);
+    assert!(
+        used_by(&first, "use.py")
+            .iter()
+            .any(|used| used.contains("#Leaf/leaf"))
+    );
+    for other in [
+        Some(APP.replace("Left, Right", "Left")),
+        Some(APP.replace("class Child", "class Renamed")),
+        None,
+    ] {
+        let edited = other.map(|source| &*source.leak());
+        assert_edits(&files, &[("app/__init__.py", edited)], Some("use.py"));
+    }
+}
+
+/// Changing an integer to a slice, and shifting its row, changes only the proper readers.
+#[test]
+fn an_edit_of_a_number_index_equals_a_cold_build() {
+    const APP: &str = "from .base import Leaf\n\ndef use(values: list[Leaf]):\n    \
+        index = 0\n    values[index].leaf()\n";
+    let files = [("app/__init__.py", APP), ("app/base.py", BASES)];
+    let first = Tree::of(&files).publish(1, None);
+    assert!(
+        used_by(&first, "app/__init__.py")
+            .iter()
+            .any(|used| used.contains("#Leaf/leaf"))
+    );
+    for other in [
+        APP.replace("index = 0", "index = slice(1)"),
+        APP.replace("index = 0", "pass\n    index = 1"),
+    ] {
+        assert_edits(&files, &[("app/__init__.py", Some(other.leak()))], None);
+    }
+}
+
+/// A module that reads a number of another one follows an edit of that number.
+#[test]
+fn an_edit_of_an_imported_number_reaches_the_index_that_reads_it() {
+    const APP: &str = "from .base import Leaf\nfrom .number import INDEX\n\n\
+                       def use(values: list[Leaf]):\n    values[INDEX].leaf()\n";
+    let files = [
+        ("app/__init__.py", APP),
+        ("app/base.py", BASES),
+        ("app/number.py", "INDEX = 0\n"),
+        ("app/other.py", "INDEX = slice(1)\n"),
+    ];
+    for other in [
+        "INDEX = slice(1)\n",
+        "INDEX = 0\nINDEX = slice(1)\n",
+        "INDEX = 0\nfrom .other import *\n",
+    ] {
+        assert_edits(
+            &files,
+            &[("app/number.py", Some(other))],
+            Some("app/__init__.py"),
+        );
+    }
+}

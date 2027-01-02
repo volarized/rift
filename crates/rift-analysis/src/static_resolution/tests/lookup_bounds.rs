@@ -796,3 +796,90 @@ fn python_names_that_depend_on_themselves_end() {
         assert_eq!(call_count(&result, "#K/end"), 1, "{links}");
     }
 }
+
+/// The receiver context distinguishes a known own class from an unknown object.
+#[test]
+fn python_a_method_keeps_its_known_own_receiver() {
+    let source = "class Root:\n    def make(self): return self\n";
+    resolution_by(
+        "python",
+        &[("main.py", source)],
+        &[],
+        &|graph, documents, input| {
+            resolve_by(graph, (documents, &[]), input, |index, work, _| {
+                let file = index.files.get("main.py").expect("file");
+                let class = file.qualified_target("Root").expect("class");
+                let method = file.qualified_target("Root.make").expect("method");
+                assert!(
+                    index
+                        .python_method_receiver(method, class, Some(class), work)
+                        .is_some()
+                );
+            })
+        },
+    );
+}
+
+/// Index proofs do not turn an ordinary read of several assignments into a binding.
+#[test]
+fn python_integer_proofs_leave_ordinary_reads_blocked() {
+    let source = "X = 1\nX = 2\nX\nclass Holder:\n    X = 1\n    X = 2\n    value = X\n\
+        def use(values: list[K]):\n    X = 1\n    X = 2\n    values[X].go()\n";
+    resolution_by(
+        "python",
+        &[("main.py", source)],
+        &[],
+        &|graph, documents, input| {
+            resolve_by(graph, (documents, &[]), input, |index, work, _| {
+                let file = index.files.get("main.py").expect("file");
+                for marker in ["\nX\n", "= X\n", "[X]"] {
+                    let offset =
+                        source.find(marker).expect("read") + marker.find('X').expect("name");
+                    assert!(
+                        matches!(
+                            index.python_binding(file, "X", offset as u64, work),
+                            crate::static_resolution::Binding::Blocked
+                        ),
+                        "{marker}"
+                    );
+                }
+            })
+        },
+    );
+}
+
+/// Repeated integer bindings share their proofs without changing the lookup bounds.
+#[test]
+fn python_integer_alias_proofs_take_work_in_proportion_to_the_chain() {
+    let source = |length| {
+        let mut source = format!("{LEAF}def use(values: list[K]):\n    index_0 = 0\n");
+        for step in 1..=length {
+            let before = step - 1;
+            writeln!(
+                source,
+                "    index_{step} = index_{before}\n    index_{step} = index_{before}"
+            )
+            .expect("source");
+        }
+        writeln!(source, "    values[index_{length}].go()").expect("source");
+        source
+    };
+    let used = |length| {
+        let source = source(length);
+        assert!(calls(
+            &resolution("python", &[("main.py", &source)], &[]),
+            "#K/go"
+        ));
+        most_work(
+            ("python", "main.py", &source),
+            ("pyproject.toml", "[project]\nname = 'app'\n"),
+            &|index, file, call, work| {
+                assert!(index.edge_python_call(file, call, work).is_some());
+                assert_eq!(work.python_reads.refusals.cuts, 0);
+                work.used
+            },
+        )
+    };
+    let (small, large) = (used(50), used(200));
+    assert!(large < small * 6, "{large} is not in proportion to {small}");
+}

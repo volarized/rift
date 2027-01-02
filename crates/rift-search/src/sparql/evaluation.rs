@@ -21,7 +21,12 @@ use super::expression::ExpressionBudget;
 use super::limits::GraphLimits;
 use super::query::GraphQuery;
 use super::query_thread::{self, Watch};
-use super::resolution::Resolutions;
+use super::resolution::{Resolutions, SharedCandidates};
+
+mod row_choices;
+
+#[cfg(test)]
+pub(super) use row_choices::matches_by_row;
 
 /// Cancellation one evaluation observes. Cancelling it ends the evaluation at spareval's next
 /// check with `query_cancelled`; the evaluation deadline and the expression byte bound cancel
@@ -241,6 +246,9 @@ impl GraphDataset {
     /// answer differently, `result_bound` more resolutions than one read evaluates. Candidates
     /// that no fact the query can read tells apart make no resolution of their own.
     ///
+    /// Past that bound, a `SELECT` of plain patterns is evaluated once, and only the candidates
+    /// each row meets are combined. The bound then holds for each match.
+    ///
     /// Evaluation runs on the query thread while the calling thread holds the deadline: at the
     /// evaluation timeout it cancels `cancellation`, which spareval checks at every dataset read
     /// and inside its join loops, and every solution is checked against the deadline as well.
@@ -252,6 +260,8 @@ impl GraphDataset {
     ///
     /// - `query_answer_limit` when one computed string needs more expression bytes than
     ///   allowed.
+    /// - `query_combination_limit` when one match needs more combinations of candidates than
+    ///   that bound; it names their IRIs.
     /// - `query_deadline_exceeded` when evaluation outlasts the evaluation timeout.
     /// - `query_cancelled` when `cancellation` was cancelled by its holder.
     /// - `query_evaluation_failed` for every other evaluation failure, such as an unknown
@@ -297,21 +307,35 @@ impl GraphDataset {
         let named_local = query.names_local_graph();
         let outcome = query_thread::run(watch, || {
             let query = query.for_evaluation()?;
-            Ok::<_, RiftError>(Resolutions::evaluate(
-                self.choices(),
-                read,
-                most,
-                &query,
-                |query, graphs| {
+            match Resolutions::settled(self.choices(), most, &query, |query, graphs| {
+                self.evaluate_here(&evaluator, query, graphs, &checkpoint, named_local)
+            }) {
+                Ok(Some(answer)) => return Ok(Ok(Ok(answer))),
+                Err(error) => return Ok(Err(error)),
+                Ok(None) => {}
+            }
+            let shared = SharedCandidates::of(self.choices(), read);
+            let resolutions = Resolutions::of(&shared, most);
+            Ok::<_, RiftError>(match resolutions {
+                Ok(resolutions) => resolutions.answer(&query, |query, graphs| {
                     self.evaluate_here(&evaluator, query, graphs, &checkpoint, named_local)
-                },
-            ))
+                }),
+                Err(reason) => {
+                    let token = &cancellation.0;
+                    row_choices::answer(self, &query, &shared, &evaluator, token, &checkpoint)
+                        .map(|table| table.map(GraphAnswer::Solutions).ok_or(reason))
+                }
+            })
         })??;
         match outcome {
             Ok(answer) => Ok(answer),
             Err(Failure::Evaluation(error)) => {
                 Err(evaluation_failure(error, &budget, &expired, limits))
             }
+            Err(Failure::Choices(addresses)) => errors::search::query_combination_limit()
+                .addresses(addresses.join(", "))
+                .limit(most)
+                .fail(),
         }
     }
 
@@ -363,6 +387,8 @@ impl GraphDataset {
 enum Failure {
     /// spareval failed, cancellation included; the cause is decided after the thread joins.
     Evaluation(QueryEvaluationError),
+    /// One match needs more choices than one read evaluates between the candidates of these IRIs.
+    Choices(Vec<String>),
 }
 
 /// The checks one evaluation makes between solutions.

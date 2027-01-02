@@ -24,6 +24,16 @@ type Picks<'a> = BTreeMap<String, Option<&'a OccurrenceCandidate>>;
 /// One value per resolver fact.
 type World<'a> = BTreeMap<&'a str, &'a str>;
 
+/// The candidates of every IRI that stands for more than one, and the graphs a query reads.
+pub(super) struct SharedCandidates<'a> {
+    /// The read graphs, with the candidates each holds under.
+    pub(super) read: Vec<(&'a BTreeSet<OccurrenceCandidate>, &'a NamedNode)>,
+    /// The candidates of each shared IRI that a fact the query reads tells apart.
+    pub(super) told_apart: BTreeMap<String, BTreeSet<&'a OccurrenceCandidate>>,
+    /// The candidates of each shared IRI that no fact the query reads tells apart.
+    pub(super) alike: BTreeMap<String, BTreeSet<&'a OccurrenceCandidate>>,
+}
+
 /// Every viable resolution of one dataset, and the graphs each evaluates over.
 pub(super) struct Resolutions<'a> {
     viable: Vec<Resolution<'a>>,
@@ -42,47 +52,39 @@ impl<'a> Resolutions<'a> {
     /// Try facts shared by every resolution before enumerating choices. The evaluator
     /// applies the offset itself. Only a positive witness or a full unordered slice
     /// can stand without reading the remaining graphs.
-    pub(super) fn evaluate<E>(
+    pub(super) fn settled<E>(
         choices: &'a BTreeMap<BTreeSet<OccurrenceCandidate>, NamedNode>,
-        read: impl Fn(&NamedNode) -> bool,
         most: usize,
         query: &GraphQuery,
         run: impl Fn(&Query, &[GraphName]) -> Result<GraphAnswer, E>,
-    ) -> Result<Result<GraphAnswer, SymbolUnavailableReason>, E> {
+    ) -> Result<Option<GraphAnswer>, E> {
         if !choices.is_empty() && query.admits_witness() {
             if let answer @ GraphAnswer::Boolean(true) =
                 run(query.query(), &[GraphName::DefaultGraph])?
             {
-                return Ok(Ok(answer));
+                return Ok(Some(answer));
             }
         } else if !choices.is_empty()
             && query.symbol_scan().is_some()
             && query.symbol_selection().is_some()
             // Keep the candidate annotations of shared IRIs even on a settled row.
-            && let Ok(settled) = Self::of(choices, |_| false, most)
+            && let Ok(settled) = Self::of(&SharedCandidates::of(choices, |_| false), most)
             && let Ok(GraphAnswer::Solutions(table)) = settled.answer(query, &run)?
             && query.unsliced().2.is_some_and(|limit| u64::try_from(table.rows.len()).ok() == Some(limit))
         {
-            return Ok(Ok(GraphAnswer::Solutions(table)));
+            return Ok(Some(GraphAnswer::Solutions(table)));
         }
-        match Self::of(choices, read, most) {
-            Ok(resolutions) => resolutions.answer(query, run),
-            Err(reason) => Ok(Err(reason)),
-        }
+        Ok(None)
     }
+}
 
-    /// Enumerates one resolution per value of each resolver fact that tells candidates of a
-    /// shared IRI apart, times the candidates those facts still leave at one IRI. Only the
-    /// graphs `read` accepts hold a fact the query can read, so the other ones, and the IRIs
-    /// that only they mention, tell no resolutions apart.
-    ///
-    /// # Errors
-    /// Returns `result_bound` past `resolutions_max`.
-    fn of(
+impl<'a> SharedCandidates<'a> {
+    /// Only the graphs `read` accepts hold a fact the query can read, so the other ones, and
+    /// the IRIs that only they mention, tell no candidates apart.
+    pub(super) fn of(
         choices: &'a BTreeMap<BTreeSet<OccurrenceCandidate>, NamedNode>,
         read: impl Fn(&NamedNode) -> bool,
-        resolutions_max: usize,
-    ) -> Result<Self, SymbolUnavailableReason> {
+    ) -> Self {
         let read = choices
             .iter()
             .filter(|(_, graph)| read(graph))
@@ -99,9 +101,32 @@ impl<'a> Resolutions<'a> {
                 .insert(candidate);
         }
         shared.retain(|_, candidates| candidates.len() > 1);
-        let (shared, alike) = shared
+        let (told_apart, alike) = shared
             .into_iter()
             .partition::<BTreeMap<_, _>, _>(|(symbol, _)| told_apart.contains(symbol));
+        Self {
+            read,
+            told_apart,
+            alike,
+        }
+    }
+}
+
+impl<'a> Resolutions<'a> {
+    /// Enumerates one resolution per value of each resolver fact that tells candidates of a
+    /// shared IRI apart, times the candidates those facts still leave at one IRI.
+    ///
+    /// # Errors
+    /// Returns `result_bound` past `resolutions_max`.
+    pub(super) fn of(
+        shared: &SharedCandidates<'a>,
+        resolutions_max: usize,
+    ) -> Result<Self, SymbolUnavailableReason> {
+        let SharedCandidates {
+            read,
+            told_apart: shared,
+            alike,
+        } = shared;
         let mut facts = BTreeMap::<&str, Vec<&str>>::new();
         for (name, value) in shared
             .values()
@@ -120,7 +145,7 @@ impl<'a> Resolutions<'a> {
         let mut viable = BTreeMap::<Vec<&NamedNode>, Vec<(World<'a>, Picks<'a>)>>::new();
         for world in &worlds {
             let mut picks = vec![Picks::new()];
-            for (symbol, candidates) in &shared {
+            for (symbol, candidates) in shared {
                 let admitted = candidates
                     .iter()
                     .filter(|candidate| {
@@ -161,7 +186,7 @@ impl<'a> Resolutions<'a> {
                     graphs: graphs(&mut held.into_iter()),
                 })
                 .collect(),
-            alike,
+            alike: alike.clone(),
         })
     }
 

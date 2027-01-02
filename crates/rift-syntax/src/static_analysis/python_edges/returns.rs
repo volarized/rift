@@ -15,6 +15,11 @@ pub(super) struct ReturnKinds {
     yielded: u16,
     /// The expressions whose class a lookup can read.
     values: [u16; 3],
+    /// The expressions whose value has no class of the project.
+    plain: [u16; 7],
+    statement: u16,
+    string: u16,
+    ellipsis: u16,
     /// What holds statements or expressions of its own.
     nested: [u16; 3],
     body: u16,
@@ -33,6 +38,19 @@ impl ReturnKinds {
                 id(PythonNodeKind::Attribute),
                 id(PythonNodeKind::Call),
             ],
+            plain: [
+                PythonNodeKind::Integer,
+                PythonNodeKind::Float,
+                PythonNodeKind::String,
+                PythonNodeKind::True,
+                PythonNodeKind::False,
+                PythonNodeKind::List,
+                PythonNodeKind::Tuple,
+            ]
+            .map(id),
+            statement: id(PythonNodeKind::ExpressionStatement),
+            string: id(PythonNodeKind::String),
+            ellipsis: id(PythonNodeKind::Ellipsis),
             nested: [
                 id(PythonNodeKind::FunctionDefinition),
                 id(PythonNodeKind::ClassDefinition),
@@ -44,10 +62,13 @@ impl ReturnKinds {
     }
 
     /// Records what `function` returns, when each of its values has a class a lookup can read.
+    /// A method that certainly gives an object without a class gets one row without a value: it
+    /// can stand in place of a method that gives one.
     pub(super) fn record(
         &self,
         function: Node<'_>,
         name: Node<'_>,
+        is_method: bool,
         source: &str,
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
@@ -56,11 +77,14 @@ impl ReturnKinds {
             return Ok(());
         }
         let name = byte_range(name)?;
-        for value in self.returned(function, source).unwrap_or_default() {
-            facts.python_returns.push(PythonReturn {
-                function: name,
-                value: byte_range(value)?,
-            });
+        let returned = self.returned(function, source).unwrap_or_default();
+        for value in returned {
+            if is_method || value.is_some() {
+                facts.python_returns.push(PythonReturn {
+                    function: name,
+                    value: value.map(byte_range).transpose()?,
+                });
+            }
         }
         Ok(())
     }
@@ -97,11 +121,17 @@ impl ReturnKinds {
         }
     }
 
-    /// The values in the order they are written, without `None`. A `return` of any other
-    /// expression leaves the result of the function unknown.
-    fn returned<'tree>(&self, function: Node<'tree>, source: &str) -> Option<Vec<Node<'tree>>> {
+    /// The values in the order they are written, without `None`. One `None` stands for a
+    /// function that certainly gives no object with a class. A `return` of any other expression
+    /// leaves the result of the function unknown.
+    fn returned<'tree>(
+        &self,
+        function: Node<'tree>,
+        source: &str,
+    ) -> Option<Vec<Option<Node<'tree>>>> {
         let mut flow = Flow::default();
-        let mut pending = vec![(function.child_by_field_id(self.body)?, None)];
+        let body = function.child_by_field_id(self.body)?;
+        let mut pending = vec![(body, None)];
         // Each element is visited once, within the provider's syntax element bound.
         while let Some((element, around)) = pending.pop() {
             if element.kind_id() == self.yielded {
@@ -116,14 +146,34 @@ impl ReturnKinds {
             let value = self.value(statement);
             value.is_some_and(|value| value.kind_id() != self.none)
         })?;
-        let values = returns
-            .into_iter()
-            .filter_map(|statement| self.value(statement));
+        let values = returns.values.into_iter();
+        let values = values.filter_map(|statement| self.value(statement));
         let values = values.collect::<Vec<_>>();
-        let is_known = values
-            .iter()
-            .all(|value| self.values.contains(&value.kind_id()));
-        is_known.then_some(values)
+        let all = |kinds: &[u16]| values.iter().all(|value| kinds.contains(&value.kind_id()));
+        if values.is_empty() {
+            let is_none = returns.is_none && !self.states_nothing(body);
+            return is_none.then(|| vec![None]);
+        }
+        if all(&self.plain) {
+            return Some(vec![None]);
+        }
+        all(&self.values).then(|| values.into_iter().map(Some).collect())
+    }
+
+    /// Whether `body` holds nothing but `...` and a documentation string. Such a body stands
+    /// for one that is written elsewhere.
+    fn states_nothing(&self, body: Node<'_>) -> bool {
+        let mut cursor = body.walk();
+        let mut statements = body
+            .named_children(&mut cursor)
+            .filter(|statement| !statement.is_extra())
+            .map(|statement| {
+                let written = expression(statement).map(|written| written.kind_id());
+                written.filter(|_| statement.kind_id() == self.statement)
+            })
+            .skip_while(|written| *written == Some(self.string))
+            .peekable();
+        statements.peek().is_some() && statements.all(|written| written == Some(self.ellipsis))
     }
 
     /// The expression a `return` gives, without the parentheses around it.

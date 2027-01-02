@@ -428,7 +428,7 @@ impl<'facts> Side<'facts> {
             }
         }
         let values = self.facts.python_returns().iter();
-        let values = values.map(|returned| returned.value);
+        let values = values.filter_map(|returned| returned.value);
         for value in values.chain(self.appends.iter().map(|(_, call)| call.range)) {
             names.add(self.text(value));
         }
@@ -442,11 +442,18 @@ impl<'facts> Side<'facts> {
         let returns = self.facts.python_returns().iter();
         let returned = returns
             .filter(|returned| Some(returned.function.start) == named)
-            .filter_map(|returned| self.text(returned.value))
+            .filter_map(|returned| returned.value.and_then(|value| self.text(value)))
             .collect::<BTreeSet<_>>();
         if returned.is_empty() {
             return false;
         }
+        let numbers = self
+            .facts
+            .python_operations()
+            .iter()
+            .filter(|operation| matches!(operation.kind, crate::PythonOperationKind::Number { .. }))
+            .map(|operation| operation.range)
+            .collect::<BTreeSet<_>>();
         let mut plain = BTreeSet::new();
         let mut held = BTreeSet::new();
         for binding in self.facts.bindings() {
@@ -457,7 +464,10 @@ impl<'facts> Side<'facts> {
             let Some(name) = self.text(binding.name) else {
                 continue;
             };
-            if binding.kind != StaticBindingKind::Shadow {
+            let is_plain = binding.kind == StaticBindingKind::Shadow
+                || matches!(binding.kind, StaticBindingKind::PythonAlias { value }
+                    if numbers.contains(&value));
+            if !is_plain {
                 held.insert(name);
             } else if is_own && returned.contains(name) {
                 plain.insert(name);
@@ -473,8 +483,12 @@ impl<'facts> Side<'facts> {
     /// stands before it, so the last binding comes first.
     fn follow(&self, names: &mut Names) -> Option<()> {
         for returned in self.facts.python_returns() {
-            if self.body.encloses(returned.value) && self.gives(returned, names) {
-                names.add(self.text(returned.value));
+            if returned
+                .value
+                .is_some_and(|value| self.body.encloses(value))
+                && self.gives(returned, names)
+            {
+                names.add(returned.value.and_then(|value| self.text(value)));
             }
         }
         for binding in self.facts.bindings().iter().rev() {
@@ -602,9 +616,9 @@ impl<'facts> Side<'facts> {
         let returns = returns.filter(|returned| self.gives(returned, names));
         let returns = returns.collect::<Vec<_>>();
         for returned in &returns {
-            if self.body.encloses(returned.value) {
-                points.insert(returned.value.start);
-                values.push(returned.value);
+            if let Some(value) = returned.value.filter(|value| self.body.encloses(*value)) {
+                points.insert(value.start);
+                values.push(value);
             }
         }
         let class_checks = self.facts.class_checks().iter().copied();
@@ -724,7 +738,7 @@ impl Moves {
     }
 
     pub(super) fn returned(self, old: &PythonReturn, new: &PythonReturn) -> bool {
-        self.same(old.function, new.function) && self.same(old.value, new.value)
+        self.same(old.function, new.function) && self.same_optional(old.value, new.value)
     }
 
     pub(super) fn heritage(self, old: &HeritageEdge, new: &HeritageEdge) -> bool {
@@ -1033,6 +1047,14 @@ pub(super) mod tests {
         ] {
             assert_eq!(both_ways(written, edited), [true, true], "{edited}");
         }
+    }
+
+    #[test]
+    fn a_number_alias_return_stays_inside_the_edited_body() {
+        let before = "def use():\n    done = 1\n    return done\n";
+        let after = "def use():\n    done = 2\n    return done\n";
+        assert!(edit(before, after).is_some());
+        assert!(edit(after, before).is_some());
     }
 
     #[test]

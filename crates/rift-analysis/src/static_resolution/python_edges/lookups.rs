@@ -38,7 +38,12 @@ impl Asked {
 
     const fn range(self) -> Option<ByteRange> {
         match self {
-            Self::Step(Step::Name(range) | Step::Called(range) | Step::Returned(range))
+            Self::Step(
+                Step::Name(range)
+                | Step::Called(range)
+                | Step::Returned(range)
+                | Step::Integer(range),
+            )
             | Self::Class(range)
             | Self::Receiver(range) => Some(range),
             Self::Binding(_) => None,
@@ -49,6 +54,8 @@ impl Asked {
 /// One link of the chains that can get long, each one following from the one before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Step {
+    /// Whether an index expression is certainly an integer.
+    Integer(ByteRange),
     /// What a written name holds.
     Name(ByteRange),
     /// What the receiver of a call holds.
@@ -251,6 +258,7 @@ impl Reads {
 /// A [`Value`] without a borrow of the sources.
 #[derive(Clone, Debug)]
 enum KeptValue {
+    NoClass,
     Symbol(KeptTarget),
     Instance(KeptTarget),
     Checked {
@@ -268,6 +276,7 @@ enum KeptValue {
 impl Value<'_> {
     fn kept(&self) -> Option<KeptValue> {
         Some(match self {
+            Self::NoClass => KeptValue::NoClass,
             Self::Symbol(target) => KeptValue::Symbol(target.kept()?),
             Self::Instance(class) => KeptValue::Instance(class.kept()?),
             Self::Checked { class, checked } => KeptValue::Checked {
@@ -391,12 +400,10 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Value<'source>> {
         match step {
+            Step::Integer(range) => self.python_integer_value(file, range, work),
             Step::Name(range) => self.python_name(file, range, work),
             Step::Called(receiver) => self.python_expression_value(file, receiver, work),
-            Step::Returned(function) => {
-                let class = self.python_returned(file, function, work)?;
-                Some(Value::Instance(class))
-            }
+            Step::Returned(function) => self.python_returned(file, function, work),
         }
     }
 
@@ -458,6 +465,7 @@ impl<'source> Index<'source> {
 
     fn kept_value(&self, kept: &KeptValue) -> Option<Value<'source>> {
         Some(match kept {
+            KeptValue::NoClass => Value::NoClass,
             KeptValue::Symbol(target) => Value::Symbol(self.kept_target(target)?),
             KeptValue::Instance(class) => Value::Instance(self.kept_target(class)?),
             KeptValue::Checked { class, checked } => Value::Checked {

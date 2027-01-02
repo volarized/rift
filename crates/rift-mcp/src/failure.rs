@@ -499,6 +499,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.mcp.search_hits_too_large",
                 "rift.provider.cache_too_many_keys",
                 "rift.search.query_answer_limit",
+                "rift.search.query_combination_limit",
                 "rift.search.query_deadline_exceeded",
                 "rift.search.query_structure_limit",
                 "rift.search.query_too_large",

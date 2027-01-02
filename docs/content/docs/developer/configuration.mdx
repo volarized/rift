@@ -1361,8 +1361,15 @@ view fails with `invalid_request` and asks for page 1 again. If one result alone
 with `invalid_request` when its answer has several pages and exceeds `server.limits.memory`.
 
 A symbol with several independent definitions makes a graph query evaluate once per combination of them.
-`resolutions` in `[search.query]` caps those evaluations, 1 to 4096, default `64`. A query
-over more is refused with `result_bound`.
+`resolutions` in `[search.query]` caps those evaluations, 1 to 4096, default `64`.
+
+When the project has more combinations, the number applies to each match of a `SELECT` of plain
+patterns, such as `SELECT ?a ?b { ?a :calls ?b }`. Only the definitions of the symbols that one
+match reads are combined. A match that needs more refuses the query, and the message names its
+symbols. `LIMIT` doesn't change that; a pattern that tells the definitions apart, such as `:kind`,
+does. A query with `COUNT`, `GROUP BY`, `OPTIONAL`, `MINUS`, `EXISTS`, a nested `SELECT`, a `UNION`
+joined with other patterns, or a path with `*`, `+`, `?`, or `|`, and every `ASK`, `CONSTRUCT`, and
+`DESCRIBE`, is refused with `result_bound`.
 
 
 <VersionBadge version="v0.0.25" />

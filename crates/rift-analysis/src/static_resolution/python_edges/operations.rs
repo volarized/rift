@@ -18,6 +18,8 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Value<'source>> {
         match operation.kind {
+            // An operand can state another result, so only an index asks for the number.
+            PythonOperationKind::Number { .. } => None,
             PythonOperationKind::Same { operand } => {
                 self.python_step(file, Step::Called(operand), work)
             }
@@ -67,6 +69,9 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Type<'index, 'source>> {
         match operation.kind {
+            PythonOperationKind::Number { .. }
+            | PythonOperationKind::Either { .. }
+            | PythonOperationKind::Entered { .. } => None,
             PythonOperationKind::Same { operand } => self.python_value_type(file, operand, work),
             PythonOperationKind::Indexed {
                 container,
@@ -76,7 +81,6 @@ impl<'source> Index<'source> {
                 let index = (index, is_number);
                 self.python_indexed_type(file, container, index, work)
             }
-            PythonOperationKind::Either { .. } | PythonOperationKind::Entered { .. } => None,
             PythonOperationKind::Await { call } => {
                 let (file, annotation) = self.python_awaited_type(file, call, work)?;
                 Some(Type::Written(file, annotation))

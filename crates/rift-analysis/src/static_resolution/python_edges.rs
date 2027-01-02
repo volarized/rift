@@ -6,6 +6,7 @@ mod classes;
 mod elements;
 mod generics;
 mod initializers;
+mod integers;
 pub(super) mod lookups;
 mod names;
 mod operations;
@@ -241,8 +242,43 @@ impl Scope {
     }
 }
 
+/// A lookup that can distinguish a missing fact from a known refusal.
+pub(super) enum Lookup<T> {
+    Unknown,
+    NoClass,
+    Known(T),
+}
+
+impl<T> Lookup<T> {
+    fn into_option(self) -> Option<T> {
+        match self {
+            Self::Known(value) => Some(value),
+            Self::Unknown | Self::NoClass => None,
+        }
+    }
+}
+
+impl<'source> Lookup<Value<'source>> {
+    fn of(value: Option<Value<'source>>) -> Self {
+        match value {
+            None => Self::Unknown,
+            Some(Value::NoClass) => Self::NoClass,
+            Some(value) => Self::Known(value),
+        }
+    }
+
+    fn value(self) -> Option<Value<'source>> {
+        match self {
+            Self::Unknown => None,
+            Self::NoClass => Some(Value::NoClass),
+            Self::Known(value) => Some(value),
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Value<'source> {
+    NoClass,
     Symbol(Target<'source>),
     Instance(Target<'source>),
     /// An instance of `class` that `isinstance` checks found to be one of each class of
@@ -349,7 +385,9 @@ impl<'source> Index<'source> {
                 Value::Checked { class, checked } => {
                     (named(class), checked.into_iter().map(named).collect())
                 }
-                Value::Symbol(_) | Value::Member { .. } | Value::Module(_) => return None,
+                Value::NoClass | Value::Symbol(_) | Value::Member { .. } | Value::Module(_) => {
+                    return None;
+                }
             };
             if agreed.as_ref().is_some_and(|agreed| *agreed != class) {
                 return None;
@@ -526,14 +564,14 @@ impl<'source> Index<'source> {
         }
         if let Some(call) = call {
             let callable = self.edge_python_call(file, call, work);
-            let class = self.python_call_class(file, call.callee_range, callable, work)?;
+            let value = self.python_called_value(file, call.callee_range, callable, work)?;
             let rest = file
                 .text(ByteRange {
                     start: call.range.end,
                     end: range.end,
                 })?
                 .trim();
-            return Some((Value::Instance(class), rest.strip_prefix('.')?));
+            return Some((value, rest.strip_prefix('.')?));
         }
         let mut names = file.text(range)?.splitn(2, '.').map(str::trim);
         let name = names.next()?;
@@ -686,7 +724,7 @@ impl<'source> Index<'source> {
                 declaration: target,
                 ..
             } => Some(target),
-            Value::Instance(_) | Value::Checked { .. } => None,
+            Value::NoClass | Value::Instance(_) | Value::Checked { .. } => None,
             Value::Module(name) => self
                 .files
                 .names(self.python.module_path(&name)?)?

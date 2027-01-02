@@ -33,6 +33,15 @@ error_namespace! {
         fields = {},
     }
 
+    query_combination_limit {
+        message = "one match of the query needs more than {limit} combinations of the definitions of {addresses}",
+        action = "add patterns that tell the definitions of these symbols apart, such as `:kind`, and resend the request",
+        fields = {
+            addresses: required(string),
+            limit: required(unsigned),
+        },
+    }
+
     query_deadline_exceeded {
         message = "the query did not finish within {timeout_ms} ms",
         action = "narrow the query with tighter patterns and resend the request",

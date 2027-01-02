@@ -16,6 +16,8 @@ use super::{
     VocabularyProperty, VocabularyResource,
 };
 
+use super::evaluation::matches_by_row;
+
 const MAIN: &str = "rift://symbol/rust/app/main";
 const PARSE: &str = "rift://symbol/rust/app/parser/parse";
 const LOAD: &str = "rift://symbol/rust/app/config/load";
@@ -258,9 +260,11 @@ fn insert_syntax_elements(
 
 fn answer(dataset: &GraphDataset, text: &str) -> Result<GraphAnswer, RiftError> {
     let query = GraphQuery::parse(text, dataset.limits())?;
-    Ok(dataset
+    let answer = dataset
         .evaluate(&query, &QueryCancellation::new())?
-        .expect("one resolution"))
+        .expect("one resolution");
+    matches_by_row(dataset, &query, &answer)?;
+    Ok(answer)
 }
 
 /// The rows of a `SELECT`, each value rendered as its IRI or lexical form.

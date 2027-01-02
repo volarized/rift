@@ -258,6 +258,7 @@ moved_kinds! {
         Unknown,
     }
     PythonOperationKind {
+        Number { first, second, integer },
         Same { operand },
         Either { first, second },
         Indexed { container, index, is_number },
@@ -496,3 +497,56 @@ macro_rules! row_lists {
     };
 }
 pub(crate) use row_lists;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Inserting text before arithmetic moves the operation and both operands.
+    #[test]
+    fn python_number_rows_move_after_an_edit() {
+        let before = "def use():\n    index = 1 + 2\n";
+        let after = before.replacen("    index", "    pass\n    index", 1);
+        let path = rift_core::ProjectPath::new("main.py").expect("path");
+        let documents = [before, &after].map(|text| {
+            crate::registry::provider_for_extension("py")
+                .expect("provider")
+                .analyze(
+                    crate::SyntaxSource {
+                        path: &path,
+                        text,
+                        identity: None,
+                    },
+                    crate::SyntaxLimits::default(),
+                )
+                .expect("Python source")
+        });
+        let rows = documents.each_ref().map(|document| {
+            document
+                .facts()
+                .static_facts()
+                .expect("facts")
+                .python_operations()
+                .iter()
+                .filter(|operation| {
+                    matches!(operation.kind, crate::PythonOperationKind::Number { .. })
+                })
+                .copied()
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(rows[0].len(), 3);
+        let start = u64::try_from(before.find("    index").expect("index")).expect("offset");
+        let place = Place {
+            start: (0, 0),
+            front_end: start,
+            back: Some((start, start + 9)),
+            ends: [(0, 0); 2 + SPINE_MAX],
+        };
+        let moved = rows[0]
+            .iter()
+            .copied()
+            .map(|row| row.moved(place).expect("kept row"))
+            .collect::<Vec<_>>();
+        assert_eq!(moved, rows[1]);
+    }
+}
