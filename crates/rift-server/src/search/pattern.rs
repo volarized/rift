@@ -480,6 +480,11 @@ impl Candidate<'_> {
         let mut symbol_lines = None;
         for hit in hits {
             let Some(range) = &hit.range else { continue };
+            let decoded = self
+                .owner
+                .file(self.path())
+                .and_then(|file| file.decoded_range(range));
+            let range = decoded.as_ref().unwrap_or(range);
             let (line, text) = if matches!(hit.hit, SearchHitTarget::Symbol { .. })
                 && let Some(parsed) = self.owner.file(self.path())
             {
@@ -508,7 +513,7 @@ impl Candidate<'_> {
         let file = self.file;
         let hit = match self.owner.file(file.path()) {
             Some(parsed) => SearchHitTarget::File {
-                size: file.content().len() as u64,
+                size: parsed.original_len(),
                 languages: vec![parsed.syntax().language().clone()],
             },
             None => text_file_hit_target(file),
@@ -518,9 +523,15 @@ impl Candidate<'_> {
             score: None,
             matched_by: vec![MatchedField::Content],
             source: None,
-            range: Some(TextRange {
-                start: matched.start,
-                end: matched.end,
+            range: Some({
+                let range = TextRange {
+                    start: matched.start,
+                    end: matched.end,
+                };
+                match self.owner.file(file.path()) {
+                    Some(parsed) => parsed.original_range(range),
+                    None => range,
+                }
             }),
             line: None,
             path: Some(project_path(file.path())),

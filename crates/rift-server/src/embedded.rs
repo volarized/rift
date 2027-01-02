@@ -1,11 +1,5 @@
-//! The embedded ty engine: Python semantics served in process.
-//!
-//! [`started_session`] opens a standard [`EngineSession`] over an in-memory
-//! duplex transport whose far end a spawned task serves, speaking the LSP
-//! base protocol backed by the linked-in ty crates. Every consumption site
-//! keeps its one engine contract: capability negotiation, settlement, and
-//! position encoding run exactly as they do over a spawned process, so
-//! references and diagnostics need no embedded-specific path.
+//! The embedded ty engine runs in a child of this executable. A deadline
+//! can end an answer even if it never reaches a cancellation point.
 //!
 //! The served surface is the subset the server itself asks engines for:
 //! `initialize`, document open and close, references, definitions, inferred types,
@@ -19,7 +13,7 @@
 //! carries a `pyproject.toml` or `ty.toml` marker, and a document open feeds the
 //! database the file's current on-disk state. The session hands indexed source
 //! that the server has already witnessed against disk, so the two views agree by
-//! the time an exchange runs. [`files_revision`] takes in the other files the
+//! the time an exchange runs. [`Inputs::revision`] takes in the other files the
 //! database has read, such as those of installed packages. The Python environment
 //! comes from the tree alone: the one its ty configuration names, else its `.venv`,
 //! else none.
@@ -38,7 +32,7 @@ use rift_dependency::{PROJECT_ENVIRONMENT_DIRECTORY, PROJECT_ENVIRONMENT_MARKER,
 use rift_error::RiftError;
 use rift_lsp::{EngineLaunch, EngineSession, Framing, PositionEncoding};
 use ruff_db::Db as _;
-use ruff_db::files::{File, Files, system_path_to_file, vendored_path_to_file};
+use ruff_db::files::{File, system_path_to_file, vendored_path_to_file};
 use ruff_db::source::source_text;
 use ruff_db::system::{SystemPath, SystemPathBuf};
 use ruff_db::vendored::VendoredPathBuf;
@@ -52,9 +46,6 @@ use ty_project::{Db as _, ProjectDatabase, ProjectMetadata, SemanticDb as _};
 
 use crate::dependency::{FilesystemInputs, ResolutionPolicy};
 use hermetic::{HermeticSystem, SeenFiles};
-
-/// Bytes the in-memory transport buffers per direction before a writer waits.
-const DUPLEX_BYTES: usize = 256 * 1024;
 
 /// Bytes one framed payload from the session may hold; a change tool's
 /// document open carries the whole file, so the bound tracks the largest
@@ -75,49 +66,232 @@ const INTERNAL_ERROR: i64 = -32603;
 /// re-request signal, never a terminal refusal.
 const CONTENT_MODIFIED: i64 = -32801;
 
-/// Starts one embedded ty session for `workspace_root`.
-///
-/// The session side is a standard [`EngineSession`]; the far end is a task
-/// serving ty over the duplex transport. Dropping the session's transport
-/// ends the task the way a spawned engine's exit does.
-///
-/// ty answers each request on demand against the tree's database and
-/// announces no work-done progress, so the session is declared ready at its
-/// start ([`EngineSession::declare_ready`]) instead of reading unconfirmed
-/// until a `settle_delay` passes, and stays ready across a file change.
-///
-/// # Errors
-///
-/// Returns [`RiftError`] when the handshake refuses, exactly as a
-/// spawned engine's start does.
-///
-/// # Cancel safety
-///
-/// Dropping the returned future closes the transport, and the serving task
-/// ends on the closed pipe.
+/// Only swapping the current generation takes the slot lock. A validator
+/// blocked on the old child's filesystem cannot hold up its replacement.
+#[derive(Debug, Default)]
+pub(crate) struct SlotInputs(Mutex<Generation>);
+
+#[derive(Debug, Default)]
+struct Generation {
+    inputs: Arc<Inputs>,
+    started: bool,
+}
+
+impl SlotInputs {
+    fn restart(&self) -> Arc<Inputs> {
+        let mut current = lock_recovered(&self.0);
+        // The first inventory already sampled this revision before starting the child.
+        if !current.started {
+            current.started = true;
+            return Arc::clone(&current.inputs);
+        }
+        let next = Arc::default();
+        let previous = std::mem::replace(&mut current.inputs, Arc::clone(&next));
+        drop(current);
+        drop(previous);
+        next
+    }
+
+    pub(crate) fn for_tree(&self, root: &Path) -> u64 {
+        let inputs = Arc::clone(&lock_recovered(&self.0).inputs);
+        root.canonicalize()
+            .ok()
+            .and_then(|path| engine_path(&path).ok())
+            .map_or(0, |root| inputs.revision(&root))
+    }
+}
+
+/// File identities read by one child.
+#[derive(Debug, Default)]
+struct Inputs(Mutex<InputState>);
+
+#[derive(Debug)]
+struct InputState {
+    files: HashMap<String, hermetic::Snapshot>,
+    changed: std::collections::BTreeSet<String>,
+    revision: u64,
+}
+
+impl Default for InputState {
+    fn default() -> Self {
+        Self {
+            files: HashMap::new(),
+            changed: std::collections::BTreeSet::default(),
+            revision: hermetic::next_revision(),
+        }
+    }
+}
+
+impl InputState {
+    fn refresh(
+        &mut self,
+        root: &SystemPath,
+        check: &dyn Fn() -> Result<(), RiftError>,
+    ) -> Result<(), RiftError> {
+        for (path, before) in &mut self.files {
+            if before.refresh(root, SystemPath::new(path.as_str()), check)? {
+                self.changed.insert(path.clone());
+                self.revision = hermetic::next_revision();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Inputs {
+    /// Called by the workspace's read worker before consulting cached answers.
+    fn revision(&self, root: &SystemPath) -> u64 {
+        let mut held = lock_recovered(&self.0);
+        held.refresh(root, &|| Ok(()))
+            .expect("uncancelled revision");
+        held.revision
+    }
+
+    #[cfg(test)]
+    fn update(
+        &self,
+        root: &SystemPath,
+        observed: Option<Vec<Value>>,
+    ) -> Result<Vec<String>, RiftError> {
+        self.validate(root, observed, &|| false)
+    }
+
+    /// Each reply validates just what the child observed. The logical exchange
+    /// checks retained imports once, including those reused without a new read.
+    fn validate(
+        &self,
+        root: &SystemPath,
+        observed: Option<Vec<Value>>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<String>, RiftError> {
+        let check = || {
+            if cancelled() {
+                return rift_error::errors::server::read_cancelled().fail();
+            }
+            Ok(())
+        };
+        check()?;
+        let mut held = lock_recovered(&self.0);
+        if observed.is_none() {
+            held.refresh(root, &check)?;
+        }
+        for chunk in observed.into_iter().flatten() {
+            check()?;
+            let rows: Vec<(String, hermetic::Snapshot)> = serde_json::from_value(chunk)
+                .map_err(|_| rift_error::errors::lsp::engine_message_unreadable().error())?;
+            for (path, mut seen) in rows {
+                let raced = seen.refresh(root, SystemPath::new(path.as_str()), &check)?;
+                let edited = held
+                    .files
+                    .get(&path)
+                    .is_some_and(|before| !before.same_input(&seen));
+                if raced || edited {
+                    held.revision = hermetic::next_revision();
+                    held.changed.insert(path.clone());
+                }
+                held.files.insert(path, seen);
+            }
+        }
+        check()?;
+        Ok(std::mem::take(&mut held.changed).into_iter().collect())
+    }
+}
+
 pub(crate) async fn started_session(
     launch: EngineLaunch,
     workspace_root: &Path,
+    slot: &SlotInputs,
+    guard: crate::PythonMemoryGuard,
 ) -> Result<EngineSession, RiftError> {
-    let (client, server) = tokio::io::duplex(DUPLEX_BYTES);
-    let root = workspace_root.to_path_buf();
-    tokio::spawn(serve(server, root));
-    // Boxed: the handshake future is 12,680 bytes on aarch64. One allocation per start.
-    let mut session = Box::pin(EngineSession::start_over_transport(
+    let path = workspace_root.to_path_buf();
+    let root = tokio::task::spawn_blocking(move || engine_path(&path.canonicalize().ok()?).ok())
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| rift_error::errors::lsp::engine_message_unreadable().error())?;
+    // A cancelled root lookup must never replace a later child's inputs.
+    let inputs = slot.restart();
+    Box::pin(EngineSession::start_internal(
         launch,
         workspace_root,
-        client,
-        tokio::io::empty(),
+        move |observed, cancelled| inputs.validate(&root, observed, cancelled),
+        guard,
     ))
-    .await?;
-    session.declare_ready();
-    Ok(session)
+    .await
 }
 
-/// Serves the LSP loop over one transport until the peer closes it or
-/// sends `exit`.
-async fn serve(transport: tokio::io::DuplexStream, root: PathBuf) {
-    let (mut reader, mut writer) = tokio::io::split(transport);
+/// Runs only the internal Python engine on the standard streams. The
+/// callback runs on the engine worker immediately before dispatch.
+pub async fn serve_python_engine(before: fn(&str)) {
+    let Ok(root) = std::env::current_dir() else {
+        return;
+    };
+    #[cfg(unix)]
+    let reader = {
+        let Some(reader) = ParentPipe::listen() else {
+            return;
+        };
+        reader
+    };
+    #[cfg(not(unix))]
+    let reader = tokio::io::stdin();
+    serve(reader, tokio::io::stdout(), root, before).await;
+}
+
+/// EOF must stop a synchronous query even when the runtime cannot poll.
+/// Only this thread reads stdin. It never waits for space behind a query.
+#[cfg(unix)]
+struct ParentPipe(tokio::sync::mpsc::Receiver<Vec<u8>>);
+
+#[cfg(unix)]
+impl ParentPipe {
+    fn listen() -> Option<Self> {
+        use std::io::Read as _;
+        let (send, receive) = tokio::sync::mpsc::channel(1024);
+        std::thread::Builder::new()
+            .name("python-parent".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut pipe = std::io::stdin().lock();
+                let mut buffer = [0; 16 * 1024];
+                loop {
+                    match pipe.read(&mut buffer) {
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                        Ok(0) | Err(_) => std::process::exit(0),
+                        Ok(n) => {
+                            if send.try_send(buffer[..n].to_vec()).is_err() {
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self(receive))
+    }
+}
+
+#[cfg(unix)]
+impl tokio::io::AsyncRead for ParentPipe {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Some(chunk) = std::task::ready!(self.0.poll_recv(cx)) {
+            // Both the pipe and the framing loop read at most 16 KiB.
+            buffer.put_slice(&chunk);
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+async fn serve(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+    mut writer: impl tokio::io::AsyncWrite + Unpin,
+    mut root: PathBuf,
+    before: fn(&str),
+) {
     let documents: DocumentStore = Arc::new(Mutex::new(HashMap::new()));
     let mut framing = Framing::new();
     let mut buffer = vec![0_u8; 16 * 1024];
@@ -136,20 +310,47 @@ async fn serve(transport: tokio::io::DuplexStream, root: PathBuf) {
             let Ok(message) = serde_json::from_slice::<Value>(&payload) else {
                 return;
             };
-            let root = root.clone();
-            let documents = Arc::clone(&documents);
-            let handled =
-                tokio::task::spawn_blocking(move || handle_message(&message, &root, &documents))
-                    .await;
-            let Ok(outcome) = handled else {
-                return;
-            };
+            // Keep the client's spelling of the tree when it passed a symlink.
+            if message["method"] == "initialize"
+                && let Some(DocumentAddress::System(spelled)) = message
+                    .pointer("/params/rootUri")
+                    .and_then(Value::as_str)
+                    .and_then(DocumentAddress::parse)
+                && spelled.canonicalize().is_ok_and(|path| path == root)
+            {
+                root = spelled;
+            }
+            before(message["method"].as_str().unwrap_or_default());
+            let outcome = handle_message(&message, &root, &documents);
             match outcome {
                 Handled::Reply(reply) => {
+                    let paths = root
+                        .canonicalize()
+                        .ok()
+                        .and_then(|canonical| lock_recovered(databases()).get(&canonical).cloned())
+                        .and_then(|slot| {
+                            lock_recovered(&slot)
+                                .as_ref()
+                                .map(|tree| tree.seen.take_observed())
+                        });
+                    if let Some(paths) = paths {
+                        for chunk in paths.chunks(128) {
+                            let event =
+                                json!({"jsonrpc":"2.0","method":"$/rift/observed","params":chunk});
+                            let Ok(body) = serde_json::to_vec(&event) else {
+                                return;
+                            };
+                            if writer.write_all(&Framing::frame(&body)).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
                     let Ok(body) = serde_json::to_vec(&reply) else {
                         return;
                     };
-                    if writer.write_all(&Framing::frame(&body)).await.is_err() {
+                    if writer.write_all(&Framing::frame(&body)).await.is_err()
+                        || writer.flush().await.is_err()
+                    {
                         return;
                     }
                 }
@@ -234,24 +435,11 @@ fn handle_message(message: &Value, root: &Path, documents: &DocumentStore) -> Ha
     let params = message.get("params").cloned().unwrap_or(Value::Null);
     match (method, id) {
         ("exit", _) => Handled::Exit,
-        (_, None) => {
-            if method == "textDocument/didOpen" {
-                opened_document(root, &params);
-                if let (Some(uri), Some(sent)) = (
-                    params.pointer("/textDocument/uri").and_then(Value::as_str),
-                    params.pointer("/textDocument/text").and_then(Value::as_str),
-                ) {
-                    lock_recovered(documents).insert(uri.to_owned(), sent.to_owned());
-                }
-            }
-            if method == "textDocument/didClose"
-                && let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str)
-            {
-                lock_recovered(documents).remove(uri);
-            }
-            Handled::Silent
-        }
-        ("initialize", Some(id)) => Handled::Reply(reply(&id, &initialize_result())),
+        (_, None) => notification(method, params, root, documents),
+        ("initialize", Some(id)) => Handled::Reply(match with_tree(root, |_, _| Ok(())) {
+            Ok(()) => reply(&id, &initialize_result()),
+            Err(error) => error_reply(&id, INTERNAL_ERROR, &format!("{error:?}")),
+        }),
         ("shutdown", Some(id)) => Handled::Reply(reply(&id, &Value::Null)),
 
         ("textDocument/definition", Some(id)) => answered(
@@ -323,6 +511,30 @@ fn handle_message(message: &Value, root: &Path, documents: &DocumentStore) -> Ha
             &format!("the embedded ty engine does not serve {method}"),
         )),
     }
+}
+
+fn notification(method: &str, params: Value, root: &Path, documents: &DocumentStore) -> Handled {
+    if method == "$/rift/changed" {
+        if let Ok(paths) = serde_json::from_value::<Vec<String>>(params) {
+            changed_inputs(root, &paths);
+        }
+        return Handled::Silent;
+    }
+    if method == "textDocument/didOpen" {
+        opened_document(root, &params);
+        if let (Some(uri), Some(sent)) = (
+            params.pointer("/textDocument/uri").and_then(Value::as_str),
+            params.pointer("/textDocument/text").and_then(Value::as_str),
+        ) {
+            lock_recovered(documents).insert(uri.to_owned(), sent.to_owned());
+        }
+    }
+    if method == "textDocument/didClose"
+        && let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str)
+    {
+        lock_recovered(documents).remove(uri);
+    }
+    Handled::Silent
 }
 
 /// Where a document request names its document.
@@ -688,25 +900,45 @@ impl TreeEnvironment {
     }
 }
 
-/// Takes into the database of the tree at `root` every file it has read that changed on disk
-/// since, and returns the number of the state it then stands at. The number stays while no such
-/// file changes. It is zero while ty cannot read the tree.
-///
-/// ty follows the files of installed packages, which no document open names, through this
-/// alone. Blocks for one stat record for each file and folder ty has looked for, and for the
-/// answer the tree is giving.
-pub(crate) fn files_revision(root: &Path) -> u64 {
-    let revision = with_tree(root, |tree, _| {
-        Files::sync_all(&mut tree.database);
-        Ok(tree.seen.revision())
+/// Apply just the changed files, including installed modules and
+/// formerly missing imports.
+fn changed_inputs(root: &Path, paths: &[String]) {
+    let _updated = with_tree(root, |tree, _| {
+        let events = paths
+            .iter()
+            .map(|name| {
+                let path = SystemPathBuf::from(name.as_str());
+                if !path.as_std_path().exists() {
+                    ChangeEvent::Deleted {
+                        path,
+                        kind: DeletedKind::Any,
+                    }
+                } else if path.as_std_path().is_dir() {
+                    ChangeEvent::Created {
+                        path,
+                        kind: CreatedKind::Directory,
+                    }
+                } else if tree
+                    .database
+                    .files()
+                    .try_system(&tree.database, &path)
+                    .is_some()
+                {
+                    ChangeEvent::Changed {
+                        path,
+                        kind: ChangedKind::FileContent,
+                    }
+                } else {
+                    ChangeEvent::Created {
+                        path,
+                        kind: CreatedKind::File,
+                    }
+                }
+            })
+            .collect::<Vec<_>>();
+        tree.database.apply_changes(&events);
+        Ok(())
     });
-    match revision {
-        Ok(revision) => revision,
-        // The next request builds the database anew.
-        Err(AnswerRefusal::Lost(_)) => hermetic::next_revision(),
-        // ty answers nothing for a tree that it cannot read.
-        Err(AnswerRefusal::Invalid(_) | AnswerRefusal::Moved(_)) => 0,
-    }
 }
 
 /// Feeds the database one opened document's on-disk state, so an answer
@@ -901,7 +1133,25 @@ fn references(
             locations.push(json!({ "uri": uri, "range": range }));
         }
     }
+    sort_locations(&mut locations);
     Ok(Value::Array(locations))
+}
+
+fn sort_locations(locations: &mut [Value]) {
+    fn key(value: &Value) -> (&str, [Option<u64>; 4], Option<&str>) {
+        let range = &value["range"];
+        (
+            value["uri"].as_str().unwrap_or_default(),
+            [
+                range["start"]["line"].as_u64(),
+                range["start"]["character"].as_u64(),
+                range["end"]["line"].as_u64(),
+                range["end"]["character"].as_u64(),
+            ],
+            value["name"].as_str(),
+        )
+    }
+    locations.sort_by(|left, right| key(left).cmp(&key(right)));
 }
 
 /// Keeps semantic reads from resetting ty's open-file inputs for an already open file.
@@ -1522,6 +1772,23 @@ mod tests {
         let imports = "from inside import added\nfrom outside import added\n";
         std::fs::write(root.join("app.py"), imports).expect("importing module");
 
+        let inputs = Inputs::default();
+        let files_revision = |path: &Path| {
+            let root = engine_path(path).expect("path");
+            let rows = with_tree(path, |tree, _| Ok(tree.seen.take_observed())).expect("inputs");
+            let changed = inputs
+                .update(&root, Some(vec![json!(rows)]))
+                .expect("inputs");
+            if !changed.is_empty() {
+                changed_inputs(path, &changed);
+            }
+            let revision = inputs.revision(&root);
+            let changed = inputs.update(&root, None).expect("changes");
+            if !changed.is_empty() {
+                changed_inputs(path, &changed);
+            }
+            revision
+        };
         for (module, folder) in [("inside", &site_packages), ("outside", &linked)] {
             let before = engine_unresolved_imports(&root);
             assert!(names_module(&before, module), "{before:?}");
@@ -2298,23 +2565,20 @@ mod tests {
         assert!(lock_recovered(&documents).is_empty());
     }
 
-    /// The answers still planned to panic, per canonical tree root.
-    static PLANNED_PANICS: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
-
-    /// Panics while the tree at `root` has a planned panic left.
+    // The test and the answering engine now have separate address spaces.
     pub(super) fn panic_as_planned(root: &Path) {
-        let planned = {
-            let mut panics = lock_recovered(&PLANNED_PANICS);
-            let left = panics.entry(root.to_path_buf()).or_default();
-            let planned = *left > 0;
-            *left = left.saturating_sub(1);
-            planned
+        let Ok(plan) = std::fs::read_to_string(root.join(".planned-panics")) else {
+            return;
         };
-        assert!(!planned, "a planned panic in {}", root.display());
+        let left = plan.parse::<u64>().expect("planned panic count");
+        if left > 0 {
+            plan_panics(root, left - 1);
+            panic!("a planned panic in {}", root.display());
+        }
     }
 
     pub(super) fn plan_panics(root: &Path, count: u64) {
-        lock_recovered(&PLANNED_PANICS).insert(root.to_path_buf(), count);
+        std::fs::write(root.join(".planned-panics"), count.to_string()).expect("panic plan");
     }
 
     /// One walk's prepare at `helper` in the tree's `app.py` through `slot`, and the
@@ -2462,7 +2726,13 @@ mod tests {
 
         let (mut session, engine) = tokio::io::duplex(64 * 1024);
         let directory = tempfile::tempdir().expect("fixture directory");
-        let served = tokio::spawn(serve(engine, directory.path().to_path_buf()));
+        let (reader, writer) = tokio::io::split(engine);
+        let served = tokio::spawn(serve(
+            reader,
+            writer,
+            directory.path().to_path_buf(),
+            |_| {},
+        ));
 
         let initialize =
             br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.as_slice();
@@ -2480,9 +2750,13 @@ mod tests {
         let mut buffer = [0_u8; 4096];
         let answer = loop {
             let read = session.read(&mut buffer).await.expect("the reply arrives");
-            let mut messages = framing.feed(&buffer[..read]).expect("framed reply");
-            if let Some(payload) = messages.pop() {
-                break serde_json::from_slice::<Value>(&payload).expect("reply parses");
+            let messages = framing.feed(&buffer[..read]).expect("framed reply");
+            if let Some(reply) = messages
+                .iter()
+                .map(|payload| serde_json::from_slice::<Value>(payload).expect("reply parses"))
+                .find(|reply| reply.get("id").is_some())
+            {
+                break reply;
             }
         };
         assert_eq!(answer["id"], 1);
@@ -2507,7 +2781,13 @@ mod tests {
 
         let (mut session, engine) = tokio::io::duplex(4 * 1024);
         let directory = tempfile::tempdir().expect("fixture directory");
-        let served = tokio::spawn(serve(engine, directory.path().to_path_buf()));
+        let (reader, writer) = tokio::io::split(engine);
+        let served = tokio::spawn(serve(
+            reader,
+            writer,
+            directory.path().to_path_buf(),
+            |_| {},
+        ));
         session
             .write_all(&Framing::frame(b"not json".as_slice()))
             .await
@@ -2825,4 +3105,104 @@ mod runtime_tests {
         .expect("custom selection");
         assert!(python_standard_library(custom.path(), &path).is_none());
     }
+}
+
+#[test]
+fn input_changed_after_an_engine_read_cannot_become_its_baseline() {
+    let directory = tempfile::tempdir().expect("tree");
+    let root = engine_path(directory.path()).expect("root");
+    let path = root.join("imported.py");
+    let name = path.as_str().to_owned();
+    let inputs = Inputs::default();
+    let observe = || json!([[name, hermetic::Snapshot::read(&root, &path)]]);
+    let missing = observe();
+    assert!(
+        inputs
+            .update(&root, Some(vec![missing.clone()]))
+            .expect("missing")
+            .is_empty()
+    );
+    std::fs::write(&path, "value=1\n").expect("module");
+    assert_eq!(
+        inputs.update(&root, Some(vec![missing])).expect("created"),
+        std::slice::from_ref(&name)
+    );
+    let before = observe();
+    let revision = inputs.revision(&root);
+    assert!(
+        inputs
+            .update(&root, Some(vec![before.clone()]))
+            .expect("unchanged")
+            .is_empty()
+    );
+    std::fs::write(&path, "value=None\n").expect("changed");
+    assert_eq!(
+        inputs.update(&root, Some(vec![before])).expect("race"),
+        std::slice::from_ref(&name)
+    );
+    assert_ne!(inputs.revision(&root), revision);
+    assert!(inputs.update(&root, None).expect("delivered").is_empty());
+    std::fs::write(&path, "value=False\n").expect("cached import changed");
+    assert_eq!(
+        inputs
+            .update(&root, None)
+            .expect("cached import at the end of the exchange"),
+        std::slice::from_ref(&name)
+    );
+    std::fs::remove_file(&path).expect("removed");
+    assert_eq!(inputs.update(&root, None).expect("deleted"), [name]);
+}
+
+#[test]
+fn python_replies_check_new_observations_and_the_exchange_checks_cached_imports_once() {
+    let tree = tempfile::tempdir().expect("tree");
+    let root = engine_path(tree.path()).expect("root");
+    let inputs = Inputs::default();
+    let cached = root.join("cached.py");
+    let new = root.join("new.py");
+    let observe =
+        |path: &SystemPath| json!([[path.as_str(), hermetic::Snapshot::read(&root, path)]]);
+    inputs
+        .update(&root, Some(vec![observe(&cached)]))
+        .expect("install missing import");
+    std::fs::write(&cached, "value=1\n").expect("new file");
+    for rows in [vec![], vec![observe(&new)]] {
+        assert!(inputs.update(&root, Some(rows)).expect("reply").is_empty());
+    }
+    assert_eq!(
+        inputs.update(&root, None).expect("exchange"),
+        [cached.as_str()]
+    );
+    assert!(inputs.update(&root, None).expect("delivered").is_empty());
+}
+
+#[test]
+fn cancelled_python_validation_stops_before_the_next_child_uses_its_cache() {
+    let tree = tempfile::tempdir().expect("tree");
+    let root = engine_path(tree.path()).expect("root");
+    let slot = SlotInputs::default();
+    let first = slot.for_tree(tree.path());
+    let old = slot.restart();
+    assert_eq!(old.revision(&root), first);
+    let rows = (0..128)
+        .map(|i| {
+            (
+                root.join(format!("{i}.py")).as_str().to_owned(),
+                hermetic::Snapshot::Missing,
+            )
+        })
+        .collect::<Vec<_>>();
+    old.update(&root, Some(vec![json!(rows)]))
+        .expect("populate");
+    let checks = std::cell::Cell::new(0);
+    let cancel = || {
+        checks.set(checks.get() + 1);
+        checks.get() == 4
+    };
+    assert!(old.validate(&root, None, &cancel).is_err());
+    assert_eq!(checks.get(), 4);
+    let held = lock_recovered(&old.0);
+    let new = slot.restart();
+    assert_ne!(new.revision(&root), held.revision);
+    assert!(lock_recovered(&new.0).files.is_empty());
 }

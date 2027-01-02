@@ -57,6 +57,7 @@ pub(crate) fn body_edit(
 /// `Eq` is not derived: `syntax` carries [`SyntaxFacts`], which is not `Eq`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexedFile {
+    source_map: Option<Arc<rift_protocol::index::SourceByteMap>>,
     path: ProjectPath,
     source: Arc<String>,
     file_key: FileKey,
@@ -97,7 +98,13 @@ impl IndexedFile {
                 .filter(|(_, symbol)| !symbol.is_package_binding())
                 .map(|(position, symbol)| (symbol.range.start, symbol.range.end, position)),
         );
+        let source_map =
+            rift_core::source_text::byte_map(std::path::Path::new(path.as_str()), &source)
+                .ok()
+                .flatten()
+                .map(Arc::new);
         Self {
+            source_map,
             path,
             source,
             capture_identity: file_key.capture_identity(),
@@ -128,6 +135,50 @@ impl IndexedFile {
     #[must_use]
     pub const fn path(&self) -> &ProjectPath {
         &self.path
+    }
+
+    /// The translation shared by answers that keep this file's decoded text.
+    #[must_use]
+    pub fn source_byte_map(&self) -> Option<Arc<rift_protocol::index::SourceByteMap>> {
+        self.source_map.clone()
+    }
+
+    /// Maps a syntax span to the original file. Syntax spans always start and end
+    /// on character boundaries of the captured text.
+    ///
+    /// # Panics
+    /// Panics if a mapped range is outside the text or splits a character.
+    #[must_use]
+    pub fn original_range(
+        &self,
+        range: rift_protocol::read::TextRange,
+    ) -> rift_protocol::read::TextRange {
+        match &self.source_map {
+            Some(map) => map
+                .original_range(&range)
+                .expect("syntax range in captured text"),
+            None => range,
+        }
+    }
+
+    /// Converts the range on an address back for slicing the analysis text.
+    #[must_use]
+    pub fn decoded_range(
+        &self,
+        range: &rift_protocol::read::TextRange,
+    ) -> Option<rift_protocol::read::TextRange> {
+        match &self.source_map {
+            Some(map) => map.decoded_range(range),
+            None => Some(range.clone()),
+        }
+    }
+
+    /// The length returned by a whole-file byte read.
+    #[must_use]
+    pub fn original_len(&self) -> u64 {
+        self.source_map
+            .as_ref()
+            .map_or(self.source.len() as u64, |map| map.original_bytes)
     }
 
     /// Returns complete UTF-8 source.
@@ -210,6 +261,10 @@ impl get_size2::GetSize for IndexedFile {
         mut tracker: T,
     ) -> (usize, T) {
         let mut bytes: usize = 4 * std::mem::size_of::<usize>();
+        if let Some(map) = &self.source_map {
+            bytes =
+                bytes.saturating_add(usize::try_from(map.charged_bytes()).unwrap_or(usize::MAX));
+        }
         let (field, next) = get_size2::GetSize::get_heap_size_with_tracker(&self.path, tracker);
         bytes = bytes.saturating_add(field);
         tracker = next;

@@ -290,6 +290,25 @@ impl MemoryBudget {
         }
     }
 
+    /// Reserve cold startup before spawning. Live engine RSS consumes the
+    /// reservation through the same observation as any other operation.
+    pub(crate) fn python_engine(
+        self: &Arc<Self>,
+        bytes: u64,
+    ) -> Result<rift_server::PythonMemoryGuard, RiftError> {
+        let id = self
+            .reserve(bytes, true)
+            .ok_or_else(|| errors::core::server_memory_limit().error())?;
+        let reservation = Reservation {
+            budget: Arc::clone(self),
+            id: Some(id),
+            pressure: false,
+            shared: None,
+            exclusive: None,
+        };
+        Ok(Box::new(move || reservation.budget.fits()))
+    }
+
     async fn shared(&self) -> OwnedRwLockReadGuard<()> {
         if let Ok(guard) = Arc::clone(&self.large).try_read_owned() {
             return guard;
@@ -452,6 +471,23 @@ mod tests {
         assert!(second(1).is_err());
         drop(first);
         second(50)?;
+        Ok(())
+    }
+
+    #[test]
+    fn python_children_share_admission_and_stop_on_live_growth() -> Result<(), RiftError> {
+        static USED: AtomicU64 = AtomicU64::new(20);
+        let budget = Arc::new(MemoryBudget::new(100).with_usage(|| USED.load(Ordering::Acquire)));
+        let first = budget.python_engine(50)?;
+        assert!(budget.python_engine(31).is_err());
+        let second = budget.python_engine(30)?;
+        USED.store(100, Ordering::Release);
+        assert!(first() && second());
+        USED.store(101, Ordering::Release);
+        assert!(!first() && !second());
+        drop((first, second));
+        USED.store(20, Ordering::Release);
+        assert!(budget.python_engine(80).is_ok());
         Ok(())
     }
 

@@ -1667,7 +1667,7 @@ fn assembled_symbol_hit(
         score,
         matched_by,
         source: payloads.source.then(|| excerpt(file, range).to_owned()),
-        range: Some(text_range(range)),
+        range: Some(file.original_range(text_range(range))),
         line: None,
         path: Some(path),
         unit: None,
@@ -1735,7 +1735,9 @@ fn populate_symbol_lines(
                 .file(&path)
                 .or_else(|| force_include.and_then(|extra| extra.file(&path)))
                 .ok_or_else(|| errors::server::read_not_found().path(path.as_str()).error())?;
-            hit.line = Some(lines.line(path.as_str(), file.source(), range.start));
+            hit.line = file
+                .decoded_range(range)
+                .map(|range| lines.line(path.as_str(), file.source(), range.start));
         }
         Ok(())
     })
@@ -1751,13 +1753,13 @@ fn source_file_hit(
 ) -> SearchHit {
     SearchHit {
         hit: SearchHitTarget::File {
-            size: u64::try_from(file.source().len()).unwrap_or(u64::MAX),
+            size: file.original_len(),
             languages: vec![file.syntax().language().clone()],
         },
         score,
         matched_by,
         source: payloads.source.then_some(text),
-        range: Some(text_range(range)),
+        range: Some(file.original_range(text_range(range))),
         line: Some(line),
         path: Some(project_path(file.path())),
         unit: None,

@@ -648,8 +648,17 @@ impl ReadService {
     #[must_use]
     pub fn python_files_revision(&self, engines: &crate::EnginePool) -> Option<u64> {
         let mut files = self.index.files();
-        let root = files.find_map(|file| engines.embedded_root(file.syntax().language()))?;
-        Some(crate::embedded::files_revision(root))
+        let language = files.find_map(|file| {
+            engines
+                .embedded_root(file.syntax().language())
+                .map(|root| (file.syntax().language(), root))
+        })?;
+        Some(
+            engines
+                .engine_for(language.0)?
+                .python_inputs
+                .for_tree(language.1),
+        )
     }
 
     /// The captured static uses of this snapshot as edges between symbols, in both
@@ -673,7 +682,7 @@ impl ReadService {
                     ),
                 )
             })?;
-            let mut edges = CapturedEdges::new(&records)?;
+            let mut edges = CapturedEdges::new(self.index(), &records)?;
             let owners = self
                 .index
                 .external_target_owners()
@@ -3500,7 +3509,7 @@ pub(crate) mod tests {
         let records = independent_index
             .occurrence_records(&service.local_context()?)
             .map_err(|reason| format!("independent occurrences: {reason:?}"))?;
-        let independent = crate::CapturedEdges::new(&records)?;
+        let independent = crate::CapturedEdges::new(service.index(), &records)?;
         assert_eq!(calls(independent.outgoing(&beta)), call);
         Ok(())
     }

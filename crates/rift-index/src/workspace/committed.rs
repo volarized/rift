@@ -301,7 +301,9 @@ impl WorkspaceIndex {
                 unchanged.insert(path.as_str());
                 continue;
             }
-            let bytes = text.content.as_bytes();
+            let original =
+                rift_core::source_text::original_bytes(Path::new(path.as_str()), text.content())?;
+            let bytes = original.as_ref();
             let is_committed = match text.capture_identity {
                 Some(FileIdentity::Blob { id, length }) => {
                     // Git still names the blob of a file it converted under a rule that is
@@ -354,6 +356,9 @@ impl WorkspaceIndex {
         text.executable == file.executable()
             && repository
                 .blob_bytes(file, self.limits.file_bytes_max())
-                .is_ok_and(|bytes| bytes == text.content.as_bytes())
+                .is_ok_and(|bytes| {
+                    rift_core::source_text::decode(Path::new(file.path()), &bytes)
+                        .is_ok_and(|view| view.as_ref() == text.content())
+                })
     }
 }

@@ -355,13 +355,36 @@ fn source_at<'source>(source: &'source str, range: &TextRange) -> Option<&'sourc
     source.get(start..end)
 }
 
-fn add_source_bytes(total: u64, source: &str) -> Result<u64, RiftError> {
+fn validate_byte_map(unit: &PackageSourceUnit) -> Result<(), RiftError> {
+    if unit.source_complete
+        && crate::source_text::byte_map(std::path::Path::new(&unit.path.0), &unit.source)?
+            != unit.utf8_to_original
+    {
+        return Err(invalid("unit byte map disagrees with its decoded source"));
+    }
+    let Some(map) = &unit.utf8_to_original else {
+        return Ok(());
+    };
+    if !map.matches_prefix(&unit.source) {
+        return Err(invalid("unit byte map disagrees with its decoded source"));
+    }
+    Ok(())
+}
+
+fn add_source_bytes(
+    total: u64,
+    source: &str,
+    map: Option<&rift_protocol::index::SourceByteMap>,
+) -> Result<u64, RiftError> {
     let bytes = count(source.len());
     if bytes > u64::from(PACKAGE_SOURCE_BYTES_CEILING) {
         return Err(invalid("unit source byte count exceeds its bound"));
     }
     total
         .checked_add(bytes)
+        .and_then(|n| {
+            n.checked_add(map.map_or(0, rift_protocol::index::SourceByteMap::charged_bytes))
+        })
         .ok_or_else(|| invalid("publication source byte count exceeds its bound"))
 }
 
@@ -394,7 +417,9 @@ impl UnitBlocks {
             source_bytes: 0,
         };
         for (index, unit) in publication.units.iter().enumerate() {
+            validate_byte_map(unit)?;
             let PackageSourceUnit {
+                utf8_to_original,
                 unit: id,
                 path,
                 language,
@@ -410,7 +435,8 @@ impl UnitBlocks {
             if blocks.by_unit.insert(id.clone(), index).is_some() {
                 return Err(invalid("publication repeats a source unit"));
             }
-            blocks.source_bytes = add_source_bytes(blocks.source_bytes, source)?;
+            blocks.source_bytes =
+                add_source_bytes(blocks.source_bytes, source, utf8_to_original.as_ref())?;
             let base = bases.get(id).cloned();
             let origin = origins
                 .get(id)
@@ -418,6 +444,7 @@ impl UnitBlocks {
                 .flatten()
                 .filter(|origin| *origin != context.origin);
             blocks.records.push(PackageUnitRecord {
+                utf8_to_original: utf8_to_original.clone(),
                 unit: (!derived).then(|| id.clone()),
                 path: path.clone(),
                 language: language.clone(),
@@ -814,6 +841,7 @@ impl Restored {
         units: &mut BTreeSet<SourceAddress>,
     ) -> Result<(), RiftError> {
         let PackageUnitRecord {
+            utf8_to_original,
             unit,
             path,
             language,
@@ -841,8 +869,10 @@ impl Restored {
         if !units.insert(id.clone()) {
             return Err(invalid("publication repeats a source unit"));
         }
-        self.source_bytes = add_source_bytes(self.source_bytes, &source)?;
+        self.source_bytes =
+            add_source_bytes(self.source_bytes, &source, utf8_to_original.as_ref())?;
         let unit = PackageSourceUnit {
+            utf8_to_original,
             unit: id,
             path,
             language,
@@ -851,6 +881,7 @@ impl Restored {
             source_complete,
         };
 
+        validate_byte_map(&unit)?;
         let base = base.map(|base| context.owned(&base)).transpose()?;
         let origin = origin.unwrap_or_else(|| context.origin.clone());
         let block = Block {

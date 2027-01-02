@@ -3411,6 +3411,7 @@ mod tests {
         dependency_inventory::observed_python_environment(&root)?;
         let server =
             RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+        server.start_fixture_python().await?;
         let count = server
             .graph_query(QueryParams {
                 context: rift_protocol::identity::SymbolNamespace::Local,

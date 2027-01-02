@@ -2948,3 +2948,9 @@ async fn installed_pyyaml_without_a_lockfile_names_the_import_and_call() -> Test
     }
     Ok(())
 }
+
+#[cfg(test)]
+use rift_server::serve_python_engine;
+#[cfg(test)]
+#[path = "../../rift-server/tests/internal_python_engine.rs"]
+mod internal_python_engine;

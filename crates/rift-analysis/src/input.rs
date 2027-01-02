@@ -209,6 +209,18 @@ pub struct PackageSource<'source> {
 }
 
 impl<'source> PackageSource<'source> {
+    /// Decodes a complete source file for use with [`Self::new`]. Keep its original
+    /// capture key when attaching an identity. Publication retains the byte map.
+    ///
+    /// # Errors
+    /// Names the path for invalid bytes or an unsupported Python encoding.
+    pub fn decode(
+        path: &ProjectPath,
+        bytes: &'source [u8],
+    ) -> Result<std::borrow::Cow<'source, str>, RiftError> {
+        rift_core::source_text::decode(std::path::Path::new(path.as_str()), bytes)
+    }
+
     /// Names one package-relative UTF-8 source file.
     #[must_use]
     pub const fn new(path: &'source ProjectPath, text: &'source str) -> Self {

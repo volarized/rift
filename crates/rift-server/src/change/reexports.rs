@@ -358,7 +358,7 @@ impl Side<'_> {
         let source = self.selector.source(path.as_str())?;
         let identity = ChangeIdentity {
             fqdn: addresses.of(path, written.name, range).cloned(),
-            source: source.with_range(crate::read::text_range(range))?,
+            source: source.with_range(file.original_range(crate::read::text_range(range)))?,
             line: self
                 .keeps_lines(file)
                 .then(|| lines.line(path.as_str(), file.source(), range.start)),

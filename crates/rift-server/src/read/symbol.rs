@@ -325,6 +325,9 @@ impl ReadService {
                 continue;
             };
             if let Some(file) = self.index.file(&path) {
+                let Some(range) = file.decoded_range(range) else {
+                    continue;
+                };
                 let text = file.source();
                 source.line = Some(lines.line(path.as_str(), text, range.start));
                 let code = usize::try_from(range.start)

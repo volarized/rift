@@ -55,7 +55,7 @@ pub struct PackageRecordHeader {
     pub warnings: Vec<PackageAnalysisWarning>,
     /// The number of logical records of each kind the artifact restores.
     pub counts: PackageRecordCounts,
-    /// The bytes of every unit's retained source together.
+    /// The retained source bytes and the storage charged for byte maps.
     pub source_bytes: u64,
 }
 
@@ -102,6 +102,9 @@ pub struct PackageRecordLists {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackageUnitRecord {
+    /// Map from published UTF-8 ranges to original bytes, absent for identity offsets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub utf8_to_original: Option<super::SourceByteMap>,
     /// The unit's identity. Absent when the publication namespace and `path` spell it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<SourceAddress>,

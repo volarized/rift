@@ -50,6 +50,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum CliCommand {
+    #[command(name = "__python-engine", hide = true)]
+    PythonEngine,
     /// Set this project's or the user's configuration.
     Config {
         #[command(subcommand)]
@@ -112,7 +114,8 @@ impl CliCommand {
     /// `rift config set`, which prints its own once it knows the file changes.
     fn start_line(&self) -> Option<StatusLine> {
         let (glyph, text) = match self {
-            Self::Config {
+            Self::PythonEngine
+            | Self::Config {
                 command: config::ConfigCommand::Set { .. },
             } => return None,
             Self::Config {
@@ -322,6 +325,18 @@ const FAILED_EXIT_STATUS: i32 = 1;
 #[must_use]
 pub fn run_process() -> ExitCode {
     let (cli, path) = parse();
+    if matches!(cli.command, Some(CliCommand::PythonEngine)) {
+        return match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => {
+                runtime.block_on(rift_server::serve_python_engine(|_| {}));
+                ExitCode::SUCCESS
+            }
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     if cli.serves_foreground() {
         let root = Path::new(".");
@@ -982,6 +997,10 @@ async fn run(
     readings: Option<rift_tracing::Readings>,
 ) -> Result<Option<CliOutcome>, CliError> {
     match cli.command {
+        Some(CliCommand::PythonEngine) => {
+            rift_server::serve_python_engine(|_| {}).await;
+            Ok(None)
+        }
         None => Ok(Some(CliOutcome::Help(HelpOutcome::new()))),
         Some(CliCommand::Config { command }) => {
             config::run(command, PathBuf::from("."), std::env::home_dir(), output)
@@ -2252,3 +2271,9 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+use rift_server::serve_python_engine;
+#[cfg(test)]
+#[path = "../../rift-server/tests/internal_python_engine.rs"]
+mod internal_python_engine;

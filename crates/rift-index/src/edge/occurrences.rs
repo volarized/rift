@@ -316,7 +316,7 @@ impl crate::WorkspaceIndex {
             let mut repeats = BTreeMap::new();
             for (position, row) in self.static_uses_of(read).enumerate() {
                 look(position, cancelled)?;
-                let mut found = members.static_use(&row, context)?;
+                let mut found = members.static_use(&row, context, self)?;
                 number_use(&mut found, row.kind, &mut repeats);
                 if found.binds_member() && selects(&found) {
                     records.extend(members.records(&found, revision));
@@ -328,7 +328,7 @@ impl crate::WorkspaceIndex {
                 if read.is_some_and(|kinds| !kinds.contains(&kind)) {
                     continue;
                 }
-                if let Some(found) = members.edge_use(edge, &syntax, context)?
+                if let Some(found) = members.edge_use(edge, &syntax, context, self)?
                     && found.binds_member()
                     && selects(&found)
                 {
@@ -478,7 +478,7 @@ impl crate::WorkspaceIndex {
             (publication.outgoing, publication.incoming),
         )?;
         let units = reach.units(self);
-        let claimed = reached::claimed_places(&claims.rows, context);
+        let claimed = reached::claimed_places(self, &claims.rows, context)?;
         let mut rows =
             reached::ReachedUses::read_reached(self, &units, syntax, &reach, &claimed, cancelled)?;
         let mut uses = rows.taken(&reach, &mut members)?;
@@ -921,23 +921,38 @@ impl OccurrenceMembers {
         &self,
         row: &rift_analysis::StaticUse<'_>,
         context: &LocalContext,
+        index: &crate::WorkspaceIndex,
     ) -> Result<Use, SymbolUnavailableReason> {
-        let unit = coordinate(row.source);
+        let unit = coordinate(index, row.source);
         let owners = match row.owner {
             Some(owner) => self.named(owner, &unit),
             None => self.placed(self.owning(&unit), row.owner_module),
         };
-        let range = row.callee.unwrap_or_else(|| rift_syntax::ByteRange {
-            start: row.source.range().start(),
-            end: row.source.range().end(),
+        let callee = row.callee.map(|range| {
+            let at = original_range(
+                index,
+                row.source.unit(),
+                TextRange {
+                    start: range.start,
+                    end: range.end,
+                },
+            );
+            rift_syntax::ByteRange {
+                start: at.start,
+                end: at.end,
+            }
         });
-        let target = row.target_source.map(coordinate);
+        let range = callee.unwrap_or(rift_syntax::ByteRange {
+            start: unit.1,
+            end: unit.2,
+        });
+        let target = row.target_source.map(|target| coordinate(index, target));
         let targets = self.normalized_targets(&row.target, target.as_ref(), context)?;
         Ok(Use {
             source: self.source_at(&unit, context)?,
             unit,
             key: format!("{}-{}", range.start, range.end),
-            callee: row.callee,
+            callee,
             kind: ExactKind(row.kind.as_ref().to_owned()),
             kinds: vec![row.kind],
             derivation: row.derivation,
@@ -964,13 +979,14 @@ impl OccurrenceMembers {
         edge: &rift_provider::NormalizedEdge,
         syntax: &ProviderId,
         context: &LocalContext,
+        index: &crate::WorkspaceIndex,
     ) -> Result<Option<Use>, SymbolUnavailableReason> {
         let (Some(occurrence), Some(derivation)) = (edge.occurrence(), edge.derivation()) else {
             return Ok(None);
         };
         let reference = edge.source().reference();
-        let unit = coordinate(occurrence);
-        let target = edge.target_source().map(coordinate);
+        let unit = coordinate(index, occurrence);
+        let target = edge.target_source().map(|target| coordinate(index, target));
         let targets = self.normalized_targets(edge.target(), target.as_ref(), context)?;
         let kind = rift_analysis::edge_kind(edge.kind());
         Ok(Some(Use {
@@ -1302,12 +1318,30 @@ fn span_coordinate(
     local_coordinate(&source).ok().flatten()
 }
 
-fn coordinate(binding: &DeclarationBinding) -> Coordinate {
-    (
-        binding.unit().clone(),
-        binding.range().start(),
-        binding.range().end(),
-    )
+fn original_range(
+    index: &crate::WorkspaceIndex,
+    unit: &SourceUnitId,
+    range: TextRange,
+) -> TextRange {
+    if let Ok(path) = rift_core::ProjectPath::new(unit.key().as_str())
+        && let Some(file) = index.file(&path)
+    {
+        file.original_range(range)
+    } else {
+        range
+    }
+}
+
+fn coordinate(index: &crate::WorkspaceIndex, binding: &DeclarationBinding) -> Coordinate {
+    let range = original_range(
+        index,
+        binding.unit(),
+        TextRange {
+            start: binding.range().start(),
+            end: binding.range().end(),
+        },
+    );
+    (binding.unit().clone(), range.start, range.end)
 }
 
 /// The local file coordinate of a contribution address; `None` for a fileless origin.
@@ -1799,12 +1833,18 @@ mod tests {
         let mut uses = Vec::new();
         let mut repeats = BTreeMap::new();
         for row in index.static_uses() {
-            let mut found = members.static_use(&row, context).expect("static use");
+            let mut found = members
+                .static_use(&row, context, index)
+                .expect("static use");
             number_use(&mut found, row.kind, &mut repeats);
             uses.push(found);
         }
         for edge in index.occurrence_edges() {
-            uses.extend(members.edge_use(edge, &syntax, context).expect("edge use"));
+            uses.extend(
+                members
+                    .edge_use(edge, &syntax, context, index)
+                    .expect("edge use"),
+            );
         }
         let mut publication = Publication {
             selected: index

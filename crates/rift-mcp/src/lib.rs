@@ -89,3 +89,9 @@ pub use storage::{WorkspaceStorage, workspace_state_directory};
 /// Compile-time marker for MCP-layer ownership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct McpLayer;
+
+#[cfg(test)]
+use rift_server::serve_python_engine;
+#[cfg(test)]
+#[path = "../../rift-server/tests/internal_python_engine.rs"]
+mod internal_python_engine;

@@ -679,6 +679,29 @@ impl RiftMcp {
         .await)
     }
 
+    /// Finish the fixture's real Python handshake under the configured startup
+    /// deadline. No source request runs here. Edge reads keep their own deadline.
+    async fn start_fixture_python(&self) -> Result<(), RiftError> {
+        let pool = self.engine_pool().await;
+        let slot = pool
+            .engine_for(&rift_protocol::read::Language {
+                name: "python".to_owned(),
+                dialect: None,
+            })
+            .expect("fixture configures Python");
+        let startup = Duration::from_millis(slot.configuration().timeouts.start.milliseconds());
+        slot.request(
+            |_| Box::pin(std::future::ready(Ok(()))),
+            tokio::time::Instant::now() + startup,
+        )
+        .await?;
+        assert_eq!(
+            pool.state_for_key(slot.process_key()),
+            Some(LspState::Ready)
+        );
+        Ok(())
+    }
+
     /// [`Self::build_settled`] with a watcher on no path: neither an event nor the check its
     /// start owes rebuilds a preparation the fixture installs.
     pub(crate) async fn build_settled_unwatched(
@@ -2266,6 +2289,10 @@ impl RiftMcp {
         let supervisor_cancellation = Arc::new(validation.cancellation.clone().drop_guard());
         let (definitions, bindings) = startup_configuration.lsp_runtime_configuration();
         let engines = Arc::new(EngineHold::new(root.clone(), definitions, bindings));
+        let budget = Arc::clone(&lanes.memory);
+        engines
+            .held()
+            .set_python_budget(move |bytes| budget.python_engine(bytes));
         validation.feed_engines(Arc::clone(&engines));
         lanes.memory.workspace(&validation);
         let streams = ListenStreams::new(CheckoutWatch::of(&root).await);
@@ -18257,6 +18284,13 @@ done
                             "{query}, edit {edit:?}: {rows}"
                         );
                     }
+                }
+                if edit.is_none() {
+                    assert!(
+                        !server.engine_pool().await.runs_an_engine(),
+                        "commit reads use no working-tree engine"
+                    );
+                    server.start_fixture_python().await?;
                 }
             }
             server.engine_pool().await.shutdown().await;

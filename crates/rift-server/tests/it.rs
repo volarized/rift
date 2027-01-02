@@ -4,3 +4,9 @@
 
 mod engine_pool;
 mod local_index_oracle;
+
+#[cfg(test)]
+use rift_server::serve_python_engine;
+#[cfg(test)]
+#[path = "../../rift-server/tests/internal_python_engine.rs"]
+mod internal_python_engine;

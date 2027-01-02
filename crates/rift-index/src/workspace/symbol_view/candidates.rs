@@ -154,7 +154,7 @@ impl WorkspaceIndex {
             let source = SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path))
                 .range(TextRange {
                     start: 0,
-                    end: file.source().len() as u64,
+                    end: file.original_len(),
                 })
                 .build()?;
             let facts = rift_core::PortableSymbolFacts::new(
@@ -280,7 +280,7 @@ impl WorkspaceIndex {
                             CandidateContribution::new(
                                 identity,
                                 owner.clone(),
-                                source_address(member)?,
+                                source_address(member, &self.files)?,
                                 facts,
                                 member.origin(),
                             )
@@ -448,7 +448,7 @@ impl WorkspaceIndex {
             let uri = SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path))
                 .range(TextRange {
                     start: 0,
-                    end: file.source().len() as u64,
+                    end: file.original_len(),
                 })
                 .build()?;
             let name = owner.path().specifier();
@@ -672,7 +672,7 @@ fn append_group(
         let Some(source_facts) = member.facts() else {
             continue;
         };
-        let uri = match source_address(member) {
+        let uri = match source_address(member, files) {
             Ok(uri) if selects_coordinates(request, &uri) => uri,
             Ok(_) => continue,
             // A source-selected read cannot select a source without an address.
@@ -731,7 +731,10 @@ fn source_language<'source>(
 }
 
 /// The source address of `member`, derived from its declaration binding and origin.
-fn source_address(member: &Contribution) -> Result<SourceAddress, RiftError> {
+fn source_address(
+    member: &Contribution,
+    files: &LayeredMap<Arc<IndexedFile>>,
+) -> Result<SourceAddress, RiftError> {
     let target = match member.source() {
         Some(source) => SourceTarget::Path(source.unit().key().as_str().to_owned()),
         None => {
@@ -771,10 +774,14 @@ fn source_address(member: &Contribution) -> Result<SourceAddress, RiftError> {
         }
     };
     if let Some(source) = member.source() {
-        builder = builder.range(TextRange {
+        let mut range = TextRange {
             start: source.range().start(),
             end: source.range().end(),
-        });
+        };
+        if let Some(file) = files.get(source.unit().key().as_str()) {
+            range = file.original_range(range);
+        }
+        builder = builder.range(range);
     }
     builder.build()
 }

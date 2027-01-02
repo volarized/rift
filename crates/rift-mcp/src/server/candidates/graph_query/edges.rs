@@ -557,7 +557,10 @@ impl AcquiredAdjacency {
                 .as_ref()
                 .and_then(|id| self.installed.get(id))
             {
-                source_slice(installed.unit_text(unit)?, range)?
+                source_slice(
+                    installed.unit_text(unit)?,
+                    &installed.decoded_range(unit, range)?,
+                )?
             } else {
                 input
                     .occurrence_source(&occurrence.source)

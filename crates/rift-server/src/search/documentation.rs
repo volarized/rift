@@ -127,11 +127,24 @@ impl<'a> SearchDocumentation<'a> {
     }
 
     pub(super) fn hit(&self, candidate: &FusedCandidate) -> Option<SearchHit> {
-        let documentation = self.projection.hit(candidate.identity())?;
+        let mut documentation = self.projection.hit(candidate.identity())?;
         let (path, unit) = match &documentation.block.source.source {
             DocumentationSourceIdentity::Project { path } => (Some(path.clone()), None),
             DocumentationSourceIdentity::Package { unit } => (None, Some(unit.clone())),
         };
+        if let Some(path) = &path
+            && let Ok(path) = ProjectPath::new(path.0.clone())
+            && let Some(file) = self
+                .index
+                .file(&path)
+                .or_else(|| self.resolution.force_include?.file(&path))
+        {
+            documentation.block.range = file.original_range(documentation.block.range);
+            for chunk in &mut documentation.block.chunks {
+                chunk.range = file.original_range(chunk.range.clone());
+            }
+            documentation.source.byte_length = file.original_len();
+        }
         Some(SearchHit {
             range: Some(documentation.block.range.clone()),
             line: Some(documentation.block.line),
@@ -233,6 +246,16 @@ fn populate_sources_from<'a>(
                 continue;
             };
             let range = &documentation.block.range;
+            let decoded = hit
+                .path
+                .as_ref()
+                .and_then(|path| {
+                    rift_core::source_text::byte_map(Path::new(&path.0), content)
+                        .ok()
+                        .flatten()
+                })
+                .and_then(|map| map.decoded_range(range));
+            let range = decoded.as_ref().unwrap_or(range);
             let (Ok(start), Ok(end)) = (usize::try_from(range.start), usize::try_from(range.end))
             else {
                 continue;

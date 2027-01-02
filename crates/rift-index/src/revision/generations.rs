@@ -18,12 +18,12 @@ use crate::workspace::{CommittedFile, WorkspaceIndex};
 
 /// The key of one committed file: its blob id names the bytes, so a checkout whose file
 /// is that blob keys it the same without reading it.
-fn committed_key(file: &TreeFile, text: &str) -> FileKey {
+fn committed_key(file: &TreeFile, length: u64) -> FileKey {
     FileKey::captured(
         Path::new(file.path()),
         FileIdentity::Blob {
             id: file.blob(),
-            length: u64::try_from(text.len()).unwrap_or(u64::MAX),
+            length,
         },
     )
 }
@@ -115,7 +115,7 @@ impl WorkspaceIndex {
                     admitted.0 = admitted.0.saturating_add(1);
                     admitted.1 = admitted.1.saturating_add(text.len());
                     self.admit_generation(Path::new(path.as_str()), admitted)?;
-                    let file_key = committed_key(file, &text);
+                    let file_key = committed_key(file, repository.blob_length(file)?);
                     changes.insert(path, Some((text, file.executable(), file_key)));
                 }
             }
@@ -350,8 +350,40 @@ impl WorkspaceIndex {
         if bytes.contains(&0) {
             return Ok(None);
         }
-        Ok(String::from_utf8(bytes).ok())
+        history_source(path, &bytes)
     }
+}
+
+fn history_source(path: &std::path::Path, bytes: &[u8]) -> Result<Option<String>, RiftError> {
+    match rift_core::source_text::decode(path, bytes) {
+        Ok(text) => Ok(Some(text.into_owned())),
+        Err(error) if rift_core::source_text::python_path(path) => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
+#[test]
+fn history_reports_python_cookie_conflicts_and_skips_unrelated_binary_data() {
+    use std::path::Path;
+    let path = Path::new("conflict.py");
+    let conflict = b"\xef\xbb\xbf# coding: latin-1\n";
+    assert!(
+        history_source(path, conflict)
+            .expect_err("BOM")
+            .detail()
+            .contains("conflict.py")
+    );
+    assert!(
+        history_source(Path::new("other.rs"), b"\xff")
+            .expect("skip")
+            .is_none()
+    );
+    assert_eq!(
+        history_source(path, b"# coding: latin-1\n# \xe9")
+            .expect("source")
+            .as_deref(),
+        Some("# coding: latin-1\n# é")
+    );
 }
 
 /// Source bytes one history fill batch reads, derives and commits at most, unless one

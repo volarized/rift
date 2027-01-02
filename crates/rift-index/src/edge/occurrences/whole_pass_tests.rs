@@ -22,12 +22,18 @@ impl Whole {
         let mut uses = Vec::new();
         let mut repeats = BTreeMap::new();
         for row in index.static_uses() {
-            let mut found = members.static_use(&row, context).expect("static use");
+            let mut found = members
+                .static_use(&row, context, index)
+                .expect("static use");
             number_use(&mut found, row.kind, &mut repeats);
             uses.push(found);
         }
         for edge in index.occurrence_edges() {
-            uses.extend(members.edge_use(edge, &syntax, context).expect("edge use"));
+            uses.extend(
+                members
+                    .edge_use(edge, &syntax, context, index)
+                    .expect("edge use"),
+            );
         }
         for row in &claims.rows {
             uses.extend(members.claim_use(row, context).expect("claim"));
@@ -864,4 +870,49 @@ fn augmented_file_owns_its_uses_after_edits_and_in_a_worktree() {
             .expect("worktree");
         assert_augmented_file_owner(&over);
     }
+}
+
+#[test]
+fn python_engine_and_static_claims_compete_at_the_same_latin1_offset() {
+    let root = tempfile::tempdir().expect("workspace");
+    let bytes =
+        b"# coding: latin-1\n# caf\xe9\ndef left(): pass\ndef right(): pass\ndef run(): left()\n";
+    std::fs::write(root.path().join("sample.py"), bytes).expect("source");
+    let index = crate::WorkspaceIndex::build(
+        root.path(),
+        crate::WorkspaceIndexLimits::default(),
+        &rift_core::SourceVisibility::default(),
+        &rift_core::TextFileInclusion::default(),
+    )
+    .expect("index");
+    let context = context();
+    let mut engine = claims(&index, &context, 1);
+    let symbol = |name| {
+        SymbolAddress::parse(&format!("rift://symbol/python/sample#{name}")).expect("symbol")
+    };
+    let left = symbol("left");
+    let right = symbol("right");
+    let start = bytes
+        .windows(4)
+        .rposition(|name| name == b"left")
+        .expect("callee") as u64;
+    let claim = engine.rows.first_mut().expect("claim");
+    claim.from = symbol("run");
+    claim.to = right.clone();
+    claim.target_source = None;
+    claim.occurrence.as_mut().expect("place").range = TextRange {
+        start,
+        end: start + 4,
+    };
+    engine.rows.truncate(1);
+    let whole = Whole::new(&index, &right.language(), &context, &engine);
+    let asked = request(&right);
+    let directions = &[TraversalDirection::In];
+    let read = index
+        .occurrence_publication(&context, &asked, directions, &engine)
+        .expect("claims");
+    for target in [left, right] {
+        assert!(read.records().iter().any(|row| row.target.symbol == target));
+    }
+    assert_read(&index, &context, &whole, (&asked, &[directions]), &engine);
 }

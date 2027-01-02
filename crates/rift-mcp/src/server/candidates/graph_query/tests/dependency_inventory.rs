@@ -736,14 +736,6 @@ async fn a_language_server_is_asked_again_only_after_an_installed_file_changed()
     let directory = tempfile::tempdir()?;
     let root = directory.path().canonicalize()?;
     installed_python_workspace(&root)?;
-    let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
-    let ask = async |text: &str| {
-        let asked = Arc::new(AtomicUsize::new(0));
-        let answer = Box::pin(query(&server, text.to_owned()));
-        let result = FILES_ASKED.scope(Arc::clone(&asked), answer).await?;
-        let answer = serde_json::to_value(&result.answer)?;
-        TestResult::Ok((answer, asked.load(Ordering::Relaxed)))
-    };
     let site = if cfg!(windows) {
         ".venv/Lib/site-packages"
     } else {
@@ -753,6 +745,14 @@ async fn a_language_server_is_asked_again_only_after_an_installed_file_changed()
     for place in [".venv/pyvenv.cfg", site] {
         stamp_early(&root.join(place))?;
     }
+    let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+    let ask = async |text: &str| {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let answer = Box::pin(query(&server, text.to_owned()));
+        let result = FILES_ASKED.scope(Arc::clone(&asked), answer).await?;
+        let answer = serde_json::to_value(&result.answer)?;
+        TestResult::Ok((answer, asked.load(Ordering::Relaxed)))
+    };
     let core = root.join(site).join("greeting/core.py");
     let base = "rift://symbol/python/greeting/core#Base";
     // The second question is about a type of the project, so its answer leaves out the edge
