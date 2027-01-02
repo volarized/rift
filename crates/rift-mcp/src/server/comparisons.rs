@@ -17,6 +17,52 @@ const IDLE: Duration = Duration::from_secs(300);
 type Answer = Result<Arc<(Comparison, crate::memory::Reservation)>, RiftError>;
 type Key = Arc<[u8]>;
 
+tokio::task_local! {
+    pub(super) static CLIENT: Client;
+}
+
+#[derive(Clone)]
+pub(super) enum Client {
+    Direct(rmcp::service::Peer<rmcp::RoleServer>),
+    Proxy(std::path::PathBuf, String),
+}
+
+impl Client {
+    pub(super) fn of(
+        server: &RiftMcp,
+        context: &rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Self {
+        match context
+            .meta
+            .get(crate::proxy::COMPARISON_CLIENT)
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(name) => {
+                let root = server
+                    .validation
+                    .workspace
+                    .get()
+                    .and_then(|workspace| workspace.repository.as_ref())
+                    .map_or(server.root.as_path(), |repo| repo.common_directory());
+                Self::Proxy(
+                    root.join(rift_core::constants::RIFT_STATE_DIRECTORY),
+                    name.to_owned(),
+                )
+            }
+            None => Self::Direct(context.peer.clone()),
+        }
+    }
+
+    async fn disconnected(&self) {
+        while match self {
+            Self::Direct(peer) => !peer.is_transport_closed(),
+            Self::Proxy(directory, name) => crate::proxy::client_connected(directory, name),
+        } {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
 struct Job {
     key: Key,
     last: watch::Sender<Instant>,
@@ -255,7 +301,7 @@ impl RiftMcp {
         F: Future<Output = Result<Comparison, RiftError>> + Send + 'static,
     {
         let registry = &self.lanes.comparisons;
-        let mut answer = loop {
+        let answer = loop {
             let available = registry.available.notified();
             {
                 let mut jobs = registry.lock();
@@ -334,22 +380,44 @@ impl RiftMcp {
                 () = crate::blocking::request_ended() => return errors::server::read_cancelled().fail(),
             }
         };
-        tokio::select! {
-            biased;
-            () = crate::blocking::request_ended() => {},
-            result = answer.wait_for(Option::is_some) => return result.ok()
-                .and_then(|value| value.clone())
-                .unwrap_or_else(|| errors::server::read_cancelled().fail()),
-        }
-        // An explicit cancellation stops the last waiter's work. A reply
-        // deadline drops this future without cancelling the comparison.
-        let jobs = registry.lock();
-        if let Some(job) = jobs.iter().find(|job| {
-            job.answer.receiver_count() == 1 && answer.same_channel(&job.answer.subscribe())
-        }) {
-            job.stop.cancel();
-        }
-        drop(answer);
-        errors::server::read_cancelled().fail()
+        Self::wait_for_comparison(Arc::clone(registry), answer).await
+    }
+
+    async fn wait_for_comparison(
+        registry: Arc<Comparisons>,
+        mut answer: watch::Receiver<Option<Answer>>,
+    ) -> Answer {
+        let client = CLIENT.try_with(Clone::clone).ok();
+        let ended = crate::blocking::flow_token();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        // rmcp cancels the request token on sending any reply. Once the
+        // reply deadline drops the receiver, only the connection owns this wait.
+        tokio::spawn(async move {
+            let finished = tokio::select! {
+                biased;
+                () = async {
+                    ended.cancelled().await;
+                    if send.is_closed() && let Some(client) = client {
+                        client.disconnected().await;
+                    }
+                } => None,
+                result = answer.wait_for(Option::is_some) => result.ok().and_then(|value| value.clone()),
+            };
+            if finished.is_none() {
+                let jobs = registry.lock();
+                if let Some(job) = jobs.iter().find(|job| {
+                    job.answer.receiver_count() == 1 && answer.same_channel(&job.answer.subscribe())
+                }) {
+                    job.stop.cancel();
+                }
+                drop(answer);
+            }
+            let _ = send.send(finished);
+        });
+        receive
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| errors::server::read_cancelled().fail())
     }
 }
