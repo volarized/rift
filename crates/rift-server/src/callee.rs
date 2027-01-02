@@ -210,6 +210,23 @@ impl CalleeRoots {
         trees: &[&Path],
         paths: impl IntoIterator<Item = &'path ProjectPath>,
     ) -> Result<Vec<rift_core::FileStat>, RiftError> {
+        Ok(self
+            .package_file_stats(callee, trees, paths)?
+            .into_iter()
+            .map(|(_, stat)| stat)
+            .collect())
+    }
+
+    /// Captured stat records paired with the admitted physical paths, including an import's own file.
+    ///
+    /// # Errors
+    /// Refuses the same paths as [`Self::package_stats`].
+    pub fn package_file_stats<'path>(
+        &self,
+        callee: &PackageCallee,
+        trees: &[&Path],
+        paths: impl IntoIterator<Item = &'path ProjectPath>,
+    ) -> Result<Vec<(PathBuf, rift_core::FileStat)>, RiftError> {
         let unavailable = installed_source_unavailable;
         let file = self.package_file(callee, trees)?;
         let uri = callee.document().ok_or_else(unavailable)?;
@@ -227,10 +244,47 @@ impl CalleeRoots {
                 } else {
                     (root.as_path(), path.as_str())
                 };
-                let (_, metadata) = admitted_path(folder, name)?;
-                Ok(rift_core::FileStat::of(&metadata))
+                let (path, metadata) = admitted_path(folder, name)?;
+                Ok((path, rift_core::FileStat::of(&metadata)))
             })
             .collect()
+    }
+
+    /// The one admitted root needed to read this target again, with no engine lookup.
+    ///
+    /// # Errors
+    /// Refuses targets outside the accepted package roots.
+    pub fn target_roots(&self, callee: &PackageCallee, trees: &[&Path]) -> Result<Self, RiftError> {
+        let file = self.package_file(callee, trees)?;
+        Ok(Self {
+            packages: self
+                .packages
+                .iter()
+                .filter(|root| root.root() == file.root() && root.origin() == file.origin())
+                .cloned()
+                .collect::<Vec<_>>()
+                .into(),
+            registry_unresolved: false,
+        })
+    }
+
+    /// Retained material of the admitted roots, charging path storage in full.
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        self.packages
+            .iter()
+            .fold(std::mem::size_of::<Self>(), |bytes, root| {
+                bytes
+                    .saturating_add(std::mem::size_of::<PackageRoot>())
+                    .saturating_add(
+                        root.root()
+                            .filesystem_path()
+                            .as_os_str()
+                            .len()
+                            .saturating_mul(2),
+                    )
+                    .saturating_add(rift_protocol::retained_bytes([root.origin()]))
+            })
     }
 
     fn package_file(
@@ -674,6 +728,27 @@ pub struct CalleeDeclaration {
 }
 
 impl PackageCallee {
+    /// Bytes retained by the callee, charging shared text and document names in full.
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        let package = match &self.package {
+            CalleePackage::Installed(package) => rift_protocol::retained_bytes([package]),
+            CalleePackage::Runtime(runtime) => rift_protocol::retained_bytes([runtime]),
+            CalleePackage::StandardLibrary(_) => 0,
+        };
+        [
+            std::mem::size_of::<Self>(),
+            package,
+            rift_protocol::retained_bytes([&self.caller]),
+            self.name.capacity(),
+            self.path.as_str().len(),
+            self.captured_source.as_ref().map_or(0, |text| text.len()),
+            self.document.as_ref().map_or(0, |uri| uri.as_str().len()),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
+    }
+
     /// Which analysis produced this call.
     #[must_use]
     pub const fn edge_provider(&self) -> rift_protocol::read::EdgeProvider {
@@ -1349,6 +1424,39 @@ mod tests {
             captured_source: None,
             document: None,
         }
+    }
+
+    #[test]
+    fn python_stat_records_keep_the_resolved_folder_and_single_module_paths() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let tree = directory.path().canonicalize()?;
+        for (physical, logical, within) in [
+            ("greeting/core.py", "greeting/core.py", "greeting"),
+            ("six.py", "six.py", "six.py"),
+        ] {
+            let path = tree.join(physical);
+            std::fs::create_dir_all(path.parent().ok_or("parent")?)?;
+            std::fs::write(&path, "def greet(): pass\n")?;
+            let package = identity("pypi", "greeting", "1.0.0");
+            let roots = CalleeRoots::from_packages(vec![PackageRoot::within(
+                &TreeRoot::new(&tree)?,
+                ProjectPath::new(within)?,
+                package.clone(),
+            )]);
+            let mut target = callee(CalleePackage::Installed(package), logical);
+            target.document = Some(std::sync::Arc::new(
+                TreeRoot::new(&tree)?.document_uri(&ProjectPath::new(physical)?)?,
+            ));
+            let stats =
+                roots.package_file_stats(&target, &[&tree], [&ProjectPath::new(logical)?])?;
+            assert_eq!(stats.len(), 1);
+            assert_eq!(stats[0].0, path.canonicalize()?);
+            assert_eq!(
+                stats[0].1,
+                rift_core::FileStat::of(&std::fs::metadata(path)?)
+            );
+        }
+        Ok(())
     }
 
     #[test]

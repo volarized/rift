@@ -22,7 +22,7 @@ use crate::output::{Json, QueryDisplay, QueryOutput, ToolFailure};
 
 pub(in crate::server::candidates) mod edges;
 mod exact;
-mod installed;
+pub(in crate::server::candidates) mod installed;
 #[cfg(test)]
 mod inventory_tests;
 pub(crate) mod retrieval;
@@ -32,7 +32,7 @@ use super::super::{
     noting_moved_tree, refuse_moved_tree, tree_ended_attempt,
 };
 use edges::AcquiredAdjacency;
-pub(crate) use edges::{EngineInventoryCache, Installation};
+pub(crate) use edges::{EngineInventoryCache, EngineTargetReads, Installation};
 pub(crate) use installed::KeptAnalyses;
 
 /// Settings and presentation retained with one query execution.

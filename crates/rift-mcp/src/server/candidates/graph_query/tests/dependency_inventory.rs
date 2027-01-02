@@ -1,6 +1,11 @@
 use super::*;
 use std::path::Path;
 
+mod retained_index;
+mod retained_interfaces;
+mod retained_releases;
+pub(in crate::server::candidates::graph_query) mod retained_targets;
+
 fn installed_python_workspace(root: &Path) -> TestResult {
     reverse_graph_workspace(root, "127.0.0.1:9".parse()?)?;
     crate::server::hermetic_workspace(

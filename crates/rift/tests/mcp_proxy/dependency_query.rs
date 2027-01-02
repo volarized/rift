@@ -88,11 +88,10 @@ async fn proxy_keeps_dependency_call_paths_and_original_source_bytes() -> TestRe
     assert_eq!(parsed.language().name, "python");
     let unit = query::iri(projected, "unit")?;
     let address = rift_protocol::identity::SourceAddress::parse(unit)?;
-    let (owner, path) = address.released_path().ok_or("released source address")?;
-    assert!(
-        matches!(owner, rift_protocol::identity::SymbolNamespace::Package { manager, name, .. } if manager == "pypi" && name == "greeting")
+    assert_eq!(
+        address.as_str(),
+        "rift://source?namespace=pypi&registry=pypi.org&package=greeting&revision=1.0.0&path=greeting/core.py"
     );
-    assert_eq!(path, "greeting/core.py");
     let start = query::literal(projected, "start")?.parse::<usize>()?;
     let end = query::literal(projected, "end")?.parse::<usize>()?;
     let selected_bytes = SOURCE.get(start..end).ok_or("admitted package range")?;

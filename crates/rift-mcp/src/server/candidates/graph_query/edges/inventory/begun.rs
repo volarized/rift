@@ -102,6 +102,7 @@ fn is_final(inventory: &EngineInventory) -> bool {
         matches!(
             warning,
             ReadWarning::EngineAnalysisUnavailable { .. }
+                | ReadWarning::CapabilityUnavailable { .. }
                 | ReadWarning::EngineReadinessUnconfirmed { .. }
         )
     })

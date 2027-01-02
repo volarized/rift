@@ -15,11 +15,12 @@ struct Case {
     javascript: Option<&'static str>,
 }
 
-const ROOT: &str = r#"{"name":"app","private":true,"type":"module","workspaces":["packages/*"]}"#;
-const WEB: &str =
+pub(super) const ROOT: &str =
+    r#"{"name":"app","private":true,"type":"module","workspaces":["packages/*"]}"#;
+pub(super) const WEB: &str =
     r#"{"name":"@app/web","type":"module","dependencies":{"@app/tool":"workspace:*"}}"#;
 
-const BUNDLER: &str = r#"{"compilerOptions":{"moduleResolution":"bundler"}}"#;
+pub(super) const BUNDLER: &str = r#"{"compilerOptions":{"moduleResolution":"bundler"}}"#;
 
 const CASES: &[Case] = &[
     Case {
@@ -99,7 +100,7 @@ const CASES: &[Case] = &[
         manifest: r#"{"name":"@app/tool","type":"module","main":"./dist/start.js"}"#,
         specifier: "@app/tool",
         files: &["index.js"],
-        typescript: None,
+        typescript: Some("index"),
         javascript: None,
     },
     Case {
@@ -113,7 +114,7 @@ const CASES: &[Case] = &[
 ];
 
 /// The targets of the calls in `path`.
-fn targets(
+pub(super) fn targets(
     language: &str,
     files: &[(&str, &str)],
     metadata: &[(&str, &str)],
@@ -134,7 +135,7 @@ fn reaches(found: &[String], module: Option<&str>) -> bool {
     }
 }
 
-const RUN: &str = "export function run() {}\n";
+pub(super) const RUN: &str = "export function run() {}\n";
 
 #[test]
 fn workspace_packages_are_read_by_their_manifests() {

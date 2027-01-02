@@ -128,7 +128,7 @@ fn response_result<R: Request>(
 ) -> Result<R::Result, RiftError> {
     if let Some(refusal) = incoming.error {
         let code = refusal.code;
-        let message = refusal.message;
+        let message = rift_error::shown::excerpt(&refusal.message);
         if RETRYABLE_REFUSAL_CODES.contains(&code) {
             return errors::lsp::engine_refused_retryable()
                 .method(method)

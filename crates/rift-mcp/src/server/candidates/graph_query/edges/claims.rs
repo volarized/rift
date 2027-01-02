@@ -34,7 +34,7 @@ impl RiftMcp {
         deadline: RequestDeadline,
     ) -> Result<ProviderClaims, RiftError> {
         let inputs_end = deadline.walk_end(resolved.capture_elapsed).into_std();
-        let mut claims = ProviderClaims::default();
+        let mut claims = self.retained_flow_claims(resolved, request).await?;
         if !self
             .engine_pool_for(&resolved.published)
             .await
@@ -94,6 +94,7 @@ impl RiftMcp {
                 )
                 .await?;
             let added = !next.rows.is_empty();
+            claims.refusals.extend(next.refusals);
             claims.rows.extend(next.rows);
             for (provider, covered) in next.coverage {
                 *claims.coverage.entry(provider).or_insert(true) &= covered;
@@ -145,7 +146,11 @@ impl RiftMcp {
         directions: &[TraversalDirection],
         end: tokio::time::Instant,
     ) -> Result<ProviderClaims, RiftError> {
-        let mut claims = ProviderClaims::default();
+        let mut claims = if directions.contains(&TraversalDirection::In) {
+            self.retained_claims(resolved, requests).await?
+        } else {
+            ProviderClaims::default()
+        };
         let engines = self.engine_pool_for(&resolved.published).await;
         let requests = requests
             .iter()
@@ -182,6 +187,9 @@ impl RiftMcp {
                 Ok(owners)
             })
             .await?;
+        if served.is_empty() {
+            return Ok(claims);
+        }
         let reads = Arc::clone(&resolved.published.reads);
         let capture = Arc::clone(&engines);
         let roots = self
@@ -191,14 +199,27 @@ impl RiftMcp {
                 Ok(rift_server::CalleeRoots::read(&reads, &capture))
             })
             .await?;
-        let mut coverage = BTreeMap::from([(EdgeProvider::Engine, true)]);
+        let mut coverage = claims.coverage.clone();
+        coverage.entry(EdgeProvider::Engine).or_insert(true);
         for fqdn in &served {
             for direction in directions {
                 let answers = self
                     .direction_claims(resolved, (&engines, &roots), fqdn, *direction, end)
                     .await;
                 for answer in answers {
-                    let (complete, answer) = answer?;
+                    let (complete, answer) = match answer {
+                        Ok(answer) => answer,
+                        Err(error)
+                            if error.slug()
+                                == rift_error::errors::lsp::engine_refused_terminal::SLUG =>
+                        {
+                            claims.refusals.insert(error.to_string());
+                            admit(&mut coverage, false, &[]);
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    claims.refusals.extend(answer.refusals);
                     admit(&mut coverage, complete, &answer.rows);
                     claims.rows.extend(answer.rows);
                 }
@@ -301,6 +322,16 @@ fn inventory_rows(
     (
         !inventory.partial,
         ProviderClaims {
+            refusals: inventory
+                .warnings
+                .iter()
+                .filter_map(|warning| match warning {
+                    rift_protocol::read::ReadWarning::CapabilityUnavailable { detail } => {
+                        Some(detail.clone())
+                    }
+                    _ => None,
+                })
+                .collect(),
             rows,
             ..ProviderClaims::default()
         },
@@ -317,7 +348,9 @@ fn admit(coverage: &mut BTreeMap<EdgeProvider, bool>, complete: bool, rows: &[St
 }
 
 /// Selects every candidate of a reached flow address.
-pub(super) fn flow_request(address: SymbolAddress) -> SymbolCandidatesParams {
+pub(in crate::server::candidates) fn flow_request(
+    address: SymbolAddress,
+) -> SymbolCandidatesParams {
     SymbolCandidatesParams {
         fqdn: address,
         revision: None,

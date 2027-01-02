@@ -280,8 +280,8 @@ pub enum FlowsToolResult {
         to: FlowEndpoint,
         /// The typed selection or read failure.
         reason: SymbolUnavailableReason,
-        /// Read conditions recorded in the server log.
-        #[serde(skip)]
+        /// Conditions affecting the available steps.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         warnings: Vec<ReadWarning>,
     },
     /// Both endpoints are selected and the walk ran.
@@ -313,8 +313,8 @@ pub enum FlowsToolResult {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[schemars(length(max = FLOWS_MAX_RESULTS))]
         several_targets: Vec<SeveralTargets>,
-        /// Read conditions recorded in the server log.
-        #[serde(skip)]
+        /// Conditions affecting the available steps.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         warnings: Vec<ReadWarning>,
     },
 }

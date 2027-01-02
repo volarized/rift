@@ -37,8 +37,10 @@ type PreparationStarted = Arc<dyn Fn(&tokio_util::sync::CancellationToken) + Sen
 /// The declarations an inventory read asks language servers about.
 #[derive(Clone, Copy)]
 enum InventorySeeds<'seeds> {
-    /// These declarations.
+    /// A walk from these declarations.
     Declarations(&'seeds [SymbolAddress]),
+    /// A whole-project query that also reads the captured occurrence records.
+    Captured(&'seeds [SymbolAddress]),
     /// Both ends of every call are selected by name.
     Named(&'seeds [SymbolAddress]),
     /// These declarations, for the edges that end at one of `project`.
@@ -55,16 +57,17 @@ impl InventorySeeds<'_> {
     /// The addresses, and whether the read asks for the edges that reach them.
     fn held(self) -> (Vec<SymbolAddress>, bool) {
         match self {
-            Self::Declarations(seeds) | Self::Named(seeds) | Self::Inferring { seeds, .. } => {
-                (seeds.to_vec(), false)
-            }
+            Self::Declarations(seeds)
+            | Self::Captured(seeds)
+            | Self::Named(seeds)
+            | Self::Inferring { seeds, .. } => (seeds.to_vec(), false),
             Self::Incoming(address) => (vec![address.clone()], true),
         }
     }
 
     fn asked(self) -> InventoryAsked {
         match self {
-            Self::Declarations(_) => InventoryAsked::Project,
+            Self::Declarations(_) | Self::Captured(_) => InventoryAsked::Project,
             Self::Named(seeds) => InventoryAsked::Named(seeds.to_vec()),
             Self::Inferring { .. } => InventoryAsked::Inferring,
             Self::Incoming(address) => InventoryAsked::Incoming(address.clone()),
@@ -109,6 +112,11 @@ pub(super) struct InventoryRead {
     pub(super) calls: BTreeMap<SymbolAddress, rift_server::GraphCalls>,
     packages: Vec<rift_server::PackageEdge>,
     pub(super) installed: BTreeMap<SymbolAddress, Arc<super::InstalledTarget>>,
+    /// The other installed declarations of an address `installed` holds: in another file, in
+    /// another release, or at another place of the same file.
+    pub(super) installed_witnesses: BTreeMap<SymbolAddress, Vec<Arc<super::InstalledTarget>>>,
+    /// The declarations the global index named.
+    pub(super) published: BTreeMap<SymbolAddress, Vec<Arc<super::retained::Record>>>,
     pub(super) named_package_symbols: BTreeMap<
         SymbolAddress,
         (
@@ -187,6 +195,11 @@ impl InventoryRead {
         for edge in &kept.edge_facts {
             ends.extend([edge.from.clone(), edge.to.clone()]);
         }
+        kept.installed_witnesses = self.installed_witnesses;
+        kept.installed_witnesses
+            .retain(|address, _| ends.contains(address));
+        kept.published = self.published;
+        kept.published.retain(|address, _| ends.contains(address));
         kept.installed = self.installed;
         kept.installed.retain(|address, _| ends.contains(address));
         kept.named_package_symbols = self.named_package_symbols;
@@ -200,6 +213,18 @@ impl InventoryRead {
         let positions = read.incoming_edges.get(address).into_iter().flatten();
         for edge in positions.filter_map(|position| read.edge_facts.get(*position)) {
             for end in [&edge.from, &edge.to] {
+                for target in read.installed_witnesses.get(end).into_iter().flatten() {
+                    let held = self.installed_witnesses.entry(end.clone()).or_default();
+                    if !held.iter().any(|held| Arc::ptr_eq(held, target)) {
+                        held.push(Arc::clone(target));
+                    }
+                }
+                for record in read.published.get(end).into_iter().flatten() {
+                    let held = self.published.entry(end.clone()).or_default();
+                    if !held.iter().any(|held| Arc::ptr_eq(held, record)) {
+                        held.push(Arc::clone(record));
+                    }
+                }
                 if let Some(target) = read.installed.get(end) {
                     self.installed.insert(end.clone(), Arc::clone(target));
                 }
@@ -370,7 +395,7 @@ impl RiftMcp {
             seeds: if acquired.named_symbols.is_some() {
                 InventorySeeds::Named(&seeds)
             } else {
-                InventorySeeds::Declarations(&seeds)
+                InventorySeeds::Captured(&seeds)
             },
             facts: rift_server::EngineInventorySelection {
                 calls: required.adjacency.calls,
@@ -776,7 +801,7 @@ impl RiftMcp {
             })
             .await?;
         let roots = self.engine_package_roots(&reads, engines).await?;
-        let asked = (selection, &sources, &roots);
+        let asked = (inventory, &sources, &roots);
         let mut read = self
             .ask_files((&reads, engines), files, asked, answers, end)
             .await?;
@@ -833,17 +858,19 @@ impl RiftMcp {
             &Arc<rift_server::EnginePool>,
         ),
         files: Vec<rift_server::EngineInventoryFile>,
-        (selection, sources, roots): (
-            rift_server::EngineInventorySelection,
+        (inventory, sources, roots): (
+            &InventorySelection<'_>,
             &rift_server::DocumentSources,
             &rift_server::CalleeRoots,
         ),
         answers: Option<&Answers>,
         end: tokio::time::Instant,
     ) -> Result<InventoryRead, RiftError> {
+        let selection = inventory.facts;
         let mut read = InventoryRead::default();
         let mut coverage = EngineCoverage {
             occurrences: selection.occurrences.is_some(),
+            captured: matches!(inventory.seeds, InventorySeeds::Captured(_)),
             ..EngineCoverage::default()
         };
         let (known, files) = self.known_answers(reads, roots, answers, files).await?;
@@ -998,9 +1025,11 @@ impl RiftMcp {
             walk.report_missing_targets(kind, dropped);
         }
         walk.verify_installed().await?;
+        read.published = walk.published_records().await;
         read.partial |= walk.acquired.partial;
         read.extend_warnings(walk.acquired.warnings);
         read.installed = walk.acquired.installed;
+        read.installed_witnesses = walk.acquired.installed_witnesses;
         read.named_package_symbols = walk.acquired.named_package_symbols;
         Ok(())
     }
@@ -1020,8 +1049,11 @@ impl RiftMcp {
             extends: kind == EdgeKind::Extends,
             implements: kind == EdgeKind::Implements,
         };
-        self.inventory_at(resolved, (kind, types), at, occurrences, end)
-            .await
+        let read = self
+            .inventory_at(resolved, (kind, types), at, occurrences, end)
+            .await?;
+        super::retained::EngineTargetReads::offer(resolved, &read);
+        Ok(read)
     }
 
     /// [`Self::inventory_for_kind`] for `extends`, `implements` and `has_type` at once, so
@@ -1038,8 +1070,11 @@ impl RiftMcp {
             implements: true,
         };
         // Each of the three kinds asks about the same declarations.
-        self.inventory_at(resolved, (EdgeKind::HasType, types), at, None, end)
-            .await
+        let read = self
+            .inventory_at(resolved, (EdgeKind::HasType, types), at, None, end)
+            .await?;
+        super::retained::EngineTargetReads::offer(resolved, &read);
+        Ok(read)
     }
 
     async fn inventory_at(
@@ -1135,6 +1170,8 @@ impl RiftMcp {
 #[derive(Default)]
 struct EngineCoverage {
     occurrences: bool,
+    /// Whole-project queries can report incomplete coverage with their captured edges.
+    captured: bool,
     seen_calls: BTreeSet<SymbolAddress>,
     calls: BTreeMap<SymbolAddress, bool>,
     references: BTreeMap<SymbolAddress, bool>,
@@ -1146,6 +1183,8 @@ impl EngineCoverage {
         read: &mut InventoryRead,
         answer: Result<Option<rift_server::EngineInventory>, RiftError>,
     ) -> Result<(), RiftError> {
+        use rift_error::errors::lsp;
+
         match answer {
             Ok(Some(answer)) => {
                 read.partial |= answer.warnings.iter().any(|warning| {
@@ -1191,9 +1230,22 @@ impl EngineCoverage {
             Ok(None) => {}
             Err(error)
                 if error.slug() == rift_error::errors::server::read_unavailable::SLUG
-                    || error.slug() == rift_error::errors::lsp::engine_analyzing::SLUG =>
+                    || error.slug() == lsp::engine_analyzing::SLUG
+                    || (!self.captured
+                        && matches!(
+                            error.slug(),
+                            lsp::engine_launch_failed::SLUG
+                                | lsp::engine_program_absolute::SLUG
+                                | lsp::engine_program_empty::SLUG
+                        )) =>
             {
                 return Err(error);
+            }
+            Err(error) if error.slug() == lsp::engine_refused_terminal::SLUG => {
+                read.partial = true;
+                read.extend_warnings([ReadWarning::CapabilityUnavailable {
+                    detail: error.to_string(),
+                }]);
             }
             Err(error) => {
                 read.partial = true;

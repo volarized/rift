@@ -4,10 +4,18 @@ pub use occurrences::{AddressChoices, OccurrenceFlowEvidence, PublicationEnd, pr
 /// Claims of language engines and servers for one read, with the coverage each established.
 #[derive(Clone, Debug, Default)]
 pub struct ProviderClaims {
+    /// Refusals of individual requests by running language servers.
+    pub refusals: std::collections::BTreeSet<String>,
     /// Original rows, each at its physical occurrence.
     pub rows: Vec<rift_protocol::index::StoredEdge>,
     /// Whether each provider answered every selected declaration.
     pub coverage: std::collections::BTreeMap<rift_protocol::read::EdgeProvider, bool>,
+    /// Installed declarations that an earlier answer named and whose files are unchanged. Each
+    /// exists, also where no row reaches it.
+    pub declared: Vec<(
+        rift_protocol::identity::SymbolAddress,
+        rift_protocol::identity::SourceAddress,
+    )>,
 }
 
 impl crate::WorkspaceIndex {

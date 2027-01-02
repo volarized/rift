@@ -54,6 +54,7 @@ impl From<EngineInventorySelection> for InventoryKey {
 /// Engine answers owned by one published source and configuration.
 #[derive(Debug, Default)]
 pub(crate) struct EngineInventoryCache {
+    pub(in crate::server) targets: super::super::retained::RetainedTargets,
     /// Reads of many declarations. A read holds the lock while it asks, so that a second
     /// question waits for its answer.
     pub(super) entries: tokio::sync::Mutex<InventoryEntries>,
@@ -62,21 +63,38 @@ pub(crate) struct EngineInventoryCache {
     /// What the reads learned that no question has read to their end.
     pub(super) begun: BegunReads,
     /// Packages whose refused installed sources this publication has logged.
-    pub(in crate::server::candidates::graph_query) refusals: Arc<InstalledRefusals>,
+    pub(in crate::server) refusals: Arc<InstalledRefusals>,
     /// Whether this publication has logged that its installed packages are too many to compare.
     pub(super) has_logged_bound: Arc<AtomicBool>,
 }
 
 impl EngineInventoryCache {
+    pub(crate) fn bound_targets(&self, memory: u64) {
+        self.targets.bound(memory);
+    }
+
+    pub(crate) fn release_target(&self) -> bool {
+        self.targets.release_oldest()
+    }
+
     /// A cache without answers for another snapshot over the same installed packages, whose
     /// refusals stay logged.
     pub(crate) fn for_snapshot(&self) -> Self {
         Self {
+            targets: super::super::retained::RetainedTargets::default(),
             entries: tokio::sync::Mutex::default(),
             incoming: tokio::sync::Mutex::default(),
             begun: BegunReads::default(),
             refusals: Arc::clone(&self.refusals),
             has_logged_bound: Arc::clone(&self.has_logged_bound),
+        }
+    }
+
+    /// Share declaration records after a project edit; claims belong to the old publication.
+    pub(crate) fn after_edit(&self) -> Self {
+        Self {
+            targets: self.targets.next_publication(),
+            ..Self::default()
         }
     }
 
@@ -149,11 +167,13 @@ impl InventoryEntries {
             return false;
         }
         // Let the next read observe engine progress before this request's deadline.
-        if read
-            .warnings
-            .iter()
-            .any(|warning| matches!(warning, ReadWarning::EngineAnalysisUnavailable { .. }))
-        {
+        if read.warnings.iter().any(|warning| {
+            matches!(
+                warning,
+                ReadWarning::EngineAnalysisUnavailable { .. }
+                    | ReadWarning::CapabilityUnavailable { .. }
+            )
+        }) {
             return false;
         }
         let charged = read.records.saturating_add(1);

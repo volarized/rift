@@ -91,6 +91,9 @@ fn moving_sources(
     warnings: &[rift_protocol::read::ReadWarning],
 ) -> Result<(), TextError> {
     for warning in warnings {
+        if let rift_protocol::read::ReadWarning::CapabilityUnavailable { detail } = warning {
+            out.raw_line(0, &format!("capability_unavailable: {detail}"))?;
+        }
         if let rift_protocol::read::ReadWarning::SourceChanging { detail, .. } = warning {
             out.raw_line(0, &format!("warning: {detail}"))?;
         }
@@ -322,6 +325,10 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
                 }
             }
         }
-        Ok(())
+        let warnings = match self {
+            FlowsToolResult::Flows { warnings, .. }
+            | FlowsToolResult::Unavailable { warnings, .. } => warnings,
+        };
+        moving_sources(out, warnings)
     }
 }

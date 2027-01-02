@@ -21,6 +21,24 @@ fn engine_inventory_propagates_readiness_failures() {
     );
 }
 
+#[test]
+fn an_inventory_walk_keeps_the_program_refusal() {
+    use rift_error::errors::lsp;
+
+    for error in [
+        lsp::engine_program_absolute()
+            .program("/work/example-project/server")
+            .error(),
+        lsp::engine_program_empty().error(),
+    ] {
+        let expected = error.to_string();
+        let refusal = EngineCoverage::default()
+            .admit(&mut InventoryRead::default(), Err(error))
+            .expect_err("the configured server cannot start");
+        assert_eq!(refusal.to_string(), expected);
+    }
+}
+
 #[tokio::test]
 async fn a_seeded_walk_past_the_deadline_fails_with_engine_progress()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

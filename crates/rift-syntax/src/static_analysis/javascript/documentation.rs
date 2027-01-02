@@ -172,12 +172,26 @@ impl Kinds {
         documentation.pending = None;
         let parameters = self.documented_parameters(element, source);
         for (name, range) in &parameters {
-            let mut written = tags.iter().filter(|tag| {
+            let names = |tag: &&Tag<'_>| {
                 matches!(
                     tag.kind,
                     EcmaScriptDocTag::Param | EcmaScriptDocTag::Arg | EcmaScriptDocTag::Argument
                 ) && tag.name == Some(*name)
-            });
+            };
+            // A `@type` tag of a function types each of its parameters.
+            let parameter_types = tags
+                .iter()
+                .filter(|tag| tag.kind == EcmaScriptDocTag::Type || names(tag))
+                .filter_map(|tag| tag.written)
+                .collect::<Vec<_>>();
+            let mut written = tags.iter().filter(names);
+            if !parameter_types.is_empty() {
+                facts.written_lists.push((
+                    *range,
+                    crate::StaticListKind::DocumentedType,
+                    parameter_types,
+                ));
+            }
             if let (Some(tag), None) = (written.next(), written.next())
                 && let Some(written) = tag.written
             {

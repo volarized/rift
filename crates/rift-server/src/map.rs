@@ -31,6 +31,47 @@ struct FileSymbolCounts {
     symbols: u64,
 }
 
+fn credit_text_files(
+    index: &WorkspaceIndex,
+    language_counts: &mut BTreeMap<String, (Language, FileSymbolCounts)>,
+    directory_counts: &mut BTreeMap<ProjectPath, FileSymbolCounts>,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<()> {
+    let text_only = index
+        .language_policy()
+        .languages()
+        .iter()
+        .any(|entry| entry.enabled() && !entry.has_syntax());
+
+    // `text_files` is the complete baseline content catalog: every syntax-parsed source
+    // (`WorkspaceIndex::files`) is inserted into it too, alongside the plain-text files no
+    // syntax provider claims. Crediting directories from `files` as well would double-count
+    // every parsed source, so this is the one walk that owns directory file counts.
+    for file in index.text_files() {
+        if cancelled() {
+            return None;
+        }
+        if text_only
+            && let Ok(Some(entry)) = index
+                .language_policy()
+                .language_for_path(std::path::Path::new(file.path().as_str()))
+            && entry.enabled()
+            && !entry.has_syntax()
+            && let Ok(language) = Language::from_identity_segment(entry.identity())
+        {
+            language_counts
+                .entry(entry.identity().to_owned())
+                .or_insert_with(|| (language, FileSymbolCounts::default()))
+                .1
+                .files += 1;
+        }
+        credit_directories(directory_counts, file.path(), |counts| {
+            counts.files += 1;
+        });
+    }
+    Some(())
+}
+
 /// Builds the workspace orientation snapshot from one already-loaded index and the
 /// static dependency context.
 ///
@@ -76,18 +117,12 @@ pub(crate) fn build_workspace_map(
             .1
             .files += 1;
     }
-    // `text_files` is the complete baseline content catalog: every syntax-parsed source
-    // (`WorkspaceIndex::files`) is inserted into it too, alongside the plain-text files no
-    // syntax provider claims. Crediting directories from `files` as well would double-count
-    // every parsed source, so this is the one walk that owns directory file counts.
-    for file in index.text_files() {
-        if cancelled() {
-            return None;
-        }
-        credit_directories(&mut directory_counts, file.path(), |counts| {
-            counts.files += 1;
-        });
-    }
+    credit_text_files(
+        index,
+        &mut language_counts,
+        &mut directory_counts,
+        cancelled,
+    )?;
 
     for record in &records {
         if cancelled() {

@@ -512,7 +512,9 @@ impl<'source> Index<'source> {
             if let Some(written) = file.javascript_written_type(binding.name) {
                 return self.javascript_named_parts(file, written, work);
             }
-            if file.javascript_is_caught(binding) {
+            if file.javascript_is_caught(binding)
+                || self.javascript_implicit_parameter(file, binding).is_some()
+            {
                 return Some(Held::Open);
             }
             let class = self
@@ -524,6 +526,60 @@ impl<'source> Index<'source> {
                 self.javascript_held_type(file, value, work)
             })
         })
+    }
+
+    /// A plain parameter of a function declaration or class method has implicit `any`.
+    /// Default values, accessors and documentation can give it another type.
+    fn javascript_implicit_parameter(
+        &self,
+        file: &File<'source>,
+        binding: &StaticBinding,
+    ) -> Option<()> {
+        if file.declared_types.contains_key(&binding.name)
+            || file.element_types.contains_key(&binding.name)
+            || file
+                .facts
+                .written_list(binding.name, rift_syntax::StaticListKind::DocumentedType)
+                .is_some()
+            || file
+                .javascript_behind(binding.name)?
+                .trim_start()
+                .starts_with('=')
+        {
+            return None;
+        }
+        let function = file.callbacks.parameter_function(binding.name)?;
+        let scopes = self.javascript.scopes_of(file)?;
+        let owner = scopes.callable(file, function.start, function.end)?;
+        // Around a callback or a method of an object stands another function, and where it is
+        // written can give its parameters a type.
+        if !function.encloses(owner.name_range?) {
+            return None;
+        }
+        match owner
+            .syntax_element_kind
+            .and_then(EcmaScriptNodeKind::parse)
+        {
+            Some(
+                EcmaScriptNodeKind::FunctionDeclaration
+                | EcmaScriptNodeKind::GeneratorFunctionDeclaration,
+            ) => Some(()),
+            Some(EcmaScriptNodeKind::MethodDefinition) => {
+                let class = scopes.class(file, function.start, function.end)?;
+                if owner.container.as_deref() != Some(class.qualified_name.as_str()) {
+                    return None;
+                }
+                // A method without modifiers starts at its name.
+                let start = usize::try_from(owner.item_range.start).ok()?;
+                let end = usize::try_from(owner.name_range?.start).ok()?;
+                let header = file.document.source.get(start..end)?;
+                (!header
+                    .split_whitespace()
+                    .any(|word| EcmaScriptKeyword::Set.matches(word)))
+                .then_some(())
+            }
+            _ => None,
+        }
     }
 
     /// The declarations that the written type at `written` names, when all of it is read.

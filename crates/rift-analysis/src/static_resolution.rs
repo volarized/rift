@@ -7,9 +7,11 @@ pub use external::standard_library_of;
 mod javascript;
 mod javascript_callbacks;
 mod javascript_class_checks;
+mod javascript_dynamic_imports;
 mod javascript_edges;
 pub(crate) use javascript_edges::commonjs_literal_require;
 mod javascript_exports;
+mod javascript_generics;
 mod javascript_lookups;
 mod javascript_member_callbacks;
 mod javascript_members;
@@ -4175,8 +4177,12 @@ pub(crate) fn each_position<R: Send>(
     }
 }
 
-/// The sites one worker resolves without a break where several share a file.
+/// The fewest sites per piece where several workers share a file, except for the last piece.
 const PIECE_SITES: usize = 64;
+
+/// Each piece starts with no answers and can follow a chain back to its first call.
+/// Keep the number of such walks independent of the length of the chain.
+const ECMASCRIPT_PIECES_MAX: usize = 8;
 
 /// The sites of a file, those of every kind together, up to which one worker resolves them
 /// all. Each piece of a file looks up again most of what the others found, which a smaller
@@ -4204,10 +4210,15 @@ fn each_site<R: Send>(
     if file.language == Some(ShippedLanguage::Python) || count <= PIECE_SITES || !is_large() {
         return (0..count).map(|at| resolve(at, work)).collect();
     }
+    let size = if file.language.is_some_and(ShippedLanguage::is_ecmascript) {
+        PIECE_SITES.max(count.div_ceil(ECMASCRIPT_PIECES_MAX))
+    } else {
+        PIECE_SITES
+    };
     let rust_owners = &work.rust_owners;
-    let pieces = replay::each_piece(count.div_ceil(PIECE_SITES), |piece| {
-        let first = piece * PIECE_SITES;
-        let sites = first..count.min(first + PIECE_SITES);
+    let pieces = replay::each_piece(count.div_ceil(size), |piece| {
+        let first = piece * size;
+        let sites = first..count.min(first + size);
         let mut work = Work::new();
         work.rust_owners = rust_owners.piece();
         let found = sites.map(|at| resolve(at, &mut work)).collect::<Vec<_>>();

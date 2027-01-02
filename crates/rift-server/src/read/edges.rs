@@ -199,7 +199,7 @@ impl ReadService {
 
     /// The uses the project has of the address `request` names, or of one of the `written`
     /// names that stand for it, when the project does not declare it: a symbol of a library.
-    /// `None` when the project declares it, or when `request` selects one source or binding.
+    /// An installed source selects only its own callers. Local selections return `None`.
     ///
     /// # Errors
     /// Returns the failure of a read whose context cannot be selected, and a cancelled read.

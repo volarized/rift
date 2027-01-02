@@ -2306,17 +2306,27 @@ export function refuse() { return [generic(new Item()).read(), missing().read()]
         "main#inferred",
         "main#Item/read"
     ));
-    // A return type written as a type parameter and an unresolved callee.
-    assert!(!owned_occurrences(&index).into_iter().any(|edge| {
-        edge.kinds[0] == EdgeKind::Calls
-            && occurrence_owner(&edge).as_str().ends_with("main#refuse")
-            && edge
-                .target
-                .candidate
-                .owner
-                .as_str()
-                .ends_with("main#Item/read")
-    }));
+    // The identity function returns the Item supplied as T. The call
+    // through missing() still has no known receiver.
+    let sites = owned_occurrences(&index)
+        .into_iter()
+        .filter(|edge| {
+            edge.kinds[0] == EdgeKind::Calls
+                && occurrence_owner(edge).as_str().ends_with("main#refuse")
+                && edge
+                    .target
+                    .candidate
+                    .owner
+                    .as_str()
+                    .ends_with("main#Item/read")
+        })
+        .map(|edge| {
+            let range = occurrence_support::binding(&edge.source).range();
+            &source[usize::try_from(range.start()).expect("call start")
+                ..usize::try_from(range.end()).expect("call end")]
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sites, ["generic(new Item()).read()"]);
     let script = "class Help { visible() { return [] } }
 class Command {
   /** @returns {Help} */

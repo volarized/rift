@@ -2057,3 +2057,34 @@ the starting worktree leaves repository operations available. The starting
 worktree still supplies server settings. If its removal changes a server-start
 setting from its accepted value, the settings watch ends that server; the next
 client starts its replacement from a remaining worktree.
+
+### Printed installed targets
+
+The accepted publication keeps compact records for installed declarations that
+an answer prints. A record holds the exact address, callee, release, source range,
+admitted root, physical stat records, and incoming claims, without source text.
+The bound is 200,000 declaration and claim records and 64 MiB of charged
+material, including keys, tree nodes, path storage, and shared metadata charged
+in full per target. For a target that the global index names, the record holds the
+index's address and source with the stat record of the installed file at the
+engine's position, and that file is not analyzed. Only the index gives the
+text of such a source. The oldest whole targets leave at either bound, logged once.
+Keeping is optional and cannot refuse an answer; captures without physical stat
+records are logged and skipped. Existing installed analyses retain their separate
+64 MiB bound and rehydrate declarations on demand without a language server.
+
+A project edit shares the declaration store by pointer and starts a new claim
+publication. Earlier incoming claims then cease to apply, logged at debug level.
+An edited manifest or lockfile keeps the store as well: a record holds as long as its
+installed files are unchanged. A configuration change, or a server restart, starts an
+empty store.
+Read workers clone selected records under the store lock, then check each distinct
+source set once per question outside the lock. A changed installed file makes its
+records ineligible. Incoming claims describe callers earlier questions found;
+they do not assert coverage of every project caller. A declaration without a caller
+that applies stays a known symbol in `edges` and `flows`, with no edge and no flow.
+The global index continues to serve package edges and flows between package endpoints.
+Kept incoming claims join its incoming edges. They answer alone when the index is off
+or fails before the time of the request ends; an index that is silent until then ends
+the request with the error of that limit. Its symbol metadata wins whenever it supplies
+a candidate.

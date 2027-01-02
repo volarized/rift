@@ -210,14 +210,54 @@ fn ecmascript_values_are_known_to_the_end_of_a_long_chain() {
     }
 }
 
-/// The stack holds a bounded part of a chain, and each question is read about twice for all
-/// the calls of a pass.
+/// Once a call is known, checking a plain return type needs no more binding lookups.
+#[test]
+fn a_plain_method_does_not_read_its_receiver_again_for_type_arguments() {
+    let [source, _] = ecmascript_links("typescript", 10);
+    let extra = most_work(
+        ("typescript", "src/index.ts", &source),
+        PACKAGE,
+        &|index, file, call, work| {
+            let callee = index.javascript_call(file, call, work).expect("known call");
+            if callee.symbol.name != "a" {
+                return 0;
+            }
+            let before = work.used;
+            assert!(
+                index
+                    .javascript_generic_call(file, call.range, work)
+                    .is_none()
+            );
+            work.used - before
+        },
+    );
+    assert_eq!(extra, 0);
+}
+
+/// Count the whole file, including the calls and names each worker reads for its piece.
+/// The stack holds a bounded part of the chain even when one worker reads all the calls.
 #[test]
 fn ecmascript_values_end_after_thousands_of_links() {
-    let [source, _] = ecmascript_links("typescript", 5_000);
-    let result = resolution("typescript", &[("src/index.ts", &source)], &[PACKAGE]);
-    assert_eq!(call_count(&result, "#K/a"), 5_000);
-    assert_eq!(call_count(&result, "#K/go"), 1);
+    let pass = |links: usize| {
+        let [source, _] = ecmascript_links("typescript", links);
+        let used = Cell::new(0);
+        let result = resolution_by(
+            "typescript",
+            &[("src/index.ts", &source)],
+            &[PACKAGE],
+            &|graph, documents, input| {
+                resolve_by(graph, (documents, &[]), input, |index, work, resolution| {
+                    index.resolve_files(work, resolution);
+                    used.set(work.used);
+                })
+            },
+        );
+        assert_eq!(call_count(&result, "#K/a"), links);
+        assert_eq!(call_count(&result, "#K/go"), 1);
+        used.get()
+    };
+    let (small, large) = (pass(1_000), pass(5_000));
+    assert!(large < small * 6, "{large} after {small}");
 
     let read = |links: usize| {
         let [source, _] = ecmascript_links("typescript", links);

@@ -402,7 +402,8 @@ impl EngineInventoryFile {
                 self.target.closing(),
                 deadline,
             )
-            .await?;
+            .await
+            .map_err(|error| slot.request_failure(&self.language, error))?;
         let (report, warnings) = match answered {
             OutgoingAnswer::Ready(report) => (report, Vec::new()),
             OutgoingAnswer::Unconfirmed(report) => (
@@ -1305,8 +1306,10 @@ mod tests {
         let request: SymbolCandidatesParams =
             serde_json::from_value(serde_json::json!({"fqdn":address}))?;
         let claims = rift_index::ProviderClaims {
+            refusals: BTreeSet::new(),
             rows: answer.edges.clone(),
             coverage: BTreeMap::from([(EdgeProvider::Lsp, true)]),
+            declared: Vec::new(),
         };
         let publication = reads
             .index()

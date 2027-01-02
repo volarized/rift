@@ -148,8 +148,10 @@ impl EngineReferences {
             })
             .collect();
         rift_index::ProviderClaims {
+            refusals: BTreeSet::new(),
             rows,
             coverage: BTreeMap::new(),
+            declared: Vec::new(),
         }
     }
 
@@ -267,6 +269,7 @@ pub fn uses_engine_references(
         return Ok(false);
     };
     validate_traversal(traversal)?;
+    reads.require_syntax(Some(seed), None)?;
     reachable_reference_source(reads, seed, traversal, |identity| {
         Ok(!reference_sources(reads, engines, identity)?.is_empty())
     })
@@ -882,6 +885,7 @@ async fn calls_on_engine(
         deadline,
     )
     .await
+    .map_err(|error| slot.request_failure(&target.language, error))
 }
 
 async fn edge_incoming_calls(
@@ -1286,6 +1290,7 @@ pub async fn graph_calls(
     direction: TraversalDirection,
     deadline: Instant,
 ) -> Result<GraphCalls, RiftError> {
+    reads.require_syntax(Some(seed), None)?;
     let unavailable = graph_call_coverage;
     let identity = SymbolAddress::parse(seed.as_str()).map_err(|_| unavailable())?;
     let declarations = edge_declarations(reads, &identity)?;
@@ -1753,7 +1758,7 @@ pub async fn installed_graph_calls(
             })
         },
         deadline,
-    ).await?;
+    ).await.map_err(|error| slot.request_failure(language, error))?;
     let OutgoingAnswer::Ready(report) = result else {
         return Err(graph_call_coverage());
     };
@@ -1892,7 +1897,7 @@ fn symbol_references(
 #[derive(Debug)]
 struct ReferenceTarget {
     file: EngineFile,
-    language: String,
+    language: Language,
     source: String,
     utf8: Position,
     utf16: Position,
@@ -1908,7 +1913,7 @@ impl ReferenceTarget {
     ) -> SessionFuture<'session, Result<(), RiftError>>
     + use<> {
         let path = self.file.path.clone();
-        let language = self.language.clone();
+        let language = self.language.name.clone();
         let source = self.source.clone();
         move |session: &mut EngineSession| {
             let path = path.clone();
@@ -1974,7 +1979,7 @@ impl ReferenceTarget {
                 path: file.path().clone(),
                 roots: [root(workspace_root)?, root(canonical_root)?],
             },
-            language: file.syntax().language().name.clone(),
+            language: file.syntax().language().clone(),
             source: file.source().to_owned(),
             utf8: Position::default(),
             utf16: Position::default(),
@@ -2153,7 +2158,8 @@ async fn references_on_engine(
             target.closing(),
             deadline,
         )
-        .await?;
+        .await
+        .map_err(|error| slot.request_failure(&target.language, error))?;
     match answer {
         OutgoingAnswer::Ready(report) => Ok((report, false)),
         OutgoingAnswer::Unconfirmed(report) => Ok((report, true)),
@@ -2185,6 +2191,7 @@ pub async fn graph_references(
     require_caller: bool,
     deadline: impl Into<EngineWalkDeadline>,
 ) -> Result<GraphReferences, RiftError> {
+    reads.require_syntax(Some(target), None)?;
     let captured = captured_graph_references(reads, target, require_caller)?;
     let language = target.language();
     if engines.engine_for(&language).is_none() {

@@ -1719,16 +1719,14 @@ impl<'source> Index<'source> {
                 work,
             );
         }
-        if kind != ImportKind::Require
-            && let Some(imported) = javascript_exports::package_module_file(
-                &self.files,
-                &self.javascript,
-                file,
-                specifier,
-                kind,
-                work,
-            )
-        {
+        if let Some(imported) = javascript_exports::package_module_file(
+            &self.files,
+            &self.javascript,
+            file,
+            specifier,
+            kind,
+            work,
+        ) {
             return Some(imported);
         }
         let path = javascript_exports::relative_path(current, specifier, work)?;

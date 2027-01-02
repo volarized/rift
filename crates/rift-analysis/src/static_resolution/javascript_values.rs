@@ -101,7 +101,8 @@ impl<'source> Index<'source> {
         }
         match value.kind {
             StaticValueKind::Await => self.javascript_awaited_class(file, value.value, work),
-            StaticValueKind::Promise
+            StaticValueKind::DynamicImport
+            | StaticValueKind::Promise
             | StaticValueKind::Async
             | StaticValueKind::MapValue
             | StaticValueKind::ArrayElement => None,
@@ -133,6 +134,10 @@ impl<'source> Index<'source> {
                 }
                 self.javascript_declared_type(holder, written, work)
             }
+            // An alias of its own parameter, as `Same<One>`, gives the type written for it.
+            StaticValueKind::Assertion if file.type_arguments(value.value).is_some() => self
+                .javascript_generic_type(file, value.value, &[], true, work)
+                .map(|instance| instance.class),
             StaticValueKind::Assertion => self.javascript_declared_type(file, value.value, work),
             StaticValueKind::Conditional | StaticValueKind::Coalesce | StaticValueKind::Or => {
                 self.javascript_joined_class(file, value.value, value.alternative?, member, work)

@@ -1132,12 +1132,17 @@ fn declares_alike(
         && edit.same_optional(*name_range, new.name_range)
         && body
         && *signatures == new.signatures
-        && *documentation == new.documentation
-        && edit.rows(
-            documentation_ranges,
-            &new.documentation_ranges,
-            |edit, old, new| edit.same(*old, *new),
-        )
+        // The enclosing function hides a nested function's parameter documentation.
+        // The type references and declared types are checked separately.
+        && ((EcmaScriptSymbolKind::Function.matches(kind)
+            && edit.inside_body(*item_range)
+            && edit.rows(documentation_ranges, &new.documentation_ranges, |edit, old, new| {
+                edit.inside_body(*old) && edit.placed(*old, *new)
+            }))
+            || (*documentation == new.documentation
+                && edit.rows(documentation_ranges, &new.documentation_ranges, |edit, old, new| {
+                    edit.same(*old, *new)
+                })))
         && *ecmascript_implicit_export == new.ecmascript_implicit_export
         && (!receivers.contains(name.as_str())
             || edit.is_constant_alike(*item_range, new.item_range))
@@ -1867,6 +1872,67 @@ mod tests {
             ("return first;", "const other = 1; return first;"),
         ] {
             assert!(edits_a_body("src/shared.ts", SHARED, edit), "{edit:?}");
+        }
+    }
+
+    #[test]
+    fn calls_through_import_namespaces_are_local_to_their_file() {
+        let source = "export async function use() { const m = await import('./k'); m.free(); import('./k').then(({ free }) => free()); }";
+        for edit in [("m.free();", "m.other();"), ("=> free()", "=> free(1)")] {
+            assert!(edits_a_body("main.ts", source, edit));
+        }
+    }
+
+    #[test]
+    fn documented_parameter_markers_are_local_to_their_file() {
+        let source = "export function use() {\n /** @param {{ other: number }} x */ function inner(x) {}\n }";
+        assert!(edits_a_body("main.js", source, (" x */", " y */")));
+    }
+
+    /// The type arguments of a local name and of a call, and those that name no declaration,
+    /// are read in the file alone.
+    #[test]
+    fn type_arguments_in_a_body_are_no_change_for_other_files() {
+        const SOURCE: &str = "export class Bag<T> {}\n\
+            export function use(bag: Bag<string>) {\n  \
+            const held: Bag<string> = bag;\n  make<string>(held);\n  \
+            const cast = bag as Bag<string>;\n  return 1;\n}\n";
+        for edit in [
+            (
+                "return 1;",
+                "const x: Map<string, One> = new Map();\n  return 1;",
+            ),
+            (
+                "return 1;",
+                "const x = new Map<string, One>();\n  return 1;",
+            ),
+            (
+                "return 1;",
+                "const x = one as Map<string, One>;\n  return 1;",
+            ),
+            ("return 1;", "make<string>();\n  return 1;"),
+            ("make<string>(held);", "make<string, number>(held);"),
+            ("make<string>(held);", "make(held);"),
+            ("held: Bag<string>", "held: Bag<number>"),
+            ("as Bag<string>", "as Bag<number>"),
+        ] {
+            assert!(edits_a_body("src/shared.ts", SOURCE, edit), "{edit:?}");
+        }
+        for edit in [
+            ("(bag: Bag<string>)", "(bag: Bag<number>)"),
+            ("held: Bag<string>", "held: Bag<string, number>"),
+            ("held: Bag<string>", "held: Bag<One>"),
+            ("Bag<T>", "Bag<T, U>"),
+        ] {
+            assert!(!edits_a_body("src/shared.ts", SOURCE, edit), "{edit:?}");
+        }
+        // An argument behind a function belongs to the call around it.
+        let edit = ("() => 1", "() => 1, one");
+        for (source, is_body_edit) in [
+            ("export const box = pair(() => 1);\n", false),
+            ("export function use() {\n  pair(() => 1);\n}\n", true),
+        ] {
+            assert_eq!(edits_a_body("src/shared.ts", source, edit), is_body_edit);
         }
     }
 

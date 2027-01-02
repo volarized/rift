@@ -97,7 +97,7 @@ error_namespace! {
 
     engine_refused_terminal {
         message = "language engine refused {method} with code {code}: {message}",
-        action = "correct the request and retry",
+        action = "check the language server's log or settings, or remove the `lsp` entry of this language from the project's `rift.toml` to use Rift's own edges",
         fields = {
             code: required(integer),
             message: required(string),

@@ -39,6 +39,7 @@ mod holders;
 mod named;
 mod source_bytes;
 mod symbol;
+mod text_only;
 use adjacent::HeldEdges;
 pub use adjacent::{AddressEdges, AddressUses};
 pub use canonical::{
@@ -5631,5 +5632,127 @@ pub(crate) mod tests {
             })),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod text_only_tests {
+    use super::ReadService;
+    use rift_core::{LanguageFileSelections, SourceVisibility, TextFileInclusion};
+    use rift_index::{ProviderClaims, WorkspaceIndexLimits};
+    use rift_protocol::configuration::WorkspaceConfiguration;
+    use rift_protocol::language::ShippedLanguage;
+    use rift_protocol::mcp_flows::FlowsToolParams;
+    use rift_protocol::symbol_read::SymbolCandidatesParams;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn build(root: &std::path::Path) -> TestResult<ReadService> {
+        let configuration: WorkspaceConfiguration = serde_json::from_value(serde_json::json!({
+            "languages": {"go": {"include": ["**/*.go"], "lsp": "gopls"}},
+            "lsp": {"gopls": {"command": ["gopls"]}}
+        }))?;
+        Ok(ReadService::build_with_languages(
+            root,
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::from(&configuration),
+            configuration.providers.history,
+            configuration.dependencies,
+        )?)
+    }
+
+    fn request(address: &str) -> TestResult<SymbolCandidatesParams> {
+        Ok(serde_json::from_value(
+            serde_json::json!({"fqdn": address}),
+        )?)
+    }
+
+    #[test]
+    fn text_only_reads_name_the_language_and_working_tools() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(
+            directory.path().join("main.go"),
+            "package main\nfunc helper() {}\n",
+        )?;
+        let reads = build(directory.path())?;
+        let request = request("rift://symbol/go/main.go#helper")?;
+        let expected = "Rift reads go files as text only because no syntax provider is available for this language; use search for their text, or sources with the address of a file";
+        let context = reads.local_context()?;
+        let refusal = reads
+            .require_syntax_of_any(&[request.clone(), request.clone()])
+            .expect_err("Go is text only");
+        assert_eq!(refusal.to_string(), expected);
+        let source = "rift://source?namespace=local&path=main.go";
+        for endpoint in [
+            serde_json::json!(request.fqdn),
+            serde_json::json!(source),
+            serde_json::json!({"fqdn": request.fqdn, "source": source}),
+        ] {
+            for (from, to) in [
+                (
+                    endpoint.clone(),
+                    serde_json::json!("rift://symbol/python/main#helper"),
+                ),
+                (
+                    serde_json::json!("rift://symbol/python/main#helper"),
+                    endpoint,
+                ),
+            ] {
+                let flow: FlowsToolParams =
+                    serde_json::from_value(serde_json::json!({"from": from, "to": to}))?;
+                let error = reads
+                    .flows_in_context(
+                        &flow,
+                        &context,
+                        &ProviderClaims::default(),
+                        |record| record,
+                        None,
+                    )
+                    .expect_err("a text-only endpoint is reported before the walk");
+                assert_eq!(error.to_string(), expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn go_file_counts_keep_python_answers_unchanged() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(
+            directory.path().join("main.py"),
+            "def helper():\n    return 1\n",
+        )?;
+        let before = build(directory.path())?;
+        let request = request("rift://symbol/python/main#helper")?;
+        let expected = before.symbol_candidates(&request, &before.local_context()?)?;
+        assert_eq!(expected.pagination.total, 1);
+        for name in ["main.go", "leaf.go"] {
+            std::fs::write(
+                directory.path().join(name),
+                "package main\nfunc leaf() {}\n",
+            )?;
+        }
+        let after = build(directory.path())?;
+        assert_eq!(
+            after.symbol_candidates(&request, &after.local_context()?)?,
+            expected
+        );
+        let map = after.workspace_map();
+        let language = rift_protocol::read::Language::from_identity_segment("go")?;
+        let go = map
+            .languages
+            .iter()
+            .find(|entry| entry.language == language)
+            .ok_or("Go count")?;
+        assert_eq!(go.files, 2);
+        let python = map
+            .languages
+            .iter()
+            .find(|entry| ShippedLanguage::of(&entry.language) == Some(ShippedLanguage::Python))
+            .ok_or("Python count")?;
+        assert_eq!(python.files, 1);
+        Ok(())
     }
 }

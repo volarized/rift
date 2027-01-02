@@ -366,7 +366,9 @@ diagnostics over [LSP](https://microsoft.github.io/language-server-protocol/).
 Each [`[languages.<identity>]`](/docs/developer/configuration#languages-and-lsp) table selects
 one named or inline process for an exact language identity: rust-analyzer for `rust`, or
 `typescript-language-server` for `typescript` and `typescript:tsx`. Several identities may
-select the same named process. [LSP profiles](/docs/developer/configuration#lsp-profiles) register
+select the same named process. Rift uses these processes for languages with built-in syntax;
+a language without it remains text only even when its table selects a process.
+[LSP profiles](/docs/developer/configuration#lsp-profiles) register
 directories as separate projects, each with its own configuration and language processes.
 
 [`search`](/docs/mcp#search-engine-references) can acquire local call and reference facts

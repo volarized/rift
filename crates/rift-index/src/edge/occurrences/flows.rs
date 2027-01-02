@@ -292,7 +292,52 @@ impl<'index> OccurrenceFlowEvidence<'index> {
         &mut self,
         request: &SymbolCandidatesParams,
     ) -> Result<Vec<OccurrenceTarget>, SymbolUnavailableReason> {
-        Self::selected_visits(self.index, self.context, request)
+        // An installed source selects an engine claim. It cannot select a project member.
+        if request.source.as_ref().is_none_or(|source| {
+            source.namespace() == rift_protocol::identity::SourceNamespace::Local
+        }) {
+            let declared = Self::selected_visits(self.index, self.context, request)?;
+            if !declared.is_empty() {
+                return Ok(declared);
+            }
+        }
+        let mut visits = Vec::new();
+        for target in self.claimed_targets() {
+            if target.symbol != request.fqdn
+                || request
+                    .binding
+                    .as_ref()
+                    .is_some_and(|binding| binding != &target.candidate.binding)
+                || request.source.as_ref().is_some_and(|source| {
+                    target.source.as_ref().is_none_or(|found| {
+                        !SymbolCandidatesParams::accepts_selected_source(source, found)
+                    })
+                })
+                || request
+                    .revision
+                    .as_ref()
+                    .is_some_and(|revision| target.revision.as_ref() != Some(revision))
+            {
+                continue;
+            }
+            if !visits.contains(&target) {
+                visits.push(target);
+            }
+        }
+        Ok(visits)
+    }
+
+    /// Targets retain the provider's source and release even without a project member.
+    fn claimed_targets(&self) -> impl Iterator<Item = OccurrenceTarget> + '_ {
+        self.claimed.iter().flat_map(move |((family, _), uses)| {
+            let members = self.members[family].members();
+            uses.iter().flat_map(move |found| {
+                members
+                    .records(found, self.provider_revision)
+                    .into_iter()
+                    .map(|record| record.target)
+            })
+        })
     }
 
     /// The visits [`Self::symbol_visits`] answers, read from `index` before any evidence is
@@ -341,6 +386,19 @@ impl<'index> OccurrenceFlowEvidence<'index> {
         &mut self,
         source: &SourceAddress,
     ) -> Result<Vec<OccurrenceTarget>, SymbolUnavailableReason> {
+        if source.namespace() != rift_protocol::identity::SourceNamespace::Local {
+            let mut visits = Vec::new();
+            for target in self.claimed_targets().filter(|target| {
+                target.source.as_ref().is_some_and(|found| {
+                    SymbolCandidatesParams::accepts_selected_source(source, found)
+                })
+            }) {
+                if !visits.contains(&target) {
+                    visits.push(target);
+                }
+            }
+            return Ok(visits);
+        }
         let source = self
             .context
             .qualify_source(source)

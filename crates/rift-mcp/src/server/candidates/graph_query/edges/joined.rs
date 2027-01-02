@@ -352,6 +352,10 @@ impl JoinedUses {
             .get(written.unwrap_or(&found.symbol))
             .filter(|joined| joined.declaration == found);
         if let Some(joined) = joined {
+            // A declaration already printed under its own name keeps its exact source.
+            if target.symbol == joined.written.symbol && target.source.is_some() {
+                return;
+            }
             record.target = joined.written.clone();
             record.derivation = EdgeDerivation::Syntax;
             record.confidence = None;

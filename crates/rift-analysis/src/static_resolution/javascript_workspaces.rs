@@ -15,9 +15,10 @@ use crate::analyzer::module::typescript::{
 };
 
 mod ranges;
+mod types_versions;
 
-/// The manifest field that gives a specifier another path for some compiler versions.
-const TYPES_VERSIONS: &str = "typesVersions";
+/// The newest supported compiler rules when no project compiler is installed or pinned.
+const NEWEST_COMPILER: &str = "6.0.3";
 
 /// What one manifest states of its package.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -38,12 +39,15 @@ pub(super) struct PackageEntry {
     /// Whether the files of the package are ECMAScript modules.
     pub(super) is_module: bool,
     /// Whether the compiler version decides which file a path names.
-    pub(super) has_types_versions: bool,
+    versions: types_versions::Versions,
 }
 
 /// Where a package specifier leads by the manifest of its package.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum PackagePlace<'context> {
+    Redirected {
+        paths: Vec<String>,
+    },
     Exported {
         /// The file `exports` gives the consumer.
         path: ProjectPath,
@@ -59,7 +63,6 @@ pub(super) enum PackagePlace<'context> {
     /// A path below the folder of a package without `exports`.
     Below {
         path: String,
-        has_types_versions: bool,
     },
 }
 
@@ -218,10 +221,18 @@ impl Selector {
     }
 }
 
+/// The installed compiler and exact dependency pin visible at one package folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+struct Compiler {
+    installed: Option<String>,
+    pinned: Option<String>,
+}
+
 /// The packages of the project while its manifests are read.
 #[derive(Default)]
 pub(super) struct PackageManifests {
     rules: Option<WorkspaceRules>,
+    compilers: BTreeMap<String, Compiler>,
     packages: BTreeMap<String, Package>,
     /// What each manifest writes for its dependencies, in every section that names one.
     written: BTreeMap<String, BTreeMap<String, Vec<Option<Selector>>>>,
@@ -250,6 +261,28 @@ impl PackageManifests {
             let value = manifest.get(field).and_then(serde_json::Value::as_str);
             value.map(str::to_owned)
         };
+        let installed = directory
+            .strip_suffix("node_modules/typescript")
+            .and_then(|owner| Some((owner.trim_end_matches('/'), text("version")?)));
+        let pinned = ["devDependencies", "dependencies"]
+            .into_iter()
+            .find_map(|section| {
+                let version = manifest.get(section)?.get("typescript")?.as_str()?;
+                let version = version.strip_prefix('=').unwrap_or(version);
+                semver::Version::parse(version)
+                    .ok()
+                    .map(|_| (directory, version.to_owned()))
+            });
+        if let Some((owner, version)) = installed {
+            if semver::Version::parse(&version).is_ok() {
+                self.compilers
+                    .entry(owner.to_owned())
+                    .or_default()
+                    .installed = Some(version);
+            }
+        } else if let Some((owner, version)) = pinned {
+            self.compilers.entry(owner.to_owned()).or_default().pinned = Some(version);
+        }
         if let Some(name) = text("name") {
             // Node and TypeScript read `null` as no `exports`.
             let has_exports = manifest
@@ -263,7 +296,7 @@ impl PackageManifests {
                     types: manifest.declared_types().map(str::to_owned),
                     main: manifest.path(PackageFileField::Main).map(str::to_owned),
                     is_module: manifest.module_type == Some(ModuleType::Module),
-                    has_types_versions: manifest.get(TYPES_VERSIONS).is_some(),
+                    versions: types_versions::read(source),
                 },
             };
             self.packages.insert(directory.to_owned(), package);
@@ -286,6 +319,7 @@ impl PackageManifests {
     pub(super) fn linked(self) -> WorkspacePackages {
         let Self {
             rules,
+            compilers,
             packages,
             written,
         } = self;
@@ -330,12 +364,17 @@ impl PackageManifests {
                 links.insert(owner.clone(), named);
             }
         }
-        WorkspacePackages { packages, links }
+        WorkspacePackages {
+            compilers,
+            packages,
+            links,
+        }
     }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct WorkspacePackages {
+    compilers: BTreeMap<String, Compiler>,
     /// The named package of each folder with a manifest.
     packages: BTreeMap<String, Package>,
     /// The folders of the packages of the project that each one depends on, by the names it
@@ -345,7 +384,7 @@ pub(super) struct WorkspacePackages {
 
 impl WorkspacePackages {
     pub(super) fn witness(&self) -> impl serde::Serialize + '_ {
-        (&self.packages, &self.links)
+        (&self.packages, &self.links, &self.compilers)
     }
 
     pub(super) fn retained_size<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
@@ -365,7 +404,8 @@ impl WorkspacePackages {
                     .saturating_add(version)
                     .saturating_add(types)
                     .saturating_add(main)
-                    .saturating_add(exports);
+                    .saturating_add(exports)
+                    .saturating_add(package.entry.versions.bytes());
                 (bytes, tracker)
             });
         let (links, tracker) = retained_map_material(&self.links, tracker, |links, tracker| {
@@ -373,7 +413,16 @@ impl WorkspacePackages {
                 folder.get_heap_size_with_tracker(tracker)
             })
         });
-        (packages.saturating_add(links), tracker)
+        let (compilers, tracker) =
+            retained_map_material(&self.compilers, tracker, |compiler, tracker| {
+                let (installed, tracker) = compiler.installed.get_heap_size_with_tracker(tracker);
+                let (pinned, tracker) = compiler.pinned.get_heap_size_with_tracker(tracker);
+                (installed.saturating_add(pinned), tracker)
+            });
+        (
+            packages.saturating_add(links).saturating_add(compilers),
+            tracker,
+        )
     }
 
     /// Where `specifier` leads from the files of the manifest in `owner`: into the package
@@ -404,8 +453,35 @@ impl WorkspacePackages {
             Some(own) => own,
             None => self.dependency(owner, name)?,
         };
+        let unexported = || {
+            let fallback = Self::unexported(directory, package, subpath)?;
+            if !reader.language().is_typescript() {
+                return Some(fallback);
+            }
+            let version = self.compiler(owner);
+            let name = if subpath.is_empty() {
+                package
+                    .entry
+                    .types
+                    .as_deref()
+                    .or(package.entry.main.as_deref())
+                    .unwrap_or("index")
+                    .trim_start_matches("./")
+            } else {
+                subpath
+            };
+            match package.entry.versions.redirect(version, name) {
+                Some(paths) => Some(PackagePlace::Redirected {
+                    paths: paths
+                        .iter()
+                        .filter_map(|path| folder_path(directory, path))
+                        .collect(),
+                }),
+                None => Some(fallback),
+            }
+        };
         let Some(exports) = exports(package) else {
-            return Self::unexported(directory, package, subpath);
+            return unexported();
         };
         let path = exports.exported(subpath, reader, added, || work.charge())?;
         // TypeScript reads `exports` by default since version 6. An entry without conditions
@@ -413,13 +489,23 @@ impl WorkspacePackages {
         let is_open = matches!(reader, ModuleReader::Unstated(_))
             && !is_own
             && !(subpath.is_empty() && exports.has_unconditional_entry());
-        let unread = is_open
-            .then(|| Self::unexported(directory, package, subpath))
-            .flatten();
+        let unread = is_open.then(unexported).flatten();
         Some(PackagePlace::Exported {
             path: ProjectPath::new(folder_path(directory, path.as_str())?).ok()?,
             unread: unread.map(Box::new),
         })
+    }
+
+    /// The compiler the project has installed wins over a dependency pin.
+    fn compiler(&self, owner: &str) -> &str {
+        let installed = super::javascript::directories(owner)
+            .find_map(|owner| self.compilers.get(owner)?.installed.as_deref());
+        installed
+            .or_else(|| {
+                super::javascript::directories(owner)
+                    .find_map(|owner| self.compilers.get(owner)?.pinned.as_deref())
+            })
+            .unwrap_or(NEWEST_COMPILER)
     }
 
     /// The package of the project the manifest in `owner` depends on by `name`, with its folder.
@@ -447,7 +533,6 @@ impl WorkspacePackages {
             .then_some(())?;
         Some(PackagePlace::Below {
             path: folder_path(directory, subpath)?,
-            has_types_versions: package.entry.has_types_versions,
         })
     }
 }

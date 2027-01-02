@@ -56,7 +56,7 @@ pub(super) struct Callbacks<'source> {
     pub(super) returns: BTreeMap<ByteRange, Option<Vec<DeclaredReturn>>>,
     /// Owning declaration name to the element type of the array its function returns;
     /// absent when two functions share the owner.
-    element_returns: BTreeMap<ByteRange, Option<ByteRange>>,
+    pub(super) element_returns: BTreeMap<ByteRange, Option<ByteRange>>,
     /// Owning declaration name to what each `return` of its function gives.
     returned_values: BTreeMap<ByteRange, ReturnedValues>,
     plain_return_objects: BTreeSet<ByteRange>,
@@ -91,6 +91,21 @@ impl<'source> Callbacks<'source> {
     /// Whether `range` is a call.
     pub(super) fn is_call(&self, range: ByteRange) -> bool {
         self.calls.contains_key(&range)
+    }
+
+    pub(super) fn bound_call(&self, name: ByteRange) -> Option<ByteRange> {
+        let &(None, call) = self.destructured.get(&name)? else {
+            return None;
+        };
+        Some(call)
+    }
+
+    pub(super) fn parameter_function(&self, name: ByteRange) -> Option<ByteRange> {
+        self.positions.get(&name).map(|&(function, _)| function)
+    }
+
+    pub(super) fn parameter(&self, owner: ByteRange, index: u32) -> Option<ByteRange> {
+        self.owned.get(&(owner, index)).copied().flatten()
     }
 
     /// Whether the variable `name` takes the result of a call, or a key of it.
@@ -336,6 +351,11 @@ impl<'source> Index<'source> {
         if key.is_none() && !file.takes_type_of(binding.name, call) {
             return None;
         }
+        if key.is_none()
+            && let Some(instance) = self.javascript_generic_call(file, call, work).flatten()
+        {
+            return Some(instance.class);
+        }
         let call = file.callbacks.calls.get(&call).copied()?;
         work.javascript_lookup(|work| {
             let callee = self.javascript_call(file, call, work)?;
@@ -554,6 +574,12 @@ impl<'source> Index<'source> {
         else {
             return ArrayCallback::Other;
         };
+        if let Some(element) = self
+            .javascript_generic_element(file, receiver, work)
+            .flatten()
+        {
+            return ArrayCallback::Element(positions.contains(&parameter).then_some(element));
+        }
         let Some((owner, element)) = self.javascript_element_type(file, receiver, work) else {
             // An array method on a receiver of another type is that type's own method.
             return ArrayCallback::Other;
@@ -876,6 +902,9 @@ impl<'source> Index<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<Target<'source>> {
+        if let Some(instance) = self.javascript_generic_call(file, range, work).flatten() {
+            return Some(instance.class);
+        }
         let call = file.callbacks.calls.get(&range).copied()?;
         if let Some(value) = self.javascript_map_value(file, call, work) {
             return Some(value);
