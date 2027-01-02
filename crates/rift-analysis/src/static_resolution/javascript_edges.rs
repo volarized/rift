@@ -937,9 +937,15 @@ impl<'source> Index<'source> {
         }
         let scopes = self.javascript.scopes_of(file)?;
         let symbol = scopes.definition(file, range.start, range.end)?;
-        // A default expression or a same-named shorthand reads its value in
-        // the enclosing function. Giving the key an address keeps that reader.
-        if symbol.kind == EcmaScriptSymbolKind::Property.as_str()
+        // A nested default is evaluated by the callable binding the
+        // parameter. A function value in the default executes separately.
+        if file.facts.is_javascript_default_property(symbol.item_range) {
+            return self.javascript_call_from(file, range, work);
+        }
+        // The shorthand reads in the enclosing function. A property with
+        // an explicit value owns the read, even after qualification.
+        if symbol.syntax_element_kind
+            == Some(EcmaScriptNodeKind::ShorthandPropertyIdentifier.as_str())
             && symbol.ecmascript_literal_scope().is_some()
             && let Some(parent) = symbol.container.as_deref()
         {

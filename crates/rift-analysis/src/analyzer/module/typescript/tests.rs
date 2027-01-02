@@ -2918,6 +2918,95 @@ fn a_relative_ambient_module_in_a_script_augments_nothing() {
 }
 
 #[test]
+fn returned_shorthand_and_local_have_distinct_typescript_addresses() {
+    use std::fmt::Write as _;
+
+    let mut source = String::from("export function g(a: string) { return a }\n");
+    for i in 0..7 {
+        writeln!(
+            source,
+            "export function f{i}(a: string) {{ const d = g(a); return {{ d }} }}"
+        )
+        .expect("write function");
+    }
+    let analysis = crate::analyzer::fixture::package_result_with_metadata(
+        ShippedLanguage::TypeScript,
+        vec![("index.ts", &source)],
+        None,
+        Some((
+            "package.json",
+            r#"{"name":"beacon","version":"1.0.0","types":"./index.ts"}"#,
+        )),
+    )
+    .expect("typed package");
+    let found = analysis.publication();
+    found
+        .validate_facts()
+        .expect("valid declarations and edges");
+    for i in 0..7 {
+        let local = format!("#f{i}/d");
+        let key = format!("#f{i}/$object-literal/d");
+        assert!(
+            found
+                .declarations
+                .iter()
+                .any(|row| row.symbol.as_str().ends_with(&key) && row.source == "d")
+        );
+        assert!(
+            found
+                .declarations
+                .iter()
+                .any(|row| row.symbol.as_str().ends_with(&local) && row.source == "d = g(a)")
+        );
+        assert!(found.edges.iter().any(|edge| {
+            edge.to.as_str().ends_with(&local)
+                && edge.kinds == [rift_protocol::read::EdgeKind::Reads]
+        }));
+    }
+    let other = one(
+        r#"{"name":"prettier","version":"3.8.5","types":"./index.ts"}"#,
+        "index.ts",
+        "export function other() { const d = 1; return { d } }",
+    );
+    assert_ne!(other["other.d"], other["other.$object-literal.d"]);
+}
+
+#[test]
+fn returned_key_preserves_the_default_parameter_key_and_local_read() {
+    let source = "export function f(x = {d: 1}) { const d = 2; return {d} }";
+    let analysis = crate::analyzer::fixture::package_result_with_metadata(
+        ShippedLanguage::TypeScript,
+        vec![("index.ts", source)],
+        None,
+        Some((
+            "package.json",
+            r#"{"name":"beacon","version":"1.0.0","types":"./index.ts"}"#,
+        )),
+    )
+    .expect("typed package");
+    let found = analysis.publication();
+    found
+        .validate_facts()
+        .expect("valid declarations and edges");
+    for (written, suffix) in [
+        ("d: 1", "#f/$object-literal/d"),
+        ("d = 2", "#f/d"),
+        ("d", "#f/$body-literal/d"),
+    ] {
+        assert!(
+            found
+                .declarations
+                .iter()
+                .any(|row| row.source == written && row.symbol.as_str().ends_with(suffix)),
+            "{written} at {suffix}"
+        );
+    }
+    assert!(found.edges.iter().any(|edge| {
+        edge.to.as_str().ends_with("#f/d") && edge.kinds == [rift_protocol::read::EdgeKind::Reads]
+    }));
+}
+
+#[test]
 fn local_object_arguments_and_returned_keys_keep_their_enclosing_address() {
     let source = r"export const stream = new ReadableStream({ pull(controller) {} });
         export function make() { return { held: true, 'x.y': 1 }; }

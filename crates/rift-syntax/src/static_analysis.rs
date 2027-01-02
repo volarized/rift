@@ -1195,6 +1195,8 @@ pub struct StaticFactsParts {
     pub function_values: Vec<(ByteRange, ByteRange)>,
     /// Direct JavaScript arrow initializers with written defaulted or rest parameters.
     pub javascript_wrapped_arrow_bodies: Vec<(ByteRange, ByteRange)>,
+    /// Explicit object properties written in parameter defaults.
+    pub javascript_default_properties: Vec<ByteRange>,
     /// Function expressions that establish their own receiver.
     pub function_scopes: Vec<ByteRange>,
     /// Static class initialization blocks.
@@ -1370,6 +1372,7 @@ crate::extract::row_lists! {
         call_object_selectors,
         function_values,
         javascript_wrapped_arrow_bodies,
+        javascript_default_properties,
         function_scopes,
         static_blocks,
         heritage_edges,
@@ -1896,6 +1899,20 @@ impl StaticFacts {
     #[must_use]
     pub fn javascript_wrapped_arrow_bodies(&self) -> &[(ByteRange, ByteRange)] {
         &self.0.javascript_wrapped_arrow_bodies
+    }
+
+    pub(crate) fn set_javascript_default_properties(&mut self, mut properties: Vec<ByteRange>) {
+        properties.sort_unstable();
+        self.0.javascript_default_properties = properties;
+    }
+
+    /// Whether a property reads its value while the function binds its parameters.
+    #[must_use]
+    pub fn is_javascript_default_property(&self, property: ByteRange) -> bool {
+        self.0
+            .javascript_default_properties
+            .binary_search(&property)
+            .is_ok()
     }
 
     /// Function expressions that establish their own receiver.
@@ -2706,6 +2723,7 @@ impl StaticFacts {
             vector_capacity(&self.0.call_object_selectors),
             vector_capacity(&self.0.function_values),
             vector_capacity(&self.0.javascript_wrapped_arrow_bodies),
+            vector_capacity(&self.0.javascript_default_properties),
             vector_capacity(&self.0.function_scopes),
             vector_capacity(&self.0.static_blocks),
             vector_capacity(&self.0.heritage_edges),
@@ -2819,6 +2837,7 @@ impl StaticFacts {
             self.call_object_selectors().len(),
             self.function_values().len(),
             self.javascript_wrapped_arrow_bodies().len(),
+            self.0.javascript_default_properties.len(),
             self.function_scopes().len(),
             self.static_blocks().len(),
             self.heritage_edges().len(),
@@ -3274,6 +3293,13 @@ impl StaticFacts {
                 .javascript_wrapped_arrow_bodies()
                 .iter()
                 .all(|(scope, body)| valid(*scope) && valid(*body) && contains(*scope, *body))
+            && self.0.javascript_default_properties.is_sorted()
+            && self
+                .0
+                .javascript_default_properties
+                .iter()
+                .copied()
+                .all(valid)
             && self.function_scopes().iter().copied().all(valid)
             && self.static_blocks().iter().copied().all(valid)
     }

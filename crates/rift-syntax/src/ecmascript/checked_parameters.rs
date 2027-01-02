@@ -131,9 +131,85 @@ fn is_literal_key(symbol: &SyntaxSymbol) -> bool {
     }
 }
 
-/// Follow declaration order through the nested keys of each object. Only
-/// declarations inside the key move with it, even when a sibling reuses its name.
-pub(super) fn qualify_literal_keys(symbols: &mut [SyntaxSymbol], held: &BTreeSet<&str>) {
+/// Only parameter defaults carry the literal scope before body keys are
+/// separated from bindings with the same name.
+pub(super) fn default_properties(symbols: &[SyntaxSymbol]) -> Vec<ByteRange> {
+    symbols
+        .iter()
+        .filter(|symbol| {
+            matches!(
+                symbol
+                    .syntax_element_kind
+                    .and_then(EcmaScriptNodeKind::parse),
+                Some(EcmaScriptNodeKind::Pair | EcmaScriptNodeKind::ShorthandPropertyIdentifier)
+            ) && symbol.ecmascript_literal_scope() == Some(super::OBJECT_LITERAL)
+        })
+        .map(|symbol| symbol.item_range)
+        .collect()
+}
+
+/// A local can share a name with a key in a return, assignment or call argument.
+/// A binding inside a callback cannot move a key outside the callback.
+pub(super) fn local_scopes(
+    facts: &StaticFacts,
+    locals: &BTreeMap<ByteRange, &str>,
+) -> BTreeMap<String, Vec<ByteRange>> {
+    let mut scopes = BTreeMap::<String, Vec<ByteRange>>::new();
+    if !locals.is_empty() {
+        for binding in facts.bindings() {
+            if let Some(&name) = locals.get(&binding.name) {
+                scopes
+                    .entry(name.to_owned())
+                    .or_default()
+                    .push(binding.scope);
+            }
+        }
+    }
+    // At each start keep the furthest end so a nested binding cannot hide
+    // the outer scope. Look up a key without scanning all sibling blocks.
+    for ranges in scopes.values_mut() {
+        ranges.sort_unstable();
+        let mut end = 0;
+        for range in ranges {
+            end = end.max(range.end);
+            range.end = end;
+        }
+    }
+    scopes
+}
+
+#[derive(Default)]
+pub(super) struct LiteralKeys {
+    pub(super) parameters: BTreeSet<String>,
+    pub(super) locals: BTreeMap<String, Vec<ByteRange>>,
+}
+
+/// Visit all members in declaration order, including parameters that were
+/// held aside until the identity of their owning method was checked.
+pub(super) fn qualify_literal_keys(symbols: &mut [SyntaxSymbol], keys: &LiteralKeys) {
+    if keys.parameters.is_empty() && keys.locals.is_empty() {
+        return;
+    }
+    symbols.sort_by_key(|symbol| symbol.range.start);
+    // A function's returned and assigned properties share its address space
+    // with locals in other blocks. A callback local in an object initializer
+    // does not own the object's other members.
+    let functions = symbols
+        .iter()
+        .filter(|symbol| {
+            symbol
+                .kinds
+                .contains(&rift_protocol::read::SymbolKind::Callable)
+        })
+        .map(|symbol| symbol.qualified_name.clone())
+        .collect::<BTreeSet<_>>();
+    // A parameter default may already own the literal address. Preserve it
+    // and distinguish only the body keys that would reuse that address.
+    let defaults = symbols
+        .iter()
+        .filter(|symbol| symbol.ecmascript_literal_scope() == Some(super::OBJECT_LITERAL))
+        .map(|symbol| symbol.qualified_name.clone())
+        .collect::<BTreeSet<_>>();
     let mut renamed = Vec::<(ByteRange, String, String)>::new();
     for symbol in symbols {
         while renamed
@@ -142,7 +218,23 @@ pub(super) fn qualify_literal_keys(symbols: &mut [SyntaxSymbol], held: &BTreeSet
         {
             renamed.pop();
         }
-        let collision = held.contains(symbol.qualified_name.as_str()) && is_literal_key(symbol);
+        let collision = is_literal_key(symbol)
+            && (keys.parameters.contains(symbol.qualified_name.as_str())
+                || keys
+                    .locals
+                    .get(&symbol.qualified_name)
+                    .is_some_and(|ranges| {
+                        if symbol
+                            .container
+                            .as_ref()
+                            .is_some_and(|owner| functions.contains(owner))
+                        {
+                            return true;
+                        }
+                        let at =
+                            ranges.partition_point(|scope| scope.start <= symbol.item_range.start);
+                        at > 0 && ranges[at - 1].encloses(symbol.item_range)
+                    }));
         let old = &symbol.qualified_name;
         let mut qualified = None;
         if let Some((_, before, after)) = renamed.last()
@@ -156,7 +248,10 @@ pub(super) fn qualify_literal_keys(symbols: &mut [SyntaxSymbol], held: &BTreeSet
             qualified = Some(old.replacen(before, after, 1));
         }
         if collision && let Some(parent) = &symbol.container {
-            let name = format!("{parent}.{}.{}", super::OBJECT_LITERAL, symbol.name);
+            let mut name = format!("{parent}.{}.{}", super::OBJECT_LITERAL, symbol.name);
+            if defaults.contains(&name) {
+                name = format!("{parent}.{}.{}", super::BODY_LITERAL, symbol.name);
+            }
             renamed.push((symbol.item_range, old.clone(), name.clone()));
             qualified = Some(name);
         }

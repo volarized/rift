@@ -505,6 +505,7 @@ impl StaticFacts {
             call_object_selectors,
             function_values,
             javascript_wrapped_arrow_bodies,
+            javascript_default_properties,
             function_scopes,
             static_blocks,
             heritage_edges,
@@ -721,6 +722,10 @@ impl StaticFacts {
                 && edit.pairs_placed_beside(
                     javascript_wrapped_arrow_bodies,
                     &now.javascript_wrapped_arrow_bodies,
+                )
+                && edit.all_kept(
+                    javascript_default_properties,
+                    &now.javascript_default_properties,
                 )
                 && edit.rows_beside(
                     (function_scopes, &now.function_scopes),
