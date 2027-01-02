@@ -199,6 +199,31 @@ pub(crate) async fn answered_by<Output>(
     }
 }
 
+/// Stops the answer if it is waiting for a worker at or after `cutoff`.
+/// A search can be running at the cutoff and queue again for a later page.
+pub(crate) async fn admitted_by<T>(
+    cutoff: tokio::time::Instant,
+    answer: impl Future<Output = T>,
+) -> Option<T> {
+    use std::task::Poll;
+
+    let waits = WORKER_WAITS.try_with(Arc::clone).unwrap_or_default();
+    let mut answer = std::pin::pin!(WORKER_WAITS.scope(Arc::clone(&waits), answer));
+    let mut timer = std::pin::pin!(tokio::time::sleep_until(cutoff));
+    let mut elapsed = false;
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(value) = answer.as_mut().poll(cx) {
+            return Poll::Ready(Some(value));
+        }
+        elapsed = elapsed || timer.as_mut().poll(cx).is_ready();
+        if elapsed && waits.load(Ordering::Relaxed) != 0 {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 /// One wait for a worker, counted for [`answered_by`] until it ends or is dropped.
 struct WorkerWait(Option<Arc<AtomicUsize>>);
 
@@ -2093,6 +2118,26 @@ mod tests {
 
         release.send(())?;
         tokio::time::timeout(STEP_MAX, first).await???;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_worker_cutoff_allows_running_work_but_bounds_a_later_queue() -> TestResult {
+        let lane = WorkerLanes::isolated(1).read;
+        let _held = Arc::clone(&lane.operations).acquire_owned().await?;
+        let cutoff = tokio::time::Instant::now() + Duration::from_secs(1);
+        let next_page = cutoff + Duration::from_secs(1);
+        let answer = async {
+            tokio::time::sleep_until(next_page).await;
+            lane.run("next page", || Ok(())).await
+        };
+        let result = tokio::time::timeout_at(
+            next_page + Duration::from_secs(1),
+            super::admitted_by(cutoff, answer),
+        )
+        .await?;
+        assert!(result.is_none());
+        assert!(tokio::time::Instant::now() >= next_page);
         Ok(())
     }
 

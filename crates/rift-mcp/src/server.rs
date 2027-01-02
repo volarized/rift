@@ -636,6 +636,12 @@ type ForcedTreeCapture = dyn Fn(&PublishedWorkspace) -> Result<(TreeCapture, Con
 #[derive(Clone, Default)]
 struct ForcedCapture(Arc<std::sync::Mutex<Option<DelayedCapture>>>);
 
+#[cfg(test)]
+tokio::task_local! {
+    /// A delayed capture can keep its permits even when its caller stops waiting.
+    static DELAYED_CAPTURE_STARTED: Box<dyn Fn() + Send + Sync>;
+}
+
 /// One forced capture and the delay before each of its answers.
 #[cfg(test)]
 type DelayedCapture = (Arc<ForcedTreeCapture>, Duration);
@@ -6222,6 +6228,7 @@ impl RiftMcp {
         #[cfg(test)]
         if let Some((forced, delay)) = self.forced_capture.installed() {
             if !delay.is_zero() {
+                let _ = DELAYED_CAPTURE_STARTED.try_with(|started| started());
                 tokio::time::sleep(delay).await;
             }
             return forced(current).map(Some);
@@ -11097,22 +11104,19 @@ done
 "#;
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn late_inventory_revalidation_keeps_captured_calls_with_an_engine_warning() -> TestResult
-    {
-        use rift_protocol::query::{QueryParams, QueryReadResult};
-
-        let engine = tempfile::tempdir()?;
-        let script = engine.path().join("engine.sh");
+    fn ready_inventory_workspace(
+        directory: &std::path::Path,
+        engine: &std::path::Path,
+    ) -> TestResult {
+        let script = engine.join("engine.sh");
         fs::write(&script, READY_CALLS_ENGINE)?;
-        let directory = tempfile::tempdir()?;
         fs::write(
-            directory.path().join("lib.rs"),
+            directory.join("lib.rs"),
             "pub fn beacon() {}\npub fn caller() { beacon(); }\n",
         )?;
-        captured_rust_traversal_metadata(directory.path())?;
+        captured_rust_traversal_metadata(directory)?;
         super::hermetic_workspace(
-            directory.path(),
+            directory,
             &format!(
                 concat!(
                     "[server]\ntimeouts.index = '3s'\n",
@@ -11121,17 +11125,114 @@ done
                 serde_json::to_string(&script)?,
             ),
         )?;
-        let assembled = unsupervised_server(directory.path()).await?;
-        let server = &assembled.server;
-        let calls = || QueryParams {
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn inventory_calls() -> rift_protocol::query::QueryParams {
+        use rift_protocol::query::QueryParams;
+
+        QueryParams {
             context: rift_protocol::identity::SymbolNamespace::Local,
             query: "SELECT ?s ?t { ?s :calls ?t }".to_owned(),
             ..Default::default()
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn abandoned_inventory_check_cannot_keep_a_query_waiting_for_every_worker() -> TestResult
+    {
+        Box::pin(assert_captured_edges_worker_cutoff(inventory_calls())).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn abandoned_inventory_check_bounds_the_worker_wait_inside_local_search() -> TestResult {
+        let params = rift_protocol::query::QueryParams {
+            query: "SELECT ?t { ?s :calls ?t . SERVICE :search { \
+                    ?h :query 'beacon' . ?h :scope 'local' . ?h :symbol ?t } }"
+                .to_owned(),
+            ..inventory_calls()
         };
+        Box::pin(assert_captured_edges_worker_cutoff(params)).await
+    }
+
+    #[cfg(unix)]
+    async fn assert_captured_edges_worker_cutoff(
+        params: rift_protocol::query::QueryParams,
+    ) -> TestResult {
+        use tokio::time::Instant;
+
+        let engine = tempfile::tempdir()?;
+        let directory = tempfile::tempdir()?;
+        ready_inventory_workspace(directory.path(), engine.path())?;
+        let mut assembled = unsupervised_server(directory.path()).await?;
+        let server = &mut assembled.server;
+        server.lanes = super::WorkerLanes::isolated(1);
+        let _warm = server
+            .graph_query(inventory_calls())
+            .await
+            .map_err(|error| format!("warm inventory: {error:?}"))?;
+        let current = Arc::clone(&server.published.read().await.current);
+        current.engine_inventory.clear().await;
+        delay_inventory_revalidation(server, directory.path().canonicalize()?);
+        let held = Arc::new(std::sync::OnceLock::new());
+        let keep = Arc::clone(&held);
+        let lanes = server.lanes.clone();
+        let occupy = move || {
+            keep.get_or_init(|| {
+                tokio::time::pause();
+                lanes.hold_tool_workers()
+            });
+        };
+        let (_recorder, mut logs) = rift_tracing::ScopedRecorder::builder().install()?;
+        let deadline = super::RequestDeadline::starting(Duration::from_secs(3));
+        let query = super::LIST_DEADLINE.scope(deadline, server.graph_query(params));
+        let result = super::DELAYED_CAPTURE_STARTED
+            .scope(Box::new(occupy), query)
+            .await;
+        let returned = Instant::now();
+        assert!(
+            held.get().is_some(),
+            "the engine answered before its check stalled"
+        );
+        tokio::time::resume();
+        drop(held);
+        server.engine_pool().await.shutdown().await;
+        let Err(crate::output::ToolFailure::Registered(failure, _)) = result else {
+            return Err("no worker could evaluate the captured calls".into());
+        };
+        assert_eq!(failure.slug(), errors::server::read_unavailable::SLUG);
+        assert!(
+            returned < deadline.at(),
+            "the worker wait spent the request deadline"
+        );
+        assert!(
+            failure.registered().detail().contains("captured edges"),
+            "{failure}"
+        );
+        assert!(logs.queued_records().iter().any(|record| {
+            record.level() == "warn" && record.message().contains("captured edges")
+        }));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn late_inventory_revalidation_keeps_captured_calls_with_an_engine_warning() -> TestResult
+    {
+        use rift_protocol::query::QueryReadResult;
+
+        let engine = tempfile::tempdir()?;
+        let directory = tempfile::tempdir()?;
+        ready_inventory_workspace(directory.path(), engine.path())?;
+        let assembled = unsupervised_server(directory.path()).await?;
+        let server = &assembled.server;
         // The engine starts and settles outside the timed request, whose budget then holds
         // the warm engine's few exchanges and the check that never ends.
         let QueryReadResult::Results(warm) = server
-            .graph_query(calls())
+            .graph_query(inventory_calls())
             .await
             .map_err(|failure| format!("the warming query must answer: {failure:?}"))?
             .0
@@ -11147,7 +11248,7 @@ done
         current.engine_inventory.clear().await;
         delay_inventory_revalidation(server, directory.path().canonicalize()?);
         let QueryReadResult::Results(captured) = server
-            .graph_query(calls())
+            .graph_query(inventory_calls())
             .await
             .map_err(|failure| format!("captured calls must answer: {failure:?}"))?
             .0

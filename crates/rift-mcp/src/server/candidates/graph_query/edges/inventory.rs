@@ -421,11 +421,8 @@ impl RiftMcp {
         } else {
             None
         };
-        let read = self
-            .inventory_within_budget(resolved, &engines, &inventory, deadline)
+        self.inventory_within_budget(resolved, &engines, &inventory, deadline, &mut acquired)
             .await?;
-        super::retained::EngineTargetReads::offer(resolved, &read);
-        acquired.admit_inventory(&read)?;
         if let (Some(owners), Some(records)) = (owners, acquired.captured_records.as_ref()) {
             acquired.standard_targets = acquired.standard_targets.joined_with(
                 &super::joined::EngineTargets::of_edges(&acquired.edge_facts, &acquired.installed),
@@ -528,27 +525,34 @@ impl RiftMcp {
         engines: &Arc<rift_server::EnginePool>,
         inventory: &InventorySelection<'_>,
         deadline: RequestDeadline,
-    ) -> Result<Arc<InventoryRead>, RiftError> {
+        acquired: &mut AcquiredAdjacency,
+    ) -> Result<(), RiftError> {
         let end = deadline.graph_walk_end(resolved.capture_elapsed);
         let mut checking = false;
-        let acquired = crate::blocking::answered_by(
+        let answer = crate::blocking::answered_by(
             deadline.graph_check_end(),
             Box::pin(self.engine_inventory(resolved, engines, inventory, end, Some(&mut checking))),
         )
         .await;
-        match acquired {
+        match answer {
             Ok(Err(error)) if error.slug() == rift_error::errors::lsp::engine_analyzing::SLUG => {
                 Err(self.edges_failure(deadline, None).await)
             }
-            Ok(result) => result,
-            Err(crate::blocking::Late::Working) if checking => Ok(Arc::new(InventoryRead {
-                partial: true,
-                warnings: vec![ReadWarning::EngineAnalysisUnavailable {
+            Ok(result) => {
+                let read = result?;
+                super::retained::EngineTargetReads::offer(resolved, &read);
+                acquired.admit_inventory(&read)
+            }
+            // The check itself may still be waiting for a worker.
+            Err(_) if checking => {
+                acquired.check_expired = true;
+                acquired.partial = true;
+                acquired.warnings.push(ReadWarning::EngineAnalysisUnavailable {
                     language: None,
                     detail: "The language server read or its checks took too long. The answer includes only captured edges.".to_owned(),
-                }],
-                ..InventoryRead::default()
-            })),
+                });
+                Ok(())
+            }
             Err(late) => Err(self.edges_failure(deadline, Some(late)).await),
         }
     }
