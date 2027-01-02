@@ -478,16 +478,46 @@ impl<'source> FileScopes<'source> {
     pub(super) fn repeated_names(&self, file: &SelectedFile<'source>) -> BTreeSet<&'source str> {
         let mut first = BTreeMap::new();
         let mut repeated = BTreeSet::new();
+        let mut assertions = None;
         for symbol in file.syntax.symbols() {
             let scope = self.of(symbol, file);
             match first.entry(symbol.qualified_name.as_str()) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(scope);
+                    entry.insert((scope, symbol.item_range));
                 }
                 std::collections::btree_map::Entry::Occupied(entry) => {
-                    if *entry.get() != scope {
-                        repeated.insert(symbol.qualified_name.as_str());
+                    let (original, item) = entry.get();
+                    if *original == scope {
+                        continue;
                     }
+                    // A declaration can repeat its annotated member in the
+                    // initializer's type assertion. Keep both written sites
+                    // under the same literal path, even in an internal file.
+                    if is_type_member(symbol)
+                        && symbol.ecmascript_literal_scope().is_some()
+                        && let Some(left) = self.body_members.get(item)
+                        && let Some(right) = self.body_members.get(&symbol.item_range)
+                        && left.holder == right.holder
+                        && assertions
+                            .get_or_insert_with(|| {
+                                file.syntax
+                                    .static_facts()
+                                    .map_or(&[][..], StaticFacts::values)
+                                    .iter()
+                                    .filter(|value| {
+                                        value.kind == rift_syntax::StaticValueKind::Assertion
+                                    })
+                                    .map(|value| value.value)
+                                    .collect::<BTreeSet<_>>()
+                            })
+                            .contains(&right.body)
+                        && member_text(file.source, left.member).is_some_and(|text| {
+                            Some(text) == member_text(file.source, right.member)
+                        })
+                    {
+                        continue;
+                    }
+                    repeated.insert(symbol.qualified_name.as_str());
                 }
             }
         }
@@ -2083,6 +2113,10 @@ fn quoted_private_property(symbol: &SyntaxSymbol, source: &str) -> bool {
         spelling.is_some_and(|name| name.starts_with(['\'', '"']))
             && binding_name(source, range).as_deref() == Some(symbol.name.as_str())
     })
+}
+
+fn member_text(source: &str, range: ByteRange) -> Option<&str> {
+    source.get(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
 }
 
 /// Whether a type literal or an interface declares the member.

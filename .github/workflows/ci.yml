@@ -24,7 +24,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "false"
 
 # The job budget: GitHub's Free plan runs 20 jobs at once.
-# A run asks for at most 16 places: its 14 test jobs, `lint`, and `generate`.
+# A pull request asks for at most 17 places: its 14 test jobs, `lint`,
+# `generate`, and `corpus-index`.
 # A push to `main` also starts the `deps` workflow: two jobs. They come on top,
 # 18 jobs for the 20 places.
 jobs:
@@ -848,14 +849,54 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # Static collection floors use the same release trees on each run.
+  corpus-index:
+    needs: changes
+    if: ${{ github.event_name == 'pull_request' && needs.changes.outputs.rust == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: deps-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: deps-${{ runner.os }}-
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+          save-cache: false
+          cache-dependency-glob: dev/uv.lock
+      - uses: taiki-e/install-action@v2.90.6
+        with:
+          tool: cargo-nextest@0.9.145
+      - uses: actions/cache@v6.1.0
+        with:
+          path: ~/.cache/rift-corpus
+          key: index-corpus-${{ hashFiles('crates/rift/tests/corpus/pins.toml') }}
+      - name: Run the index corpus floors
+        run: uv run --locked --project dev rift-dev test corpus index
+      - uses: actions/upload-artifact@v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: corpus-index
+          path: |
+            target/nextest/corpus/
+            target/integration/nextest/
+          if-no-files-found: warn
+          retention-days: 7
+
   # The required check: the `main` ruleset requires `gate`. A job whose
   # dependency failed is skipped, and a skipped job reports success to a required
   # check, so this job runs under `always()` and refuses any result other than
   # `success`. A job `changes` turned off for a
   # documentation-only pull request may be skipped.
   gate:
-    permissions:
-      actions: read
     needs:
       - changes
       - docs
@@ -863,10 +904,10 @@ jobs:
       - lint
       - trivy
       - test-linux
-      # - test-macos
       - test-windows
       - coverage
       - artifact
+      - corpus-index
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -875,31 +916,14 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           RUST: ${{ needs.changes.outputs.rust }}
-          # `test-macos` is off; with it, this is `needs.changes.outputs.macos`.
-          MACOS: "false"
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          RUN: ${{ github.run_id }}
-          ATTEMPT: ${{ github.run_attempt }}
+          EVENT: ${{ github.event_name }}
         run: |
-          if [ "$MACOS" = "true" ] && [ "$(jq -r '."test-macos".result' <<< "$NEEDS")" != "success" ]; then
-            jobs=$(gh api --paginate --slurp \
-              "repos/$REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100") || {
-              echo "::warning::could not read the job list of this attempt"
-              jobs='[]'
-            }
-            jq -r '
-              .[].jobs[]
-              | select(.name | startswith("test (macos, "))
-              | select(.conclusion == "cancelled" and (.runner_name // "") == "" and (.steps | length) == 0)
-              | "::error::native macOS job did not run: \(.name)"' <<< "$jobs"
-          fi
-          filtered='["lint","test-linux","test-macos","test-windows","coverage","artifact"]'
-          failed=$(jq -r --arg rust "$RUST" --arg macos "$MACOS" --argjson filtered "$filtered" '
+          filtered='["lint","test-linux","test-windows","coverage","artifact"]'
+          failed=$(jq -r --arg rust "$RUST" --arg event "$EVENT" --argjson filtered "$filtered" '
             to_entries[]
             | select(.value.result != "success")
             | select(($rust == "false" and .value.result == "skipped" and (.key | IN($filtered[]))) | not)
-            | select(($macos == "false" and .value.result == "skipped" and .key == "test-macos") | not)
+            | select(((($rust == "false") or ($event != "pull_request")) and .value.result == "skipped" and .key == "corpus-index") | not)
             | "\(.key): \(.value.result)"' <<< "$NEEDS")
           if [ -n "$failed" ]; then
             echo "$failed"

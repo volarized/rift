@@ -1139,6 +1139,34 @@ fn sync_warnings_print_below_the_stage_lines_grouped_by_kind() -> TestResult {
     Ok(())
 }
 
+/// A slow step prints again with elapsed seconds. A new untimed step still counts.
+fn trim_steps(stderr: &str) -> Result<Vec<&str>, regex::Error> {
+    let elapsed = regex::Regex::new(r" \([0-9]+\.[0-9] s\)$")?;
+    let mut steps = Vec::new();
+    for line in stderr.lines() {
+        let step = line.split_once("🧹 ").map_or(line, |(_, step)| step);
+        if let Some(time) = elapsed.find(step)
+            && steps.last().copied() == Some(&step[..time.start()])
+        {
+            continue;
+        }
+        steps.push(step);
+    }
+    steps.retain(|step| step.contains("trimming"));
+    Ok(steps)
+}
+
+#[test]
+fn prune_counts_new_trim_steps_but_not_elapsed_time_updates() -> TestResult {
+    let step = "local@beta:dev trimming old Git revisions";
+    let lines = format!(
+        "[rift][18:33:57] 🧹 {step}\n[rift][18:33:58] 🧹 {step} (0.9 s)\n\
+         [rift][18:33:59] 🧹 {step} (1.8 s)\n[rift][18:34:00] 🧹 {step}"
+    );
+    assert_eq!(trim_steps(&lines)?, [step, step]);
+    Ok(())
+}
+
 #[test]
 fn prune_names_the_profile_on_each_worktree_bar() -> TestResult {
     let workspace = registered_root()?;
@@ -1166,13 +1194,11 @@ fn prune_names_the_profile_on_each_worktree_bar() -> TestResult {
         stderr.contains("1 of 1 checking local@beta:dev"),
         "{stderr}"
     );
-    assert!(
-        stderr
-            .lines()
-            .any(|line| line.contains("trimming") && line.contains("local@beta:dev")),
+    assert_eq!(
+        trim_steps(&stderr)?,
+        ["local@beta:dev trimming old Git revisions"],
         "{stderr}"
     );
-    assert_eq!(stderr.matches("trimming").count(), 1, "{stderr}");
     let stdout = String::from_utf8(result.stdout)?;
     assert!(
         stdout.contains("local@beta:dev: removed 1 revision"),

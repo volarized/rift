@@ -9,7 +9,7 @@ import time
 import uuid
 from pathlib import Path
 
-from rift_dev.commands import REPOSITORY, Command, CommandFailed
+from rift_dev.commands import Command, CommandFailed
 from rift_dev.nextest_run import (
     CONSOLE_BYTES_MAX,
     CONSOLE_EVIDENCE_MAX,
@@ -23,6 +23,7 @@ from rift_dev.nextest_run import (
     timeline,
 )
 from rift_dev.progress import start
+from rift_dev.report_paths import output_directory
 from rift_dev.trace import (
     CaseStore,
     CaseTelemetry,
@@ -33,7 +34,6 @@ from rift_dev.trace import (
     collector,
 )
 
-REPORT_DIRECTORY = REPOSITORY / "target/integration/doctest"
 FAILED_DOC_TEST = re.compile(r"^test (.+) \.\.\. FAILED$", re.MULTILINE)
 RESULT = re.compile(
     r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;",
@@ -121,7 +121,7 @@ def suite_report(
 
 def run(command: Command) -> None:
     """Run one batched rustdoc command and preserve suite evidence before cleanup."""
-    directory = REPORT_DIRECTORY / f"doctest-{uuid.uuid4()}"
+    directory = output_directory() / "integration/doctest" / f"doctest-{uuid.uuid4()}"
     directory.mkdir(parents=True)
     started = start("tests")
     artifact = ArtifactStore(directory / "telemetry.jsonl.gz", {})

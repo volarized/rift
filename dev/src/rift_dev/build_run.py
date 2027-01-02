@@ -6,13 +6,13 @@ import asyncio
 import time
 from collections.abc import Mapping, Sequence
 
-from rift_dev.commands import REPOSITORY, CargoCommand
+from rift_dev.commands import CargoCommand
 from rift_dev.progress import RunLabel, finish, start
+from rift_dev.report_paths import output_directory
 
 BUILD_SECONDS_MAX = 1_800.0
 BUILD_LOG_BYTES_MAX = 32 * 1024 * 1024
 BUILD_TAIL_BYTES_MAX = 1024 * 1024
-BUILD_LOG_DIRECTORY = REPOSITORY / "target" / "integration" / "build"
 
 
 def run(
@@ -28,8 +28,9 @@ def run(
         CargoCommand(*cargo_arguments, *arguments).run()
         return
 
-    BUILD_LOG_DIRECTORY.mkdir(parents=True, exist_ok=True)
-    log_path = BUILD_LOG_DIRECTORY / f"{label}-{time.time_ns()}.log"
+    directory = output_directory() / "integration/build"
+    directory.mkdir(parents=True, exist_ok=True)
+    log_path = directory / f"{label}-{time.time_ns()}.log"
     written = 0
     total = 0
     tail = bytearray()

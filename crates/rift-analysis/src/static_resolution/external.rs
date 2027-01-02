@@ -1544,8 +1544,25 @@ impl<'source> Index<'source> {
                 }
                 _ => None,
             },
-            // A callee that is not a plain dotted path spells no declaration.
             Some(ShippedLanguage::Python) => {
+                // A plain string literal always has the builtin type, even in
+                // a scope with a different binding for the name str.
+                if let StaticCallee::Member { receiver, member } = call.callee
+                    && matches!(
+                        file.text(receiver)?.as_bytes(),
+                        [b'\'', .., b'\''] | [b'"', .., b'"']
+                    )
+                    && let method @ ("join" | "format") = file.text(member)?
+                {
+                    let path = SymbolPath::declaration(
+                        vec![PythonModule::Builtins.as_str().to_owned()],
+                        vec![
+                            rift_syntax::PythonBuiltin::Str.as_str().to_owned(),
+                            method.to_owned(),
+                        ],
+                    );
+                    return self.python_target(file, &path);
+                }
                 self.external_python(file, file.text(call.callee_range)?, position, work)
             }
             Some(language) if language.is_ecmascript() => {

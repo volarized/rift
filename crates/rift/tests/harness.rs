@@ -334,9 +334,13 @@ const WINDOW_READ_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// What the message of every record of the table of operations in flight opens with:
 /// the published table, and the stall report past `[logs] stall_delay`.
 const IN_FLIGHT_MESSAGE: &str = "operations in flight";
-/// The nextest report directory below the workspace root: `[store] dir` of
-/// `.config/nextest.toml`, which holds one directory per profile.
-const REPORT_DIRECTORY: &str = "target/nextest";
+/// Nextest keeps one directory per profile under the report root selected by the runner.
+/// A direct invocation uses the default store in the workspace.
+fn window_report_directory(workspace: &Path) -> PathBuf {
+    std::env::var_os("RIFT_TEST_NEXTEST_STORE_DIRECTORY")
+        .filter(|root| !root.is_empty())
+        .map_or_else(|| workspace.join("target/nextest"), PathBuf::from)
+}
 /// The directory, in the report directory of a profile, holding the start of every
 /// failure window still open.
 const OPEN_WINDOWS_DIRECTORY: &str = "failure-windows";
@@ -716,8 +720,7 @@ impl WindowFiles {
         ) else {
             return None;
         };
-        let directory = Path::new(&workspace)
-            .join(REPORT_DIRECTORY)
+        let directory = window_report_directory(Path::new(&workspace))
             .join(profile)
             .join(OPEN_WINDOWS_DIRECTORY);
         Some(Self::new(directory, &attempt))
@@ -1098,7 +1101,7 @@ fn millisecond_text(milliseconds: i64) -> String {
 pub(crate) fn print_ended_windows() -> TestResult<usize> {
     let workspace = std::env::var("NEXTEST_WORKSPACE_ROOT")
         .map_err(|_| "run under nextest, which names the workspace root")?;
-    let starts = killed_window_starts(&Path::new(&workspace).join(REPORT_DIRECTORY))?;
+    let starts = killed_window_starts(&window_report_directory(Path::new(&workspace)))?;
     let printed = starts.len().min(ENDED_WINDOWS_MAX);
     for start in &starts[..printed] {
         // The restored window is open: dropping it prints it and removes its start.

@@ -1,4 +1,4 @@
-"""Fetch immutable corpus trees and verify their Git object measurements."""
+"""Fetch and verify immutable corpus trees."""
 
 from __future__ import annotations
 
@@ -31,19 +31,13 @@ class Measurement:
 
 
 @dataclasses.dataclass(frozen=True)
-class Pin:
-    """One immutable tree with independently recorded expectations."""
+class CheckoutPin:
+    """One immutable checkout."""
 
     name: str
     repository: str
     tag: str
     commit: str
-    measurement: Measurement
-    oversized_path: str
-    oversized_bytes: int
-    seconds: int
-    unparsed_path: str = ""
-    unparsed_bytes: int = 0
 
     @property
     def cache(self) -> Path:
@@ -52,18 +46,17 @@ class Pin:
         ).expanduser()
         return root.resolve() / self.repository.replace("/", "-") / self.commit
 
-    def verify(self, root: Path) -> Measurement:
-        """Refuse a cache that moved, changed, or lost its measured objects."""
-        observed = self._verify_tree(root)
+    def verify(self, root: Path) -> None:
+        """Refuse a cache that moved, changed, or lost Git objects."""
+        self._verify_tree(root)
         missing = missing_history_objects(root, self.commit)
         if missing:
             raise RuntimeError(
                 f"{self.name}: {len(missing)} history objects are missing, first {missing[0]}; "
                 "run just corpus-sync before testing"
             )
-        return observed
 
-    def _verify_tree(self, root: Path) -> Measurement:
+    def _verify_tree(self, root: Path) -> None:
         """Verify the pinned bytes before any repair fetch changes the object store."""
         head = git(root, "rev-parse", "HEAD").output_bytes().decode().strip()
         if head != self.commit:
@@ -74,25 +67,6 @@ class Pin:
             root, "status", "--porcelain", "--untracked-files=all", "--ignored=matching"
         ).output_bytes():
             raise RuntimeError(f"{self.name}: cached checkout changed; restore {root}")
-        observed = measure(
-            git(root, "ls-tree", "-r", "-l", "-z", self.commit).output_bytes()
-        )
-        if observed != self.measurement:
-            raise RuntimeError(
-                f"{self.name}: expected {self.measurement}, observed {observed}; remeasure the pin"
-            )
-        for role, relative, size in (
-            ("oversized", self.oversized_path, self.oversized_bytes),
-            ("unparsed", self.unparsed_path, self.unparsed_bytes),
-        ):
-            path = root / relative
-            if relative and (
-                not path.is_file() or path.is_symlink() or path.stat().st_size != size
-            ):
-                raise RuntimeError(
-                    f"{self.name}: {role} path or byte count changed: {relative}"
-                )
-        return observed
 
     def sync(self) -> Path:
         """Publish a verified depth-50 checkout by renaming its temporary directory."""
@@ -140,6 +114,39 @@ class Pin:
             self.verify(checkout)
             checkout.rename(destination)
         return destination
+
+
+@dataclasses.dataclass(frozen=True)
+class Pin(CheckoutPin):
+    """A load test checkout with independently recorded measurements."""
+
+    measurement: Measurement
+    oversized_path: str
+    oversized_bytes: int
+    seconds: int
+    unparsed_path: str = ""
+    unparsed_bytes: int = 0
+
+    def _verify_tree(self, root: Path) -> None:
+        super()._verify_tree(root)
+        observed = measure(
+            git(root, "ls-tree", "-r", "-l", "-z", self.commit).output_bytes()
+        )
+        if observed != self.measurement:
+            raise RuntimeError(
+                f"{self.name}: expected {self.measurement}, observed {observed}; remeasure the pin"
+            )
+        for role, relative, size in (
+            ("oversized", self.oversized_path, self.oversized_bytes),
+            ("unparsed", self.unparsed_path, self.unparsed_bytes),
+        ):
+            path = root / relative
+            if relative and (
+                not path.is_file() or path.is_symlink() or path.stat().st_size != size
+            ):
+                raise RuntimeError(
+                    f"{self.name}: {role} path or byte count changed: {relative}"
+                )
 
     def checkout(self, destination: Path, *, depth: int = 50) -> None:
         """Copy a disposable tree while the verified cache remains untouched.
@@ -225,10 +232,23 @@ def measure(tree: bytes) -> Measurement:
     return Measurement(files, size, symlinks, depth, manifests)
 
 
-def pins(path: Path = PINS) -> dict[str, Pin]:
-    """Read the closed corpus set and reject invalid names or unconstrained pins."""
+def read_pins(path: Path) -> CorpusPins:
+    """Read and validate the corpus pin file."""
     with path.open("rb") as stream:
-        document = CorpusPins.model_validate(tomllib.load(stream))
+        return CorpusPins.model_validate(tomllib.load(stream))
+
+
+def index_pins(path: Path = PINS) -> dict[str, CheckoutPin]:
+    """Read the pinned checkouts named by the index floor tests."""
+    return {
+        name: CheckoutPin(name, pin.repository, pin.tag, pin.commit)
+        for name, pin in read_pins(path).index.items()
+    }
+
+
+def pins(path: Path = PINS) -> dict[str, Pin]:
+    """Read the load test pins with their recorded measurements."""
+    document = read_pins(path)
     result: dict[str, Pin] = {}
     for name in ("bun", "nextjs", "fastapi"):
         row = getattr(document, name)

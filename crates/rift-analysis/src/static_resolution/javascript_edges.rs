@@ -923,6 +923,14 @@ impl<'source> Index<'source> {
         }
         let scopes = self.javascript.scopes_of(file)?;
         let symbol = scopes.definition(file, range.start, range.end)?;
+        // A default expression or a same-named shorthand reads its value in
+        // the enclosing function. Giving the key an address keeps that reader.
+        if symbol.kind == EcmaScriptSymbolKind::Property.as_str()
+            && symbol.ecmascript_literal_scope().is_some()
+            && let Some(parent) = symbol.container.as_deref()
+        {
+            return self.javascript_identity(file.qualified_target(parent)?);
+        }
         let assignment =
             symbol.syntax_element_kind == Some(EcmaScriptNodeKind::AssignmentExpression.as_str());
         // The write of `this.name = value` belongs to the code that runs it, also when the

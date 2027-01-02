@@ -180,11 +180,11 @@ def check_database_readings_follow_close(telemetry: Collector) -> None:
             )
 
 
-async def check_artifact(binary: Path, version: str) -> None:
+async def check_artifact(binary: Path, directory: Path, version: str) -> None:
     """Run the real executable without compiling or replacing its bytes."""
     async with gate_deadline("artifact", ARTIFACT_SECONDS):
         verify_version(binary, version)
-        base = retained_directory("artifact")
+        base = retained_directory(directory)
         root = base / "workspace"
         root.mkdir()
         lay_out_workspace(root)

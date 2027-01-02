@@ -117,6 +117,10 @@ fn election_document_invalid(violation: &ServerLockViolation) -> RiftError {
 /// Returns a registered error when another process holds the election or
 /// the state directory or election file cannot be prepared.
 pub fn claim(root: &Path) -> Result<ElectionGuard, RiftError> {
+    claim_location(claim_identity(root)?, std::fs::File::try_lock)
+}
+
+fn claim_identity(root: &Path) -> Result<Arc<WorkspaceIdentity>, RiftError> {
     // A standalone folder server may start in a new directory.
     if !root.exists() {
         std::fs::create_dir_all(root).map_err(|source| {
@@ -127,10 +131,19 @@ pub fn claim(root: &Path) -> Result<ElectionGuard, RiftError> {
                 .error()
         })?;
     }
-    claim_location(
-        Arc::new(WorkspaceIdentity::open(root)?),
-        std::fs::File::try_lock,
-    )
+    WorkspaceIdentity::open(root).map(Arc::new)
+}
+
+/// Claims a folder for a foreground server, waiting only for shared probes.
+///
+/// # Errors
+/// Returns the errors of [`claim`] if the election stays busy or the wait is cancelled.
+pub async fn claim_foreground(
+    root: &Path,
+    shutdown: &CancellationToken,
+) -> Result<ElectionGuard, RiftError> {
+    let identity = claim_identity(root)?;
+    claim_for_start(&identity.state, shutdown, Some(&identity)).await
 }
 
 /// Claims the election as [`claim`] does, and waits for probes that hold its file, as
@@ -161,6 +174,7 @@ pub fn claim_with_owner(
 }
 
 /// Claims an election whose files live in `state_directory`, in one attempt.
+#[cfg(test)]
 pub(crate) fn claim_state_directory(state_directory: &Path) -> Result<ElectionGuard, RiftError> {
     claim_with_lock(state_directory, std::fs::File::try_lock)
 }
@@ -170,12 +184,9 @@ pub(crate) fn claim_location(
     identity: Arc<WorkspaceIdentity>,
     lock: impl FnOnce(&std::fs::File) -> Result<(), TryLockError>,
 ) -> Result<ElectionGuard, RiftError> {
-    let lease = identity.lease()?;
-    let mut guard = claim_with_lock(&identity.state, lock)?;
-    guard.claimed = Some(ClaimedWorkspace {
-        identity,
-        _lease: lease,
-    });
+    let workspace = ClaimedWorkspace::lease(identity)?;
+    let mut guard = claim_with_lock(&workspace.identity.state, lock)?;
+    guard.claimed = Some(workspace);
     Ok(guard)
 }
 
@@ -184,16 +195,23 @@ fn claim_with_lock(
     state_directory: &Path,
     lock: impl FnOnce(&std::fs::File) -> Result<(), TryLockError>,
 ) -> Result<ElectionGuard, RiftError> {
-    let state_directory = state_directory.to_path_buf();
-    std::fs::create_dir_all(&state_directory).map_err(|source| {
+    let election_file = open_election_file(state_directory)?;
+    let claimed = rift_tracing::lock(SERVER_ELECTION_LOCK)
+        .lifelong()
+        .try_acquire(|| lock(&election_file).map(|()| election_file));
+    finish_claim(state_directory, claimed)
+}
+
+fn open_election_file(state_directory: &Path) -> Result<std::fs::File, RiftError> {
+    std::fs::create_dir_all(state_directory).map_err(|source| {
         errors::mcp::election_storage_failed()
             .operation("create state directory")
-            .path(&state_directory)
+            .path(state_directory)
             .source(source)
             .error()
     })?;
     let election_path = state_directory.join(SERVER_ELECTION_FILE_NAME);
-    let election_file = OpenOptions::new()
+    OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
@@ -205,16 +223,19 @@ fn claim_with_lock(
                 .path(&election_path)
                 .source(source)
                 .error()
-        })?;
-    let claimed = rift_tracing::lock(SERVER_ELECTION_LOCK)
-        .lifelong()
-        .try_acquire(|| lock(&election_file).map(|()| election_file));
+        })
+}
+
+fn finish_claim(
+    state_directory: &Path,
+    claimed: Result<rift_tracing::Held<std::fs::File>, TryLockError>,
+) -> Result<ElectionGuard, RiftError> {
     match claimed {
         Ok(election_file) => {
             let guard = ElectionGuard {
                 election_file,
-                document_path: document_path_in(&state_directory),
-                state_directory,
+                document_path: document_path_in(state_directory),
+                state_directory: state_directory.to_path_buf(),
                 published: std::sync::Mutex::new(None),
                 workspace: None,
                 claimed: None,
@@ -238,12 +259,12 @@ fn claim_with_lock(
             Ok(guard)
         }
         Err(TryLockError::WouldBlock) => {
-            record_refused_claim(&state_directory);
+            record_refused_claim(state_directory);
             errors::mcp::election_already_serving().fail()
         }
         Err(TryLockError::Error(source)) => errors::mcp::election_storage_failed()
             .operation("lock election file")
-            .path(&election_path)
+            .path(state_directory.join(SERVER_ELECTION_FILE_NAME))
             .source(source)
             .fail(),
     }
@@ -302,6 +323,15 @@ fn record_refused_claim(state_directory: &Path) {
 struct ClaimedWorkspace {
     identity: Arc<WorkspaceIdentity>,
     _lease: Option<Arc<std::fs::File>>,
+}
+
+impl ClaimedWorkspace {
+    fn lease(identity: Arc<WorkspaceIdentity>) -> Result<Self, RiftError> {
+        Ok(Self {
+            _lease: identity.lease()?,
+            identity,
+        })
+    }
 }
 
 /// The held election: proof this process may publish and serve the
@@ -1489,7 +1519,7 @@ pub async fn serve_elected(
     root: &Path,
     shutdown: CancellationToken,
 ) -> Result<ElectedServer, RiftError> {
-    let guard = Arc::new(claim(root)?);
+    let guard = Arc::new(claim_foreground(root, &shutdown).await?);
     let storage = WorkspaceStorage::open_elected(root, Arc::clone(&guard)).await?;
     serve_elected_with_storage(
         root,
@@ -1610,25 +1640,72 @@ async fn claim_repository_election(
     state_directory: &Path,
     shutdown: &CancellationToken,
 ) -> Result<ElectionGuard, RiftError> {
+    claim_for_start(state_directory, shutdown, None).await
+}
+
+/// A probe can hold a shared lock beside a previous server's document.
+/// Only an exclusive holder can make the document current. A repository
+/// also waits for a retiring holder to close its databases.
+async fn claim_for_start(
+    state_directory: &Path,
+    shutdown: &CancellationToken,
+    workspace: Option<&Arc<WorkspaceIdentity>>,
+) -> Result<ElectionGuard, RiftError> {
+    let workspace = workspace
+        .cloned()
+        .map(ClaimedWorkspace::lease)
+        .transpose()?;
+    let file = open_election_file(state_directory)?;
+    // The pauses belong to one claim. Reporting each probe as a refused start
+    // can crowd the actual failure out of the spawned server's diagnostics.
+    let claimed = rift_tracing::lock(SERVER_ELECTION_LOCK)
+        .lifelong()
+        .acquire_fallible(async {
+            wait_for_start_lock(&file, state_directory, shutdown, workspace.is_none())
+                .await
+                .map(|()| file)
+                .map_err(rift_tracing::Refusal::Refused)
+        })
+        .await;
+    if let Some(claim) = &workspace {
+        claim.identity.check(&claim.identity.path)?;
+    }
+    let mut guard = finish_claim(state_directory, claimed)?;
+    guard.claimed = workspace;
+    Ok(guard)
+}
+
+async fn wait_for_start_lock(
+    file: &std::fs::File,
+    state_directory: &Path,
+    shutdown: &CancellationToken,
+    repository: bool,
+) -> Result<(), TryLockError> {
     let deadline = Instant::now() + crate::http::STOP_REQUEST_TIMEOUT;
+    let mut pauses = 0;
     loop {
-        let error = match claim_state_directory(state_directory) {
-            Ok(guard) => return Ok(guard),
-            Err(error) => error,
+        let attempt = file.try_lock();
+        let Err(TryLockError::WouldBlock) = attempt else {
+            return attempt;
         };
         let now = Instant::now();
-        if error.slug() != errors::mcp::election_already_serving::SLUG
-            || published_document_in(state_directory).is_ok()
-            || now >= deadline
-        {
-            return Err(error);
+        if now >= deadline {
+            return Err(TryLockError::WouldBlock);
         }
+        let pause = if repository && published_document_in(state_directory).is_err() {
+            crate::spawn::PRESENCE_POLL_INTERVAL
+        } else if pauses < PROBE_PAUSES_MAX
+            && election_state_in(state_directory).0 == ElectionState::Unheld
+        {
+            pauses += 1;
+            PROBE_PAUSE
+        } else {
+            return Err(TryLockError::WouldBlock);
+        };
         tokio::select! {
             biased;
-            () = shutdown.cancelled() => return Err(error),
-            () = tokio::time::sleep_until(
-                deadline.min(now + crate::spawn::PRESENCE_POLL_INTERVAL),
-            ) => {}
+            () = shutdown.cancelled() => return Err(TryLockError::WouldBlock),
+            () = tokio::time::sleep_until(deadline.min(now + pause)) => {}
         }
     }
 }
@@ -2406,6 +2483,83 @@ mod tests {
         assert_eq!(refused.slug(), errors::mcp::election_already_serving::SLUG);
         drop(first);
         let _reclaimed = claim(directory.path())?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_foreground_start_records_one_refusal_after_shared_probes() -> TestResult {
+        let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+        let directory = tempfile::tempdir()?;
+        let state = directory.path().join(RIFT_STATE_DIRECTORY);
+        fs::create_dir_all(&state)?;
+        let (_, probe) = lock_handles(&state)?;
+        probe.try_lock_shared()?;
+        let refused = super::claim_foreground(directory.path(), &CancellationToken::new())
+            .await
+            .expect_err("the shared lock outlives the claim");
+        assert_eq!(refused.slug(), errors::mcp::election_already_serving::SLUG);
+        probe.unlock()?;
+        drop(recorder);
+        let records = drain.queued_records();
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record.message() == "workspace election refused")
+                .count(),
+            1
+        );
+        assert_eq!(election_lock_records(&records, "lock.wait")?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_foreground_folder_start_waits_for_a_probe() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        crate::server::hermetic_workspace(root, "")?;
+        let state = root.join(RIFT_STATE_DIRECTORY);
+        fs::create_dir_all(&state)?;
+        let (_, probe) = lock_handles(&state)?;
+        probe.try_lock_shared()?;
+        let shutdown = CancellationToken::new();
+        let starting = serve_elected(root, shutdown.clone());
+        tokio::pin!(starting);
+        tokio::select! {
+            biased;
+            result = &mut starting => panic!("a probe still holds the election: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        probe.unlock()?;
+        let elected = starting.await?;
+        assert!(election_held(&state));
+        shutdown.cancel();
+        let (_guard, _deadline, stopped) = elected.stopped(STOP_MAX).await;
+        stopped?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_repository_start_waits_for_a_probe_beside_a_stale_document() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let state = directory.path();
+        let (_, probe) = lock_handles(state)?;
+        probe.try_lock_shared()?;
+        let document = state.join(SERVER_LOCK_FILE_NAME);
+        fs::write(&document, serde_json::to_vec(&valid_document())?)?;
+        let shutdown = CancellationToken::new();
+        let starting = super::claim_repository_election(state, &shutdown);
+        tokio::pin!(starting);
+        tokio::select! {
+            biased;
+            result = &mut starting => panic!("a probe still holds the election: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(document.is_file());
+        probe.unlock()?;
+        let guard = starting.await?;
+        assert!(election_held(state));
+        assert!(!document.exists());
+        drop(guard);
         Ok(())
     }
 

@@ -1563,18 +1563,6 @@ impl EcmaScriptRules<'_> {
             .unwrap_or_default()
     }
 
-    fn is_type_literal_member(&self, visited: Visited<'_, '_>) -> bool {
-        self.kinds
-            .member_signatures
-            .contains(&visited.syntax_element().kind_id())
-            && (self.enclosing_scope().types == TypeScope::Literal
-                || !visited.parent().is_some_and(|parent| {
-                    self.kinds
-                        .member_bodies
-                        .contains(&parent.syntax_element().kind_id())
-                }))
-    }
-
     /// Whether no documentation comment in or before `statement` can describe a function after
     /// it: the statement ends with a character that parts the two.
     fn parts_documentation(&self, statement: Node<'_>) -> bool {
@@ -2251,6 +2239,37 @@ impl EcmaScriptRules<'_> {
     }
 }
 
+const TYPE_LITERAL: &str = "$type-literal";
+const OBJECT_LITERAL: &str = "$object-literal";
+
+impl crate::SyntaxSymbol {
+    /// The extra path component that keeps a literal member apart from a
+    /// local binding of the same name in the enclosing declaration.
+    #[must_use]
+    pub fn ecmascript_literal_scope(&self) -> Option<&'static str> {
+        if !matches!(
+            EcmaScriptSymbolKind::parse(self.kind),
+            Some(EcmaScriptSymbolKind::Property | EcmaScriptSymbolKind::Method)
+        ) {
+            return None;
+        }
+        let parent = self.container.as_deref().unwrap_or_default();
+        let suffix = self.qualified_name.strip_prefix(parent)?;
+        let suffix = if parent.is_empty() {
+            suffix
+        } else {
+            suffix.strip_prefix('.')?
+        };
+        let (scope, _) = suffix.split_once('.')?;
+        let label = match scope {
+            TYPE_LITERAL => TYPE_LITERAL,
+            OBJECT_LITERAL => OBJECT_LITERAL,
+            _ => return None,
+        };
+        (suffix == ecmascript_qualified_name(label, &self.name)).then_some(label)
+    }
+}
+
 impl GrammarRules for EcmaScriptRules<'_> {
     fn continues_binding(&self, parent: Node<'_>, child: Node<'_>) -> bool {
         let id = parent.kind_id();
@@ -2398,14 +2417,15 @@ impl GrammarRules for EcmaScriptRules<'_> {
         let Some(kind) = self.kinds.symbol_kind(syntax_element) else {
             return self.bound_declaration(visited, text);
         };
-        if self.is_type_literal_member(visited)
-            || ([
-                self.kinds.pair,
-                self.kinds.shorthand_property_identifier,
-                self.kinds.method_definition,
-            ]
+        if self
+            .kinds
+            .member_signatures
             .contains(&syntax_element.kind_id())
-                && self.enclosing_scope().in_parameters)
+            && !visited.parent().is_some_and(|parent| {
+                self.kinds
+                    .member_bodies
+                    .contains(&parent.syntax_element().kind_id())
+            })
         {
             return Ok(None);
         }
@@ -2487,7 +2507,36 @@ impl GrammarRules for EcmaScriptRules<'_> {
             let exports = self.qualified_name(parent, EXPORTS_NAME);
             return Some(self.qualified_name(&exports, &name));
         }
-        Some(self.qualified_name(parent, &name))
+        Some(self.declaration_qualified_name(syntax_element, text, parent, &name))
+    }
+
+    // An inline annotation or a parameter default can have named members.
+    // They belong to the literal and introduce no bindings in the function.
+    fn declaration_qualified_name(
+        &self,
+        element: Node<'_>,
+        _text: &str,
+        parent: &str,
+        name: &str,
+    ) -> String {
+        let scope = self.enclosing_scope();
+        let id = element.kind_id();
+        let label =
+            if scope.types == TypeScope::Literal && self.kinds.member_signatures.contains(&id) {
+                TYPE_LITERAL
+            } else if scope.in_parameters
+                && [
+                    self.kinds.pair,
+                    self.kinds.shorthand_property_identifier,
+                    self.kinds.method_definition,
+                ]
+                .contains(&id)
+            {
+                OBJECT_LITERAL
+            } else {
+                return self.qualified_name(parent, name);
+            };
+        self.qualified_name(&self.qualified_name(parent, label), name)
     }
 
     fn container_name(&self, syntax_element: Node<'_>, text: &str) -> Option<String> {
@@ -3305,8 +3354,8 @@ fn append_parameters(
         .filter(|symbol| rift_core::is_portable_name(&symbol.name))
         .map(|symbol| symbol.name_range)
         .collect::<BTreeSet<_>>();
-    // A retained parameter names its function's binding; a key of an object literal written in
-    // the function with the same spelling gives way to it rather than sharing its identity.
+    // Keep the parameter's binding and give a same-named object key its own
+    // identity. Its nested members still need their containing declaration.
     let held = parameters
         .iter()
         .filter(|symbol| {
@@ -3318,10 +3367,7 @@ fn append_parameters(
         .map(|symbol| symbol.qualified_name.as_str())
         .collect::<BTreeSet<_>>();
     if !held.is_empty() {
-        symbols.retain(|symbol| {
-            !(checked_parameters::is_literal_key(symbol)
-                && held.contains(symbol.qualified_name.as_str()))
-        });
+        checked_parameters::qualify_literal_keys(symbols, &held);
     }
     symbols.extend(parameters.into_iter().filter_map(|mut symbol| {
         if !retained.contains(&symbol.name_range) {

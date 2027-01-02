@@ -116,7 +116,7 @@ pub(super) fn distinct_binding(
 }
 
 /// A property, shorthand, method or accessor key of an object literal.
-pub(super) fn is_literal_key(symbol: &SyntaxSymbol) -> bool {
+fn is_literal_key(symbol: &SyntaxSymbol) -> bool {
     match symbol
         .syntax_element_kind
         .and_then(EcmaScriptNodeKind::parse)
@@ -128,5 +128,40 @@ pub(super) fn is_literal_key(symbol: &SyntaxSymbol) -> bool {
             EcmaScriptSymbolKind::Method.matches(symbol.kind)
         }
         _ => false,
+    }
+}
+
+/// Follow declaration order through the nested keys of each object. Only
+/// declarations inside the key move with it, even when a sibling reuses its name.
+pub(super) fn qualify_literal_keys(symbols: &mut [SyntaxSymbol], held: &BTreeSet<&str>) {
+    let mut renamed = Vec::<(ByteRange, String, String)>::new();
+    for symbol in symbols {
+        while renamed
+            .last()
+            .is_some_and(|(range, _, _)| !range.encloses(symbol.item_range))
+        {
+            renamed.pop();
+        }
+        let collision = held.contains(symbol.qualified_name.as_str()) && is_literal_key(symbol);
+        let old = &symbol.qualified_name;
+        let mut qualified = None;
+        if let Some((_, before, after)) = renamed.last()
+            && let Some(parent) = &mut symbol.container
+            && (parent == before
+                || parent
+                    .strip_prefix(before)
+                    .is_some_and(|tail| tail.starts_with('.')))
+        {
+            parent.replace_range(..before.len(), after);
+            qualified = Some(old.replacen(before, after, 1));
+        }
+        if collision && let Some(parent) = &symbol.container {
+            let name = format!("{parent}.{}.{}", super::OBJECT_LITERAL, symbol.name);
+            renamed.push((symbol.item_range, old.clone(), name.clone()));
+            qualified = Some(name);
+        }
+        if let Some(name) = qualified {
+            symbol.qualified_name = name;
+        }
     }
 }

@@ -1,8 +1,5 @@
 nextest-version = "0.9.145"
 
-[store]
-dir = "target/nextest"
-
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 1, grace-period = "10s" }
 retries = 0
@@ -61,6 +58,12 @@ threads-required = "num-test-threads"
 # second. Run the measurement alone so other tests do not compete with it for CPU time.
 [[profile.default.overrides]]
 filter = 'package(=rift-mcp) & test(=repository_http::tests::stored_worktrees_answer_their_first_request)'
+threads-required = "num-test-threads"
+
+# Measure each linked edit and its search within one second, without a
+# competing worktree build from another test.
+[[profile.default.overrides]]
+filter = 'package(=rift-mcp) & test(=worktree_overlay::each_linked_edit_and_its_search_finish_within_one_second)'
 threads-required = "num-test-threads"
 
 # This case starts the builds of eighteen linked worktrees at once and bounds every read

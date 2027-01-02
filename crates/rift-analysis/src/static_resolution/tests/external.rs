@@ -466,6 +466,24 @@ fn python_calls(source: &str) -> Vec<String> {
 }
 
 #[test]
+fn python_literal_calls_keep_the_builtin_receiver_when_str_is_shadowed() {
+    assert_eq!(
+        python_calls("def show(str, parts):\n    return '{}'.format(\".\".join(parts))\n"),
+        [
+            "rift://symbol/python/builtins#str/format",
+            "rift://symbol/python/builtins#str/join"
+        ]
+    );
+    for call in [
+        "b''.join(parts)",
+        "''.missing()",
+        "''.factory().join(parts)",
+    ] {
+        assert!(python_calls(call).is_empty(), "{call}");
+    }
+}
+
+#[test]
 fn python_members_below_a_standard_module_are_called() {
     for (source, expected) in [
         ("import os\nos.path.join('a')\n", "os/path#join"),

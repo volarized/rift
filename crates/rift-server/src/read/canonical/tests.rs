@@ -1229,3 +1229,114 @@ fn replacing_staged_parts_preserves_the_view_and_refuses_oversized_parts() {
         Err(SymbolUnavailableReason::ViewExpired)
     );
 }
+
+fn prepared_reads(index: rift_index::WorkspaceIndex) -> ReadService {
+    ReadService::from_prepared_index(
+        index,
+        None,
+        Arc::default(),
+        HistoryConfiguration::default(),
+        rift_protocol::dependencies::DependenciesConfiguration::default(),
+    )
+}
+
+/// Measures the preparation and capture work used by the Bun retained-material job.
+/// Check that later pages still read the bytes captured from each publication.
+#[test]
+#[ignore = "requires the pinned Bun corpus"]
+fn captured_preparation_views_measure_shared_accounting_cost() {
+    use std::time::Instant;
+
+    let root =
+        PathBuf::from(std::env::var_os("RIFT_RETAINED_MATERIAL_ROOT").expect("measurement root"));
+    let started = Instant::now();
+    let mut preparation = rift_index::WorkspaceIndexPreparation::new(
+        &root,
+        WorkspaceIndexLimits::default(),
+        &TextFileInclusion::default(),
+        &rift_core::LanguageFileSelections::default(),
+    )
+    .expect("workspace preparation");
+    let total = preparation
+        .discover(&SourceVisibility::default(), &|| false)
+        .expect("selected files");
+    assert!(total > 0, "measurement requires selected files");
+    let mut reads = prepared_reads(preparation.empty_snapshot().expect("empty snapshot"));
+    let limits = RetainedViewLimits::for_server(
+        &rift_protocol::query::QueryConfiguration::default(),
+        rift_protocol::configuration::SERVER_MEMORY_DEFAULT,
+    );
+    let store = BoundedViews::with_limits(limits, [23; 32]);
+    let without_payloads = BoundedViews::with_limits(limits, [23; 32]);
+    let now = SystemTime::now();
+    store.publish_at(now);
+    without_payloads.publish_at(now);
+
+    let mut captured = Vec::new();
+    let mut target = 0;
+    let mut payload_bytes = 0;
+    for _ in 0..64 {
+        let prepare_started = Instant::now();
+        if target != 0 {
+            let index = reads
+                .advance_workspace_preparation(&mut preparation, target, &|| false)
+                .expect("preparation snapshot");
+            reads = prepared_reads(index);
+        }
+        let input = captured_input(&reads);
+        let source = reads
+            .index
+            .files()
+            .map(|file| file.source().as_bytes())
+            .find(|bytes| !bytes.is_empty() && bytes.len() <= 65_536)
+            .unwrap_or_default();
+        let key = target.to_le_bytes();
+        let input = input.with_query(key, source.to_vec(), None, &Pagination::new(1, 1, 2));
+        let prepare_elapsed = prepare_started.elapsed();
+        let capture_started = Instant::now();
+        let view = store
+            .capture_at(input, now)
+            .expect("material admission")
+            .expect("the byte bound admits a captured answer");
+        let capture_elapsed = capture_started.elapsed();
+        without_payloads
+            .capture_at(
+                captured_input(&reads).with_query(key, Vec::new(), None, &Pagination::new(1, 1, 2)),
+                now,
+            )
+            .expect("empty answer admission")
+            .expect("the byte bound admits an empty answer");
+        captured.push((key, view, source.to_vec()));
+        payload_bytes += source.len();
+        let retained_bytes = store.state.lock().expect("store").retained_bytes();
+        assert!(
+            retained_bytes <= limits.bytes_max(),
+            "retained answer byte bound"
+        );
+        let empty_bytes = without_payloads
+            .state
+            .lock()
+            .expect("store")
+            .retained_bytes();
+        assert_eq!(
+            retained_bytes,
+            empty_bytes + payload_bytes,
+            "the retained views charge the bytes of their captured answers"
+        );
+        for (key, original_view, original_bytes) in &captured {
+            let (view, bytes) = store.query_at(key, 1, now).expect("retained answer");
+            assert_eq!(view.id, original_view.id);
+            assert_eq!(&*bytes, original_bytes.as_slice());
+        }
+        println!(
+            "prepared={target} total={total} retained_bytes={retained_bytes} prepare_elapsed={prepare_elapsed:?} capture_elapsed={capture_elapsed:?}"
+        );
+        if target == total {
+            assert!(captured.iter().any(|(_, _, bytes)| !bytes.is_empty()));
+            println!("elapsed={:?}", started.elapsed());
+            return;
+        }
+        target = target.saturating_add(512).min(total);
+    }
+    panic!("measurement did not prepare the workspace within 64 captures");
+}

@@ -686,7 +686,6 @@ async fn invalid_selection_runs_no_collector() {
     assert_eq!(worker.requests, [unit("entry.py")]);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_host_deadline_leaves_the_batch_owed() {
     let cache = CollectionCache::open(std::path::Path::new(":memory:"))
@@ -696,8 +695,10 @@ async fn a_host_deadline_leaves_the_batch_owed() {
     let inputs = inventory(None, "entry.py");
     let id = producer(1, b"context");
     let mut worker = rift_collect::StdioCollector::new(
-        "sh".into(),
-        vec!["-c".into(), "while IFS= read -r line; do :; done".into()],
+        std::env::current_exe()
+            .expect("test executable")
+            .into_os_string(),
+        super::compiler::ARGS.map(Into::into).into(),
         std::time::Duration::from_millis(50),
     );
     let result = cache

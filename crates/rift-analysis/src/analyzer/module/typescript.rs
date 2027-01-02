@@ -3079,7 +3079,7 @@ fn declaration_anchors_in(
             None => None,
         };
         let declares_module = literal.is_some();
-        let parameter_scope = supplemental_parameter_scope(symbol);
+        let scope = supplemental_scope(symbol);
         let Some(mut path) = literal.or_else(|| {
             match &symbol.container {
                 Some(container) => paths.get(container),
@@ -3089,7 +3089,7 @@ fn declaration_anchors_in(
         }) else {
             continue;
         };
-        if let Some(scope) = parameter_scope {
+        if let Some(scope) = scope {
             path = path.child(scope.to_owned());
         } else if symbol.qualified_name != defining_name(symbol) {
             continue;
@@ -3248,7 +3248,10 @@ fn conflicting_assignment_name(mut name: &str, conflicts: &BTreeSet<&str>) -> bo
     }
 }
 
-fn supplemental_parameter_scope(symbol: &SyntaxSymbol) -> Option<&str> {
+fn supplemental_scope(symbol: &SyntaxSymbol) -> Option<&str> {
+    if let Some(scope) = symbol.ecmascript_literal_scope() {
+        return Some(scope);
+    }
     let name = if (symbol.is_ecmascript_callback_parameter()
         || symbol.is_javascript_callback_pattern_parameter())
         && symbol.container.is_none()

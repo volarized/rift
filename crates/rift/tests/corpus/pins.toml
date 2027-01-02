@@ -39,3 +39,125 @@ package_json = 0
 oversized_path = ""
 oversized_bytes = 0
 seconds = 240
+
+# Release trees for the rift-index floor tests. Names match RIFT_CORPUS_* inputs.
+
+[index.anyhow]
+repository = "dtolnay/anyhow"
+tag = "1.0.104"
+commit = "1dbe1862aae650423e3361fbd20b7d17c5109cc3"
+
+[index.attrs]
+repository = "python-attrs/attrs"
+tag = "26.1.0"
+commit = "7bfc49e9b22d5ba25b6e429524c3d49fee27cb36"
+
+[index.bytes]
+repository = "tokio-rs/bytes"
+tag = "v1.10.1"
+commit = "19d1427c971f6b619356966163459e43f797de2f"
+
+[index.click]
+repository = "pallets/click"
+tag = "8.5.0"
+commit = "8b19813f2bfca99f1018a587a8cf54fc959f2e5d"
+
+[index.express]
+repository = "expressjs/express"
+tag = "v5.1.0"
+commit = "cd7d4397c398a3f3ecadeaf9ef6ac1377bd414c4"
+
+[index.fastapi_static]
+repository = "fastapi/fastapi"
+tag = "0.163.2"
+commit = "b2831196bfee3eb9ce303a3c6440f2a104832954"
+
+[index.fastify]
+repository = "fastify/fastify"
+tag = "v5.12.8"
+commit = "0c7413a8332a7892e12dcc351c27a190fefc0053"
+
+[index.flask]
+repository = "pallets/flask"
+tag = "3.1.3"
+commit = "22d924701a6ae2e4cd01e9a15bbaf3946094af65"
+
+[index.hashbrown]
+repository = "rust-lang/hashbrown"
+tag = "v0.17.1"
+commit = "c62a63a61b7caf2de8f9ecb7b06a66b0ab6bdf3d"
+
+[index.hono]
+repository = "honojs/hono"
+tag = "v4.13.16"
+commit = "c91b60a251186fb024557c6d55a11d8e388f179c"
+
+[index.httpx]
+repository = "encode/httpx"
+tag = "0.28.1"
+commit = "26d48e0634e6ee9cdc0533996db289ce4b430177"
+
+[index.indexmap]
+repository = "indexmap-rs/indexmap"
+tag = "2.14.2"
+commit = "41a870887c4c77adf665886e63df08f406bfe37a"
+
+[index.jinja2]
+repository = "pallets/jinja"
+tag = "3.1.6"
+commit = "15206881c006c79667fe5154fe80c01c65410679"
+
+[index.ky]
+repository = "sindresorhus/ky"
+tag = "v2.2.0"
+commit = "3541888878c4d303a8bc2ad61815f4e048f55a5d"
+
+[index.marshmallow]
+repository = "marshmallow-code/marshmallow"
+tag = "4.4.0"
+commit = "a38b7f6842042e65fd1a485ed152ca99f87880c0"
+
+[index.once_cell]
+repository = "matklad/once_cell"
+tag = "v1.21.4"
+commit = "80fe900b21f6d76c1a2ed74d3343e8a3a88c46d0"
+
+[index.requests]
+repository = "psf/requests"
+tag = "v2.34.2"
+commit = "6e83187b8feb273ed4c6cdab5efd8d54901dfab3"
+
+[index.semver]
+repository = "dtolnay/semver"
+tag = "1.0.28"
+commit = "7625c7aa3f0e8ba21e099d1765bcebcb72aa8816"
+
+[index.serde_json]
+repository = "serde-rs/json"
+tag = "v1.0.154"
+commit = "20572a6d066958542d79cdd6cf1a7cd9f0c8e1f8"
+
+[index.smallvec]
+repository = "servo/rust-smallvec"
+tag = "v1.16.4"
+commit = "eab77462eda2767d2386f1d251928f474827e1c7"
+
+[index.url]
+repository = "servo/rust-url"
+tag = "v2.5.8"
+commit = "d6ea13c5f8e7e6e627f6390161b3e185bda5e5ce"
+
+[index.urllib3]
+repository = "urllib3/urllib3"
+tag = "2.8.0"
+commit = "b1d30ab61fe0db8f11092805e8c5ac43e091064a"
+
+[index.yargs]
+repository = "yargs/yargs"
+tag = "v18.2.0"
+commit = "e49b60aa1ab2bfe061a9ecd5d61f4c5130fe3e14"
+
+[index.zod]
+repository = "colinhacks/zod"
+tag = "v4.6.7"
+commit = "b500a2ee95134f81d74da7911d7378dd2853d042"

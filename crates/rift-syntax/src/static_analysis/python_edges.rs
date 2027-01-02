@@ -609,7 +609,8 @@ impl EdgePythonKinds {
                 .child_by_field_id(self.member)
                 .and_then(|value| identifier(value, self.identifier));
             if let Some((receiver, member)) = receiver.zip(member)
-                && self.operations.record(receiver, facts)?
+                && ((PythonNodeKind::String.matches(receiver.kind()) && !receiver.has_error())
+                    || self.operations.record(receiver, facts)?)
             {
                 return Ok(StaticCallee::Member {
                     receiver: byte_range(receiver)?,
